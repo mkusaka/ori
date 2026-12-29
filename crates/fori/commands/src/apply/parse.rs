@@ -22,6 +22,34 @@ pub(super) struct Patch<'a> {
     pub binary: Option<super::binary::Binary>,
 }
 impl Patch<'_> {
+    pub(super) fn gitlink(&self) -> bool {
+        self.before == Some(0o160000) || self.after == Some(0o160000)
+    }
+    pub(super) fn simple_gitlink(&self) -> bool {
+        !self.copy
+            && !self.rename
+            && self.binary.is_none()
+            && matches!(self.hunks.as_slice(), [h] if h.removed == usize::from(self.old.is_some()) && h.added == usize::from(self.new.is_some()) && h.lines.len() == h.removed + h.added)
+    }
+    pub(super) fn link_id<H: fori_core::HashKind>(&self, old: bool) -> Result<fori_core::Id<H>> {
+        use super::hunk::Kind;
+        let [hunk] = self.hunks.as_slice() else { return Err(bad()) };
+        let (a, b) = self.index.ok_or_else(bad)?;
+        let (kind, prefix) = if old { (Kind::Remove, a) } else { (Kind::Add, b) };
+        let hex = hunk
+            .lines
+            .iter()
+            .find(|l| l.kind == kind)
+            .and_then(|l| l.bytes.strip_prefix(b"Subproject commit "))
+            .and_then(|s| s.strip_suffix(b"\n"))
+            .filter(|s| s.starts_with(prefix))
+            .ok_or_else(bad)?;
+        let id = fori_core::Id::<H>::from_hex(hex).ok_or_else(bad)?;
+        if id == fori_core::Id::null() {
+            return Err(bad());
+        }
+        Ok(id)
+    }
     pub(super) fn name(&self) -> Result<&[u8]> {
         self.new.as_deref().or(self.old.as_deref()).ok_or_else(bad)
     }
@@ -161,19 +189,17 @@ fn same_name(header: &[u8], options: &Options) -> Result<Vec<u8>> {
     }
     Err(bad())
 }
-fn mode(value: &[u8], range_diff: bool) -> Result<u32> {
+fn mode(value: &[u8]) -> Result<u32> {
     let invalid = || Error::invalid(format!("invalid mode: {}", String::from_utf8_lossy(value)));
     let mode = std::str::from_utf8(value).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
     match mode & !0o7777 {
         0o100000 => Ok(if mode & 0o100 != 0 { 0o100755 } else { 0o100644 }),
         0o120000 => Ok(0o120000),
-        0o160000 if range_diff => Ok(0o160000),
-        0o160000 => Err(Error::unsupported("patch for submodule")),
+        0o160000 => Ok(0o160000),
         _ => Err(invalid()),
     }
 }
 fn extended<'a>(patch: &mut Patch<'a>, s: &'a [u8], opts: &Options) -> Result<bool> {
-    let mode = |v: &[u8]| mode(v, opts.range_diff);
     if let Some(v) = s.strip_prefix(b"old mode ") {
         patch.before = Some(mode(v)?);
     } else if let Some(v) = s.strip_prefix(b"new mode ") {

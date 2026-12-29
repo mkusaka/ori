@@ -9,14 +9,41 @@ use std::{
     path::Path,
 };
 
-#[derive(Default)]
-struct Options {
-    keep: bool,
-    brackets: bool,
-    message_id: bool,
-    scissors: bool,
-    no_inbody: bool,
-    no_convert: bool,
+#[derive(Clone, Default)]
+pub(crate) struct Options {
+    pub keep: bool,
+    pub brackets: bool,
+    pub message_id: bool,
+    pub scissors: bool,
+    pub no_inbody: bool,
+    pub no_convert: bool,
+    pub quoted_cr: QuotedCr,
+}
+#[derive(Clone, Default)]
+pub(crate) enum QuotedCr {
+    #[default]
+    Warn,
+    Keep,
+    Strip,
+}
+impl QuotedCr {
+    pub(crate) fn parse(value: &[u8]) -> Result<Self> {
+        match value {
+            b"warn" => Ok(Self::Warn),
+            b"nowarn" => Ok(Self::Keep),
+            b"strip" => Ok(Self::Strip),
+            _ => Err(Error::invalid("invalid quoted-cr action")),
+        }
+    }
+}
+impl Options {
+    pub(crate) fn configured(config: &Config) -> Result<Self> {
+        Ok(Self {
+            scissors: config.boolean("mailinfo.scissors", false)?,
+            quoted_cr: QuotedCr::parse(config.get("mailinfo.quotedcr").unwrap_or(b"warn"))?,
+            ..Self::default()
+        })
+    }
 }
 #[derive(Default)]
 struct Headers {
@@ -25,7 +52,10 @@ struct Headers {
     date: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
     transfer: Vec<u8>,
+    flowed: bool,
+    delsp: bool,
     charset: Vec<u8>,
+    boundary: Option<Vec<u8>>,
 }
 fn line(input: &[u8]) -> (&[u8], &[u8]) {
     let n = input.iter().position(|&b| b == b'\n').map_or(input.len(), |i| i + 1);
@@ -83,21 +113,34 @@ impl Headers {
                 break;
             }
             match key.as_slice() {
-                b"from" => self.from = Some(mime::header(&raw, !opts.no_convert)?),
-                b"subject" => self.subject = Some(mime::header(&raw, !opts.no_convert)?),
+                b"from" => self.from = Some(mime::header(&raw, !opts.no_convert, "From")?),
+                b"subject" => self.subject = Some(mime::header(&raw, !opts.no_convert, "Subject")?),
                 b"date" => {
-                    let mut date = mime::header(&raw, !opts.no_convert)?;
+                    let mut date = mime::header(&raw, !opts.no_convert, "Date")?;
                     if inbody && first.ends_with(b"\n") {
                         date.push(b' ');
                     }
                     self.date = Some(date);
                 }
-                b"message-id" => self.id = Some(mime::header(&raw, !opts.no_convert)?),
+                b"message-id" => self.id = Some(mime::header(&raw, !opts.no_convert, "Message-ID")?),
                 b"content-transfer-encoding" => self.transfer = raw,
                 b"content-type" => {
                     let lower = raw.to_ascii_lowercase();
                     if lower.starts_with(b"multipart/") {
-                        return Err(Error::unsupported("multipart mail"));
+                        let boundary = raw
+                            .split(|&b| b == b';')
+                            .skip(1)
+                            .find_map(|p| {
+                                let (key, value) = p.trim_ascii().split_at_checked(9)?;
+                                key.eq_ignore_ascii_case(b"boundary=").then_some(value)
+                            })
+                            .ok_or_else(|| Error::unsupported("missing mail boundary"))?;
+                        let boundary =
+                            boundary.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).unwrap_or(boundary);
+                        if boundary.is_empty() || boundary.len() > 70 {
+                            return Err(Error::unsupported("invalid mail boundary"));
+                        }
+                        self.boundary = Some([b"--".as_slice(), boundary].concat());
                     }
                     for part in lower.split(|&b| b == b';').skip(1) {
                         let part = part.trim_ascii();
@@ -107,9 +150,8 @@ impl Headers {
                             self.charset =
                                 cs.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(cs).to_vec();
                         }
-                        if part.starts_with(b"format=flowed") {
-                            return Err(Error::unsupported("flowed mail"));
-                        }
+                        self.flowed |= part == b"format=flowed";
+                        self.delsp |= part == b"delsp=yes";
                     }
                 }
                 _ => (),
@@ -247,12 +289,14 @@ pub(crate) struct Mail {
     pub(crate) metadata: Vec<u8>,
     pub(crate) message: Vec<u8>,
     pub(crate) patch: Vec<u8>,
+    pub(crate) flowed: bool,
 }
 impl Mail {
     pub(crate) fn for_quilt(input: &[u8], brackets: bool) -> Result<Self> {
         Self::parse(input, &Options { brackets, ..Default::default() })
     }
-    pub(crate) fn for_am(input: &[u8]) -> Result<Self> {
+    #[cfg(test)]
+    fn for_am(input: &[u8]) -> Result<Self> {
         Self::parse(input, &Options::default())
     }
     fn record(&mut self, key: &[u8], value: &[u8]) {
@@ -260,13 +304,81 @@ impl Mail {
         self.metadata.extend_from_slice(value);
         self.metadata.push(b'\n');
     }
-    fn parse(input: &[u8], opts: &Options) -> Result<Self> {
+    pub(crate) fn parse(input: &[u8], opts: &Options) -> Result<Self> {
         let mut primary = Headers::default();
         let input = primary.read(input.trim_ascii_start(), opts, false)?;
-        let decoded = mime::body(input, &primary.transfer)?;
+        let mut input = input;
+        let multipart = primary.boundary.is_some();
+        if let Some(boundary) = primary.boundary.take() {
+            let mut part = None;
+            let mut closed = false;
+            let mut offset = 0;
+            for line in input.split_inclusive(|&b| b == b'\n') {
+                if let Some(suffix) = line.trim_ascii_end().strip_prefix(&boundary[..]) {
+                    match (suffix, part) {
+                        (b"", None) => part = Some(offset + line.len()),
+                        (b"--", Some(start)) => {
+                            input = input.get(start..offset).ok_or_else(|| Error::invalid("invalid mail part"))?;
+                            closed = true;
+                            break;
+                        }
+                        (b"", Some(_)) => return Err(Error::unsupported("multiple mail parts")),
+                        _ => (),
+                    }
+                }
+                offset += line.len();
+            }
+            if !closed {
+                return Err(Error::invalid("missing closing mail boundary"));
+            }
+            let mut inner = Headers::default();
+            input = inner.read(input, opts, false)?;
+            if inner.boundary.is_some() {
+                return Err(Error::unsupported("nested mail parts"));
+            }
+            primary.transfer = inner.transfer;
+            primary.charset = inner.charset;
+            primary.flowed = inner.flowed;
+            primary.delsp = inner.delsp;
+        }
+        let mut decoded = mime::body(input, &primary.transfer)?;
+        if primary.flowed {
+            let mut unfolded = Vec::with_capacity(decoded.len());
+            for line in decoded.split_inclusive(|&b| b == b'\n') {
+                let text = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+                if text == b"-- " {
+                    unfolded.extend_from_slice(line);
+                } else if let Some(prefix) = text.strip_prefix(b" ").unwrap_or(text).strip_suffix(b" ") {
+                    unfolded.extend_from_slice(prefix);
+                    if !primary.delsp {
+                        unfolded.push(b' ');
+                    }
+                } else {
+                    unfolded.extend_from_slice(line.strip_prefix(b" ").unwrap_or(line));
+                }
+            }
+            decoded = std::borrow::Cow::Owned(unfolded);
+        } else if decoded.windows(2).any(|w| w == b"\r\n") {
+            match opts.quoted_cr {
+                QuotedCr::Warn => eprintln!("warning: quoted CRLF detected"),
+                QuotedCr::Keep => (),
+                QuotedCr::Strip => {
+                    let mut stripped = Vec::with_capacity(decoded.len());
+                    for line in decoded.split_inclusive(|&b| b == b'\n') {
+                        if let Some(body) = line.strip_suffix(b"\r\n") {
+                            stripped.extend_from_slice(body);
+                            stripped.push(b'\n');
+                        } else {
+                            stripped.extend_from_slice(line);
+                        }
+                    }
+                    decoded = std::borrow::Cow::Owned(stripped);
+                }
+            }
+        }
         let mut rest = decoded.as_ref();
         let mut secondary = Headers::default();
-        let mut mail = Self::default();
+        let mut mail = Self { flowed: primary.flowed, ..Self::default() };
         let mut first = true;
         while !rest.is_empty() {
             if first {
@@ -281,6 +393,9 @@ impl Mail {
             let (current, tail) = line(rest);
             if patch_start(current) {
                 mail.patch.extend_from_slice(rest);
+                if multipart {
+                    mail.patch.push(b'\n');
+                }
                 break;
             }
             if opts.scissors && cut(current) {
@@ -308,7 +423,9 @@ impl Mail {
             mail.record(b"Email: ", &email);
         }
         if let Some(s) = secondary.subject.or(primary.subject) {
-            mail.record(b"Subject: ", &subject(&s, opts));
+            for line in subject(&s, opts).split(|&b| b == b'\n') {
+                mail.record(b"Subject: ", line);
+            }
         }
         if let Some(date) = secondary.date.or(primary.date) {
             let mut value = space(&date);
@@ -322,7 +439,7 @@ impl Mail {
     }
 }
 pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options { scissors: config.boolean("mailinfo.scissors", false)?, ..Default::default() };
+    let mut opts = Options::configured(config)?;
     let mut charset = config.get("i18n.commitencoding").unwrap_or(b"utf-8");
     let mut paths = Vec::new();
     let mut args = args.iter();
@@ -342,6 +459,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             b"--no-scissors" => opts.scissors = false,
             b"--no-inbody-headers" => opts.no_inbody = true,
             b"--inbody-headers" => opts.no_inbody = false,
+            s if let Some(action) = s.strip_prefix(b"--quoted-cr=") => opts.quoted_cr = QuotedCr::parse(action)?,
             s if let Some(cs) = s.strip_prefix(b"--encoding=") => {
                 opts.no_convert = false;
                 charset = cs;
@@ -355,9 +473,6 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     };
     if !opts.no_convert {
         mime::charset(charset)?;
-    }
-    if config.get("mailinfo.quotedcr").is_some() {
-        return Err(Error::unsupported("mailinfo.quotedcr"));
     }
     let mut input = Vec::new();
     io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read mail", "stdin", e))?;
@@ -393,6 +508,13 @@ mod tests {
     fn embedded_patch_headers() -> Result<()> {
         let mail = Mail::for_am(b"Subject: outer\n\n>From 1234567890123456789012345678901234567890 Mon Sep 17 00:00:00 2001\n[PATCH] inner\nDate: today\n\n---\n")?;
         assert_eq!(mail.metadata, b"Subject: inner\nDate: today \n\n");
+        Ok(())
+    }
+    #[test]
+    fn flowed_text_unstuffs_without_joining_the_signature() -> Result<()> {
+        let mail = Mail::for_am(b"Content-Type: text/plain; format=flowed; delsp=yes\n\n soft \nbreak\n-- \nend\n")?;
+        assert_eq!(mail.message, b"softbreak\n-- \nend\n");
+        assert!(Mail::for_am(b"Subject: =?utf-8?q?a=00b?=\n\nmsg").is_err());
         Ok(())
     }
     #[test]

@@ -157,7 +157,7 @@ pub(super) fn compare<H: HashKind>(
                     conflict.extend_from_slice(path);
                     combined = false;
                 }
-                if tree.is_none() && output.opts.patch {
+                if tree.is_none() && output.opts.patch && output.opts.worktree_stage.is_none() {
                     if output.opts.rotate.is_some()
                         || output.opts.statuses.all_or_none()
                         || !output.opts.anchors.is_empty()
@@ -223,9 +223,25 @@ pub(super) fn compare<H: HashKind>(
                             }
                             Observation::Missing => None,
                         };
-                        output.push(Change { path, before: None, after, unmerged: true })?;
+                        let mut change = Change { path, before: None, after, unmerged: true };
+                        // Copy detection hashes the conflict's worktree side against the selected stage.
+                        if command == Command::Files
+                            && output.opts.detection == super::Detection::Copies
+                            && let Some(item) = &mut change.after
+                            && item.mode != 0o160000
+                            && let Some(side) = stages.get(path, output.opts.worktree_stage.unwrap_or(2))?
+                            && let Observation::Present(file) = obs
+                        {
+                            bytes.clear();
+                            cleaner.read(path, &file, &mut bytes)?;
+                            item.id = hash_object(ObjectKind::Blob, &bytes)?;
+                            if item.id == side.id && item.mode == side.mode {
+                                change.before = Some(*item);
+                            }
+                        }
+                        output.push(change)?;
                     }
-                    if e.stage != 2 {
+                    if e.stage != output.opts.worktree_stage.unwrap_or(2) {
                         continue;
                     }
                 } else if !first {

@@ -54,6 +54,18 @@ fn compare<H: HashKind>(
     };
     let mut history = ranges::history(ctx, &store)?;
     let mut patches = Upstream::collect(&store, &mut history, upstream, head)?;
+    let refreshed;
+    let store = if crate::submodule::children::partial(&ctx.repo) {
+        let ids = patches.cherry_blobs(&store, &mut history, head, &excluded, verbose)?;
+        if crate::transfer::promisor::ensure(ctx, &store, ids)? {
+            refreshed = ctx.objects::<H>()?;
+            &refreshed
+        } else {
+            &store
+        }
+    } else {
+        &store
+    };
     let mut page = Page::default();
     let mut buf = Vec::new();
     let mut out = Vec::new();
@@ -63,14 +75,14 @@ fn compare<H: HashKind>(
     while walk.read_page(Need::Bodies, 256, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
-            let base = commit.parents().next().map(|p| revision::tree(&store, p, &mut buf)).transpose()?;
-            let sign = if patches.contains(&store, base, commit.tree)? { b'-' } else { b'+' };
+            let base = commit.parents().next().map(|p| revision::tree(store, p, &mut buf)).transpose()?;
+            let sign = if patches.contains(store, base, commit.tree)? { b'-' } else { b'+' };
             out.extend_from_slice(&[sign, b' ']);
             let hex = id.hex();
             if minimum >= 2 * H::LEN {
                 out.extend_from_slice(hex.as_bytes());
             } else {
-                out.extend_from_slice(revision::abbreviated(&store, id, &hex, minimum)?);
+                out.extend_from_slice(revision::abbreviated(store, id, &hex, minimum)?);
             }
             if verbose {
                 if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {

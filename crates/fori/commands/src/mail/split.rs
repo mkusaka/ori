@@ -8,12 +8,17 @@ use std::{
     path::Path,
 };
 
-pub(crate) fn messages(input: &[u8]) -> impl Iterator<Item = Vec<u8>> {
-    let mut lines = input.trim_ascii_start().split_inclusive(|&c| c == b'\n').peekable();
+pub(crate) fn messages(input: &[u8], cr: bool, rd: bool, maildir: bool) -> impl Iterator<Item = Vec<u8>> {
+    let rules = Rules { cr, rd, bare: true };
+    let input = if maildir { input } else { input.trim_ascii_start() };
+    let mut lines = input.split_inclusive(|&c| c == b'\n').peekable();
     std::iter::from_fn(move || {
         let mut message = Vec::new();
-        while let Some(line) = lines.next_if(|line| message.is_empty() || !envelope(line)) {
-            if let Some(body) = line.strip_suffix(b"\r\n") {
+        while let Some(line) = lines.next_if(|line| maildir || message.is_empty() || !envelope(line)) {
+            let line = rules.line(line);
+            if !rules.cr
+                && let Some(body) = line.strip_suffix(b"\r\n")
+            {
                 message.extend_from_slice(body);
                 message.push(b'\n');
             } else {

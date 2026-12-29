@@ -96,6 +96,7 @@ pub(super) struct Options {
     pub moved: super::colour::moved::Settings,
     pub non_dense: bool,
     pub combined_tree: bool,
+    pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
     pub separate: bool,
@@ -128,7 +129,6 @@ pub(super) struct Options {
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
-    pub deletions_only: bool,
     pub match_missing: bool,
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
     pub submodule: Submodule,
@@ -583,9 +583,9 @@ impl Options {
                 }
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
+                [b'-', stage @ b'0'..=b'3'] if command == Command::Files => options.worktree_stage = Some(stage - b'0'),
                 b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
-                b"--diff-filter=D" if command == Command::Index => options.deletions_only = true,
-                _ if matches!(command, Command::Log | Command::Diff) && arg.starts_with(b"--diff-filter=") => {
+                _ if arg.starts_with(b"--diff-filter=") => {
                     options.statuses.add(arg.strip_prefix(b"--diff-filter=").unwrap_or_default())?;
                 }
                 b"--no-textconv" => textconv = false,
@@ -774,11 +774,6 @@ impl Options {
                 }
                 _ => revs.push(arg),
             }
-        }
-        if options.deletions_only
-            && (!options.cached || options.reverse || options.detection != Detection::Off || options.break_rewrites)
-        {
-            return Err(Error::unsupported("diff-filter with worktree or transformed changes"));
         }
         words.compile(ctx, config, &mut options)?;
         if options.break_rewrites

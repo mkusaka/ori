@@ -80,7 +80,7 @@ pub(super) fn body<'a>(input: &'a [u8], encoding: &[u8]) -> Result<Cow<'a, [u8]>
     }
     Ok(Cow::Owned(result))
 }
-pub(super) fn header(mut input: &[u8], convert: bool) -> Result<Vec<u8>> {
+pub(super) fn header(mut input: &[u8], convert: bool, field: &str) -> Result<Vec<u8>> {
     let mut result = Vec::new();
     let mut adjacent = false;
     while let Some(at) = input.windows(2).position(|s| s == b"=?") {
@@ -114,7 +114,10 @@ pub(super) fn header(mut input: &[u8], convert: bool) -> Result<Vec<u8>> {
         adjacent = true;
     }
     result.extend_from_slice(input);
-    if result.iter().any(|b| matches!(b, b'\0' | b'\r' | b'\n')) {
+    if result.contains(&0) {
+        return Err(Error::invalid(format!("a NUL byte in '{field}' is not allowed")));
+    }
+    if result.contains(&b'\r') || field != "Subject" && result.contains(&b'\n') {
         return Err(Error::invalid("invalid mail header"));
     }
     Ok(result)

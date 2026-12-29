@@ -1,7 +1,57 @@
 use super::{Options, Target, execute, options, parse};
 use crate::{Context, ExitStatus, stage::Snapshot};
 use fori_core::{Error, HashKind, Result};
-use std::collections::HashSet;
+use std::{collections::HashSet, ffi::OsString};
+
+pub(crate) fn validate_mail_options(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
+    let (_, files) = options(&ctx.repo.config, args)?;
+    if !files.is_empty() {
+        return Err(Error::unsupported("am patch operands"));
+    }
+    Ok(())
+}
+
+// The synthetic merge base for am contains the original patch path. Follow
+// an exact first-parent rename only when both sides are unambiguous.
+fn follow_rename<H: HashKind>(
+    ctx: &Context<'_>,
+    index: &Snapshot<H>,
+    store: &fori_odb::ObjectStore<H>,
+    patch: &mut parse::Patch<'_>,
+) -> Result<()> {
+    let (Some(old), Some((prefix, _))) = (&patch.old, patch.index) else { return Ok(()) };
+    if patch.old != patch.new
+        || patch.gitlink()
+        || index.index.cursor().get(old, 0)?.is_some()
+        || prefix.len() < 4
+        || prefix.len() > 2 * H::LEN
+    {
+        return Ok(());
+    }
+    let fori_odb::Prefix::One(id) = store.find_prefix(prefix)? else { return Ok(()) };
+    let Ok(parent) = crate::revision::resolve_in(ctx, b"HEAD^", store) else { return Ok(()) };
+    let mut source = false;
+    let mut destination = None;
+    let mut ambiguous = false;
+    crate::stage::changes(store, Some(parent.id), &index.index, false, |change| {
+        match (change.before, change.after) {
+            (Some(entry), None) if entry.id == id => {
+                ambiguous |= change.path != old;
+                source |= change.path == old;
+            }
+            (None, Some(entry)) if entry.id == id && matches!(entry.mode, 0o100644 | 0o100755) => {
+                ambiguous |= destination.replace(change.path.to_vec()).is_some();
+            }
+            _ => (),
+        }
+        Ok(())
+    })?;
+    if source && !ambiguous && destination.is_some() {
+        patch.old = destination.clone();
+        patch.new = destination;
+    }
+    Ok(())
+}
 
 pub(crate) enum MailResult {
     Direct(ExitStatus),
@@ -17,49 +67,109 @@ pub(crate) struct MailPatch<'a> {
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, false, false)
+        Self::prepare::<H>(ctx, raw, false, false, &[], false, false)
     }
-    pub(crate) fn for_am<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8], three: bool) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, three, true)
+    pub(crate) fn for_am<H: HashKind>(
+        ctx: &Context<'_>,
+        raw: &'a [u8],
+        three: bool,
+        args: &[OsString],
+        after_skip: bool,
+        first: bool,
+    ) -> Result<Self> {
+        Self::prepare::<H>(ctx, raw, three, true, args, after_skip, first)
     }
-    fn prepare<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8], three: bool, resumable: bool) -> Result<Self> {
-        let (mut opts, _) = options(&ctx.repo.config, &[])?;
+    fn prepare<H: HashKind>(
+        ctx: &Context<'_>,
+        raw: &'a [u8],
+        three: bool,
+        resumable: bool,
+        args: &[OsString],
+        after_skip: bool,
+        first: bool,
+    ) -> Result<Self> {
+        let (mut opts, _) = options(&ctx.repo.config, args)?;
         opts.target = Target::Both;
         let mut fallback = if three {
             opts.quiet = true;
-            Some(options(&ctx.repo.config, &["--3way".into()])?.0)
+            let mut fallback = args.to_vec();
+            fallback.push("--3way".into());
+            Some(options(&ctx.repo.config, &fallback)?.0)
         } else {
             None
         };
         // A nonempty mail part with no diff fails at application, leaving am resumable.
         let parser = fallback.as_mut().unwrap_or(&mut opts);
         parser.allow_empty = resumable;
-        let patches = parse::parse(raw, parser)?;
+        let mut patches = parse::parse(raw, parser)?;
+        if (!resumable || parser.reject) && patches.iter().any(parse::Patch::gitlink) {
+            return Err(Error::unsupported("am gitlink transition"));
+        }
         parser.allow_empty = false;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let store = ctx.objects::<H>()?;
-        super::preflight(ctx, &opts, &patches, &index, &store)?;
-        if let Some(fallback) = &fallback {
-            super::preflight(ctx, fallback, &patches, &index, &store)?;
+
+        if first
+            && three
+            && opts.limits.is_empty()
+            && let [patch] = patches.as_mut_slice()
+        {
+            follow_rename(ctx, &index, &store, patch)?;
         }
         let mut cursor = index.index.cursor();
         let mut touched = HashSet::new();
+        let mut deleted = HashSet::new();
         for patch in &patches {
+            if patch.gitlink() {
+                if !patch.simple_gitlink() || index.index.has_sparse_directories() {
+                    return Err(Error::unsupported("complex gitlink patch"));
+                }
+                if patch.old.is_some() {
+                    patch.link_id::<H>(true)?;
+                }
+                if patch.new.is_some() {
+                    patch.link_id::<H>(false)?;
+                }
+            }
             if patch.copy {
                 return Err(Error::unsupported("am copy"));
             }
             for name in patch.old.iter().chain(patch.new.iter().filter(|s| Some(*s) != patch.old.as_ref())) {
-                if !touched.insert(name) || name.rsplit(|&b| b == b'/').next() == Some(b".gitattributes".as_slice()) {
+                for parent in super::obstructions::parents(name) {
+                    if cursor.get(parent, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+                        return Err(Error::invalid("patch would enter a submodule"));
+                    }
+                }
+                let entry = cursor.get(name, 0)?;
+                if !patch.gitlink() && entry.as_ref().is_some_and(|e| e.mode == 0o160000) {
+                    // A directory here is a child checkout, never a replaceable file.
+                    super::files::stat(ctx.root()?, name)?;
+                    return Err(Error::unsupported("am replacing a gitlink with a file"));
+                }
+                if opts.reject && cursor.get(&[name.as_slice(), b".rej"].concat(), 0)?.is_some() {
+                    return Err(Error::invalid("tracked reject destination"));
+                }
+                if patch.new.is_none() && !patch.gitlink() {
+                    deleted.insert(name);
+                }
+                let replacement = patch.gitlink() && patch.old.is_none() && deleted.remove(name);
+                if (!touched.insert(name) && !replacement)
+                    || name.rsplit(|&b| b == b'/').next() == Some(b".gitattributes".as_slice())
+                {
                     return Err(Error::unsupported("am overlapping paths or attributes"));
                 }
-                if let Some(entry) = cursor.get(name, 0)?
+                if let Some(entry) = entry
                     && (entry.flags.intent_to_add
                         || entry.flags.skip_worktree
-                        || !matches!(entry.mode, 0o100644 | 0o100755))
+                        || !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000))
                 {
                     return Err(Error::unsupported("am index entry"));
                 }
             }
+        }
+        super::preflight(ctx, &opts, &patches, &index, &store, after_skip)?;
+        if let Some(fallback) = &fallback {
+            super::preflight(ctx, fallback, &patches, &index, &store, after_skip)?;
         }
         Ok(Self { opts, fallback, patches })
     }

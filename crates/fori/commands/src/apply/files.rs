@@ -33,6 +33,12 @@ fn parent<'a>(root: &Path, name: &'a [u8], create: bool) -> Result<Option<Parent
             child = fs::openat(&dir, part, flags, Mode::empty());
         }
         dir = child.map_err(|e| Error::io("open patch directory", part, e.into()))?;
+        // An earlier letter can remove a gitlink while leaving its checkout.
+        match fs::statat(&dir, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => (),
+            Ok(_) => return Err(Error::invalid("patch would enter a nested repository")),
+            Err(e) => return Err(Error::io("inspect patch directory", part, e.into())),
+        }
     }
     Ok(Some(Parent { dir, leaf }))
 }
@@ -166,6 +172,29 @@ pub(super) fn write(
     Ok(None)
 }
 
+// A gitlink owns only the directory entry. Never open, replace or descend into its contents.
+pub(super) fn gitlink(root: &Path, name: &[u8], add: bool, write: bool) -> Result<()> {
+    let Some(p) = parent(root, name, add && write)? else { return Ok(()) };
+    match fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Err(Errno::NOENT) if add && write => fs::mkdirat(&p.dir, p.leaf, Mode::from_raw_mode(0o777))
+            .map_err(|e| Error::io("create gitlink directory", p.leaf, e.into())),
+        Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(Error::io("inspect gitlink", p.leaf, e.into())),
+        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::Directory => {
+            if write && !add {
+                match fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOENT) => (),
+                    Err(Errno::NOTEMPTY | Errno::EXIST) => {
+                        eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(name));
+                    }
+                    Err(e) => return Err(Error::io("remove gitlink directory", p.leaf, e.into())),
+                }
+            }
+            Ok(())
+        }
+        Ok(_) => Err(Error::invalid("gitlink path is not a directory")),
+    }
+}
 // Check all contents before deleting any leaf. Never remove an untracked
 // obstruction or follow a link which has replaced a directory.
 pub(super) fn check_directory(

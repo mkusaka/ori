@@ -4,10 +4,11 @@ use fori_core::{Error, Result};
 use std::io::Write;
 
 pub(super) fn field(header: &mut Vec<u8>, raw: &[u8], address: bool, encode: bool, charset: &[u8]) -> Result<()> {
-    if raw.contains(&b'\r') || raw.contains(&b'\n') || raw.contains(&0) {
+    let multiline = raw.contains(&b'\n');
+    if raw.contains(&b'\r') || multiline && (address || !encode) || raw.contains(&0) {
         return Err(Error::unsupported("control character in mail header"));
     }
-    if !encode || raw.is_ascii() && !raw.windows(2).any(|w| w == b"=?") {
+    if !encode || !multiline && raw.is_ascii() && !raw.windows(2).any(|w| w == b"=?") {
         if address && raw.iter().any(|c| b".<>@,;:\\\"()[]".contains(c)) {
             header.push(b'"');
             for &c in raw {

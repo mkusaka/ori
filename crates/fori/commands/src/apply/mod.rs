@@ -6,14 +6,14 @@ mod image;
 mod index;
 mod mail;
 mod obstructions;
-pub(crate) use mail::{MailPatch, MailResult};
+pub(crate) use mail::{MailPatch, MailResult, validate_mail_options};
 
 // Compare patch contents independently of blob IDs and line numbers.
 pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
-    for patch in parse::parse(raw, &Options { strip: 1, range_diff: true, ..Default::default() })? {
+    for patch in parse::parse(raw, &Options { strip: 1, ..Default::default() })? {
         if patch.binary.is_some() {
             return Err(Error::unsupported("binary range-diff"));
         }
@@ -90,8 +90,7 @@ use std::{
 
 #[derive(Default)]
 struct Options {
-    // Synthetic gitlink lines may be compared, never applied as files.
-    range_diff: bool,
+    ancestor: Option<OsString>,
     strip: usize,
     explicit_strip: bool,
     intent: bool,
@@ -163,6 +162,12 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
                 files.extend(args);
                 break;
             }
+            b"--build-fake-ancestor" => {
+                opts.ancestor = Some(args.next().ok_or_else(|| Error::invalid("missing ancestor path"))?.clone());
+            }
+            s if let Some(path) = s.strip_prefix(b"--build-fake-ancestor=") => {
+                opts.ancestor = Some(std::ffi::OsStr::from_bytes(path).to_owned());
+            }
             b"--check" => opts.check = true,
             b"--index" => {
                 if opts.target != Target::Cached {
@@ -183,7 +188,7 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             b"-R" | b"--reverse" => opts.reverse = true,
             b"--recount" => opts.recount = true,
             b"--allow-empty" => opts.allow_empty = true,
-            b"--reject" => opts.reject = true,
+            b"--reject" | b"--no-reject" => opts.reject = arg == "--reject",
             b"--binary" | b"--allow-binary-replacement" => (),
             b"--ignore-space-change" | b"--ignore-whitespace" => opts.rules.ignore_space = true,
             b"--no-ignore-space-change" | b"--no-ignore-whitespace" => opts.rules.ignore_space = false,
@@ -315,6 +320,18 @@ fn process(
     quote: bool,
 ) -> Result<(ExitStatus, Vec<u8>)> {
     opts.quote = quote;
+    if opts.ancestor.is_some()
+        && (ctx.is_none()
+            || opts.apply
+            || opts.three
+            || opts.intent
+            || opts.check
+            || opts.reject
+            || opts.stats.enabled()
+            || files.len() > 1)
+    {
+        return Err(Error::unsupported("combined fake ancestor request"));
+    }
     let processing = opts.check || opts.apply || !opts.stats.enabled();
     // A fallback cannot replay a pipe. Reject repository-wide settings
     // before touching stdin, including when the patch operand is '-'.
@@ -370,7 +387,13 @@ fn process(
             series.extend(patches);
         }
     }
-    if !series.is_empty() {
+    if let (Some(ctx), Some(path)) = (ctx, &opts.ancestor) {
+        let path = cwd.join(path);
+        match ctx.repo.layout.format {
+            Format::Sha1 => index::ancestor::<Sha1>(ctx, &path, &series)?,
+            Format::Sha256 => index::ancestor::<Sha256>(ctx, &path, &series)?,
+        }
+    } else if !series.is_empty() {
         let patches = series;
         status = if let Some(ctx) = ctx {
             match ctx.repo.layout.format {
@@ -391,6 +414,7 @@ fn process(
     Ok((status, report))
 }
 struct Change {
+    gitlink: bool,
     name: Vec<u8>,
     expected: Option<files::Identity>,
     result: Option<(Vec<u8>, u32)>,
@@ -458,10 +482,17 @@ impl Plan {
                 && !p.copy
                 && let Some(old) = &p.old
             {
-                self.changes.push(Change { name: old.clone(), expected: before, result: None, sides: None });
+                self.changes.push(Change {
+                    gitlink: false,
+                    name: old.clone(),
+                    expected: before,
+                    result: None,
+                    sides: None,
+                });
             }
             let expected = if p.old == p.new || add_add { before } else { None };
             self.changes.push(Change {
+                gitlink: false,
                 name: name.to_vec(),
                 expected,
                 result: Some((merged.data, p.after.or(prior).unwrap_or(0o100644))),
@@ -597,7 +628,13 @@ impl Plan {
             && p.old != p.new
             && let Some(old) = &p.old
         {
-            self.changes.push(Change { name: old.clone(), expected: before, result: None, sides: None });
+            self.changes.push(Change {
+                gitlink: false,
+                name: old.clone(),
+                expected: before,
+                result: None,
+                sides: None,
+            });
         }
         if let Some(new) = &p.new {
             let expected = if p.old == p.new { before } else { None };
@@ -605,12 +642,24 @@ impl Plan {
             if mode == 0o120000 && (body.is_empty() || body.contains(&0)) {
                 return Err(Error::invalid("invalid symbolic link target"));
             }
-            self.changes.push(Change { name: new.clone(), expected, result: Some((body, mode)), sides: None });
+            self.changes.push(Change {
+                gitlink: false,
+                name: new.clone(),
+                expected,
+                result: Some((body, mode)),
+                sides: None,
+            });
             if !rejects.is_empty() {
                 let mut name = new.clone();
                 name.extend_from_slice(b".rej");
                 let expected = files::reject_target(root, &name)?;
-                self.changes.push(Change { name, expected, result: Some((rejects, 0o100644)), sides: None });
+                self.changes.push(Change {
+                    gitlink: false,
+                    name,
+                    expected,
+                    result: Some((rejects, 0o100644)),
+                    sides: None,
+                });
             }
         }
         Ok(())
@@ -695,6 +744,7 @@ fn preflight<H: HashKind>(
     patches: &[parse::Patch<'_>],
     index: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
+    after_skip: bool,
 ) -> Result<Attributes> {
     check_settings(ctx, opts)?;
     let mut result = Attributes::default();
@@ -710,7 +760,7 @@ fn preflight<H: HashKind>(
         .then(|| fori_work::SnapshotAttributes::from_index(&ctx.repo, &index.index, |id, buf| store.read(id, buf)))
         .transpose()?;
     if opts.target != Target::Worktree || opts.intent {
-        if index.index.conflicts().next().is_some() {
+        if !after_skip && index.index.conflicts().next().is_some() {
             return Err(Error::unsupported("apply to unmerged index"));
         }
         if let Some(cleaner) = &mut cleaner {
@@ -783,6 +833,58 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         index = crate::sparse_checkout::expand_snapshot(ctx, index)?.0;
     }
     let mut cursor = index.index.cursor();
+    let mut deleted_files = HashSet::new();
+    for patch in patches {
+        if patch.new.is_none()
+            && !patch.gitlink()
+            && let Some(path) = &patch.old
+        {
+            deleted_files.insert(path.as_slice());
+        }
+        for path in patch.old.iter().chain(&patch.new) {
+            for parent in obstructions::parents(path) {
+                if cursor.get(parent, 0)?.is_some_and(|e| e.mode == 0o160000) {
+                    return Err(Error::invalid("patch would enter a submodule"));
+                }
+            }
+        }
+        if patch.gitlink() {
+            if sparse.is_some() || options.intent || options.reject || !patch.simple_gitlink() {
+                return Err(Error::unsupported("complex gitlink patch"));
+            }
+            let name = patch.name()?;
+            let old = patch.old.as_ref().map(|_| patch.link_id::<H>(true)).transpose()?;
+            // An earlier regular deletion validates the file and its index entry.
+            if old.is_none() && deleted_files.contains(name) {
+                continue;
+            }
+            if target != Target::Worktree {
+                let entry = cursor.get(name, 0)?;
+                if entry.as_ref().is_some_and(|e| e.mode != 0o160000 || e.flags.skip_worktree) {
+                    return Err(Error::invalid("gitlink does not match index"));
+                }
+                if entry.as_ref().map(|e| e.id) != old {
+                    if !options.quiet {
+                        let path = String::from_utf8_lossy(name);
+                        if options.three {
+                            eprintln!("Falling back to direct application...");
+                        }
+                        if old.is_none() {
+                            eprintln!("error: {path}: already exists in index");
+                        } else if entry.is_none() {
+                            eprintln!("error: {path}: does not exist in index");
+                        } else {
+                            eprintln!("error: patch failed: {path}:1\nerror: {path}: patch does not apply");
+                        }
+                    }
+                    return Ok(ExitStatus::Failure);
+                }
+            }
+            if target != Target::Cached {
+                files::gitlink(root, name, patch.new.is_some(), false)?;
+            }
+        }
+    }
     if let Some(status) = check_links(patches, |path| {
         if target == Target::Cached {
             Ok(cursor.get(path, 0)?.is_some_and(|entry| entry.mode == 0o120000))
@@ -792,7 +894,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     })? {
         return Ok(status);
     }
-    let attrs = preflight(ctx, &options, patches, &index, &store)?;
+    let attrs = preflight(ctx, &options, patches, &index, &store, false)?;
     let mail_merge = options.mail_subject.is_some();
     let three = options.three;
     let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated| {
@@ -819,7 +921,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         Ok(source)
     })?;
     for change in &mut plan.changes {
-        if let Some(Some((smudge, eol))) = attrs.text.get(&change.name)
+        if !change.gitlink
+            && let Some(Some((smudge, eol))) = attrs.text.get(&change.name)
             && let Some((bytes, _)) = &mut change.result
             && eol.convert(bytes)
         {
@@ -841,6 +944,10 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     } else {
         None
     };
+    // A rejected mail leaves partial edits and .rej files unstaged.
+    if options.reject && plan.failed && target == Target::Both {
+        return plan.finish(root, &options, |changes| index::worktree(root, changes, &options.prefix, false).map(drop));
+    }
     plan.finish(root, &options, |changes| {
         index::publish(ctx, locked, &store, &options, changes)?;
         if rerere {
@@ -930,6 +1037,38 @@ fn prepare<H: HashKind>(
     for (patch, style) in patches.iter().zip(styles) {
         options.rules.style = style;
         let opts = &*options;
+        if patch.gitlink() {
+            if store.is_none() {
+                return Err(Error::unsupported("gitlink patch outside repository"));
+            }
+            if opts.three && !opts.quiet {
+                plan.notes.extend_from_slice(b"Falling back to direct application...\n");
+            }
+            let result = if patch.new.is_some() {
+                Some((patch.link_id::<H>(false)?.hex().as_bytes().to_vec(), 0o160000))
+            } else {
+                None
+            };
+            if patch.old.is_none()
+                && let Some(i) = staged.remove(patch.name()?)
+            {
+                let earlier = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
+                if earlier.result.is_some() || earlier.sides.is_some() {
+                    return Err(Error::unsupported("overlapping gitlink edits"));
+                }
+                earlier.gitlink = true;
+                earlier.result = result;
+                continue;
+            }
+            plan.changes.push(Change {
+                gitlink: true,
+                name: patch.name()?.to_vec(),
+                expected: None,
+                result,
+                sides: None,
+            });
+            continue;
+        }
         // A copy within one diff reads the source before other edits to it.
         let original = cycle || patch.copy && !opts.multiple && !opts.three && !opts.reject;
         let prior = patch.old.as_ref().filter(|_| !original).and_then(|name| staged.get(name)).copied();

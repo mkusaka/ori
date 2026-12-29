@@ -247,6 +247,104 @@ def series(r):
     yield step('am', data=mail)
 
 
+def am_messages(r):
+    r.write('f', b'one\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'two\n')
+    r.setup('commit', '-qam', 'first line\nsecond line\n\nFrom here')
+    yield step('format-patch', '-1', '-k', '--stdout')
+    mail = r.setup('format-patch', '-1', '-k', '--stdout').replace(b'Subject:', b'Message-ID: <patch@example.org>\nSubject:')
+    r.setup('reset', '--hard', '-q', 'HEAD~')
+    yield step('am', '-k', '-s', '--message-id', '--patch-format=mboxrd', '--committer-date-is-author-date',
+               data=mail.replace(b'From here', b'>From here'))
+    r.setup('commit', '--allow-empty', '-qm', 'empty')
+    empty = r.setup('format-patch', '--always', '--stdout', '-1')
+    yield step('am', '--empty=drop', data=empty)
+    yield step('am', '--empty=keep', data=empty)
+    yield step('am', data=empty)
+    yield step('am', '--allow-empty')
+    r.write('staged', b'preserve\n')
+    r.setup('add', 'staged')
+    yield step('am', data=empty)
+    yield step('am', '--abort')
+    assert r.setup('show', ':staged') == b'preserve\n'
+
+
+def am_resume(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    for name in ('f', 'second', 'third'):
+        r.write(name, b'new\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', f'{name}\n\ndiscard\n------------------------ >8 ------------------------\nbody')
+    mail = r.setup('format-patch', '--stdout', '-3').replace(b'Subject:', b'Message-ID: <id@example.org>\nSubject:')
+    args = ('am', '--keep', '--signoff', '--message-id', '--keep-cr', '--scissors', '--quoted-cr=strip', '-C1', '-p1')
+    for action in ('--continue', '--skip', '--retry'):
+        r.setup('reset', '--hard', '-q', base)
+        r.write('f', b'local\n')
+        code, _, _ = r.call(r.git, args, mail)
+        assert code != 0
+        if action == '--continue':
+            r.setup('add', 'f')
+        else:
+            r.setup('restore', 'f')
+        yield step('am', action)
+        assert r.setup('log', '-2', '--format=%B').count(b'Signed-off-by:') == 2
+    r.setup('reset', '--hard', '-q', base)
+    r.write('f', b'new\n')
+    r.setup('commit', '-qam', 'already applied')
+    yield step(*args, data=mail)
+    r.setup('am', '--skip')
+    yield step('log', '-2', '--format=%B')
+
+
+def am_abort(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000', base, 'child')
+    r.setup('commit', '-qm', 'link')
+    r.write('f', b'new\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'edit')
+    mail = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '--hard', '-q', base)
+    r.write('f', b'new\n')
+    r.setup('commit', '-qam', 'already applied')
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.write('child/keep', b'untouched\n')
+    yield step('am', data=mail)
+    yield step('am', '--abort')
+    assert r.setup('rev-parse', 'HEAD').strip().decode() == base
+    assert not r.setup('ls-files', 'child') and (r.root/'child/keep').read_bytes() == b'untouched\n'
+
+
+def apply_ancestor(r):
+    r.write('f', b'one\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'two\n')
+    patch = r.setup('diff')
+    yield step('apply', '--build-fake-ancestor', 'ancestor', data=patch)
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    link = (b'diff --git a/dir/sub b/dir/sub\nnew file mode 160000\nindex 0000000..' + oid[:7] +
+            b'\n--- /dev/null\n+++ b/dir/sub\n@@ -0,0 +1 @@\n+Subproject commit ' + oid + b'\n')
+    yield step('apply', '--index', data=link)
+    yield step('ls-files', '--stage')
+    yield step('apply', '--index', '-R', data=link)
+    yield step('apply', '--cached', data=link)
+    r.write('dir/sub/keep', b'child data\n')
+    mismatch = (b'diff --git a/dir/sub b/dir/sub\nindex aaaaaaa..bbbbbbb 160000\n--- a/dir/sub\n+++ b/dir/sub\n'
+                b'@@ -1 +1 @@\n-Subproject commit ' + b'a' * len(oid) + b'\n+Subproject commit ' + b'b' * len(oid) + b'\n')
+    yield step('apply', '--3way', data=mismatch)
+    yield step('apply', '--index', '-R', data=link)
+    assert (r.root/'dir/sub/keep').read_bytes() == b'child data\n'
+
+
 def am_conflict(r):
     r.write('a', b'one\n')
     r.setup('add', 'a')
@@ -502,6 +600,11 @@ def diff_conflicts(r):
     r.setup('update-index', '--index-info', data=(
         b'0 ' + b'0' * len(base) + b'\tsource\n100644 ' + base + b' 2\tsource\n100644 ' + other +
         b' 3\tsource\n100644 ' + base + b'\tcopy\n'))
+    for stage in ('-0', '-1', '-2', '-3'):
+        yield step('diff-files', stage)
+    yield step('diff-files', '--find-copies-harder', '--', 'source')
+    yield step('diff-files', '--diff-filter=M', '--quiet')
+    yield step('diff-index', '--cached', '--diff-filter=U', 'HEAD')
     yield step('diff-index', '--cached', '-C', '--name-status', 'HEAD')
     yield step('diff', '--name-only', '--diff-filter=U', '--', 'source', 'copy')
     r.setup('update-index', '--index-info', data=(
@@ -568,6 +671,9 @@ def mailinfo(r):
     encoded = (b'From: =?UTF-8?Q?A_B?= <a@b>\nSubject: =?UTF-8?B?W1BBVENIXSB0aXRsZQ==?=\n'
                b'Content-Transfer-Encoding: quoted-printable\n\nfirst=20line\n---\n+one=3Dtwo\n')
     yield step('mailinfo', 'msg', 'patch', data=encoded)
+    yield step('mailinfo', '--quoted-cr=strip', 'msg', 'patch', data=encoded.replace(b'line\n', b'line=0D\n'))
+    yield step('mailinfo', 'msg', 'patch', data=(b'Content-Type: multipart/mixed; boundary="MiX"\n\n--MiX\n'
+                                               b'Content-Type: text/plain\n\nbody\n---\n+patch\n--MiX--\n'))
 
 
 def mailsplit(r):
@@ -678,6 +784,10 @@ def cherry(r):
     yield step('cherry', 'up')
     yield step('cherry', '-v', '--abbrev=9', 'up', 'topic')
     yield step('cherry', '-v', 'up', 'topic', 'topic~2')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--bare', '--no-local', '--filter=blob:none', '.', '../filtered')
+    r.setup('-C', '../filtered', 'remote', 'set-url', 'origin', '../repo')
+    yield step('-C', '../filtered', 'cherry', 'up', 'topic')
     yield step('cherry', 'HEAD', 'HEAD')
 
 
@@ -702,6 +812,10 @@ def trailers(r):
                  ('--where', 'before', '--trailer', 'Key=first'),
                  ('--where=start', '--trailer', 'Acked-by: A', '--where=end', '--trailer', 'Update=ok')]:
         yield step('interpret-trailers', *opts, data=msg)
+    yield step('-c', 'trailer.key.where=before', '-c', 'trailer.key.ifexists=replace',
+               'interpret-trailers', '--trailer', 'Key=new', data=b'Subject\n\nKey: old\n\nConflicts:\n\tf\n')
+    yield step('-c', 'trailer.fix.ifexists=doNothing', 'interpret-trailers', '--trailer', 'fix=two',
+               data=b'Subject\n\nFixes: one\n')
     yield step('interpret-trailers', '--trailer', 'Reviewed-by=R', data=b'Subject')
     yield step('interpret-trailers', '--parse', data=b'Subject\n\nnot: trailer\nplain\n')
     yield step('-c', 'trailer.r.key=Reviewed-by: ', 'interpret-trailers', '--trailer', 'r=R', data=b'Subject\n')
@@ -790,6 +904,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.clipped-log': clipped_log,
          'patches.mail-details': mail_details,
          'patches.mail-outputs': mail_outputs,
+         'patches.am-messages': am_messages,
+         'patches.am-resume': am_resume,
+         'patches.am-abort': am_abort,
+         'patches.apply-ancestor': apply_ancestor,
          'patches.apply-operands': apply_operands,
          'patches.inline-colour': inline_colour,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,

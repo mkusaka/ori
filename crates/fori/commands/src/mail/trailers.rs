@@ -72,6 +72,7 @@ struct Options<'a> {
     separators: &'a [u8],
     comment: &'a [u8],
     aliases: Vec<(&'a [u8], &'a [u8])>,
+    rules: Vec<(&'a [u8], &'a [u8], &'a [u8])>,
     add: Vec<(&'a [u8], Policy)>,
 }
 
@@ -84,6 +85,7 @@ fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
         separators: b":",
         comment: b"#",
         aliases: Vec::new(),
+        rules: Vec::new(),
         add: Vec::new(),
     };
     let mut default = Policy::default();
@@ -102,10 +104,14 @@ fn configured(config: &Config) -> Result<(Options<'_>, Policy)> {
             b"separators" if !value.is_empty() => o.separators = value,
             b"where" | b"ifexists" | b"ifmissing" => default.set(key, value)?,
             _ => {
-                if let Some(alias) = key.strip_suffix(b".key") {
-                    o.aliases.push((alias, value));
-                } else {
+                let Some(dot) = key.iter().rposition(|&b| b == b'.') else {
                     return Err(Error::unsupported("trailer configuration"));
+                };
+                let (alias, suffix) = key.split_at(dot);
+                match suffix {
+                    b".key" => o.aliases.push((alias, value)),
+                    b".where" | b".ifexists" | b".ifmissing" => o.rules.push((alias, &suffix[1..], value)),
+                    _ => return Err(Error::unsupported("trailer configuration")),
                 }
             }
         }
@@ -123,13 +129,15 @@ pub(crate) fn check_commit(config: &Config) -> Result<()> {
 pub(crate) fn commit(config: &Config, args: &[Vec<u8>], message: &mut Vec<u8>) -> Result<()> {
     let (mut opts, default) = configured(config)?;
     opts.no_divider = true;
-    opts.add.extend(args.iter().map(|arg| (arg.as_slice(), default)));
+    for arg in args {
+        opts.add.push((arg, opts.policy(arg, default)?));
+    }
     process(&opts, std::mem::take(message), message)
 }
 
 pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     let (mut o, default) = configured(config)?;
-    let mut policy = default;
+    let mut overrides = [None; 3];
     let mut only_input = false;
     let mut files = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes());
@@ -150,18 +158,31 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
             b"--unfold" => o.unfold = true,
             b"--no-divider" => o.no_divider = true,
             b"--no-trailer" => o.add.clear(),
-            b"--no-where" => policy.place = default.place,
-            b"--no-if-exists" => policy.existing = default.existing,
-            b"--no-if-missing" => policy.skip_missing = default.skip_missing,
+            b"--no-where" => overrides[0] = None,
+            b"--no-if-exists" => overrides[1] = None,
+            b"--no-if-missing" => overrides[2] = None,
             b"--in-place" => return Err(Error::unsupported("in-place trailer editing")),
             _ if arg.starts_with(b"--") => {
                 let mut fields = arg.strip_prefix(b"--").unwrap_or_default().splitn(2, |&b| b == b'=');
                 let key = fields.next().unwrap_or_default();
                 let Some(value) = fields.next().or_else(|| args.next()) else { return Ok(ExitStatus::Usage) };
                 if key == b"trailer" {
+                    let mut policy = o.policy(value, default)?;
+                    for (key, value) in overrides.into_iter().flatten() {
+                        policy.set(key, value)?;
+                    }
                     o.add.push((value, policy));
-                } else if policy.set(key, value).is_err() {
-                    return Ok(ExitStatus::Usage);
+                } else {
+                    let slot = match key {
+                        b"where" => 0,
+                        b"if-exists" => 1,
+                        b"if-missing" => 2,
+                        _ => return Ok(ExitStatus::Usage),
+                    };
+                    if Policy::default().set(key, value).is_err() {
+                        return Ok(ExitStatus::Usage);
+                    }
+                    overrides[slot] = Some((key, value));
                 }
             }
             [b'-', ..] => return Ok(ExitStatus::Usage),
@@ -190,6 +211,15 @@ struct Field<'a> {
     value: &'a [u8],
 }
 impl<'a> Options<'a> {
+    fn policy(&self, arg: &'a [u8], mut policy: Policy) -> Result<Policy> {
+        let name = self.field(arg, true).map_or_else(|| self.canonical(arg.trim_ascii()), |field| field.key);
+        for &(alias, key, value) in &self.rules {
+            if self.canonical(alias).eq_ignore_ascii_case(name) {
+                policy.set(key, value)?;
+            }
+        }
+        Ok(policy)
+    }
     fn field(&self, line: &'a [u8], arg: bool) -> Option<Field<'a>> {
         let mut spaces = false;
         for (pos, &b) in line.iter().enumerate() {
@@ -230,6 +260,7 @@ fn bounds(o: &Options<'_>, data: &[u8]) -> (usize, usize) {
     let mut pos = 0;
     let mut end = 0;
     let mut paragraph = 0;
+    let mut conflicts = false;
     let mut start = 0;
     for line in data.split_inclusive(|&c| c == b'\n') {
         if !o.no_divider && line.strip_prefix(b"---").and_then(|s| s.first()).is_some_and(u8::is_ascii_whitespace) {
@@ -247,7 +278,10 @@ fn bounds(o: &Options<'_>, data: &[u8]) -> (usize, usize) {
         }
         if line.trim_ascii().is_empty() {
             paragraph = pos;
+        } else if line == b"Conflicts:\n" || conflicts && line.starts_with(b"\t") {
+            conflicts = true;
         } else {
+            conflicts = false;
             start = paragraph;
             end = pos;
         }
@@ -346,7 +380,13 @@ fn process(o: &Options<'_>, mut data: Vec<u8>, out: &mut dyn Write) -> Result<()
 
 fn insert<'a>(fields: &mut Vec<Field<'a>>, arg: Field<'a>, policy: Policy) {
     let forward = matches!(policy.place, Place::Start | Place::Before);
-    let same = |f: &Field<'_>| f.key.eq_ignore_ascii_case(arg.key);
+    // Trailer tokens match up to the shorter name, excluding trailing separators.
+    let token_len = |key: &[u8]| key.iter().rposition(u8::is_ascii_alphanumeric).map_or(0, |i| i + 1);
+    let len = token_len(arg.key);
+    let same = |f: &Field<'_>| {
+        let n = len.min(token_len(f.key));
+        !f.key.is_empty() && f.key[..n].eq_ignore_ascii_case(&arg.key[..n])
+    };
     let equal = |f: &Field<'_>| same(f) && f.value.eq_ignore_ascii_case(arg.value);
     let matched = if forward { fields.iter().position(same) } else { fields.iter().rposition(same) };
     let Some(index) = matched else {

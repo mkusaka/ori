@@ -6,7 +6,59 @@ use crate::{
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_odb::ObjectStore;
-use std::path::Path;
+use std::{io::Write, path::Path};
+
+pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: &Path, patches: &[Patch<'_>]) -> Result<()> {
+    use fori_index::{Edit, Entry, Index};
+    let store = ctx.objects::<H>()?;
+    let mut entries = std::collections::BTreeMap::new();
+    for patch in patches {
+        let Some(name) = patch.old.as_deref() else { continue };
+        let mode = patch.before.unwrap_or(0o100644);
+        let id = if patch.gitlink() {
+            patch.link_id::<H>(true)?
+        } else if let Some((prefix, _)) = patch.index {
+            let fori_odb::Prefix::One(id) = store.find_prefix(prefix)? else {
+                return Err(Error::invalid("unknown patch preimage"));
+            };
+            if store.header(&id)?.0 != ObjectKind::Blob {
+                return Err(Error::invalid("expected blob preimage"));
+            }
+            id
+        } else if patch.hunks.is_empty() && patch.binary.is_none() {
+            Snapshot::<H>::read(&ctx.repo.layout.index_file)?
+                .index
+                .cursor()
+                .get(name, 0)?
+                .ok_or_else(|| Error::invalid("missing mode change preimage"))?
+                .id
+        } else {
+            return Err(Error::invalid("missing patch preimage"));
+        };
+        if entries
+            .insert(
+                name,
+                Edit::Put(Entry {
+                    path: name,
+                    stage: 0,
+                    mode,
+                    id,
+                    stat: Default::default(),
+                    flags: Default::default(),
+                }),
+            )
+            .is_some()
+        {
+            return Err(Error::unsupported("duplicate ancestor path"));
+        }
+    }
+    let edits = entries.into_values().collect::<Vec<_>>();
+    let mut bytes = Vec::new();
+    Index::<H>::empty().splice(&edits, &Default::default())?.write(None, &mut bytes)?;
+    let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
+    lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
+    lock.commit()
+}
 
 #[derive(Default, PartialEq, Clone, Copy)]
 pub(super) enum Target {
@@ -130,12 +182,22 @@ pub(super) fn worktree(
     let mut written = Vec::new();
     // A file and its former children cannot coexist, regardless of patch order.
     for change in changes.iter().filter(|change| change.result.is_none()) {
-        if change.expected.is_some() {
+        if change.gitlink {
+            files::gitlink(root, &change.name, false, true)?;
+            files::prune_parents(root, &change.name, prefix)?;
+        } else if change.expected.is_some() {
             files::write(root, &change.name, change.expected, None)?;
             files::prune_parents(root, &change.name, prefix)?;
         }
     }
     for change in changes.iter().filter(|change| change.result.is_some()) {
+        if change.gitlink {
+            if change.expected.is_some() {
+                files::write(root, &change.name, change.expected, None)?;
+            }
+            files::gitlink(root, &change.name, true, true)?;
+            continue;
+        }
         let stat = files::write(
             root,
             &change.name,
@@ -342,6 +404,11 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         let action = if let Some((data, mode)) = &change.result {
+            if change.gitlink {
+                let id = Id::<H>::from_hex(data).ok_or_else(|| Error::corrupt("invalid gitlink result"))?;
+                updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
+                continue;
+            }
             if let Some(sides) = &change.sides {
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
                 blobs.push((incoming, sides.incoming.as_slice()));

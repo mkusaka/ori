@@ -769,6 +769,7 @@ fn compare<H: HashKind>(
     };
     if opts.harder
         && opts.detection == Detection::Copies
+        && command != Command::Files
         && (blobs.is_some() || policy.is_some() || !opts.recursive || opts.cached && opts.reverse)
     {
         return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
@@ -856,12 +857,7 @@ fn compare<H: HashKind>(
                 links.check_index(&index.index)?;
             }
             let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
-            staged(&stage::Store(&store), before, &index.index, intent, |c| {
-                if opts.deletions_only && stage::letter(c) != b'D' {
-                    return Ok(());
-                }
-                output.push(c)
-            })?;
+            staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
         }
     } else if let Some(levels) = opts.tree_levels {
         fori_diff::tree_to_tree_bounded(
@@ -878,6 +874,14 @@ fn compare<H: HashKind>(
             .map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
+    }
+    // A tracked-only comparison needs unchanged copy sources only if it found an addition.
+    if command == Command::Files
+        && opts.harder
+        && opts.detection == Detection::Copies
+        && output.queue.pairs.iter().any(|pair| pair.status == b'A')
+    {
+        return Err(Error::unsupported("worktree copy sources for additions"));
     }
     output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts).map_err(after_fetch)?;
     output.flush().map_err(after_fetch)?;

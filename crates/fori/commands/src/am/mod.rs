@@ -23,27 +23,149 @@ enum Action {
     #[default]
     Start,
     Continue,
+    AllowEmpty,
+    Retry,
     Skip,
     Abort,
     Quit,
     Show(bool),
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options<'a> {
     action: Action,
     quiet: bool,
     no_verify: bool,
     three: Option<bool>,
     files: Vec<&'a OsString>,
+    mail: mail::Options,
+    format: &'a [u8],
+    keep_cr: bool,
+    signoff: bool,
+    explicit_sign: bool,
+    explicit_scissors: bool,
+    explicit_quoted: bool,
+    apply: Vec<OsString>,
+    ignore_date: bool,
+    committer_date: bool,
+    empty: &'a [u8],
+}
+fn apply_arg(arg: &[u8]) -> bool {
+    matches!(
+        arg,
+        b"--reject"
+            | b"--no-reject"
+            | b"--ignore-space-change"
+            | b"--ignore-whitespace"
+            | b"--no-ignore-space-change"
+            | b"--no-ignore-whitespace"
+            | [b'-', b'C' | b'p', _, ..]
+    ) || [b"--whitespace=".as_slice(), b"--directory=", b"--include=", b"--exclude="].iter().any(|s| arg.starts_with(s))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut opts = Options::default();
+    ctx.root()?;
+    if let [arg] = args
+        && matches!(arg.as_bytes(), b"--quit" | b"--abort")
+        && sequence::Apply::remove_stray(ctx, arg == "--quit")?
+    {
+        return Ok(ExitStatus::Success);
+    }
+    let config = &ctx.repo.config;
+    let mut opts = Options {
+        mail: mail::Options::configured(config)?,
+        keep_cr: config.boolean("am.keepcr", false)?,
+        ..Options::default()
+    };
+    opts.mail.message_id = config.boolean("am.messageid", false)?;
+    let current = State::find(ctx, &mut opts)?;
+    let saved = opts.clone();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let action = match arg.as_bytes() {
             b"--continue" | b"--resolved" | b"-r" => Action::Continue,
             b"--skip" => Action::Skip,
-            b"--empty=stop" => continue,
+            b"--retry" => Action::Retry,
+            b"--allow-empty" => Action::AllowEmpty,
+            b"--utf8" | b"-u" | b"--no-utf8" => {
+                opts.mail.no_convert = arg == "--no-utf8";
+                continue;
+            }
+            s if apply_arg(s) => {
+                opts.apply.push(arg.clone());
+                continue;
+            }
+            b"-C" | b"-p" | b"--directory" | b"--whitespace" | b"--include" | b"--exclude" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                let mut key = arg.clone();
+                if arg.as_bytes().starts_with(b"--") {
+                    key.push("=");
+                }
+                key.push(value);
+                opts.apply.push(key);
+                continue;
+            }
+            s if s == b"--empty" || s.starts_with(b"--empty=") => {
+                let Some(value) =
+                    arg.as_bytes().strip_prefix(b"--empty=").or_else(|| args.next().map(|s| s.as_bytes()))
+                else {
+                    return Ok(ExitStatus::Usage);
+                };
+                if !matches!(value, b"stop" | b"drop" | b"keep") {
+                    eprintln!("error: invalid value for '--empty': '{}'", String::from_utf8_lossy(value));
+                    return Ok(ExitStatus::Usage);
+                }
+                opts.empty = value;
+                continue;
+            }
+            s if s.starts_with(b"--patch-format=") || s == b"--patch-format" => {
+                let Some(value) = s.strip_prefix(b"--patch-format=").or_else(|| args.next().map(|s| s.as_bytes()))
+                else {
+                    return Ok(ExitStatus::Usage);
+                };
+                if !matches!(value, b"mbox" | b"mboxrd" | b"stgit" | b"hg") {
+                    return Err(Error::unsupported("am patch format"));
+                }
+                opts.format = value;
+                continue;
+            }
+            s if s == b"--quoted-cr" || s.starts_with(b"--quoted-cr=") => {
+                let Some(value) = s.strip_prefix(b"--quoted-cr=").or_else(|| args.next().map(|s| s.as_bytes())) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.explicit_quoted = true;
+                opts.mail.quoted_cr = mail::QuotedCr::parse(value)?;
+                continue;
+            }
+            b"--keep-cr" | b"--no-keep-cr" => {
+                opts.keep_cr = arg == "--keep-cr";
+                continue;
+            }
+            b"-c" | b"--scissors" | b"--no-scissors" => {
+                opts.explicit_scissors = true;
+                opts.mail.scissors = arg != "--no-scissors";
+                continue;
+            }
+            b"-k" | b"--keep" | b"--keep-non-patch" | b"--no-keep" | b"--no-keep-non-patch" => {
+                opts.mail.keep = matches!(arg.as_bytes(), b"-k" | b"--keep");
+                opts.mail.brackets = arg == "--keep-non-patch";
+                continue;
+            }
+            b"-m" | b"--message-id" | b"--no-message-id" => {
+                opts.mail.message_id = arg != "--no-message-id";
+                continue;
+            }
+            b"-s" | b"--signoff" | b"--no-signoff" => {
+                opts.explicit_sign = true;
+                opts.signoff = arg != "--no-signoff";
+                continue;
+            }
+            b"--ignore-date" => {
+                opts.ignore_date = true;
+                continue;
+            }
+            b"--committer-date-is-author-date" => {
+                opts.committer_date = true;
+                continue;
+            }
             b"--abort" => Action::Abort,
             b"--quit" => Action::Quit,
             b"--show-current-patch" | b"--show-current-patch=raw" => Action::Show(false),
@@ -56,8 +178,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.no_verify = arg == "--no-verify";
                 continue;
             }
-            b"--quiet" | b"-q" => {
-                opts.quiet = true;
+            b"--quiet" | b"-q" | b"--no-quiet" => {
+                opts.quiet = arg != "--no-quiet";
                 continue;
             }
             b"--" => {
@@ -78,16 +200,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.action != Action::Start && !opts.files.is_empty() {
         return Ok(ExitStatus::Usage);
     }
+    crate::apply::validate_mail_options(ctx, &opts.apply)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, opts),
-        Format::Sha256 => execute::<Sha256>(ctx, opts),
+        Format::Sha1 => execute::<Sha1>(ctx, opts, current, saved),
+        Format::Sha256 => execute::<Sha256>(ctx, opts, current, saved),
     }
 }
 // Raw mail, decoded fields and patches coexist until the session is staged.
 const MAIL_BYTES: usize = 64 << 20;
 const MAX_LETTERS: usize = 65_536;
 
-fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Option<Vec<Letter>>> {
+fn input(ctx: &Context<'_>, opts: &Options<'_>) -> Result<Option<Vec<Vec<u8>>>> {
+    let files = opts.files.as_slice();
     let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
     let mut letters = Vec::new();
     let mut append = |raw| -> Result<()> {
@@ -95,7 +219,7 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Option<Vec<Letter>>> 
             return Err(Error::invalid("too many am letters"));
         }
         letters.try_reserve(1).map_err(|_| Error::invalid("am series allocation"))?;
-        letters.push(Letter::parse(raw)?);
+        letters.push(raw);
         Ok(())
     };
     let stdin = OsString::from("-");
@@ -110,16 +234,9 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Option<Vec<Letter>>> 
             if path.is_dir() {
                 for entry in mail::maildir_paths(&path)? {
                     let bytes = budget.file(&entry)?;
-                    let mut raw = Vec::with_capacity(bytes.len());
-                    for line in bytes.split_inclusive(|&b| b == b'\n') {
-                        if let Some(body) = line.strip_suffix(b"\r\n") {
-                            raw.extend_from_slice(body);
-                            raw.push(b'\n');
-                        } else {
-                            raw.extend_from_slice(line);
-                        }
+                    for raw in mail::messages(&bytes, opts.keep_cr, opts.format == b"mboxrd", true) {
+                        append(raw)?;
                     }
-                    append(raw)?;
                 }
                 continue;
             }
@@ -131,18 +248,25 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Option<Vec<Letter>>> 
                 return Err(Error::invalid(format!("empty mbox: '{}'", file.to_string_lossy())));
             }
         }
-        for message in mail::messages(&data) {
-            append(message)?;
+        if let Some(converted) = letter::convert(&data, opts.format)? {
+            append(converted)?;
+        } else {
+            for message in mail::messages(&data, opts.keep_cr, opts.format == b"mboxrd", false) {
+                append(message)?;
+            }
         }
     }
     Ok(Some(letters))
 }
 fn config(ctx: &Context<'_>) -> Result<()> {
     let cfg = &ctx.repo.config;
-    if cfg
-        .entries()
-        .any(|(_, key, _)| key.starts_with(b"am.") && key != b"am.threeway" || key.starts_with(b"mailinfo."))
-        || cfg.boolean("commit.gpgsign", false)?
+    if cfg.entries().any(|(_, key, _)| {
+        (key.starts_with(b"am.") || key.starts_with(b"mailinfo."))
+            && !matches!(
+                key,
+                b"am.threeway" | b"am.messageid" | b"am.keepcr" | b"mailinfo.scissors" | b"mailinfo.quotedcr"
+            )
+    }) || cfg.boolean("commit.gpgsign", false)?
         || cfg.get("i18n.commitencoding").is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8"))
     {
         return Err(Error::unsupported("am configuration"));
@@ -156,22 +280,30 @@ fn config(ctx: &Context<'_>) -> Result<()> {
     ctx.repo.config.committer()?;
     Ok(())
 }
-fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
-    ctx.root()?;
+fn execute<'a, H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: Options<'a>,
+    current: Option<State>,
+    mut saved: Options<'a>,
+) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?.id;
-    if matches!(opts.action, Action::Abort | Action::Quit)
-        && sequence::Apply::remove_stray(ctx, opts.action == Action::Quit)?
-    {
-        return Ok(ExitStatus::Success);
-    }
-    let current = State::find(ctx, opts.action == Action::Abort)?;
-    let three =
-        current.as_ref().map(|s| s.three).or(opts.three).unwrap_or(ctx.repo.config.boolean("am.threeway", false)?);
+    let three = opts.three.unwrap_or(ctx.repo.config.boolean("am.threeway", false)?);
     let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
     let conflict_advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
-    let mut letters = Vec::new();
+    let mut raw_letters = Vec::new();
+    let staged = |snapshot: &Snapshot<H>| -> Result<Vec<Vec<u8>>> {
+        if let Some(id) = head {
+            let tree = revision::tree(&objects, id, &mut Vec::new())?;
+            return fori_diff::merge::staged_paths(&Store(&objects), tree, &snapshot.index);
+        }
+        if snapshot.index.slots().next().is_some() {
+            return Err(Error::unsupported("am on nonempty unborn index"));
+        }
+        Ok(Vec::new())
+    };
+    let mut dirty = Vec::new();
     if let Some(state) = &current {
         match opts.action {
             Action::Start => return Err(Error::invalid("previous am session still in progress")),
@@ -204,21 +336,29 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                 current.ok_or_else(|| Error::invalid("am state"))?.finish()?;
                 return Ok(ExitStatus::Success);
             }
-            Action::Continue | Action::Skip => config(ctx)?,
+            Action::Continue | Action::AllowEmpty | Action::Skip | Action::Retry => config(ctx)?,
         }
         if !state.safe(head)? {
             return Err(Error::unsupported("am after moving HEAD"));
         }
-        Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if opts.action != Action::Skip && snapshot.index.conflicts().next().is_some() {
+            ctx.line(b"You still have unmerged paths in your index.\nYou should 'git add' each file with resolved conflicts to mark them as such.")?;
+            return Ok(ExitStatus::Fatal);
+        }
+        if opts.action == Action::Retry && !staged(&snapshot)?.is_empty() {
+            return Err(Error::invalid("Dirty index: cannot retry patches"));
+        }
+        // Git reloads persisted options after the current letter. Date and
+        // empty policies are invocation-only, including a resume invocation.
+        saved.committer_date = opts.committer_date;
+        saved.ignore_date = opts.ignore_date;
+        saved.empty = opts.empty;
         let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
         for n in state.next..=state.last {
             let raw = state.raw(n)?;
             budget.charge(raw.len())?;
-            let mut letter = Letter::parse(raw)?;
-            if n == state.next && opts.action == Action::Continue {
-                state.resume(&mut letter)?;
-            }
-            letters.push(letter);
+            raw_letters.push(raw);
         }
     } else {
         if opts.action != Action::Start {
@@ -227,35 +367,71 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         // Refuse known hook, configuration and index limitations before
         // consuming a piped mbox. Resumes may have staged resolutions.
         config(ctx)?;
-        let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        if let Some(id) = head {
-            let tree = revision::tree(&objects, id, &mut Vec::new())?;
-            if !fori_diff::merge::staged_paths(&Store(&objects), tree, &index.index)?.is_empty() {
-                return Err(Error::unsupported("am with staged changes"));
-            }
-        } else if index.index.slots().next().is_some() {
-            return Err(Error::unsupported("am on nonempty unborn index"));
-        }
-        let Some(input) = input(ctx, &opts.files)? else {
+        dirty = staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?;
+        let Some(input) = input(ctx, &opts)? else {
             eprintln!("Patch format detection failed.");
             return Ok(ExitStatus::Fatal);
         };
-        letters = input;
+        raw_letters = input;
+    }
+    // Validate every supported operation before publication, but report invalid
+    // mail only when its turn arrives, with the raw series available for abort.
+    let mut letters = Vec::new();
+    let mut invalid = None;
+    let series = if current.is_some() { &saved } else { &opts };
+    for (n, raw) in raw_letters.iter().enumerate() {
+        if n == 0 && opts.action == Action::Skip {
+            continue;
+        }
+        let mut letter = match Letter::parse(raw, series, &ctx.repo.config) {
+            Ok(letter) => letter,
+            Err(e) if matches!(e.reason(), Reason::Invalid(_)) => {
+                invalid = Some(e);
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        if n == 0
+            && let Some(state) = &current
+        {
+            state.resume(&mut letter)?;
+            if letter.message.contains(&0) {
+                return Err(Error::invalid("a NUL byte in commit log message not allowed"));
+            }
+            if opts.explicit_sign && opts.signoff {
+                letter.signoff(&ctx.repo.config)?;
+            }
+        }
+        letters.push(letter);
     }
     let mut steps = Vec::new();
     for (n, letter) in letters.iter().enumerate() {
-        let patch = if n == 0 && current.is_some() {
+        let retry = n == 0 && opts.action == Action::Retry;
+        let patch = if n == 0 && matches!(opts.action, Action::Continue | Action::AllowEmpty) {
             Step::Resume
         } else if letter.author.starts_with(b"Mail System Internal Data <") {
             Step::FolderMetadata
         } else if letter.info.patch.is_empty() {
-            Step::Empty
+            match opts.empty {
+                b"drop" => Step::DropEmpty,
+                b"keep" => Step::KeepEmpty,
+                _ => Step::Empty,
+            }
         } else {
-            Step::Patch(Box::new(MailPatch::for_am::<H>(ctx, &letter.info.patch, three)?))
+            let options = if retry { &opts } else { series };
+            Step::Patch(Box::new(MailPatch::for_am::<H>(
+                ctx,
+                &letter.info.patch,
+                options.three.unwrap_or(three),
+                &options.apply,
+                opts.action == Action::Skip,
+                n == 0 && opts.action != Action::Skip,
+            )?))
         };
         steps.push((letter, patch));
     }
-    let record_resolution = opts.action == Action::Continue && crate::rerere::enabled(ctx)?;
+    let record_resolution =
+        matches!(opts.action, Action::Continue | Action::AllowEmpty) && crate::rerere::enabled(ctx)?;
     let _guard = State::lock(ctx, current.as_ref())?;
     if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
         return Err(Error::invalid("HEAD changed while preparing am"));
@@ -266,8 +442,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let state = if let Some(state) = current {
         state
     } else {
-        let state = State::begin(ctx, head, &letters, opts.quiet, three)?;
+        let state = State::begin(ctx, head, &raw_letters, &opts, three)?;
         sequence::operation_head(ctx, refs.as_ref(), b"ORIG_HEAD", head)?;
+        if !dirty.is_empty() {
+            sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
+            return Err(Error::invalid(format!(
+                "Dirty index: cannot apply patches (dirty: {})",
+                String::from_utf8_lossy(&dirty.join(&b' '))
+            )));
+        }
         state
     };
     let session = Session {
@@ -279,7 +462,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         conflict_advice,
         verify: !opts.no_verify,
     };
-    session.play(ctx, steps, opts.action).map_err(|e| match e.reason() {
+    session.play(ctx, steps, &opts, invalid).map_err(|e| match e.reason() {
         Reason::Unsupported(_) => Error::invalid("repository changed during am"),
         _ => e,
     })
@@ -304,6 +487,8 @@ fn restore<H: HashKind>(
 enum Step<'a> {
     Resume,
     FolderMetadata,
+    DropEmpty,
+    KeepEmpty,
     Empty,
     Patch(Box<MailPatch<'a>>),
 }
@@ -334,24 +519,43 @@ impl<H: HashKind> Session<'_, H> {
             }
         }
     }
-    fn play(mut self, ctx: &mut Context<'_>, steps: Vec<(&Letter, Step<'_>)>, action: Action) -> Result<ExitStatus> {
-        for (letter, patch) in steps {
+    fn play(
+        mut self,
+        ctx: &mut Context<'_>,
+        steps: Vec<(&Letter, Step<'_>)>,
+        opts: &Options<'_>,
+        invalid: Option<Error>,
+    ) -> Result<ExitStatus> {
+        if opts.action == Action::Skip {
+            restore(ctx, self.objects, self.refs, self.head)?;
+            self.state.advance(ctx, self.head)?;
+        }
+        for (i, (letter, patch)) in steps.into_iter().enumerate() {
+            let quiet = if i == 0 && opts.action != Action::Skip { opts.quiet } else { self.state.quiet };
             let mut message = std::borrow::Cow::Borrowed(letter.message.as_slice());
+            let keep_empty = matches!(patch, Step::KeepEmpty)
+                || matches!(patch, Step::Resume) && opts.action == Action::AllowEmpty && letter.info.patch.is_empty();
             let patch = match patch {
                 Step::FolderMetadata => {
                     self.state.advance(ctx, self.head)?;
                     continue;
+                }
+                Step::DropEmpty => {
+                    if !quiet {
+                        ctx.line(&[b"Skipping: ".as_slice(), letter.subject()].concat())?;
+                    }
+                    self.state.advance(ctx, self.head)?;
+                    continue;
+                }
+                Step::KeepEmpty => {
+                    self.state.prepare(ctx, letter)?;
+                    None
                 }
                 Step::Empty => {
                     self.state.prepare(ctx, letter)?;
                     ctx.line(b"Patch is empty.")?;
                     self.advise(ctx, true);
                     return Ok(ExitStatus::Fatal);
-                }
-                Step::Resume if action == Action::Skip => {
-                    restore(ctx, self.objects, self.refs, self.head)?;
-                    self.state.advance(ctx, self.head)?;
-                    continue;
                 }
                 Step::Resume => None,
                 Step::Patch(patch) => Some(patch),
@@ -368,7 +572,7 @@ impl<H: HashKind> Session<'_, H> {
                     }
                 }
                 let subject = message.split(|&b| b == b'\n').next().unwrap_or_default();
-                if !self.state.quiet {
+                if !quiet {
                     ctx.line(&[b"Applying: ".as_slice(), subject].concat())?;
                 }
                 let status = match patch.apply_mail::<H>(ctx, subject)? {
@@ -415,7 +619,7 @@ impl<H: HashKind> Session<'_, H> {
                             let tree = revision::tree(self.objects, id, &mut Vec::new())?;
                             if fori_diff::merge::staged_paths(&Store(self.objects), tree, &snapshot.index)?.is_empty() {
                                 sequence::auto_merge(ctx, self.objects, tree, None)?;
-                                if !self.state.quiet {
+                                if !quiet {
                                     ctx.line(b"No changes -- Patch already applied.")?;
                                 }
                                 self.state.advance(ctx, self.head)?;
@@ -431,20 +635,38 @@ impl<H: HashKind> Session<'_, H> {
                     self.advise(ctx, false);
                     return Ok(ExitStatus::Fatal);
                 }
-            } else if !self.state.quiet {
-                ctx.line(&[b"Applying: ".as_slice(), letter.subject()].concat())?;
+            } else if !quiet {
+                let label: &[u8] = if opts.action != Action::AllowEmpty && letter.info.patch.is_empty() {
+                    b"Creating an empty commit: "
+                } else {
+                    b"Applying: "
+                };
+                ctx.line(&[label, letter.subject()].concat())?;
+            }
+            if message.contains(&0) {
+                return Err(Error::invalid("a NUL byte in commit log message not allowed"));
             }
             if self.verify && ctx.hook(Hook::PreApplyPatch)? == Outcome::Veto {
                 return Ok(ExitStatus::Failure);
             }
-            self.record(ctx, letter, &message)?;
+            self.record(ctx, letter, &message, keep_empty, opts.action == Action::AllowEmpty && i == 0)?;
             ctx.hook(Hook::PostApplyPatch)?;
             self.state.advance(ctx, self.head)?;
+        }
+        if let Some(error) = invalid {
+            return Err(error);
         }
         self.state.finish()?;
         Ok(ExitStatus::Success)
     }
-    fn record(&mut self, ctx: &Context<'_>, letter: &Letter, body: &[u8]) -> Result<()> {
+    fn record(
+        &mut self,
+        ctx: &mut Context<'_>,
+        letter: &Letter,
+        body: &[u8],
+        keep_empty: bool,
+        allow_empty: bool,
+    ) -> Result<()> {
         let locked = LockedIndex::<H>::take(ctx)?;
         if locked.base().index.conflicts().next().is_some() {
             return Err(Error::invalid("unmerged paths"));
@@ -456,9 +678,19 @@ impl<H: HashKind> Session<'_, H> {
         if let Some(head) = self.head
             && revision::tree(self.objects, head, &mut Vec::new())? == tree
         {
-            return Err(Error::invalid("No changes - did you forget to use 'git add'?"));
+            if !keep_empty {
+                return Err(Error::invalid("No changes - did you forget to use 'git add'?"));
+            }
+            if allow_empty {
+                ctx.line(b"No changes - recorded it as an empty commit.")?;
+            }
         }
-        let committer = ctx.repo.config.committer()?;
+        let mut committer = ctx.repo.config.committer()?;
+        if letter.committer_date {
+            let date = crate::pretty::Person::parse(&letter.author, b"").date;
+            committer.truncate(committer.len() - crate::pretty::Person::parse(&committer, b"").date.len());
+            committer.extend_from_slice(date);
+        }
         if body.contains(&0) {
             eprintln!("error: a NUL byte in commit log message not allowed.");
             return Err(Error::invalid("failed to write commit object"));

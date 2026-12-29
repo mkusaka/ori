@@ -600,7 +600,7 @@ fn series<H: HashKind>(
             let mut subject = Vec::new();
             for (n, line) in title.split(|&c| c == b'\n').enumerate() {
                 if n != 0 {
-                    subject.push(b' ');
+                    subject.push(if opts.keep { b'\n' } else { b' ' });
                 }
                 let line = line.trim_ascii_end();
                 if subject.len().saturating_add(line.len()) > 65_536 {

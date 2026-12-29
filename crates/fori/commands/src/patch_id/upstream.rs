@@ -54,6 +54,48 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         Ok(result)
     }
 
+    // Only a matching header can force cherry to read the corresponding blobs.
+    pub(crate) fn cherry_blobs(
+        &mut self,
+        store: &ObjectStore<H>,
+        history: &mut History<'_, H>,
+        head: Id<H>,
+        excluded: &[Id<H>],
+        verbose: bool,
+    ) -> Result<Vec<Id<H>>> {
+        let mut opts = Options::default();
+        opts.parents.max = Some(1);
+        let mut walk = history.excluding(&[head], excluded, opts)?;
+        let mut page = Page::default();
+        let mut raw = Vec::new();
+        let mut trees = std::collections::BTreeSet::new();
+        while walk.read_page(Need::Bodies, 256, &mut page)? {
+            for (_, bytes) in page.bodies() {
+                let commit = Commit::<H>::parse(bytes)?;
+                if verbose && commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
+                    return Err(fori_core::Error::unsupported("cherry encoding"));
+                }
+                let base = commit.parents().next().map(|p| revision::tree(store, p, &mut raw)).transpose()?;
+                let header = self.fingerprints.compute(store, base, commit.tree, true)?;
+                if let Some(matches) = self.entries.get(&header) {
+                    trees.insert((base, commit.tree));
+                    trees.extend(matches.iter().map(|c| (c.base, c.tree)));
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for (base, tree) in trees {
+            fori_diff::tree_to_tree(&crate::stage::Store(store), base, Some(tree), |change| {
+                for item in change.before.into_iter().chain(change.after) {
+                    if item.mode != 0o160000 {
+                        ids.push(item.id);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(ids)
+    }
     pub(crate) fn contains(&mut self, store: &ObjectStore<H>, base: Option<Id<H>>, tree: Id<H>) -> Result<bool> {
         if self.entries.is_empty() {
             return Ok(false);
