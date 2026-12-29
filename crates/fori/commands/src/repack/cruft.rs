@@ -170,7 +170,7 @@ fn split_output_ages_follow_index_rows() -> Result<()> {
     for age in [10u32, 30, 20] {
         data.extend_from_slice(&age.to_be_bytes());
     }
-    let table = Cruft::<Sha1> { ids: Vec::new(), data, advanced: false };
+    let table = Cruft::<Sha1> { ids: Vec::new(), data };
     assert_eq!(&table.part(0, 1)?.data[12..], &10u32.to_be_bytes());
     assert_eq!(&table.part(1, 2)?.data[12..], &[0, 0, 0, 30, 0, 0, 0, 20]);
     assert!(table.part(2, 2).is_err());
@@ -209,7 +209,7 @@ impl<H: HashKind> Cruft<H> {
         let mut data = header::<H>().to_vec();
         let rows = self.data.get(12..).ok_or_else(invalid)?.as_chunks::<4>().0;
         data.extend_from_slice(rows.get(start..).and_then(|r| r.get(..count)).ok_or_else(invalid)?.as_flattened());
-        Ok(Self { ids: Vec::new(), data, advanced: self.advanced })
+        Ok(Self { ids: Vec::new(), data })
     }
 
     pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
