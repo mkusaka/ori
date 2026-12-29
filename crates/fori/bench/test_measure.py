@@ -381,6 +381,16 @@ class Measurement(unittest.TestCase):
         ]
         self.assertEqual(startup.config_opens(lines), 3)
 
+    def test_entry_pages(self):
+        import entry
+        lines = [b'I 1000,4', b'I 4100,4', b' L 5fff,2', b'I 4200,4', b'I 6300,4', b'I 7100,4']
+        row = entry.inventory(io.BytesIO(b'\n'.join(lines)), [(0, 0x4000)], [0x100, 0x200, 0x2300], 4096)
+        self.assertEqual(row, dict(instructions=[0], data=[1, 2], page_size=4096))
+        with self.assertRaises(RuntimeError):
+            entry.inventory(io.BytesIO(b'\n'.join(lines[:4])), [(0, 0x4000)], [0x100, 0x200, 0x2300], 4096)
+        script = entry.DEBUG.format(handler='cmd_tag', args=['rdi', 'rsi', 'rdx'])
+        compile(script.split('python\n')[1].split('\nend\n')[0], 'debugger', 'exec')
+
     def test_guest_pages(self):
         import cold
 

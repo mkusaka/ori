@@ -355,7 +355,7 @@ impl<H: HashKind> ObjectStore<H> {
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
         for idx in catalog.iter() {
-            for i in idx.lower_bound(&start)?..idx.count {
+            for i in idx.lower_bound(&start)?.0..idx.count {
                 let id = idx.id(i)?;
                 if !id.hex().as_str().as_bytes().starts_with(&lower) {
                     break;

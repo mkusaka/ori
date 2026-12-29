@@ -472,6 +472,11 @@ jobs:
           fi
           python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
           if [[ -f startup/variant-flags.txt ]]; then test -n "${VARIANT:-}"; fi
+      - if: startsWith(github.ref_name, 'fori-ci/profile-start-entry-') && runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y gdb valgrind
+          python3 crates/fori/bench/entry.py crates/fori/target/release/fori
       - if: startsWith(github.ref_name, 'fori-ci/profile-start-order-pages-')
         run: python3 crates/fori/bench/cold.py crates/fori/target/release/fori "$VARIANT"
       - if: startsWith(github.ref_name, 'fori-ci/profile-start-history-')

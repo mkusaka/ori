@@ -26,6 +26,12 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
         assert_eq!(&bytes, expected);
     }
     assert!(fs::read_dir(&root)?.all(|e| e.is_ok_and(|e| e.file_name().len() == 2)));
+    // A fresh mtime does not protect a loose hit from an immediate prune.
+    let mut retry = store.transaction();
+    assert_eq!(retry.write_blobs(&input)?, ids);
+    assert!(retry.pending.is_empty());
+    fs::remove_file(loose_path(&root, &ids[1]))?;
+    assert!(retry.commit().is_err());
     fs::remove_dir_all(root)?;
     Ok(())
 }

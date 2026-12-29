@@ -153,8 +153,8 @@ impl<H: HashKind> Index<H> {
         self.bytes.copy(self.first + i * self.stride, id.as_mut())?;
         Id::from_bytes(id.as_ref()).ok_or_else(invalid)
     }
-    pub(super) fn lower_bound(&self, id: &Id<H>) -> Result<usize> {
-        Ok(self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?.0)
+    pub(super) fn lower_bound(&self, id: &Id<H>) -> Result<(usize, bool)> {
+        self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)
     }
     /// A positive answer refers to the snapshot from `verify_contents`.
     /// A caller using it for a traversal must check the pack and index
@@ -162,7 +162,7 @@ impl<H: HashKind> Index<H> {
     /// No filesystem access is required for each object in the walk.
     pub fn verified_blob(&self, id: &Id<H>) -> Result<bool> {
         let Some((_, blobs)) = self.verified.get() else { return Ok(false) };
-        let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        let (row, found) = self.lower_bound(id)?;
         Ok(found && blobs.get(row / 64).is_some_and(|bits| bits & (1 << (row % 64)) != 0))
     }
     /// Repack only: the caller guards both identities around the walk.
@@ -180,14 +180,14 @@ impl<H: HashKind> Index<H> {
         let Some(source) = self.repack.get() else {
             return Ok(self.verified_blob(id)?.then_some(ObjectKind::Blob));
         };
-        let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        let (row, found) = self.lower_bound(id)?;
         Ok(if found { Some(*source.kinds.get(row).ok_or_else(invalid)?) } else { None })
     }
     pub fn repack_blob(&self, id: &Id<H>) -> Result<bool> {
         Ok(self.repack_kind(id)? == Some(ObjectKind::Blob))
     }
     pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
-        let (i, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        let (i, found) = self.lower_bound(id)?;
         if found { self.offset(i).map(Some) } else { Ok(None) }
     }
     pub fn crc(&self, row: usize) -> Result<Option<u32>> {

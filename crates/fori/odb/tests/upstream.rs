@@ -117,6 +117,13 @@ fn display_pack_hint_falls_back_across_packs() -> Test {
     let store = ObjectStore::open(repo.objects(), &Default::default())?;
     let mut reader = store.reader();
     let mut buf = Vec::new();
+    // Small display pairs spend the page budget in request order, not pack order.
+    let mut page = fori_odb::Batch::new(6);
+    for (a, b) in [(0, 1), (1, 0)] {
+        let mut pair = reader.display_into(&[blobs[a].0, blobs[b].0], &mut page);
+        assert!(matches!(pair.next(), Some(Ok(fori_odb::Body::Bytes(ObjectKind::Blob, body))) if body == blobs[a].1));
+        assert!(matches!(pair.next(), Some(Ok(fori_odb::Body::Stream(id))) if id == blobs[b].0));
+    }
     for (id, data) in blobs.iter().chain(blobs.iter().rev()) {
         assert_eq!(reader.read_display(id, &mut buf)?, ObjectKind::Blob);
         assert_eq!(buf, *data);

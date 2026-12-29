@@ -141,7 +141,7 @@ impl<H: HashKind> ObjectStore<H> {
             loose.dedup();
             for (id, width) in group {
                 let i = loose.partition_point(|other| other < *id);
-                neighbors(id, width, i, loose.len(), |i| {
+                neighbors(id, width, (i, loose.get(i) == Some(*id)), loose.len(), |i| {
                     loose.get(i).copied().ok_or_else(|| Error::corrupt("loose position"))
                 })?;
                 for index in catalog.iter() {
@@ -157,7 +157,7 @@ impl<H: HashKind> ObjectStore<H> {
 fn neighbors<H: HashKind>(
     id: &Id<H>,
     width: &mut usize,
-    mut at: usize,
+    (mut at, matched): (usize, bool),
     count: usize,
     get: impl Fn(usize) -> Result<Id<H>>,
 ) -> Result<()> {
@@ -172,11 +172,27 @@ fn neighbors<H: HashKind>(
     if at > 0 {
         extend(get(at - 1)?);
     }
-    if at < count && get(at)? == *id {
+    if matched {
         at += 1;
     }
     if at < count {
         extend(get(at)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn abbreviations_read_only_the_neighbors() -> Result<()> {
+    let id = Id::<fori_core::Sha1>::null();
+    let mut next = [0; 20];
+    next[2] = 1;
+    for matched in [true, false] {
+        let mut width = 4;
+        neighbors(&id, &mut width, (0, matched), 2, |row| {
+            assert_eq!(row, usize::from(matched));
+            Ok(Id::from_bytes(&next).unwrap())
+        })?;
+        assert_eq!(width, 6);
     }
     Ok(())
 }

@@ -116,6 +116,7 @@ pub struct Transaction<'a, H: HashKind> {
     pending: std::collections::BTreeMap<Id<H>, PathBuf>,
     catalog: Option<std::sync::Arc<super::pack::Snapshot<H>>>,
     touched: Vec<PackUse<H>>,
+    reused_loose: Vec<Id<H>>,
     fanout: Option<[bool; 256]>,
     compressor: Option<Deflate>,
 }
@@ -184,8 +185,12 @@ impl<H: HashKind> Transaction<'_, H> {
             self.fanout = Some(self.store.fanout()?);
         }
         let first = id.as_bytes().first().ok_or_else(|| Error::invalid("empty object ID"))?;
-        Ok(self.fanout.as_ref().is_some_and(|dirs| dirs[usize::from(*first)])
-            && self.store.dirs().any(|root| touch_loose(&loose_path(root, id))))
+        let found = self.fanout.as_ref().is_some_and(|dirs| dirs[usize::from(*first)])
+            && self.store.dirs().any(|root| touch_loose(&loose_path(root, id)));
+        if found {
+            self.reused_loose.push(*id);
+        }
+        Ok(found)
     }
     pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
         self.write_unless(kind, data, None)
@@ -347,10 +352,18 @@ impl<H: HashKind> Transaction<'_, H> {
             } else {
                 self.store.publish_pending(id, source, &dest, true)?;
             }
-            // A collector can retire the destination while the private link
-            // is still live. Reuse the already synced file before releasing it.
+        }
+        // A peer can prune earlier names while we link later ones. Check the
+        // whole batch while its synced private files can still be relinked.
+        for (id, source) in &self.pending {
+            let dest = loose_path(&self.store.root, id);
             if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
                 self.store.publish_pending(id, source, &dest, true)?;
+            }
+        }
+        for id in &self.reused_loose {
+            if !self.store.freshen(id)? {
+                return Err(Reason::Missing(id.to_string()).into());
             }
         }
         Ok(())
@@ -364,6 +377,7 @@ impl<H: HashKind> ObjectStore<H> {
             pending: Default::default(),
             catalog: None,
             touched: Vec::new(),
+            reused_loose: Vec::new(),
             fanout: None,
             compressor: None,
         }

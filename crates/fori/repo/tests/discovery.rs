@@ -29,6 +29,13 @@ fn layouts() {
     if let Some(root) = env::var_os("FORI_LAYOUT_FIXTURE") {
         let root = fs::canonicalize(root).unwrap();
         let cwd = root.join("normal/sub");
+        // The empty global file and absent command parameters need no source slots.
+        let next = |mut config: fori_repo::Config| {
+            config.source(fori_repo::Source { scope: fori_repo::Scope::Command, file: None })
+        };
+        assert_eq!(next(fori_repo::Config::early(&cwd).unwrap()), 0);
+        assert_eq!(next(fori_repo::Config::standalone(&cwd, &[]).unwrap()), 0);
+        assert_eq!(next(fori_repo::Config::standalone(&cwd, &["a.b=x".into()]).unwrap()), 1);
         let layout = Repository::discover_with(
             &cwd,
             &fori_repo::DiscoverOptions {
@@ -54,7 +61,17 @@ fn layouts() {
         assert_eq!(repo.config.get("probe.value"), Some(git(&bare, &["config", "probe.value"]).trim_ascii_end()));
         for name in ["normal/sub", "bare", "linked", "relative", "separate/sub", "sym", "symlink-dir/sub"] {
             let cwd = root.join(name);
-            let l = Repository::discover(&cwd, &[]).unwrap().layout;
+            let repo = Repository::discover(&cwd, &[]).unwrap();
+            let mut child = Command::new(upstream());
+            repo.child_env(&mut child);
+            let git_dir = child.get_envs().find(|(k, _)| *k == "GIT_DIR").and_then(|(_, v)| v);
+            let l = repo.layout;
+            assert_eq!(l.objects_dir, l.common_dir.join("objects"));
+            if name == "normal/sub" {
+                assert!(git_dir.is_none());
+            } else if name == "symlink-dir/sub" {
+                assert_eq!(git_dir, Some(l.git_dir.as_os_str()));
+            }
             for (flag, p) in [("--git-dir", &l.git_dir), ("--git-common-dir", &l.common_dir)] {
                 assert_eq!(
                     git(&cwd, &["rev-parse", "--path-format=absolute", flag]).trim_ascii_end(),

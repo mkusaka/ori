@@ -66,6 +66,13 @@ fn order_and_directory_bounds() -> Result<()> {
             assert_eq!(img.entry(a)?, diff.entry(b)?);
         }
         assert_eq!(diff.conflicts().map(Slot::index).collect::<Vec<_>>(), [0, 1]);
+        // Keep the directory prefix intact but put a/b/z before a/b/c.
+        let mut unordered = img.as_bytes().to_vec();
+        let suffix = img.offset(4)? + 62 + if version == 4 { 1 } else { 4 };
+        assert_eq!(unordered.get(suffix), Some(&b'z'));
+        *unordered.get_mut(suffix).ok_or_else(bad)? = b'a';
+        assert!(Image::<Sha1>::open_for_scan(unordered.clone(), Timestamp::default(), |_| Err(bad())).is_err());
+        assert!(Image::<Sha1>::open_for_diff(unordered).is_err());
         let mut damaged = img.as_bytes().to_vec();
         let pos = img.offset(0)?.checked_add(62 + usize::from(version == 4)).ok_or_else(bad)?;
         *damaged.get_mut(pos).ok_or_else(bad)? = b'/';
