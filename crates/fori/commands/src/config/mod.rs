@@ -36,7 +36,7 @@ pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> 
 }
 
 fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (action, args) = Args::parse(args)?;
+    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
     let explicit = location(ctx, args.location)?;
     let matcher = match Matcher::new(args.pattern, args.fixed) {
         Ok(matcher) => matcher,
@@ -198,7 +198,7 @@ fn section_name(section: &[u8]) -> Result<Vec<u8>> {
     Ok(result)
 }
 
-fn canonical(key: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn canonical(key: &[u8]) -> Result<Vec<u8>> {
     let (section, field) = edit::split(key)?;
     if !identifier(field) || !field.first().is_some_and(u8::is_ascii_alphabetic) {
         return Err(Error::invalid("invalid config key"));
@@ -247,29 +247,29 @@ impl<'a> Matcher<'a> {
     }
 }
 
-fn convert<'a>(kind: Option<&[u8]>, input: Option<&'a [u8]>, write: bool) -> Result<Cow<'a, [u8]>> {
+fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Result<Cow<'_, [u8]>> {
+    use args::Kind;
     let value = input.unwrap_or_default();
     match kind {
-        None | Some(b"string") => return Ok(Cow::Borrowed(value)),
-        Some(b"path") => {
+        None => return Ok(Cow::Borrowed(value)),
+        Some(Kind::Path) => {
             if !write && let Some(rest) = value.strip_prefix(b"~/") {
                 let home = env::var_os("HOME").ok_or_else(|| Error::invalid("HOME not set"))?;
                 return Ok(Cow::Owned([home.as_bytes(), b"/", rest].concat()));
             }
             return Ok(Cow::Borrowed(value));
         }
-        Some(b"bool" | b"bool-or-int" | b"bool-or-str" | b"int") => (),
-        _ => return Err(Error::unsupported("config value type")),
+        Some(Kind::Bool | Kind::BoolOrInt | Kind::BoolOrStr | Kind::Int) => (),
     }
-    if input.is_none() && kind != Some(b"int") {
+    if input.is_none() && kind != Some(Kind::Int) {
         return Ok(Cow::Borrowed(b"true"));
     }
     let word =
         [b"true".as_slice(), b"false", b"yes", b"no", b"on", b"off", b""].iter().any(|v| value.eq_ignore_ascii_case(v));
-    if kind == Some(b"bool") || kind != Some(b"int") && word {
+    if kind == Some(Kind::Bool) || kind != Some(Kind::Int) && word {
         return Ok(Cow::Borrowed(if fori_repo::config_boolean(input)? { b"true" } else { b"false" }));
     }
-    if kind == Some(b"bool-or-str") {
+    if kind == Some(Kind::BoolOrStr) {
         return Ok(Cow::Borrowed(value));
     }
     Ok(Cow::Owned(fori_repo::config_integer(value)?.to_string().into_bytes()))

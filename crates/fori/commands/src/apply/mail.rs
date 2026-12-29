@@ -39,6 +39,6 @@ impl<'a> MailPatch<'a> {
         Ok(Self { opts, patches })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
-        execute::<H>(ctx, &self.opts, &self.patches)
+        execute::<H>(ctx, self.opts, &self.patches)
     }
 }

@@ -267,8 +267,8 @@ fn existing_config(git: &Path) -> Result<Config> {
     Ok(config)
 }
 
-/// Only clean up a directory we created exclusively. Never remove a
-/// pre-existing directory, or a replacement installed by another process.
+/// Only clean up directories and gitfiles we created exclusively.
+/// Never remove a pre-existing path or a concurrent replacement.
 pub(crate) struct PendingClone {
     path: PathBuf,
     identity: fs::Metadata,
@@ -298,9 +298,12 @@ impl Drop for PendingClone {
             && let Ok(info) = fs::symlink_metadata(&self.path)
             && info.dev() == self.identity.dev()
             && info.ino() == self.identity.ino()
-            && info.is_dir()
         {
-            let _ = fs::remove_dir_all(&self.path);
+            if info.is_dir() && self.identity.is_dir() {
+                let _ = fs::remove_dir_all(&self.path);
+            } else if info.is_file() && self.identity.is_file() {
+                let _ = fs::remove_file(&self.path);
+            }
         }
     }
 }
@@ -592,7 +595,16 @@ impl Options<'_> {
             return Ok((separate_existing(&dot, &git, &target, relative)?, existing, pending));
         }
         if self.separate.is_some() {
-            write_new(&dot, &[b"gitdir: ".as_slice(), git.as_os_str().as_bytes(), b"\n"].concat())?;
+            // A pre-existing empty worktree isn't owned by the cleanup
+            // guard. Record the gitfile's identity before publishing it.
+            let mut temp = TempFile::new(root, FileMode::Normal)?;
+            temp.write_all(&[b"gitdir: ".as_slice(), git.as_os_str().as_bytes(), b"\n"].concat())
+                .map_err(|e| Error::io("write gitfile", &dot, e))?;
+            if self.origin.is_some() {
+                let identity = temp.file().metadata().map_err(|e| Error::io("stat", &dot, e))?;
+                pending.push(PendingClone { path: dot.clone(), identity });
+            }
+            temp.persist_new(&dot)?;
         }
         Ok((display.unwrap_or(git), existing, pending))
     }

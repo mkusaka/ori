@@ -12,7 +12,7 @@ mod walk;
 use fori_core::{Error, HashKind, Id, Result};
 pub use raw::{Raw, quote_path};
 use std::cmp::Ordering;
-pub use walk::tree_to_tree;
+pub use walk::{tree_to_tree, tree_to_tree_with_limit};
 
 /// A read-only comparison has no way to write tree objects.
 pub trait ReadTrees<H: HashKind> {

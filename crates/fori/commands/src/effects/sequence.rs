@@ -29,14 +29,21 @@ pub(crate) fn refresh_replay<H: HashKind>(
     objects: &fori_odb::ObjectStore<H>,
 ) -> Result<Option<std::path::PathBuf>> {
     let base = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    refresh_snapshot(ctx, objects, base)
+    refresh_snapshot(ctx, objects, base).map(|result| result.blocked)
+}
+pub(crate) struct Refresh {
+    pub blocked: Option<std::path::PathBuf>,
+    pub clean: bool,
+    pub published: bool,
 }
 pub(crate) fn refresh_snapshot<H: HashKind>(
     ctx: &Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
     base: crate::stage::Snapshot<H>,
-) -> Result<Option<std::path::PathBuf>> {
+) -> Result<Refresh> {
     let mut blocked = None;
+    let mut clean = true;
+    let mut published = false;
     let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
     let (held, mut updates) = crate::status::refresh_after(
         ctx,
@@ -44,7 +51,7 @@ pub(crate) fn refresh_snapshot<H: HashKind>(
         objects,
         &scan,
         None,
-        |_, _, _, _| {},
+        |_, _, _, _| clean = false,
         || match super::index::LockedIndex::reserve(ctx, &base) {
             Ok(reservation) => Ok(Some(reservation)),
             Err(e) => match e.reason() {
@@ -63,11 +70,12 @@ pub(crate) fn refresh_snapshot<H: HashKind>(
         && !updates.is_empty()
     {
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
+        published = true;
     }
-    Ok(blocked)
+    Ok(Refresh { blocked, clean, published })
 }
 
-pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template: &[u8]) -> Result<Option<Vec<u8>>> {
     let name = "rebase-merge/git-rebase-todo";
     state(ctx, name, template)?;
     let path = ctx.repo.layout.git_dir.join(name);
@@ -75,17 +83,18 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
         let mut command = std::process::Command::new("/bin/sh");
         let mut script = editor.clone();
         script.push(" \"$@\"");
-        command.arg("-c").arg(script).arg(editor).arg(&path).current_dir(ctx.root()?);
+        command.arg("-c").arg(script).arg(&editor).arg(&path).current_dir(ctx.root()?);
         ctx.repo.child_env(&mut command);
         if !command.status().map_err(|e| Error::io("run editor", &path, e))?.success() {
-            return Err(Error::invalid("there was a problem with the sequence editor"));
+            eprintln!("error: there was a problem with the editor '{}'", editor.to_string_lossy());
+            return Ok(None);
         }
     }
     let meta = path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?;
     if !meta.is_file() || meta.len() > 64 * 1024 * 1024 {
         return Err(Error::invalid("invalid rebase todo file"));
     }
-    std::fs::read(&path).map_err(|e| Error::io("read", path, e))
+    std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e))
 }
 
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {

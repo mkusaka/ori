@@ -112,6 +112,11 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             eprintln!("error: {e}");
             Ok(ExitStatus::Failure)
         }
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("cannot lock ref '") || msg.contains("' exists; cannot create '")) =>
+        {
+            let name = String::from_utf8_lossy(name.as_bytes());
+            Err(Error::invalid(format!("update_ref failed for ref '{name}': {e}")))
+        }
         result => result.map(|()| ExitStatus::Success),
     }
 }

@@ -120,7 +120,13 @@ impl<H: HashKind> View<'_, H> {
         Err(Error::corrupt("too many symbolic reference levels"))
     }
 
-    fn plan(&self, tx: &Transaction<'_, H>, index: u64, settings: Settings) -> Result<(Delta<H>, Vec<u8>)> {
+    fn plan(
+        &self,
+        tx: &Transaction<'_, H>,
+        index: u64,
+        settings: Settings,
+        moving: Option<&[u8]>,
+    ) -> Result<(Delta<H>, Vec<u8>)> {
         let mut delta = Delta::default();
         let mut lines = Vec::new();
         let mut redirected = Vec::new();
@@ -162,7 +168,7 @@ impl<H: HashKind> View<'_, H> {
                 Expected::Symbolic(dest) => matches!(raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
-                return Err(Error::invalid("unexpected old reference"));
+                return Err(crate::transaction::mismatch(name, edit.expected, old));
             }
             let (target, new) = match edit.change {
                 Change::Verify => continue,
@@ -244,6 +250,7 @@ impl<H: HashKind> View<'_, H> {
             }
             for pos in memchr::memchr_iter(b'/', name) {
                 if let Some(parent) = name.get(..pos)
+                    && Some(parent) != moving
                     && self.stack(name).refs.contains_key(parent)
                 {
                     return Err(conflict(parent));
@@ -368,7 +375,13 @@ impl<H: HashKind> Reftable<H> {
         let overflow = || Error::corrupt("update index overflow");
         let min = snapshot.max.checked_add(1).ok_or_else(overflow)?;
         let view = View { current: &snapshot, shared: &snapshot };
-        let (mut delta, lines) = view.plan(&tx, min, self.settings)?;
+        let moving = match pairs {
+            [[source, _]] if mode == crate::Relocation::Branch && source.change == Change::Delete => {
+                Some(source.name.as_bytes())
+            }
+            _ => None,
+        };
+        let (mut delta, lines) = view.plan(&tx, min, self.settings, moving)?;
         let mut max = min;
         let mut next = min;
         for [source, dest] in pairs {
@@ -448,6 +461,19 @@ impl<H: HashKind> Reftable<H> {
             let _ = notify(&mut tx.hook, Phase::Aborted, &input);
             return Err(e);
         }
+        // An empty streamed transaction still brackets the hook phases but
+        // has no stack addition to reserve while it waits for commit.
+        if tx.edits.is_empty() {
+            let mut prepared = TablePrepared {
+                publications: Vec::new(),
+                settings: self.settings,
+                auto_compact: super::compact::auto::<H>,
+                hook: tx.hook,
+                lines: input,
+            };
+            notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
+            return Ok(prepared);
+        }
         let shared = self.common.as_deref().unwrap_or(self);
         let list = self.settings.timeout.take(&shared.dir.join("tables.list"))?;
         let current_lock =
@@ -457,7 +483,7 @@ impl<H: HashKind> Reftable<H> {
         let overflow = || Error::corrupt("update index overflow");
         let index = snapshot.max.checked_add(1).ok_or_else(overflow)?;
         let view = View { current: &current, shared: &snapshot };
-        let (mut delta, lines) = view.plan(&tx, index, self.settings)?;
+        let (mut delta, lines) = view.plan(&tx, index, self.settings, None)?;
         let mut publications = Vec::new();
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;

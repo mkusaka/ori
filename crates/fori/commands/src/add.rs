@@ -1,6 +1,7 @@
 //! Preflight the scan before taking index.lock; revalidate the image under it.
 //! As in Git builtin/add.c:536, clean filters observe the held lock.
 //! Only completed loose objects can remain after a failure before index publication.
+pub(super) mod interactive;
 pub(super) mod patch;
 use crate::{
     Context, ExitStatus, output_error,
@@ -19,6 +20,7 @@ use std::{
 #[derive(Default)]
 struct Options<'a> {
     update: bool,
+    update_index: bool,
     all: bool,
     dry: bool,
     force: bool,
@@ -32,6 +34,7 @@ struct Options<'a> {
     ignore_missing: bool,
     paths: Vec<&'a [u8]>,
     removed: &'a [Vec<u8>],
+    patterns: Option<fori_repo::Pathspec>,
 }
 
 impl Options<'_> {
@@ -92,6 +95,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--interactive" | b"-i" | b"--patch" | b"-p" if opts.dry => {
                 return Err(Error::invalid("options '--dry-run' and '--interactive' cannot be used together"));
             }
+            b"-i" | b"--interactive" => {
+                mode.get_or_insert(patch::Mode::Menu);
+            }
             b"-p" | b"--patch" => mode = Some(patch::Mode::Patch),
             b"-e" | b"--edit" => mode = Some(patch::Mode::Edit),
             b"-N" | b"--intent-to-add" => opts.intent = true,
@@ -132,6 +138,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("combined patch staging"));
         }
         ctx.root()?;
+        if mode == patch::Mode::Menu {
+            let paths: Vec<_> = opts.paths.iter().map(|p| OsStr::from_bytes(p).to_owned()).collect();
+            return match ctx.repo.layout.format {
+                Format::Sha1 => interactive::run::<Sha1>(ctx, &paths),
+                Format::Sha256 => interactive::run::<Sha256>(ctx, &paths),
+            };
+        }
         let specs =
             opts.paths.iter().map(|path| normalize(&ctx.repo.layout.prefix, path)).collect::<Result<Vec<_>>>()?;
         return match ctx.repo.layout.format {
@@ -225,6 +238,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if opts.paths.iter().any(|p| p.starts_with(b":") || p.iter().any(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')))
+        || (!opts.paths.is_empty() && std::env::var_os("GIT_ICASE_PATHSPECS").is_some())
+    {
+        return patterned(ctx, opts, base);
+    }
     let mut specs = Vec::with_capacity(opts.paths.len());
     for &path in &opts.paths {
         if path.is_empty() {
@@ -232,27 +250,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
                 "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
             ));
         }
-        if opts.refresh
-            && let Some(raw) = path.strip_prefix(b":(icase)")
-        {
-            let name = normalize(&ctx.repo.layout.prefix, raw)?;
-            let before = specs.len();
-            for slot in base.index.slots() {
-                let entry = base.index.entry(slot)?;
-                if name.is_empty()
-                    || (entry.path.get(..name.len()).is_some_and(|s| s.eq_ignore_ascii_case(&name))
-                        && matches!(entry.path.get(name.len()), None | Some(b'/')))
-                {
-                    specs.push(entry.path.to_vec());
-                }
-            }
-            if specs.len() == before {
-                return Err(Error::invalid(format!(
-                    "pathspec '{}' did not match any files",
-                    String::from_utf8_lossy(path)
-                )));
-            }
-        } else if path.starts_with(b"/") {
+        if path.starts_with(b"/") {
             let root = root.as_os_str().as_bytes();
             let Some(prefix) = path.get(..root.len()) else { return Err(Error::invalid("path outside repository")) };
             if prefix != root
@@ -304,6 +302,60 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         locked.check(ctx, updates)?.publish(ctx)?;
+    }
+    Ok(status)
+}
+
+// Check each positive argument against the same scan that will be staged.
+// Never expand a wildcard to another recursive pathspec: that would include
+// excluded descendants, or an untracked replacement of a deleted directory.
+fn patterned<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, base: Snapshot<H>) -> Result<ExitStatus> {
+    if opts.ignore_missing || base.index.extension(b"sdir").is_some() || opts.paths.iter().any(|p| p.starts_with(b"/"))
+    {
+        return Err(Error::unsupported("sparse or mixed absolute add pathspec"));
+    }
+    let args: Vec<_> = opts.paths.iter().map(|p| OsStr::from_bytes(p).to_owned()).collect();
+    let prefix = &ctx.repo.layout.prefix;
+    let parsed = fori_repo::Pathspec::parse(prefix, &args)?;
+    if parsed.needs_attributes() {
+        return Err(Error::unsupported("attribute add pathspec"));
+    }
+    let listing = scan(&ctx.repo, &base.index, opts.listing())?;
+    for arg in &args {
+        let single = fori_repo::Pathspec::parse(prefix, std::slice::from_ref(arg))?;
+        if single.only_negative() {
+            continue;
+        }
+        let mut found = false;
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if single.matches(entry.path, None)? {
+                if entry.flags.skip_worktree {
+                    return Err(Error::unsupported("sparse pattern selection"));
+                }
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            for name in listing.untracked.iter() {
+                if single.matches(name, None)? {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        if !found {
+            return Err(Error::invalid(format!("pathspec '{}' did not match any files", arg.to_string_lossy())));
+        }
+    }
+    opts.patterns = Some(parsed);
+    crate::effects::index::check_write_config(ctx)?;
+    let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    watch.reuse = false;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &[], Some(listing), watch)?;
+    if !opts.dry && !updates.is_empty() {
+        reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
     }
     Ok(status)
 }
@@ -383,7 +435,7 @@ pub(super) fn update_paths<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let opts = Options { update: !add, force: add, ..Default::default() };
+    let opts = Options { update: !add, update_index: true, force: add, ..Default::default() };
     let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
     updates.updated_skipworktree = true;
     for path in skip_removals {
@@ -423,7 +475,10 @@ fn plan<H: HashKind>(
         return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Success));
     }
     let mut status = ExitStatus::Success;
-    let selected = |name: &[u8]| specs.is_empty() || specs.iter().any(|s| matches(s, name));
+    let selected = |name: &[u8]| match &opts.patterns {
+        Some(patterns) => patterns.matches(name, None),
+        None => Ok(specs.is_empty() || specs.iter().any(|s| matches(s, name))),
+    };
     let policy = working::policy(ctx)?;
     use fori_work::{Literal, Scan};
     let listing = opts.listing();
@@ -559,7 +614,7 @@ fn plan<H: HashKind>(
     preflight.seek(start)?;
     for file in &scan.tracked {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path) || entry.flags.skip_worktree || entry.flags.assume_valid {
+        if !selected(entry.path)? || entry.flags.skip_worktree || entry.flags.assume_valid {
             continue;
         }
         if opts.intent && entry.stage != 0 {
@@ -582,7 +637,10 @@ fn plan<H: HashKind>(
             }
         }
     }
-    for path in untracked().filter(|p| selected(p)) {
+    for path in untracked() {
+        if !selected(path)? {
+            continue;
+        }
         if let Some(name) = path.strip_suffix(b"/") {
             if opts.intent {
                 return Err(Error::unsupported("intent to add embedded repository"));
@@ -618,7 +676,7 @@ fn plan<H: HashKind>(
             && entry.mode & 0o170000 == 0o100000
             && !entry.flags.skip_worktree
             && !entry.flags.assume_valid
-            && (!selected(entry.path) || opts.intent)
+            && (!selected(entry.path)? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
             && cleaner.stat(entry.path)?.is_some_and(|s| {
                 entry.stat.compare(entry.mode, &s.stat, s.mode, policy, true, false) == Comparison::Clean
@@ -663,7 +721,7 @@ fn plan<H: HashKind>(
     for actual in &scan.tracked {
         let position = cursor.position();
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path) || entry.flags.assume_valid || entry.flags.skip_worktree {
+        if !selected(entry.path)? || entry.flags.assume_valid || entry.flags.skip_worktree {
             continue;
         }
         if entry.stage != 0 {
@@ -739,7 +797,8 @@ fn plan<H: HashKind>(
         };
         let mode = opts.mode(working::mode(&read.stat, prior, policy)?);
         updates.filter_ran |= read.filter_ran;
-        if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
+        let racy = entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds);
+        if racy {
             updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
         }
         let id = if opts.dry || opts.refresh {
@@ -748,7 +807,18 @@ fn plan<H: HashKind>(
             transaction.write(ObjectKind::Blob, &data)?
         };
         if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
-            if entry.stat != read.stat.stat {
+            // add_to_index() treats a racy stat match as dirty, replacing
+            // the entry and invalidating its cache-tree ancestors even if
+            // hashing yields the old blob. update-index checks content first.
+            let changed = entry.stat != read.stat.stat;
+            let replace_racy = racy
+                && !opts.update_index
+                && !watch.still_valid(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
+            if !opts.refresh && (changed || replace_racy || opts.renormalize) {
+                // Git invalidates the replacement even when the old slot was valid.
+                let flags = fori_index::Flags { fsmonitor_valid: false, ..entry.flags };
+                updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, flags));
+            } else if changed {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));
             }
         } else if opts.refresh {
@@ -762,7 +832,10 @@ fn plan<H: HashKind>(
             }
         }
     }
-    for path in untracked().filter(|p| selected(p) && !p.ends_with(b"/")) {
+    for path in untracked() {
+        if path.ends_with(b"/") || !selected(path)? {
+            continue;
+        }
         let file = if let Some(file) = single {
             file
         } else {

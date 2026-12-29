@@ -19,7 +19,9 @@ pub use table::{Migration, Reftable, TablePrepared};
 mod publish;
 mod transaction;
 pub use publish::Prepared;
-pub use transaction::{Change, Edit, Expected, Follow, LogPolicy, Phase, Relocation, Transaction, TransactionHook};
+pub use transaction::{
+    Change, Edit, Expected, Follow, LogPolicy, Phase, Relocation, Transaction, TransactionHook, hook_line,
+};
 mod log;
 pub use log::{LogCut, LogEntry, Reflog};
 mod page;

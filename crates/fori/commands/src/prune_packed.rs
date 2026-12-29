@@ -1,7 +1,7 @@
 //! Retire loose duplicates only against verified, local, still installed packs.
-use crate::{Context, ExitStatus, count_objects, verify_pack};
+use crate::{Context, ExitStatus, count_objects};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
-use fori_odb::{Inspection, ObjectStore, PackIndex};
+use fori_odb::{Inspection, ObjectStore, PackIndex, ReceiveOptions};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -124,12 +124,25 @@ impl<H: HashKind> Pack<H> {
         }
         self.pinned()
     }
+    pub(super) fn release_pin(&mut self) -> bool {
+        let Some(pin) = self.pin.take() else { return true };
+        // A borrowed keep is never ours to release, even if its owner
+        // removed it after we started using the pack.
+        pin.ours && pin.stamp.matches(&pin.path)
+    }
     pub(super) fn pinned(&self) -> bool {
         self.pin.as_ref().is_some_and(|pin| pin.stamp.matches(&pin.path)) && self.unchanged()
     }
     pub(super) fn verify(&mut self, store: &ObjectStore<H>) -> Result<()> {
         if !self.verified {
-            let result = verify_pack::check(store, &self.path, &mut None, false);
+            // Compare the scanned pack against the very index that will
+            // authorize removal. Don't allocate a second copy of the index.
+            let options = ReceiveOptions { pack_path: Some(self.path.clone()), ..Default::default() };
+            let mut links = store;
+            let result = store
+                .receive_file(&options)
+                .and_then(|file| file.verify(&mut links))
+                .and_then(|verified| verified.verify_index(&self.catalog));
             if !self.unchanged() {
                 let stale = io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification");
                 return Err(Error::io("verify pack", &self.path, stale));
@@ -146,10 +159,16 @@ fn directory(path: &Path) -> bool {
 }
 
 pub(super) fn catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
-    inventory(dir, Vec::new())
+    inventory(dir, Vec::new(), false)
 }
 
-fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>) -> Result<Vec<Pack<H>>> {
+/// pack-objects accepts a caller-selected basename. MIDX indexes those
+/// packs too; ordinary loose pruning retains its narrower allow-list.
+pub(super) fn midx_catalogs<H: HashKind>(dir: &Path) -> Result<Vec<Pack<H>>> {
+    inventory(dir, Vec::new(), true)
+}
+
+fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, custom_names: bool) -> Result<Vec<Pack<H>>> {
     let mut packs = Vec::new();
     if !directory(dir) {
         return Ok(packs);
@@ -175,7 +194,11 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>) -> Result<
         let catalog = PackIndex::<H>::parse(path.clone(), bytes)?;
         catalog.verify_checksum()?;
         let Some(stem) = idx.file_stem().map(OsStrExt::as_bytes) else { continue };
-        let name = stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"));
+        let name = if custom_names {
+            stem.rsplit(|&b| b == b'-').next()
+        } else {
+            stem.strip_prefix(b"pack-").or_else(|| stem.strip_prefix(b"loose-"))
+        };
         if name != Some(catalog.checksum().hex().as_str().as_bytes()) {
             continue;
         }
@@ -214,7 +237,7 @@ pub(super) fn duplicates_with<H: HashKind>(
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     let pack_dir = root.join("pack");
-    let mut packs = inventory(&pack_dir, replacements)?;
+    let mut packs = inventory(&pack_dir, replacements, false)?;
     let mut candidates = Vec::new();
     count_objects::loose_files::<H>(root, |path, id| {
         let Some(id) = id else { return Ok(()) };

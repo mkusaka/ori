@@ -239,6 +239,10 @@ impl Pathspec {
         }
         Ok(Self { items, needs_attrs, only_negative })
     }
+    /// Exclusions need not match anything when validating user arguments.
+    pub fn only_negative(&self) -> bool {
+        self.only_negative
+    }
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }

@@ -92,10 +92,12 @@ pub(super) fn execute<H: HashKind>(
 ) -> Result<ExitStatus> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let (tree, pending) = super::plan::start(ctx, machine, tip, &image.index)?;
-    let batch = Batch::prepare(ctx, machine, tree, pending, todo, &image.index)?;
-    let blocked = state::refresh_snapshot(ctx, machine.objects, image)?;
+    let mut batch = Batch::prepare(ctx, machine, tree, pending, todo)?;
+    let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
+    batch.defer &= refresh.clean && refresh.blocked.is_none();
+    batch.refreshed = !refresh.published && refresh.blocked.is_none();
     if !batch.todo.persist
-        && let Some(path) = blocked
+        && let Some(path) = refresh.blocked
     {
         return Err(lock_failure(&path, machine.action));
     }
@@ -116,6 +118,8 @@ pub(super) struct Batch<H: HashKind> {
     pending: fori_diff::merge::Plan<H>,
     plans: Vec<super::plan::Prepared<H>>,
     todo: Todo<H>,
+    defer: bool,
+    refreshed: bool,
 }
 impl<H: HashKind> Batch<H> {
     pub(super) fn prepare(
@@ -124,10 +128,10 @@ impl<H: HashKind> Batch<H> {
         tree: Id<H>,
         mut pending: fori_diff::merge::Plan<H>,
         todo: Todo<H>,
-        index: &fori_index::Image<H>,
     ) -> Result<Self> {
         let initial: Vec<_> = pending.trees.keys().copied().collect();
-        let mut integrate = crate::merge::replay_trees(&ctx.repo, machine.objects, index)?;
+        let attr_index = fori_index::Image::empty();
+        let mut integrate = crate::merge::replay_trees(&ctx.repo, machine.objects, &attr_index, tree)?;
         let mut ours = tree;
         let mut plans = Vec::new();
         for &(id, _) in &todo.steps {
@@ -139,7 +143,20 @@ impl<H: HashKind> Batch<H> {
                 break;
             }
         }
-        Ok(Self { initial, pending, plans, todo })
+        let mut defer = machine.action == Action::Pick
+            && machine.opts.no_commit
+            && plans.len() > 1
+            && plans.iter().all(|p| p.plain && p.merged.plan.clean() && p.output.is_empty());
+        if defer {
+            let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+            for event in ["post-index-change", "reference-transaction"] {
+                if hooks.find(event).is_some() || hooks.configured(event)?.next().is_some() {
+                    defer = false;
+                    break;
+                }
+            }
+        }
+        Ok(Self { initial, pending, plans, todo, defer, refreshed: false })
     }
     pub(super) fn publish(
         self,
@@ -148,7 +165,8 @@ impl<H: HashKind> Batch<H> {
         mut ready: Ready<H>,
         resuming: bool,
     ) -> Result<ExitStatus> {
-        let Self { initial, pending, plans, todo } = self;
+        let Self { initial, pending, plans, todo, defer, refreshed } = self;
+        let defer = defer && !resuming;
         for id in initial {
             let bytes = pending.trees.get(&id).ok_or_else(|| Error::corrupt("missing index tree"))?;
             if machine.objects.write(fori_core::ObjectKind::Tree, bytes)? != id {
@@ -165,13 +183,16 @@ impl<H: HashKind> Batch<H> {
         if todo.persist {
             // Entering a list (including the empty tail after --skip) is
             // observable even when both transient refs are already absent.
-            blocked = state::refresh_replay(ctx, machine.objects)?;
+            if !refreshed {
+                blocked = state::refresh_replay(ctx, machine.objects)?;
+            }
             let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
             state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
             state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
         }
-        for ((id, offset), plan) in todo.steps.into_iter().zip(plans) {
-            if todo.persist {
+        let count = plans.len();
+        for (number, ((id, offset), plan)) in todo.steps.into_iter().zip(plans).enumerate() {
+            if todo.persist && (!defer || number == 0) {
                 state::state(
                     ctx,
                     "sequencer/todo",
@@ -182,6 +203,12 @@ impl<H: HashKind> Batch<H> {
                 return Err(lock_failure(&path, machine.action));
             }
             plan.install(machine.objects, &pending)?;
+            if defer && number.saturating_add(1) < count {
+                // With -n and no observers, the intermediate trees are private.
+                // Keep the whole todo restartable until the one final checkout.
+                state::auto_merge(ctx, plan.merged.root, None)?;
+                continue;
+            }
             let progress = ready.step(ctx, machine, id, plan)?;
             if todo.persist {
                 let head =

@@ -84,6 +84,27 @@ fn small_boundary<H: HashKind>() -> Test {
     }
     Ok(())
 }
+// t5332: a short prefix remains a useful delta even with SHA-256 IDs.
+fn prefix_base<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("prefix-base")?;
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let sequence = |end| (1..=end).map(|n| format!("{n}\n")).collect::<String>();
+    let (short, long) = (sequence(32), sequence(64));
+    let id = hash_object::<H>(ObjectKind::Blob, short.as_bytes())?;
+    let base = hash_object::<H>(ObjectKind::Blob, long.as_bytes())?;
+    let raw = [(ObjectKind::Blob, short.as_bytes()), (ObjectKind::Blob, long.as_bytes())];
+    let mut pack = Vec::new();
+    store.pack_new(&raw, &PackOptions { delta_base_offset: true, ..Default::default() }, &mut pack)?;
+    repo.git(&["index-pack", "--stdin", "--strict"], &pack);
+    let answer = repo.git(&["cat-file", "--batch-check=%(deltabase)"], format!("{id}\n").as_bytes());
+    assert_eq!(Id::<H>::parse(answer.trim_ascii())?, base);
+    Ok(())
+}
+#[test]
+fn short_prefix_delta() -> Test {
+    prefix_base::<Sha1>()?;
+    prefix_base::<Sha256>()
+}
 #[test]
 fn thin_boundary() -> Test {
     small_boundary::<Sha1>()?;

@@ -19,6 +19,7 @@ use std::path::{Path, PathBuf};
 enum Selection {
     Incremental,
     All,
+    Keep,
     Loosen,
     Cruft,
     Geometric(usize),
@@ -68,6 +69,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut bitmap =
         cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
     let mut cruft = false;
+    let mut keep = false;
     let mut geometry = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -76,8 +78,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-quiet" => opts.quiet = false,
             b"--no-write-bitmap-index" => bitmap = false,
             b"--write-bitmap-index" => bitmap = true,
+            b"--keep-unreachable" => keep = true,
+            b"--no-keep-unreachable" => keep = false,
             b"--cruft" => cruft = true,
             b"--no-cruft" => cruft = false,
+            b"--cruft-expiration" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.expiry = prune::expiry(value.as_bytes())?;
+            }
+            value if value.starts_with(b"--cruft-expiration=") => {
+                opts.expiry = prune::expiry(value.strip_prefix(b"--cruft-expiration=").unwrap_or_default())?;
+            }
             b"--no-write-midx" => opts.midx = false,
             b"--write-midx" => opts.midx = true,
             b"-g" | b"--geometric" => {
@@ -95,6 +106,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'a' => opts.selection = Selection::All,
                         b'A' => opts.selection = Selection::Loosen,
                         b'd' => opts.delete = true,
+                        b'k' => keep = true,
                         b'q' => opts.quiet = true,
                         b'l' => opts.local = true,
                         b'n' => opts.server = false,
@@ -112,6 +124,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("repack option")),
         }
     }
+    if opts.expiry != 0 {
+        if !cruft {
+            return Err(Error::unsupported("cruft expiration without --cruft"));
+        }
+        prune::check_layout(ctx)?;
+    }
     if cruft {
         if opts.selection == Selection::Loosen {
             return Err(Error::invalid("--cruft and -A are incompatible"));
@@ -120,6 +138,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("cruft tuning"));
         }
         opts.selection = Selection::Cruft;
+    }
+    if keep {
+        if matches!(opts.selection, Selection::Loosen | Selection::Cruft) {
+            return Err(Error::invalid("-k/--keep-unreachable is incompatible with -A or --cruft"));
+        }
+        if opts.selection == Selection::All && opts.delete {
+            opts.selection = Selection::Keep;
+        } else if opts.selection != Selection::All {
+            return Err(Error::unsupported("--keep-unreachable without -a"));
+        }
+    }
+    // Only explicit -ad expires unselected packed objects regardless of
+    // age. GC and geometric maintenance never select this mode.
+    if opts.selection == Selection::All && opts.delete {
+        prune::check_layout(ctx)?;
+        opts.expiry = u64::MAX;
     }
     if let Some(factor) = geometry {
         if opts.selection != Selection::Incremental || factor < 2 {
@@ -140,7 +174,32 @@ pub(super) struct Prepared<H: HashKind> {
     plan: Plan<H>,
 }
 impl<H: HashKind> Prepared<H> {
-    pub(super) fn run(self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+    /// A concurrent all-objects repack may discard unreachable packed
+    /// objects, even recent ones. Pin their source before GC expires logs
+    /// or detaches. A changed source invalidates this plan, not its roots.
+    pub(super) fn protect_sources(&mut self) -> Result<()> {
+        let preserve = !self.plan.loose.is_empty() || self.plan.cruft.as_ref().is_some_and(|c| !c.ids.is_empty());
+        for old in &mut self.plan.old {
+            if (preserve || old.ages.is_some()) && !old.pack.pin() {
+                return Err(Error::invalid("source pack changed before repack"));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn run(mut self, ctx: &mut Context<'_>, horizon: Option<&mut prune::Horizon<H>>) -> Result<ExitStatus> {
+        self.protect_sources()?;
+        // Unlike GC, repack has no mandate to expire pre-existing loose
+        // objects. Only consider copies created by this repack itself.
+        let expiry = self.options.expiry;
+        if horizon.is_none() && expiry != 0 && !self.plan.loose.is_empty() {
+            let mut created = prune::Horizon::empty();
+            let status = apply(ctx, &self.store, self.options, self.plan, Some(&mut created))?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            return created.prune(ctx, expiry);
+        }
         apply(ctx, &self.store, self.options, self.plan, horizon)
     }
 }
@@ -310,9 +369,12 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut old = Vec::new();
     let mut skip = HashSet::new();
     let mut ages = cruft::Ages::<H>::default();
-    for mut pack in catalogs::<H>(&dir)? {
+    let packs = catalogs::<H>(&dir)?;
+    let mut seen = HashSet::new();
+    let mut ids = prune::mark(store, prune::plan_roots(ctx, opts.expire_logs)?, &mut seen)?;
+    for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
-        if (times.is_some() && !matches!(opts.selection, Selection::Cruft | Selection::Loosen))
+        if (times.is_some() && opts.selection == Selection::Incremental)
             || ["promisor", "bitmap"]
                 .iter()
                 .any(|ext| !Stamp::get(&pack.path.with_extension(ext)).is_ok_and(|s| s.is_none()))
@@ -330,7 +392,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             {
                 // Loosening an old cruft pack also retires its age sidecar;
                 // do not retire either file if its provenance is in doubt.
-                ages.packed(&pack, times)?;
+                ages.packed(&pack, times, &seen)?;
             }
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
@@ -339,8 +401,6 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
         }
     }
-    let mut seen = HashSet::new();
-    let mut ids = prune::mark(store, prune::plan_roots(ctx, opts.expire_logs)?, &mut seen)?;
     // Traversal must continue through borrowed commits even for --local:
     // some of their dependencies may only exist here.
     for alternate in store.dirs().skip(1) {
@@ -362,6 +422,24 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
         }
     }
+    if opts.selection == Selection::Keep {
+        for prior in &old {
+            for pos in 0..prior.pack.catalog.count() {
+                let id = prior.pack.catalog.id(pos)?;
+                if seen.insert(id) {
+                    ids.push(id);
+                }
+            }
+        }
+        count_objects::loose_files::<H>(root, |_, id| {
+            if let Some(id) = id
+                && seen.insert(id)
+            {
+                ids.push(id);
+            }
+            Ok(())
+        })?;
+    }
     ids.retain(|id| !skip.contains(id));
     if u32::try_from(ids.len()).is_err() {
         return Err(Error::unsupported("too many objects for one pack"));
@@ -376,9 +454,6 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         for i in 0..prior.pack.catalog.count() {
             let id = prior.pack.catalog.id(i)?;
             if skip.contains(&id) || (!seen.contains(&id) && (cruft.is_none() || opts.expiry != 0)) {
-                if opts.selection == Selection::All {
-                    return Err(Error::unsupported("expiring unselected packed objects"));
-                }
                 // Even expired objects get a durable replacement first.
                 // Only a fresh mark after retirement may remove that copy.
                 loose.insert(id, ages.age(&id));
@@ -643,6 +718,11 @@ fn apply<H: HashKind>(
                 .position(|p| p.catalog.checksum() == sum)
                 .ok_or_else(|| Error::invalid("missing replacement pack"))?;
             let mut new = inventory.swap_remove(slot);
+            // An identical output can reuse the source's verified index and
+            // must inherit its keep until all other retirements finish.
+            if let Some(slot) = plan.old.iter().position(|old| old.pack.path == new.path && old.pack.unchanged()) {
+                new = plan.old.swap_remove(slot).pack;
+            }
             new.verify(store)?;
             for id in ids {
                 if new.catalog.find(id)?.is_none() {
@@ -680,7 +760,10 @@ impl<H: HashKind> Old<H> {
         let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
         Ok(Self { pack, reverse, ages: None })
     }
-    pub(super) fn retire(self, dir: &Path, midx: Option<Stamp>) -> Result<()> {
+    pub(super) fn retire(mut self, dir: &Path, midx: Option<Stamp>) -> Result<()> {
+        if !self.pack.release_pin() {
+            return Ok(());
+        }
         let path = &self.pack.path;
         let rev = path.with_extension("rev");
         let ages = path.with_extension("mtimes");
@@ -715,7 +798,7 @@ impl<H: HashKind> Old<H> {
     }
 }
 
-fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<u8>> {
+pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<u8>> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     let mut data = Vec::new();
     let mut scratch = Vec::new();
@@ -748,11 +831,19 @@ fn server_info<H: HashKind>(ctx: &Context<'_>, refs: &[u8]) -> Result<()> {
         packs.push(b'\n');
     }
     packs.push(b'\n');
-    write_info(ctx.repo.layout.common_dir.join("info/refs"), refs)?;
-    write_info(root.join("info/packs"), &packs)
+    write_info(ctx.repo.layout.common_dir.join("info/refs"), refs, false)?;
+    write_info(root.join("info/packs"), &packs, false)
 }
-fn write_info(path: PathBuf, data: &[u8]) -> Result<()> {
-    if fs::read(&path).is_ok_and(|prior| prior == data) {
+pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool) -> Result<()> {
+    if !force
+        && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && fs::File::open(&path).is_ok_and(|mut file| {
+            use std::io::Read;
+            let mut buf = [0u8; 8192];
+            data.chunks(8192)
+                .all(|chunk| buf.get_mut(..chunk.len()).is_some_and(|b| file.read_exact(b).is_ok() && b == chunk))
+        })
+    {
         return Ok(());
     }
     let dir = path.parent().ok_or_else(|| Error::invalid("missing info directory"))?;

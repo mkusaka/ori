@@ -53,11 +53,14 @@ def attempt(opts,site=None,delay=None):
         cwd = r.cwd
         if opts.recipe:
             inputs = fixture(r, opts.kind)
-            cwd = r.base/'linked'
+            cwd = r.base/'resolve'
+            if opts.recipe in DIRTY:
+                r.write('../resolve/a', b'edited before interruption\n')
         else:
             seed(r)
         r.setup('branch', 'anchor')
-        refs = {'refs/heads/anchor': r.setup('rev-parse', 'HEAD').strip()}
+        original = r.setup('rev-parse', 'HEAD').strip()
+        refs = {'refs/heads/anchor': original, 'refs/heads/main': original}
         r.write('keep', b'already staged')
         r.setup('add', 'keep')
         staged = {'keep': r.setup('rev-parse', ':keep').strip()}
@@ -74,11 +77,15 @@ def attempt(opts,site=None,delay=None):
             args = [opts.fori,'index-pack','--stdin']
         elif opts.command=='commit':
             r.setup('add','--','a')
+            staged['a'] = r.setup('rev-parse', ':a').strip()
+            protected.append(staged['a'])
             args = [opts.fori,'commit','-m','second']
         elif opts.command in EXTRA:
             args = [opts.fori, *EXTRA[opts.command]]
+        foreign = r.write('.git/info/exclude.lock', b'held by peer')
+        identity = foreign.stat()
         if delay is None:
-            traced = '%file,%desc' if opts.sample else TRACE
+            traced = '%file,%desc' if opts.sample or opts.site else TRACE
             prefix = ['strace','-o',str(base/'trace'),'-e','trace='+traced]
             if site:
                 prefix += ['-e',f'inject={site[0]}:signal=SIGKILL:when={site[1]}']
@@ -94,12 +101,17 @@ def attempt(opts,site=None,delay=None):
             except subprocess.TimeoutExpired:
                 os.killpg(proc.pid,signal.SIGKILL)
                 raise
+        if not os.path.samestat(identity, foreign.stat()) or foreign.read_bytes() != b'held by peer':
+            raise RuntimeError('interrupted writer changed a foreign lock')
+        foreign.unlink()  # the simulated peer releases its own lock
         if site is None and delay is None:
             if proc.returncode and (not opts.recipe or proc.returncode < 0 or b'not supported by fori yet' in err):
                 raise RuntimeError((args,out,err))
-            return list(sites((base/'trace').read_text(errors='replace'), bool(opts.sample)))
+            trace = (base/'trace').read_text(errors='replace')
+            mutations = list(sites(trace))
+            return (list(sites(trace, True)), mutations) if opts.sample else mutations
         if proc.returncode != -signal.SIGKILL:
-            if delay is not None and proc.returncode==0:
+            if delay is not None and (proc.returncode == 0 or (opts.recipe and proc.returncode == 1)):
                 return False
             raise RuntimeError((site,proc.returncode,out,err))
         # No writer remains in this isolated fixture. Report stale locks before
@@ -108,6 +120,15 @@ def attempt(opts,site=None,delay=None):
         print('killed',site or delay,'stale locks:',[str(p.relative_to(r.root)) for p in locks])
         for lock in locks:
             lock.unlink()
+        if not opts.recipe and opts.command == 'commit':
+            current = r.setup('rev-parse', 'HEAD').strip()
+            if current != original:
+                if r.setup('rev-parse', 'HEAD^').strip() != original:
+                    raise RuntimeError('lost parent after interrupted commit')
+                for name, expected in staged.items():
+                    if r.setup('rev-parse', 'HEAD:'+name).strip() != expected:
+                        raise RuntimeError(('wrong published tree', name))
+                refs['refs/heads/main'] = current
         check(r, refs, staged, protected)
         if (r.root/'a').read_bytes() != b'changed\n'*10000:
             raise RuntimeError('lost original worktree content')
@@ -120,6 +141,9 @@ def attempt(opts,site=None,delay=None):
         r.setup('commit','-qm','recovery','--allow-empty')
         if r.setup('cat-file','blob','HEAD:a') != (r.root/'a').read_bytes():
             raise RuntimeError('lost content after recovery')
+        if r.setup('rev-parse', 'HEAD^').strip() != refs['refs/heads/main']:
+            raise RuntimeError('upstream did not continue the published history')
+        refs['refs/heads/main'] = r.setup('rev-parse', 'HEAD').strip()
         check(r, refs, staged, protected)
         if opts.recipe:
             r.setup('-C', str(cwd), 'status', '--porcelain=v2')
@@ -135,6 +159,8 @@ EXTRA = {'branch': ['branch', 'next'], 'tag': ['tag', 'saved'],
          'write-tree': ['write-tree'], 'config': ['config', 'test.key', 'value'],
          'commit-graph': ['commit-graph', 'write', '--reachable']}
 WRITERS = ['add', 'commit', 'index-pack', *EXTRA]
+DIRTY = ('add -A', 'stash push -u -m save%', 'checkout -- a', 'commit -am tracked%')
+LINKED = [*DIRTY, 'switch -c side%', 'merge --no-edit other', 'cherry-pick other', 'rebase other']
 
 
 if __name__=='__main__':
@@ -142,31 +168,48 @@ if __name__=='__main__':
     parser.add_argument('--upstream',required=True,type=binary)
     parser.add_argument('--fori',required=True,type=binary)
     parser.add_argument('--kind',choices=KINDS,default=KINDS[0])
-    parser.add_argument('--command', choices=WRITERS, default='add')
+    parser.add_argument('--command', choices=WRITERS)
     parser.add_argument('--controls', action='store_true')
-    parser.add_argument('--recipe', help='exact mixed_steps command recipe, used with --sample')
+    parser.add_argument('--recipe', help='exact mixed_steps command recipe, used with --sample or --site')
+    parser.add_argument('--site', help='Linux: reproduce a particular syscall:occurrence')
     parser.add_argument('--sample', type=int, default=0, help='seeded kills across writers and file calls')
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--trials',type=int,default=3)
     options = parser.parse_args()
-    if options.recipe and (options.recipe not in COMMANDS+RECIPES or not options.sample):
-        parser.error('--recipe requires a registered invocation and --sample')
+    target = options.recipe or options.command
+    if options.recipe and options.command:
+        parser.error('choose --recipe or --command, not both')
+    options.command = options.command or 'add'
+    if options.recipe and (options.recipe not in COMMANDS+RECIPES or not (options.sample or options.site)):
+        parser.error('--recipe requires a registered invocation and --sample or --site')
+    if options.site and (not sys.platform.startswith('linux') or options.sample or
+                         not re.fullmatch(r'\w+:[1-9]\d*', options.site)):
+        parser.error('--site requires Linux, syscall:occurrence and no --sample')
     if options.sample < 0:
         parser.error('--sample must be positive')
-    print('fault target:',options.fori,options.recipe or options.command,options.kind,'seed:',options.seed,flush=True)
+    print('fault target:',options.fori,target or ('mixed' if options.sample else 'add'),
+          options.kind,'seed:',options.seed,flush=True)
     rng = random.Random(options.seed)
     if options.controls:
         controls(options, check)
         sys.exit(0)
+    if options.site:
+        name, occurrence = options.site.split(':')
+        attempt(options, site=(name, int(occurrence)))
+        sys.exit(0)
     if options.sample:
         traces = {}
         for i in range(options.sample):
-            options.command = options.recipe or rng.choice(WRITERS)
+            options.command = target or rng.choice(WRITERS+LINKED)
+            options.recipe = None if options.command in WRITERS else options.command
             print('kill', i, options.command, flush=True)
             if sys.platform.startswith('linux'):
                 if options.command not in traces:
                     traces[options.command] = attempt(options)
-                site = rng.choice(traces[options.command])
+                # Keep any call eligible, but do not let startup reads drown
+                # out the much smaller set of publication boundaries.
+                all_sites, mutations = traces[options.command]
+                site = rng.choice(mutations if mutations and i%2 == 0 else all_sites)
                 print('inject', site, flush=True)
                 attempt(options, site=site)
             elif not any(attempt(options, delay=rng.uniform(0, .003)) for _ in range(5)):

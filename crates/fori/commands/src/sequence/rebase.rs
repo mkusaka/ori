@@ -35,6 +35,7 @@ struct Request<'a> {
     interactive: bool,
     autostash: bool,
     update_refs: bool,
+    merges: bool,
     autosquash: bool,
     exec: Vec<&'a [u8]>,
     upstream: &'a [u8],
@@ -55,8 +56,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
             return Err(Error::unsupported("rebase configuration"));
         }
     }
-    if ctx.repo.config.get("rebase.rebasemerges").is_some()
-        || ctx.repo.config.get("i18n.commitencoding").is_some()
+    let mut merges = ctx.repo.config.boolean("rebase.rebasemerges", false)?;
+    if ctx.repo.config.get("i18n.commitencoding").is_some()
         || ctx.repo.config.get("rebase.backend").is_some_and(|s| s != b"merge")
     {
         return Err(Error::unsupported("rebase configuration"));
@@ -94,6 +95,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
             b"--no-autostash" => autostash = false,
             b"--autostash" => autostash = true,
             b"--update-refs" => update_refs = true,
+            b"-r" | b"--rebase-merges" | b"--rebase-merges=no-rebase-cousins" => merges = true,
+            b"--no-rebase-merges" => merges = false,
             b"--no-update-refs" => update_refs = false,
             b"--autosquash" => autosquash = Some(true),
             b"--no-autosquash" => autosquash = Some(false),
@@ -127,6 +130,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
         interactive,
         autostash,
         update_refs,
+        merges,
         autosquash: autosquash.unwrap_or(interactive && ctx.repo.config.boolean("rebase.autosquash", false)?),
         exec,
         upstream,
@@ -145,6 +149,7 @@ mod control;
 mod edit;
 mod fold;
 mod journal;
+mod topology;
 mod updates;
 use journal::{Journal, Pause};
 
@@ -164,6 +169,7 @@ struct Original<'a, H: HashKind> {
     before: Ready<H>,
     branch: &'a [u8],
     updates: updates::Updates<H>,
+    labels: topology::Labels<H>,
 }
 struct Chain<H: HashKind> {
     pending: fori_diff::merge::Plan<H>,
@@ -181,10 +187,14 @@ fn prepare<H: HashKind>(
     request: &Request<'_>,
     start: Ready<H>,
     mut pending: fori_diff::merge::Plan<H>,
-    ids: &[fold::Step<H>],
-    image: &fori_index::Image<H>,
+    program: (&[fold::Step<H>], &Journal),
+    disk: Id<H>,
 ) -> Result<Chain<H>> {
-    let mut integrate = merge::replay_trees(&ctx.repo, machine.objects, image)?;
+    let (ids, journal) = program;
+    let links = topology::links(journal, machine.refs)?;
+    let mut slots = Vec::new();
+    let attr_index = fori_index::Image::empty();
+    let mut integrate = merge::replay_trees(&ctx.repo, machine.objects, &attr_index, disk)?;
     let mut scratch = Vec::new();
     let mut picks = Vec::new();
     let mut tree = start.tree;
@@ -192,9 +202,13 @@ fn prepare<H: HashKind>(
     let committer = ctx.repo.config.committer()?;
     let (who, _) = identity(&committer)?;
     let mut dynamic = false;
-    for &fold::Step { id: source, mode } in ids {
-        let folding = !matches!(mode, fold::Mode::Pick | fold::Mode::Reword);
-        let mut step = plan::prepare(ctx, machine, tree, source, &mut pending, &mut integrate)?;
+    for (pos, &fold::Step { id: source, mode }) in ids.iter().enumerate() {
+        let link = links.get(pos);
+        if let Some(link) = link {
+            slots.push((tip, tree));
+            (tip, tree) = *slots.get(link.parent).ok_or_else(|| Error::corrupt("missing label tip"))?;
+        }
+        let folding = !matches!(mode, fold::Mode::Pick | fold::Mode::Reword | fold::Mode::Merge);
         machine.objects.read(&source, &mut scratch)?;
         let original = Commit::<H>::parse(&scratch)?;
         let author =
@@ -202,6 +216,31 @@ fn prepare<H: HashKind>(
         if original.headers().any(|h| h.value(b"encoding").is_some()) {
             return Err(Error::unsupported("rebase commit encoding"));
         }
+        if mode == fold::Mode::Merge {
+            let (base, other) = link.and_then(|l| l.merge).ok_or_else(|| Error::invalid("missing merge target"))?;
+            let (_, base_tree) = *slots.get(base).ok_or_else(|| Error::corrupt("missing merge base"))?;
+            let (parent, side) = *slots.get(other).ok_or_else(|| Error::corrupt("missing merge side"))?;
+            let merged = integrate([base_tree, tree, side], &machine.strategy, &pending)?;
+            if !merged.plan.clean() {
+                return Err(Error::unsupported("conflicting rebase merge"));
+            }
+            let step = plan::Prepared::collect(
+                merged,
+                base_tree,
+                Vec::new(),
+                Vec::new(),
+                Vec::new(),
+                original.message().to_vec(),
+                &mut pending,
+            );
+            merge::preflight::target(ctx, machine.objects, tree, step.merged.root, Some(&pending))?;
+            tree = step.merged.root;
+            let body = record::encode(tree, &[tip, parent], author, &committer, &step.text);
+            tip = hash_object(ObjectKind::Commit, &body)?;
+            picks.push(Pick { source, mode, plan: step, commit: Outcome::Commit(tip, body) });
+            continue;
+        }
+        let mut step = plan::prepare(ctx, machine, tree, source, &mut pending, &mut integrate)?;
         if !step.merged.plan.clean() {
             if request.signoff || request.author_date {
                 return Err(Error::unsupported("rebase conflict with modified identity"));
@@ -324,6 +363,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     let branch = if resolved.name == b"HEAD" { b"detached HEAD".as_slice() } else { &resolved.name };
     let short = branch.strip_prefix(b"refs/heads/").unwrap_or(b"HEAD");
     let upstream = (!request.root).then(|| ranges::commit(ctx, &objects, request.upstream)).transpose()?;
+    let mut graph = ranges::history(ctx, &objects)?;
     let mut synthetic = None;
     let mut onto = if request.root && request.onto.is_empty() {
         let empty = hash_object::<H>(ObjectKind::Tree, b"")?;
@@ -331,6 +371,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         let id = hash_object(ObjectKind::Commit, &body)?;
         synthetic = Some((empty, body));
         id
+    } else if let Some(pos) = request.onto.windows(3).position(|s| s == b"...") {
+        let (left, rest) = request.onto.split_at_checked(pos).ok_or_else(|| Error::invalid("invalid --onto"))?;
+        let right = rest.strip_prefix(b"...").ok_or_else(|| Error::invalid("invalid --onto"))?;
+        let resolve = |arg: &[u8]| if arg.is_empty() { Ok(before) } else { ranges::commit(ctx, &objects, arg) };
+        let bases = graph.merge_bases(resolve(left)?, &[resolve(right)?])?;
+        let [base] = bases.as_slice() else { return Err(Error::invalid("need exactly one merge base")) };
+        *base
     } else {
         ranges::commit(ctx, &objects, request.onto)?
     };
@@ -361,7 +408,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         }
         old
     };
-    let mut graph = ranges::history(ctx, &objects)?;
     let mut ids = Vec::new();
     let mut linear = true;
     let mut exclude: Vec<_> = upstream.into_iter().collect();
@@ -397,10 +443,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         }
     }
     drop(walk);
-    if !linear {
+    if !linear && !request.merges {
         return Err(Error::unsupported("nonlinear rebase history"));
     }
+    if request.merges
+        && (request.root
+            || request.update_refs
+            || request.autosquash
+            || !request.exec.is_empty()
+            || request.signoff
+            || request.author_date)
+    {
+        return Err(Error::unsupported("combined rebase graph options"));
+    }
     if !request.force
+        && !request.merges
         && !request.interactive
         && !request.autosquash
         && request.exec.is_empty()
@@ -422,12 +479,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         revision::tree(&objects, onto, &mut Vec::new())?
     };
     let start = Ready { tip: onto, tree };
-    let steps = fold::order(&objects, &ids, request.autosquash)?;
-    let mut chain = prepare(ctx, &machine, &request, start, pending, &steps, &image.index)?;
+    let (mut journal, steps) = if request.merges {
+        let text = topology::generate(&objects, &ids, before)?;
+        let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;
+        (journal.help(&objects, before, onto, machine.minimum)?, steps)
+    } else {
+        let steps = fold::order(&objects, &ids, request.autosquash)?;
+        let branches = if request.update_refs { updates::branches(ctx, &*refs, &ids)? } else { Default::default() };
+        (Journal::plan(&objects, &steps, before, onto, machine.minimum, &request.exec, &branches)?, steps)
+    };
+    let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), old)?;
     merge::preflight::target(ctx, &objects, old, chain.start.tree, Some(&chain.pending))?;
     merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
-    let branches = if request.update_refs { updates::branches(ctx, &*refs, &ids)? } else { Default::default() };
-    let mut journal = Journal::plan(&objects, &steps, before, onto, machine.minimum, &request.exec, &branches)?;
     let hook_arg = if request.root { b"--root".as_slice() } else { request.upstream };
     if !request.no_verify && ctx.hook(Hook::PreRebase(std::ffi::OsStr::from_bytes(hook_arg)))? == HookOutcome::Veto {
         eprintln!("error: The pre-rebase hook refused to rebase.");
@@ -438,19 +501,23 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     }
     if request.interactive {
         let edited = (|| -> Result<_> {
-            let (next, order) = journal.edit(ctx, &objects, machine.minimum)?;
-            if order != steps {
+            let Some((next, order)) = journal.edit(ctx, &objects, machine.minimum)? else { return Ok(None) };
+            if order != steps || next.has_labels() || journal.has_labels() {
                 let mut pending = fori_diff::merge::Plan::default();
                 if let Some((empty, _)) = &synthetic {
                     pending.trees.insert(*empty, Vec::new());
                 }
-                chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, &order, &image.index)?;
+                chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, (&order, &next), old)?;
                 merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
             }
-            Ok(next)
+            Ok(Some(next))
         })();
         journal = match edited {
-            Ok(next) => next,
+            Ok(Some(next)) => next,
+            Ok(None) => {
+                journal.finish(ctx)?;
+                return Ok(ExitStatus::Failure);
+            }
             Err(err) => {
                 journal.finish(ctx)?;
                 return Err(if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
@@ -487,7 +554,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
         }
     }
-    let original = Original { before: Ready { tip: before, tree: old }, branch, updates };
+    let original =
+        Original { before: Ready { tip: before, tree: old }, branch, updates, labels: topology::Labels::new() };
     chain.publish(ctx, &machine, &request, original, journal, None)
 }
 
@@ -549,7 +617,7 @@ impl<H: HashKind> Chain<H> {
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let Original { before, branch, mut updates } = original;
+        let Original { before, branch, mut updates, mut labels } = original;
         let count = journal.count();
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         let observed = journal.observed();
@@ -651,6 +719,22 @@ impl<H: HashKind> Chain<H> {
             let mut fields = line.splitn(2, u8::is_ascii_whitespace);
             match fields.next() {
                 Some(b"noop" | b"drop" | b"d") => continue,
+                Some(b"label" | b"l") => {
+                    let key = fields.next().ok_or_else(|| Error::invalid("missing label"))?;
+                    labels.mark(ctx, refs, key, head)?;
+                    continue;
+                }
+                Some(b"reset" | b"t") => {
+                    let key = fields
+                        .next()
+                        .and_then(|s| s.split(u8::is_ascii_whitespace).next())
+                        .ok_or_else(|| Error::invalid("missing reset label"))?;
+                    let target = labels.reset(key)?;
+                    let log = [request.action, b" (reset): '", key, b"'"].concat();
+                    update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(target), &log)?;
+                    head = target;
+                    continue;
+                }
                 Some(b"update-ref" | b"u") => {
                     updates.mark(ctx, fields.next().ok_or_else(|| Error::invalid("missing update-ref name"))?, head)?;
                     continue;
@@ -768,6 +852,17 @@ impl<H: HashKind> Chain<H> {
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
             }
             let title = message::subject(&pick.plan.text);
+            if pick.mode == fold::Mode::Merge
+                && let Outcome::Commit(id, _) = pick.commit
+            {
+                state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
+                let log = [request.action, b" (merge): ", title].concat();
+                update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(id), &log)?;
+                state::finish_merge(ctx, refs)?;
+                head = id;
+                rewrite(&mut rewritten, pick.source, head);
+                continue;
+            }
             if let Outcome::Commit(id, _) = pick.commit {
                 let verb: &[u8] = if editing {
                     b" (edit): "
@@ -820,6 +915,7 @@ impl<H: HashKind> Chain<H> {
             eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
         }
         updates.finish(ctx, refs, request.quiet)?;
+        labels.finish(ctx, refs)?;
         Ok(ExitStatus::Success)
     }
 }

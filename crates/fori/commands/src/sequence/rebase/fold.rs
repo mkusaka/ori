@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 pub(super) enum Mode {
     Pick,
     Reword,
+    Merge,
     Squash,
     Fixup,
     Replace,
@@ -24,6 +25,7 @@ impl<H: HashKind> Step<H> {
         match self.mode {
             Mode::Pick => b"pick ",
             Mode::Reword => b"reword ",
+            Mode::Merge => b"merge -C ",
             Mode::Squash => b"squash ",
             Mode::Fixup => b"fixup ",
             Mode::Replace => b"fixup -C ",

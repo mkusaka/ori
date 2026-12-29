@@ -25,6 +25,7 @@ struct Options {
     preview: bool,
     paths: Option<fori_repo::Pathspec>,
     stage_all: bool,
+    verbose: u8,
     colours: crate::colour::Palette,
     columns: columns::Columns,
     nul: bool,
@@ -67,6 +68,7 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
         preview,
         paths: None,
         stage_all,
+        verbose: 0,
         v2: false,
         long: false,
         hints: true,
@@ -108,6 +110,9 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
             b"-z" => opts.nul = true,
             b"-s" | b"--short" => short = true,
             b"--no-short" => short = false,
+            b"-v" | b"--verbose" => opts.verbose = opts.verbose.saturating_add(1),
+            b"-vv" => opts.verbose = 2,
+            b"--no-verbose" => opts.verbose = 0,
             b"--long" => {
                 short = false;
                 opts.long = true;
@@ -358,8 +363,31 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     if timed && std::env::var_os("GIT_TEST_UF_DELAY_WARNING").is_some() {
         elapsed = 3250;
     }
-    let mut listing =
-        Listing { untracked: &observed.untracked, selected: None, ignored: Vec::new(), summaries, elapsed, monitored };
+    // Render before the optional refresh: an unsupported diff driver must
+    // never leave the index changed or a partial status on stdout.
+    let mut patch = Vec::new();
+    if opts.long && opts.verbose > 0 {
+        let twice = opts.verbose > 1;
+        if twice && records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
+            patch.extend_from_slice(b"Changes to be committed:\n");
+        }
+        crate::diff_tree::status_patch::<H>(ctx, true, twice, &mut patch)?;
+        if twice && records.iter().any(|r| r.y != b'.') {
+            patch.extend_from_slice(
+                b"--------------------------------------------------\nChanges not staged for commit:\n",
+            );
+            crate::diff_tree::status_patch::<H>(ctx, false, true, &mut patch)?;
+        }
+    }
+    let mut listing = Listing {
+        untracked: &observed.untracked,
+        selected: None,
+        ignored: Vec::new(),
+        summaries,
+        elapsed,
+        monitored,
+        patch,
+    };
     if let Some(spec) = &opts.paths {
         let mut selected = Vec::new();
         for path in observed.untracked.iter() {
@@ -418,6 +446,21 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let mut header = Vec::new();
     if opts.long {
         long::heading(ctx, &store, opts, &head, &mut header)?;
+        if !base.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+            if base.index.extension(b"sdir").is_some() {
+                header.extend_from_slice(b"You are in a sparse checkout.\n\n");
+            } else {
+                // Git wt-status.c truncates the *missing* percentage.
+                let mut skipped = 0u64;
+                let mut cursor = base.index.cursor();
+                while let Some(entry) = cursor.advance()? {
+                    skipped += u64::from(entry.flags.skip_worktree);
+                }
+                let percent = 100 - skipped.saturating_mul(100) / (base.index.len() as u64);
+                writeln!(header, "You are in a sparse checkout with {percent}% of tracked files present.\n")
+                    .map_err(output_error)?;
+            }
+        }
     } else if opts.branch {
         branch(ctx, &store, &mut header, opts, &head)?;
     }
@@ -624,6 +667,9 @@ fn submodule<H: HashKind>(
     if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
         return Err(Error::unsupported("submodule layout"));
     }
+    // GIT_INDEX_FILE selects the superproject image. A nested status must
+    // read the child's index and query its monitor with the child's cursor.
+    repo.layout.index_file = repo.layout.git_dir.join("index");
     repo.optional_locks = false;
     let head = revision::head::<H>(&repo.layout)?;
     if ignore_dirty {
@@ -694,6 +740,7 @@ struct Listing<'a> {
     elapsed: u128,
     monitored: bool,
     summaries: Vec<u8>,
+    patch: Vec<u8>,
     untracked: &'a fori_work::Paths,
     ignored: Vec<&'a [u8]>,
 }
@@ -747,13 +794,19 @@ fn display<H: HashKind>(
                 buf.push(b' ');
             }
         } else if opts.v2 {
+            // A removed or replaced gitlink has no child to query but still
+            // occupies the submodule column (wt_porcelain_v2_submodule_state).
+            let mut sub = r.sub;
+            if [r.head.mode, r.index.mode, r.disk].contains(&0o160000) {
+                sub[0] = b'S';
+            }
             write!(
                 buf,
                 "{} {}{} {} {:06o} {:06o} {:06o} {} {} ",
                 if r.rename.is_some() { '2' } else { '1' },
                 char::from(r.x),
                 char::from(r.y),
-                std::str::from_utf8(&r.sub).map_err(|_| Error::corrupt("submodule status"))?,
+                std::str::from_utf8(&sub).map_err(|_| Error::corrupt("submodule status"))?,
                 r.head.mode,
                 r.index.mode,
                 r.disk,

@@ -135,7 +135,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     }
     let mut opts = options::parse(ctx, args)?;
     opts.action = action;
-    let autostash = opts.autostash && action.is_none();
+    let autostash = opts.autostash;
     let rerere = crate::rerere::enabled(ctx)?;
     let hex;
     if opts.name == b"FETCH_HEAD" {
@@ -220,10 +220,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
         sequence::prepare_strategy(ctx, &objects)?;
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
+            // A failed strategy is distinct from a completed merge with
+            // conflicts, and from refusal on the fast-forward path.
+            eprintln!("Merge with strategy ort failed.");
             if let Some(saved) = saved {
                 saved.apply(ctx)?;
             }
-            return Ok(ExitStatus::Failure);
+            return Ok(ExitStatus::Code(2));
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         if clean && opts.commit {

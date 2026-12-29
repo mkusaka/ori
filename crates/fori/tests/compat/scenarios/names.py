@@ -21,6 +21,9 @@ def configuration(r):
 
 
 def config_failures(r):
+    yield step('config', 'set', 'a.b=x')
+    yield step('config', 'set', 'a.b=x y')
+    yield step('config', 'set', 'a.b')
     yield step('config', '--unset', 'example.absent')
     yield step('config', '--add', 'example.choice', 'one')
     yield step('config', '--add', 'example.choice', 'two')
@@ -149,6 +152,33 @@ def branches(r):
     r.setup('pack-refs', '--all')
     yield step('branch', '-d', 'side')
     yield step('branch', '-D', 'nested/branch')
+
+
+def lock_errors(r):
+    seed(r)
+    old = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'x/y')
+    yield step('update-ref', 'refs/heads/main', 'HEAD', '0' * len(old))
+    yield step('update-ref', 'refs/heads/main', 'HEAD', old)
+    yield step('update-ref', 'refs/heads/absent', 'HEAD', old)
+    for packed in (False, True):
+        if packed:
+            r.setup('pack-refs', '--all')
+        yield step('update-ref', 'refs/heads/main/sub', 'HEAD')
+        yield step('update-ref', 'refs/heads/x', 'HEAD')
+
+
+def nested_branch(r):
+    seed(r)
+    yield step('branch', '-m')
+    yield step('branch', '-c')
+    yield step('branch', '-d')
+    yield step('branch', '--create-reflog', 'm')
+    yield step('branch', '-m', 'm', 'm/m')
+    yield step('reflog', 'exists', 'refs/heads/m/m')
+    yield step('branch', '-m', 'main', 'main/child')
+    yield step('show-ref', '--head')
 
 
 def same_branch(r):
@@ -640,7 +670,7 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

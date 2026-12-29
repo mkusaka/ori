@@ -119,7 +119,7 @@ pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<Exi
         buf.extend_from_slice(common);
         buf.extend_from_slice(b"# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n");
     }
-    let full = edit(ctx, &objects, &backup, &template)?;
+    let Some(full) = edit(ctx, &objects, &backup, &template)? else { return Ok(ExitStatus::Failure) };
     state::state(ctx, "rebase-merge/git-rebase-todo", &full)?;
     Ok(ExitStatus::Success)
 }
@@ -130,19 +130,23 @@ pub(super) fn initial<H: HashKind>(
     backup: &[u8],
     commands: usize,
     minimum: usize,
-) -> Result<Vec<u8>> {
+) -> Result<Option<Vec<u8>>> {
     let mut template =
         render(ctx, objects, backup.get(..commands).ok_or_else(|| Error::corrupt("invalid todo"))?, Some(minimum))?;
     template.extend_from_slice(backup.get(commands..).ok_or_else(|| Error::corrupt("invalid todo"))?);
     edit(ctx, objects, backup, &template)
 }
 
-fn edit<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, backup: &[u8], template: &[u8]) -> Result<Vec<u8>> {
+fn edit<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    backup: &[u8],
+    template: &[u8],
+) -> Result<Option<Vec<u8>>> {
     let editor = std::env::var_os("GIT_SEQUENCE_EDITOR")
         .or_else(|| ctx.repo.config.get("sequence.editor").map(|v| OsString::from_vec(v.to_vec())))
         .or_else(|| crate::var::editor(&ctx.repo.config).map(OsString::from_vec))
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
     state::state(ctx, "rebase-merge/git-rebase-todo.backup", backup)?;
-    let edited = state::edit_todo(ctx, editor, template)?;
-    render(ctx, objects, &edited, None)
+    state::edit_todo(ctx, editor, template)?.map(|edited| render(ctx, objects, &edited, None)).transpose()
 }

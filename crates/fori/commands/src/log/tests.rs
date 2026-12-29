@@ -74,5 +74,11 @@ fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
         out.bytes.len()
     );
     assert!((10..=12).contains(&READS.get()));
+    let mut out = Output::default();
+    let status = crate::options::dispatch(&["-C".into(), root.0.clone().into_os_string(), "show".into()], &mut out)?;
+    assert!(matches!(status, crate::ExitStatus::Success));
+    assert_eq!(out.bytes, run(&["show"], b"")?);
+    println!("show / 20,000: {} additional history object reads after classifying the tip", READS.get());
+    assert_eq!(READS.get(), 0);
     Ok(())
 }

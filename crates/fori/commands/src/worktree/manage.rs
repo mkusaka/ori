@@ -144,6 +144,9 @@ fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
     if repo.layout.git_dir != wt.dir || repo.layout.worktree.as_ref() != Some(&wt.root) {
         return Err(Error::invalid("worktree registration changed"));
     }
+    if repo.layout.index_file != wt.dir.join("index") || repo.layout.common_dir != ctx.repo.layout.common_dir {
+        return Err(Error::unsupported("worktree status environment overrides"));
+    }
     let mut output = Porcelain::default();
     let mut child = Context {
         repo,

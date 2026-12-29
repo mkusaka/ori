@@ -62,6 +62,16 @@ fn parse_format(mut fmt: &[u8]) -> Result<Vec<Field<'_>>> {
 }
 const DEFAULT: &[u8] = b"%(objectname) %(objecttype) %(objectsize)";
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [op] = args
+        && matches!(op.as_bytes(), b"-e" | b"-p" | b"-s" | b"-t")
+    {
+        let _ = writeln!(
+            io::stderr().lock(),
+            "fatal: <object> required with '{}'\n\nusage: git cat-file <type> <object>\n   or: git cat-file (-e | -p | -t | -s) <object>\n   or: git cat-file (--batch | --batch-check | --batch-command) [--batch-all-objects]",
+            op.to_string_lossy()
+        );
+        return Ok(ExitStatus::Usage);
+    }
     let mut mode = None;
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
         let option = arg.as_bytes();

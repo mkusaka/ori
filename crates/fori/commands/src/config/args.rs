@@ -11,6 +11,30 @@ pub(super) enum Action {
     Remove,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kind {
+    Bool,
+    Int,
+    BoolOrInt,
+    BoolOrStr,
+    Path,
+}
+
+impl Kind {
+    // Reject unsupported conversions before opening a file or streaming the first key.
+    fn parse(name: &[u8]) -> Result<Self> {
+        match name {
+            b"bool" => Ok(Self::Bool),
+            b"int" => Ok(Self::Int),
+            b"bool-or-int" => Ok(Self::BoolOrInt),
+            b"bool-or-str" => Ok(Self::BoolOrStr),
+            b"path" => Ok(Self::Path),
+            b"color" | b"expiry-date" => Err(Error::unsupported("config value type")),
+            _ => Err(Error::invalid(format!("unrecognized --type argument, {}", String::from_utf8_lossy(name)))),
+        }
+    }
+}
+
 #[derive(Default, Clone, Copy)]
 pub(super) enum Location<'a> {
     #[default]
@@ -36,12 +60,12 @@ pub(super) struct Args<'a> {
     pub null: bool,
     pub scope: bool,
     pub origin: bool,
-    pub kind: Option<&'a [u8]>,
+    pub kind: Option<Kind>,
     pub default: Option<&'a [u8]>,
 }
 
 impl<'a> Args<'a> {
-    pub(super) fn parse(args: &'a [OsString]) -> Result<(Action, Self)> {
+    pub(super) fn parse(args: &'a [OsString]) -> Result<Option<(Action, Self)>> {
         use Action::*;
         let mut args = args.iter().map(|s| s.as_bytes()).peekable();
         let mut action = match args.peek().copied() {
@@ -89,11 +113,13 @@ impl<'a> Args<'a> {
                 continue;
             }
             match key {
-                b"--type" => opts.kind = Some(required()?),
+                b"--type" => opts.kind = Some(Kind::parse(required()?)?),
                 b"--default" => opts.default = Some(required()?),
                 b"--value" => opts.pattern = Some(required()?),
                 _ if value.is_some() => return Err(Error::unsupported("config option value")),
-                b"--bool" | b"--int" | b"--bool-or-int" | b"--path" => opts.kind = key.strip_prefix(b"--"),
+                b"--bool" | b"--int" | b"--bool-or-int" | b"--bool-or-str" | b"--path" | b"--expiry-date" => {
+                    opts.kind = Some(Kind::parse(key.strip_prefix(b"--").unwrap_or_default())?);
+                }
                 b"--no-type" => opts.kind = None,
                 b"--show-origin" => opts.origin = true,
                 b"--show-scope" => opts.scope = true,
@@ -153,6 +179,13 @@ impl<'a> Args<'a> {
         {
             opts.pattern = opts.operands.pop();
         }
+        if modern
+            && action == Set
+            && let [key] = opts.operands.as_slice()
+        {
+            missing_value(key);
+            return Ok(None);
+        }
         if opts.operands.len() != count
             || opts.fixed && opts.pattern.is_none()
             || opts.append && (action != Set || opts.all || opts.pattern.is_some())
@@ -164,6 +197,41 @@ impl<'a> Args<'a> {
         {
             return Err(Error::invalid("invalid config arguments"));
         }
-        Ok((action, opts))
+        Ok(Some((action, opts)))
+    }
+}
+
+fn missing_value(arg: &[u8]) {
+    let mut words = arg.splitn(2, |&b| b == b'=');
+    let key = words.next().unwrap_or_default();
+    let name = String::from_utf8_lossy(arg);
+    if super::canonical(key).is_err() {
+        eprintln!("error: missing value to set to a variable with an invalid name '{name}'");
+        return;
+    }
+    eprintln!("error: missing value to set to the variable '{name}'");
+    if let Some(value) = words.next() {
+        eprintln!("hint: did you mean:\nhint:\nhint: \tgit config set {} {}", quote(key), quote(value));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unsupported_types_are_refused_before_query_dispatch() {
+    for action in ["list", "--list"] {
+        for kind in ["color", "expiry-date"] {
+            let args = [OsString::from(action), OsString::from(format!("--type={kind}"))];
+            assert!(matches!(Args::parse(&args), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_))));
+        }
+    }
+}
+
+fn quote(arg: &[u8]) -> String {
+    let text = String::from_utf8_lossy(arg);
+    // Git quote.c:sq_quote_buf_pretty leaves these punctuation characters bare.
+    if !arg.is_empty() && arg.iter().all(|b| b.is_ascii_alphanumeric() || b"+,-./:=@_^".contains(b)) {
+        text.into_owned()
+    } else {
+        format!("'{}'", text.replace('\'', "'\\''").replace('!', "'\\!'"))
     }
 }

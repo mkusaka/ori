@@ -128,10 +128,11 @@ impl Options {
         if opts.rebase == Some(true) {
             opts.merge.push("--ff-only".into());
         }
-        // Rebase stores its own recovery marker in rebase-merge. The pull
-        // merge path uses MERGE_AUTOSTASH across the integration call.
-        opts.merge.push("--no-autostash".into());
-        opts.rebase_args.push(if opts.autostash == Some(true) { "--autostash" } else { "--no-autostash" }.into());
+        // Merge records ORIG_HEAD before creating MERGE_AUTOSTASH. Rebase
+        // stores its own recovery marker in rebase-merge instead.
+        let stash = if opts.autostash == Some(true) { "--autostash" } else { "--no-autostash" };
+        opts.merge.push(stash.into());
+        opts.rebase_args.push(stash.into());
         opts.merge.push("FETCH_HEAD".into());
         Ok(opts)
     }
@@ -158,6 +159,44 @@ fn target<H: HashKind>(ctx: &Context<'_>) -> Result<Id<H>> {
         return Err(Error::invalid("cannot integrate multiple heads"));
     }
     Ok(id)
+}
+
+// The integration drivers normally inspect the target tree and replay
+// range. Pull cannot wait for those checks: fetch publishes tracking refs.
+fn preflight_local<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, rebase: bool) -> Result<()> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut work = None;
+    for slot in image.index.slots() {
+        let entry = image.index.entry(slot)?;
+        if entry.mode != 0o160000 {
+            continue;
+        }
+        let tree = match &work {
+            Some(tree) => tree,
+            None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
+        };
+        let path = fori_core::RepoPath::new(entry.path)?;
+        if tree.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000) && !tree.vacant_after(path, |_| false)? {
+            return Err(Error::unsupported("pull with populated submodule"));
+        }
+    }
+    if rebase && let Some(tip) = tip {
+        let objects = ctx.objects::<H>()?;
+        let mut graph = ranges::history(ctx, &objects)?;
+        // A merge already reachable from the current upstream is not
+        // part of the local replay range. Stop at its first shared parent.
+        let upstream = revision::resolve::<H>(ctx, b"@{upstream}").ok().map(|v| v.id);
+        let bases = if let Some(upstream) = upstream { graph.merge_bases(tip, &[upstream])? } else { Vec::new() };
+        let mut pos = graph.position(tip)?;
+        while !bases.contains(&graph.id(pos)?) {
+            match graph.get(pos)?.parents {
+                [] => break,
+                [parent] => pos = *parent,
+                _ => return Err(Error::unsupported("nonlinear rebase history")),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostash: bool) -> Result<bool> {
@@ -198,12 +237,18 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let action = fetch::action(b"pull", args);
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     merge::preflight_pull(ctx, &opts.merge)?;
+    if !opts.dry {
+        preflight_local::<H>(ctx, head.id, opts.rebase == Some(true))?;
+    }
     if opts.rebase == Some(true) {
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
         rebase::preflight_pull(ctx, &opts.rebase_args)?;
         if !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
             return Ok(ExitStatus::Fatal);
         }
+    }
+    if head.id.is_none() {
+        opts.fetch.insert(0, "--update-head-ok".into());
     }
     // Git builtin/pull.c: run_fetch is a child whose failures collapse
     // to one. The merge/rebase child's own status is returned unchanged.
@@ -220,6 +265,12 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let next = target::<H>(ctx)?;
     let objects = ctx.objects::<H>()?;
     let Some(before) = head.id else {
+        // An explicit src:dst may already have created the unborn branch.
+        // The initial-pull HEAD log entry is still a separate update.
+        let observed = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
+        if observed.name != head.name || observed.id.is_some_and(|id| id != next) {
+            return Err(Error::invalid("HEAD changed during initial pull"));
+        }
         let tree = revision::tree(&objects, next, &mut Vec::new())?;
         if !switch::transition(ctx, &objects, None, tree, switch::Operation::Switch, false)? {
             return Ok(ExitStatus::Failure);
@@ -227,7 +278,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             change: Change::Set(next),
-            expected: Expected::Missing,
+            expected: observed.id.map_or(Expected::Missing, Expected::Id),
             follow: Follow::Dereference,
             message: b"initial pull",
         };
@@ -260,18 +311,6 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         rebase::pull(ctx, &opts.rebase_args, &action)
     } else {
-        let saved = if opts.autostash == Some(true) && !graph.is_ancestor(next, before)? {
-            autostash::Saved::create(ctx, &objects, before)?
-        } else {
-            None
-        };
-        let status = merge::pull(ctx, &opts.merge, &action)?;
-        if status == ExitStatus::Success
-            && let Some(saved) = saved
-        {
-            saved.apply(ctx)?;
-            refs::cleanup_auto_merge(ctx, &*refs::store::<H>(ctx)?, &ctx.repo.config.committer()?)?;
-        }
-        Ok(status)
+        merge::pull(ctx, &opts.merge, &action)
     }
 }

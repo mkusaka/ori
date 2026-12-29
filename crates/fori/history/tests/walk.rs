@@ -186,6 +186,17 @@ fn first_page() -> Test {
     assert_eq!(ids, expected);
     assert_eq!(history.object_reads(), 11);
     println!("10 bodies in four pages / 20,000: {} object reads", history.object_reads());
+    let mut history = History::new(&store, Overrides::default());
+    let &head = tips.first().ok_or("no head")?;
+    let mut pos = history.position(head)?;
+    for _ in 0..24 {
+        pos = *history.get(pos)?.parents.first().ok_or("short first-parent chain")?;
+    }
+    let old = history.id(pos)?;
+    assert_eq!(history.merge_bases(head, &[old])?, vec![old]);
+    assert_eq!(history.merge_bases(old, &[head])?, vec![old]);
+    println!("merge-base HEAD HEAD~24 / 20,000: {} object reads including suffix resolution", history.object_reads());
+    assert_eq!(history.object_reads(), 25);
     repo.git(&["commit-graph", "write", "--reachable", "--changed-paths"], "")?;
     let objects = repo.0.join(".git/objects");
     let size = std::fs::metadata(objects.join("info/commit-graph"))?.len();

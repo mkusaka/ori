@@ -37,6 +37,8 @@ struct Options {
     no_head: bool,
     append: bool,
     no_recurse: bool,
+    update_shallow: bool,
+    update_head: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -93,6 +95,10 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             b"--filter" if argv.next() == Some(b"blob:none") => opts.filter = true,
             b"-k" | b"--keep" => opts.keep = true,
             b"--prefetch" => opts.prefetch = true,
+            b"--update-shallow" => opts.update_shallow = true,
+            b"--update-head-ok" | b"-u" => opts.update_head = true,
+            b"--no-update-head-ok" => opts.update_head = false,
+            b"--no-update-shallow" => opts.update_shallow = false,
             b"--set-upstream" => opts.set_upstream = true,
             b"--prune-tags" | b"-P" => opts.prune_tags = Some(true),
             b"--no-prune-tags" => opts.prune_tags = Some(false),
@@ -245,7 +251,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             return Ok(ExitStatus::Success);
         }
     }
-    let peer = transfer::open(config, &ctx.cwd, &remote.url)?;
+    let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
     let status = match layout.format {
@@ -277,6 +283,7 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString]) -> Result
         (opts.prune == Some(false), "--no-prune"),
         (opts.prune_tags == Some(true), "--prune-tags"),
         (opts.prune_tags == Some(false), "--no-prune-tags"),
+        (opts.update_head, "--update-head-ok"),
         (opts.force, "--force"),
         (opts.keep, "--keep"),
         (opts.no_recurse, "--no-recurse-submodules"),
@@ -354,7 +361,7 @@ fn fetch<H: HashKind>(
     if matches!(opts.depth, Some(fori_net::protocol::Depth::Unshallow)) && !shallow {
         return Err(Error::invalid("--unshallow on a complete repository"));
     }
-    if !session.shallow.is_empty() {
+    if !session.shallow.is_empty() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
@@ -373,6 +380,9 @@ fn fetch<H: HashKind>(
         }
     };
     let mut options = receive::options::<H>(ctx, opts.keep)?;
+    if opts.update_shallow {
+        options.update_shallow();
+    }
     if opts.filter {
         if !session.supports_filter() {
             eprintln!("warning: filtering not recognized by server, ignoring");
@@ -380,7 +390,7 @@ fn fetch<H: HashKind>(
         options.promisor(Vec::new());
     }
     let plan = Plan::select(&list, remote, &specs, &configured, opts.tags)?;
-    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force)?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
@@ -427,13 +437,13 @@ fn fetch<H: HashKind>(
     if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
         let active = if specs.is_empty() { &configured } else { &specs };
         backfill = plan.backfill(&list, active, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, false)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             let mut present = Vec::new();
             store.probe(&ids, &mut present)?;
             if present.contains(&false) {
-                let peer = transfer::open(&ctx.repo.config, &ctx.cwd, &remote.url)?;
+                let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?;
                 let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
                 tag_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
             }

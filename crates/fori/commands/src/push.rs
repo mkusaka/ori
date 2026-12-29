@@ -294,6 +294,7 @@ fn push<'a, H: HashKind>(
         .filter(|r| r.decision.send())
         .map(|r| Update { old: r.change.old, new: r.change.new, name: r.change.name })
         .collect();
+    let mut unpack_failed = false;
     if opts.dry || changes.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
     } else {
@@ -315,9 +316,14 @@ fn push<'a, H: HashKind>(
             })
             .map_err(transfer::transport_error)?;
         for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(statuses) {
-            if let Status::Rejected(reason) = status {
-                row.refusal = Some(reason);
-            }
+            row.refusal = match status {
+                Status::Accepted => None,
+                Status::Rejected(reason) => Some(reason),
+                Status::UnpackFailed(reason) => {
+                    unpack_failed = true;
+                    Some(reason)
+                }
+            };
         }
     }
     if !opts.dry && !opts.plumbing {
@@ -344,6 +350,11 @@ fn push<'a, H: HashKind>(
         return Ok(helper_status(&listing, &rows, out));
     }
     let result = report(minimum, &store, url, &rows, &opts, out)?;
+    // Git transport.c: a per-ref hook rejection completes the protocol;
+    // an unpack failure does not get the final porcelain marker.
+    if opts.porcelain && !unpack_failed {
+        out.extend_from_slice(b"Done\n");
+    }
     if opts.plumbing {
         return Ok(result);
     }
@@ -519,7 +530,6 @@ fn report<H: HashKind>(
     }
     if opts.porcelain {
         out.extend_from_slice(&data);
-        out.extend_from_slice(b"Done\n");
     } else {
         if !header && !opts.quiet {
             data.extend_from_slice(b"Everything up-to-date\n");

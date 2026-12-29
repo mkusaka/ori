@@ -116,10 +116,11 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         }
     }
     let Some(raw) = args.next() else { return Ok(ExitStatus::Usage) };
-    let dest = match args.next() {
-        Some(value) => cwd.join(path(value)),
-        None => cwd.join(guess(raw, opts.init.bare)?),
+    let display = match args.next() {
+        Some(value) => path(value).to_owned(),
+        None => guess(raw, opts.init.bare)?,
     };
+    let dest = cwd.join(&display);
     if args.next().is_some() {
         return Ok(ExitStatus::Usage);
     }
@@ -178,7 +179,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     }
     let remote = Remote::new(name, url);
     let peer = transfer::open(config, cwd, &remote.url)?;
-    let request = Request { cwd, config, dest, local, opts, remote, overrides };
+    let request = Request { cwd, config, dest, display, local, opts, remote, overrides };
     match peer.format() {
         Format::Sha1 => create::<Sha1>(request, peer, out),
         Format::Sha256 => create::<Sha256>(request, peer, out),
@@ -189,6 +190,7 @@ struct Request<'a> {
     cwd: &'a Path,
     config: &'a Config,
     dest: PathBuf,
+    display: PathBuf,
     local: Option<PathBuf>,
     opts: Options<'a>,
     remote: Remote<'a>,
@@ -196,7 +198,7 @@ struct Request<'a> {
 }
 
 fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Write) -> Result<ExitStatus> {
-    let Request { cwd, config, dest, local, opts, remote, overrides } = request;
+    let Request { cwd, config, dest, display, local, opts, remote, overrides } = request;
     let (listing, session) = Listing::<H>::read(peer)?;
     if opts.depth.is_some() && !session.supports_depth() {
         return Err(Error::unsupported("server lacks v2 shallow support"));
@@ -254,7 +256,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     };
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
     if !init.quiet {
-        eprintln!("Cloning into {}'{}'...", if bare { "bare repository " } else { "" }, dest.display());
+        eprintln!("Cloning into {}'{}'...", if bare { "bare repository " } else { "" }, display.display());
     }
     let (git, _, pending) = init.create(cwd, &dest, config)?;
     let mut ctx = Context {
@@ -302,6 +304,9 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     if let Some(src) = local.as_deref() {
         session.finish().map_err(transfer::transport_error)?;
         local::clone_objects(src, &ctx.repo.layout.objects_dir, !opts.copy, opts.local == Some(true))?;
+        if !init.quiet {
+            eprintln!("done.");
+        }
         let mut history = fori_history::History::new(&store, Default::default());
         let ids = pack_objects::closure(&store, &mut history, &tips, &mut HashSet::new())?;
         let mut present = Vec::new();

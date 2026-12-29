@@ -165,6 +165,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             }
             b"-" if path.is_some() && rev.is_none() => rev = Some(arg.as_os_str()),
             b"-b" | b"-B" => {
+                if create.is_some() && replace != (arg == "-B") {
+                    return Err(Error::invalid("options '-b', '-B', and '--detach' cannot be used together"));
+                }
                 replace = arg == "-B";
                 let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
                 create = Some(name.as_os_str());
@@ -177,11 +180,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let Some(path) = path else { return Ok(ExitStatus::Usage) };
     let basename = path.file_name().ok_or_else(|| Error::invalid("invalid worktree name"))?;
-    if orphan && (detach || !checkout || rev.is_some() || track.is_some()) {
-        return Err(Error::invalid("incompatible options for orphan worktree"));
-    }
     if detach && create.is_some() {
-        return Err(Error::invalid("cannot use -b with --detach"));
+        return Err(Error::invalid("options '-b', '-B', and '--detach' cannot be used together"));
+    }
+    if orphan {
+        for (active, flag) in [(detach, "--detach"), (track.is_some(), "--track"), (!checkout, "--no-checkout")] {
+            if active {
+                return Err(Error::invalid(format!("options '--orphan' and '{flag}' cannot be used together")));
+            }
+        }
+        if rev.is_some() {
+            return Err(Error::invalid("option '--orphan' and commit-ish cannot be used together"));
+        }
     }
     if !basename.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) || basename == ".git" {
         return Err(Error::unsupported("worktree name normalization"));
@@ -237,9 +247,20 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if track.is_some() && create.is_none() {
         return Err(Error::invalid("--track requires a new branch"));
     }
-    if create.is_some() && start == "HEAD" && rev.is_none() && store.resolve(RefName::new(b"HEAD")?)?.id.is_none() {
+    if !orphan
+        && create.is_some()
+        && start == "HEAD"
+        && rev.is_none()
+        && store.resolve(RefName::new(b"HEAD")?)?.id.is_none()
+    {
+        if !quiet {
+            eprintln!("No possible source branch, inferring '--orphan'");
+        }
+        if track.is_some() {
+            return Err(Error::invalid("options '--orphan' and '--track' cannot be used together"));
+        }
         if !checkout {
-            return Err(Error::unsupported("unborn worktree without checkout"));
+            return Err(Error::invalid("options '--orphan' and '--no-checkout' cannot be used together"));
         }
         orphan = true;
     }

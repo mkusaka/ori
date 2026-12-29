@@ -208,8 +208,8 @@ fn ident(line: &[u8], policy: &Fsck) -> Result<()> {
     if std::str::from_utf8(date).ok().and_then(|v| v.parse::<i64>().ok()).is_none() {
         return policy.issue("baddateoverflow");
     }
-    if !matches!(fields.next(), Some([b'+' | b'-', zone @ ..]) if zone.len()==4 && zone.iter().all(u8::is_ascii_digit))
-    {
+    let Some(zone) = fields.next() else { return policy.issue("baddate") };
+    if !matches!(zone, [b'+' | b'-', digits @ ..] if digits.len()==4 && digits.iter().all(u8::is_ascii_digit)) {
         return policy.issue("badtimezone");
     }
     Ok(())
@@ -234,9 +234,11 @@ fn commit<H: HashKind>(
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
     let mut lines = headers(data)?.peekable();
-    link(Id::parse(field(lines.next(), b"tree ")?)?, ObjectKind::Tree)?;
+    let tree = field(lines.next(), b"tree ").map_err(|_| Error::corrupt("missingtree"))?;
+    link(Id::parse(tree).map_err(|_| Error::corrupt("badtreesha1"))?, ObjectKind::Tree)?;
     while let Some(parent) = lines.next_if(|l| l.starts_with(b"parent ")) {
-        link(Id::parse(field(Some(parent), b"parent ")?)?, ObjectKind::Commit)?;
+        let id = Id::parse(field(Some(parent), b"parent ")?).map_err(|_| Error::corrupt("badparentsha1"))?;
+        link(id, ObjectKind::Commit)?;
     }
     let mut authors = 0;
     while let Some(author) = lines.next_if(|l| l.starts_with(b"author ")) {
@@ -260,9 +262,11 @@ fn commit<H: HashKind>(
 }
 fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
     let mut lines = headers(data)?.peekable();
-    let id = Id::parse(field(lines.next(), b"object ")?)?;
-    let kind = ObjectKind::from_name(field(lines.next(), b"type ")?).ok_or_else(invalid)?;
-    let name = field(lines.next(), b"tag ")?;
+    let object = field(lines.next(), b"object ").map_err(|_| Error::corrupt("missingobject"))?;
+    let id = Id::parse(object).map_err(|_| Error::corrupt("badobjectsha1"))?;
+    let ty = field(lines.next(), b"type ").map_err(|_| Error::corrupt("missingtypeentry"))?;
+    let kind = ObjectKind::from_name(ty).ok_or_else(|| Error::corrupt("badtype"))?;
+    let name = field(lines.next(), b"tag ").map_err(|_| Error::corrupt("missingtagentry"))?;
     if name.ends_with(b".")
         || name.split(|&c| c == b'/').any(|part| part.is_empty() || part.starts_with(b".") || part.ends_with(b".lock"))
         || name.windows(2).any(|p| matches!(p, b".." | b"@{"))

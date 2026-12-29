@@ -20,6 +20,7 @@ pub(crate) struct Options<'a> {
 #[derive(Clone, Copy, PartialEq)]
 enum Source {
     Fetch,
+    UpdateShallow,
     Clone,
     RejectShallow,
 }
@@ -44,6 +45,10 @@ impl Keep {
 impl Options<'_> {
     pub(crate) fn thin(&mut self, enabled: bool) {
         self.receive.fix_thin = enabled;
+    }
+
+    pub(crate) fn update_shallow(&mut self) {
+        self.source = Source::UpdateShallow;
     }
 
     pub(crate) fn clone_source(&mut self, reject_shallow: bool) {
@@ -146,8 +151,9 @@ pub(crate) fn fetch<H: HashKind>(
         session.request_thin();
     }
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
-    let cloning = options.source != Source::Fetch;
-    let mut stream = if cloning && !session.shallow.is_empty() {
+    let accept_boundary = options.source != Source::Fetch;
+    let updating = options.source == Source::UpdateShallow && depth.is_none();
+    let mut stream = if accept_boundary && !session.shallow.is_empty() {
         if options.source == Source::RejectShallow {
             return Err(Error::invalid("source repository is shallow, reject to clone."));
         }
@@ -155,24 +161,37 @@ pub(crate) fn fetch<H: HashKind>(
             boundary.change(id, true).map_err(transport_error)?;
         }
         session.fetch(&wants, &haves).map_err(transport_error)?
-    } else if filtered || depth.is_some() || !boundary.original.is_empty() || cloning && session.supports_depth() {
+    } else if filtered
+        || depth.is_some()
+        || !boundary.original.is_empty()
+        || accept_boundary && session.supports_depth()
+    {
         let original = std::mem::take(&mut boundary.original);
         let stream = session
             .fetch_with(&wants, &haves, &original, depth, filtered, |id, add| {
-                if depth.is_none() && original.is_empty() && options.source != Source::Clone {
+                if depth.is_none()
+                    && original.is_empty()
+                    && matches!(options.source, Source::Fetch | Source::RejectShallow)
+                {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
+                }
+                if updating && !add {
+                    return Err(std::io::Error::other("unexpected unshallow without a depth request"));
                 }
                 boundary.change(id, add)
             })
             .map_err(transport_error)?;
         boundary.original = original;
-        if depth.is_some() || !boundary.original.is_empty() {
+        if !updating && (depth.is_some() || !boundary.original.is_empty()) {
             boundary.prepare()?;
         }
         stream
     } else {
         negotiate::start(session, store, options.algorithm, &wants, &haves)?
     };
+    if updating {
+        boundary.exclude_complete(store)?;
+    }
     // Choose the installation mode from the transmitted count, before
     // resolving thin bases. The receiver still checks the entire header.
     use std::io::Read;
@@ -198,7 +217,7 @@ pub(crate) fn fetch<H: HashKind>(
     } else {
         Some(verified.install()?)
     };
-    if cloning && depth.is_none() && boundary.original.is_empty() {
+    if updating || accept_boundary && depth.is_none() && boundary.original.is_empty() {
         boundary.prepare_clone(store)?;
     }
     boundary.commit(store)?;

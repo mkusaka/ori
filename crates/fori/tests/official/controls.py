@@ -10,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from run import calls, collect_trace, compare, exit_status, parse, prepare, run, share
+from run import calls, collect_trace, compare, exit_status, parse, prepare, run, share, table
 
 
 def main(wrapper, build):
@@ -130,7 +130,15 @@ def metrics():
         row = compare('probe', tap, tap, trace, {})
         assert row['passed'] == 5 and row['passed_by_fori_alone'] == 1
         row['alerts'].clear()
-        row['commands'] = {'add': {'fori': 1, 'unsupported': 3, 'passed': 5}}
+        row['commands'] = {'add': {'fori': 1, 'unsupported': 3, 'passed': 5},
+                           'difftool--helper': {'fori': 1000, 'interrupted': 3},
+                           'web--browse': {'unsupported': 10}, 'sh-i18n--envsubst': {'fori': 42}}
+        with redirect_stdout(StringIO()) as output:
+            summary, raw = table([row])
+        assert summary['excluded_helpers'] == 1055 and raw['web--browse']['unsupported'] == 10
+        assert 'Calls: 1 by fori, 3 passed on (25.00%' in output.getvalue()
+        assert '1 passed by fori alone' in output.getvalue()
+        print('three recursive helpers excluded from coverage; raw counts retained')
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             assert exit_status([row]) == 0
             row['commands']['add']['unsupported'] = 4

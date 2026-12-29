@@ -132,6 +132,7 @@ pub struct Merged<H: HashKind> {
 
 #[derive(Clone, Copy)]
 pub struct Options<'a> {
+    pub max_depth: usize,
     pub renames: Option<Renames>,
     pub labels: [&'a [u8]; 3],
     pub favor: Favor,
@@ -146,6 +147,7 @@ pub struct Options<'a> {
 impl Default for Options<'_> {
     fn default() -> Self {
         Self {
+            max_depth: 2048,
             renames: Some(Renames::default()),
             labels: [b"base", b"ours", b"theirs"],
             favor: Favor::Conflict,
@@ -196,7 +198,7 @@ fn integrate<H: HashKind>(
         }
         return Ok(Merged { root, plan });
     }
-    let mut scan = Scan::default();
+    let mut scan = Scan { max_depth: options.max_depth, ..Scan::default() };
     scan.open(store, &mut Vec::new(), roots.map(Some))?;
     let mut entries = Entries::new();
     let mut merger = Merger::default();

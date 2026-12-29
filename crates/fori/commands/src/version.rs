@@ -1,6 +1,6 @@
 use crate::{ExitStatus, Standalone, output_error};
-use fori_core::Result;
-use std::{env::consts::ARCH, ffi::OsString, os::unix::ffi::OsStrExt};
+use fori_core::{Error, Result};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut details = false;
@@ -16,19 +16,11 @@ pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitSta
             _ => (),
         }
     }
-    ctx.out.write_all(b"git version 2.98.0\n").map_err(output_error)?;
     if details {
-        // Report this binary's backends, not those of the reference installation.
-        let cpu = if cfg!(all(target_os = "macos", target_arch = "aarch64")) { "arm64" } else { ARCH };
-        writeln!(
-            ctx.out,
-            "cpu: {cpu}\nno commit associated with this build\nsizeof-long: {}\nsizeof-size_t: {}\n\
-             shell-path: /bin/sh\nrust: enabled\nSHA-1: SHA1_DC\nSHA-256: sha2\n\
-             default-ref-storage-format: files\ndefault-hash: sha1",
-            size_of::<std::ffi::c_long>(),
-            size_of::<usize>(),
-        )
-        .map_err(output_error)?;
+        // The socket client and private watcher do not implement Git's
+        // fsmonitor--daemon management interface. Do not claim that feature.
+        return Err(Error::unsupported("version --build-options backend inventory"));
     }
+    ctx.out.write_all(b"git version 2.98.0\n").map_err(output_error)?;
     Ok(ExitStatus::Success)
 }

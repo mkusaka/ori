@@ -29,6 +29,7 @@ struct Options {
     tags: bool,
     root: bool,
     verbose: bool,
+    progress: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -58,7 +59,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"lost-found" => opts.lost_found = on,
             b"reflogs" => opts.logs = on,
             b"cache" => opts.cache = on,
-            b"progress" => (),
+            b"progress" => opts.progress = on,
             b"references" => opts.references = on,
             b"tags" => opts.tags = on,
             b"root" => opts.root = on,
@@ -491,14 +492,15 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         let check_graph = ctx.repo.config.boolean("core.commitgraph", true)?;
         let check_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
         for dir in store.dirs().take(if opts.full { usize::MAX } else { 1 }) {
-            if check_midx && let Err(err) = store.verify_multi_pack_index(dir) {
-                if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
-                    return Err(err);
-                }
-                inventory.corrupt(err);
+            if check_midx && crate::multi_pack_index::verify(&store, dir, opts.progress)? != ExitStatus::Success {
+                inventory.errors |= 1;
             }
             if check_graph
-                && crate::commit_graph::verify(&store, dir, crate::commit_graph::Check::Fsck)? != ExitStatus::Success
+                && crate::commit_graph::verify(
+                    &store,
+                    dir,
+                    crate::commit_graph::Check::Fsck { progress: opts.progress },
+                )? != ExitStatus::Success
             {
                 inventory.errors |= 1;
             }

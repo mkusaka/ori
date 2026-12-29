@@ -55,6 +55,35 @@ struct Destination {
     saved: Option<SavedLog>,
     log: Option<ClosedLock>,
     reference: Option<ClosedLock>,
+    nested: Option<Nested>,
+}
+
+// For m -> m/m neither destination lock fits beneath the old loose file.
+// Stage outside refs, then acquire the final locks after the deletion hook.
+struct Nested {
+    name: Vec<u8>,
+    reference: (PathBuf, TempFile),
+    log: Option<(PathBuf, TempFile)>,
+}
+
+impl Nested {
+    fn publish(self) -> Result<()> {
+        let name = RefName::new(&self.name)?;
+        let (path, reference) = self.reference;
+        check_path(&path, name, false)?;
+        parents(&path)?;
+        let _guard = Lock::take(&path, FileMode::Normal)?;
+        if let Some((log, file)) = self.log {
+            check_path(&log, name, true)?;
+            parents(&log)?;
+            let _log_guard = Lock::take(&log, FileMode::Normal)?;
+            file.persist_new(&log)?;
+            crate::published();
+        }
+        reference.persist_new(&path)?;
+        crate::published();
+        Ok(())
+    }
 }
 struct PackedDelete {
     _lock: Lock,
@@ -227,6 +256,9 @@ impl Prepared<'_> {
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         if let Some(dest) = self.destination.take() {
+            if let Some(nested) = dest.nested {
+                nested.publish()?;
+            }
             if let Some(log) = dest.log {
                 log.commit()?;
                 crate::published();
@@ -284,6 +316,14 @@ impl<H: HashKind> Files<H> {
         } else {
             tx.relocations(mode)?
         };
+        if mode == crate::Relocation::Branch
+            && let [[source, dest]] = pairs
+            && source.change == Change::Delete
+            && dest.name.as_bytes().strip_prefix(source.name.as_bytes()).is_some_and(|suffix| suffix.starts_with(b"/"))
+        {
+            tx.edits = std::slice::from_ref(source);
+            return self.prepare_nested(tx, source, dest);
+        }
         let mut created = NewParents::default();
         for [_, dest] in pairs {
             for log in [false, true] {
@@ -332,7 +372,7 @@ impl<H: HashKind> Files<H> {
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
         }
-        let mut destination = Destination { saved, log: None, reference: None };
+        let mut destination = Destination { saved, log: None, reference: None, nested: None };
         for item in &mut prepared.updates {
             if item.log == dst && same && rename {
                 destination.reference = item.lock.take();
@@ -355,6 +395,49 @@ impl<H: HashKind> Files<H> {
             &log_record(id, id, committer, dest.message),
         )?;
         prepared.destination = Some(Box::new(destination));
+        Ok(prepared)
+    }
+
+    fn prepare_nested<'a>(
+        &self,
+        tx: Transaction<'a, H>,
+        source: &Edit<'_, H>,
+        dest: &Edit<'_, H>,
+    ) -> Result<Prepared<'a>> {
+        let Change::Set(id) = dest.change else { return Err(Error::invalid("expected direct branch")) };
+        if dest.expected != Expected::Missing || self.read(dest.name)?.is_some() {
+            return Err(Error::invalid("reference has unexpected old value"));
+        }
+        let src = self.path(source.name, true)?;
+        check_path(&src, source.name, true)?;
+        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))?;
+        let create = creates(tx.logs, dest.name.as_bytes());
+        let line = log_record(id, id, tx.committer, dest.message);
+        let mut prepared = self.prepare(tx)?;
+        if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
+            return Err(Error::invalid("cannot move symbolic branch"));
+        }
+        let mut reference = TempFile::new(&self.common, FileMode::Normal)?;
+        adjust(reference.file(), reference.path(), self.shared)?;
+        writeln!(reference, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", reference.path(), e))?;
+        if self.sync {
+            fori_core::fsync(reference.file()).map_err(|e| Error::io("sync reference", reference.path(), e))?;
+        }
+        let log = if saved.is_some() || create {
+            let mut file = TempFile::new(&self.common, FileMode::Normal)?;
+            adjust(file.file(), file.path(), self.shared)?;
+            if let Some(old) = &saved {
+                let mut input = fs::File::open(&old.saved).map_err(|e| Error::io("read reflog", &old.saved, e))?;
+                io::copy(&mut input, &mut file).map_err(|e| Error::io("copy reflog", file.path(), e))?;
+            }
+            file.write_all(&line).map_err(|e| Error::io("write reflog", file.path(), e))?;
+            Some((self.path(dest.name, true)?, file))
+        } else {
+            None
+        };
+        let nested =
+            Nested { name: dest.name.as_bytes().to_vec(), reference: (self.path(dest.name, false)?, reference), log };
+        prepared.destination = Some(Box::new(Destination { saved, log: None, reference: None, nested: Some(nested) }));
         Ok(prepared)
     }
 
@@ -430,8 +513,8 @@ impl<H: HashKind> Files<H> {
                 if !(name.is_root() || current.starts_with(b"refs/")) {
                     return Err(Error::invalid("invalid symbolic reference destination"));
                 }
-                check_path(&self.path(name, false)?, name, false)?;
-                check_path(&self.path(name, true)?, name, true)?;
+                check_path(&self.path(name, false)?, name, false).map_err(|e| self.ancestor_error(name, e))?;
+                check_path(&self.path(name, true)?, name, true).map_err(|e| self.ancestor_error(name, e))?;
                 if !names.insert(current.clone()) {
                     if !chain.is_empty() {
                         return Err(crate::transaction::duplicate_via(&current, edit.name.as_bytes()));
@@ -439,7 +522,7 @@ impl<H: HashKind> Files<H> {
                     return Err(Error::invalid("duplicate reference target"));
                 }
                 let path = self.path(name, false)?;
-                parents(&path)?;
+                parents(&path).map_err(|e| self.ancestor_error(name, e))?;
                 let lock = match self.loose_timeout.take(&path) {
                     Ok(lock) => lock,
                     Err(error) => {
@@ -484,7 +567,7 @@ impl<H: HashKind> Files<H> {
                 Expected::Symbolic(dest) => matches!(&raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
-                return Err(Error::invalid("reference has unexpected old value"));
+                return Err(crate::transaction::mismatch(&current, edit.expected, old));
             }
             let path = self.path(name, false)?;
             let mut write_id = recreate;
@@ -574,24 +657,56 @@ impl<H: HashKind> Files<H> {
         Ok(prepared)
     }
 
+    fn ancestor_error(&self, name: RefName<'_>, error: Error) -> Error {
+        if matches!(error.reason(), fori_core::Reason::Io {source, ..} if matches!(source.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory))
+        {
+            let bytes = name.as_bytes();
+            for i in memchr::memchr_iter(b'/', bytes) {
+                if let Some(parent) = bytes.get(..i).and_then(|p| RefName::new(p).ok())
+                    && matches!(self.read(parent), Ok(Some(_)))
+                {
+                    return conflict(bytes, parent.as_bytes());
+                }
+            }
+        }
+        error
+    }
+
     fn check_conflicts(&self, name: RefName<'_>, names: &BTreeSet<Vec<u8>>) -> Result<()> {
         let bytes = name.as_bytes();
         let mut prefix = bytes.to_vec();
         prefix.push(b'/');
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
-        if packed.scan(&prefix).next().is_some() || names.iter().any(|n| n.starts_with(&prefix)) {
-            return Err(Error::invalid("reference has descendants"));
+        if let Some(child) = packed.scan(&prefix).next() {
+            return Err(conflict(bytes, child.name.as_bytes()));
+        }
+        if let Some(child) = names.iter().find(|n| n.starts_with(&prefix)) {
+            return Err(conflict(bytes, child));
         }
         for i in memchr::memchr_iter(b'/', bytes) {
             if let Some(parent) = bytes.get(..i)
                 && (names.contains(parent) || packed.get(RefName::new(parent)?).is_some())
             {
-                return Err(Error::invalid("reference has a conflicting ancestor"));
+                return Err(conflict(bytes, parent));
             }
         }
-        remove_empty_tree(&self.path(name, false)?)
+        remove_empty_tree(&self.path(name, false)?).map_err(|e| {
+            let mut refs = std::collections::BTreeMap::new();
+            if self.overlay(&prefix, false, &mut refs, &mut BTreeSet::new()).is_ok()
+                && let Some((child, _)) = refs.first_key_value()
+            {
+                return conflict(bytes, child);
+            }
+            e
+        })
     }
+}
+
+fn conflict(name: &[u8], existing: &[u8]) -> Error {
+    let name = String::from_utf8_lossy(name);
+    let existing = String::from_utf8_lossy(existing);
+    Error::invalid(format!("cannot lock ref '{name}': '{existing}' exists; cannot create '{name}'"))
 }
 
 fn remove_empty_tree(path: &Path) -> Result<()> {

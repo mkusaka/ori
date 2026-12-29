@@ -43,6 +43,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
     refs: &dyn RefStore<H>,
     plan: &'a Plan<'_, H>,
     force: bool,
+    update_head: bool,
 ) -> Result<Vec<Update<'a, H>>> {
     let layout = &ctx.repo.layout;
     let mut targets = Vec::new();
@@ -53,7 +54,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
         if let Some(name) = dest {
             let bytes = name.as_bytes();
             if bytes.starts_with(b"refs/heads/") {
-                if layout.worktree.is_some() {
+                if !update_head && layout.worktree.is_some() {
                     if head.is_none() {
                         head = Some(refs.resolve(RefName::new(b"HEAD")?)?.name);
                     }
@@ -61,7 +62,12 @@ pub(crate) fn prepare<'a, H: HashKind>(
                         return Err(Error::invalid("refusing to fetch into checked out branch"));
                     }
                 }
-                if layout.common_dir.join("worktrees").try_exists().map_err(|e| Error::io("stat", "worktrees", e))?
+                if !update_head
+                    && layout
+                        .common_dir
+                        .join("worktrees")
+                        .try_exists()
+                        .map_err(|e| Error::io("stat", "worktrees", e))?
                     && crate::branch::change::in_use(ctx, refs, bytes)?.is_some()
                 {
                     return Err(Error::invalid("refusing to fetch into checked out branch"));

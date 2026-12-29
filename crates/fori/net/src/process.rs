@@ -27,20 +27,22 @@ impl Version {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Service {
+pub(crate) enum Service<'a> {
     Fetch(Version),
+    Custom(Version, &'a OsStr),
     Push,
 }
-impl Service {
-    pub(crate) fn program(self) -> &'static str {
+impl<'a> Service<'a> {
+    pub(crate) fn program(self) -> &'a OsStr {
         match self {
-            Self::Fetch(_) => "git-upload-pack",
-            Self::Push => "git-receive-pack",
+            Self::Fetch(_) => OsStr::new("git-upload-pack"),
+            Self::Custom(_, program) => program,
+            Self::Push => OsStr::new("git-receive-pack"),
         }
     }
     pub(crate) fn version(self) -> Version {
         match self {
-            Self::Fetch(version) => version,
+            Self::Fetch(version) | Self::Custom(version, _) => version,
             Self::Push => Version::V0,
         }
     }
@@ -120,7 +122,7 @@ fn check(value: &OsStr) -> io::Result<()> {
     }
     Ok(())
 }
-fn remote(service: Service, path: &OsStr) -> OsString {
+fn remote(service: Service<'_>, path: &OsStr) -> OsString {
     let mut bytes = service.program().as_bytes().to_vec();
     bytes.extend_from_slice(b" '");
     for &c in path.as_bytes() {
@@ -184,7 +186,7 @@ impl Ssh {
         host: &OsStr,
         port: Option<u16>,
         path: &OsStr,
-        service: Service,
+        service: Service<'_>,
         cwd: &Path,
     ) -> io::Result<Upload> {
         let version = service.version();

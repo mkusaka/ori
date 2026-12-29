@@ -12,6 +12,7 @@ pub(crate) struct Format {
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
+    pub(crate) notes_disabled: bool,
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
     pub(crate) decorate: bool,
@@ -130,7 +131,7 @@ fn subject(s: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(line.trim_ascii_end());
     }
 }
-fn indent(msg: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn indent(msg: &[u8], out: &mut Vec<u8>) {
     for line in msg.trim_ascii_end().split(|&b| b == b'\n') {
         let line = line.trim_ascii_end();
         out.extend_from_slice(b"    ");
@@ -317,7 +318,7 @@ impl<H: HashKind> Entry<'_, H> {
                     b'b' => out.extend_from_slice(body),
                     b'B' => out.extend_from_slice(msg),
                     b'e' => out.extend_from_slice(self.encoding.unwrap_or_default()),
-                    b'N' => out.extend_from_slice(self.notes),
+                    b'N' if !fmt.notes_disabled => out.extend_from_slice(self.notes),
                     b'x' if tail.get(..2).is_some_and(|digits| digits.iter().all(u8::is_ascii_hexdigit)) => {
                         let (hex, next) = tail.split_at_checked(2).ok_or_else(|| Error::invalid("hex escape"))?;
                         out.push(
@@ -434,10 +435,7 @@ impl<H: HashKind> Entry<'_, H> {
         }
         out.push(b'\n');
         indent(if style == b"short" { title } else { msg }, out);
-        if !self.notes.is_empty() {
-            out.extend_from_slice(b"\nNotes:\n");
-            indent(self.notes, out);
-        }
+        out.extend_from_slice(self.notes);
         Ok(())
     }
 }

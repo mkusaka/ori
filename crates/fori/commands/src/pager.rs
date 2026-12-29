@@ -48,14 +48,14 @@ pub(super) fn select(
     forced: Option<bool>,
     cwd: &Path,
 ) -> Result<Option<Command>> {
-    if forced == Some(false) || !io::stdout().is_terminal() {
+    if forced == Some(false) {
         return Ok(None);
     }
     let mut selected = None;
-    if forced.is_none() {
-        // git.c checks pager.<cmd> only during setup. Delayed builtins
-        // request it themselves only when displaying a list.
-        if matches!(
+    // git.c checks pager.<cmd> only during setup. Delayed builtins
+    // request it themselves only when displaying a list.
+    if forced.is_none()
+        && (matches!(
             name,
             b"check-ref-format"
                 | b"clone"
@@ -66,10 +66,14 @@ pub(super) fn select(
                 | b"stripspace"
                 | b"verify-pack"
                 | b"version"
-        ) || matches!(name, b"branch" | b"tag" | b"config") && !default_on(name, args)
-        {
-            return Ok(None);
-        }
+        ) || matches!(name, b"branch" | b"tag" | b"config") && !default_on(name, args))
+    {
+        return Ok(None);
+    }
+    if !io::stdout().is_terminal() {
+        return Ok(None);
+    }
+    if forced.is_none() {
         let key = format!("pager.{}", String::from_utf8_lossy(name));
         let enabled = match config.raw(&key) {
             None => default_on(name, args),

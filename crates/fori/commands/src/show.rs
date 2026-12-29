@@ -10,12 +10,14 @@ pub(crate) fn object<H: HashKind>(
     mut id: Id<H>,
     arg: &[u8],
     date: &[u8],
-) -> Result<Option<Id<H>>> {
+    replacements: Option<&fori_history::Overrides<H>>,
+) -> Result<Option<(Id<H>, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
     for _ in 0..128 {
-        match store.read(&id, &mut buf)? {
-            ObjectKind::Commit => return Ok(Some(id)),
+        let source = if let Some(map) = replacements { map.resolve(id)? } else { id };
+        match store.read(&source, &mut buf)? {
+            ObjectKind::Commit => return Ok(Some((id, buf))),
             ObjectKind::Blob => {
                 ctx.out.write_all(&buf).map_err(output_error)?;
                 return Ok(None);
@@ -65,7 +67,7 @@ pub(crate) fn object<H: HashKind>(
 }
 
 pub(crate) fn note<H: HashKind>(store: &ObjectStore<H>, root: Id<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-    let mut tree = revision_tree(store, root, out)?;
+    let mut tree = root;
     let hex = id.hex();
     let mut key = hex.as_bytes();
     loop {
@@ -97,4 +99,3 @@ pub(crate) fn note<H: HashKind>(store: &ObjectStore<H>, root: Id<H>, id: Id<H>, 
         }
     }
 }
-use crate::revision::tree as revision_tree;

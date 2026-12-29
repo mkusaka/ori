@@ -14,6 +14,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn unpack<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = ReceiveOptions { pipe: true, fix_thin: true, ..Default::default() };
+    opts.fsck.modules = Some(crate::index_pack::modules);
     let mut dry_run = false;
     let mut header = Vec::new();
     let mut limit = 0;

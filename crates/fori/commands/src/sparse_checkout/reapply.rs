@@ -1,4 +1,4 @@
-use super::{Rules, metadata::Update};
+use super::{Rules, cleanup::Cleanup, metadata::Update};
 use crate::{
     Context, ExitStatus, checkout_index,
     effects::index::{self, Action, LockedIndex, Updates},
@@ -83,7 +83,7 @@ pub(super) fn apply<H: HashKind>(
                     skip = false;
                     let _ = writeln!(
                         io::stderr(),
-                        "warning: leaving locally modified path {}",
+                        "warning: The following paths are not up to date and were left despite sparse patterns:\n\t{}",
                         String::from_utf8_lossy(entry.path)
                     );
                 }
@@ -107,7 +107,8 @@ pub(super) fn apply<H: HashKind>(
             changes.push((start..names.len(), Item { id: entry.id, mode: entry.mode }, disk));
         }
     }
-    if updates.is_empty() {
+    let cleanup = Cleanup::plan(ctx, &base, rules, &tree)?;
+    if updates.is_empty() && cleanup.names.is_empty() {
         let _held = LockedIndex::reserve(ctx, &base)?;
         metadata.start()?.publish()?;
         return Ok(ExitStatus::Success);
@@ -125,9 +126,10 @@ pub(super) fn apply<H: HashKind>(
             disk: if disk.is_none() { Disk::Missing } else { Disk::Clean },
         });
     }
-    let Decision::Ready(plan) = plan(paths, Mode::Discard)? else {
+    let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("sparse checkout refused"));
     };
+    plan.displace(&cleanup.names)?;
     let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;
@@ -140,6 +142,7 @@ pub(super) fn apply<H: HashKind>(
                 return Err(Error::invalid("worktree changed during sparse checkout"));
             }
         }
+        cleanup.verify(&tree)?;
         finish = Some(metadata.start()?);
         let stats = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
         Ok(plan.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())

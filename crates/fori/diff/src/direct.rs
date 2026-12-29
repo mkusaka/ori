@@ -30,7 +30,7 @@ pub(super) fn compare<H: HashKind>(
     if let Some(id) = old {
         state.walk(store, id, cache.as_ref(), 0)?;
     }
-    state.drain(store, None, 0)
+    state.drain(store, None)
 }
 
 struct Comparison<'a, H: HashKind, F> {
@@ -64,7 +64,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
             if entry.item.mode == DIRECTORY {
                 self.path.push(b'/');
             }
-            self.drain(store, Some(entry.item), depth)?;
+            self.drain(store, Some(entry.item))?;
             if entry.item.mode == DIRECTORY {
                 let child = cache.and_then(|c| c.child(entry.name));
                 self.directory(store, entry.item.id, child, depth + 1)?;
@@ -96,7 +96,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                 Some(entry.id),
                 &mut self.path,
                 &mut self.emit,
-                depth,
+                walk::DEFAULT_DEPTH,
                 &mut self.sparse,
             );
         }
@@ -121,7 +121,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
         self.walk(store, id, child, depth)
     }
 
-    fn drain(&mut self, store: &impl ReadTrees<H>, old: Option<Item<H>>, depth: usize) -> Result<()> {
+    fn drain(&mut self, store: &impl ReadTrees<H>, old: Option<Item<H>>) -> Result<()> {
         let dir = old.is_some_and(|v| v.mode == DIRECTORY);
         while let Some(slot) = self.index.slot(self.pos) {
             let order = self.index.path(slot)?.cmp(&self.path);
@@ -143,7 +143,7 @@ impl<H: HashKind, F: FnMut(Change<'_, H>) -> Result<()>> Comparison<'_, H, F> {
                     Some(entry.id),
                     &mut self.sparse_path,
                     &mut self.emit,
-                    depth + 1,
+                    walk::DEFAULT_DEPTH,
                     &mut self.sparse,
                 )?;
                 continue;

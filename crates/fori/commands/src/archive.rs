@@ -1,0 +1,301 @@
+mod tar;
+mod zip;
+use crate::{Context, ExitStatus, Standalone, output_error, pretty, revision};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
+use fori_diff::{Item, TreeIter};
+use fori_history::{Commit, Peel, peel};
+use fori_odb::ObjectStore;
+use fori_repo::{Attribute, Attributes};
+use std::{
+    ffi::{OsStr, OsString},
+    io::Write,
+    os::unix::ffi::OsStrExt,
+};
+
+struct Entry<H: HashKind> {
+    id: Id<H>,
+    mode: u32,
+    name: Vec<u8>,
+    data: Vec<u8>,
+}
+#[derive(Default, PartialEq, Clone, Copy)]
+enum Kind {
+    #[default]
+    Tar,
+    Gzip,
+    Zip,
+}
+struct Options<'a> {
+    kind: Kind,
+    prefix: &'a [u8],
+    output: Option<&'a OsStr>,
+    level: i32,
+    paths: Vec<&'a [u8]>,
+    time: Option<u64>,
+    verbose: bool,
+}
+fn list(out: &mut dyn Write) -> Result<ExitStatus> {
+    out.write_all(b"tar\ntgz\ntar.gz\nzip\n").map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if matches!(args,[s] if s=="--list"||s=="-l") {
+        list(ctx.out)
+    } else {
+        Err(Error::unsupported("archive outside repository"))
+    }
+}
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options {
+        kind: Kind::Tar,
+        level: -1,
+        prefix: b"",
+        output: None,
+        paths: Vec::new(),
+        time: None,
+        verbose: false,
+    };
+    let mut fmt = None;
+    let mut tree = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--list" | b"-l" => return list(ctx.out),
+            b"-v" | b"--verbose" => opts.verbose = true,
+            b"--" => {
+                opts.paths.extend(args.map(|s| s.as_bytes()));
+                break;
+            }
+            b"-o" | b"--output" => {
+                opts.output = Some(args.next().ok_or_else(|| Error::invalid("missing archive path"))?.as_os_str())
+            }
+            b"--format" => fmt = Some(args.next().ok_or_else(|| Error::invalid("missing archive format"))?.as_bytes()),
+            [b'-', n @ b'0'..=b'9'] => opts.level = i32::from(*n - b'0'),
+            s if let Some(f) = s.strip_prefix(b"--format=") => fmt = Some(f),
+            s if let Some(p) = s.strip_prefix(b"--prefix=") => opts.prefix = p,
+            s if let Some(p) = s.strip_prefix(b"--output=") => opts.output = Some(OsStr::from_bytes(p)),
+            s if let Some(t) = s.strip_prefix(b"--mtime=@") => opts.time = Some(revision::number(t)? as u64),
+            [b'-', ..] => return Err(Error::unsupported("archive option")),
+            name if tree.is_none() => tree = Some(name),
+            path => opts.paths.push(path),
+        }
+    }
+    let Some(tree) = tree else {
+        return Ok(ExitStatus::Usage);
+    };
+    if !ctx.repo.layout.prefix.is_empty()
+        || ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"tar."))
+        || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
+    {
+        return Err(Error::unsupported("archive settings"));
+    }
+    let out = opts.output.map(OsStrExt::as_bytes).unwrap_or_default();
+    opts.kind = match fmt {
+        Some(b"zip") => Kind::Zip,
+        Some(b"tgz" | b"tar.gz") => Kind::Gzip,
+        Some(b"tar") => Kind::Tar,
+        None if out.ends_with(b".zip") => Kind::Zip,
+        None if out.ends_with(b".tar.gz") || out.ends_with(b".tgz") => Kind::Gzip,
+        None => Kind::Tar,
+        _ => return Err(Error::unsupported("archive format")),
+    };
+    if opts.level >= 0 && opts.kind == Kind::Tar {
+        return Err(Error::invalid("tar compression level"));
+    }
+    if !opts.prefix.is_empty() {
+        RepoPath::new(opts.prefix.strip_suffix(b"/").unwrap_or(opts.prefix))?;
+    }
+    for path in &mut opts.paths {
+        *path = path.strip_suffix(b"/").unwrap_or(path);
+        if path.iter().any(|c| b"*?[:".contains(c)) {
+            return Err(Error::unsupported("archive pathspec"));
+        }
+        RepoPath::new(path)?;
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => generate::<Sha1>(ctx, tree, opts),
+        Format::Sha256 => generate::<Sha256>(ctx, tree, opts),
+    }
+}
+fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) -> Result<ExitStatus> {
+    let objects = ctx.objects::<H>()?;
+    let rev = revision::resolve::<H>(ctx, name)?;
+    let mut raw = Vec::new();
+    let (id, kind) = peel(&objects, rev.id, Peel::Tags, &mut raw)?;
+    let mut origin = None;
+    let (tree, time) = match kind {
+        ObjectKind::Tree => (
+            id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(|_| Error::invalid("invalid current time"))?
+                .as_secs(),
+        ),
+        ObjectKind::Commit => {
+            objects.read(&id, &mut raw)?;
+            let commit = Commit::<H>::parse(&raw)?;
+            let tree = commit.tree;
+            let time = commit.time;
+            origin = Some(pretty::Entry {
+                id,
+                commit,
+                raw: &raw,
+                encoding: None,
+                store: &objects,
+                minimum: revision::minimum(&ctx.repo.config, &objects)?,
+                width: None,
+                refs: b"",
+                notes: b"",
+            });
+            (tree, time)
+        }
+        _ => return Err(Error::invalid("not a tree")),
+    };
+    let time = opts.time.unwrap_or(time);
+    let commit = origin.as_ref().map(|entry| entry.id);
+    let entries = collect(&objects, tree, &opts, Attributes::open(&ctx.repo)?, origin.as_ref())?;
+    let output = match opts.kind {
+        Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
+        Kind::Tar => tar::encode(&entries, commit, time, 2)?,
+        Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, 2)?, opts.level)?,
+    };
+    if opts.verbose {
+        for e in &entries {
+            std::io::stderr()
+                .write_all(&e.name)
+                .and_then(|_| std::io::stderr().write_all(b"\n"))
+                .map_err(output_error)?;
+        }
+    }
+    if let Some(path) = opts.output {
+        let path = ctx.cwd.join(path);
+        std::fs::write(&path, output).map_err(|e| Error::io("write archive", path, e))?;
+    } else {
+        ctx.out.write_all(&output).map_err(output_error)?;
+    }
+    Ok(ExitStatus::Success)
+}
+fn within(path: &[u8], dir: &[u8]) -> bool {
+    path == dir || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with(b"/"))
+}
+fn collect<H: HashKind>(
+    objects: &ObjectStore<H>,
+    root: Id<H>,
+    opts: &Options<'_>,
+    mut attrs: Attributes,
+    origin: Option<&pretty::Entry<'_, H>>,
+) -> Result<Vec<Entry<H>>> {
+    let mut out = Vec::new();
+    let mut todo = vec![Some((Vec::new(), Item { mode: 0o040000, id: root }))];
+    let mut found = vec![false; opts.paths.len()];
+    let mut reader = objects.reader();
+    let mut tree = Vec::new();
+    let mut attribute_data = Vec::new();
+    while let Some(event) = todo.pop() {
+        let Some((path, item)) = event else {
+            attrs.pop();
+            continue;
+        };
+        let dir = matches!(item.mode, 0o040000 | 0o160000);
+        let mut substitute = false;
+        if !path.is_empty() {
+            RepoPath::new(&path)?;
+            let mut keep = opts.paths.is_empty();
+            for (&want, hit) in opts.paths.iter().zip(&mut found) {
+                if within(&path, want) {
+                    *hit = true;
+                    keep = true;
+                } else if dir && within(want, &path) {
+                    keep = true;
+                }
+            }
+            if !keep {
+                continue;
+            }
+            let a = attrs.query(&path, dir);
+            if matches!(a.get(b"export-ignore"), Attribute::Set) {
+                continue;
+            }
+            substitute = matches!(a.get(b"export-subst"), Attribute::Set);
+            if [b"filter".as_slice(), b"eol", b"text", b"ident", b"working-tree-encoding", b"crlf"]
+                .iter()
+                .any(|key| !matches!(a.get(key), Attribute::Unspecified))
+            {
+                return Err(Error::unsupported("archive conversion"));
+            }
+        }
+        let mut data = Vec::new();
+        if item.mode == 0o040000 {
+            if reader.read(&item.id, &mut tree)? != ObjectKind::Tree {
+                return Err(Error::corrupt("expected archive tree"));
+            }
+            todo.push(None);
+            let start = todo.len();
+            attribute_data.clear();
+            for child in TreeIter::<H>::new(&tree) {
+                let child = child?;
+                if child.name == b".gitattributes"
+                    && matches!(child.item.mode, 0o100644 | 0o100755)
+                    && reader.read(&child.item.id, &mut attribute_data)? != ObjectKind::Blob
+                {
+                    return Err(Error::corrupt("expected attributes blob"));
+                }
+                let mut joined = path.clone();
+                if !joined.is_empty() {
+                    joined.push(b'/');
+                }
+                joined.extend_from_slice(child.name);
+                todo.push(Some((joined, child.item)));
+            }
+            attrs.push(&path, &attribute_data);
+            if let Some(children) = todo.get_mut(start..) {
+                children.reverse();
+            }
+        } else if !dir {
+            if reader.read(&item.id, &mut data)? != ObjectKind::Blob {
+                return Err(Error::corrupt("expected archive blob"));
+            }
+            if substitute
+                && item.mode != 0o120000
+                && let Some(entry) = origin
+            {
+                data = expand(&data, entry)?;
+            }
+        }
+        if path.is_empty() && !opts.prefix.ends_with(b"/") {
+            continue;
+        }
+        let mut name = opts.prefix.to_vec();
+        name.extend_from_slice(&path);
+        if dir && !path.is_empty() {
+            name.push(b'/');
+        }
+        out.push(Entry { id: item.id, mode: item.mode, name, data });
+    }
+    if found.contains(&false) {
+        return Err(Error::invalid("archive pathspec did not match"));
+    }
+    Ok(out)
+}
+fn expand<H: HashKind>(mut data: &[u8], entry: &pretty::Entry<'_, H>) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(pos) = data.windows(8).position(|p| p == b"$Format:") {
+        let (plain, tail) = data.split_at(pos);
+        let Some(rest) = tail.strip_prefix(b"$Format:") else {
+            break;
+        };
+        let Some(end) = rest.iter().position(|&b| b == b'$') else {
+            break;
+        };
+        let (pattern, next) = rest.split_at(end);
+        if pattern.windows(2).any(|s| matches!(s, b"%d" | b"%D" | b"%N")) {
+            return Err(Error::unsupported("archive decorations"));
+        }
+        out.extend_from_slice(plain);
+        let fmt = pretty::Format { style: [b"format:", pattern].concat(), ..Default::default() };
+        entry.render(&fmt, &mut out)?;
+        data = next.strip_prefix(b"$").unwrap_or_default();
+    }
+    out.extend_from_slice(data);
+    Ok(out)
+}

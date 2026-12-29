@@ -171,9 +171,12 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     updates.force_write = opts.force || opts.version.is_some_and(|v| v != base.index.version());
     updates.discard_undo = opts.clear && base.index.extension(b"REUC").is_some();
     updates.updated_skipworktree = true;
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
-    crate::working::preflight_racy(&base, &mut cleaner)?;
-    drop(cleaner);
+    // Cache-only operations also work in a bare repository, including
+    // staging object names not present in this repository.
+    if ctx.repo.layout.worktree.is_some() && !base.index.racy().is_empty() {
+        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        crate::working::preflight_racy(&base, &mut cleaner)?;
+    }
     let input = if opts.stdin { input::input()? } else { Vec::new() };
     let mut paths = Vec::new();
     if opts.op != Operation::Info {

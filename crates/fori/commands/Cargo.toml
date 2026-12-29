@@ -11,6 +11,8 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+crc32fast.workspace = true
+zlib-rs.workspace = true
 encoding_rs.workspace = true
 unicode-normalization.workspace = true
 jiff.workspace = true

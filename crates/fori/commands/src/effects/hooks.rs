@@ -6,6 +6,7 @@ use fori_repo::Hooks;
 use std::{ffi::OsStr, path::Path, process::Command};
 
 pub(crate) enum Hook<'a> {
+    Explicit(crate::hook::Event<'a>, &'a [&'a OsStr], Option<&'a Path>),
     PreAutoGc,
     PreCommit(&'a Path),
     PrePush(&'a OsStr, &'a OsStr, &'a [u8]),
@@ -52,6 +53,7 @@ impl Context<'_> {
             );
         let merge_index = Some(self.repo.layout.index_file.as_path());
         let (name, args, index, input, veto): (&str, &[&OsStr], Option<&Path>, Option<&[u8]>, bool) = match event {
+            Hook::Explicit(event, args, _) => (event.name(), args, None, None, true),
             Hook::PreAutoGc => ("pre-auto-gc", &[], None, None, true),
             Hook::PreCommit(p) => ("pre-commit", &[], Some(p), None, true),
             Hook::PrePush(name, url, data) => ("pre-push", &[name, url], None, Some(data), true),
@@ -95,6 +97,9 @@ impl Context<'_> {
         let layout = &self.repo.layout;
         let hooks = Hooks::new(&self.repo)?;
         let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
+        if matches!(event, Hook::Explicit(..)) && hooks.jobs(name) > 1 {
+            return Err(fori_core::Error::unsupported("parallel hook run"));
+        }
         let mut outcome = Outcome::Absent;
         let mut status = 0u8;
         let mut run = |mut cmd: Command| -> Result<()> {
@@ -113,7 +118,19 @@ impl Context<'_> {
                     cmd.env("GIT_EDITOR", ":");
                 }
             }
-            let code = child::hook(cmd, input)?;
+            let code = if let Hook::Explicit(_, _, Some(file)) = event {
+                // Each hook reads the entire file independently, including when
+                // its predecessor closed stdin early. Do not buffer the file.
+                use fori_core::Error;
+                let stdin = std::fs::File::open(file).map_err(|e| Error::io("open", file, e))?;
+                let stderr =
+                    rustix::io::dup(std::io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
+                let status =
+                    cmd.stdin(stdin).stdout(stderr).status().map_err(|e| Error::io("run", cmd.get_program(), e))?;
+                child::exit_code(status)
+            } else {
+                child::hook(cmd, input)?
+            };
             // Git hook.c combines the exit codes of all hooks for this event.
             status |= u8::try_from(code).unwrap_or(1);
             if code != 0 && veto {
@@ -135,6 +152,13 @@ impl Context<'_> {
         }
         if let Some(path) = hooks.find(name) {
             run(Command::new(path.strip_prefix(root).unwrap_or(&path)))?;
+        }
+        // Explicit invocation distinguishes a disabled hook from no hook.
+        if matches!(event, Hook::Explicit(..))
+            && outcome == Outcome::Absent
+            && (hooks.names(name).next().is_some() || hooks.traditional(name).is_some())
+        {
+            outcome = Outcome::Passed;
         }
         Ok((outcome, status))
     }

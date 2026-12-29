@@ -18,6 +18,12 @@ pub struct Page<H: HashKind> {
 }
 
 impl<H: HashKind> Page<H> {
+    /// A single already-read commit, e.g. when showing an explicitly
+    /// named object. Reuse its storage without scheduling its parents.
+    pub fn single(id: Id<H>, bytes: Vec<u8>) -> Self {
+        Self { ids: vec![id], spans: std::iter::once(0..bytes.len()).collect(), bytes }
+    }
+
     pub fn ids(&self) -> &[Id<H>] {
         &self.ids
     }

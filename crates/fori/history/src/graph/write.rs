@@ -486,6 +486,44 @@ fn invalid() -> Error {
     Error::corrupt("invalid commit-graph")
 }
 
+// The walk reader can silently discard an unusable graph. The verifier
+// must distinguish a wrong file type from an unsupported version or a
+// malformed chunk directory before delegating to that reader.
+fn check_header<H: HashKind>(data: &[u8]) -> Result<()> {
+    if data.len() < 8 + 4 * 12 + 1024 + H::LEN {
+        return Err(Error::invalid("commit-graph file is too small"));
+    }
+    let [a, b, c, d, version, hash, count, _, rest @ ..] = data else { return Err(invalid()) };
+    let signature = u32::from_be_bytes([*a, *b, *c, *d]);
+    if signature != u32::from_be_bytes(*b"CGPH") {
+        return Err(Error::invalid(format!("commit-graph signature {signature:X} does not match signature 43475048")));
+    }
+    if *version != 1 {
+        return Err(Error::invalid(format!("commit-graph version {version:X} does not match version 1")));
+    }
+    let expected = if H::LEN == 20 { 1 } else { 2 };
+    if *hash != expected {
+        return Err(Error::invalid(format!("commit-graph hash version {hash:X} does not match version {expected}")));
+    }
+    let (entries, tail) = rest
+        .split_at_checked(usize::from(*count) * 12)
+        .ok_or_else(|| Error::invalid(format!("commit-graph file is too small to hold {count} chunks")))?;
+    let last = u32::from_be_bytes(*tail.first_chunk().ok_or_else(invalid)?);
+    let (entries, _) = entries.as_chunks::<12>();
+    if entries.iter().any(|row| row.starts_with(&[0; 4])) {
+        return Err(Error::invalid("terminating chunk id appears earlier than expected"));
+    }
+    if last != 0 {
+        return Err(Error::invalid(format!("final chunk has non-zero id {last:x}")));
+    }
+    for (key, name) in [(b"OIDF", "OID fanout"), (b"OIDL", "OID lookup"), (b"CDAT", "commit data")] {
+        if !entries.iter().any(|row| row.starts_with(key)) {
+            return Err(Error::invalid(format!("commit-graph required {name} chunk missing or corrupted")));
+        }
+    }
+    Ok(())
+}
+
 impl<H: HashKind> Layer<H> {
     pub(super) fn checksum_matches(&self) -> bool {
         let Some(len) = self.bytes.len().checked_sub(H::LEN) else { return false };
@@ -506,7 +544,9 @@ impl<H: HashKind> Graph<H> {
         let single = info.join("commit-graph");
         let mut complete = true;
         let graph = if single.try_exists().map_err(|e| Error::io("stat", &single, e))? {
-            Self::parse(fs::read(&single).map_err(|e| Error::io("read", &single, e))?).ok_or_else(invalid)?
+            let data = fs::read(&single).map_err(|e| Error::io("read", &single, e))?;
+            check_header::<H>(&data)?;
+            Self::parse(data).ok_or_else(invalid)?
         } else {
             let chain = info.join("commit-graphs/commit-graph-chain");
             let absent = GraphCheck { complete: true, checksums_match: true };

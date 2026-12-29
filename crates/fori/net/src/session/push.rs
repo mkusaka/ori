@@ -1,4 +1,5 @@
 //! receive-pack v0: no replay, even if the final response is lost.
+mod sideband;
 use super::{Session, line};
 use crate::{
     invalid,
@@ -22,23 +23,35 @@ pub struct Update<'a, H: HashKind> {
 pub enum Status {
     Accepted,
     Rejected(Vec<u8>),
+    UnpackFailed(Vec<u8>),
 }
 
 fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>]) -> io::Result<Vec<Status>> {
-    let mut packets = Reader::new(BufReader::new(input));
-    if line(&mut packets)? != Some(b"unpack ok") {
-        return Err(invalid("remote did not confirm unpacking"));
+    let mut packets = Reader::new(input);
+    let unpack = line(&mut packets)?
+        .and_then(|v| v.strip_prefix(b"unpack "))
+        .filter(|v| !v.is_empty() && !v.contains(&b'\n') && !v.contains(&b'\r'))
+        .ok_or_else(|| invalid("remote did not confirm unpacking"))?;
+    let failed = unpack != b"ok";
+    if failed {
+        eprintln!("error: remote unpack failed: {}", String::from_utf8_lossy(unpack));
     }
     let mut positions: HashMap<_, _> = changes.iter().enumerate().map(|(i, c)| (c.name, i)).collect();
     let mut results: Vec<Option<Status>> = (0..changes.len()).map(|_| None).collect();
     while let Some(reply) = line(&mut packets)? {
+        if reply.contains(&b'\n') || reply.contains(&b'\r') {
+            return Err(invalid("invalid push status line"));
+        }
         let (name, status) = if let Some(name) = reply.strip_prefix(b"ok ") {
+            if failed {
+                return Err(invalid("remote accepted update after failed unpack"));
+            }
             (name, Status::Accepted)
         } else if let Some(reason) = reply.strip_prefix(b"ng ") {
             let mut fields = reason.splitn(2, |&b| b == b' ');
             let name = fields.next().ok_or_else(|| invalid("missing rejected reference"))?;
             let text = fields.next().ok_or_else(|| invalid("missing refusal reason"))?;
-            (name, Status::Rejected(text.to_vec()))
+            (name, if failed { Status::UnpackFailed(text.to_vec()) } else { Status::Rejected(text.to_vec()) })
         } else {
             return Err(invalid("invalid push status"));
         };
@@ -96,6 +109,9 @@ impl<H: HashKind> Session<H> {
             buf.extend_from_slice(change.name);
             if i == 0 {
                 buf.extend_from_slice(b"\0 report-status");
+                if self.caps.sideband {
+                    buf.extend_from_slice(b" side-band-64k");
+                }
                 if atomic {
                     buf.extend_from_slice(b" atomic");
                 }
@@ -111,7 +127,15 @@ impl<H: HashKind> Session<H> {
         if changes.iter().any(|c| !c.new.is_null()) {
             write_pack(&mut self.upload.input)?;
         }
-        let statuses = report(&mut self.upload.output, changes)?;
+        let input = BufReader::new(&mut self.upload.output);
+        let statuses = if self.caps.sideband {
+            let mut stream = sideband::Sideband::new(input, io::stderr().lock());
+            let statuses = report(&mut stream, changes)?;
+            stream.finish()?;
+            statuses
+        } else {
+            report(input, changes)?
+        };
         self.upload.finish()?;
         Ok(statuses)
     }

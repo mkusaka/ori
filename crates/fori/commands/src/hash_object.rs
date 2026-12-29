@@ -138,6 +138,42 @@ fn repository<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<Exit
     })
 }
 
+fn diagnostic(key: &str, kind: ObjectKind) -> &str {
+    match key {
+        "missingtree" => "missingTree: invalid format - expected 'tree' line",
+        "badtreesha1" => "badTreeSha1: invalid 'tree' line format - bad sha1",
+        "badparentsha1" => "badParentSha1: invalid 'parent' line format - bad sha1",
+        "missingauthor" => "missingAuthor: invalid format - expected 'author' line",
+        "multipleauthors" => "multipleAuthors: invalid format - multiple 'author' lines",
+        "missingcommitter" => "missingCommitter: invalid format - expected 'committer' line",
+        "missingobject" => "missingObject: invalid format - expected 'object' line",
+        "badobjectsha1" => "badObjectSha1: invalid 'object' line format - bad sha1",
+        "missingtypeentry" => "missingTypeEntry: invalid format - expected 'type' line",
+        "badtype" => "badType: invalid 'type' value",
+        "missingtagentry" => "missingTagEntry: invalid format - expected 'tag' line",
+        "badtagname" => "badTagName: invalid 'tag' name: ",
+        "missingtaggerentry" => "missingTaggerEntry: invalid format - expected 'tagger' line",
+        "badname" => "badName: invalid author/committer line - bad name",
+        "missingemail" => "missingEmail: invalid author/committer line - missing email",
+        "bademail" => "badEmail: invalid author/committer line - bad email",
+        "missingnamebeforeemail" => {
+            "missingNameBeforeEmail: invalid author/committer line - missing space before email"
+        }
+        "missingspacebeforeemail" => {
+            "missingSpaceBeforeEmail: invalid author/committer line - missing space before email"
+        }
+        "missingspacebeforedate" => "missingSpaceBeforeDate: invalid author/committer line - missing space before date",
+        "baddate" => "badDate: invalid author/committer line - bad date",
+        "zeropaddeddate" => "zeroPaddedDate: invalid author/committer line - zero-padded date",
+        "baddateoverflow" => "badDateOverflow: invalid author/committer line - date causes integer overflow",
+        "badtimezone" => "badTimezone: invalid author/committer line - bad time zone",
+        "unterminatedHeader" => "unterminatedHeader: unterminated header",
+        "nulInHeader" => "nulInHeader: NUL byte in the header",
+        "invalid incoming pack" if kind == ObjectKind::Tree => "badTree: cannot be parsed as a tree",
+        _ => key,
+    }
+}
+
 fn process<H: HashKind>(
     o: &Options<'_>,
     cwd: &Path,
@@ -161,7 +197,29 @@ fn process<H: HashKind>(
             clean(path, &mut data)?;
         }
         if !o.literal && kind != ObjectKind::Blob {
-            Fsck::default().inspection::<H>(true).check(&Id::null(), kind, &data, |_, _| Ok(()))?;
+            let mut policy = Fsck::default();
+            // Unlike index-pack, object creation rejects even informational
+            // findings such as a tag without a tagger.
+            for name in [
+                "badtagname",
+                "missingtaggerentry",
+                "badfilemode",
+                "gitattributessymlink",
+                "gitignoresymlink",
+                "mailmapsymlink",
+            ] {
+                policy.set(name, "error")?;
+            }
+            if let Err(error) = policy.inspection::<H>(true).check(&Id::null(), kind, &data, |_, _| Ok(())) {
+                let fori_core::Reason::Corrupt(key) = error.reason() else { return Err(error) };
+                let mut stderr = io::stderr().lock();
+                if kind == ObjectKind::Tree && key == "invalid incoming pack" && data.len() < H::LEN + 3 {
+                    let _ = writeln!(stderr, "error: too-short tree object");
+                }
+                let detail = diagnostic(key, kind);
+                let _ = writeln!(stderr, "error: object fails fsck: {detail}");
+                return Err(Error::invalid("refusing to create malformed object"));
+            }
         }
         let id = match store {
             Some(s) => s.write(kind, &data)?,

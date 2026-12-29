@@ -15,6 +15,10 @@ def hashing(r):
     yield step('hash-object', '--no-filters', 'input.txt')
     yield step('hash-object', '--literally', '-t', 'tree', '--stdin', data=b'raw')
     yield step('hash-object', '-w', '-t', 'tree', '--stdin', data=b'raw')
+    yield step('hash-object', '-t', 'commit', '--stdin', data=b'bad\n')
+    tree = r.setup('mktree').strip()
+    yield step('hash-object', '-t', 'commit', '--stdin', data=b'tree ' + tree + b'\nauthor name <email> 1234\n')
+    yield step('hash-object', '-t', 'tag', '--stdin', data=b'object ' + tree + b'\ntype tree\ntag foo\n')
 
 
 def trees(r):
@@ -39,6 +43,13 @@ def unpack(r):
     yield step('cat-file', '--batch-check', data=b''.join(ids))
     yield step('unpack-objects', '--pack_header=2,3', data=pack[12:])
     yield step('unpack-objects', '-n', data=pack[:-1])
+    modules = r.setup('hash-object', '-w', '--stdin', data=b'[submodule "lib"]\n path = lib\n url = ../lib\n')
+    tree = r.setup('mktree', data=b'100644 blob ' + modules.strip() + b'\t.gitmodules\n')
+    commit = r.setup('commit-tree', tree.strip().decode(), '-m', 'modules')
+    source = r.setup('pack-objects', '--stdout', data=commit + tree + modules)
+    r.setup('prune', '--expire=now')
+    yield step('unpack-objects', '--pack_header=2,3', '--strict', data=source[12:])
+    yield step('cat-file', '--batch-check', data=commit + tree + modules)
 
 
 def descriptions(r):
@@ -111,6 +122,55 @@ def apply_missing(r):
     r.write('a', b'local edit\n')
     r.write('.git/index.lock', b'busy')
     yield step('apply', '--index', data=patch)
+
+
+def archive(r):
+    r.write('sub/text', b'one two three\n'*40)
+    r.write('hidden', b'ignored\n')
+    r.write('info', b'$Format:%H$ $Format:%s$\n')
+    r.write('tool', b'#!/bin/sh\n').chmod(0o755)
+    r.write('.gitattributes', b'hidden export-ignore\ninfo export-subst\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'archived')
+    yield step('archive', '--list')
+    yield step('archive', '--prefix=dir/', 'HEAD')
+    yield step('archive', '--format=zip', 'HEAD')
+    yield step('archive', '--format=tgz', 'HEAD')
+    yield step('archive', '--format=tar', 'HEAD', 'sub')
+
+
+def tar_id(r):
+    r.write('a', b'test')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'test')
+    data = r.setup('archive', 'HEAD')
+    yield step('get-tar-commit-id', data=data[:1024])
+    yield step('get-tar-commit-id', data=bytes(1024))
+
+
+def bundle(r):
+    r.write('file', b'first\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.write('file', b'second\n')
+    r.setup('commit', '-qam', 'next')
+    r.setup('bundle', 'create', 'all.bundle', '--all')
+    r.setup('bundle', 'create', 'part.bundle', 'HEAD~..HEAD')
+    yield step('bundle', 'list-heads', 'all.bundle')
+    yield step('bundle', 'list-heads', 'all.bundle', 'HEAD')
+    yield step('bundle', 'verify', 'all.bundle')
+    yield step('bundle', 'verify', 'part.bundle')
+    yield step('bundle', 'unbundle', 'part.bundle')
+    yield step('bundle', 'unbundle', 'all.bundle', 'HEAD')
+
+
+def bundle_create(r):
+    r.write('file', b'one\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'root')
+    r.setup('repack', '-ad')
+    yield step('bundle', 'create', 'out.bundle', '--all')
+    yield step('bundle', 'create', '--version=3', '-', 'HEAD')
 
 
 def series(r):
@@ -347,4 +407,6 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
          'patches.apply-missing': apply_missing, 'patches.apply-multiple': apply_multiple,
-         'patches.am': series, 'patches.am-conflict': am_conflict}
+         'patches.am': series, 'patches.am-conflict': am_conflict,
+         'patches.bundle': bundle, 'patches.bundle-create': bundle_create,
+         'patches.archive': archive, 'patches.tar-id': tar_id}

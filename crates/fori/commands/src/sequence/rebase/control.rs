@@ -22,9 +22,18 @@ pub(super) fn autostash<H: HashKind>(ctx: &Context<'_>) -> Result<Option<Id<H>>>
     read(&ctx.repo.layout.git_dir.join("rebase-merge"), "autostash")?.map(|v| Id::parse(v.trim_ascii_end())).transpose()
 }
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
-    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
-    if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-        return Err(Error::invalid("no rebase in progress"));
+    let mut dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    let apply = !dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+    if apply {
+        dir = ctx.repo.layout.git_dir.join("rebase-apply");
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) || read(&dir, "rebasing")?.is_none() {
+            return Err(Error::invalid("no rebase in progress"));
+        }
+        // Abort and quit use only the backend-independent basic state.
+        // Never treat an ordinary am session as a rebase.
+        if !matches!(command, b"--abort" | b"--quit") {
+            return Err(Error::unsupported("apply backend rebase recovery"));
+        }
     }
     let required = |name| read(&dir, name)?.ok_or_else(|| Error::corrupt(format!("missing rebase {name}")));
     if command == b"--edit-todo" {
@@ -33,13 +42,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if command == b"--show-current-patch" {
         return crate::log::show(ctx, &["REBASE_HEAD".into()]);
     }
-    let saved = autostash::<H>(ctx)?;
+    let saved = read(&dir, "autostash")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     if saved.is_some() {
         crate::pull::autostash::check(ctx)?;
     }
-    if read(&dir, "refs-to-delete")?.is_some() {
-        return Err(Error::unsupported("rebase auxiliary state"));
-    }
+    let refs = refs::store::<H>(ctx)?;
+    let labels = if apply {
+        super::topology::Labels::new()
+    } else {
+        super::topology::Labels::load(&*refs, read(&dir, "refs-to-delete")?.unwrap_or_default())?
+    };
     let remove = || fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", &dir, e));
     if command == b"--quit" {
         if let Some(id) = saved {
@@ -49,6 +61,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
                 "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
             );
         }
+        labels.finish(ctx, &*refs)?;
         remove()?;
         return Ok(ExitStatus::Success);
     }
@@ -63,7 +76,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let original = Id::<H>::parse(required("orig-head")?.trim_ascii_end())?;
     let onto = Id::<H>::parse(required("onto")?.trim_ascii_end())?;
-    let refs = refs::store::<H>(ctx)?;
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     if head.name != b"HEAD"
@@ -97,6 +109,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         if let Some(restore) = restore {
             restore.apply(ctx, &objects, &*refs)?;
         }
+        labels.finish(ctx, &*refs)?;
         remove()?;
         return Ok(ExitStatus::Success);
     }
@@ -149,7 +162,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if !skip && tree != base && (amend.is_some() || target.is_none()) {
         return Err(Error::unsupported("staged amendment or detached resolution"));
     }
-    let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, &ids, &snapshot.index)?;
+    let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, (&ids, &journal), base)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
     if !skip && tree != base {
         let resolution = super::continue_pick::Resolution::prepare(
@@ -170,7 +183,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx,
         &machine,
         &request,
-        super::Original { before: Ready { tip: original, tree: base }, branch, updates },
+        super::Original { before: Ready { tip: original, tree: base }, branch, updates, labels },
         journal,
         Some(Resume { onto, completed, skip, rewritten, resolved }),
     )

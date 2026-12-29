@@ -119,14 +119,28 @@ impl Endpoint {
         self.connect(cwd, ssh, Service::Fetch(version))
     }
 
+    /// Only the client's configured upload command is shell text. The
+    /// repository argument is passed separately or quoted by the SSH driver.
+    pub fn open_upload(&self, cwd: &Path, ssh: &Ssh, version: Version, command: &OsStr) -> io::Result<Negotiated> {
+        self.connect(cwd, ssh, Service::Custom(version, command))
+    }
+
     pub fn open_push(&self, cwd: &Path, ssh: &Ssh) -> io::Result<Negotiated> {
         self.connect(cwd, ssh, Service::Push)
     }
 
-    fn connect(&self, cwd: &Path, ssh: &Ssh, service: Service) -> io::Result<Negotiated> {
+    fn connect(&self, cwd: &Path, ssh: &Ssh, service: Service<'_>) -> io::Result<Negotiated> {
         let upload = match self {
             Self::Local(path) | Self::File(path) => {
-                let mut command = Command::new(service.program());
+                let mut command = if let Service::Custom(_, program) = service {
+                    let mut script = program.to_owned();
+                    script.push(" \"$@\"");
+                    let mut shell = Command::new("/bin/sh");
+                    shell.arg("-c").arg(script).arg(program);
+                    shell
+                } else {
+                    Command::new(service.program())
+                };
                 fori_core::child::prepare_path(&mut command);
                 command.current_dir(cwd);
                 Upload::local_version(command, path, service.version())?

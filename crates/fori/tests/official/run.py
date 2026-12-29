@@ -119,6 +119,11 @@ def calls(path):
                 yield case, cmd.strip('"'), reason, rest
 
 
+# These installed Git helpers can dispatch back to the shim recursively. Keep
+# their raw records and alerts, but never credit them as command coverage.
+HELPERS = frozenset(('difftool--helper', 'web--browse', 'sh-i18n--envsubst'))
+
+
 def compare(script, baseline, candidate, trace, expected):
     counts = collections.defaultdict(collections.Counter)
     used = collections.defaultdict(set)
@@ -132,7 +137,7 @@ def compare(script, baseline, candidate, trace, expected):
             native.add(case)
         elif reason != 'server':
             assisted.add(case)
-        if reason == 'unsupported':
+        if reason == 'unsupported' and cmd not in HELPERS:
             # Parse only the final Rust-debug field, never a matching argument.
             message = detail.rsplit('\t', 1)[-1].strip('"').split(r'\n', 1)[0]
             reasons[message.partition('not supported by fori yet')[2].lstrip(': ') or 'unspecified'] += 1
@@ -184,7 +189,7 @@ def coverage(totals):
     for status in ('done', 'partly'):
         values = collections.Counter()
         for cmd, counts in totals.items():
-            if rows.get(cmd) == status:
+            if cmd not in HELPERS and rows.get(cmd) == status:
                 values.update(counts)
         clients = call_count(values) - values['server']
         if clients:
@@ -196,20 +201,28 @@ def table(results):
     totals = collections.defaultdict(collections.Counter)
     reasons = collections.Counter()
     all_calls = collections.Counter()
+    excluded = collections.Counter()
     for row in results:
         reasons.update(row['reasons'])
         for cmd, values in row['commands'].items():
             totals[cmd].update(values)
-            all_calls.update(values)
+            if cmd in HELPERS:
+                excluded.update(values)
+            else:
+                all_calls.update(values)
     columns = DISPOSITIONS + ['passed', 'failed']
     print(f'{"command":24} {"fori %":>8}', *(f'{k:>11}' for k in columns))
     for cmd, values in sorted(totals.items()):
-        fraction = values['fori'] / call_count(values)
-        print(f'{cmd:24} {fraction:8.1%}', *(f'{values[k]:11}' for k in columns))
+        share = 'excluded' if cmd in HELPERS else f"{values['fori'] / call_count(values):.1%}"
+        print(f'{cmd:24} {share:>8}', *(f'{values[k]:11}' for k in columns))
+    counted = call_count(all_calls)
+    percent = f"{all_calls['fori'] / counted:.2%}" if counted else 'n/a'
     summary = dict(by_fori=all_calls['fori'], passed_on=all_calls['unsupported'] + all_calls['server'],
+                   counted_calls=counted, excluded_helpers=call_count(excluded),
                    passed=sum(r['passed'] for r in results), failed=sum(r['failed'] for r in results),
                    passed_by_fori_alone=sum(r['passed_by_fori_alone'] for r in results), reasons=reasons)
-    print('Calls: {by_fori} by fori, {passed_on} passed on'.format(**summary))
+    print('Calls: {by_fori} by fori, {passed_on} passed on'.format(**summary),
+          f"({percent} by fori of {counted} counted; {summary['excluded_helpers']} helper calls excluded)")
     print('Cases: {passed} passed, {failed} failed, {passed_by_fori_alone} passed by fori alone'.format(**summary))
     print('Top reasons for passing on:')
     for reason, count in reasons.most_common(10):

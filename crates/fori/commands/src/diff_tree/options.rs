@@ -34,6 +34,7 @@ pub(super) struct Options {
     pub exit: bool,
     pub quiet: bool,
     pub recursive: bool,
+    pub max_depth: usize,
     pub root: bool,
     pub no_id: bool,
     pub cached: bool,
@@ -102,6 +103,8 @@ impl Options {
         let mut options = Self {
             colour: if porcelain { ctx.colour("diff")? } else { ctx.colour("diff")?.force(false) },
             recursive: command != Command::Tree,
+            max_depth: usize::try_from(config.integer("core.maxtreedepth", 2048)?)
+                .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
             ellipsis: std::env::var_os("GIT_PRINT_SHA1_ELLIPSIS")
                 .map(|v| fori_repo::config_boolean(Some(v.as_bytes())))
                 .transpose()?

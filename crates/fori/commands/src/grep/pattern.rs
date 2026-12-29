@@ -46,7 +46,10 @@ impl Pattern {
     pub(super) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
         let literal = settings.syntax == Syntax::Fixed || !bytes.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
         if bytes.contains(&0) && settings.syntax != Syntax::Perl {
-            return Err(Error::invalid("NUL in non-Perl grep pattern"));
+            // Diagnostic from Git grep.c:compile_regexp.
+            return Err(Error::invalid(
+                "given pattern contains NULL byte (via -f <file>). This is only supported with -P under PCRE v2",
+            ));
         }
         let mut ascii_only = false;
         let engine = if settings.syntax == Syntax::Perl {

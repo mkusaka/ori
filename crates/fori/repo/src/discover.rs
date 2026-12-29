@@ -321,6 +321,12 @@ impl Config {
     }
 }
 impl Repository {
+    /// Probe only the supplied directory or gitfile, without reading config
+    /// or searching parents. A literal directory retains its input spelling.
+    pub fn resolve_git_dir(cwd: &Path, name: &Path) -> Result<Option<PathBuf>> {
+        Ok(probe(cwd, &cwd.join(name), None)?.map(|f| if f.link.is_some() { f.git } else { name.to_owned() }))
+    }
+
     /// The local .git directory retains its spelling for rev-parse, even
     /// when the directory is reached through a symlink.
     pub fn dot_git_here(&self) -> bool {

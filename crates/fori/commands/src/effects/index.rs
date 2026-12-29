@@ -72,6 +72,9 @@ impl<H: HashKind> Updates<H> {
     }
 
     fn check_racy(&mut self, ctx: &Context<'_>, base: &Snapshot<H>) -> Result<()> {
+        if base.index.racy().is_empty() || ctx.repo.layout.worktree.is_none() {
+            return Ok(());
+        }
         let opts = policy(ctx)?;
         let mut pending = Vec::new();
         for &slot in base.index.racy() {

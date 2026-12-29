@@ -219,6 +219,19 @@ def shallow_source(r, ssh=False):
         r.setup('-C', dest, 'fsck', '--full', '--strict')
 
 
+def update_shallow(r, ssh=False):
+    r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../full')
+    for i in range(3):
+        r.setup('-C', '../full', 'commit', '-q', '--allow-empty', '-m', str(i))
+    r.setup('clone', '--template=', '--depth=1', '--no-local', '-q', '../full', '../source')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../source' if ssh else '../source')
+    yield step('fetch', '--porcelain', '--update-shallow', 'origin')
+    assert r.setup('rev-list', '--count', 'origin/main').strip() == b'1'
+    r.setup('fsck', '--full', '--strict')
+
+
 def depth(r, ssh=False):
     seed(r)
     for i in range(3):
@@ -580,6 +593,25 @@ def mapped(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def pull_into_unborn(r):
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
+    r.write('../src/tracked', b'new content\n')
+    r.setup('-C', '../src', 'add', 'tracked')
+    r.setup('-C', '../src', 'commit', '-qm', 'initial')
+    yield step('pull', '../src', 'main:main')
+    assert (r.root/'tracked').read_bytes() == b'new content\n'
+    r.setup('fsck', '--full', '--strict')
+
+
+def custom_upload(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '../missing')
+    r.setup('config', 'remote.origin.uploadpack', 'echo used-custom >upload-log; echo used-custom >&2; false')
+    yield step('fetch', 'origin', '--prefetch', '--prune', '--no-tags', '--no-write-fetch-head',
+               '--recurse-submodules=no', '--quiet')
+    assert (r.root/'upload-log').read_bytes() == b'used-custom\n'
+
+
 def pull_changes(r, ssh=False, unborn=False):
     if unborn:
         r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../source')
@@ -620,7 +652,18 @@ def pull_dirty(r, ssh=False):
     r.setup('-C', '../source', 'add', 'remote')
     r.setup('-C', '../source', 'commit', '-qm', 'upstream')
     r.write('a', b'local unstaged\n')
+    hook = r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+while read old new ref; do
+    case "$1:$ref" in
+        committed:ORIG_HEAD|committed:MERGE_AUTOSTASH)
+            case "$new" in *[!0]*) echo "$ref" >>.git/pull-order ;; esac ;;
+    esac
+done
+''')
+    hook.chmod(0o755)
     yield step('pull', '--ff-only', '-q', '--autostash')
+    assert (r.root/'.git/pull-order').read_bytes().splitlines()[:2] == [b'ORIG_HEAD', b'MERGE_AUTOSTASH']
+    hook.unlink()
     assert (r.root/'a').read_bytes() == b'local unstaged\n'
     r.setup('commit', '-qam', 'local')
     r.write('../source/remote', b'next upstream\n')
@@ -669,6 +712,36 @@ def push_defaults(r):
     r.setup('-C', '../new-peer', 'fsck', '--full', '--strict')
 
 
+def remote_diagnostics(r, ssh=False):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../peer' if ssh else '../peer')
+    # A server refusal must never be mistaken for the client's own
+    # unsupported-feature sentinel, even after receiving a full pack.
+    hook = r.write('../peer/hooks/pre-receive', b'''#!/bin/sh
+cat >/dev/null
+echo 'rejecting update' >&2
+echo 'fatal: not supported by fori yet: nested server diagnostic' >&2
+exit 1
+''')
+    hook.chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main')
+    hook.write_bytes(b'#!/bin/sh\ncat >/dev/null\necho hello >&2\n')
+    yield step('push', '--porcelain', 'origin', 'HEAD:main', 'HEAD:next')
+    hook.unlink()
+    r.setup('-C', '../peer', 'config', 'transfer.fsckObjects', 'true')
+    # Isolate the intentionally invalid sender from the checked repository.
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../sender')
+    r.write('../sender/.gitmodules', b'[submodule "sub"]\npath = -sub\nurl = ./upstream\n')
+    r.setup('-C', '../sender', 'add', '.gitmodules')
+    r.setup('-C', '../sender', 'commit', '-qm', 'invalid submodule path')
+    yield step('-C', '../sender', 'push', '--porcelain', 'fixture:../peer' if ssh else '../peer', 'HEAD:refs/heads/rejected')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_roundtrip(r, ssh=False):
     seed(r)
     r.setup('clone', '--bare', '--no-local', '-q', '.', '../peer')
@@ -715,6 +788,7 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
+         'fetch.update-shallow': update_shallow, 'fetch.update-shallow-ssh': lambda r: update_shallow(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
@@ -722,9 +796,11 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
-         'pull.unborn': lambda r: pull_changes(r, unborn=True),
+         'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
+         'fetch.uploadpack': custom_upload,
          'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
+         'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'remote.track': remote_track, 'push.defaults': push_defaults,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),

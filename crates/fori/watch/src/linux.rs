@@ -51,6 +51,21 @@ fn local(data: &[u8], root: &Path) -> io::Result<()> {
     }
 }
 
+#[test]
+fn unsupported_and_nested_mounts_are_gaps() {
+    let root = Path::new("/repo");
+    let disk = b"1 0 8:1 / / rw - ext4 /dev/root rw\n";
+    assert!(local(disk, root).is_ok());
+    for further in [
+        b"2 1 0:2 / /repo rw - nfs host:/repo rw\n".as_slice(),
+        b"2 1 0:2 / /repo/sub rw - tmpfs tmpfs rw\n",
+        b"2 1 0:2 / /repo/sub\\040name rw - tmpfs tmpfs rw\n",
+    ] {
+        assert!(local(&[disk.as_slice(), further].concat(), root).is_err());
+    }
+    assert!(local(b"", root).is_err());
+}
+
 // A directory watch alone misses link-count changes and writes made
 // through a name outside the worktree. Watch for a new alias on the inode
 // itself. For an existing alias also catch writes through any other name.

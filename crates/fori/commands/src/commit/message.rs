@@ -11,6 +11,7 @@ use std::{
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) all: bool,
+    pub(super) interactive: bool,
     pub(super) patch: bool,
     pub(super) edit: bool,
     pub(super) template: Option<OsString>,
@@ -57,6 +58,7 @@ impl Options {
             let mut flag = arg.as_bytes();
             match flag {
                 b"--all" => opts.all = true,
+                b"--interactive" => opts.interactive = true,
                 b"--patch" => opts.patch = true,
                 b"--pathspec-file-nul" => nul = true,
                 b"--pathspec-from-file" => {
@@ -201,7 +203,7 @@ impl Options {
                 _ => opts.paths.push(arg.clone()),
             }
         }
-        if opts.patch && (only || opts.include || opts.all || path_file.is_some() || opts.dry) {
+        if (opts.interactive || opts.patch) && (only || opts.include || opts.all || path_file.is_some() || opts.dry) {
             return Err(Error::unsupported("combined interactive commit"));
         }
         if path_file.is_some() || nul {
@@ -295,7 +297,7 @@ impl Options {
             identity.to_vec()
         };
         let date = if let Some(value) = &self.date {
-            fori_repo::parse_date(value.to_str().ok_or_else(|| Error::invalid("invalid date"))?)?.into_bytes()
+            author_date(value.to_str().ok_or_else(|| Error::invalid("invalid date"))?)?.into_bytes()
         } else {
             stamp.trim_ascii().to_vec()
         };
@@ -342,6 +344,42 @@ impl Options {
         clean(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+// Unlike GIT_AUTHOR_DATE, --date accepts informal time words. Leave
+// calendar validation and local offset calculation to the shared parser.
+fn author_date(value: &str) -> Result<String> {
+    if value.eq_ignore_ascii_case("now") {
+        return fori_repo::parse_date("");
+    }
+    let error = match fori_repo::parse_date(value) {
+        Ok(date) => return Ok(date),
+        Err(err) => err,
+    };
+    if !matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+        return Err(error);
+    }
+    let mut clock = None;
+    let mut date = String::new();
+    for word in value.split_ascii_whitespace() {
+        let time = if word.eq_ignore_ascii_case("midnight") {
+            "00:00:00"
+        } else if word.eq_ignore_ascii_case("noon") {
+            "12:00:00"
+        } else if word.eq_ignore_ascii_case("tea") {
+            "17:00:00"
+        } else {
+            date.push_str(word);
+            date.push(' ');
+            continue;
+        };
+        if clock.replace(time).is_some() {
+            return Err(error);
+        }
+    }
+    let Some(clock) = clock else { return Err(error) };
+    date.push_str(clock);
+    fori_repo::parse_date(&date)
 }
 
 fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {

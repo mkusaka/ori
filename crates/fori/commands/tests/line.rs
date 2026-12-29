@@ -21,11 +21,14 @@ fn main() -> Test {
         Fixture::new(hash)?.renames_and_vars()?;
         Fixture::new(hash)?.commit_options()?;
         Fixture::new(hash)?.dispatch_and_status()?;
+        Fixture::new(hash)?.standalone_queries()?;
         Fixture::new(hash)?.partial_commit()?;
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.index_info()?;
         Fixture::new(hash)?.commit_editor()?;
         Fixture::new(hash)?.select_patch()?;
+        Fixture::new(hash)?.menu()?;
+        Fixture::new(hash)?.racy_cache_tree()?;
         println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
@@ -122,6 +125,107 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    fn standalone_queries(&self) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = self.dir.join("outside");
+        fs::create_dir(&dir)?;
+        self.write("outside/link", b"gitdir: ../.git\n")?;
+        for name in ["add", "commit", "status", "update-index"] {
+            let usage = self
+                .command(true)?
+                .current_dir(&dir)
+                .env("GIT_CEILING_DIRECTORIES", &self.dir)
+                .args([name, "--help-all"])
+                .output()?;
+            assert!(
+                usage.status.success() && usage.stdout.starts_with(format!("usage: git {name} ").as_bytes()),
+                "{usage:?}"
+            );
+        }
+        let parse = |driver| -> Test<Output> {
+            use std::io::Write;
+            let mut cmd = self
+                .command(driver)?
+                .current_dir(&dir)
+                .env("GIT_CEILING_DIRECTORIES", &self.dir)
+                .args(["rev-parse", "--parseopt", "--stuck-long", "--", "--foo", "a'b", "-dvalue", "--no-foo"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            cmd.stdin
+                .take()
+                .ok_or("missing option input")?
+                .write_all(b"demo [options]\n--\nfoo    flag\nd,data?    optional\n")?;
+            Ok(cmd.wait_with_output()?)
+        };
+        let expected = parse(false)?;
+        let actual = parse(true)?;
+        assert!(expected.status.success() && actual.status.success(), "{expected:?} {actual:?}");
+        assert_eq!(expected.stdout, actual.stdout);
+        for args in [
+            &["rev-parse", "--local-env-vars"][..],
+            &["rev-parse", "--sq-quote", "foo!", "a'b", ""],
+            &["rev-parse", "--resolve-git-dir", "../.git/", "--resolve-git-dir", "link"],
+        ] {
+            let run = |driver| -> Test<Output> {
+                Ok(self
+                    .command(driver)?
+                    .current_dir(&dir)
+                    .env("GIT_CEILING_DIRECTORIES", &self.dir)
+                    .args(args)
+                    .output()?)
+            };
+            let expected = run(false)?;
+            let actual = run(true)?;
+            assert!(expected.status.success() && actual.status.success(), "{expected:?}, {actual:?}");
+            assert_eq!(actual.stdout, expected.stdout, "{args:?}");
+        }
+        for name in
+            ["difftool--helper", "mergetool--lib", "web--browse", "sh-i18n--envsubst", "gui--askyesno", "gui--askpass"]
+        {
+            let helper = dir.join(format!("git-{name}"));
+            fs::write(&helper, b"#!/bin/sh\necho ran > invoked\n")?;
+            fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
+            let out = self.command(true)?.env("GIT_EXEC_PATH", &dir).arg(name).output()?;
+            assert_eq!(out.status.code(), Some(128), "{name}: {out:?}");
+            assert!(!self.dir.join("invoked").exists());
+        }
+        Ok(())
+    }
+
+    fn menu(&self) -> Test {
+        use std::io::Write;
+        let choose = |args: &[&str], input: &[u8]| -> Test<Output> {
+            let mut child = self
+                .command(true)?
+                .env("GIT_EDITOR", ":")
+                .args(args)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .spawn()?;
+            child.stdin.take().ok_or("missing menu stdin")?.write_all(input)?;
+            Ok(child.wait_with_output()?)
+        };
+        self.write("a", b"changed\n")?;
+        let abort = choose(&["commit", "--interactive"], b"u\n*\n\nq\n")?;
+        assert!(!abort.status.success());
+        assert_eq!(self.setup(&["show", ":a"])?.stdout, b"one\n");
+        let commit = choose(&["commit", "-qm", "menu", "--interactive", "a"], b"2\n1\n\n7\n")?;
+        assert!(commit.status.success(), "{commit:?}");
+        assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"changed\n");
+        for path in ["b", "c", "d"] {
+            self.write(path, b"new\n")?;
+        }
+        let add = choose(&["add", "-i", "--", "[b-d]"], b"a\n2-\n")?;
+        assert!(add.status.success(), "{add:?}");
+        assert_eq!(self.setup(&["ls-files"])?.stdout, b"a\nc\nd\n");
+        let revert = choose(&["add", "-i"], b"r\nc\n")?;
+        assert!(revert.status.success(), "{revert:?}");
+        assert_eq!(self.setup(&["ls-files"])?.stdout, b"a\nd\n");
+        self.compare(&["status", "--porcelain", "--", "[b-c]"])?;
+        Ok(())
     }
 
     fn select_patch(&self) -> Test {
@@ -340,6 +444,31 @@ impl Fixture {
             self.setup(&["reset", "--soft", "HEAD^"])?;
             self.driver(&args)?;
             assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, expected, "{flags:?}");
+        }
+        Ok(())
+    }
+
+    fn racy_cache_tree(&self) -> Test {
+        let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        self.write("a", b"seed\n")?;
+        fs::File::open(self.dir.join("a"))?.set_modified(time)?;
+        self.setup(&["add", "a"])?;
+        self.setup(&["commit", "-qm", "seed"])?;
+        let index = self.dir.join(".git/index");
+        let seed = fs::read(&index)?;
+        for args in [&["add", "-u"][..], &["add", "--refresh", "a"], &["update-index", "a"]] {
+            let mut expected = Vec::new();
+            for driver in [false, true] {
+                fs::write(&index, &seed)?;
+                fs::File::open(&index)?.set_modified(time)?;
+                let out = self.command(driver)?.args(args).output()?;
+                assert!(out.status.success(), "{out:?}");
+                if driver {
+                    assert_eq!(fs::read(&index)?, expected, "{args:?}");
+                } else {
+                    expected = fs::read(&index)?;
+                }
+            }
         }
         Ok(())
     }

@@ -257,6 +257,9 @@ pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {
 // sweep new loose objects written during an expensive pack construction.
 pub(super) struct Horizon<H: HashKind>(HashMap<Id<H>, Stamp>);
 impl<H: HashKind> Horizon<H> {
+    pub(super) fn empty() -> Self {
+        Self(HashMap::new())
+    }
     pub(super) fn capture(ctx: &Context<'_>, expiry: u64) -> Result<Self> {
         let mut files = HashMap::new();
         if expiry != 0 {

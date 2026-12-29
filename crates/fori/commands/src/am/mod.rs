@@ -134,10 +134,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                     let (Some(before), Some(after)) = (head, original) else {
                         return Err(Error::unsupported("abort am on unborn branch"));
                     };
-                    let status = crate::reset::replay(ctx, before, after, Some(b"am --abort"))?;
-                    if status != ExitStatus::Success {
-                        return Ok(status);
-                    }
+                    let committer = ctx.repo.config.committer()?;
+                    refs::log_policy(ctx)?;
+                    restore(ctx, &objects, after)?;
+                    let edit = Edit {
+                        name: RefName::new(b"HEAD")?,
+                        expected: Expected::Id(before),
+                        change: Change::Set(after),
+                        follow: Follow::Dereference,
+                        message: b"am --abort",
+                    };
+                    refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
                 }
                 current.ok_or_else(|| Error::invalid("am state"))?.finish()?;
                 return Ok(ExitStatus::Success);
@@ -191,6 +198,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         _ => e,
     })
 }
+// A skip only restores paths. Unlike reset, neither operation replaces
+// ORIG_HEAD or removes another sequencer's state.
+fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Id<H>) -> Result<()> {
+    let tree = revision::tree(objects, target, &mut Vec::new())?;
+    if !crate::switch::transition(ctx, objects, None, tree, crate::switch::Operation::Merge, true)? {
+        return Err(Error::invalid("failed to clean index"));
+    }
+    Ok(())
+}
 struct Session<'a, H: HashKind> {
     state: State,
     head: Option<Id<H>>,
@@ -217,10 +233,7 @@ impl<H: HashKind> Session<'_, H> {
                 }
             } else if action == Action::Skip {
                 let head = self.head.ok_or_else(|| Error::invalid("missing am head"))?;
-                let status = crate::reset::replay(ctx, head, head, Some(b"am --skip"))?;
-                if status != ExitStatus::Success {
-                    return Ok(status);
-                }
+                restore(ctx, self.objects, head)?;
                 self.state.advance(ctx, self.head)?;
                 continue;
             } else if !self.state.quiet {

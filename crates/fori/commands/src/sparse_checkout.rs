@@ -1,3 +1,4 @@
+mod cleanup;
 mod cone;
 mod metadata;
 mod modify;

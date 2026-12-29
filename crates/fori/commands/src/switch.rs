@@ -155,11 +155,12 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
                 let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.create = Some(branch.as_bytes());
             }
-            b"-b" | b"-B" | b"-qb" | b"-qB" if checkout => {
+            b"-b" | b"-B" | b"-qb" | b"-qB" | b"-lb" | b"-lB" if checkout => {
                 if opts.create.is_some() {
                     return Ok(ExitStatus::Usage);
                 }
                 opts.quiet |= arg.as_bytes().starts_with(b"-q");
+                opts.create_log |= arg.as_bytes().starts_with(b"-l");
                 opts.replace = arg.as_bytes().ends_with(b"B");
                 let Some(branch) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.create = Some(branch.as_bytes());

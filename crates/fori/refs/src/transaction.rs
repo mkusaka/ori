@@ -146,6 +146,19 @@ impl<'a, H: HashKind> Transaction<'a, H> {
     }
 }
 
+pub(crate) fn mismatch<H: HashKind>(name: &[u8], expected: Expected<'_, H>, old: Option<Id<H>>) -> Error {
+    let name = String::from_utf8_lossy(name);
+    let why = match (expected, old) {
+        (Expected::Missing, _) => "reference already exists".to_owned(),
+        (Expected::Id(want), Some(actual)) => {
+            format!("is at {} but expected {}", actual.hex().as_str(), want.hex().as_str())
+        }
+        (Expected::Id(_), None) => format!("unable to resolve reference '{name}'"),
+        _ => "reference has unexpected old value".to_owned(),
+    };
+    Error::invalid(format!("cannot lock ref '{name}': {why}"))
+}
+
 pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {
     Error::invalid(format!(
         "multiple updates for '{}' (including one via symref '{}') are not allowed",
@@ -154,7 +167,7 @@ pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {
     ))
 }
 
-pub(crate) fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]) {
+pub fn hook_line<H: HashKind>(out: &mut Vec<u8>, edit: &Edit<'_, H>, name: &[u8]) {
     let zero = Id::<H>::null().hex();
     match edit.expected {
         Expected::Id(id) => out.extend_from_slice(id.hex().as_bytes()),

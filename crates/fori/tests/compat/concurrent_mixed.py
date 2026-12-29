@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import random
+import re
 import sys
 import tempfile
 import threading
@@ -37,13 +38,15 @@ def exercise(opts, base, log):
     record, shelf = [worktree(shared, name) for name in ('record', 'shelf')]
     initial = oid(shared, 'HEAD')
     refs = {'refs/heads/'+name: initial for name in ('main', 'record', 'shelf')}
-    fetched, staged, objects, stashes = {}, {}, set(), []
+    staged = {'a': oid(shared, ':a')}
+    fetched, objects, stashes = {}, set(), []
     counts = {}
     planned, succeeded = set(), set()
     delays = 0
-    deadline = time.monotonic()+opts.seconds
+    first_start = None
+    elapsed = 0
     epoch = 0
-    while epoch == 0 or time.monotonic() < deadline:
+    while epoch == 0 or elapsed < opts.seconds:
         epoch += 1
         token = str(epoch)
         jobs = []
@@ -127,6 +130,9 @@ def exercise(opts, base, log):
 
         with ThreadPoolExecutor(len(jobs)) as pool:
             results = list(pool.map(run, enumerate(jobs)))
+        if first_start is None:
+            first_start = min(result['start'] for result in results)
+        elapsed = (max(result['end'] for result in results)-first_start)/1e9
         stashed = False
         for result, (_, tool, args, receipt) in zip(results, jobs):
             code = result['code']
@@ -137,6 +143,11 @@ def exercise(opts, base, log):
             if code:
                 if code < 0 or 'strace:' in result['err'] or 'panicked' in result['err']:
                     raise RuntimeError(result)
+                # A disappearing pack during maintenance may have been replaced.
+                # Record whether upstream can still find the ID after all jobs.
+                for missing in re.findall(r'object ([a-f0-9]{40,64}) is missing', result['err']):
+                    observed = shared.setup('cat-file', '--batch-check', data=missing.encode()+b'\n')
+                    print('epoch', epoch, key, 'after barrier:', observed.strip(), flush=True)
                 continue
             succeeded.add(key[:2])
             if not receipt:
@@ -160,7 +171,8 @@ def exercise(opts, base, log):
         for r, expected in ((record, content), (shelf, b'first\n' if stashed else content)):
             if r.setup('show', ':a') != expected or (r.cwd/'a').read_bytes() != expected:
                 raise Loss(('linked index or worktree', r.cwd.name, epoch))
-    print('epochs', epoch, 'delays reached', delays, 'results', sorted(counts.items()), flush=True)
+    print('epochs', epoch, 'seconds', elapsed, 'delays reached', delays,
+          'results', sorted(counts.items()), flush=True)
     if sys.platform.startswith('linux') and not delays:
         raise RuntimeError('no delayed system call reached')
     if epoch >= 4 and planned-succeeded:

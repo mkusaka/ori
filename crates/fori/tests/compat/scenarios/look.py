@@ -352,6 +352,28 @@ def unmerged(r):
         yield step('ls-files', *args)
 
 
+def note_refs(r):
+    seed(r)
+    r.setup('notes', '--ref=x', 'add', '-m', 'my note')
+    yield step('-c', 'core.notesRef=refs/notes/x', 'log', '--format=%H %s%n%N')
+    r.setup('notes', 'add', '-m', 'standard')
+    r.setup('notes', '--ref=y', 'add', '-m', 'other')
+    for config, flags in [('core.notesRef=refs/notes/x', []), ('notes.displayRef=refs/notes/x', []),
+                          ('core.notesRef=refs/notes/x', ['--notes=y']),
+                          ('core.notesRef=refs/notes/x', ['--notes=y', '--notes=x']),
+                          ('core.notesRef=refs/notes/x', ['--no-notes'])]:
+        yield step('-c', config, 'log', *flags)
+        yield step('-c', config, 'log', '--format=%H %s%n%N', *flags)
+    yield step('show', '--notes=x', '-s')
+
+
+def depth_limit(r):
+    path = b'a/' * 50 + b'file'
+    r.setup('fast-import', '--quiet', data=b'commit refs/tags/small\ncommitter A <a@b> 1234 +0000\ndata 1\nx\nM 100644 inline ' + path + b'\ndata 1\ny\n\n')
+    for n in [50, 49]:
+        yield step('-c', f'core.maxtreedepth={n}', 'rev-list', '--objects', 'small')
+
+
 def mailmap_config(r):
     seed(r)
     r.write('aliases', b'Correct <correct@a> Test <test@example.org>\n')
@@ -611,7 +633,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

@@ -287,6 +287,52 @@ cat .git/reported
         assert before == index.read_bytes() and not (self.root / '.git/index.lock').exists()
         self.g('reset', '--hard', 'HEAD')
 
+    def nested(self):
+        # Each provider has a different GIT_INDEX_FILE. It belongs to the
+        # superproject, not the child, even when both have a monitor.
+        root = self.root / 'nested'
+        algo = self.g('rev-parse', '--show-object-format').decode().strip()
+        self.g('init', '-q', '-b', 'main', '--object-format=' + algo, 'nested')
+
+        def child(*args):
+            return self.g('-C', 'nested', *args)
+
+        def check(label, expected):
+            want = self.g(*FULL, *STATUS)
+            assert (want.startswith(expected) if expected else not want), (label, want)
+            self.compare(label, ['nested/'])
+            print('nested:', algo, label, repr(want[:10]), '4/4 equal', flush=True)
+
+        child('config', 'user.name', 'Nested')
+        child('config', 'user.email', 'nested@example.org')
+        shutil.copy(self.root / '.git/monitor', root / '.git/monitor')
+        (root / '.git/reported').write_bytes(b'/\0')
+        (root / 'f').write_text('first\n')
+        child('add', 'f')
+        child('commit', '-qm', 'first')
+        check('embedded repository', b'? nested/')
+        self.g('add', 'nested')
+        self.g('commit', '-qm', 'record gitlink')
+        check('clean gitlink', b'')
+        check('unchanged gitlink', b'')
+        (root / 'new').touch()
+        check('untracked in child', b'1 .M S..U')
+        (root / 'new').unlink()
+        (root / 'f').write_text('modified child\n')
+        check('modified in child', b'1 .M S.M.')
+        child('add', 'f')
+        check('staged in child', b'1 .M S.M.')
+        child('switch', '-qc', 'side')
+        child('commit', '-qm', 'child changes')
+        check('child HEAD moved', b'1 .M SC..')
+        child('switch', '-q', 'main')
+        check('child switched back', b'')
+        shutil.rmtree(root)
+        check('removed gitlink', b'1 .D S...')
+        root.mkdir()
+        check('empty gitlink directory', b'')
+        print('nested repository: 10 states x 4 providers equal full Git', flush=True)
+
     def bitmap(self):
         # Hold the hook cursor constant so the entire extension, including
         # dirty ordinals and EWAH framing, can be compared byte for byte.
@@ -518,6 +564,11 @@ def main():
                     count = args.linked if args.linked is not None else (150 if args.steps >= 500 else 0)
                     if count:
                         test.stress(count, 2048 if count >= 150 else 8)
+        if seed == args.first:
+            with tempfile.TemporaryDirectory(prefix='fw-child-', dir='/tmp') as child:
+                with contextlib.closing(Fixture(args, Path(child).resolve())) as nested:
+                    nested.setup(seed)
+                    nested.nested()
 
 
 if __name__ == '__main__':

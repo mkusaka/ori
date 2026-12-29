@@ -1,23 +1,68 @@
-//! An implicit update-ref transaction. Parse all requests before publishing;
-//! a malformed or unsupported later line cannot commit an earlier edit.
+//! One transaction's edits borrow its input until commit or abort.
 use super::{
     Change, Context, Edit, Error, ExitStatus, Expected, Follow, HashKind, Options, RefName, Result, publish, revision,
 };
 use fori_core::Id;
-use std::io::Read;
+mod stream;
+pub(super) use stream::run;
 
-pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Result<ExitStatus> {
-    if !options.args.is_empty() || options.delete {
-        return Ok(ExitStatus::Usage);
+fn extra(command: &[u8]) -> Result<usize> {
+    match command {
+        b"update" => Ok(2),
+        b"symref-update" => Ok(3),
+        b"create" | b"delete" | b"verify" | b"symref-create" | b"symref-delete" | b"symref-verify" => Ok(1),
+        b"option" => Ok(0),
+        _ => Err(Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(command)))),
     }
-    let mut data = Vec::new();
-    std::io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
-    if !options.nul && (data.contains(&0) || data.contains(&b'"')) {
-        return Err(Error::unsupported("quoted or NUL update-ref input"));
+}
+
+// Decode a whole record before borrowing its fields. A quoted path may
+// contain literal spaces or escaped newlines, but never a NUL.
+fn quoted(mut input: &[u8]) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut decoded = Vec::new();
+    loop {
+        let size = if input.starts_with(b"\"") {
+            let mut escaped = false;
+            let end = input.iter().enumerate().skip(1).find_map(|(i, &b)| {
+                let close = !escaped && b == b'"';
+                escaped = !escaped && b == b'\\';
+                close.then_some(i + 1)
+            });
+            let bad = || Error::invalid(format!("badly quoted argument: {}", String::from_utf8_lossy(input)));
+            let end = end.ok_or_else(bad)?;
+            let text =
+                crate::hash_object::unquote(input.get(..end).ok_or_else(bad)?, &mut decoded).map_err(|_| bad())?;
+            if text.contains(&0) {
+                return Err(bad());
+            }
+            out.extend_from_slice(text);
+            end
+        } else {
+            let end = input.iter().position(|&b| b == b' ').unwrap_or(input.len());
+            out.extend_from_slice(input.get(..end).ok_or_else(|| Error::invalid("invalid input"))?);
+            end
+        };
+        if size == input.len() {
+            return Ok(out);
+        }
+        input = input.get(size..).and_then(|s| s.strip_prefix(b" ")).ok_or_else(|| {
+            Error::invalid(format!("unexpected character after quoted argument: {}", String::from_utf8_lossy(input)))
+        })?;
+        out.push(0);
     }
+}
+
+fn parse<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    options: &Options<'a>,
+    data: &'a [u8],
+    decoded: &'a [Vec<u8>],
+) -> Result<Vec<Edit<'a, H>>> {
+    let mut quoted = decoded.iter();
     let end = if options.nul { 0 } else { b'\n' };
     let empty = data.is_empty();
-    let data = data.strip_suffix(&[end]).unwrap_or(&data);
+    let data = data.strip_suffix(&[end]).unwrap_or(data);
     let mut edits = Vec::new();
     let mut no_deref = options.immediate;
     let resolve = |value: &[u8]| -> Result<Id<H>> {
@@ -40,17 +85,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
         fields.clear();
         if options.nul {
             let Some(space) = line.iter().position(|&b| b == b' ') else {
-                return Err(Error::unsupported("explicit ref transaction control"));
+                return Err(Error::invalid("missing ref name"));
             };
             let (command, tail) = line.split_at(space);
             let name = tail.strip_prefix(b" ").ok_or_else(|| Error::invalid("missing ref name"))?;
             fields.extend([command, name]);
-            let count = match command {
-                b"update" => 2,
-                b"symref-update" => 3,
-                b"create" | b"delete" | b"verify" | b"symref-create" | b"symref-delete" | b"symref-verify" => 1,
-                _ => return Err(Error::unsupported("update-ref input command")),
-            };
+            let count = extra(command)?;
             fields.extend(lines.by_ref().take(count));
             if fields.len() != count + 2 {
                 return Err(Error::invalid("unexpected end of update-ref input"));
@@ -61,12 +101,37 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
             {
                 fields.pop();
             }
+        } else if line.contains(&b'"') {
+            let record = quoted.next().ok_or_else(|| Error::invalid("missing decoded command"))?;
+            fields.extend(record.split(|b| *b == 0));
         } else {
             fields.extend(line.split(|b| *b == b' '));
         }
         let [command, name, rest @ ..] = fields.as_slice() else {
-            return Err(Error::unsupported("explicit ref transaction control"));
+            return Err(Error::invalid("missing ref name"));
         };
+        let cmd = String::from_utf8_lossy(command);
+        if name.is_empty() {
+            return Err(Error::invalid(format!("{cmd}: missing <ref>")));
+        }
+        let label = String::from_utf8_lossy(name);
+        if *command == b"option" {
+            return Err(Error::invalid(format!("option unknown: {label}")));
+        }
+        if matches!(*command, b"create" | b"update") && rest.is_empty() {
+            return Err(Error::invalid(format!("{cmd} {label}: missing <new-oid>")));
+        }
+        if *command == b"symref-verify" && !no_deref {
+            return Err(Error::invalid("symref-verify: cannot operate with deref mode"));
+        }
+        if let Some(excess) = rest.get(extra(command)?..)
+            && !excess.is_empty()
+        {
+            return Err(Error::invalid(format!(
+                "{cmd} {label}: extra input:  {}",
+                String::from_utf8_lossy(&excess.join(&b' '))
+            )));
+        }
         let name = RefName::new(name)?;
         let (change, old) = match (*command, rest) {
             (b"update", [new, old @ ..]) if old.len() <= 1 => {
@@ -94,22 +159,20 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
             (b"verify", []) => (Change::Verify, Expected::Missing),
             (b"verify", [old]) => (Change::Verify, expected(old)?),
             (b"symref-create", [new]) => (Change::Symbolic(RefName::new(new)?), Expected::Missing),
-            (b"symref-update", [new]) => (Change::Symbolic(RefName::new(new)?), Expected::Any),
+            (b"symref-update", [new] | [new, b"", b""]) => (Change::Symbolic(RefName::new(new)?), Expected::Any),
             (b"symref-update", [new, b"ref", old]) => {
                 (Change::Symbolic(RefName::new(new)?), Expected::Symbolic(RefName::new(old)?))
             }
             (b"symref-update", [new, b"oid", old]) => (Change::Symbolic(RefName::new(new)?), expected(old)?),
             (b"symref-delete", []) => (Change::Delete, Expected::Any),
             (b"symref-delete", [old]) => (Change::Delete, Expected::Symbolic(RefName::new(old)?)),
+            (b"symref-verify", [] | [b""]) => (Change::Verify, Expected::Missing),
             (b"symref-verify", [old]) if no_deref => (Change::Verify, Expected::Symbolic(RefName::new(old)?)),
-            _ => return Err(Error::unsupported("update-ref input command")),
+            _ => return Err(Error::invalid("invalid update-ref input command")),
         };
         let follow = if no_deref || command.starts_with(b"symref-") { Follow::NoDeref } else { Follow::Dereference };
         no_deref = options.immediate;
         edits.push(Edit { name, change, expected: old, follow, message: options.message });
     }
-    // Even an empty implicit transaction runs all reference-transaction hooks.
-    let store = crate::effects::refs::store::<H>(ctx)?;
-    publish(ctx, &*store, &edits, options.create_log)?;
-    Ok(ExitStatus::Success)
+    Ok(edits)
 }

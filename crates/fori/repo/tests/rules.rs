@@ -2,6 +2,23 @@
 use fori_repo::{Attribute, Attributes, Ignore};
 use std::{env, fs, path::Path, process::Command};
 #[test]
+fn negative_patterns_warn_once_per_declaration() {
+    let mut attrs = Attributes::new(false);
+    attrs.push(b"", b"!bad test=no\n\"!quoted\" test=no\n\\!ok test=yes\n!unused\n");
+    for name in [b"!bad".as_slice(), b"!quoted"] {
+        let resolved = attrs.query(name, false);
+        assert_eq!(resolved.negative_patterns(), 3);
+        assert_eq!(resolved.get(b"test"), Attribute::Unspecified);
+    }
+    assert_eq!(attrs.query(b"!ok", false).get(b"test"), Attribute::Value(b"yes"));
+    attrs.push(b"dir", b"!nested test=no\n");
+    assert_eq!(attrs.query(b"dir/item", false).negative_patterns(), 4);
+    attrs.pop();
+    assert!(attrs.resume(b"dir"));
+    assert_eq!(attrs.query(b"dir/item", false).negative_patterns(), 4);
+}
+
+#[test]
 fn random_rules() {
     let root = env::temp_dir().join(format!("fori-rules-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

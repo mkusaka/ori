@@ -66,6 +66,15 @@ pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negot
 }
 
 pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
+    open_upload(config, cwd, url, None)
+}
+
+pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Negotiated> {
+    let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
+    open_upload(config, cwd, &remote.url, upload)
+}
+
+fn open_upload(config: &Config, cwd: &Path, url: &[u8], upload: Option<&OsStr>) -> Result<Negotiated> {
     let (endpoint, ssh) = connection(config, url)?;
     if let Endpoint::Local(path) = &endpoint {
         let source = cwd.join(path);
@@ -86,5 +95,16 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated
         Some(Some(b"2")) | None => Version::V2,
         _ => return Err(Error::invalid("invalid protocol version")),
     };
-    endpoint.open(cwd, &ssh, version).map_err(transport_error)
+    match upload {
+        Some(program) => endpoint.open_upload(cwd, &ssh, version, program),
+        None => endpoint.open(cwd, &ssh, version),
+    }
+    .map_err(|error| {
+        if upload.is_some() && error.kind() == io::ErrorKind::UnexpectedEof {
+            // Git connect.c:die_initial_contact before the first advertisement.
+            Error::invalid("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.")
+        } else {
+            transport_error(error)
+        }
+    })
 }

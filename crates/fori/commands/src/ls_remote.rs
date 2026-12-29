@@ -1,6 +1,6 @@
 use crate::{
     Context, ExitStatus, output_error,
-    transfer::{self, config::fetch_url, transport_error},
+    transfer::{self, config::fetch_remote, transport_error},
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::session::Negotiated;
@@ -196,15 +196,15 @@ fn execute(
         return Err(Error::unsupported("configured version sort suffixes"));
     }
     let requested = args.next();
-    let url = fetch_url(config, layout, requested)?;
+    let remote = fetch_remote(config, layout, requested)?;
     if opts.get_url {
-        out.write_all(&url).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
+        out.write_all(&remote.url).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
-    let peer = transfer::open(config, cwd, &url)?;
+    let peer = transfer::open_remote(config, cwd, &remote)?;
     if requested.is_none() && !opts.quiet {
-        let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&url));
+        let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }
     let found = match peer.format() {
         Format::Sha1 => list::<Sha1>(peer, &opts, out),

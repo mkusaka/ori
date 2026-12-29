@@ -111,8 +111,8 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     };
     let data = if cone {
         let lines: Vec<_> = pattern_lines(prior).collect();
-        let current =
-            Cone::parse(&lines, false).ok_or_else(|| Error::invalid("existing patterns are not in cone mode"))?;
+        let current = Cone::parse(&lines, false)
+            .ok_or_else(|| Error::invalid("existing sparse-checkout patterns do not use cone mode"))?;
         paths.extend(current.dirs);
         encode_cone(&paths)?
     } else if op != Operation::Add && paths.is_empty() && !opts.stdin {
@@ -155,7 +155,11 @@ fn validate<H: HashKind>(
                 if cone {
                     return Err(Error::invalid(format!("'{}' is not a directory", String::from_utf8_lossy(&name))));
                 }
-                let _ = writeln!(io::stderr(), "warning: pass a leading slash before a single tracked file");
+                let _ = writeln!(
+                    io::stderr(),
+                    "warning: pass a leading slash before paths such as '{}' if you want a single file",
+                    String::from_utf8_lossy(&name)
+                );
             }
         }
         paths.push(name);

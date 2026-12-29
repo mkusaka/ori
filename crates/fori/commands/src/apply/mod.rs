@@ -6,6 +6,7 @@ mod index;
 mod mail;
 pub(crate) use mail::MailPatch;
 mod parse;
+mod space;
 mod stats;
 mod three;
 use fori_diff::text::merge::{Favor, Style};
@@ -21,7 +22,7 @@ use index::{Source, Target};
 use std::{
     collections::HashSet,
     ffi::OsString,
-    io::{self, Read},
+    io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
@@ -67,6 +68,9 @@ fn whitespace(value: &[u8]) -> Result<Whitespace> {
 }
 fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<&'a OsString>)> {
     let mut opts = Options { strip: 1, ..Default::default() };
+    if let Some(value) = ctx.repo.config.get("core.whitespace") {
+        opts.rules.style = space::Style::parse(value)?;
+    }
     if let Some(value) = ctx.repo.config.get("apply.whitespace") {
         opts.rules.whitespace = whitespace(value)?;
     }
@@ -157,6 +161,12 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (opts, files) = options(ctx, args)?;
+    let processing = opts.check || opts.apply || !opts.stats.enabled();
+    // A fallback cannot replay a pipe. Reject repository-wide settings
+    // before touching stdin, including when the patch operand is '-'.
+    if processing {
+        check_settings(ctx, &opts)?;
+    }
     let mut input = Vec::new();
     if let Some(file) = files.first().filter(|s| s.as_bytes() != b"-") {
         let path = ctx.cwd.join(file);
@@ -169,10 +179,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         patches.reverse();
     }
     let report = opts.stats.render(&patches, ctx.repo.config.boolean("core.quotepath", true)?)?;
-    let status = if opts.check || opts.apply || !opts.stats.enabled() {
+    let status = if processing {
         match ctx.repo.layout.format {
-            Format::Sha1 => execute::<Sha1>(ctx, &opts, &patches)?,
-            Format::Sha256 => execute::<Sha256>(ctx, &opts, &patches)?,
+            Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
+            Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
         }
     } else {
         ExitStatus::Success
@@ -189,13 +199,20 @@ struct Change {
 #[derive(Default)]
 struct Plan {
     changes: Vec<Change>,
-    failures: Vec<Vec<u8>>,
+    failed: bool,
+    notes: Vec<u8>,
+    results: Vec<u8>,
     missing: Vec<(Vec<u8>, Vec<u8>, u32)>,
     errors: usize,
 }
 impl Plan {
-    fn reject(&mut self, name: &[u8], _opts: &Options) {
-        self.failures.push(name.to_vec());
+    fn reject(&mut self, name: &[u8], opts: &Options) {
+        self.failed = true;
+        if !opts.quiet {
+            self.notes.extend_from_slice(b"error: ");
+            self.notes.extend_from_slice(name);
+            self.notes.extend_from_slice(b": patch does not apply\n");
+        }
     }
     fn prepare<H: HashKind>(
         &mut self,
@@ -235,14 +252,46 @@ impl Plan {
         }
         let mut image = Image::new(if p.binary.is_some() { &[] } else { &data });
         let mut rejects = Vec::new();
-        for hunk in &p.hunks {
+        let mut failed = Vec::new();
+        let verbose = opts.reject && !opts.quiet;
+        let path = String::from_utf8_lossy(name);
+        if verbose {
+            writeln!(self.notes, "Checking patch {path}...").map_err(crate::output_error)?;
+        }
+        for (i, hunk) in p.hunks.iter().enumerate() {
             if image.apply(hunk, &opts.rules)? {
+                if verbose && image.position != hunk.new.saturating_sub(1) {
+                    let offset = image.position as i128 - hunk.new.saturating_sub(1) as i128;
+                    let offset = if opts.reverse { -offset } else { offset };
+                    let plural = if offset == 1 { "" } else { "s" };
+                    writeln!(
+                        self.notes,
+                        "Hunk #{} succeeded at {} (offset {offset} line{plural}).",
+                        i + 1,
+                        image.position + 1
+                    )
+                    .map_err(crate::output_error)?;
+                }
                 continue;
             }
-            self.reject(name, opts);
+            if verbose {
+                self.notes.extend_from_slice(b"error: while searching for:\n");
+                for line in &hunk.lines {
+                    if line.kind != hunk::Kind::Add {
+                        self.notes.extend_from_slice(line.bytes);
+                    }
+                }
+                self.notes.push(b'\n');
+            }
+            if !opts.quiet {
+                writeln!(self.notes, "error: patch failed: {path}:{}", hunk.old).map_err(crate::output_error)?;
+            }
             if !opts.reject {
+                self.reject(name, opts);
                 return Ok(());
             }
+            self.failed = true;
+            failed.push(i + 1);
             if rejects.is_empty() {
                 rejects.extend_from_slice(b"diff a/");
                 rejects.extend_from_slice(name);
@@ -251,6 +300,19 @@ impl Plan {
                 rejects.extend_from_slice(b"\t(rejected hunks)\n");
             }
             rejects.extend_from_slice(hunk.raw);
+        }
+        if verbose {
+            if failed.is_empty() {
+                writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
+            } else {
+                let count = failed.len();
+                let plural = if count == 1 { "" } else { "s" };
+                writeln!(self.results, "Applying patch {path} with {count} reject{plural}...")
+                    .map_err(crate::output_error)?;
+                for n in failed {
+                    writeln!(self.results, "Rejected hunk #{n}.").map_err(crate::output_error)?;
+                }
+            }
         }
         self.errors = self.errors.saturating_add(image.errors);
         let body = if let Some(binary) = &p.binary {
@@ -295,7 +357,7 @@ impl Plan {
         Ok(())
     }
     fn finish(self, root: &Path, opts: &Options, publish: impl FnOnce(&[Change]) -> Result<()>) -> Result<ExitStatus> {
-        let failed = !self.failures.is_empty();
+        let failed = self.failed;
         let write = (!opts.check || opts.apply) && (!failed || opts.reject);
         // Git checks out missing indexed preimages even for --check. A
         // successful replacement can create its final image directly.
@@ -304,11 +366,7 @@ impl Plan {
                 files::write(root, name, None, Some((data, *mode)))?;
             }
         }
-        if !opts.quiet {
-            for name in &self.failures {
-                eprintln!("error: {}: patch does not apply", String::from_utf8_lossy(name));
-            }
-        }
+        io::stderr().write_all(&self.notes).map_err(crate::output_error)?;
         if self.errors != 0 && opts.rules.whitespace != Whitespace::Ignore && !opts.quiet {
             eprintln!("warning: {} whitespace errors", self.errors);
         }
@@ -317,6 +375,7 @@ impl Plan {
         }
         if write {
             publish(&self.changes)?;
+            io::stderr().write_all(&self.results).map_err(crate::output_error)?;
             let mut conflicts: Vec<_> = self
                 .changes
                 .iter()
@@ -336,30 +395,36 @@ impl Plan {
         Ok(if failed { ExitStatus::Failure } else { ExitStatus::Success })
     }
 }
+fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    if !layout.prefix.is_empty()
+        || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
+    {
+        return Err(Error::unsupported("apply settings"));
+    }
+    if opts.target != Target::Worktree {
+        crate::working::check_write_config(ctx)?;
+    }
+    Ok(())
+}
 fn preflight<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Options,
     patches: &[parse::Patch<'_>],
     index: &Snapshot<H>,
     store: &fori_odb::ObjectStore<H>,
-) -> Result<()> {
-    let layout = &ctx.repo.layout;
-    if !layout.prefix.is_empty()
-        || ctx.repo.config.get("core.whitespace").is_some()
-        || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
-    {
-        return Err(Error::unsupported("apply settings"));
-    }
+) -> Result<Vec<space::Style>> {
+    check_settings(ctx, opts)?;
+    let mut styles = Vec::with_capacity(patches.len());
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-    if opts.target != Target::Worktree {
-        if index.index.conflicts().next().is_some() {
-            return Err(Error::unsupported("apply to unmerged index"));
-        }
-        crate::working::check_write_config(ctx)?;
+    if opts.target != Target::Worktree && index.index.conflicts().next().is_some() {
+        return Err(Error::unsupported("apply to unmerged index"));
     }
     for patch in patches {
+        let mut style = opts.rules.style;
         for name in patch.old.iter().chain(patch.new.iter()) {
             let attrs = cleaner.checkout_attributes(name)?;
+            style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
             if opts.three
                 && [b"merge".as_slice(), b"conflict-marker-size"]
                     .iter()
@@ -367,23 +432,26 @@ fn preflight<H: HashKind>(
             {
                 return Err(Error::unsupported("three-way attributes"));
             }
-            if [b"filter".as_slice(), b"ident", b"working-tree-encoding", b"eol", b"crlf", b"text", b"whitespace"]
+            if [b"filter".as_slice(), b"ident", b"working-tree-encoding", b"eol", b"crlf", b"text"]
                 .iter()
                 .any(|k| !matches!(attrs.get(k), Attribute::Unspecified))
             {
                 return Err(Error::unsupported("apply attributes"));
             }
         }
+        styles.push(style);
     }
-    Ok(())
+    Ok(styles)
 }
-fn execute<H: HashKind>(ctx: &Context<'_>, opts: &Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
+fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
     let root = ctx.root()?;
     let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
-    preflight(ctx, opts, patches, &index, &store)?;
+    let styles = preflight(ctx, &options, patches, &index, &store)?;
     let mut plan = Plan::default();
-    for patch in patches {
+    for (patch, style) in patches.iter().zip(styles) {
+        options.rules.style = style;
+        let opts = &options;
         if let Some(source) = Source::load(ctx, &index, &store, patch, opts.target)? {
             plan.prepare(root, &store, patch, opts, source)?;
         } else {
@@ -391,6 +459,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, opts: &Options, patches: &[parse::Pat
         }
     }
     plan.preflight()?;
+    let opts = &options;
     // Lock failure takes precedence over a dirty preimage, but no lock
     // may be created until every unsupported case has been ruled out.
     let locked = if opts.target != Target::Worktree && (!opts.check || opts.apply) {

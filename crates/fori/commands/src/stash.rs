@@ -35,6 +35,17 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     };
     let store = refs::store::<H>(ctx)?;
     let name = RefName::new(STASH)?;
+    if matches!(op, b"apply" | b"pop" | b"drop" | b"show") {
+        let revisions: Vec<_> = args.iter().filter(|arg| !arg.as_bytes().starts_with(b"-")).collect();
+        if revisions.len() > 1 {
+            eprint!("Too many revisions specified:");
+            for arg in revisions {
+                eprint!(" '{}'", arg.to_string_lossy());
+            }
+            eprintln!();
+            return Ok(ExitStatus::Fatal);
+        }
+    }
     match op {
         b"apply" | b"pop" | b"drop" | b"branch" => return apply::run(ctx, &*store, op, args),
         b"list" if args.is_empty() => {
@@ -64,22 +75,17 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
         b"show" => {
             let mut options = args;
-            let mut n = 0;
+            let mut selector = b"0".as_slice();
             if let Some((last, rest)) = args.split_last()
                 && !last.as_bytes().starts_with(b"-")
             {
-                let text = last.as_bytes();
-                let digits = text.strip_prefix(b"stash@{").and_then(|s| s.strip_suffix(b"}")).unwrap_or(text);
-                n = revision::number(digits)?;
+                selector = last.as_bytes();
                 options = rest;
             }
-            let id = store
-                .reflog(name)?
-                .entries()
-                .rev()
-                .nth(n)
-                .map(|e| e.new)
-                .ok_or_else(|| Error::invalid("No stash entries found."))?;
+            let Some((id, _)) = select(ctx, &*store, selector)? else {
+                eprintln!("No stash entries found.");
+                return Ok(ExitStatus::Failure);
+            };
             let objects = ctx.objects::<H>()?;
             let mut buf = Vec::new();
             let commit = validate(&objects, id, &mut buf)?;
@@ -100,6 +106,28 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     }
     Ok(ExitStatus::Success)
 }
+// Only selectors identifying an entry in refs/stash may pop or drop one.
+fn select<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    selector: &[u8],
+) -> Result<Option<(Id<H>, Option<usize>)>> {
+    let short = selector.strip_prefix(b"refs/").unwrap_or(selector);
+    let digits = match short {
+        b"stash" => b"0".as_slice(),
+        _ => short.strip_prefix(b"stash@{").and_then(|s| s.strip_suffix(b"}")).unwrap_or(selector),
+    };
+    if !digits.is_empty() && digits.iter().all(u8::is_ascii_digit) {
+        let n = revision::number(digits)?;
+        let name = RefName::new(STASH)?;
+        if store.resolve(name)?.id.is_none() {
+            return Ok(None);
+        }
+        return Ok(store.reflog(name)?.entries().rev().nth(n).map(|entry| (entry.new, Some(n))));
+    }
+    Ok(Some((revision::resolve::<H>(ctx, selector)?.id, None)))
+}
+
 fn validate<'a, H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &'a mut Vec<u8>) -> Result<Commit<'a, H>> {
     if objects.read(&id, buf)? != ObjectKind::Commit {
         return Err(Error::invalid("not a stash-like commit"));
@@ -302,10 +330,8 @@ pub(crate) fn create<H: HashKind>(
         if e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
             return Err(Error::unsupported("stash special index entry"));
         }
-        if !paths.is_empty() && !spec.matches(e.path, None)? {
-            continue;
-        }
-        if keep || scoped {
+        let in_scope = !scoped || spec.matches(e.path, None)?;
+        if in_scope && (keep || scoped) {
             fori_work::checkout::Smudge::preflight(&cleaner.checkout_attributes(e.path)?)?;
         }
         if let Some(file) = actual {
@@ -326,7 +352,7 @@ pub(crate) fn create<H: HashKind>(
                 fori_work::checkout::Smudge::preflight(&attrs.query(e.path, false)?)?;
             }
         }
-        candidates.push((slot, actual));
+        candidates.push((slot, actual, in_scope));
     }
     let original;
     let reverse = if staged {
@@ -335,14 +361,20 @@ pub(crate) fn create<H: HashKind>(
     } else {
         None
     };
+    // A competing index writer must stop stash before it emits blobs or
+    // updates refs/stash. Internal autostash callers own their lock order.
+    let reservation = capture.is_none().then(|| index::LockedIndex::reserve(ctx, &snapshot)).transpose()?;
     let mut data = Vec::new();
     let mut edits = Vec::new();
     let mut transaction = objects.transaction();
-    let mut filter_ran = false;
+    let mut refresh = index::Updates::for_image(&snapshot);
     let mut unstaged_match = false;
-    for (slot, actual) in candidates {
+    for (slot, actual, in_scope) in candidates {
         let entry = index.entry(slot)?;
         let Some(file) = actual else {
+            if !in_scope {
+                continue;
+            }
             if staged {
                 unstaged_match = true;
                 break;
@@ -352,8 +384,22 @@ pub(crate) fn create<H: HashKind>(
         };
         let mode = index::mode(&file, Some(entry.mode), policy)?;
         data.clear();
-        filter_ran |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
+        let read = cleaner.read(entry.path, &file, &mut data)?;
+        refresh.filter_ran |= read.filter_ran;
+        let racy = entry.stat.is_racy(entry.mode, snapshot.timestamp(), policy.nanoseconds);
+        if racy {
+            refresh.compared(slot);
+        }
         if mode == entry.mode && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
+            if !entry.stat.matches(&read.stat.stat, policy) {
+                refresh.push(entry.path, index::Action::Refresh(read.stat.stat));
+            }
+            continue;
+        }
+        if racy && entry.stat.matches(&file.stat, policy) {
+            refresh.push(entry.path, index::Action::Racy);
+        }
+        if !in_scope {
             continue;
         }
         if staged {
@@ -379,10 +425,22 @@ pub(crate) fn create<H: HashKind>(
         changed
     };
     if edits.is_empty() && !unstaged_match && !staged_match && extras.is_empty() {
+        // Git refreshes the entire index before checking for changes, even
+        // for a path-limited stash. Reuse the verified reads above.
+        if let Some(lock) = reservation {
+            refresh.force_write = true;
+            lock.bind(snapshot)?.check(ctx, refresh)?.publish(ctx)?;
+        }
         if push && !quiet {
             ctx.line(b"No local changes to save")?;
         }
         return Ok(ExitStatus::Success);
+    }
+    // A push will publish its cleanup index separately. Release the
+    // refresh lock before ref hooks, which may themselves inspect it.
+    let mut reservation = reservation;
+    if push {
+        drop(reservation.take());
     }
     let work_tree = if staged {
         index_tree
@@ -408,6 +466,10 @@ pub(crate) fn create<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     if !push {
+        if let Some(lock) = reservation {
+            refresh.force_write = true;
+            lock.bind(snapshot)?.check(ctx, refresh)?.publish(ctx)?;
+        }
         ctx.line(stash.hex().as_bytes())?;
         return Ok(ExitStatus::Success);
     }
@@ -445,7 +507,7 @@ pub(crate) fn create<H: HashKind>(
     extras.remove::<H>(ctx)?;
     // A hook or filter can replace paths after the scan. With neither,
     // reuse the very same index image and observations for reset --hard.
-    if reuse_scan && !filter_ran {
+    if reuse_scan && !refresh.filter_ran {
         return reset::after_stash(ctx, crate::switch::Scanned { snapshot, tracked: scan.tracked });
     }
     paths = selected;

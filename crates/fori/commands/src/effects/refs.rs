@@ -162,7 +162,7 @@ pub(crate) fn log_policy(ctx: &Context<'_>) -> Result<LogPolicy> {
     })
 }
 
-struct Move<'a, 'b, H: HashKind> {
+pub(crate) struct Move<'a, 'b, H: HashKind> {
     edits: &'a [Edit<'a, H>],
     committer: &'a [u8],
     logs: LogPolicy,
@@ -170,7 +170,12 @@ struct Move<'a, 'b, H: HashKind> {
 }
 
 impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
-    fn checked(ctx: &'a Context<'b>, edits: &'a [Edit<'a, H>], committer: &'a [u8], logs: LogPolicy) -> Result<Self> {
+    pub(crate) fn checked(
+        ctx: &'a Context<'b>,
+        edits: &'a [Edit<'a, H>],
+        committer: &'a [u8],
+        logs: LogPolicy,
+    ) -> Result<Self> {
         let mut objects = None;
         let mut hook = RefHook { ctx, kinds: Vec::with_capacity(edits.len()), peeled: Vec::new(), veto: false };
         let mut scratch = Vec::new();
@@ -199,7 +204,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         Transaction { edits: self.edits, committer: self.committer, logs: self.logs, hook: Some(&mut self.hook) }
     }
 
-    fn prepare(&mut self, refs: &dyn RefStore<H>) -> Result<PreparedUpdate<'_>> {
+    pub(crate) fn prepare(&mut self, refs: &dyn RefStore<H>) -> Result<PreparedUpdate<'_>> {
         refs.prepare(self.transaction())
     }
 

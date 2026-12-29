@@ -110,6 +110,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+    if opts.names.is_empty() && (opts.rename || opts.copy || opts.delete) {
+        return Err(Error::invalid("branch name required"));
+    }
     let store = refs::store::<H>(ctx)?;
     if opts.rename || opts.copy {
         if opts.rename == opts.copy
@@ -190,9 +193,6 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
 }
 
 fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<ExitStatus> {
-    if opts.names.is_empty() {
-        return Ok(ExitStatus::Usage);
-    }
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     let head = store.resolve(RefName::new(b"HEAD")?)?;

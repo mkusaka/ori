@@ -1,10 +1,11 @@
 """Generate self-contained, dated steps. Never consume random numbers during replay."""
+import os
 from pathlib import Path
 import random
 import re
 import shlex
 
-from scenarios import incoming, seed
+from scenarios import incoming
 
 
 # One or more ordinary invocations per registered driver. '%' is a unique suffix.
@@ -159,15 +160,23 @@ INPUT = {'mailinfo': MAIL, 'mailsplit': 'From test Tue Nov 14 22:13:20 2023\n'+M
          'stripspace': '  text  \n# ignored\n', 'interpret-trailers': 'body\n\nTest: ok\n'}
 
 
+def date_edit(path, step):
+    # An edit and its add can straddle a clock tick on only one side. Give
+    # explicit edits the same timestamp before either index records them.
+    os.utime(path, (1700000000+step,)*2, follow_symlinks=False)
+
+
 def fixture(r, kind):
-    seed(r)
+    date_edit(r.write('a', b'first\n'), 0)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'first')
     (r.base/'mail').mkdir()
     r.setup('tag', 'initial')
     r.setup('branch', 'other')
     r.setup('worktree', 'add', '-q', '../linked', 'other')
-    r.write('../linked/a', b'theirs\n')
+    date_edit(r.write('../linked/a', b'theirs\n'), 0)
     r.setup('-C', '../linked', 'commit', '-qam', 'theirs')
-    r.write('a', b'ours\n')
+    date_edit(r.write('a', b'ours\n'), 0)
     r.setup('commit', '-qam', 'ours')
     r.setup('worktree', 'add', '-q', '-b', 'resolve', '../resolve', 'HEAD')
     r.setup('clone', '-q', '--no-local', '--ref-format='+kind.split('-')[1], '.', '../origin')

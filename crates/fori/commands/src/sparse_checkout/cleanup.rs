@@ -1,0 +1,104 @@
+use super::{Matcher, Rules};
+use crate::{Context, stage::Snapshot};
+use fori_core::{Error, HashKind, RepoPath, Result};
+use fori_repo::Ignore;
+use fori_work::{FileStat, checkout::Worktree};
+use std::io::{self, Write};
+
+#[derive(Default)]
+pub(super) struct Cleanup {
+    pub(super) names: Vec<Vec<u8>>,
+    before: Vec<FileStat>,
+}
+
+impl Cleanup {
+    pub(super) fn plan<H: HashKind>(
+        ctx: &Context<'_>,
+        base: &Snapshot<H>,
+        rules: &Rules,
+        tree: &Worktree,
+    ) -> Result<Self> {
+        let mut result = Self::default();
+        let Matcher::Cone(cone) = &rules.0 else { return Ok(result) };
+        let mut ignore = None;
+        let mut previous = &[][..];
+        let mut cursor = base.index.cursor();
+        let mut children = Vec::new();
+        for slot in base.index.slots() {
+            let path = base.index.path(slot)?;
+            if !previous.is_empty() && path.starts_with(previous) {
+                continue;
+            }
+            // Only the outermost excluded directory is relevant. An untracked
+            // file anywhere below it protects all of its ignored siblings too.
+            let Some(dir) = path
+                .split_inclusive(|&b| b == b'/')
+                .scan(0usize, |end, part| {
+                    *end = end.checked_add(part.len())?;
+                    path.get(..*end)
+                })
+                .find(|name| name.ends_with(b"/") && !cone.includes(name))
+            else {
+                continue;
+            };
+            previous = dir;
+            let Some(root) = dir.strip_suffix(b"/") else { continue };
+            let root = RepoPath::new(root)?;
+            let Some(stat) = tree.stat(root)? else { continue };
+            if stat.mode & 0o170000 != 0o040000 {
+                continue;
+            }
+            children.clear();
+            tree.displace(root, &mut children)?;
+            let start = result.names.len();
+            let mut tracked = false;
+            let mut untracked = false;
+            for child in children.drain(..) {
+                let name = RepoPath::new(&child)?;
+                let Some(actual) = tree.stat(name)? else {
+                    return Err(Error::invalid("worktree changed during sparse checkout"));
+                };
+                if cursor.get(&child, 0)?.is_some() {
+                    tracked = true;
+                    continue;
+                }
+                if actual.mode & 0o170000 != 0o040000 {
+                    if ignore.is_none() {
+                        ignore = Some(Ignore::open(&ctx.repo)?);
+                    }
+                    let global = ignore.as_ref().ok_or_else(|| Error::invalid("missing ignore rules"))?;
+                    if !tree.ignored(global, name, false)? {
+                        untracked = true;
+                        break;
+                    }
+                }
+                result.names.push(child);
+                result.before.push(actual);
+            }
+            if untracked {
+                let _ = writeln!(
+                    io::stderr(),
+                    "warning: directory '{}' contains untracked files, but is not in the sparse-checkout cone",
+                    String::from_utf8_lossy(dir)
+                );
+            }
+            if tracked || untracked {
+                result.names.truncate(start);
+                result.before.truncate(start);
+            } else {
+                result.names.push(root.as_bytes().to_vec());
+                result.before.push(stat);
+            }
+        }
+        Ok(result)
+    }
+
+    pub(super) fn verify(&self, tree: &Worktree) -> Result<()> {
+        for (name, before) in self.names.iter().zip(&self.before) {
+            if tree.stat(RepoPath::new(name)?)? != Some(*before) {
+                return Err(Error::invalid("ignored file changed during sparse checkout"));
+            }
+        }
+        Ok(())
+    }
+}

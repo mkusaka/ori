@@ -85,6 +85,16 @@ pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: b
                 k.strip_prefix(b"submodule.")?.strip_suffix(b".path")
             })
             .ok_or_else(|| Error::invalid("missing submodule mapping"))?;
+        // Git submodule-config.c: ignore paths that would be parsed
+        // as an option by a submodule child command.
+        if link.path.starts_with(b"-") {
+            eprintln!(
+                "warning: ignoring 'submodule.{}.path' which may be interpreted as a command-line option: {}",
+                String::from_utf8_lossy(name),
+                String::from_utf8_lossy(link.path)
+            );
+            continue;
+        }
         let key = [b"submodule.".as_slice(), name, b".url"].concat();
         let raw = cfg
             .entries()

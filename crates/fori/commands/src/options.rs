@@ -132,7 +132,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("global option")),
-            name if matches!(args.as_slice(),[arg] if arg=="-h") && COMMANDS.iter().any(|(key, _)| *key == name) => {
+            name if matches!(args.as_slice(),[arg] if arg=="-h" || arg=="--help-all")
+                && (matches!(name, b"instaweb" | b"quiltimport" | b"request-pull")
+                    || COMMANDS.iter().any(|(key, _)| *key == name)) =>
+            {
                 return crate::help::usage(out, name);
             }
             name if matches!(args.as_slice(),[arg] if arg=="--help")
@@ -161,6 +164,16 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    if name == b"rev-parse" {
+        if let [flag, rest @ ..] = args.as_slice()
+            && flag == "--parseopt"
+        {
+            return crate::rev_parse::parseopt::run(rest, out);
+        }
+        if crate::rev_parse::early(&cwd, &mut args, out)? {
+            return Ok(ExitStatus::Success);
+        }
+    }
     if exec_path.is_some() {
         return Err(Error::unsupported("exec-path override for builtin children"));
     }

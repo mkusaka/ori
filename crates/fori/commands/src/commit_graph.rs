@@ -11,20 +11,27 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, args)) = args.split_first() else { return Ok(ExitStatus::Usage) };
+    let Some((action, args)) = args.split_first() else {
+        eprintln!("error: need a subcommand");
+        return Ok(usage());
+    };
     match action.as_bytes() {
         b"write" => return write(ctx, args, None),
         b"verify" => (),
-        _ => return Ok(ExitStatus::Usage),
+        _ => {
+            eprintln!("error: unknown subcommand: `{}'", action.to_string_lossy());
+            return Ok(usage());
+        }
     }
     let mut dir = None;
     let mut shallow = false;
+    let mut progress = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--shallow" => shallow = true,
             b"--no-shallow" => shallow = false,
-            b"--progress" | b"--no-progress" => (),
+            b"--progress" | b"--no-progress" => progress = arg == "--progress",
             b"--object-dir" => {
                 let Some(path) = args.next() else { return Ok(ExitStatus::Usage) };
                 dir = Some(path.as_os_str());
@@ -39,9 +46,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let path = dir.map_or_else(|| ctx.repo.layout.objects_dir.clone(), |d| ctx.cwd.join(d));
     let path = path.canonicalize().map_err(|e| Error::io("resolve object directory", &path, e))?;
     match ctx.repo.layout.format {
-        Format::Sha1 => verify(&ctx.objects::<Sha1>()?, &path, Check::Command { shallow }),
-        Format::Sha256 => verify(&ctx.objects::<Sha256>()?, &path, Check::Command { shallow }),
+        Format::Sha1 => verify(&ctx.objects::<Sha1>()?, &path, Check::Command { shallow, progress }),
+        Format::Sha256 => verify(&ctx.objects::<Sha256>()?, &path, Check::Command { shallow, progress }),
     }
+}
+
+fn usage() -> ExitStatus {
+    // Git builtin/commit-graph.c, builtin_commit_graph_usage.
+    eprintln!(
+        "usage: git commit-graph verify [--object-dir <dir>] [--shallow] [--[no-]progress]\n   or: git commit-graph write [--object-dir <dir>] [--append]\n                              [--split[=<strategy>]] [--reachable | --stdin-packs | --stdin-commits]\n                              [--changed-paths] [--[no-]max-new-filters <n>] [--[no-]progress]\n                              <split-options>\n"
+    );
+    ExitStatus::Usage
 }
 
 #[derive(PartialEq, Eq, Clone, Copy)]
@@ -58,6 +73,7 @@ struct Options {
     reachable: bool,
     stdin_commits: bool,
     stdin_packs: bool,
+    progress: bool,
     changed_paths: Option<bool>,
     multiple: usize,
     max_commits: usize,
@@ -103,6 +119,7 @@ fn write(
         reachable: false,
         stdin_commits: false,
         stdin_packs: false,
+        progress: false,
         changed_paths: None,
         multiple: 2,
         max_commits: 0,
@@ -122,7 +139,7 @@ fn write(
             b"--split" => opts.shape = Shape::Split,
             b"--split=no-merge" => opts.shape = Shape::KeepLayers,
             b"--split=replace" => opts.shape = Shape::Replace,
-            b"--progress" | b"--no-progress" => (),
+            b"--progress" | b"--no-progress" => opts.progress = arg == "--progress",
             b"--" if args.len() == 0 => break,
             raw => {
                 let mut parts = raw.splitn(2, |&c| c == b'=');
@@ -228,17 +245,24 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
             }
             let line = line.strip_suffix(b"\n").unwrap_or(&line);
             if opts.stdin_commits {
-                let Some(id) = line.get(..2 * H::LEN).and_then(Id::from_hex) else { return Ok(ExitStatus::Failure) };
+                let Some(id) = line.get(..2 * H::LEN).and_then(Id::from_hex) else {
+                    eprintln!("error: unexpected non-hex object ID: {}", String::from_utf8_lossy(line));
+                    return Ok(ExitStatus::Failure);
+                };
                 match peel(&store, id, Peel::Tags, &mut scratch) {
                     Ok((commit, ObjectKind::Commit)) => tips.push(commit),
                     Ok(_) => (),
-                    Err(_) => return Ok(ExitStatus::Failure),
+                    Err(_) => {
+                        eprintln!("error: invalid object: {id}");
+                        return Ok(ExitStatus::Failure);
+                    }
                 }
             } else {
-                if line.contains(&b'/') || !line.ends_with(b".idx") {
-                    return Err(Error::invalid("invalid pack name"));
+                let path = packs.join(OsStr::from_bytes(line));
+                if line.contains(&b'/') || !line.ends_with(b".idx") || pack_tips(&store, &path, &mut tips).is_err() {
+                    eprintln!("error: error adding pack {}", path.display());
+                    return Ok(ExitStatus::Failure);
                 }
-                pack_tips(&store, &packs.join(OsStr::from_bytes(line)), &mut tips)?;
             }
         }
     } else if packs.try_exists().map_err(|e| Error::io("stat", &packs, e))? {
@@ -248,6 +272,16 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
                 pack_tips(&store, &path, &mut tips)?;
             }
         }
+    }
+    if opts.progress {
+        let phase = if opts.stdin_commits {
+            "Collecting commits from input"
+        } else if opts.reachable {
+            "Collecting referenced commits"
+        } else {
+            "Finding commits for commit graph"
+        };
+        eprintln!("{phase}: {}, done.", tips.len());
     }
     let info = dir.join("info");
     let single = info.join("commit-graph");
@@ -450,12 +484,12 @@ fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: bool) ->
 }
 
 pub(super) enum Check {
-    Command { shallow: bool },
-    Fsck,
+    Command { shallow: bool, progress: bool },
+    Fsck { progress: bool },
 }
 
 pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Check) -> Result<ExitStatus> {
-    let shallow = matches!(check, Check::Command { shallow: true });
+    let shallow = matches!(check, Check::Command { shallow: true, .. });
     if !store.dirs().any(|d| d == dir) {
         return Err(Error::invalid("unknown object directory"));
     }
@@ -466,6 +500,11 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
             return Ok(ExitStatus::Failure);
         }
     };
+    if matches!(check, Check::Command { progress: true, .. } | Check::Fsck { progress: true })
+        && dir.join("info/commit-graph").is_file()
+    {
+        eprintln!("Verifying commits in commit graph: done.");
+    }
     if !report.complete {
         // fsck loads the graph for its walk and again for verification.
         // Reuse a single read without dropping either diagnostic.
@@ -475,7 +514,7 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
             }
             eprintln!("warning: unable to find all commit-graph files");
         };
-        if matches!(check, Check::Fsck) {
+        if matches!(check, Check::Fsck { .. }) {
             warn();
         }
         warn();

@@ -76,6 +76,27 @@ def sparse_rules(r):
     yield step('sparse-checkout', 'check-rules', data=paths)
 
 
+def sparse_cleanup(r):
+    r.write('.gitignore', b'*.o\nobj/\n')
+    for path in ('keep/a', 'outside/one', 'other/two'):
+        r.write(path, b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'worktree')
+    r.setup('sparse-checkout', 'set', '--cone', 'keep')
+    r.write('outside/obj/a', b'ignored\n')
+    r.write('other/obj/b', b'ignored, next to untracked\n')
+    r.write('other/untracked', b'untracked\n')
+    r.write('keep/a.o', b'inside\n')
+    yield step('sparse-checkout', 'reapply')
+    assert not (r.root / 'outside').exists()
+    assert (r.root / 'other/obj/b').is_file()
+    assert (r.root / 'other/untracked').is_file()
+    assert (r.root / 'keep/a.o').is_file()
+    lock = r.write('.git/info/sparse-checkout.lock', b'held')
+    yield step('sparse-checkout', 'set', 'other')
+    assert lock.read_bytes() == b'held'
+
+
 def sparse_modify(r):
     for path in ('top', 'one/a', 'one/child/b', 'one/other/c', 'two/d', 'three/e'):
         r.write(path, path.encode() + b'\n')
@@ -140,6 +161,71 @@ def mktag(r):
     yield step('-c', 'fsck.extraHeaderEntry=ignore', 'mktag', data=headers + tagger + b'extra field\n' + body)
 
 
+def server_info(r):
+    seed(r)
+    r.setup('tag', '-a', '-m', 'advertised', 'annotated')
+    r.setup('repack', '-ad')
+    r.setup('update-server-info', '-f')
+    files = [r.root / '.git/info/refs', r.root / '.git/objects/info/packs']
+    expected = [path.read_bytes() for path in files]
+    assert b'refs/tags/annotated^{}' in expected[0] and b'P pack-' in expected[1]
+    for path in files:
+        path.unlink()
+    stale = r.write('.git/info/rev-cache', b'obsolete')
+    yield step('update-server-info')
+    assert not stale.exists() and [p.read_bytes() for p in files] == expected
+    original = [p.stat().st_ino for p in files]
+    yield step('update-server-info')
+    assert [p.stat().st_ino for p in files] == original
+    yield step('update-server-info', '--force')
+    assert [p.read_bytes() for p in files] == expected
+    assert all(p.stat().st_ino != ino for p, ino in zip(files, original))
+
+
+def for_each_repo(r):
+    seed(r)
+    yield step('for-each-repo', '--config=missing.list', '--', 'help', '--unknown')
+    yield step('for-each-repo', '--config=a.b.')
+    r.setup('config', '--add', 'test.paths', '.')
+    r.setup('config', '--add', 'test.paths', '.')
+    yield step('for-each-repo', '--config=test.paths', '--', 'rev-parse', 'HEAD')
+    r.setup('config', '--add', 'test.failure', 'missing')
+    r.setup('config', '--add', 'test.failure', '.')
+    yield step('for-each-repo', '--config', 'test.failure', 'rev-parse', 'HEAD')
+    yield step('for-each-repo', '--keep-going', '--config=test.failure', 'rev-parse', 'HEAD')
+
+
+def hook(r):
+    yield step('hook', 'list', 'pre-commit')
+    yield step('hook', 'run', 'pre-commit')
+    yield step('hook', 'run', '--ignore-missing', 'pre-commit')
+    yield step('hook', 'run', 'custom-hook')
+    r.write('input', b'abc\x00def\n')
+    r.write('.git/hooks/custom-hook', b'''#!/bin/sh
+printf 'traditional:%s:%s\\n' "$1" "$2" >>record
+cat >>record
+echo ran
+exit 4
+''').chmod(0o755)
+    r.write('configured', b'''#!/bin/sh
+printf 'configured:%s:%s\\n' "$1" "$2" >>record
+cat >>record
+exit 2
+''').chmod(0o755)
+    r.setup('config', 'hook.first.command', './configured')
+    r.setup('config', 'hook.first.event', 'custom-hook')
+    yield step('hook', 'list', '--allow-unknown-hook-name', '--show-scope', '-z', 'custom-hook')
+    yield step('hook', 'run', '--allow-unknown-hook-name', '--to-stdin=input',
+               'custom-hook', '--', 'two words', '--arg')
+    assert (r.root / 'record').read_bytes() == (
+        b'configured:two words:--arg\nabc\x00def\ntraditional:two words:--arg\nabc\x00def\n')
+    r.setup('config', 'hook.first.enabled', 'false')
+    yield step('hook', 'list', '--allow-unknown-hook-name', 'custom-hook')
+    r.setup('config', 'hook.custom-hook.enabled', 'false')
+    yield step('hook', 'list', '--allow-unknown-hook-name', '--show-scope', 'custom-hook')
+    yield step('hook', 'run', '--allow-unknown-hook-name', 'custom-hook')
+
+
 def verify(r):
     seed(r)
     r.setup('tag', '-a', 'unsigned', '-m', 'message')
@@ -170,8 +256,8 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
          'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
-         'rest.sparse-modify': sparse_modify}
+         'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup}

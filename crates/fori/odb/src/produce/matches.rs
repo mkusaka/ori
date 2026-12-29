@@ -68,7 +68,11 @@ impl Seeds {
                 break;
             }
             let literal = at.saturating_sub(pending).saturating_add(WINDOW - 1);
-            if out.len().saturating_add(literal).saturating_add(literal.div_ceil(127)) > limit {
+            // The initial 16 bytes are tentative. Git tests the first
+            // rolling window (source[1..=16]) before enforcing max_size:
+            // a match can absorb the entire leading literal. In SHA-256
+            // even the initial window can exceed the budget for a short blob.
+            if at > 1 && out.len().saturating_add(literal).saturating_add(literal.div_ceil(127)) > limit {
                 return false;
             }
             let Some(index) = slot(tail, self.0.len() - 1) else { break };
@@ -104,6 +108,17 @@ impl Seeds {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn first_match_absorbs_initial_literal() -> fori_core::Result<()> {
+        let sequence = |end| (1..=end).map(|n| format!("{n}\n")).collect::<String>().into_bytes();
+        let (base, target) = (sequence(64), sequence(32));
+        let mut delta = Vec::new();
+        assert!(Seeds::default().delta(&base, &target, &mut delta, target.len() / 2 - 32));
+        let mut actual = Vec::new();
+        crate::delta::apply(&base, &delta, &mut actual)?;
+        assert_eq!(actual, target);
+        Ok(())
+    }
     #[test]
     fn long_copy_and_unaligned_literal() -> fori_core::Result<()> {
         let base: Vec<_> = (0..=255u8).cycle().take(150000).collect();

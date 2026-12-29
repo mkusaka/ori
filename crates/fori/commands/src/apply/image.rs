@@ -17,6 +17,7 @@ pub(super) struct Rules {
     pub ignore_space: bool,
     pub context: Option<usize>,
     pub whitespace: Whitespace,
+    pub style: super::space::Style,
 }
 struct Row<'a> {
     bytes: Cow<'a, [u8]>,
@@ -25,6 +26,7 @@ struct Row<'a> {
 pub(super) struct Image<'a> {
     rows: Vec<Row<'a>>,
     pub errors: usize,
+    pub position: usize,
 }
 fn fuzzy(mut a: &[u8], mut b: &[u8]) -> bool {
     fn trim(mut s: &[u8]) -> &[u8] {
@@ -47,36 +49,6 @@ fn fuzzy(mut a: &[u8], mut b: &[u8]) -> bool {
         }
     }
     a.is_empty() && b.is_empty()
-}
-fn clean(line: &[u8], crlf: bool) -> Cow<'_, [u8]> {
-    let suffix: &[u8] = if crlf && line.ends_with(b"\r\n") {
-        b"\r\n".as_slice()
-    } else if line.ends_with(b"\n") {
-        b"\n"
-    } else {
-        b""
-    };
-    let body = line.strip_suffix(suffix).unwrap_or(line);
-    let trimmed = body.trim_ascii_end();
-    let indent = trimmed.iter().take_while(|b| matches!(b, b' ' | b'\t')).count();
-    let (prefix, rest) = trimmed.split_at(indent);
-    if body.len() == trimmed.len() && !prefix.windows(2).any(|p| p == b" \t") {
-        return Cow::Borrowed(line);
-    }
-    let mut out = Vec::new();
-    let mut spaces = 0;
-    for &b in prefix {
-        if b == b' ' {
-            spaces += 1;
-        } else {
-            out.extend(std::iter::repeat_n(b'\t', 1 + spaces / 8));
-            spaces = 0;
-        }
-    }
-    out.extend(std::iter::repeat_n(b' ', spaces));
-    out.extend_from_slice(rest);
-    out.extend_from_slice(suffix);
-    Cow::Owned(out)
 }
 struct Search<'a, 'data> {
     lines: &'a [Line<'data>],
@@ -115,7 +87,8 @@ impl Search<'_, '_> {
                                 fuzzy(&row.bytes, line.bytes)
                             } else {
                                 rules.whitespace == Whitespace::Fix
-                                    && clean(&row.bytes, self.crlf) == clean(line.bytes, self.crlf)
+                                    && rules.style.clean(&row.bytes, self.crlf)
+                                        == rules.style.clean(line.bytes, self.crlf)
                             })
                 }) {
                     return Some(range);
@@ -133,6 +106,7 @@ impl<'a> Image<'a> {
                 .map(|bytes| Row { bytes: Cow::Borrowed(bytes), patched: false })
                 .collect(),
             errors: 0,
+            position: 0,
         }
     }
     pub(super) fn finish(self) -> Vec<u8> {
@@ -154,6 +128,7 @@ impl<'a> Image<'a> {
         let (mut leading, mut trailing) = (hunk.leading, hunk.trailing);
         loop {
             if let Some(range) = search.find(&self.rows, rules) {
+                self.position = range.start;
                 self.replace(range, search.lines, rules, crlf)?;
                 return Ok(true);
             }
@@ -203,7 +178,7 @@ impl<'a> Image<'a> {
                     } else {
                         blank = 0;
                     }
-                    let fixed = clean(line.bytes, crlf);
+                    let fixed = rules.style.clean(line.bytes, crlf);
                     if fixed != line.bytes {
                         self.errors = self.errors.saturating_add(1);
                     }
@@ -212,7 +187,7 @@ impl<'a> Image<'a> {
             };
             rows.push(Row { bytes, patched: !rules.overlap });
         }
-        if blank != 0 && range.end == self.rows.len() {
+        if rules.style.eof() && blank != 0 && range.end == self.rows.len() {
             self.errors = self.errors.saturating_add(1);
             if rules.whitespace == Whitespace::Fix {
                 rows.truncate(rows.len().saturating_sub(blank));

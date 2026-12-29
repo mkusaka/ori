@@ -123,9 +123,24 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         b"" | b"@" => b"HEAD".as_slice(),
         other => other,
     };
-    for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
-        let candidate = [prefix, key].concat();
-        let Ok(reference) = RefName::new(&candidate) else { continue };
+    // Git refs.c:ref_rev_parse_rules. The remote's default branch comes
+    // after a literal remote-tracking name, not before it.
+    for (prefix, suffix) in [
+        (b"".as_slice(), b"".as_slice()),
+        (b"refs/", b""),
+        (b"refs/tags/", b""),
+        (b"refs/heads/", b""),
+        (b"refs/remotes/", b""),
+        (b"refs/remotes/", b"/HEAD"),
+    ] {
+        let qualified;
+        let candidate = if prefix.is_empty() {
+            key
+        } else {
+            qualified = [prefix, key, suffix].concat();
+            &qualified
+        };
+        let Ok(reference) = RefName::new(candidate) else { continue };
         let resolved = store.resolve(reference)?;
         let Some(mut id) = resolved.id else { continue };
         if let Some(n) = log {

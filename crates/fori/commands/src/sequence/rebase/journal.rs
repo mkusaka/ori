@@ -42,6 +42,7 @@ pub(super) const HELP: &[u8] = br#"#
 "#;
 
 pub(super) struct Journal {
+    pub(super) completed: usize,
     text: Vec<u8>,
     ends: Vec<usize>,
 }
@@ -89,6 +90,16 @@ impl Journal {
                 ends.push(text.len());
             }
         }
+        Self { text, ends, completed: 0 }.help(objects, before, onto, minimum)
+    }
+    pub(super) fn help<H: HashKind>(
+        self,
+        objects: &ObjectStore<H>,
+        before: Id<H>,
+        onto: Id<H>,
+        minimum: usize,
+    ) -> Result<Self> {
+        let Self { mut text, ends, completed } = self;
         let (a, b) = (onto.hex(), before.hex());
         let base = revision::abbreviated(objects, onto, &a, minimum)?;
         let head = revision::abbreviated(objects, before, &b, minimum)?;
@@ -102,7 +113,7 @@ impl Journal {
         let suffix = if count == 1 { "" } else { "s" };
         writeln!(text, " ({count} command{suffix})").map_err(crate::output_error)?;
         text.extend_from_slice(HELP);
-        Ok(Self { text, ends })
+        Ok(Self { text, ends, completed })
     }
     pub(super) fn resume<H: HashKind>(done: Vec<u8>, todo: &[u8]) -> Result<(Self, Vec<Step<H>>, usize)> {
         let mut ends = Vec::new();
@@ -119,7 +130,10 @@ impl Journal {
         for line in todo.split_inclusive(|b| *b == b'\n') {
             let mut fields = line.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
             match fields.next() {
-                None | Some(b"#") => continue,
+                None | Some(b"#") => {
+                    text.extend_from_slice(line);
+                    continue;
+                }
                 Some(b"pick" | b"p" | b"edit" | b"e") => {
                     let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
                     ids.push(Step { id, mode: Mode::Pick });
@@ -146,18 +160,31 @@ impl Journal {
                     ids.push(Step { id: Id::parse(name)?, mode });
                 }
                 Some(b"exec" | b"x" | b"drop" | b"d" | b"update-ref" | b"u") if fields.next().is_some() => {}
-                Some(b"noop" | b"break" | b"b") => {}
+                Some(b"noop" | b"break" | b"b" | b"label" | b"l" | b"reset" | b"t") => {}
+                Some(b"merge" | b"m") if fields.next() == Some(b"-C") => {
+                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing merge source"))?)?;
+                    ids.push(Step { id, mode: Mode::Merge });
+                }
                 _ => return Err(Error::unsupported("rebase todo command")),
             }
             text.extend_from_slice(line);
             ends.push(text.len());
         }
-        Ok((Self { text, ends }, ids, completed))
+        Ok((Self { text, ends, completed }, ids, completed))
     }
     pub(super) fn line(&self, index: usize) -> Result<&[u8]> {
         let start = index.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
         let end = *self.ends.get(index).ok_or_else(|| Error::corrupt("missing rebase command"))?;
-        self.text.get(start..end).map(<[u8]>::trim_ascii_end).ok_or_else(|| Error::corrupt("invalid command range"))
+        self.text
+            .get(start..end)
+            .and_then(|s| s.trim_ascii_end().rsplit(|b| *b == b'\n').next())
+            .map(<[u8]>::trim_ascii)
+            .ok_or_else(|| Error::corrupt("invalid command range"))
+    }
+    pub(super) fn has_labels(&self) -> bool {
+        self.text.split(|b| *b == b'\n').any(|s| {
+            matches!(s.split(u8::is_ascii_whitespace).next(), Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m"))
+        })
     }
     pub(super) fn observed(&self) -> bool {
         self.text.split(|b| *b == b'\n').any(|line| {
@@ -206,14 +233,18 @@ impl Journal {
         ctx: &Context<'_>,
         objects: &ObjectStore<H>,
         minimum: usize,
-    ) -> Result<(Self, Vec<Step<H>>)> {
-        let full =
-            super::edit::initial(ctx, objects, &self.text, self.ends.last().copied().unwrap_or_default(), minimum)?;
+    ) -> Result<Option<(Self, Vec<Step<H>>)>> {
+        let Some(full) =
+            super::edit::initial(ctx, objects, &self.text, self.ends.last().copied().unwrap_or_default(), minimum)?
+        else {
+            return Ok(None);
+        };
         if full.is_empty() {
-            return Err(Error::invalid("nothing to do"));
+            eprintln!("error: nothing to do");
+            return Ok(None);
         }
         let (journal, ids, _) = Self::resume(Vec::new(), &full)?;
-        Ok((journal, ids))
+        Ok(Some((journal, ids)))
     }
     pub(super) fn begin(&self, ctx: &Context<'_>) -> Result<()> {
         write(ctx, "end", format!("{}\n", self.count()).as_bytes())?;

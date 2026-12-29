@@ -123,6 +123,7 @@ struct Window<H: HashKind> {
     written: HashMap<Id<H>, Location>,
     bytes: usize,
     delta: Vec<u8>,
+    winner: Vec<u8>,
     encoded: Vec<u8>,
     z: Deflate,
 }
@@ -134,6 +135,7 @@ impl<H: HashKind> Window<H> {
             written: HashMap::new(),
             bytes: 0,
             delta: Vec::new(),
+            winner: Vec::new(),
             encoded: Vec::new(),
             z: Deflate::new(opts.compression, true, 15),
         }
@@ -177,7 +179,11 @@ impl<H: HashKind> Window<H> {
                 // Git's try_delta budgets the uncompressed instructions, not
                 // just the compressed savings. This matters for thin packs:
                 // a marginal win may force the receiver to add a whole base.
-                let limit = (data.len() / 2).saturating_sub(H::LEN);
+                let mut limit = (data.len() / 2).saturating_sub(H::LEN);
+                let mut candidate = None;
+                // Compare instruction lengths first, as in try_delta. Shrink
+                // the search budget after each improvement and deflate just
+                // the winning stream, not every match in the window.
                 for other in self.bases.iter_mut().rev() {
                     let loc = other.location;
                     if loc.depth >= options.depth
@@ -191,12 +197,16 @@ impl<H: HashKind> Window<H> {
                     {
                         continue;
                     }
-                    deflate(&mut self.z, &self.delta, &mut self.encoded)?;
+                    limit = self.delta.len().saturating_sub(1);
+                    candidate = Some((other.id, loc));
+                    std::mem::swap(&mut self.winner, &mut self.delta);
+                }
+                if let Some((id, loc)) = candidate {
+                    deflate(&mut self.z, &self.winner, &mut self.encoded)?;
                     let cost = self.encoded.len() + overhead(loc);
                     if cost < best {
-                        best = cost;
-                        size = self.delta.len();
-                        base = Some((other.id, loc.pos));
+                        size = self.winner.len();
+                        base = Some((id, loc.pos));
                         location.depth = loc.depth + 1;
                         std::mem::swap(&mut self.encoded, &mut whole);
                         copied = false;

@@ -1,4 +1,4 @@
-use crate::{Config, Repository};
+use crate::{Config, Repository, Scope};
 use fori_core::{Error, Result};
 use rustix::fs::{Access, AtFlags, CWD, accessat};
 use std::{
@@ -12,6 +12,7 @@ pub struct Hooks<'a> {
     directory: PathBuf,
     disabled: HashSet<&'a [u8]>,
     commands: Vec<(&'a [u8], &'a OsStr)>,
+    events: Vec<(&'a [u8], &'a [u8], Scope)>,
     jobs: HashMap<&'a [u8], usize>,
 }
 // Event names from Git Documentation/githooks.adoc.
@@ -50,6 +51,9 @@ fn event_name(name: &[u8]) -> bool {
     )
 }
 impl<'a> Hooks<'a> {
+    pub fn is_known(event: &str) -> bool {
+        event_name(event.as_bytes())
+    }
     pub fn new(repo: &'a Repository) -> Result<Self> {
         let layout = &repo.layout;
         let directory = match repo.config.path("core.hookspath")? {
@@ -64,7 +68,7 @@ impl<'a> Hooks<'a> {
         let mut disabled = HashSet::new();
         let mut jobs = HashMap::new();
         let mut parallel = HashSet::new();
-        for (_, key, v) in config.entries() {
+        for (source, key, v) in config.entries() {
             let Some(key) = key.strip_prefix(b"hook.") else { continue };
             if key == b"jobs" || key.ends_with(b".jobs") {
                 let event = key.strip_suffix(b".jobs").unwrap_or_default();
@@ -88,12 +92,12 @@ impl<'a> Hooks<'a> {
                     let event = v.ok_or_else(|| Error::invalid("missing hook event"))?;
                     // A repeated assignment moves the hook to the end, an empty one
                     // removes it from every event.
-                    events.retain(|&(n, e)| n != name || !event.is_empty() && e != event);
+                    events.retain(|&(n, e, _)| n != name || !event.is_empty() && e != event);
                     if !event.is_empty() {
                         if event_name(name) {
-                            return Err(Error::invalid("hook name collides with an event"));
+                            return Err(Error::invalid("hook name collides with a known event name"));
                         }
-                        events.push((name, event))
+                        events.push((name, event, source.scope))
                     }
                 }
                 b".command" => {
@@ -120,8 +124,8 @@ impl<'a> Hooks<'a> {
                 _ => (),
             }
         }
-        let mut hooks = Self { directory, disabled, commands: Vec::new(), jobs };
-        for (name, event) in events {
+        let mut hooks = Self { directory, disabled, commands: Vec::new(), jobs, events };
+        for &(name, event, _) in &hooks.events {
             if !parallel.contains(name) {
                 hooks.jobs.insert(event, 1);
             }
@@ -148,11 +152,22 @@ impl<'a> Hooks<'a> {
         }
         Ok(self.commands.iter().filter_map(move |&(e, cmd)| (e == event.as_bytes()).then_some(cmd)))
     }
+    /// Includes disabled entries, in the same order used for execution.
+    pub fn names<'s>(&'s self, event: &'s str) -> impl Iterator<Item = (&'a [u8], Scope)> + 's {
+        self.events.iter().filter_map(move |&(name, e, scope)| (e == event.as_bytes()).then_some((name, scope)))
+    }
+    pub fn disabled(&self, name: &[u8]) -> bool {
+        self.disabled.contains(name)
+    }
     pub fn find(&self, name: &str) -> Option<PathBuf> {
-        if name.is_empty()
-            || self.disabled.contains(name.as_bytes())
-            || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
-        {
+        if self.disabled(name.as_bytes()) {
+            return None;
+        }
+        self.traditional(name)
+    }
+    /// Lookup for `hook list`, even when the event is disabled.
+    pub fn traditional(&self, name: &str) -> Option<PathBuf> {
+        if name.is_empty() || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') {
             return None;
         }
         let p = self.directory.join(name);

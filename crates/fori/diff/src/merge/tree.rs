@@ -6,11 +6,13 @@ use crate::{DIRECTORY, Item, TreeEntry, TreeIter, append_entry, base_name_compar
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use std::collections::BTreeMap;
 
+type Directory<H> = (Vec<u8>, [Option<Id<H>>; 3]);
 pub(super) type Paths<H> = BTreeMap<Vec<u8>, Stages<H>>;
 pub(super) type Entries<H> = BTreeMap<Vec<u8>, Item<H>>;
 
 #[derive(Default)]
 pub(super) struct Scan<H: HashKind> {
+    pub max_depth: usize,
     pub pending: Paths<H>,
     pub ours: Entries<H>,
     pub(super) dirs: BTreeMap<Vec<u8>, [bool; 3]>,
@@ -36,8 +38,25 @@ pub(super) fn split(path: &[u8]) -> (&[u8], &[u8]) {
 
 impl<H: HashKind> Scan<H> {
     pub(super) fn open(&mut self, store: &impl Objects<H>, path: &mut Vec<u8>, ids: [Option<Id<H>>; 3]) -> Result<()> {
-        if path.iter().filter(|&&b| b == b'/').count() >= 127 {
-            return Err(Error::unsupported("tree nesting exceeds 128 levels"));
+        // All siblings are collected before rename resolution. A work list
+        // avoids using the process stack for user-controlled tree depth.
+        let mut pending = Vec::new();
+        self.directory(store, path, ids, &mut pending)?;
+        while let Some((mut child, roots)) = pending.pop() {
+            self.directory(store, &mut child, roots, &mut pending)?;
+        }
+        Ok(())
+    }
+
+    fn directory(
+        &mut self,
+        store: &impl Objects<H>,
+        path: &mut Vec<u8>,
+        ids: [Option<Id<H>>; 3],
+        pending: &mut Vec<Directory<H>>,
+    ) -> Result<()> {
+        if !path.is_empty() && path.iter().filter(|&&b| b == b'/').count() >= self.max_depth {
+            return Err(Error::invalid("exceeded maximum allowed tree depth"));
         }
         self.dirs.insert(path.clone(), ids.map(|v| v.is_some()));
         let mut buffers = BTreeMap::new();
@@ -85,7 +104,7 @@ impl<H: HashKind> Scan<H> {
                 && !replaces_file
                 && (files != [None; 3] || shared_deletions || trivial(dirs).is_none())
             {
-                self.open(store, path, dirs)?;
+                pending.push((path.clone(), dirs));
                 if files != [None; 3] {
                     self.add(path, files);
                 }
@@ -159,5 +178,48 @@ impl<H: HashKind> Scan<H> {
             }
         }
         Err(crate::bad())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ReadTrees;
+    use fori_core::Sha1;
+
+    #[derive(Default)]
+    struct Trees(BTreeMap<Id<Sha1>, Vec<u8>>);
+    impl ReadTrees<Sha1> for Trees {
+        fn read_tree(&self, id: Id<Sha1>, out: &mut Vec<u8>) -> Result<()> {
+            out.clone_from(self.0.get(&id).ok_or_else(crate::bad)?);
+            Ok(())
+        }
+    }
+    impl Objects<Sha1> for Trees {
+        fn read_blob(&self, _: Id<Sha1>, _: &mut Vec<u8>) -> Result<()> {
+            Err(crate::bad())
+        }
+    }
+    #[test]
+    fn contested_tree_depth_counts_directories_only() -> Result<()> {
+        let mut trees = Trees::default();
+        let mut roots = [None; 3];
+        for (root, data) in roots.iter_mut().zip([b"a", b"b", b"c"]) {
+            let mut item = Item { mode: 0o100644, id: hash_object(ObjectKind::Blob, data)? };
+            for _ in 0..=160 {
+                let mut bytes = Vec::new();
+                append_entry(&mut bytes, TreeEntry { name: b"x", item })?;
+                let id = hash_object(ObjectKind::Tree, &bytes)?;
+                trees.0.insert(id, bytes);
+                item = Item { mode: DIRECTORY, id };
+            }
+            *root = Some(item.id);
+        }
+        let mut scan = Scan { max_depth: 160, ..Scan::default() };
+        scan.open(&trees, &mut Vec::new(), roots)?;
+        assert_eq!(scan.pending.len(), 1);
+        let mut scan = Scan { max_depth: 159, ..Scan::default() };
+        assert!(scan.open(&trees, &mut Vec::new(), roots).is_err());
+        Ok(())
     }
 }

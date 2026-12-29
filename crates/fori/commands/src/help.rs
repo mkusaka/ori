@@ -55,6 +55,10 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         b"var" => "[-z] (-l | <variable>...)",
         b"help" => "[-a | -g | -c] [<command> | <guide>]",
         b"version" => "[--build-options]",
+        // Usage lines from Git's corresponding shell commands.
+        b"instaweb" => "[options] (--start | --stop | --restart)",
+        b"request-pull" => "[options] start url [end]",
+        b"quiltimport" => "[options]",
         _ => "[<options>] [<args>...]",
     };
     writeln!(out, "usage: git {} {args}", String::from_utf8_lossy(name)).map_err(output_error)?;

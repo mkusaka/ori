@@ -101,6 +101,11 @@ fn trace<T>(provider: &str, coverage: &Coverage<T>, reuse: bool) {
 }
 
 impl Observation {
+    /// A valid bit from the original DIRC may have been revoked by this query.
+    pub(crate) fn still_valid(&self, slot: fori_index::Slot) -> bool {
+        self.update.as_ref().is_some_and(|update| update.valid(slot))
+    }
+
     pub(crate) fn scan<H: HashKind>(&mut self, repo: &Repository, base: &Snapshot<H>, mode: Untracked) -> Result<Scan> {
         match self.baseline.as_mut().and_then(|(state, _)| state.rules.take()) {
             Some(rules) => {

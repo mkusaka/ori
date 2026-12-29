@@ -11,7 +11,7 @@ import shutil
 import tempfile
 
 from mixed_checks import check, controls, Loss
-from mixed_steps import coverage, fixture, INPUT, series
+from mixed_steps import coverage, date_edit, fixture, INPUT, series
 from run import binary, difference, KINDS, Repo
 
 
@@ -41,6 +41,7 @@ def edit(root, action, n):
                           'binary': b'\x00\xff'+bytes([n%256])}.get(op, f'edit {n}\n'.encode()))
         if op == 'mode':
             path.chmod(0o755)
+    date_edit(path, n)
 
 
 def pack_contents(r, data):
@@ -54,6 +55,21 @@ def pack_contents(r, data):
             return 'invalid pack', data
         index = r.setup('show-index', data=path.with_suffix('.idx').read_bytes())
         return 'objects', tuple(sorted(line.split()[1] for line in index.splitlines()))
+
+
+def state(r):
+    result = r.state()
+    key = 'repo/.git/objects/info/packs'
+    if key in result:
+        # Pack names hash the encoding, not just the object IDs. Only normalize
+        # a well-formed advertisement of exactly the indexed packs on disk.
+        mode, listing = result[key]
+        packs = sorted((r.root/'.git/objects/pack').glob('pack-*.pack'))
+        expected = [b'P '+p.name.encode()+b'\n' for p in packs]
+        if (listing.endswith(b'\n\n') and sorted(listing[:-1].splitlines(True)) == expected
+                and all(p.with_suffix('.idx').is_file() for p in packs)):
+            result[key] = mode, 'all indexed packs'
+    return result
 
 
 def perform(r, inputs, item, mixed, refused):
@@ -96,7 +112,7 @@ def perform(r, inputs, item, mixed, refused):
     elif cmd in ('commit', 'merge', 'cherry-pick', 'revert', 'stash', 'reset', 'pull'):
         out = b''  # human summaries
     code, out = r.normalize((code, out))
-    return {'state': r.state(), 'status': code, 'stdout': out}
+    return {'state': state(r), 'status': code, 'stdout': out}
 
 
 def replay(opts, steps, refused):
@@ -144,21 +160,31 @@ def signature(failure):
     return n, field
 
 
-def minimize(opts, steps, failure):
-    # Keep the failing invocation and its timestamp. Start with just that step,
-    # then remove chunks down to single steps until no deletion reproduces it.
-    size = len(steps)-1
+def minimize(opts, steps, failure, save):
+    # Try short suffixes first: most discrepancies need only one command or
+    # one conflict sequence. Keep the failing invocation and original dates.
     tried = set()
+
+    def reproduces(candidate):
+        nonlocal steps, failure
+        key = tuple(item['n'] for item in candidate)
+        if key in tried:
+            return False
+        tried.add(key)
+        result = replay(opts, candidate, Counter())
+        if not result or signature(result) != signature(failure):
+            return False
+        steps, failure = candidate, result
+        save(steps, failure)
+        return True
+
+    for length in (1, 2, 3, 5):
+        if length >= len(steps) or reproduces(steps[-length:]):
+            break
+    size = len(steps)-1
     while size:
         for i in range(0, len(steps)-1, size):
-            shorter = steps[:i]+steps[min(i+size, len(steps)-1):]
-            candidate = tuple(item['n'] for item in shorter)
-            if candidate in tried:
-                continue
-            tried.add(candidate)
-            result = replay(opts, shorter, Counter())
-            if result and signature(result) == signature(failure):
-                steps, failure = shorter, result
+            if reproduces(steps[:i]+steps[min(i+size, len(steps)-1):]):
                 size = min(size, len(steps)-1)
                 break
         else:
@@ -202,11 +228,16 @@ def main():
         opts.artifacts.mkdir(parents=True, exist_ok=True)
         path = opts.artifacts/f'{opts.kind}-{seed}.json'
         steps = steps[:failure[0]]
-        for dest in (path.with_suffix('.full.json'), path):
-            if dest == path:
-                steps, failure = minimize(opts, steps, failure)
-            dest.write_text(json.dumps(dict(kind=opts.kind, seed=seed, steps=steps, failure=failure),
-                                       indent=2, ensure_ascii=False)+'\n')
+
+        def save(candidate, result, dest=path):
+            record = dict(kind=opts.kind, seed=seed, steps=candidate, failure=result)
+            tmp = dest.with_suffix('.tmp')
+            tmp.write_text(json.dumps(record, indent=2, ensure_ascii=False)+'\n')
+            tmp.replace(dest)
+
+        save(steps, failure, path.with_suffix('.full.json'))
+        save(steps, failure)
+        minimize(opts, steps, failure, save)
         print('replay with --replay', path, flush=True)
     return bool(failures)
 

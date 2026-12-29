@@ -249,6 +249,32 @@ impl<'a, H: HashKind> History<'a, H> {
         self.names.ids.get(pos.0 as usize).copied().ok_or_else(|| Error::invalid("unknown history position"))
     }
 
+    /// A revision like tip~N has already populated the first-parent chain.
+    /// Prove ancestry from those rows without starting another traversal.
+    /// Stop on a cache miss; a graft cycle cannot outlive the row bound.
+    pub(crate) fn cached_ancestor(&self, ancestor: Id<H>, tip: Id<H>) -> bool {
+        let (Some(goal), Some(&start)) = (self.names.positions.get(&ancestor), self.names.positions.get(&tip)) else {
+            return false;
+        };
+        let mut pos = start;
+        for _ in 0..self.rows.len() {
+            let Some(row) = self.rows.get(pos.0 as usize).and_then(Option::as_ref) else {
+                break;
+            };
+            let Some(edge) = row.edges.clone().next() else {
+                break;
+            };
+            let Some(parent) = self.edges.get(edge as usize) else {
+                break;
+            };
+            if parent == goal {
+                return true;
+            }
+            pos = *parent;
+        }
+        false
+    }
+
     fn read_row(&mut self, id: Id<H>) -> Result<Row<H>> {
         if let Some(graph) = &self.graph
             && let Some(entry) = graph.find(id)

@@ -88,6 +88,10 @@ impl State {
         Ok(Self { dir, next: 1, last, quiet })
     }
     pub(super) fn safe<H: HashKind>(&self, id: Option<Id<H>>) -> Result<bool> {
+        let dirty = self.dir.join("dirtyindex");
+        if dirty.try_exists().map_err(|e| Error::io("inspect am state", dirty, e))? {
+            return Ok(false);
+        }
         Ok(load(&self.dir, "abort-safety")? == tip(id).as_bytes())
     }
     pub(super) fn raw(&self, number: usize) -> Result<Vec<u8>> {

@@ -1,81 +1,208 @@
-use super::{Change, DIRECTORY, ReadTrees, TreeIter, base_name_compare};
+use super::{Change, DIRECTORY, ReadTrees, TreeEntry, TreeIter, bad, base_name_compare};
 use fori_core::{Error, HashKind, Id, Result};
 use std::cmp::Ordering;
+
+pub(super) const DEFAULT_DEPTH: usize = 2048;
 
 pub fn tree_to_tree<H: HashKind>(
     store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
+    emit: impl FnMut(Change<'_, H>) -> Result<()>,
+) -> Result<()> {
+    tree_to_tree_with_limit(store, old, new, DEFAULT_DEPTH, emit)
+}
+
+/// The root is at depth zero. An unchanged subtree costs neither a read
+/// nor a level of the configured core.maxTreeDepth budget.
+pub fn tree_to_tree_with_limit<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    old: Option<Id<H>>,
+    new: Option<Id<H>>,
+    max_depth: usize,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk(store, old, new, &mut Vec::new(), &mut emit, 0, &mut Vec::new())
+    walk(store, old, new, &mut Vec::new(), &mut emit, max_depth, &mut Vec::new())
 }
 
 pub(super) type Buffers = (Vec<u8>, Vec<u8>);
+
+struct Frame {
+    buffers: Buffers,
+    left: usize,
+    right: usize,
+    base: usize,
+}
+
+type Pair<H> = (Option<Id<H>>, Option<Id<H>>);
+
+impl Frame {
+    fn load<H: HashKind>(
+        store: &impl ReadTrees<H>,
+        (old, new): Pair<H>,
+        base: usize,
+        mut buffers: Buffers,
+    ) -> Result<Self> {
+        let (left, right) = &mut buffers;
+        left.clear();
+        right.clear();
+        if let Some(id) = old {
+            store.read_tree(id, left)?;
+        }
+        if let Some(id) = new {
+            store.read_tree(id, right)?;
+        }
+        Ok(Self { left: left.len(), right: right.len(), buffers, base })
+    }
+
+    // Keep iterators borrowed only until descent. The offsets refer to the
+    // next unconsumed entries, already checked against their predecessors.
+    fn visit<H: HashKind>(
+        &mut self,
+        path: &mut Vec<u8>,
+        emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
+    ) -> Result<Option<Pair<H>>> {
+        let mut left = Side::resume(&self.buffers.0, &mut self.left)?;
+        let mut right = Side::resume(&self.buffers.1, &mut self.right)?;
+        loop {
+            let order = match (left.head, right.head) {
+                (None, None) => return Ok(None),
+                (None, _) => Ordering::Greater,
+                (_, None) => Ordering::Less,
+                (Some(x), Some(y)) => base_name_compare(x.name, x.item.mode, y.name, y.item.mode),
+            };
+            let before = if order != Ordering::Greater { left.take()? } else { None };
+            let after = if order != Ordering::Less { right.take()? } else { None };
+            if before == after {
+                continue;
+            }
+            let entry = before.or(after).ok_or_else(bad)?;
+            path.truncate(self.base);
+            path.extend_from_slice(entry.name);
+            if entry.item.mode == DIRECTORY {
+                path.push(b'/');
+                return Ok(Some((before.map(|e| e.item.id), after.map(|e| e.item.id))));
+            }
+            emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
+        }
+    }
+}
+
+struct Side<'a, H: HashKind> {
+    iter: TreeIter<'a, H>,
+    head: Option<TreeEntry<'a, H>>,
+    remaining: &'a mut usize,
+}
+impl<'a, H: HashKind> Side<'a, H> {
+    fn resume(bytes: &'a [u8], remaining: &'a mut usize) -> Result<Self> {
+        let start = bytes.len().checked_sub(*remaining).ok_or_else(bad)?;
+        let mut iter = TreeIter::new(bytes.get(start..).ok_or_else(bad)?);
+        let head = iter.next().transpose()?;
+        Ok(Self { iter, head, remaining })
+    }
+    fn take(&mut self) -> Result<Option<TreeEntry<'a, H>>> {
+        let head = self.head;
+        *self.remaining = self.iter.data.len();
+        self.head = self.iter.next().transpose()?;
+        Ok(head)
+    }
+}
+
 pub(super) fn walk<H: HashKind>(
     store: &impl ReadTrees<H>,
     old: Option<Id<H>>,
     new: Option<Id<H>>,
     path: &mut Vec<u8>,
     emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
-    depth: usize,
+    max_depth: usize,
     pool: &mut Vec<Buffers>,
 ) -> Result<()> {
     if old == new {
         return Ok(());
     }
-    if depth >= 128 {
-        return Err(Error::unsupported("tree nesting exceeds 128 levels"));
-    }
-    let (mut left, mut right) = pool.pop().unwrap_or_default();
-    left.clear();
-    right.clear();
-    if let Some(id) = old {
-        store.read_tree(id, &mut left)?;
-    }
-    if let Some(id) = new {
-        store.read_tree(id, &mut right)?;
-    }
-    let mut l = TreeIter::<H>::new(&left);
-    let mut r = TreeIter::<H>::new(&right);
-    let mut a = l.next().transpose()?;
-    let mut b = r.next().transpose()?;
-    let base = path.len();
+    let limit = || Error::invalid("exceeded maximum allowed tree depth");
+    // A sparse-index comparison may start below the root.
+    let prefix = path.len();
+    let remaining = max_depth.checked_sub(memchr::memchr_iter(b'/', path).count()).ok_or_else(limit)?;
+    let mut stack = Vec::new();
+    let mut next = Some((old, new));
     loop {
-        let order = match (a, b) {
-            (None, None) => break,
-            (None, _) => Ordering::Greater,
-            (_, None) => Ordering::Less,
-            (Some(x), Some(y)) => base_name_compare(x.name, x.item.mode, y.name, y.item.mode),
-        };
-        let before = if order != Ordering::Greater {
-            let e = a;
-            a = l.next().transpose()?;
-            e
-        } else {
-            None
-        };
-        let after = if order != Ordering::Less {
-            let e = b;
-            b = r.next().transpose()?;
-            e
-        } else {
-            None
-        };
-        if before == after {
-            continue;
+        if let Some(pair) = next.take() {
+            if stack.len() > remaining {
+                return Err(limit());
+            }
+            stack.push(Frame::load(store, pair, path.len(), pool.pop().unwrap_or_default())?);
         }
-        let entry = before.or(after).ok_or_else(super::bad)?;
-        path.truncate(base);
-        path.extend_from_slice(entry.name);
-        if entry.item.mode == DIRECTORY {
-            path.push(b'/');
-            walk(store, before.map(|e| e.item.id), after.map(|e| e.item.id), path, emit, depth + 1, pool)?;
-        } else {
-            emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
+        let Some(frame) = stack.last_mut() else { break };
+        next = frame.visit(path, emit)?;
+        if next.is_none() {
+            pool.push(stack.pop().ok_or_else(bad)?.buffers);
         }
     }
-    path.truncate(base);
-    pool.push((left, right));
+    path.truncate(prefix);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Item, append_entry};
+    use fori_core::{Reason, Sha1};
+
+    // Each level has a directory followed by a file, so the parent cursor
+    // must survive both descent and return. Encode the depth in the tree ID.
+    struct Deep;
+    fn tree(depth: u32) -> Id<Sha1> {
+        let mut raw = [1; 20];
+        raw[..4].copy_from_slice(&depth.to_be_bytes());
+        Id::from_bytes(&raw).unwrap()
+    }
+    impl ReadTrees<Sha1> for Deep {
+        fn read_tree(&self, id: Id<Sha1>, out: &mut Vec<u8>) -> Result<()> {
+            let n = u32::from_be_bytes(*id.as_bytes().first_chunk().ok_or_else(bad)?);
+            if n > 0 {
+                let item = Item { mode: DIRECTORY, id: tree(n - 1) };
+                append_entry(out, TreeEntry { item, name: b"a" })?;
+            }
+            append_entry(out, TreeEntry { item: Item { mode: 0o100644, id }, name: b"z" })
+        }
+    }
+    #[test]
+    fn inclusive_depth_and_sibling_order() -> Result<()> {
+        for depth in [0, 50, 128, 2048, 4100] {
+            let mut expected = b"a/".repeat(depth);
+            expected.push(b'z');
+            let mut seen = 0;
+            tree_to_tree_with_limit(&Deep, None, Some(tree(depth as u32)), depth, |c| {
+                assert_eq!(c.path, &expected[seen * 2..]);
+                seen += 1;
+                Ok(())
+            })?;
+            assert_eq!(seen, depth + 1);
+            let err = tree_to_tree_with_limit(&Deep, Some(tree(depth as u32 + 1)), None, depth, |_| {
+                panic!("tree past limit must not emit a file")
+            })
+            .unwrap_err();
+            assert!(matches!(err.reason(), Reason::Invalid(_)));
+            assert_eq!(err.to_string(), "exceeded maximum allowed tree depth");
+        }
+        assert!(tree_to_tree(&Deep, None, Some(tree(2048)), |_| Ok(())).is_ok());
+        assert!(tree_to_tree(&Deep, None, Some(tree(2049)), |_| Ok(())).is_err());
+        Ok(())
+    }
+    #[test]
+    fn sortedness_is_checked_across_directory_descent() {
+        struct BadOrder;
+        impl ReadTrees<Sha1> for BadOrder {
+            fn read_tree(&self, id: Id<Sha1>, out: &mut Vec<u8>) -> Result<()> {
+                if id == tree(1) {
+                    let item = Item { mode: DIRECTORY, id: tree(0) };
+                    append_entry(out, TreeEntry { item, name: b"z" })?;
+                    append_entry(out, TreeEntry { item, name: b"a" })?;
+                }
+                Ok(())
+            }
+        }
+        assert!(tree_to_tree(&BadOrder, None, Some(tree(1)), |_| Ok(())).is_err());
+    }
 }

@@ -61,6 +61,20 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(())
     }
+    pub(super) fn exclude_complete(&mut self, store: &ObjectStore<H>) -> Result<()> {
+        // A peer may be shallower than us. Never cut off history we
+        // already have merely because the peer advertises that boundary.
+        let before: BTreeSet<_> = self.original.iter().copied().collect();
+        let added: Vec<_> = self.current.difference(&before).copied().collect();
+        let mut present = Vec::new();
+        store.probe(&added, &mut present)?;
+        for (id, found) in added.into_iter().zip(present) {
+            if found {
+                self.current.remove(&id);
+            }
+        }
+        Ok(())
+    }
     pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<()> {
         // A shallow server advertises roots of unrelated branches as
         // well. Only record roots present in the verified clone pack.

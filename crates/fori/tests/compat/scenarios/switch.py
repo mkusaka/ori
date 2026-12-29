@@ -60,6 +60,16 @@ def ref_batch(r):
     yield step('update-ref', '--stdin', data=b'symref-create refs/heads/alias refs/heads/one\n')
 
 
+def explicit_transaction(r):
+    seed(r)
+    hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+    yield step('update-ref', '--stdin', data=b'start\ncreate refs/heads/one HEAD\nprepare\nabort\n')
+    yield step('update-ref', '--stdin', data=b'start\ncreate refs/heads/one HEAD\nprepare\ncommit\nstart\ndelete refs/heads/one\nabort\n')
+    yield step('update-ref', '--stdin', '-z', data=b'start\0delete refs/heads/one\0\0prepare\0')
+    yield step('update-ref', '--stdin', data=b'start\ndelete refs/heads/one\ncommit\n')
+
+
 def empty_transaction(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
@@ -228,6 +238,8 @@ def checkout_log(r):
     r.setup('config', 'core.logAllRefUpdates', 'false')
     yield step('checkout', '-b', 'g/h/i', '-l', 'main')
     assert r.setup('reflog', 'show', '--format=%gs', 'refs/heads/g/h/i') == b'branch: Created from main\n'
+    yield step('checkout', '-lb', 'gamma')
+    assert r.setup('rev-parse', '--verify', 'gamma@{0}') == r.setup('rev-parse', 'HEAD')
 
 
 def checkout_bisect(r):
@@ -384,6 +396,32 @@ def checkout_special(r):
 def checkout_unmerged(r):
     conflict(r)
     yield step('checkout', '-f', 'HEAD')
+
+
+def stash_locked(r):
+    seed(r)
+    r.write('a', b'dirty\n')
+    r.write('untracked', b'local\n')
+    r.write('.git/index.lock', b'held')
+    yield step('stash', 'push', '-u')
+    yield step('stash', 'create')
+    assert not r.setup('stash', 'list')
+
+
+def stash_refresh(r):
+    seed(r)
+    os.utime(r.root / 'a', (1577880000, 1577880000))
+    r.setup('read-tree', 'HEAD')
+    yield step('stash', 'push', '-u', '-m', 'save48')
+    assert b'size: 6' in r.setup('ls-files', '--debug', 'a')
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'two')
+    r.setup('read-tree', 'HEAD')
+    yield step('stash', 'push', '--', 'b')
+    assert b'size: 6' in r.setup('ls-files', '--debug', 'a')
+    r.setup('read-tree', 'HEAD')
+    yield step('stash', 'create')
 
 
 def stash_empty_index(r):
@@ -628,6 +666,17 @@ def stash_drop(r):
     r.write('a', b'local')
     r.setup('stash', 'push')
     yield step('stash', 'drop')
+
+
+def stash_autostash(r):
+    seed(r)
+    r.write('a', b'local')
+    item = r.setup('stash', 'create', 'autostash').strip().decode()
+    r.setup('reset', '--hard')
+    yield step('stash', 'apply', item)
+    assert (r.root / 'a').read_bytes() == b'local'
+    r.setup('stash', 'push')
+    yield step('stash', 'show', 'stash@{0}', 'stash@{0}')
 
 
 def stash_create(r):
@@ -1022,6 +1071,14 @@ def worktree_remote(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_unborn(r):
+    for flags in [('-b', 'a', '-B', 'b'), ('--detach', '-b', 'a'), ('--orphan', '--detach'),
+                  ('--orphan', '--no-checkout'), ('--orphan', '--track')]:
+        yield step('worktree', 'add', *flags, '../foo')
+    yield step('worktree', 'add', '../foo')
+    yield step('worktree', 'remove', '-f', '../foo')
+
+
 def worktree_orphan(r):
     seed(r)
     yield step('worktree', 'add', '--orphan', '-q', '../blank')
@@ -1123,16 +1180,17 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.branch': stash_branch, 'stash.status': stash_status,
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.implicit': checkout_implicit,
-         'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
+         'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.locked': stash_locked, 'stash.refresh': stash_refresh, 'stash.extras': stash_extras, 'stash.extra-paths': stash_extra_paths,
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
-         'stash.push': stash_push, 'stash.create': stash_create,
+         'stash.push': stash_push, 'stash.create': stash_create, 'stash.autostash': stash_autostash,
          'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
          'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
-         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan,
+         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn,
+         'update-ref.explicit': explicit_transaction,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage,

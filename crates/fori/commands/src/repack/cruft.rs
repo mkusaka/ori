@@ -35,8 +35,17 @@ impl<H: HashKind> Ages<H> {
     fn record(&mut self, id: Id<H>, time: u32) {
         self.0.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
     }
-    pub(super) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>) -> Result<()> {
+    pub(super) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>, live: &HashSet<Id<H>>) -> Result<()> {
         let count = pack.catalog.count();
+        // Ordinary GC usually has no cruft. Keep the age map proportional
+        // to the unreachable population, not the size of the repository.
+        let mut record = |pos, time| -> Result<()> {
+            let id = pack.catalog.id(pos)?;
+            if !live.contains(&id) {
+                self.record(id, time);
+            }
+            Ok(())
+        };
         if let Some(stamp) = stamp {
             let path = pack.path.with_extension("mtimes");
             let size = count.checked_mul(4).and_then(|n| n.checked_add(12 + 2 * H::LEN)).ok_or_else(invalid)?;
@@ -56,12 +65,12 @@ impl<H: HashKind> Ages<H> {
                 return Err(invalid());
             }
             for (pos, time) in body.as_chunks::<4>().0.iter().enumerate() {
-                self.record(pack.catalog.id(pos)?, u32::from_be_bytes(*time));
+                record(pos, u32::from_be_bytes(*time))?;
             }
         } else {
             let time = seconds(pack.seconds())?;
             for pos in 0..count {
-                self.record(pack.catalog.id(pos)?, time);
+                record(pos, time)?;
             }
         }
         Ok(())

@@ -40,10 +40,14 @@ impl<H: HashKind> ObjectStore<H> {
         let mut digest = H::File::default();
         digest.update(body);
         let sum = digest.finish();
-        if checksum != sum.as_bytes() || midx.packs.iter().any(Option::is_none) {
-            return Err(invalid());
+        if midx.count == 0 {
+            return Err(Error::corrupt("the midx contains no oid"));
         }
-        crate::bitmap::verify_checksum::<H>(&dir.join(format!("multi-pack-index-{sum}.bitmap")))?;
+        if let Some(slot) = midx.packs.iter().position(Option::is_none) {
+            return Err(Error::corrupt(format!("failed to load pack in position {slot}")));
+        }
+        let offsets = body.get(midx.offsets.clone()).ok_or_else(invalid)?;
+        let large = body.get(midx.large.clone()).ok_or_else(invalid)?;
         let fan = midx.fanout()?;
         let names = body.get(midx.names.clone()).ok_or_else(invalid)?;
         let mut last = None;
@@ -58,18 +62,39 @@ impl<H: HashKind> ObjectStore<H> {
                 let digits = names.get(at..).and_then(|s| s.get(..H::LEN)).ok_or_else(invalid)?;
                 let id = Id::<H>::from_bytes(digits).ok_or_else(invalid)?;
                 if digits.first().copied().map(usize::from) != Some(bucket) || last.is_some_and(|old| old >= id) {
-                    return Err(invalid());
+                    return Err(Error::corrupt(format!("oid lookup out of order at oid[{cursor}] = {id}")));
                 }
-                let (pack, offset) = midx.find(&id)?.ok_or_else(invalid)?;
+                // Read the row being checked directly. A binary search for
+                // this ID would assume the rest of the table is sorted.
+                let at = cursor.checked_mul(8).ok_or_else(invalid)?;
+                let slot = word(offsets, at)?;
+                let pack = midx.packs.get(slot).copied().flatten().ok_or_else(|| {
+                    Error::corrupt(format!("bad pack-int-id: {slot} ({} total packs)", midx.packs.len()))
+                })?;
+                let raw = word(offsets, at + 4)?;
+                let offset = if !large.is_empty() && raw >= 0x8000_0000 {
+                    let at = (raw & 0x7fff_ffff).checked_mul(8).ok_or_else(invalid)?;
+                    let data = large.get(at..).and_then(|s| s.first_chunk()).ok_or_else(invalid)?;
+                    u64::from_be_bytes(*data)
+                } else {
+                    raw as u64
+                };
                 let index = indexes.get(pack).ok_or_else(invalid)?;
-                if index.find(&id)? != Some(offset) {
-                    return Err(invalid());
+                let actual = index.find(&id)?.unwrap_or(0);
+                if actual != offset || actual == 0 {
+                    return Err(Error::corrupt(format!(
+                        "incorrect object offset for oid[{cursor}] = {id}: {offset:x} != {actual:x}"
+                    )));
                 }
                 visit(id, index.checksum());
                 last = Some(id);
                 cursor += 1;
             }
         }
+        if checksum != sum.as_bytes() {
+            return Err(Error::corrupt("incorrect checksum"));
+        }
+        crate::bitmap::verify_checksum::<H>(&dir.join(format!("multi-pack-index-{sum}.bitmap")))?;
         midx.packs
             .iter()
             .map(|slot| {

@@ -1,0 +1,140 @@
+use super::{Context, Edit, Error, ExitStatus, HashKind, Options, Result, extra, parse, publish};
+use crate::effects::{hooks::Hook, refs};
+use std::io::{self, BufRead, Write};
+
+fn record(input: &mut impl BufRead, end: u8, data: &mut Vec<u8>) -> Result<bool> {
+    data.clear();
+    let len = input.read_until(end, data).map_err(|e| Error::io("read", "stdin", e))?;
+    if data.last() == Some(&end) {
+        data.pop();
+    }
+    Ok(len != 0)
+}
+
+fn reply(out: &mut impl Write, command: &str) -> Result<()> {
+    writeln!(out, "{command}: ok").and_then(|()| out.flush()).map_err(crate::output_error)
+}
+
+fn abort<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
+    let mut lines = Vec::new();
+    for edit in edits {
+        fori_refs::hook_line(&mut lines, edit, edit.name.as_bytes());
+    }
+    ctx.hook(Hook::Reference(fori_refs::Phase::Aborted, &lines))?;
+    Ok(())
+}
+
+pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Result<ExitStatus> {
+    if !options.args.is_empty() || options.delete {
+        return Ok(ExitStatus::Usage);
+    }
+    let store = refs::store::<H>(ctx)?;
+    let logs = if options.create_log { fori_refs::LogPolicy::Always } else { refs::log_policy(ctx)? };
+    let committer = ctx.repo.config.committer()?;
+    // Never ask a fallback client to replay consumed pipe input.
+    let result = (|| {
+        let mut input = io::stdin().lock();
+        let mut output = io::stdout().lock();
+        let end = if options.nul { 0 } else { b'\n' };
+        let mut line = Vec::new();
+        let mut data = Vec::new();
+        let mut decoded = Vec::new();
+        let mut closed = false;
+        let mut started = false;
+        loop {
+            let eof = !record(&mut input, end, &mut line)?;
+            if eof && closed {
+                break;
+            }
+            if !eof {
+                if line == b"start" {
+                    if started {
+                        return Err(Error::invalid("cannot restart ongoing transaction"));
+                    }
+                    started = true;
+                    closed = false;
+                    reply(&mut output, "start")?;
+                    continue;
+                }
+                if closed {
+                    return Err(Error::invalid("transaction is closed"));
+                }
+                if !matches!(line.as_slice(), b"prepare" | b"commit" | b"abort") {
+                    if line.is_empty() {
+                        return Err(Error::invalid("empty command in input"));
+                    }
+                    if !options.nul && line.contains(&0) {
+                        return Err(Error::invalid("NUL in update-ref input"));
+                    }
+                    if line.first().is_some_and(u8::is_ascii_whitespace) {
+                        return Err(Error::invalid(format!(
+                            "whitespace before command: {}",
+                            String::from_utf8_lossy(&line)
+                        )));
+                    }
+                    let unknown = || Error::invalid(format!("unknown command: {}", String::from_utf8_lossy(&line)));
+                    let split = line.iter().position(|&b| b == b' ').ok_or_else(unknown)?;
+                    let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
+                    if !options.nul && line.contains(&b'"') {
+                        decoded.push(super::quoted(&line)?);
+                    }
+                    data.extend_from_slice(&line);
+                    data.push(end);
+                    if options.nul {
+                        for _ in 0..count {
+                            if !record(&mut input, end, &mut line)? {
+                                return Err(Error::invalid("unexpected end of update-ref input"));
+                            }
+                            data.extend_from_slice(&line);
+                            data.push(end);
+                        }
+                    }
+                    continue;
+                }
+            }
+            let edits = parse::<H>(ctx, &options, &data, &decoded)?;
+            if line == b"abort" || (eof && started) {
+                abort(ctx, &edits)?;
+                if !eof {
+                    reply(&mut output, "abort")?;
+                }
+            } else if line == b"prepare" {
+                let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)?;
+                let held = proposal.prepare(&*store)?;
+                reply(&mut output, "prepare")?;
+                if !record(&mut input, end, &mut line)? {
+                    held.abort();
+                    break;
+                }
+                match line.as_slice() {
+                    b"commit" => {
+                        held.commit()?;
+                        reply(&mut output, "commit")?;
+                    }
+                    b"abort" => {
+                        held.abort();
+                        reply(&mut output, "abort")?;
+                    }
+                    _ => return Err(Error::invalid("prepared transactions can only be closed")),
+                }
+            } else {
+                publish(ctx, &*store, &edits, options.create_log)?;
+                if !eof {
+                    reply(&mut output, "commit")?;
+                }
+            }
+            if eof {
+                break;
+            }
+            closed = true;
+            started = false;
+            data.clear();
+            decoded.clear();
+        }
+        Ok(ExitStatus::Success)
+    })();
+    result.map_err(|e| match e.reason() {
+        fori_core::Reason::Unsupported(reason) => Error::invalid(format!("update-ref failed: {reason}")),
+        _ => e,
+    })
+}

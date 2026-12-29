@@ -49,6 +49,19 @@ pub(crate) fn target<H: HashKind>(
     new: Id<H>,
     plan: Option<&Plan<H>>,
 ) -> Result<()> {
+    inspect(ctx, objects, old, new, plan).map(|_| ())
+}
+
+/// Only tracked regular-file edits can be deferred without hiding an
+/// intermediate untracked obstruction, type change or conversion.
+pub(crate) fn inspect<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    old: Id<H>,
+    new: Id<H>,
+    plan: Option<&Plan<H>>,
+) -> Result<bool> {
+    let mut plain = true;
     let source = Proposed { objects, plan };
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
         if let Some(plan) = plan {
@@ -66,6 +79,9 @@ pub(crate) fn target<H: HashKind>(
     let mut work = None;
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
         if let Some(item) = change.after {
+            plain &= change.before.is_some_and(|old| old.mode == item.mode)
+                && item.mode & 0o170000 == 0o100000
+                && change.path.rsplit(|b| *b == b'/').next() != Some(b".gitattributes");
             if item.mode != 0o160000 && change.before.is_some_and(|old| old.mode == 0o160000) {
                 let path = fori_core::RepoPath::new(change.path)?;
                 let work = match &work {
@@ -80,13 +96,20 @@ pub(crate) fn target<H: HashKind>(
             }
             match item.mode & 0o170000 {
                 0o100000 => {
-                    Smudge::select(&attrs.query(change.path, false)?, conversion)?;
+                    let attr = attrs.query(change.path, false)?;
+                    plain &= Smudge::select(&attr, conversion)?.is_none()
+                        && matches!(
+                            attr.get(b"filter"),
+                            fori_repo::Attribute::Unspecified | fori_repo::Attribute::Unset
+                        );
                 }
                 0o120000 | 0o160000 => (),
                 _ => return Err(Error::unsupported("checkout file mode")),
             }
+        } else {
+            plain = false;
         }
         Ok(())
     })?;
-    Ok(())
+    Ok(plain)
 }

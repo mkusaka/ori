@@ -131,6 +131,15 @@ impl Stream {
 }
 
 #[test]
+fn changed_device_is_a_gap() -> io::Result<()> {
+    let root = std::env::temp_dir().canonicalize()?;
+    let other_device = root.symlink_metadata()?.dev() ^ 1;
+    let result = check_directories(&root, other_device, 0, Instant::now() + Duration::from_secs(60));
+    assert!(result.is_err_and(|e| e.get_ref().is_some_and(|e| e.is::<crate::roots::Gap>())));
+    Ok(())
+}
+
+#[test]
 fn service_exit_is_a_gap() -> io::Result<()> {
     use std::process::{Command, Stdio};
     // Never disturb fseventsd. Exercise the same registration against a

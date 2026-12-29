@@ -34,20 +34,14 @@ pub(super) fn run<H: HashKind>(
         }
     }
     let selector = selector.unwrap_or(b"0");
-    let short = selector.strip_prefix(b"refs/").unwrap_or(selector);
-    let number = short.strip_prefix(b"stash@{").and_then(|s| s.strip_suffix(b"}")).unwrap_or(selector);
-    let n = revision::number(number)?;
     let name = RefName::new(STASH)?;
-    let log = store.reflog(name)?;
-    let Some(entry) = log.entries().rev().nth(n) else {
+    let Some((id, position)) = super::select(ctx, store, selector)? else {
         if !quiet {
             eprintln!("No stash entries found.");
         }
         return Ok(ExitStatus::Failure);
     };
-    let id = entry.new;
-    let remove = verb != b"apply";
-    let last = log.entries().nth(1).is_none();
+    let remove = verb != b"apply" && position.is_some();
     if verb != b"drop" && !quiet {
         ctx.repo.config.boolean("advice.statushints", true)?;
         for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"] {
@@ -59,6 +53,10 @@ pub(super) fn run<H: HashKind>(
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     let commit = validate(&objects, id, &mut buf)?;
+    if matches!(verb, b"pop" | b"drop") && position.is_none() {
+        eprintln!("error: '{}' is not a stash reference", String::from_utf8_lossy(selector));
+        return Ok(ExitStatus::Failure);
+    }
     if verb != b"drop" {
         let mut parents = commit.parents();
         let (Some(parent), Some(saved)) = (parents.next(), parents.next()) else {
@@ -137,7 +135,10 @@ pub(super) fn run<H: HashKind>(
         }
     }
     if remove {
-        if store.reflog(name)?.entries().rev().nth(n).map(|entry| entry.new) != Some(id) {
+        let n = position.ok_or_else(|| Error::invalid("missing stash position"))?;
+        let log = store.reflog(name)?;
+        let last = log.entries().nth(1).is_none();
+        if log.entries().rev().nth(n).map(|entry| entry.new) != Some(id) {
             return Err(Error::invalid("stash changed while applying"));
         }
         store.prune_log_update(name, fori_refs::LogCut::Index(n), true)?;
@@ -145,7 +146,7 @@ pub(super) fn run<H: HashKind>(
             clear(ctx, store, id)?;
         }
         if !quiet {
-            let label = if selector == number {
+            let label = if selector.iter().all(u8::is_ascii_digit) {
                 format!("refs/stash@{{{n}}}")
             } else {
                 String::from_utf8_lossy(selector).into_owned()

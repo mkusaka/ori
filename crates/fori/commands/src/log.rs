@@ -1,4 +1,5 @@
 mod encoding;
+mod notes;
 mod reflog;
 use crate::{
     Context, ExitStatus,
@@ -67,7 +68,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
         .unwrap_or(b"UTF-8");
     let mut minimum = None;
-    let mut notes = None;
+    let mut notes = notes::Selection::default();
     let mut no_patch = false;
     let mut follow = false;
     let mut output = false;
@@ -97,8 +98,14 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             _ if arg.starts_with(b"--encoding=") => encoding = arg.strip_prefix(b"--encoding=").unwrap_or_default(),
             b"--follow" if !show => follow = true,
-            b"--notes" => notes = Some(true),
-            b"--no-notes" => notes = Some(false),
+            b"--notes" => {
+                notes.enabled = Some(true);
+                notes.defaults = true;
+            }
+            b"--no-notes" => {
+                notes = notes::Selection { enabled: Some(false), ..Default::default() };
+            }
+            _ if arg.starts_with(b"--notes=") => notes.add(arg.strip_prefix(b"--notes=").unwrap_or_default()),
             b"--mailmap" | b"--use-mailmap" => fmt.use_map = true,
             b"--no-mailmap" | b"--no-use-mailmap" => fmt.use_map = false,
             b"--no-color" | b"--color=never" | b"--color=auto" | b"--color" | b"--color=always" => {
@@ -189,13 +196,17 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     } else {
         None
     };
+    fmt.notes_disabled = notes.enabled == Some(false);
+    notes
+        .enabled
+        .get_or_insert_with(|| fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N")));
     let opts = Options {
         follow,
         encoding: Encoding::parse(encoding)?,
         show,
         minimum,
         diff,
-        notes: notes.unwrap_or(fmt.style.is_empty() || fmt.custom().is_some_and(|p| p.windows(2).any(|s| s == b"%N"))),
+        notes,
         fmt,
         term: if zero { 0 } else { b'\n' },
     };
@@ -210,7 +221,7 @@ struct Options {
     show: bool,
     minimum: Option<usize>,
     diff: Option<LogDiff>,
-    notes: bool,
+    notes: notes::Selection,
     fmt: Format,
     term: u8,
 }
@@ -295,17 +306,24 @@ fn decorations<H: HashKind>(
 
 fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Options) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let mut history = ranges::history(ctx, &store)?;
+    // show has already read the named object to distinguish tags, blobs,
+    // trees and commits. A plain single-object request needs no revision
+    // queue, parent prefetch, graft file or commit-graph.
+    let single = opts.show
+        && list.walk.skip == 0
+        && list.walk.since.is_none()
+        && list.walk.until.is_none()
+        && list.walk.parents == Default::default()
+        && !list.walk.ancestry_path;
+    let mut history = if single { None } else { Some(ranges::history(ctx, &store)?) };
+    let mut page = Page::default();
     let minimum = match opts.minimum {
         Some(n) => n,
         None => revision::minimum(&ctx.repo.config, &store)?,
     };
     let names = decorations(ctx, &store, &opts.fmt)?;
-    let notes = if opts.notes {
-        revision::refs::<H>(&ctx.repo.layout)?.resolve(fori_refs::RefName::new(b"refs/notes/commits")?)?.id
-    } else {
-        None
-    };
+    let notes = opts.notes.resolve(ctx, &store)?;
+    let mut note_buf = Vec::new();
     if list.revs.is_empty() {
         list.revs.push(b"HEAD");
     }
@@ -313,15 +331,21 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     if opts.show {
         let [arg] = list.revs.as_slice() else { return Err(Error::unsupported("multiple show objects")) };
         let id = revision::resolve::<H>(ctx, arg)?.id;
-        let Some(commit) = crate::show::object(ctx, &store, id, arg, &opts.fmt.date)? else {
+        let replacements = single.then(|| ranges::replacements(ctx)).transpose()?;
+        let Some((commit, bytes)) = crate::show::object(ctx, &store, id, arg, &opts.fmt.date, replacements.as_ref())?
+        else {
             return Ok(ExitStatus::Success);
         };
-        range.tips.push(commit);
+        if single {
+            page = Page::single(commit, bytes);
+        } else {
+            range.tips.push(commit);
+        }
         list.walk.max_count = Some(1);
         list.walk.paths.clear();
-    } else {
+    } else if let Some(history) = &mut history {
         for &arg in &list.revs {
-            range.add(ctx, &store, &mut history, arg)?;
+            range.add(ctx, &store, history, arg)?;
         }
     }
     let (mut follow, mut skip, mut remaining) = if opts.follow {
@@ -329,11 +353,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     } else {
         (None, 0, usize::MAX)
     };
-    if !opts.show {
-        list.filter(&mut history, &store);
-    }
-    let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
-    let mut page = Page::default();
+    let mut walk = if let Some(history) = &mut history {
+        if !opts.show {
+            list.filter(history, &store);
+        }
+        Some(history.excluding(&range.tips, &range.negative, list.walk)?)
+    } else {
+        None
+    };
     let mut limit = 1;
     let mut first = true;
     let mut out = Vec::new();
@@ -344,7 +371,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     let abbreviate = opts.fmt.abbrev
         || opts.fmt.style == b"reference"
         || opts.fmt.custom().is_some_and(|s| s.windows(2).any(|p| p == b"%h"));
-    while remaining != 0 && walk.read_page(Need::Bodies, limit, &mut page)? {
+    while remaining != 0 {
+        if let Some(walk) = &mut walk
+            && !walk.read_page(Need::Bodies, limit, &mut page)?
+        {
+            break;
+        }
         let initial = first;
         limit = 32;
         out.clear();
@@ -377,8 +409,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 out.push(opts.term);
             }
             note.clear();
-            if let Some(root) = notes {
-                crate::show::note(&store, root, id, &mut note)?;
+            for source in &notes {
+                source.append(&store, id, opts.fmt.custom().is_some(), &mut note_buf, &mut note)?;
             }
             let entry = Entry {
                 encoding,
@@ -424,9 +456,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
         if initial {
             ctx.out.flush().map_err(output_error)?;
         }
+        if single {
+            break;
+        }
     }
     #[cfg(test)]
-    tests::READS.set(history.object_reads());
+    tests::READS.set(history.as_ref().map_or(0, fori_history::History::object_reads));
     Ok(ExitStatus::Success)
 }
 

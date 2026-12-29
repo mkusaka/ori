@@ -8,6 +8,7 @@ use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_repo::Attribute;
 use fori_work::{Cleaner, SnapshotAttributes};
 use std::ffi::OsString;
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Default)]
@@ -105,6 +106,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
     let mut quoted = Vec::new();
     let sep: &[u8] = if o.nul { b"\0" } else { b": " };
     let end: &[u8] = if o.nul { b"\0" } else { b"\n" };
+    let mut warned = 0;
     paths(&o.files, o.nul, |raw| {
         let path = relative(repo.layout.worktree.as_deref(), &repo.layout.prefix, raw)?;
         let directory = raw.ends_with(b"/");
@@ -130,6 +132,13 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
             (_, Some(cleaner)) => cleaner.checkout_attributes(&path)?,
             _ => return Err(Error::invalid("missing attributes source")),
         };
+        for _ in warned..attrs.negative_patterns() {
+            // Diagnostic from Git attr.c, parse_attr_line.
+            let _ = std::io::stderr().write_all(
+                b"warning: Negative patterns are ignored in git attributes\nUse '\\!' for literal leading exclamation.\n",
+            );
+        }
+        warned = attrs.negative_patterns();
         quoted.clear();
         if o.nul {
             quoted.extend_from_slice(raw);

@@ -12,7 +12,7 @@ mod worktree;
 use crate::{Context, ExitStatus, output_error, revision, stage};
 use batch::Batches;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::{Change, Intent, TreeIter, base_name_compare, staged, tree_to_tree};
+use fori_diff::{Change, Intent, TreeIter, base_name_compare, staged, tree_to_tree_with_limit};
 use fori_history::{Commit, Peel, peel};
 use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
@@ -95,8 +95,8 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
     let (opts, revs, paths) = Options::parse(ctx, args, command)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths),
-        Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths),
+        Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, None),
+        Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, None),
     }
 }
 
@@ -167,12 +167,28 @@ impl<H: HashKind> Output<'_, H> {
     }
 }
 
+pub(crate) fn status_patch<H: HashKind>(
+    ctx: &mut Context<'_>,
+    cached: bool,
+    mnemonic: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let args = [OsString::from("--cached")];
+    let (mut opts, _, paths) = Options::parse(ctx, if cached { &args } else { &[] }, Command::Diff)?;
+    if mnemonic {
+        opts.prefixes = Some(if cached { (b"c/", b"i/") } else { (b"i/", b"w/") });
+    }
+    compare::<H>(ctx, Command::Diff, &opts, &[], &paths, Some(out))?;
+    Ok(())
+}
+
 fn compare<H: HashKind>(
     ctx: &mut Context<'_>,
     command: Command,
     opts: &Options,
     revs: &[&[u8]],
     paths: &Pathspec,
+    destination: Option<&mut Vec<u8>>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut buf = Vec::new();
@@ -260,7 +276,10 @@ fn compare<H: HashKind>(
         batches: Batches::new(&store, minimum, full_raw, high),
         queue: Queue::default(),
         render: Render::default(),
-        out: ctx.out,
+        out: match destination {
+            Some(buf) => buf,
+            None => ctx.out,
+        },
         header,
         changed: false,
     };
@@ -274,7 +293,7 @@ fn compare<H: HashKind>(
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
         staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
     } else if opts.recursive {
-        tree_to_tree(&stage::Store(&store), before, after, |c| output.push(c))?;
+        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |c| output.push(c))?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
@@ -326,27 +345,38 @@ impl LogDiff {
             for (ordinal, parent) in commit.parents().enumerate() {
                 let base = revision::tree(store, parent, &mut data)?;
                 if ordinal == 0 {
-                    tree_to_tree(&stage::Store(store), Some(base), Some(commit.tree), |c| {
-                        if self.paths.matches(c.path, None)? {
-                            candidates.add(c, false);
-                        }
-                        Ok(())
-                    })?;
+                    tree_to_tree_with_limit(
+                        &stage::Store(store),
+                        Some(base),
+                        Some(commit.tree),
+                        self.opts.max_depth,
+                        |c| {
+                            if self.paths.matches(c.path, None)? {
+                                candidates.add(c, false);
+                            }
+                            Ok(())
+                        },
+                    )?;
                     candidates.pairs.sort_unstable_by(|a, b| {
                         candidates.paths.get(a.path.clone()).cmp(&candidates.paths.get(b.path.clone()))
                     });
                 } else {
                     let mut common = vec![None; candidates.pairs.len()];
-                    tree_to_tree(&stage::Store(store), Some(base), Some(commit.tree), |c| {
-                        if let Ok(i) = candidates
-                            .pairs
-                            .binary_search_by(|p| candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path))
-                            && let Some(flag) = common.get_mut(i)
-                        {
-                            *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
-                        }
-                        Ok(())
-                    })?;
+                    tree_to_tree_with_limit(
+                        &stage::Store(store),
+                        Some(base),
+                        Some(commit.tree),
+                        self.opts.max_depth,
+                        |c| {
+                            if let Ok(i) = candidates.pairs.binary_search_by(|p| {
+                                candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path)
+                            }) && let Some(flag) = common.get_mut(i)
+                            {
+                                *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
+                            }
+                            Ok(())
+                        },
+                    )?;
                     second.clear();
                     let mut common = common.into_iter();
                     candidates.pairs.retain(|_| {
@@ -380,7 +410,9 @@ impl LogDiff {
                 header: None,
                 changed: false,
             };
-            tree_to_tree(&stage::Store(store), base, Some(commit.tree), |c| output.push(c))?;
+            tree_to_tree_with_limit(&stage::Store(store), base, Some(commit.tree), self.opts.max_depth, |c| {
+                output.push(c)
+            })?;
             output.flush()?;
         }
         if !out.is_empty() && !candidates.pairs.is_empty() {
@@ -415,7 +447,7 @@ impl LogDiff {
             changed: false,
         };
         if let Some(path) = follow {
-            tree_to_tree(&stage::Store(store), before, Some(tree), |c| {
+            tree_to_tree_with_limit(&stage::Store(store), before, Some(tree), self.opts.max_depth, |c| {
                 if c.path == path || c.after.is_none() {
                     output.queue.add(c, false);
                 }
@@ -434,7 +466,7 @@ impl LogDiff {
             q.pairs.clear();
             q.pairs.push(selected);
         } else {
-            tree_to_tree(&stage::Store(store), before, Some(tree), |c| output.push(c))?;
+            tree_to_tree_with_limit(&stage::Store(store), before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
         }
         output.flush()?;
         Ok(output.changed)

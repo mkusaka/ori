@@ -295,14 +295,19 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         current.as_ref().map(|c| c.tree)
     };
     let author_env = author_environment(&author)?;
-    let (mut candidate, temporary) = if opts.patch {
-        let specs = opts
-            .paths
-            .iter()
-            .map(|p| add::normalize(&ctx.repo.layout.prefix, p.as_bytes()))
-            .collect::<Result<Vec<_>>>()?;
+    let (mut candidate, temporary) = if opts.patch || opts.interactive {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        let candidate = match add::patch::plan(ctx, base, &specs, add::patch::Mode::Patch)? {
+        let selected = if opts.patch {
+            let specs = opts
+                .paths
+                .iter()
+                .map(|p| add::normalize(&ctx.repo.layout.prefix, p.as_bytes()))
+                .collect::<Result<Vec<_>>>()?;
+            add::patch::plan(ctx, base, &specs, add::patch::Mode::Patch)?
+        } else {
+            add::interactive::plan(ctx, base, &opts.paths)?
+        };
+        let candidate = match selected {
             Some(mut checked) => {
                 let tree = checked.tree(ctx, &objects)?;
                 Candidate { tree, lock: Some(checked.close(ctx)?) }

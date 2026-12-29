@@ -1,7 +1,7 @@
 use crate::{Context, ExitStatus, hash_object::unquote, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_index::Image;
-use fori_repo::{Ignore, IgnoreMatch};
+use fori_repo::{Ignore, IgnoreMatch, Pathspec};
 use fori_work::Cleaner;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, BufRead, Write};
@@ -47,12 +47,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => files.push(arg),
         }
     }
-    if o.stdin != files.is_empty()
-        || o.nul && !o.stdin
-        || o.quiet && (o.verbose || files.len() > 1)
-        || o.unmatched && !o.verbose
-    {
-        return Err(Error::invalid("invalid check-ignore arguments"));
+    if ctx.repo.layout.worktree.is_none() {
+        return Err(Error::invalid("this operation must be run in a work tree"));
+    }
+    if o.stdin && !files.is_empty() {
+        return Err(Error::invalid("cannot specify pathnames with --stdin"));
+    }
+    if o.nul && !o.stdin {
+        return Err(Error::invalid("-z only makes sense with --stdin"));
+    }
+    if !o.stdin && files.is_empty() {
+        return Err(Error::invalid("no path specified"));
+    }
+    if o.quiet && files.len() > 1 {
+        return Err(Error::invalid("--quiet is only valid with a single pathname"));
+    }
+    if o.quiet && o.verbose {
+        return Err(Error::invalid("cannot have both --quiet and --verbose"));
+    }
+    if o.unmatched && !o.verbose {
+        return Err(Error::invalid("--non-matching is only valid with --verbose"));
     }
     match ctx.repo.layout.format {
         Format::Sha1 => check::<Sha1>(ctx, o, &files),
@@ -109,34 +123,67 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
     let mut output = Vec::new();
     let mut found = false;
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
+    let global = if o.verbose { ctx.repo.config.path("core.excludesfile")? } else { None };
     paths(files, o.nul, |raw| {
-        let path = if let Some(path) = raw.strip_prefix(b":/") {
+        if raw.is_empty() {
+            return Err(Error::invalid(
+                "empty string is not a valid pathspec. please use . instead if you meant to match all paths",
+            ));
+        }
+        let mut path = if let Some(path) = raw.strip_prefix(b":/").or_else(|| raw.strip_prefix(b":(top)")) {
             revision::prefix_path(b"", path)?
-        } else if raw.starts_with(b":") {
+        } else if matches!(raw, [b':', b'(' | b'!' | b'^', ..]) {
             return Err(Error::invalid("invalid pathspec magic"));
         } else {
-            relative(root, &ctx.repo.layout.prefix, raw)?
+            relative(root, &ctx.repo.layout.prefix, raw.strip_prefix(b":").unwrap_or(raw))?
         };
-        if path.is_empty() {
-            return Err(Error::invalid("empty path"));
-        }
+        // A nonempty argument can denote the root. A trailing slash, including
+        // one left by removing a final dot, asks about the empty basename in
+        // that directory: a negative match on its parent does not propagate.
+        let trailing = !path.is_empty() && matches!(raw.rsplit(|b| *b == b'/').next(), Some(b"" | b"." | b".."));
         let mut tracked = !image.directory(&path).is_empty();
-        for stage in 0..=3 {
-            if cursor.get(&path, stage)?.is_some() {
-                tracked = true;
-                break;
+        if trailing {
+            path.push(b'/');
+        } else if !path.is_empty() {
+            for stage in 0..=3 {
+                if cursor.get(&path, stage)?.is_some() {
+                    tracked = true;
+                    break;
+                }
+            }
+        }
+        // Index suppression uses pathspec matching, but exclude patterns
+        // are still applied to the supplied name, not to expanded matches.
+        if !tracked && !o.no_index && raw.iter().any(|c| matches!(c, b'*' | b'?' | b'[' | b'\\')) {
+            let (prefix, spec) = if raw.starts_with(b"/") {
+                (b"".as_slice(), path.as_slice())
+            } else {
+                (ctx.repo.layout.prefix.as_slice(), raw)
+            };
+            let spec = Pathspec::parse(prefix, &[OsStr::from_bytes(spec).into()])?;
+            for slot in image.slots() {
+                if spec.matches(image.path(slot)?, None)? {
+                    tracked = true;
+                    break;
+                }
             }
         }
         let mut depth = 0;
-        let mut directory = raw.ends_with(b"/");
         for end in std::iter::once(0).chain(path.iter().enumerate().filter_map(|(i, &b)| (b == b'/').then_some(i))) {
             let base = path.get(..end).ok_or_else(|| Error::invalid("invalid path"))?;
             if end != 0 {
                 if cursor.get(base, 0)?.is_some_and(|e| e.mode == 0o160000) {
-                    return Err(Error::invalid("path is in submodule"));
+                    return Err(Error::invalid(format!(
+                        "Pathspec '{}' is in submodule '{}'",
+                        String::from_utf8_lossy(raw),
+                        String::from_utf8_lossy(base)
+                    )));
                 }
                 if cleaner.stat(base)?.is_some_and(|s| s.mode & 0o170000 == 0o120000) {
-                    return Err(Error::invalid("path is beyond a symbolic link"));
+                    return Err(Error::invalid(format!(
+                        "pathspec '{}' is beyond a symbolic link",
+                        String::from_utf8_lossy(raw)
+                    )));
                 }
             }
             if active.get(depth) != Some(&end) || previous.get(..end) != Some(base) {
@@ -162,15 +209,16 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
         }
         previous.clear();
         previous.extend_from_slice(&path);
-        if !directory {
-            directory = cleaner.stat(&path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000);
-        }
+        let directory =
+            !path.is_empty() && !trailing && cleaner.stat(&path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000);
         let hit = if tracked { None } else { rules.check(&path, directory).filter(|m| o.verbose || m.ignored) };
         found |= hit.is_some();
         if !o.quiet && (hit.is_some() || o.unmatched) {
-            output.clear();
             if o.verbose {
-                pattern(&mut output, hit, root, o.nul, high)?;
+                // An explicitly absolute excludes file stays absolute, even
+                // when it happens to be underneath the worktree.
+                let shorten = root.filter(|_| !hit.as_ref().is_some_and(|m| Some(m.origin) == global.as_deref()));
+                pattern(&mut output, hit, shorten, o.nul, high)?;
             }
             if o.nul {
                 output.extend_from_slice(raw);
@@ -179,13 +227,17 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
                 fori_diff::quote_path(&mut output, raw, high);
                 output.push(b'\n');
             }
-            ctx.out.write_all(&output).map_err(output_error)?;
         }
+        // argv is validated as one pathspec. A later bad name must not leave
+        // partial output. Stdin instead commits each record independently.
         if o.stdin {
+            ctx.out.write_all(&output).map_err(output_error)?;
             ctx.out.flush().map_err(output_error)?;
+            output.clear();
         }
         Ok(())
     })?;
+    ctx.out.write_all(&output).map_err(output_error)?;
     Ok(if found { ExitStatus::Success } else { ExitStatus::Failure })
 }
 

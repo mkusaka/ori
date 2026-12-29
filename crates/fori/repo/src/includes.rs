@@ -40,6 +40,9 @@ pub(crate) fn expand_path(b: &[u8], real_home: bool) -> Result<PathBuf> {
     Ok(home.into())
 }
 impl Config {
+    pub fn paths<'a>(&'a self, key: &str) -> impl Iterator<Item = Result<PathBuf>> + use<'a> {
+        self.all(key).map(|value| expand_path(value.ok_or_else(|| Error::invalid("missing path value"))?, false))
+    }
     pub fn path(&self, key: &str) -> Result<Option<PathBuf>> {
         match self.raw(key) {
             None => Ok(None),

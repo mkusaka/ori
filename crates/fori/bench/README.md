@@ -89,3 +89,15 @@ Dispatch **fori profile** with space-separated labels from `bench.py` (or push
 `fori-ci/profile**` for the defaults). Linux records user CPU call stacks with
 symbols and frame pointers. The summary filters to the candidate's comm, leaving
 setup out of the ranking. The artifact includes raw data, text and the binary.
+
+For short, read-only commands select the `strace` dispatch option, push a
+`fori-ci/profile-strace**` branch, or run `profile_ops.py --strace --size linux`
+with `--a` and `--b` as above. The workflow runs `small` and `linux` separately.
+Defaults: show, log-20, log-path, merge-base, rev-list-count, for-each-ref,
+branch and head. Each command runs once per program under `strace -f -yy -ttt -T`.
+Keep the `.strace` files for offsets, errors and durations. The paired `.tsv`
+counts successful file calls with decoded paths, bytes returned by read-family
+calls and file-backed mmap lengths (not bytes actually faulted in). Then perf
+records 600 starts per program (`--starts` overrides), without repository setup,
+resets or strace. The report excludes the repeat launcher by comm. To collect
+only syscall traces, combine `--strace` with `--collect`.

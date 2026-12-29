@@ -1,4 +1,4 @@
-use crate::prune_packed::{Pack, Stamp, catalogs};
+use crate::prune_packed::{Pack, Stamp, midx_catalogs as catalogs};
 use crate::repack::bitmap::{self, Bitmaps};
 use crate::{Context, ExitStatus, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
@@ -6,19 +6,22 @@ use fori_odb::{ObjectStore, PackIndex, PackOptions};
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::Write;
+use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut dir = ctx.repo.layout.objects_dir.clone();
-    let mut action = None;
+    let mut action: Option<&[u8]> = None;
     let mut bitmap = false;
+    let mut progress = false;
+    let mut stdin_packs = false;
     let mut preferred = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--progress" | b"--no-progress" => (),
+            b"--progress" | b"--no-progress" => progress = arg == "--progress",
+            b"--stdin-packs" | b"--no-stdin-packs" if action == Some(b"write") => stdin_packs = arg == "--stdin-packs",
             b"--object-dir" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 dir = ctx.cwd.join(value);
@@ -41,11 +44,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let Some(action) = action else { return Ok(ExitStatus::Usage) };
     let dir = dir.canonicalize().map_err(|e| Error::io("open object directory", &dir, e))?;
-    let preferred =
-        preferred.map(|name| name.strip_suffix(b".idx").or_else(|| name.strip_suffix(b".pack")).unwrap_or(name));
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, preferred, bitmap),
-        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, preferred, bitmap),
+        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, preferred, bitmap, stdin_packs, progress),
+        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, preferred, bitmap, stdin_packs, progress),
     }
 }
 
@@ -55,20 +56,15 @@ fn execute<H: HashKind>(
     action: &[u8],
     preferred: Option<&[u8]>,
     bitmap: bool,
+    stdin_packs: bool,
+    progress: bool,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|root| root == dir) {
         return Err(Error::unsupported("unknown object directory"));
     }
     if action == b"verify" {
-        return match store.verify_multi_pack_index(dir) {
-            Ok(()) => Ok(ExitStatus::Success),
-            Err(e) if matches!(e.reason(), Reason::Unsupported(_)) => Err(e),
-            Err(e) => {
-                eprintln!("error: {e}");
-                Ok(ExitStatus::Negative)
-            }
-        };
+        return verify(&store, dir, progress);
     }
     let mut writer = Writer::prepare(ctx, dir)?;
     if matches!(action, b"expire" | b"repack") {
@@ -78,12 +74,41 @@ fn execute<H: HashKind>(
         if ctx.repo.layout.precious_objects || store.dirs().next() != Some(dir) {
             return Err(Error::unsupported("maintenance of non-local or precious MIDX"));
         }
-        return maintain(ctx, &store, dir, writer, action == b"expire");
+        return maintain(ctx, &store, dir, writer, action == b"expire", progress);
     }
-    let packs = catalogs::<H>(&dir.join("pack"))?;
+    let mut packs = catalogs::<H>(&dir.join("pack"))?;
+    if stdin_packs {
+        select_packs(&mut packs)?;
+    }
+    if progress {
+        eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+    }
+    let preferred = preferred.and_then(|raw| {
+        let name = raw.strip_suffix(b".idx").or_else(|| raw.strip_suffix(b".pack")).unwrap_or(raw);
+        if packs.iter().any(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == name)) {
+            Some(name)
+        } else {
+            eprintln!("warning: unknown preferred pack: '{}'", String::from_utf8_lossy(raw));
+            None
+        }
+    });
     if packs.is_empty() {
         eprintln!("error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
+    }
+    if let Some(name) = preferred
+        && let Some(pack) = packs.iter().find(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == name))
+        && pack.catalog.count() == 0
+    {
+        let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
+        let path = pack.path.strip_prefix(base).unwrap_or(&pack.path);
+        eprintln!("error: cannot select preferred pack {} with no objects", path.display());
+        return Ok(ExitStatus::Code(255));
+    }
+    // Git midx-write.c:1614-1622 distinguishes no packs (error) from
+    // packs with no objects (success without touching the MIDX or bitmap).
+    if packs.iter().all(|p| p.catalog.count() == 0) {
+        return Ok(ExitStatus::Success);
     }
     if bitmap {
         if ctx.repo.config.boolean("pack.writebitmaplookuptable", false)? || ctx.repo.layout.partial_clone.is_some() {
@@ -104,6 +129,65 @@ fn execute<H: HashKind>(
     }
     writer.publish(&packs, preferred)?;
     Ok(ExitStatus::Success)
+}
+
+pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, progress: bool) -> Result<ExitStatus> {
+    let mut count = 0u64;
+    match store.visit_multi_pack_index(dir, |_, _| count += 1) {
+        Ok(packs) => {
+            if progress && !packs.is_empty() {
+                eprintln!("Looking for referenced packfiles: {}, done.", packs.len());
+                eprintln!("Verifying OID order in multi-pack-index: {}, done.", count.saturating_sub(1));
+                eprintln!("Verifying object offsets: {count}, done.");
+            }
+            Ok(ExitStatus::Success)
+        }
+        Err(e) => match e.reason() {
+            Reason::Unsupported(_) => Err(e),
+            Reason::Corrupt(message)
+                if message.starts_with("bad pack-int-id")
+                    || message.starts_with("multi-pack-index signature")
+                    || message.starts_with("multi-pack-index version")
+                    || message.starts_with("multi-pack-index required")
+                    || message.starts_with("multi-pack-index pack names") =>
+            {
+                eprintln!("fatal: {message}");
+                Ok(ExitStatus::Fatal)
+            }
+            Reason::Corrupt(message) => {
+                eprintln!("{message}");
+                Ok(ExitStatus::Failure)
+            }
+            _ => {
+                eprintln!("error: {e}");
+                Ok(ExitStatus::Failure)
+            }
+        },
+    }
+}
+
+fn select_packs<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
+    let mut input = io::stdin().lock();
+    let mut names = HashSet::new();
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let n = input.by_ref().take(4096).read_until(b'\n', &mut line).map_err(|e| Error::io("read", "stdin", e))?;
+        if n == 0 {
+            break;
+        }
+        if n == 4096 {
+            return Err(Error::invalid("pack name too long"));
+        }
+        let raw = line.strip_suffix(b"\n").unwrap_or(&line);
+        if let Some(stem) = raw.strip_suffix(b".idx")
+            && packs.iter().any(|p| p.path.file_stem().is_some_and(|s| s.as_bytes() == stem))
+        {
+            names.insert(stem.to_vec());
+        }
+    }
+    packs.retain(|p| p.path.file_stem().is_some_and(|s| names.contains(s.as_bytes())));
+    Ok(())
 }
 
 pub(super) struct Writer {
@@ -193,6 +277,7 @@ fn maintain<H: HashKind>(
     dir: &Path,
     writer: Writer,
     expire: bool,
+    progress: bool,
 ) -> Result<ExitStatus> {
     let pack_dir = dir.join("pack");
     let mut packs = catalogs::<H>(&pack_dir)?;
@@ -210,6 +295,9 @@ fn maintain<H: HashKind>(
             ids.push(id);
         }
     })?;
+    if progress && expire {
+        eprintln!("Finding and deleting unreferenced packfiles: {}, done.", included.len());
+    }
     let members = included.into_iter().collect::<HashSet<_>>();
     selected.retain(|id| members.contains(id));
     if selected.is_empty() {
@@ -238,6 +326,9 @@ fn maintain<H: HashKind>(
         let installed = repack::install(ctx, store, &ids, &options)?;
         let preferred = format!("pack-{}", installed.checksum);
         packs = catalogs::<H>(&pack_dir)?;
+        if progress {
+            eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+        }
         writer.publish(&packs, Some(preferred.as_bytes()))?;
         drop(installed);
         return Ok(ExitStatus::Success);

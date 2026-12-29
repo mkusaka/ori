@@ -77,6 +77,7 @@ pub(super) struct Prepared<H: HashKind> {
     pub label: Vec<u8>,
     pub ancestor: Vec<u8>,
     pub output: Vec<u8>,
+    pub plain: bool,
     pub text: Vec<u8>,
     objects: Vec<(ObjectKind, Id<H>)>,
 }
@@ -117,7 +118,6 @@ pub(super) fn prepare<H: HashKind>(
         (None, 1) => commit.parents().next(),
         _ => return Err(Error::invalid("merge commit requires -m")),
     };
-    let mut objects = Vec::new();
     let base = if let Some(p) = parent {
         revision::tree(store, p, &mut Vec::new())?
     } else {
@@ -135,24 +135,39 @@ pub(super) fn prepare<H: HashKind>(
         Action::Revert => (commit.tree, base, label, ancestor),
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
-    let mut merged = integrate([base_tree, ours, target], &options, pending)?;
+    let merged = integrate([base_tree, ours, target], &options, pending)?;
     let mut text = message::prepare(machine, id, &commit, parent);
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
     if !merged.plan.clean() {
         message::conflicts(&mut text, &merged.plan);
     }
-    for (kind, new, all) in [
-        (ObjectKind::Blob, &mut merged.plan.blobs, &mut pending.blobs),
-        (ObjectKind::Tree, &mut merged.plan.trees, &mut pending.trees),
-    ] {
-        for (id, bytes) in std::mem::take(new) {
-            if let std::collections::btree_map::Entry::Vacant(entry) = all.entry(id) {
-                entry.insert(bytes);
-                objects.push((kind, id));
+    let mut prepared = Prepared::collect(merged, base, next_label, base_label, output, text, pending);
+    prepared.plain = merge::preflight::inspect(ctx, store, ours, prepared.merged.root, Some(pending))?;
+    Ok(prepared)
+}
+impl<H: HashKind> Prepared<H> {
+    pub(super) fn collect(
+        mut merged: Merged<H>,
+        base: Id<H>,
+        label: Vec<u8>,
+        ancestor: Vec<u8>,
+        output: Vec<u8>,
+        text: Vec<u8>,
+        pending: &mut Plan<H>,
+    ) -> Self {
+        let mut objects = Vec::new();
+        for (kind, new, all) in [
+            (ObjectKind::Blob, &mut merged.plan.blobs, &mut pending.blobs),
+            (ObjectKind::Tree, &mut merged.plan.trees, &mut pending.trees),
+        ] {
+            for (id, bytes) in std::mem::take(new) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = all.entry(id) {
+                    entry.insert(bytes);
+                    objects.push((kind, id));
+                }
             }
         }
+        Self { merged, base, label, ancestor, output, text, objects, plain: false }
     }
-    merge::preflight::target(ctx, store, ours, merged.root, Some(pending))?;
-    Ok(Prepared { merged, base, label: next_label, ancestor: base_label, output, text, objects })
 }

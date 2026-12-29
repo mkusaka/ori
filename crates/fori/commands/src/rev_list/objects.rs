@@ -6,7 +6,17 @@ use fori_history::{Commit, History, Need, Page, Tag};
 use fori_odb::ObjectStore;
 use std::collections::HashSet;
 
+struct Pending<H: HashKind> {
+    item: fori_diff::Item<H>,
+    name: std::ops::Range<usize>,
+    base: usize,
+    depth: usize,
+}
+
 pub(super) struct Objects<H: HashKind> {
+    max_depth: usize,
+    pending: Vec<Pending<H>>,
+    names_buf: Vec<u8>,
     seen: HashSet<Id<H>>,
     pub(super) roots: Vec<Id<H>>,
     tags: Vec<Id<H>>,
@@ -30,6 +40,10 @@ impl<H: HashKind> Objects<H> {
             return Err(Error::invalid("marked counting and '--objects' cannot be used together"));
         }
         let mut result = Self {
+            max_depth: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
+                .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
+            pending: Vec::new(),
+            names_buf: Vec::new(),
             seen: HashSet::new(),
             roots: Vec::new(),
             tags: Vec::new(),
@@ -72,7 +86,7 @@ impl<H: HashKind> Objects<H> {
             let mut page = Page::default();
             while walk.read_page(Need::Bodies, 64, &mut page)? {
                 for (_, raw) in page.bodies() {
-                    result.tree(store, Commit::<H>::parse(raw)?.tree, 0, &mut buf)?;
+                    result.tree(store, Commit::<H>::parse(raw)?.tree, &mut buf)?;
                 }
             }
         }
@@ -91,28 +105,49 @@ impl<H: HashKind> Objects<H> {
             self.bytes.push(b'\n');
         }
     }
-    fn tree(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
+    fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
         if !self.seen.insert(id) {
             return Ok(());
         }
-        if depth >= 128 {
-            return Err(Error::unsupported("tree depth"));
+        if depth > self.max_depth {
+            return Err(Error::invalid("exceeded maximum allowed tree depth"));
         }
         self.record(id);
         if store.read(&id, buf)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
-        let mut child = Vec::new();
+        // Keep siblings on a flat stack. No Rust recursion, and just one
+        // reusable object buffer even when core.maxTreeDepth is very high.
+        let first = self.pending.len();
         let base = self.path.len();
         for row in TreeIter::<H>::new(buf) {
             let e = row?;
             if e.item.mode == 0o160000 {
                 continue;
             }
+            let start = self.names_buf.len();
+            self.names_buf.extend_from_slice(e.name);
+            self.pending.push(Pending { item: e.item, name: start..self.names_buf.len(), base, depth });
+        }
+        if let Some(children) = self.pending.get_mut(first..) {
+            children.reverse();
+        }
+        Ok(())
+    }
+    fn tree(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
+        self.path.clear();
+        self.names_buf.clear();
+        self.descend(store, id, 0, buf)?;
+        while let Some(e) = self.pending.pop() {
+            let base = e.base;
+            self.path.truncate(base);
             if base != 0 {
                 self.path.push(b'/');
             }
-            self.path.extend_from_slice(e.name);
+            self.path.extend_from_slice(self.names_buf.get(e.name.clone()).ok_or_else(|| Error::corrupt("tree name"))?);
+            if self.names_buf.len() == e.name.end {
+                self.names_buf.truncate(e.name.start);
+            }
             if let Some(patterns) = &self.patterns
                 && !patterns.matches(&self.path, None)?
             {
@@ -132,7 +167,8 @@ impl<H: HashKind> Objects<H> {
                 continue;
             }
             if e.item.mode == 0o040000 {
-                self.tree(store, e.item.id, depth.saturating_add(1), &mut child)?;
+                self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
+                continue;
             } else if self.seen.insert(e.item.id) {
                 if !store.contains(&e.item.id)? {
                     return Err(Error::corrupt("missing blob"));
@@ -157,8 +193,9 @@ impl<H: HashKind> Objects<H> {
             }
         }
         for root in std::mem::take(&mut self.roots) {
-            self.tree(store, root, 0, &mut buf)?;
+            let result = self.tree(store, root, &mut buf);
             ctx.out.write_all(&self.bytes).map_err(output_error)?;
+            result?;
             self.bytes.clear();
         }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;

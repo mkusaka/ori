@@ -19,6 +19,7 @@ pub(crate) use checkout::Overlay;
 mod forward;
 mod options;
 pub(crate) mod preflight;
+mod rules;
 pub(crate) use forward::{preflight_pull, pull, run};
 mod messages;
 pub(super) use messages::{display, submodule_advice};
@@ -49,7 +50,9 @@ pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
     if config.boolean("merge.renormalize", false)? {
         return Err(Error::unsupported("merge renormalization"));
     }
-    Ok(Options { style, renames, ..Options::default() })
+    let max_depth = usize::try_from(config.integer("core.maxtreedepth", 2048)?)
+        .map_err(|_| Error::invalid("invalid core.maxTreeDepth"))?;
+    Ok(Options { style, renames, max_depth, ..Options::default() })
 }
 
 struct Source<'a, H: HashKind, F> {
@@ -135,13 +138,15 @@ pub(super) fn integrate<H: HashKind>(
     input: Input<H>,
     options: &Options<'_>,
 ) -> Result<(Merged<H>, Vec<u8>)> {
-    let index = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // Like ort's private attr_index, do not substitute a staged rules
+    // file when the worktree copy has been removed.
+    let index = fori_index::Image::<H>::empty();
     let mut cleaner = ctx
         .repo
         .layout
         .worktree
         .as_ref()
-        .map(|_| fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| objects.read(id, buf).map(|_| ())))
+        .map(|_| fori_work::Cleaner::with_blobs(&ctx.repo, &index, |id, buf| objects.read(id, buf).map(|_| ())))
         .transpose()?;
     let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
     let source = Source {
@@ -149,7 +154,9 @@ pub(super) fn integrate<H: HashKind>(
         pending: None,
         attrs: RefCell::new(|path: &[u8]| {
             let attrs = match (&mut cleaner, &mut bare) {
-                (Some(c), _) => c.attributes(path, false)?,
+                // The merged path can live only in a tree, including a
+                // destination inferred by a directory rename.
+                (Some(c), _) => c.checkout_attributes(path)?,
                 (_, Some(a)) => a.query(path, false),
                 _ => return Err(Error::invalid("missing attribute source")),
             };
@@ -191,7 +198,7 @@ pub(super) fn integrate<H: HashKind>(
     Ok((merged, label))
 }
 
-/// The index and attribute cursor are stable until a replay stops or a
+/// Use an empty attribute index, as in integrate. The cursor lasts until a
 /// hook takes control. Carry rename evidence across adjacent tree triples;
 /// trees_with_cache invalidates it at a conflict or unrelated base.
 #[expect(clippy::type_complexity, reason = "keep the borrowing replay closure unboxed and statically dispatched")]
@@ -199,14 +206,21 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
     repo: &'a fori_repo::Repository,
     objects: &'a ObjectStore<H>,
     index: &'a fori_index::Image<H>,
+    disk: Id<H>,
 ) -> Result<impl FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>> + 'a> {
     let mut cleaner = fori_work::Cleaner::with_blobs(repo, index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut renames = merge::RenameCache::default();
     Ok(move |trees: [Id<H>; 3], options: &Options<'_>, pending: &merge::Plan<H>| {
+        let mut rules = rules::Rules::new(disk, trees[1]);
         let source = Source {
             objects,
             pending: Some(pending),
-            attrs: RefCell::new(|path: &[u8]| select(&cleaner.attributes(path, false)?, &repo.config)),
+            attrs: RefCell::new(|path: &[u8]| {
+                if disk == trees[1] {
+                    return select(&cleaner.checkout_attributes(path)?, &repo.config);
+                }
+                rules.query(repo, objects, pending, path, |name, buf| cleaner.read_raw(name, buf))
+            }),
         };
         merge::trees_with_cache(&source, trees, options, &mut renames)
     })

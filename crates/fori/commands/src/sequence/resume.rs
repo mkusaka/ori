@@ -166,7 +166,7 @@ pub(super) fn run<H: HashKind>(
     let batch = if multiple {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
         let remaining = todo::remaining(ctx, &machine, text)?;
-        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining, &image.index)?)
+        Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining)?)
     } else {
         None
     };

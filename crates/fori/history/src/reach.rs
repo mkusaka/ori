@@ -147,6 +147,21 @@ impl<H: HashKind> History<'_, H> {
             self.get(pos)?;
             return Ok(vec![first]);
         }
+        if let [second] = others {
+            let ancestor = if self.cached_ancestor(*second, first) {
+                Some(*second)
+            } else if self.cached_ancestor(first, *second) {
+                Some(first)
+            } else {
+                None
+            };
+            if let Some(id) = ancestor {
+                // A referenced parent need not actually be present.
+                let pos = self.position(id)?;
+                self.get(pos)?;
+                return Ok(vec![id]);
+            }
+        }
         let mut f = self.paint(first, others, single)?;
         f.candidates.sort_by_key(|&(time, _)| Reverse(time));
         f.candidates

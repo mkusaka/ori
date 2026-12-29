@@ -1,7 +1,56 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
+pub(super) mod parseopt;
 use crate::{Context, ExitStatus, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
+
+// Git environment.c:local_repo_env.
+pub(crate) const LOCAL_ENV: &[u8] = b"GIT_ALTERNATE_OBJECT_DIRECTORIES\nGIT_CONFIG\nGIT_CONFIG_PARAMETERS\nGIT_CONFIG_COUNT\nGIT_OBJECT_DIRECTORY\nGIT_DIR\nGIT_WORK_TREE\nGIT_IMPLICIT_WORK_TREE\nGIT_GRAFT_FILE\nGIT_INDEX_FILE\nGIT_NO_REPLACE_OBJECTS\nGIT_REPLACE_REF_BASE\nGIT_PREFIX\nGIT_SHALLOW_FILE\nGIT_COMMON_DIR\n";
+
+fn git_dir(cwd: &Path, arg: Option<&OsString>) -> Result<std::path::PathBuf> {
+    let path = arg.ok_or_else(|| Error::invalid("--resolve-git-dir requires an argument"))?;
+    fori_repo::Repository::resolve_git_dir(cwd, Path::new(path))?
+        .ok_or_else(|| Error::invalid(format!("not a gitdir '{}'", path.to_string_lossy())))
+}
+
+// Git builtin/rev-parse.c: these arguments precede setup_git_directory().
+pub(super) fn early(
+    cwd: &Path,
+    args: &mut std::slice::Iter<'_, OsString>,
+    out: &mut dyn std::io::Write,
+) -> Result<bool> {
+    if args.as_slice().is_empty() {
+        return Ok(false);
+    }
+    if args.as_slice().first().is_some_and(|a| a == "--sq-quote") {
+        args.next();
+        let mut line = Vec::new();
+        for word in args {
+            line.push(b' ');
+            parseopt::quote(&mut line, word.as_bytes());
+        }
+        line.push(b'\n');
+        out.write_all(&line).map_err(crate::output_error)?;
+        return Ok(true);
+    }
+    while let Some(arg) = args.as_slice().first() {
+        match arg.as_bytes() {
+            b"--local-env-vars" => {
+                args.next();
+                out.write_all(LOCAL_ENV).map_err(crate::output_error)?;
+            }
+            b"--resolve-git-dir" => {
+                args.next();
+                let dir = git_dir(cwd, args.next())?;
+                out.write_all(dir.as_os_str().as_bytes())
+                    .and_then(|()| out.write_all(b"\n"))
+                    .map_err(crate::output_error)?;
+            }
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Names {
@@ -27,6 +76,18 @@ pub(super) fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    // The single object-name query needs neither a pending argument nor
+    // output buffering. Unborn HEAD still needs DWIM and path diagnostics.
+    if matches!(args,[name] if name == "HEAD") || matches!(args,[verify,name] if verify=="--verify" && name=="HEAD") {
+        let head = match ctx.repo.layout.format {
+            Format::Sha1 => revision::head::<Sha1>(&ctx.repo.layout)?.id.map(|id| id.hex()),
+            Format::Sha256 => revision::head::<Sha256>(&ctx.repo.layout)?.id.map(|id| id.hex()),
+        };
+        if let Some(hex) = head {
+            ctx.line(hex.as_bytes())?;
+            return Ok(ExitStatus::Success);
+        }
+    }
     let mut output = Vec::new();
     let mut line = |value: &[u8]| {
         output.extend_from_slice(value);
@@ -91,28 +152,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--git-dir" if absolute == Some(true) => line(layout.git_dir.as_os_str().as_bytes()),
             b"--git-dir" if absolute == Some(false) => line(&relative(&ctx.cwd, &layout.git_dir)),
-            b"--local-env-vars" => {
-                // Git environment.c:local_repo_env.
-                for key in [
-                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-                    "GIT_CONFIG",
-                    "GIT_CONFIG_PARAMETERS",
-                    "GIT_CONFIG_COUNT",
-                    "GIT_OBJECT_DIRECTORY",
-                    "GIT_DIR",
-                    "GIT_WORK_TREE",
-                    "GIT_IMPLICIT_WORK_TREE",
-                    "GIT_GRAFT_FILE",
-                    "GIT_INDEX_FILE",
-                    "GIT_NO_REPLACE_OBJECTS",
-                    "GIT_REPLACE_REF_BASE",
-                    "GIT_PREFIX",
-                    "GIT_SHALLOW_FILE",
-                    "GIT_COMMON_DIR",
-                ] {
-                    line(key.as_bytes());
-                }
-            }
+            b"--local-env-vars" if !end => line(LOCAL_ENV.trim_ascii_end()),
+            b"--resolve-git-dir" if !end => line(git_dir(&ctx.cwd, args.next())?.as_os_str().as_bytes()),
             b"--git-path" => {
                 let path = args.next().ok_or_else(|| Error::invalid("--git-path requires an argument"))?;
                 let target = match path.as_bytes() {

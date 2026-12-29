@@ -50,6 +50,43 @@ def merge_tree(r):
     yield step('merge-tree', '--stdin', '--messages', data=b'main side\nbase -- side main\nmain main\n')
 
 
+def tree_attributes(r):
+    for branch in ('base', 'left', 'right'):
+        if branch != 'base':
+            r.setup('switch', '-qc', branch, 'main')
+        r.write('d/file', (branch + '\n').encode())
+        r.setup('add', '.')
+        r.setup('commit', '-qm', branch)
+    r.setup('switch', '-q', 'main')
+    for path in ('d/.gitattributes', '.gitattributes'):
+        r.write(path, b'file merge=union\n')
+        r.setup('add', path)
+        (r.root / path).unlink()
+        yield step('merge-tree', '--write-tree', '--no-messages', '-z', 'left', 'right')
+        r.setup('reset', '-q', 'HEAD', '--', path)
+    r.setup('rm', '-qr', 'd')
+    yield step('merge-tree', '--write-tree', '--no-messages', '-z', 'left', 'right')
+
+
+def tree_dir_rename(r):
+    r.write('old/a', b'A\n')
+    r.write('old/b', b'B\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'left')
+    r.setup('mv', 'old', 'next')
+    r.write('next/new', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'left')
+    r.setup('switch', '-qc', 'right', 'main')
+    r.write('old/new', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'right')
+    for mode in ('conflict', 'true', 'false'):
+        r.setup('config', 'merge.directoryRenames', mode)
+        yield step('merge-tree', '--write-tree', '-z', '--no-messages', '--merge-base=main', 'left', 'right')
+
+
 def submodule(r):
     for n in range(1, 4):
         oid = r.setup('hash-object', '--stdin', data=str(n).encode()).strip().decode()
@@ -94,6 +131,32 @@ def divergence(r, conflict):
     r.setup('switch', '-q', 'main')
     r.write('file', b'main\n')
     r.setup('commit', '-qam', 'main')
+
+
+def autostash_blocked(divergent):
+    def run(r):
+        r.write('a', b'initial\n')
+        r.write('b', b'initial\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'initial')
+        r.setup('switch', '-qc', 'topic')
+        r.write('a', b'incoming\n')
+        r.write('new', b'remote\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'incoming')
+        r.setup('switch', '-q', 'main')
+        if divergent:
+            r.write('c', b'c\n')
+            r.setup('add', 'c')
+            r.setup('commit', '-qm', 'divergent')
+        r.write('b', b'staged\n')
+        r.setup('add', 'b')
+        r.write('b', b'my edit\n')
+        r.write('new', b'local\n')
+        yield step('merge', '--autostash', '--no-edit', '--no-stat', 'topic')
+        assert (r.root / 'new').read_bytes() == b'local\n'
+        assert (r.root / 'b').read_bytes() == b'my edit\n'
+    return run
 
 
 def autostash(mode):
@@ -268,6 +331,65 @@ def replay_conflict(r):
     yield step('revert', '--quit')
 
 
+def replay_rules(mode):
+    def run(r):
+        attr = 'd/.gitattributes' if mode.startswith('dir') else '.gitattributes'
+        r.write('d/file', b'base\n')
+        if not mode.endswith('add'):
+            r.write(attr, b'file merge=union\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'right')
+        if mode.endswith('add'):
+            r.write(attr, b'file merge=union\n')
+            r.setup('add', attr)
+        elif mode.endswith('drop'):
+            r.setup('rm', '-q', attr)
+        if mode != 'removed':
+            r.setup('commit', '-qm', 'first')
+        r.write('d/file', b'theirs\n')
+        r.setup('commit', '-qam', 'right')
+        r.setup('switch', '-q', 'main')
+        r.write('d/file', b'ours\n')
+        r.setup('commit', '-qam', 'left')
+        if mode == 'removed':
+            (r.root / attr).unlink()
+            yield step('cherry-pick', '--no-edit', 'right')
+        else:
+            yield step('cherry-pick', '--no-edit', 'right~', 'right')
+        assert bool(r.setup('ls-files', '-u')) != mode.endswith('add')
+    return run
+
+
+def deferred(r):
+    r.write('file', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'topic')
+    r.write('file', b'first\n')
+    r.setup('commit', '-qam', 'first')
+    r.write('file', b'next\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('switch', '-q', 'main')
+    yield step('cherry-pick', '-n', 'main..topic')
+    assert r.setup('show', ':file') == b'next\n'
+
+
+def rebase_editor_failure(r):
+    r.setup('commit', '--allow-empty', '-qm', 'one')
+    for editor in ('false', ': >'):
+        r.env['GIT_SEQUENCE_EDITOR'] = editor
+        yield step('rebase', '-i', 'HEAD')
+        assert not (r.root / '.git/rebase-merge').exists()
+
+
+def rebase_dots(r):
+    r.setup('commit', '--allow-empty', '-qm', 'one')
+    r.setup('branch', 'B')
+    for onto in ('B...', '...B', 'B...main'):
+        yield step('rebase', '--merge', '--onto', onto, 'B')
+
+
 def replay_range(r):
     divergence(r, False)
     r.setup('switch', '-q', 'topic')
@@ -402,6 +524,47 @@ def rebase_autostash(conflict):
             yield step('rebase', '--abort')
         assert (r.root / 'file').read_bytes() == b'dirty\n'
     return run
+
+
+def rebase_apply_recover(control):
+    def run(r):
+        divergence(r, True)
+        interrupted(r, 'rebase', '--apply', 'topic')
+        yield step('rebase', control)
+        assert not (r.root / '.git/rebase-apply').exists()
+    return run
+
+
+def rebase_labels(control):
+    def run(r):
+        divergence(r, True)
+        if control == 'start':
+            yield step('rebase', '--rebase-merges', 'topic')
+            r.setup('rebase', '--abort')
+        else:
+            interrupted(r, 'rebase', '--rebase-merges', 'topic')
+            if control == 'continue':
+                r.write('file', b'resolved\n')
+                r.setup('add', 'file')
+            yield step('rebase', '--' + control)
+        assert not r.setup('for-each-ref', 'refs/rewritten')
+    return run
+
+
+def rebase_graph(r):
+    divergence(r, False)
+    r.setup('switch', '-qc', 'side')
+    r.write('side-file', b'side\n')
+    r.setup('add', 'side-file')
+    r.setup('commit', '-qm', 'side work')
+    r.setup('switch', '-q', 'main')
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'more')
+    r.setup('merge', '-q', '--no-edit', 'side')
+    yield step('rebase', '--rebase-merges', 'topic')
+    assert r.setup('rev-parse', 'HEAD^1~') == r.setup('rev-parse', 'HEAD^2~')
+    assert r.setup('rev-parse', 'HEAD^1~2') == r.setup('rev-parse', 'topic')
 
 
 def rebase_message(squash):
@@ -697,8 +860,16 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {**{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean', 'abort', 'quit')},
+cases = {'merge.divblocked': autostash_blocked(True), 'merge.ffblocked': autostash_blocked(False),
+         **{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean', 'abort', 'quit')},
          'sequence.rebase-edit-branch': rebase_edit(False), 'sequence.rebase-edit-detached': rebase_edit(True),
+         **{'sequence.rules-' + mode: replay_rules(mode) for mode in ('removed', 'add', 'drop', 'diradd', 'dirdrop')},
+         'sequence.rebase-editor-failure': rebase_editor_failure,
+         'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
+         'sequence.rebase-apply-quit': rebase_apply_recover('--quit'),
+         'sequence.rebase-dots': rebase_dots, 'sequence.deferred': deferred,
+         **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip')},
+         'sequence.rebase-graph': rebase_graph,
          'sequence.rebase-reword': rebase_message(False), 'sequence.rebase-squash': rebase_message(True),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
@@ -742,4 +913,5 @@ cases = {**{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
          'merge.forward': forward, 'merge-file.text': merge_file, 'merge-tree.conflicts': merge_tree,
+         'merge-tree.attributes': tree_attributes, 'merge-tree.dir-rename': tree_dir_rename,
          'merge-tree.submodule': submodule}

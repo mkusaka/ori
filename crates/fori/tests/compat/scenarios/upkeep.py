@@ -231,6 +231,15 @@ def repack(r):
 
 
 def midx(r):
+    # t5319: a real zero-object pack is distinct from no pack at all.
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+    r.setup('init', '-q', '--bare', '--object-format=' + r.algo, '--ref-format=' + refs, '../empty.git')
+    r.setup('-C', '../empty.git', 'pack-objects', 'objects/pack/pack', data=b'')
+    directory = r.root.parent / 'empty.git/objects/pack'
+    before = set(directory.iterdir())
+    for extra in [(), ('--bitmap',)]:
+        yield step('-C', '../empty.git', 'multi-pack-index', 'write', *extra)
+        assert set(directory.iterdir()) == before
     seed(r)
     yield step('multi-pack-index', 'verify')
     yield step('multi-pack-index', 'write')
@@ -354,9 +363,22 @@ def maintain_graph(r):
 
 def graph_check(r):
     seed(r)
+    yield step('commit-graph')
+    yield step('commit-graph', 'unknown')
+    yield step('commit-graph', 'write', '--stdin-commits', data=b'HEAD\n')
+    yield step('commit-graph', 'write', '--stdin-packs', data=b'doesnotexist\n')
     yield step('commit-graph', 'verify')
     r.setup('commit-graph', 'write', '--reachable', '--changed-paths')
     yield step('commit-graph', 'verify', '--object-dir=.git/objects')
+    graph = r.root / '.git/objects/info/commit-graph'
+    data = graph.read_bytes()
+    graph.unlink()
+    for position in (0, 4, 5, 6, 8, 20, 32):
+        damaged = bytearray(data)
+        damaged[position] = 1 if position == 6 else 0
+        graph.write_bytes(damaged)
+        yield step('commit-graph', 'verify')
+    graph.write_bytes(data)
     yield step('fsck', '--full')
     r.write('a', b'second\n')
     r.setup('commit', '-qam', 'second')

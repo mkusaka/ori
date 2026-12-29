@@ -5,8 +5,10 @@ mod add;
 mod alias;
 mod am;
 mod apply;
+mod archive;
 mod blame;
 mod branch;
+mod bundle;
 mod cat_file;
 mod check_attr;
 mod check_ignore;
@@ -28,12 +30,15 @@ mod effects;
 mod fetch;
 mod fetch_pack;
 mod for_each_ref;
+mod for_each_repo;
 mod format_patch;
 mod fsck;
 mod gc;
+mod get_tar_commit_id;
 mod grep;
 mod hash_object;
 mod help;
+mod hook;
 mod index_pack;
 mod init;
 mod log;
@@ -94,6 +99,7 @@ mod unpack_file;
 mod unpack_objects;
 mod update_index;
 mod update_ref;
+mod update_server_info;
 mod var;
 mod verify_pack;
 mod verify_signature;
@@ -246,13 +252,16 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"rebase", sequence::rebase::run),
     (b"rerere", rerere::run),
     (b"for-each-ref", for_each_ref::run),
+    (b"for-each-repo", for_each_repo::run, RepositoryIfThere(for_each_repo::standalone)),
     (b"gc", gc::run),
+    (b"get-tar-commit-id", get_tar_commit_id::run, RepositoryIfThere(get_tar_commit_id::standalone)),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
     (b"fsck-objects", fsck::run),
     (b"blame", blame::run),
     (b"pickaxe", blame::run),
     (b"branch", branch::run),
+    (b"bundle", bundle::run, RepositoryIfThere(bundle::standalone)),
     (b"pack-refs", refs::pack),
     (b"notes", notes::run),
     (b"reflog", reflog::run),
@@ -266,6 +275,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"stage", add::run),
     (b"am", am::run),
     (b"apply", apply::run),
+    (b"archive", archive::run, RepositoryIfThere(archive::standalone)),
     (b"format-patch", format_patch::run),
     (b"read-tree", read_tree::run),
     (b"reset", reset::run),
@@ -294,6 +304,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"diff-files", diff_tree::files),
     (b"commit", commit::run),
     (b"commit-graph", commit_graph::run),
+    (b"update-server-info", update_server_info::run),
+    (b"hook", hook::run),
     (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
     (b"verify-commit", verify_signature::commit),

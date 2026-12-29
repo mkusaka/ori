@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import os
+import shutil
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
@@ -163,6 +165,102 @@ def check_cruft(repo, tool):
     assert objects(repo) == before - {oid.encode() for oid in ages}
 
 
+def check_retention(repo, tool):
+    seed(repo)
+    # An unpublished commit can be very recent even when a sibling in
+    # the same cruft pack is old. Only explicit -ad discards both.
+    tree = repo.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    packed = set()
+    for label, age in [('old', 1000000000), ('recent', 1900000000)]:
+        oid = repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', label).strip()
+        os.utime(repo.root / '.git/objects' / oid[:2].decode() / oid[2:].decode(), (age, age))
+        packed.add(oid)
+    repo.setup('repack', '--cruft', '-dn')
+    repo.setup('hash-object', '-w', '--stdin', data=b'unpacked')
+    # -ad must not extend the expiration request to an independent loose
+    # copy that already existed before the old pack was retired.
+    duplicate = repo.setup('hash-object', '-w', '--stdin', data=b'duplicate').strip()
+    repo.setup('pack-objects', '.git/objects/pack/pack', data=duplicate + b'\n')
+    before = objects(repo)
+    saved = repo.base / 'saved'
+    shutil.copytree(repo.root, saved)
+    for args in [('-ad',), ('-Ad',), ('-a',), ('--cruft', '-d'), ('-ad', '--keep-unreachable')]:
+        expected = before - packed if args == ('-ad',) else before
+        for binary in (repo.git, tool):
+            shutil.rmtree(repo.root)
+            shutil.copytree(saved, repo.root)
+            candidate(repo, binary, 'repack', *args)
+            repo.setup('fsck', '--full')
+            actual = objects(repo)
+            assert actual == expected, (binary, args, expected - actual, actual - expected)
+            assert not list((repo.root / '.git/objects/pack').glob('*.keep'))
+
+
+def check_cruft_expiry(repo, tool):
+    seed(repo)
+    old = 1000000000
+    def orphan(body):
+        value = repo.setup('hash-object', '-w', '--stdin', data=body).strip()
+        os.utime(repo.root / '.git/objects' / value[:2].decode() / value[2:].decode(), (old, old))
+        return value
+    expired = orphan(b'packed and expired')
+    required = orphan(b'packed but still needed')
+    repo.setup('repack', '--cruft', '-dn')
+    loose = orphan(b'not part of repack')
+    repo.setup('mktree', data=b'100644 blob ' + required + b'\tneeded\n')
+    before = objects(repo)
+    candidate(repo, tool, 'repack', '--cruft', '--cruft-expiration=2.weeks.ago', '-dn')
+    assert objects(repo) == before - {expired}
+    assert (repo.root / '.git/objects' / loose[:2].decode() / loose[2:].decode()).exists()
+    repo.setup('fsck', '--full')
+
+
+def check_source_pin(repo, tool):
+    seed(repo)
+    repo.write('a', b'19\n')
+    repo.setup('add', 'a')
+    tree = repo.setup('write-tree').strip().decode()
+    repo.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'unpublished index commit')
+    repo.setup('gc', '--no-detach')
+    before = objects(repo)
+    directory = repo.root / '.git/objects/pack'
+    ages, = directory.glob('*.mtimes')
+    # Block the foreground auto-GC notice, after claiming the source
+    # packs but before writing replacements. No timing-dependent sleep.
+    read, write = os.pipe()
+    try:
+        os.set_blocking(write, False)
+        try:
+            while True:
+                os.write(write, b'x' * 4096)
+        except BlockingIOError:
+            pass
+        os.set_blocking(write, True)
+        cmd = [tool, '-c', 'gc.auto=1', '-c', 'gc.autoPackLimit=1', 'gc', '--auto', '--no-detach']
+        with subprocess.Popen(cmd, cwd=repo.root, env=repo.env, stderr=write) as child:
+            try:
+                end = monotonic() + 15
+                while not ages.with_suffix('.keep').exists():
+                    assert child.poll() is None and monotonic() < end, 'missing source pin'
+                    sleep(.01)
+                repo.setup('repack', '-adn')
+                assert objects(repo) == before
+            finally:
+                os.read(read, 4096)
+                try:
+                    child.wait(timeout=30)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    raise
+            assert child.returncode == 0, child.returncode
+    finally:
+        os.close(write)
+        os.close(read)
+    assert not list(directory.glob('*.keep'))
+    assert objects(repo) == before
+    repo.setup('fsck', '--full')
+
+
 def check_packs(repo, tool, case):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -194,14 +292,20 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'strategy':
+            if case == 'retention':
+                check_retention(repo, args.fori.resolve())
+            elif case == 'cruft-expiry':
+                check_cruft_expiry(repo, args.fori.resolve())
+            elif case == 'source-pin':
+                check_source_pin(repo, args.fori.resolve())
+            elif case == 'strategy':
                 check_strategy(repo, args.fori.resolve())
             elif case == 'loose':
                 check_loose(repo, args.fori.resolve())

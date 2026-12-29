@@ -9,6 +9,7 @@ use std::io::{self, BufRead, Write};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Mode {
+    Menu,
     Patch,
     Edit,
 }

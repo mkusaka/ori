@@ -39,6 +39,7 @@ pub struct Attributes {
     info: Layer,
     values: Vec<Option<usize>>,
     pending: Vec<usize>,
+    negative_patterns: usize,
 }
 pub(crate) fn valid(name: &[u8]) -> bool {
     !name.is_empty()
@@ -47,13 +48,13 @@ pub(crate) fn valid(name: &[u8]) -> bool {
 }
 fn fields(mut text: &[u8]) -> Option<(Cow<'_, [u8]>, &[u8])> {
     text = text.trim_ascii_start();
-    if text.is_empty() || text.starts_with(b"#") || text.starts_with(b"!") {
+    if text.is_empty() || text.starts_with(b"#") {
         return None;
     }
     if text.starts_with(b"\"") {
         return quoted(text).map(|(s, r)| (Cow::Owned(s), r));
     }
-    let i = text.iter().position(u8::is_ascii_whitespace)?;
+    let i = text.iter().position(u8::is_ascii_whitespace).unwrap_or(text.len());
     let (pattern, rest) = text.split_at(i);
     Some((Cow::Borrowed(pattern), rest))
 }
@@ -158,7 +159,11 @@ impl Attributes {
             else {
                 continue;
             };
-            if let Some(name) = pattern.strip_prefix(b"[attr]") {
+            // The leading bang is significant after unquoting. A backslash
+            // before it stays in the pattern until wildcard compilation.
+            if pattern.starts_with(b"!") {
+                self.negative_patterns = self.negative_patterns.saturating_add(1);
+            } else if let Some(name) = pattern.strip_prefix(b"[attr]") {
                 if base.is_empty() && valid(name) {
                     layer.macros.insert(self.id(name), assignments);
                 }
@@ -224,6 +229,11 @@ impl Attributes {
 }
 pub struct Resolved<'a>(&'a Attributes);
 impl<'a> Resolved<'a> {
+    /// Cumulative count so a driver can warn once per ignored declaration,
+    /// not once per path matching the same attribute snapshot.
+    pub fn negative_patterns(&self) -> usize {
+        self.0.negative_patterns
+    }
     fn at(&self, id: usize) -> Attribute<'a> {
         let Some(index) = self.0.values[id] else { return Attribute::Unspecified };
         let a = &self.0.assignments[index];
