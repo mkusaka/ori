@@ -1,3 +1,4 @@
+mod private;
 #[cfg(test)]
 mod tests;
 mod tiny;
@@ -6,6 +7,7 @@ use fori_core::{
     Error, FileMode, FsyncMethod, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, fsync_with,
     hash_object,
 };
+use private::{Access, Directory, Staged};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, linkat, open, openat, utimensat};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
@@ -112,8 +114,8 @@ enum PackUse<H: HashKind> {
 /// Writes in a private namespace until all clean filters have succeeded.
 pub struct Transaction<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
-    dir: Option<PathBuf>,
-    pending: std::collections::BTreeMap<Id<H>, PathBuf>,
+    dir: Option<std::sync::Arc<Directory>>,
+    pending: std::collections::BTreeMap<Id<H>, Staged>,
     catalog: Option<std::sync::Arc<super::pack::Snapshot<H>>>,
     touched: Vec<PackUse<H>>,
     reused_loose: Vec<Id<H>>,
@@ -122,19 +124,12 @@ pub struct Transaction<'a, H: HashKind> {
 }
 impl<H: HashKind> Drop for Transaction<'_, H> {
     fn drop(&mut self) {
-        for path in self.pending.values() {
-            let _ = fs::remove_file(path);
+        for (id, source) in &self.pending {
+            private::warn(&source.path, source.remove(id), io::stderr());
         }
         if let Some(dir) = &self.dir {
-            remove_private_dir(dir, io::stderr());
+            private::warn(&dir.path, dir.check().and_then(|()| fs::remove_dir(&dir.path)), io::stderr());
         }
-    }
-}
-fn remove_private_dir(dir: &Path, mut warnings: impl Write) {
-    if let Err(e) = fs::remove_dir(dir)
-        && e.kind() != io::ErrorKind::NotFound
-    {
-        let _ = writeln!(warnings, "warning: unable to remove '{}': {e}", dir.display());
     }
 }
 
@@ -152,7 +147,7 @@ impl<H: HashKind> Transaction<'_, H> {
                 ));
                 match fs::DirBuilder::new().mode(0o700).create(&dir) {
                     Ok(()) => {
-                        self.dir = Some(dir);
+                        self.dir = Some(Directory::pin(dir)?);
                         break;
                     }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -160,7 +155,7 @@ impl<H: HashKind> Transaction<'_, H> {
                 }
             }
         }
-        self.dir.as_deref().ok_or_else(|| {
+        self.dir.as_ref().map(|d| d.path.as_path()).ok_or_else(|| {
             Error::io("create temporary object directory", &self.store.root, io::ErrorKind::AlreadyExists.into())
         })
     }
@@ -273,7 +268,7 @@ impl<H: HashKind> Transaction<'_, H> {
     fn compressed(&mut self, kind: ObjectKind, data: &[u8]) -> Result<TempFile> {
         self.private_dir()?;
         let dir = self.dir.as_deref().ok_or_else(|| Error::invalid("missing object directory"))?;
-        self.store.compress_temp(dir, &mut self.compressor, kind, data)
+        self.store.compress_temp(&dir.path, &mut self.compressor, kind, data)
     }
 }
 impl<H: HashKind> ObjectStore<H> {
@@ -311,14 +306,17 @@ impl<H: HashKind> ObjectStore<H> {
     }
 }
 impl<H: HashKind> Transaction<'_, H> {
-    fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Path> {
-        // The private name is already unique. Only the final fanout link needs the ID.
+    fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Staged> {
+        let dir = self.dir.as_ref().ok_or_else(|| Error::invalid("missing object directory"))?;
         Ok(match self.pending.entry(id) {
-            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(temp.into_closed_path()?),
+            std::collections::btree_map::Entry::Vacant(slot) => slot.insert(Staged::close(dir, temp)?),
             std::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         })
     }
     pub fn commit(self) -> Result<()> {
+        if let Some(dir) = &self.dir {
+            dir.check().map_err(|e| Error::io("check temporary object directory", &dir.path, e))?;
+        }
         // Revalidate the packs relied on by this transaction before publishing any names.
         if let Some(snapshot) = &self.catalog {
             for (index, touched) in snapshot.iter().zip(&self.touched) {
@@ -411,13 +409,13 @@ impl<H: HashKind> ObjectStore<H> {
         }
         Ok(self.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
-    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path, freshen: bool) -> Result<bool> {
+    fn publish_pending(&self, id: &Id<H>, source: &Staged, dest: &Path, freshen: bool) -> Result<bool> {
         self.publish_in(id, source, dest, freshen, None)
     }
     fn publish_in(
         &self,
         id: &Id<H>,
-        source: &Path,
+        source: &Staged,
         dest: &Path,
         freshen: bool,
         cached: Option<&mut Option<(fs::File, u64, u64)>>,
@@ -445,7 +443,8 @@ impl<H: HashKind> ObjectStore<H> {
                 &fresh
             };
             fori_core::check_interrupt();
-            match linkat(CWD, source, parent, leaf, AtFlags::empty()) {
+            source.check(id, Access::Publish)?;
+            match linkat(&source.dir.file, source.name()?, parent, leaf, AtFlags::empty()) {
                 Ok(()) => Ok(true),
                 Err(rustix::io::Errno::EXIST) => {
                     let file = loose_file(parent, leaf)?;
@@ -465,11 +464,10 @@ impl<H: HashKind> ObjectStore<H> {
             let Err(err) = &result else { break };
             if !(err.kind() == io::ErrorKind::NotFound
                 || cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput)
-                || !source.symlink_metadata().is_ok_and(|m| m.is_file())
             {
                 break;
             }
-            super::loose::read(source, id, Some(&mut io::sink()))?;
+            source.check(id, Access::Retry).map_err(|e| Error::io("verify temporary object", &source.path, e))?;
             self.destination(id)?;
             result = publish(None);
         }

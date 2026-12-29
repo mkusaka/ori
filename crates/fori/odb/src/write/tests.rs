@@ -41,11 +41,91 @@ fn private_directory_cleanup_warns_only_for_a_leftover() -> Result<()> {
     let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let path = file.path().to_owned();
     let mut warnings = Vec::new();
-    remove_private_dir(&path, &mut warnings);
+    private::warn(&path, fs::remove_dir(&path), &mut warnings);
     assert!(warnings.starts_with(b"warning: unable to remove '"));
     drop(file);
-    remove_private_dir(&path, &mut warnings);
+    private::warn(&path, fs::remove_dir(&path), &mut warnings);
     assert_eq!(String::from_utf8_lossy(&warnings).lines().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn staged_replacement_is_not_published_or_removed() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    for replace_dir in [false, true] {
+        let mut batch = store.transaction();
+        let id = batch.write(ObjectKind::Blob, b"ours")?;
+        let dir = batch.private_dir()?.to_owned();
+        let source = fs::read_dir(&dir)?.next().ok_or("empty staging directory")??.path();
+        let peer = vec![b'x'; source.metadata()?.len() as usize];
+        let saved = root.join("saved");
+        if replace_dir {
+            fs::rename(&dir, &saved)?;
+            fs::create_dir(&dir)?;
+        } else {
+            fs::rename(&source, &saved)?;
+        }
+        fs::write(&source, &peer)?;
+        let inode = source.metadata()?.ino();
+        let result = batch.commit();
+        assert!(!loose_path(&root, &id).exists(), "published a peer file");
+        assert!(result.is_err());
+        assert_eq!(source.metadata()?.ino(), inode);
+        assert_eq!(fs::read(&source)?, peer);
+        fs::remove_dir_all(dir)?;
+        if replace_dir {
+            fs::remove_dir_all(saved)?;
+        } else {
+            fs::remove_file(saved)?;
+        }
+    }
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn staged_edit_requires_valid_object_bytes() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let mut batch = store.transaction();
+    let id = batch.write(ObjectKind::Blob, b"first")?;
+    let path = batch.pending.get(&id).ok_or("not staged")?.path.clone();
+    let peer = vec![0; path.metadata()?.len() as usize];
+    fs::set_permissions(&path, Permissions::from_mode(0o600))?;
+    fs::write(&path, &peer)?;
+    fs::File::open(&path)?.set_modified(std::time::UNIX_EPOCH)?;
+    assert!(batch.commit().is_err());
+    assert!(!loose_path(&root, &id).exists());
+    assert_eq!(fs::read(&path)?, peer);
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn abort_keeps_a_replacement_directory() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let mut batch = store.transaction();
+    let id = batch.write(ObjectKind::Blob, b"aborted")?;
+    let path = batch.private_dir()?.to_owned();
+    let moved = root.join("moved");
+    fs::rename(&path, &moved)?;
+    fs::create_dir(&path)?;
+    let peer = path.metadata()?.ino();
+    drop(batch);
+    assert_eq!(path.metadata()?.ino(), peer);
+    assert!(!loose_path(&root, &id).exists());
+    // The pinned directory, not the replacement, held the private file.
+    fs::remove_dir(moved)?;
+    fs::remove_dir(path)?;
+    fs::remove_dir(root)?;
     Ok(())
 }
 
@@ -103,11 +183,15 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     assert_eq!(data, bytes);
     fs::remove_file(&dest)?;
     fs::remove_dir(dir)?;
-    fs::remove_file(source)?;
-    fs::write(source, b"damaged")?;
+    let staged = source.path.clone();
+    fs::remove_file(&staged)?;
+    fs::write(&staged, b"damaged")?;
     assert!(store.publish_pending(&id, source, &dest, true).is_err());
     assert!(!dir.exists());
     drop(batch);
+    assert_eq!(fs::read(&staged)?, b"damaged");
+    fs::remove_file(&staged)?;
+    fs::remove_dir(staged.parent().ok_or("missing staging directory")?)?;
     fs::remove_dir(root)?;
     Ok(())
 }

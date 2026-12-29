@@ -1102,6 +1102,40 @@ def sidecar(r):
         r.git('rev-list --test-bitmap HEAD')
 
 
+@case('staging-before-link')
+@case('staging-after-link')
+def staging_directory(r):
+    (r.root / 'one').write_bytes(b'staged data\n')
+    oid = r.git('hash-object one').decode()
+    objects = r.dot / 'objects'
+    peer = {}
+
+    def replace():
+        if r.exe == GIT:
+            # Git has already published its blob when the index rename stops.
+            directory = objects / 'tmp_objdir-peer'
+            name = 'pending'
+        else:
+            directory, = objects.glob('tmp_objdir-fori-*')
+            staged, = directory.iterdir()
+            name = staged.name
+            directory.rename(r.base / 'moved')
+        directory.mkdir()
+        path = directory / name
+        path.write_bytes(b'peer data')
+        peer[path] = path.stat().st_ino
+
+    phase = 'link' if r.name == 'staging-before-link' else 'after-link'
+    point = 'rename /index' if r.exe == GIT else phase + ' ' + oid[2:]
+    r.overlap('add one', point, 'branch peer', pause_candidate=True, receipt=replace)
+    check(r.oid(':one') == oid and r.git('cat-file blob :one') == b'staged data', 'wrong staged object')
+    check(r.oid('peer') == r.b, 'lost peer branch')
+    (path, inode), = peer.items()
+    check(path.stat().st_ino == inode and path.read_bytes() == b'peer data', 'lost peer file')
+    if r.exe != GIT:
+        check(not list((r.base / 'moved').iterdir()), 'private link left in moved directory')
+
+
 @case('restore-linked-blob')
 @case('restore-linked-commit')
 def restore_link(r):
