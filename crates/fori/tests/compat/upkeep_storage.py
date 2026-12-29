@@ -1041,6 +1041,99 @@ def check_boundary(repo, tool, case):
     git(*prefix, 'cat-file', '-e', oid)
 
 
+def check_index_promisor(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    git('config', 'remote.origin.promisor', 'true')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    tree = git('hash-object', '--stdin', data=b'missing tree').strip()
+    parent = git('hash-object', '--stdin', data=b'missing parent').strip()
+    author = b'A <a@example.org> 1700000000 +0000\n'
+    body = (b'tree ' + tree + b'\nparent ' + parent + b'\nauthor ' + author +
+            b'committer ' + author + b'\npartial\n')
+    commit = git('hash-object', '-t', 'commit', '-w', '--stdin', data=body)
+    data = git('pack-objects', '--stdout', data=commit)
+    digest = data[-len(parent)//2:].hex()
+    marker = directory / f'pack-{digest}.promisor'
+    keep = marker.with_suffix('.keep')
+    args = ['index-pack', '--stdin', '--promisor=first', '--keep=pin']
+    code, out, err = repo.call(tool, args, data)
+    assert (code, out) == (0, b'keep\t' + digest.encode() + b'\n'), (code, out, err)
+    assert marker.read_bytes() == b'first\n' and keep.read_bytes() == b'pin\n'
+    git('prune-packed')
+    code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor=second', '--keep'], data)
+    assert (code, out) == (0, b'pack\t' + digest.encode() + b'\n'), (code, out, err)
+    assert marker.read_bytes() == b'first\n' and keep.read_bytes() == b'pin\n'
+    assert objects(repo) == {commit.strip()}
+    assert git('cat-file', 'commit', commit.strip().decode()) == body
+    git('fsck', '--full', '--strict')
+
+
+def check_index_local_links(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    git('config', 'remote.origin.promisor', 'true')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    blob = git('hash-object', '-w', '--stdin', data=b'local').strip()
+    subtree = git('mktree', data=b'100644 blob ' + blob + b'\tchild\n').strip()
+    direct = git('hash-object', '-w', '--stdin', data=b'direct').strip()
+    tree = git('mktree', data=b'040000 tree ' + subtree + b'\td\n100644 blob ' + direct + b'\tf\n').strip()
+    parent = git('commit-tree', subtree.decode(), '-m', 'parent').strip()
+    tip = git('commit-tree', tree.decode(), '-p', parent.decode(), '-m', 'tip').strip()
+    data = git('pack-objects', '--stdout', data=tip + b'\n' + tree + b'\n')
+    before = objects(repo)
+    for _ in range(2):
+        code, out, err = repo.call(tool, ['index-pack', '--promisor', '--stdin'], data)
+        assert (code, out) == (0, b'pack\t' + data[-len(tip)//2:].hex().encode() + b'\n'), (code, out, err)
+        members = []
+        for idx in directory.glob('*.idx'):
+            assert idx.with_suffix('.promisor').read_bytes() == b''
+            git('verify-pack', str(idx))
+            members.append({line.split()[1] for line in git('show-index', data=idx.read_bytes()).splitlines()})
+        assert len(members) == 2 and {tip, tree} in members and {parent, subtree, blob} in members, members
+        assert not list(directory.glob('*.keep')) and objects(repo) == before
+    git('fsck', '--full', '--strict')
+
+
+def check_index_promisor_tag(repo, tool):
+    git = repo.setup
+    git('config', 'remote.origin.promisor', 'true')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    blob = git('hash-object', '-w', '--stdin', data=b'tag target').strip()
+    git('tag', '-a', 'tip', '-m', 'tag', blob.decode())
+    tag = git('rev-parse', 'refs/tags/tip').strip()
+    data = git('pack-objects', '--stdout', data=tag + b'\n')
+    assert data[:12] == b'PACK' + (2).to_bytes(4, 'big') + (1).to_bytes(4, 'big')
+    args = ['index-pack', '--stdin', '--fix-thin', '--keep=transfer', '--promisor=', '--pack_header=2,1']
+    code, out, err = repo.call(tool, args, data[12:])
+    digest = data[-len(tag)//2:].hex()
+    assert (code, out) == (0, b'keep\t' + digest.encode() + b'\n'), (code, out, err)
+    directory = repo.root / '.git/objects/pack'
+    keep, = directory.glob('*.keep')
+    assert keep.name == f'pack-{digest}.keep' and keep.read_bytes() == b'transfer\n'
+    groups = []
+    for idx in directory.glob('*.idx'):
+        assert idx.with_suffix('.promisor').read_bytes() == b''
+        groups.append([row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()])
+    assert sorted(groups) == sorted([[tag], [blob]])
+    git('prune-packed')
+    assert git('cat-file', 'blob', 'tip') == b'tag target'
+    git('fsck', '--full', '--strict')
+
+
+def check_index_promisor_errors(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    blob = git('hash-object', '-w', '--stdin', data=b'local')
+    data = git('pack-objects', '--stdout', data=blob)
+    args = ['index-pack', '--promisor', '--stdin']
+    for extra, pack in [(['named.pack'], data), ([], data[:-1]), ([], data[:-1] + bytes([data[-1] ^ 1]))]:
+        code, out, err = repo.call(tool, args + extra, pack)
+        assert code == 128 and not out, (code, out, err)
+        assert not (repo.root / 'named.pack').exists() and not list(directory.glob('pack-*'))
+    git('fsck', '--full', '--strict')
+
+
 def check_promisor_overlap(repo, tool):
     git = repo.setup
     root = repo.root / '.git/objects'
@@ -3838,6 +3931,10 @@ def main():
                   'pack-window',
                   'midx-retune',
                   'stale-pack-bitmap',
+                  'index-promisor',
+                  'index-local-links',
+                  'index-promisor-tag',
+                  'index-promisor-errors',
                   'geometric-promisor-overlap',
                   'gc-promisor-members',
                   'gc-promisor-compact',
@@ -3932,6 +4029,14 @@ def main():
                 check_schedules(repo, args.fori.resolve())
             elif case == 'auto-temp':
                 check_auto_temp(repo, args.fori.resolve())
+            elif case == 'index-promisor':
+                check_index_promisor(repo, args.fori.resolve())
+            elif case == 'index-local-links':
+                check_index_local_links(repo, args.fori.resolve())
+            elif case == 'index-promisor-tag':
+                check_index_promisor_tag(repo, args.fori.resolve())
+            elif case == 'index-promisor-errors':
+                check_index_promisor_errors(repo, args.fori.resolve())
             elif case == 'geometric-promisor-overlap':
                 check_promisor_overlap(repo, args.fori.resolve())
             elif case == 'gc-promisor-members':

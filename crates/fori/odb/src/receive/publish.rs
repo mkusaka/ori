@@ -356,10 +356,10 @@ pub(crate) fn install_index_files<H: HashKind>(
     let mut adopted = None;
     if installing {
         let (file, path) = files.next().ok_or_else(invalid)?;
-        // Synchronize the gap between the pack link and the keep link
+        // Synchronize the gap between the pack link and its marker links
         // with another receiver of the same pack. Lock the private inode
         // before anyone can open it by its final name.
-        if pending_keep.is_some() {
+        if pending_keep.is_some() || opts.promisor.is_some() {
             let fd = file.file().try_clone().map_err(io_error)?;
             coordinate(fd.lock())?;
             publishing = Some(fd);
@@ -409,10 +409,10 @@ pub(crate) fn install_index_files<H: HashKind>(
         // Another fetch can adopt this promise as soon as the link is visible.
         // Preserve an existing marker even when the requested tips differ.
         let created = try_link(&file, &path)?;
-        if marked_repack {
-            if !created || !guard.as_ref().is_some_and(KeepGuard::current) {
-                return Err(Error::invalid("promisor protection changed during publication"));
-            }
+        if marked_repack && (!created || !guard.as_ref().is_some_and(KeepGuard::current)) {
+            return Err(Error::invalid("promisor protection changed during publication"));
+        }
+        if created {
             // Removing the private link changes ctime. Stamp the pinned inode afterwards.
             let pinned = file.file().try_clone().map_err(io_error)?;
             file.discard()?;
@@ -421,12 +421,21 @@ pub(crate) fn install_index_files<H: HashKind>(
             promisor = Some(stamp);
         }
     }
+    if opts.promisor.is_some() && promisor.is_none() {
+        let meta = fs::symlink_metadata(pack.with_extension("promisor")).map_err(io_error)?;
+        if !meta.is_file() {
+            return Err(Error::invalid("invalid adopted promisor marker"));
+        }
+        promisor = Some(meta.into());
+    }
     // An adopting receiver must not expose the index before the promise.
     drop(publishing);
-    let result = ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail: Vec::new(), promisor };
     for (file, path) in files {
-        if marked_repack && !result.protected_promisor(&pack) {
-            return Err(Error::invalid("promisor protection changed before indexing"));
+        if let Some(stamp) = &promisor {
+            check_adopted(&pack.with_extension("promisor"), stamp)?;
+            if marked_repack && !guard.as_ref().is_some_and(KeepGuard::current) {
+                return Err(Error::invalid("promisor protection changed before indexing"));
+            }
         }
         if opts.adopt_identical
             && let Some(stamp) = &adopted
@@ -439,7 +448,11 @@ pub(crate) fn install_index_files<H: HashKind>(
             link(file, &path)?;
         }
     }
-    Ok(result)
+    // Only an exclusive replacement may certify protection for retirement.
+    if !marked_repack {
+        promisor = None;
+    }
+    Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail: Vec::new(), promisor })
 }
 
 #[cfg(test)]

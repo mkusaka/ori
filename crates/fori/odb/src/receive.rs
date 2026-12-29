@@ -62,7 +62,8 @@ pub struct ReceiveOptions {
     /// Only a user's persistent --keep may mark an existing pack. An
     /// internal pin could make a concurrent repack skip its replacement.
     pub explicit_keep: bool,
-    /// Raw marker contents for a blob:none transfer. No other link may be missing.
+    /// Raw marker contents. Only blobs may be absent unless the caller's
+    /// connectivity policy explicitly accepts further missing links.
     pub promisor: Option<Vec<u8>>,
     pub output: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
