@@ -166,7 +166,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     let mut promisor = None;
     for name in transfer::config::ordered_names(config) {
         let remote_name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 remote name"))?;
-        if config.boolean(&format!("remote.{remote_name}.promisor"), false)?
+        if transfer::promisor::configured(config, remote_name)?
             && promisor.replace(name).is_some_and(|prev| prev != name)
         {
             return Err(Error::unsupported("multiple promisor remotes"));

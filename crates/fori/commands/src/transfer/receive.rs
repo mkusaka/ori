@@ -229,7 +229,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    let haves = Haves { local: seeds, alternates: Vec::new(), restricted: None, include: Default::default() };
+    let haves = Haves { seeds, restricted: None, include: Default::default() };
     match receive(options, session, depth, refs, store, (tips.collect(), &mut []), haves)? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
@@ -290,24 +290,13 @@ pub(crate) fn try_fetch<H: HashKind>(
     }
     wanted.sort_unstable_by_key(|row| row.source);
     let tips = wanted.into_iter().map(|row| row.new).collect();
-    let mut alternates = Vec::new();
-    if restricted.is_none()
-        && !options.refetch
-        && options.algorithm != Algorithm::Noop
-        && store.dirs().nth(1).is_some()
-        && options.config.raw("core.alternaterefscommand").is_none()
-        && !options.config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b)))
-    {
-        crate::rev_list::alternate_refs(options.ctx, store, &mut alternates)?;
-    }
-    let haves = Haves { local: Vec::new(), alternates, restricted, include: include.into_iter().collect() };
+    let haves = Haves { seeds: Vec::new(), restricted, include: include.into_iter().collect() };
     receive(options, session, depth, refs, store, (tips, rows), haves)
 }
 
-// Only local tips may bound connectivity. The other sets govern wire offers.
 struct Haves<H: HashKind> {
-    local: Vec<Id<H>>,
-    alternates: Vec<Id<H>>,
+    // Only verified first-pack seeds can also bound the tag backfill walk.
+    seeds: Vec<Id<H>>,
     restricted: Option<Vec<Id<H>>>,
     include: std::collections::BTreeSet<Id<H>>,
 }
@@ -319,7 +308,7 @@ fn receive<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
-    Haves { local: mut haves, mut alternates, mut restricted, include }: Haves<H>,
+    Haves { seeds, restricted, include }: Haves<H>,
 ) -> Result<Receipt<H>> {
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -345,25 +334,20 @@ fn receive<H: HashKind>(
     if hide {
         excluded.push(options.ctx, b"--exclude-hidden=fetch")?;
     }
-    if options.refetch || options.algorithm == Algorithm::Noop {
-        restricted = None;
-        haves.clear();
-    } else {
+    // Never use a wire offer (including a peeled tag or alternate) as proof of closure.
+    let negotiate = !options.refetch && options.algorithm != Algorithm::Noop;
+    let mut haves = Vec::new();
+    // connected.c omits --all on depth requests. An existing ref can point
+    // into the very history whose completeness we must establish.
+    if negotiate && depth.is_none() {
+        haves.extend_from_slice(&seeds);
         if matches!(options.source, Source::Fetch | Source::UpdateShallow) {
             // A detached HEAD need not be reachable from a branch.
             haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
         }
-        let mut visible = hide.then(|| haves.iter().copied().collect::<std::collections::HashSet<_>>());
         for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
             ranges::ref_pages(refs, prefix, |page| {
-                for row in page.rows().filter(|row| row.symbolic.is_none()) {
-                    haves.push(row.id);
-                    if let Some(ids) = &mut visible
-                        && !excluded.excludes(row.name)
-                    {
-                        ids.insert(row.id);
-                    }
-                }
+                haves.extend(page.rows().filter(|r| r.symbolic.is_none() && !excluded.excludes(r.name)).map(|r| r.id));
                 Ok(())
             })?;
         }
@@ -375,11 +359,6 @@ fn receive<H: HashKind>(
         store.probe(&haves, &mut stored)?;
         let mut stored = stored.into_iter();
         haves.retain(|_| stored.next() == Some(true));
-        if let Some(ids) = visible {
-            // Hidden refs can be offered to the server, but cannot prove connectivity.
-            restricted.get_or_insert_with(|| haves.clone());
-            haves.retain(|id| ids.contains(id));
-        }
     }
     // A partial repository's own refs are not proof of a complete subtree.
     let stops = if options.existing_promises { &[][..] } else { &haves[..] };
@@ -389,7 +368,7 @@ fn receive<H: HashKind>(
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
         if ordinary || updating {
-            // Tags and custom refs can bound a local walk without being negotiation haves.
+            // A visible tag or custom ref may already name the exact wanted object.
             let mut local = std::collections::HashSet::new();
             if check_objects
                 && !options.existing_promises
@@ -499,16 +478,16 @@ fn receive<H: HashKind>(
     // With an explicit depth the RPC returns the relevant boundary. The
     // server's own shallow roots may be far outside the requested history.
     let explicit_http_depth = session.http_legacy() && depth.is_some();
-    // Restrict wire offers only. A user-supplied tip must never stop the closure walk.
+    // Defer peeling and alternate enumeration until there is something to transfer.
+    let mut offers =
+        if negotiate { negotiate::offers(options.ctx, store, refs, restricted, seeds)? } else { Vec::new() };
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     let direct =
         filtered || depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth();
     if !include.is_empty() && (unfiltered || direct) {
-        let offers = restricted.get_or_insert_with(|| haves.clone());
         offers.retain(|id| !include.contains(id));
         offers.extend(&include);
     }
-    let offers = restricted.as_mut().unwrap_or(&mut haves);
     let date_order = session.http_legacy() && offers.len() >= 16;
     if date_order {
         // The first stateless batch should propose recent commits, not a
@@ -532,12 +511,12 @@ fn receive<H: HashKind>(
         for id in std::mem::take(&mut session.shallow) {
             boundary.change(id, true).map_err(transport_error)?;
         }
-        session.fetch(&wants, offers).map_err(transport_error)?
+        session.fetch(&wants, &offers).map_err(transport_error)?
     } else if direct {
         let original = std::mem::take(&mut boundary.original);
         let direct_v2 = session.supports_rounds();
         let stream = session
-            .fetch_with(&wants, offers, &original, depth.clone(), filtered.then_some(options.filter), |id, add| {
+            .fetch_with(&wants, &offers, &original, depth.clone(), filtered.then_some(options.filter), |id, add| {
                 if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
                 }
@@ -554,16 +533,7 @@ fn receive<H: HashKind>(
         boundary.original = original;
         stream
     } else {
-        // Alternate tips are negotiation hints, not local connectivity boundaries.
-        let tips = if alternates.is_empty() {
-            &*offers
-        } else {
-            let mut reader = store.reader();
-            alternates.retain(|id| matches!(reader.header(id), Ok((fori_core::ObjectKind::Commit, _))));
-            alternates.extend_from_slice(offers);
-            &alternates
-        };
-        negotiate::start_with(session, store, options.algorithm, &wants, tips, &include, |id, add| {
+        negotiate::start_with(session, store, options.algorithm, &wants, &offers, &include, |id, add| {
             boundary.source_change(id, add)
         })?
     };
@@ -576,9 +546,6 @@ fn receive<H: HashKind>(
         }
         wants.sort_unstable();
         wants.dedup();
-    }
-    if date_order {
-        haves.sort_unstable();
     }
     if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
@@ -595,10 +562,7 @@ fn receive<H: HashKind>(
     } else if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
         // Deepening exposes parents even when the wanted tip is an existing ref.
         if prepared.is_some() && !boundary.original.is_empty() {
-            let opened: std::collections::HashSet<_> =
-                boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)).collect();
-            haves.retain(|id| !opened.contains(id));
-            wants.extend(opened);
+            wants.extend(boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)));
         }
         let mut links = boundary.links(store);
         let installed = match install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links)) {

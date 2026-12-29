@@ -593,13 +593,20 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> 
         if let Err(error) = moved {
             if let Some(target) = &target
                 && (target.starts_with(&prefix) || prefix.starts_with(target))
-                && matches!(error.reason(), fori_core::Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotADirectory)
+                && (matches!(error.reason(), fori_core::Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotADirectory)
+                    || matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains(" exists; cannot create '")))
             {
                 eprintln!("error: renaming remote references failed: {error}");
                 eprintln!(
-                    "hint: The remote you are trying to rename has conflicting references in the new target refspec."
+                    "hint: The remote you are trying to rename has conflicting references in the\n\
+                     hint: new target refspec. This is most likely caused by you trying to nest\n\
+                     hint: a remote into itself, e.g. by renaming 'parent' into 'parent/child'\n\
+                     hint: or by unnesting a remote, e.g. the other way round.\n\
+                     hint:\n\
+                     hint: If that is the case, you can address this by first renaming the\n\
+                     hint: remote to a different name."
                 );
-                return Err(Error::invalid("failed to rename remote references"));
+                return Ok(ExitStatus::Code(128));
             }
             return Err(error);
         }
