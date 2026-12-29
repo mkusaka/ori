@@ -184,6 +184,17 @@ def kept(r):
     yield step('rev-list', '--objects', '--no-kept-objects', 'HEAD')
 
 
+def empty_head_log(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('reflog', 'expire', '--expire=all', 'HEAD')
+    for target in ('HEAD', '--all', 'HEAD@{0}', 'HEAD@{1}'):
+        yield step('reflog', 'show', '--format=%gD:%gs', target)
+    yield step('rev-list', '-g', '--count', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    yield step('log', '-g', '--format=%gD:%gs', 'HEAD')
+
+
 def reflog_limits(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -415,6 +426,37 @@ def bisect_paths(r):
     for flags in ((), ('--first-parent',)):
         yield step('rev-list', '--bisect-vars', *flags, 'HEAD', '^HEAD~8', '--', 'dir')
         yield step('rev-list', '--bisect-vars', '--bisect-all', *flags, 'HEAD', '^HEAD~8', '--', 'dir')
+
+
+def current_graph(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    seed(r)
+    r.setup('commit-graph', 'write', '--reachable', '--split=replace')
+    objects = r.root / '.git/objects'
+    directory = objects / 'info/commit-graphs'
+    before = {p.name: p.read_bytes() for p in directory.iterdir()}
+    lock = objects / 'maintenance.lock'
+    for options, busy, expected in [((), False, 1), (('--auto',), False, 0),
+                                    ((), True, 0), (('--task=pack-refs',), False, 1)]:
+        if busy:
+            lock.write_bytes(b'busy')
+        with TemporaryDirectory() as base:
+            trace = Path(base) / 'events'
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            yield step('maintenance', 'run', '--no-detach', '--quiet', '--task=commit-graph', *options)
+            del r.env['GIT_TRACE2_EVENT']
+            events = [e['event'] for e in map(json.loads, trace.read_bytes().splitlines())
+                      if e.get('category') == 'maintenance' and e.get('label') == 'commit-graph']
+            assert events == ['region_enter', 'region_leave'] * expected, (options, busy, events)
+        if busy:
+            assert lock.read_bytes() == b'busy'
+            lock.unlink()
+        assert not lock.exists()
+        assert {p.name: p.read_bytes() for p in directory.iterdir()} == before
+    yield step('commit-graph', 'verify')
 
 
 def shared_graph(r):
@@ -665,6 +707,47 @@ def bitmap_damage(r):
     yield step('rev-list', '--objects', '--use-bitmap-index', '--no-object-names', 'HEAD')
 
 
+def child_rows(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'gap')
+    r.setup('switch', '-qc', 'side')
+    r.write('b', b'side\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'side')
+    r.setup('switch', '-q', 'main')
+    r.write('a', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    r.setup('merge', '-qm', 'merge', 'side')
+    r.write('a', b'tip\n')
+    r.setup('commit', '-qam', 'tip')
+    # The row names direct children, including hidden ones. %P names simplified parents.
+    yield step('rev-list', '--children', '--format=%h:%P:%s', 'HEAD', '--', 'a')
+    yield step('rev-list', '--children', '--first-parent', 'HEAD', 'side')
+    yield step('rev-list', '--children', '--no-walk=unsorted', 'HEAD^', 'HEAD')
+    yield step('rev-list', '--children', '--no-walk', '--format=%P', 'HEAD', '--', 'b')
+    yield step('rev-list', '--children', '--no-walk', '--objects', 'HEAD', '--', 'missing')
+    yield step('rev-list', '--children', '--timestamp', '--header', 'HEAD')
+    yield step('rev-list', '--children', '--grep=main', '--oneline', 'HEAD')
+    yield step('rev-list', '--children', '--left-right', 'HEAD^1^1...side')
+    yield step('rev-list', '--children', '--reverse', '--skip=1', '-3', '-z', 'HEAD')
+    yield step('rev-list', '--children', '--objects', '--filter=blob:none', '--pretty=short', 'HEAD')
+    yield step('rev-list', '--children', '--objects', '--in-commit-order', '--reverse', '--author=Test', '-3', 'HEAD')
+    yield step('rev-list', '--children', '--objects', '--count', 'HEAD')
+    yield step('rev-list', '--children', '--quiet', 'HEAD')
+    yield step('rev-list', '--children', '--parents', 'HEAD')
+
+
+def child_limits(r):
+    seed(r)
+    # The parent sorts ahead of its child. Even a one-row walk needs the later edge.
+    r.env['GIT_COMMITTER_DATE'] = '1699999999 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'earlier')
+    yield step('rev-list', '--children', '-1', 'HEAD', 'HEAD^')
+    yield step('rev-list', '--children', '--topo-order', '-1', 'HEAD', 'HEAD^')
+    yield step('rev-list', '--children', '--boundary', '-z', 'HEAD^..HEAD')
+    yield step('rev-list', '--parents', '--boundary', '-z', 'HEAD^..HEAD')
+
+
 def rewritten(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'gap')
@@ -708,6 +791,9 @@ def cherry(r):
     for arg in ('--cherry-mark', '--cherry-pick', '--left-only', '--right-only'):
         yield step('rev-list', '--left-right', arg, 'main...side')
     yield step('rev-list', '--cherry-mark', '--left-right', '--count', 'main...side')
+    yield step('rev-list', '--children', '--cherry-mark', '--left-right', 'main...side')
+    yield step('rev-list', '--children', '--reverse', '--boundary', 'main...side')
+    yield step('rev-list', '--parents', '--cherry-pick', '--left-right', 'main...side')
     yield step('merge-base', '--independent', 'main^', 'side', 'main', 'side')
     yield step('log', '--format=%s', '--ancestry-path=side', 'main~2..main', 'side')
     yield step('rev-list', '--ancestry-path=main^', 'main~2..main', 'side')
@@ -929,6 +1015,7 @@ cases = {
     'revision.explicit-child': explicit_child,
     'revision.quiet-output': quiet_output,
     'revision.shared-graph': shared_graph,
+    'revision.current-graph': current_graph,
     'revision.graph-layer-spelling': graph_layer_spelling,
     'revision.bisect-paths': bisect_paths,
     'revision.gitlink-heading': gitlink_heading,
@@ -942,6 +1029,7 @@ cases = {
     'revision.kept': kept,
     'revision.reflog-patches': reflog_patches,
     'revision.reflog-limits': reflog_limits,
+    'revision.empty-head-log': empty_head_log,
     'revision.bisect-gitlink': bisect_gitlink,
     'revision.everyday': everyday,
     'revision.release-history': release_history,
@@ -968,6 +1056,8 @@ cases = {
     'revision.search': search,
     'revision.pulls': pulls,
     'revision.rewritten': rewritten,
+    'revision.child-rows': child_rows,
+    'revision.child-limits': child_limits,
     'revision.lines': lines,
     'revision.cherry': cherry,
     'revision.object-modes': object_modes,

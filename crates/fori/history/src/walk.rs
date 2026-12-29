@@ -125,7 +125,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     saved: Vec<u8>,
     saved_id: Option<Id<H>>,
     missing: Option<Vec<Id<H>>>,
-    child_edges: Option<Vec<(Id<H>, Id<H>)>>,
+    child_edges: Option<ChildEdges>,
     maximal: HashSet<Position>,
 }
 
@@ -200,6 +200,14 @@ impl<'a, H: HashKind> History<'a, H> {
     }
 }
 
+// Git prepends each child. Store links by position rather than allocating a
+// vector per parent or copying two full object IDs per edge.
+#[derive(Default)]
+struct ChildEdges {
+    heads: HashMap<Position, usize>,
+    links: Vec<(Position, Option<usize>)>,
+}
+
 impl<H: HashKind> Walk<'_, '_, H> {
     /// Graft and shallow parents apply before path simplification, including for diffs.
     pub fn graft_parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
@@ -243,9 +251,36 @@ impl<H: HashKind> Walk<'_, '_, H> {
         self.missing.as_deref().unwrap_or_default()
     }
 
-    /// Record direct child edges, including commits hidden by a path filter.
-    pub fn child_edges(&mut self) -> &mut Vec<(Id<H>, Id<H>)> {
-        self.child_edges.get_or_insert_with(Vec::new)
+    /// Collect direct edges before output limits and message filters. A later
+    /// tip can add a child to an already visited commit, even with -n1.
+    pub fn prepare_children(&mut self) -> Result<()> {
+        if self.tips_only || self.options.max_count == Some(0) {
+            return Ok(());
+        }
+        self.child_edges = Some(ChildEdges::default());
+        let limit = self.options.max_count.take().unwrap_or(usize::MAX);
+        while let Some(id) = self.advance()? {
+            if self.backwards.len() < limit {
+                self.backwards.push(id);
+            }
+        }
+        self.finished = true;
+        if !self.options.reverse {
+            self.backwards.reverse();
+        }
+        Ok(())
+    }
+
+    pub fn child_ids(&self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<()> {
+        out.clear();
+        let Some(edges) = &self.child_edges else { return Ok(()) };
+        let mut next = self.history.known_position(id).and_then(|p| edges.heads.get(&p).copied());
+        while let Some(index) = next {
+            let &(child, prior) = edges.links.get(index).ok_or_else(|| Error::corrupt("child link"))?;
+            out.push(self.history.id(child)?);
+            next = prior;
+        }
+        Ok(())
     }
 
     pub fn bloom_skips(&self) -> usize {
@@ -381,6 +416,20 @@ impl<H: HashKind> Walk<'_, '_, H> {
                 self.saved_id = self.history.take_body(id, &mut self.saved).then_some(id);
             }
             let choice = self.paths.choose(self.history, &self.options, pos)?;
+            if let Some(edges) = &mut self.child_edges {
+                // First-parent limits traversal, not the edges of a merge
+                // whose other parents are also reached from explicit tips.
+                let range = if self.options.first_parent && !self.options.rewrite_parents {
+                    0..count
+                } else {
+                    choice.follow.clone()
+                };
+                let parents =
+                    self.history.get(pos)?.parents.get(range).ok_or_else(|| Error::corrupt("invalid parent range"))?;
+                for &parent in parents {
+                    edges.links.push((pos, edges.heads.insert(parent, edges.links.len())));
+                }
+            }
             for i in choice.follow {
                 if self.tips_only {
                     break;
@@ -390,9 +439,6 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     // the walk. Equal-time tips can be emitted in either order.
                     if self.options.maximal_only {
                         self.maximal.remove(&parent);
-                    }
-                    if let Some(edges) = &mut self.child_edges {
-                        edges.push((self.history.id(parent)?, self.history.id(pos)?));
                     }
                     if self.children.is_empty() {
                         self.enqueue(parent)?;

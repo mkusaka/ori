@@ -553,18 +553,16 @@ fn generate<H: HashKind>(
     if let Some(err) = missing_tip {
         return Err(err);
     }
-    let Some(mut layer) = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)? else {
-        return Ok(ExitStatus::Success);
-    };
-    let new_commits = layer.count;
-    if opts.progress {
+    let mut layer = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)?;
+    let new_commits = layer.as_ref().map_or(0, |layer| layer.count);
+    if opts.progress && layer.is_some() {
         eprintln!("Computing commit graph generation numbers: 100% ({new_commits}/{new_commits}), done.");
         if filters.is_some() {
             eprintln!("Computing commit changed paths Bloom filters: 100% ({new_commits}/{new_commits}), done.");
         }
     }
-    if opts.shape == Shape::Split {
-        let mut count = layer.count;
+    if opts.shape == Shape::Split && layer.is_some() {
+        let mut count = new_commits;
         while let Some(graph) = base.as_ref() {
             if graph.layer_count() <= files.fixed_layers {
                 break;
@@ -576,10 +574,12 @@ fn generate<H: HashKind>(
             count = count.checked_add(prior).ok_or_else(|| Error::invalid("too many commits"))?;
             base = base.take().and_then(|graph| graph.absorb_tip(&mut tips));
         }
-        if count != layer.count {
+        if count != new_commits {
             drop(layer);
-            layer = Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)?
-                .ok_or_else(|| Error::corrupt("empty merged graph"))?;
+            layer = Some(
+                Graph::encode_layer_with_budget(&store, &tips, base.as_ref(), corrected, filters)?
+                    .ok_or_else(|| Error::corrupt("empty merged graph"))?,
+            );
         }
     }
     if opts.maintenance.as_ref().is_some_and(|task| new_commits < task.threshold) {
@@ -595,6 +595,9 @@ fn generate<H: HashKind>(
         None
     };
     let _task = opts.maintenance.map(|_| fori_core::trace::region("maintenance", "commit-graph"));
+    // Scheduled maintenance still owns the lock and acknowledges detachment
+    // when the graph is current. Only publication needs a new layer.
+    let Some(layer) = layer else { return Ok(ExitStatus::Success) };
     let sync = storage.fsync_commit_graph.then_some(storage.fsync_method);
     let prepared = crate::effects::commit_graph::Prepared::take(
         &store,

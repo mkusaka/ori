@@ -38,6 +38,9 @@ pub(super) fn show<H: HashKind>(
     let mut raw = Vec::new();
     let mut scratch = Vec::new();
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    if list.children && !list.count {
+        walk.prepare_children()?;
+    }
     for id in &mut walk {
         let id = id?;
         let side = left.contains(&id);
@@ -112,16 +115,20 @@ pub(super) fn show<H: HashKind>(
                 ctx.out.write_all(&[mark]).map_err(output_error)?;
             }
             ctx.out.write_all(id.hex().as_bytes()).map_err(output_error)?;
-            if list.parents {
-                walk.rewritten_parents(id, &mut parents)?;
-                for parent in &parents {
-                    write!(ctx.out, " {parent}").map_err(output_error)?;
+            if list.nul && mark == b'-' {
+                ctx.out.write_all(b"\0boundary=yes").map_err(output_error)?;
+            }
+            if list.parents || list.children {
+                if list.children {
+                    walk.child_ids(id, &mut parents)?;
+                } else {
+                    walk.rewritten_parents(id, &mut parents)?;
+                }
+                for related in &parents {
+                    write!(ctx.out, " {related}").map_err(output_error)?;
                 }
             }
             ctx.out.write_all(if list.nul { b"\0" } else { b"\n" }).map_err(output_error)?;
-            if list.nul && mark == b'-' {
-                ctx.out.write_all(b"boundary=yes\0").map_err(output_error)?;
-            }
         }
     }
     Ok(ExitStatus::Success)
