@@ -8,18 +8,29 @@ import plan
 from run import share
 
 
-def replay(build, scope, results):
-    seconds = {}
-    for path in results.glob('official-sha*.zip'):
+def rows(scope, results):
+    seen = set()
+    for path in sorted(results.glob('official-sha*.zip')):
         with zipfile.ZipFile(path) as archive:
-            for name in archive.namelist():
+            names = archive.namelist()
+            if len(names) != len(set(names)):
+                raise ValueError(f'duplicate archive member: {path}')
+            for name in names:
                 if not name.endswith('.sh.json'):
                     continue
                 row = json.loads(archive.read(name))
                 key = row['kind'], row['script']
-                if row['scope'] != scope or key in seconds:
+                if row['scope'] != scope or key in seen:
                     raise ValueError(f'wrong scope or duplicate result: {path} {name}')
-                seconds[key] = row['baseline']['seconds'] + row['candidate']['seconds']
+                if name != row['script'] + '.json' or not path.name.startswith(f'official-{key[0]}-'):
+                    raise ValueError(f'mislabeled result: {path} {name}')
+                seen.add(key)
+                yield key, row, archive
+
+
+def replay(build, scope, results):
+    seconds = {key: row['baseline']['seconds'] + row['candidate']['seconds']
+               for key, row, _ in rows(scope, results)}
 
     jobs = plan.matrix(build, scope)['include']
     for kind in plan.KINDS:

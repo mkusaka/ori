@@ -19,6 +19,18 @@ In `t0213.2` through `t0213.5`, Git's alias chain includes a separate Git proces
 
 From this repository, run `python3 -B crates/fori/tests/official/run_table.py RUN_ID TABLE.md` with read-only `gh` access. Start with a previous table whose rows are `|Script|Format|Passed|Failed|By fori alone|Run / job / shard|Failed cases|`, with comma-separated TAP numbers in the last column (empty for zero). The script keeps that baseline below a marker on every refresh. It replaces only the current results, using completed comparison jobs from one revision, and prints new failures shortest script first. Jobs still running are not filled from another run. A new failure is a lead, not a proven regression; replay the script and inspect its trace.
 
+### Comparing two shard layouts
+
+Use separate directories containing the original `official-sha*.zip` artifacts from one complete run each. Check the run IDs and revisions before downloading. From this repository, with `d=crates/fori/tests/official`, run:
+
+```sh
+python3 -B "$d/compare_shares.py" .work/upstream focused PREVIOUS CURRENT
+```
+
+Both runs must use the same upstream revision and scope. The check joins by format, script and TAP number, never by artifact number. It verifies the selected script inventory, raw TAP and command traces before reporting case transitions. It counts title changes separately because titles can include temporary paths. It does not authenticate archive origin or require a particular number of jobs.
+
+Exit 1 means review the printed transitions, missing cases, incomplete plans, timeouts, lost calls or new alerts. Even an unchanged incomplete run needs review. Invalid or missing evidence raises an error. Exit 0 means no such regression was found, **not** that all tests passed. Existing failures and alerts still require the normal workflow and `report.py` checks.
+
 ### Choosing coverage
 
 Branch pushes and manual runs default to `focused`: all scripts on SHA-1/files, plus hash, ref and pack tests on the three other kinds. The manual `scope` input also accepts `full` (everything on all four) and `sha1-files` (only the full primary kind). `plan.py` selects by plumbing family, filename and explicit format probes or storage commands in the script, not ordinary setup commands. It is a heuristic; choose `full` to catch dependencies hidden in helpers or unrelated scripts. The comparison matrix uses at most 14 runners at once. For the pinned suite, `focused` creates 14 comparison jobs (five primary and three per secondary kind), `full` creates 20 and `sha1-files` creates five.

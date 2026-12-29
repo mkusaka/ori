@@ -31,6 +31,21 @@ class MixedJobs(unittest.TestCase):
                 selector = (workflows / name).read_text().split('runs-on: &platform', 1)[1].split('steps:', 1)[0]
                 self.assertIn("matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM", ' '.join(selector.split()))
 
+    def test_fast_main_does_not_wait_for_full_jobs(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        self.assertIn("github.ref == 'refs/heads/main' && 'fast'", workflow)
+        self.assertIn("cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}", workflow)
+        self.assertIn("if: &full github.event_name != 'workflow_dispatch' && "
+                      "(github.event_name != 'push' || github.ref != 'refs/heads/main')", workflow)
+        for job in ('compat', 'compat-macos', 'overlap', 'faults'):
+            self.assertIn('if: *full', workflow.split(f'\n  {job}:', 1)[1].split('runs-on:', 1)[0])
+        self.assertIn("if: &counts github.event_name != 'push' || github.ref != 'refs/heads/main'", workflow)
+
+    def test_proof_headers_use_configured_mac_with_hosted_fallback(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/proofs.yml').read_text()
+        headers = workflow.split('\n  headers:', 1)[1].split('\n  plan:', 1)[0]
+        self.assertIn("runs-on: ${{ matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}", headers)
+
     def test_writer_outputs_share_only_matching_platforms(self):
         systems = {'x64': 'ubuntu-24.04', 'arm': 'ubuntu-24.04-arm', 'macos': 'macos-26'}
         for x64 in (False, True):
