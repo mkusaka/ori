@@ -4130,6 +4130,131 @@ def upstream_peer(r):
     r.setup('remote', 'add', 'origin', '../peer')
 
 
+def pre_push_command(r, name, command, parallel=True):
+    r.setup('config', f'hook.{name}.event', 'pre-push')
+    r.setup('config', f'hook.{name}.command', command)
+    if parallel:
+        r.setup('config', f'hook.{name}.parallel', 'true')
+
+
+def push_parallel_input(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '1')
+    r.setup('config', 'hook.pre-push.jobs', '2')
+    # The first slot needs the traditional hook to replace the early reader.
+    pre_push_command(r, 'wait', './wait-for-peer')
+    pre_push_command(r, 'early', './early')
+    r.write('early', b'#!/bin/sh\nread -r line && echo "$line" >first-row\n').chmod(0o755)
+    r.write('wait-for-peer', b'''#!/bin/sh
+echo "$1 $2" >configured
+cat >>configured
+i=0
+while ! test -f ready && test "$i" -lt 200; do
+    sleep 0.02
+    i=$((i+1))
+done
+test -f ready || exit 1
+echo grouped
+''').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'''#!/bin/sh
+echo "$1 $2" >traditional
+cat >>traditional
+touch ready
+''').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main:one', 'main:two')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    rows = [b'refs/heads/main ' + tip + b' refs/heads/' + name + b' ' + b'0'*len(tip) + b'\n'
+            for name in (b'one', b'two')]
+    assert (r.root / 'first-row').read_bytes() == rows[0]
+    for path in ('configured', 'traditional'):
+        assert (r.root / path).read_bytes() == b'origin ../peer\n' + b''.join(rows)
+    assert r.setup('-C', '../peer', 'rev-parse', 'one', 'two') == (tip + b'\n')*2
+
+
+def push_parallel_veto(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    pre_push_command(r, 'veto', 'exit 7')
+    pre_push_command(r, 'read', './record')
+    r.write('record', b'#!/bin/sh\ncat >observed\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >also-observed\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', 'origin', 'main:topic')
+    assert (r.root / 'observed').read_bytes() == (r.root / 'also-observed').read_bytes() != b''
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('push', '--no-verify', '--porcelain', '-u', 'origin', 'main:topic')
+    assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'HEAD')
+
+
+def push_hook_start_failure(r):
+    upstream_peer(r)
+    pre_push_command(r, 'started', './read-refs')
+    pre_push_command(r, 'broken', './missing-command')
+    pre_push_command(r, 'later', './unexpected')
+    r.write('read-refs', b'#!/bin/sh\ncat >>started\n').chmod(0o755)
+    r.write('unexpected', b'#!/bin/sh\ntouch unwanted\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch unwanted\n').chmod(0o755)
+    for jobs in ('1', '2'):
+        yield step('-c', 'hook.jobs='+jobs, 'push', '--porcelain', 'origin', 'main:topic')
+        assert not (r.root / 'unwanted').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert len((r.root / 'started').read_bytes().splitlines()) == 2
+
+
+def push_parallel_empty(r):
+    upstream_peer(r)
+    r.setup('push', '-q', 'origin', 'main')
+    r.setup('config', 'hook.jobs', '2')
+    pre_push_command(r, 'check', './check-empty')
+    r.write('check-empty', b'#!/bin/sh\ncat >empty\necho marker\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >other\n').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main')
+    for path in ('empty', 'other'):
+        assert (r.root / path).read_bytes() == b''
+
+
+def push_parallel_delete(r):
+    upstream_peer(r)
+    r.setup('push', '-q', 'origin', 'main:keep', 'main:drop')
+    r.setup('config', 'hook.jobs', '2')
+    pre_push_command(r, 'inspect', './inspect')
+    r.write('inspect', b'#!/bin/sh\ncat >pending\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n').chmod(0o755)
+    tip = r.setup('rev-parse', 'main').strip()
+    expected = b'(delete) ' + b'0'*len(tip) + b' refs/heads/drop ' + tip + b'\n'
+    for option in ('--dry-run', '--quiet'):
+        yield step('push', option, '--porcelain', 'origin', 'main:keep', ':drop')
+        for path in ('pending', 'updates'):
+            assert (r.root / path).read_bytes() == expected
+            (r.root / path).unlink()
+        refs = r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)')
+        assert (b'refs/heads/drop\n' in refs) == (option == '--dry-run')
+
+
+def push_parallel_traditional(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho merged\ncat >pending\n').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main:topic')
+    assert (r.root / 'pending').read_bytes().startswith(b'refs/heads/main ')
+    r.setup('config', 'hook.pre-push.jobs', '1')
+    yield step('push', '--porcelain', 'origin', 'main:other')
+    assert b' refs/heads/other ' in (r.root / 'pending').read_bytes()
+
+
+def push_hook_serial(r):
+    upstream_peer(r)
+    r.setup('config', 'hook.jobs', '2')
+    pre_push_command(r, 'one', './first')
+    pre_push_command(r, 'two', './second', parallel=False)
+    r.write('first', b'#!/bin/sh\ncat >refs-one\necho first\n').chmod(0o755)
+    r.write('second', b'#!/bin/sh\ncat >refs-two\necho second\n').chmod(0o755)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\necho third\n').chmod(0o755)
+    yield step('push', '--porcelain', 'origin', 'main')
+    assert (r.root / 'refs-one').read_bytes() == (r.root / 'refs-two').read_bytes() != b''
+
+
 def push_upstream_receipts(r):
     upstream_peer(r)
     yield step('push', '-u', '--porcelain', '--dry-run', 'origin', 'HEAD:other')
@@ -4763,6 +4888,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.upstream-rebase': push_upstream_rebase,
          'push.invalid-rebase': push_invalid_rebase,
          'push.multiple-merges': push_multiple_merges,
+         'push.parallel-input': push_parallel_input,
+         'push.parallel-veto': push_parallel_veto,
+         'push.hook-start-failure': push_hook_start_failure,
+         'push.parallel-empty': push_parallel_empty,
+         'push.hook-serial': push_hook_serial,
+         'push.parallel-delete': push_parallel_delete,
+         'push.parallel-traditional': push_parallel_traditional,
          'push.setup-existing': push_setup_existing,
          'push.setup-group': push_setup_group,
          'push.setup-urls': push_setup_urls,

@@ -1,4 +1,4 @@
-//! Explicit parallel hooks share one driver, not a thread per command.
+//! Parallel hooks share one driver, not a thread per command.
 use super::{exit_code, report_signal};
 use crate::{Error, Result, trace};
 use smol::{Async, future, io::AsyncRead};
@@ -20,8 +20,17 @@ pub fn hook_exec_error(path: &Path, source: &io::Error) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum HookInput<'a> {
+    File(Option<&'a Path>),
+    PrePush(&'a [u8]),
+}
+
+type Feed<'a> = Pin<Box<dyn Future<Output = io::Result<()>> + 'a>>;
+
 struct Running<'a> {
     program: &'a OsStr,
+    feed: Option<Feed<'a>>,
     pipe: Option<Async<io::PipeReader>>,
     output: Vec<u8>,
     wait: Pin<Box<dyn Future<Output = io::Result<ExitStatus>>>>,
@@ -30,13 +39,20 @@ struct Running<'a> {
 fn start<'a>(
     name: &str,
     (mut cmd, program, shell): (Command, &'a OsStr, bool),
-    file: Option<&Path>,
+    input: HookInput<'a>,
 ) -> Result<Option<Running<'a>>> {
-    let stdin = match file {
-        Some(path) => File::open(path).map_err(|e| Error::io("open", path, e))?.into(),
-        None => Stdio::null(),
-    };
     let error = |e| Error::io("pipe", program, e);
+    let mut feed: Option<Feed<'a>> = None;
+    let stdin = match input {
+        HookInput::File(Some(path)) => File::open(path).map_err(|e| Error::io("open", path, e))?.into(),
+        HookInput::File(None) => Stdio::null(),
+        HookInput::PrePush(bytes) => {
+            // Each reader advances independently over the same immutable ref list.
+            let (reader, writer) = super::socket_input().map_err(error)?;
+            feed = Some(Box::pin(super::feed(Async::new(writer.0).map_err(error)?, bytes)));
+            reader
+        }
+    };
     let (reader, writer) = io::pipe().map_err(error)?;
     let pipe = Async::new(reader).map_err(error)?;
     let stdout = writer.try_clone().map_err(error)?;
@@ -55,7 +71,7 @@ fn start<'a>(
         trace.finish(Some(child.id()), result.as_ref().map_or(-1, |s| exit_code(*s)));
         result
     });
-    Ok(Some(Running { program, pipe: Some(pipe), output: Vec::new(), wait }))
+    Ok(Some(Running { program, feed, pipe: Some(pipe), output: Vec::new(), wait }))
 }
 
 /// Drain every pipe while streaming only its current owner's output. A hook
@@ -64,7 +80,7 @@ pub fn parallel_hooks<'a>(
     name: &str,
     jobs: usize,
     commands: impl Iterator<Item = (Command, &'a OsStr, bool)>,
-    file: Option<&Path>,
+    input: HookInput<'a>,
 ) -> Result<u8> {
     let mut commands = commands.fuse();
     let mut stopped = false;
@@ -78,7 +94,7 @@ pub fn parallel_hooks<'a>(
         loop {
             while !stopped && error.is_none() && running.len() < jobs {
                 let Some(command) = commands.next() else { break };
-                match start(name, command, file) {
+                match start(name, command, input) {
                     Ok(Some(child)) => running.push(child),
                     Ok(None) => {
                         // A failed exec stops new launches, not peers already running.
@@ -98,6 +114,15 @@ pub fn parallel_hooks<'a>(
             let done = future::poll_fn(|cx| {
                 let mut progress = false;
                 for (i, child) in running.iter_mut().enumerate() {
+                    // Feed and drain together: either side may fill first, or close early.
+                    if let Some(feed) = &mut child.feed
+                        && let Poll::Ready(result) = feed.as_mut().poll(cx)
+                    {
+                        child.feed = None;
+                        if let Err(e) = result {
+                            error.get_or_insert_with(|| Error::io("write", child.program, e));
+                        }
+                    }
                     if let Some(pipe) = &mut child.pipe {
                         match Pin::new(pipe).poll_read(cx, &mut buf) {
                             Poll::Pending => continue,
@@ -144,4 +169,22 @@ pub fn parallel_hooks<'a>(
         }
     });
     error.map_or(Ok(status), Err)
+}
+
+#[test]
+fn pre_push_readers_advance_independently() -> Result<()> {
+    // Exceed socket capacity. Output EOF must not stop delivery to a live reader.
+    let bytes = vec![0; 1 << 20];
+    let scripts = [
+        "exec 0<&-; exit 2",
+        "exec 1>&- 2>&-; test $(wc -c) -eq 1048576 || exit 8",
+        "test $(wc -c) -eq 1048576 || exit 16; exit 4",
+    ];
+    let commands = scripts.into_iter().map(|script| {
+        let mut command = Command::new("sh");
+        command.args(["-c", script]);
+        (command, OsStr::new("sh"), false)
+    });
+    assert_eq!(parallel_hooks("pre-push", 2, commands, HookInput::PrePush(&bytes))?, 6);
+    Ok(())
 }
