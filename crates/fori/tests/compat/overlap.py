@@ -191,6 +191,12 @@ RECORD(renameat)
     boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
     if (!r) boundary("rename","rename-after",b); return r; } RECORD(f)
 MOVE(EXCLUSIVE)
+#else
+WRAP(rmdir)(const char *p) {
+    if (getenv("OV_IO_UNLINK") && event("rmdir",p)) return -1;
+    return REAL(rmdir)(p);
+}
+RECORD(rmdir)
 #endif
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
@@ -199,6 +205,7 @@ FOPEN(fopen)
     int r; \
     if (flags & O_CREAT) { \
         va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
+        if (getenv("OV_IO_CREATE") && event("create",p)) return -1; \
         gate("create",p); r = REAL(f)(p,flags,mode); if (r >= 0) gate("after-create",p); \
     } else { gate("open",p); r = REAL(f)(p,flags); } \
     if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)

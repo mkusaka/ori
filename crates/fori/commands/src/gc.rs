@@ -135,10 +135,29 @@ pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> 
     }
     let limit = usize::try_from(cfg.integer("gc.autopacklimit", 50)?).unwrap_or(0);
     let loose = too_many_loose::<H>(root, threshold);
-    if limit == 0 && !loose {
-        return Ok(None);
+    let dir = root.join("pack");
+    if !loose {
+        if limit == 0 || !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(None);
+        }
+        // Even counting orphan and kept indexes, can we exceed the limit?
+        // This bound can only skip work, never authorize a collection.
+        let entries = fs::read_dir(&dir).map_err(|e| Error::io("read", &dir, e))?;
+        let mut count = 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("read", &dir, e))?;
+            if entry.file_name().as_bytes().ends_with(b".idx") {
+                count += 1;
+                if count > limit {
+                    break;
+                }
+            }
+        }
+        if count <= limit {
+            return Ok(None);
+        }
     }
-    let mut packs = catalogs::<H>(&root.join("pack"))?;
+    let mut packs = catalogs::<H>(&dir)?;
     if limit > 0 && packs.iter().filter(|p| !p.path.with_extension("keep").exists()).nth(limit).is_some() {
         return Ok(Some(true));
     }
