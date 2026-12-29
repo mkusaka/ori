@@ -29,6 +29,7 @@ on:
       - 'crates/fori/odb/src/table/search.rs'
       - 'crates/fori/refs/src/table/decode/seek/block.rs'
       - 'crates/fori/index/src/cache/decision.rs'
+      - 'crates/fori/history/src/reach/paint.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
