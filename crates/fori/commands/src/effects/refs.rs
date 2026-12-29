@@ -174,7 +174,7 @@ pub(crate) fn initialize_refs<H: HashKind>(
     let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
     proposal.hook.initial = true;
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
-        return proposal.apply(refs, || Ok(()), || Ok(()))?.finish();
+        return proposal.apply(refs, || Ok(()), || Ok(()));
     }
     let mut scratch = Vec::new();
     files::<H>(ctx)?.initialize_packed(proposal.transaction(), |id| cached_peel(objects, id, &mut scratch))
@@ -341,18 +341,18 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
         refs: &dyn RefStore<H>,
         between: impl FnOnce() -> Result<()>,
         state: S,
-    ) -> Result<Moved<S>> {
+    ) -> Result<()> {
         let prepared = self.prepare(refs)?;
         if let Err(error) = between() {
             prepared.abort();
             return Err(error);
         }
-        let result = prepared.commit();
+        // A failed state cleanup or index rename cannot undo the committed move.
+        let result = prepared.commit().and_then(|()| Moved(state).finish());
         if result.is_err() && self.hook.committed {
             self.warn_committed_head();
         }
-        result?;
-        Ok(Moved(state))
+        result
     }
 
     // A committed hook can move HEAD again. Report the transaction, not a fresh read.
@@ -369,7 +369,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
                 let target = String::from_utf8_lossy(name.as_bytes());
                 eprintln!("warning: HEAD was updated to {target}; do not retry");
             }
-            (Change::Set(id), Expected::Any, Follow::NoDeref) => {
+            (Change::Set(id), Expected::Any, Follow::NoDeref) | (Change::Set(id), Expected::Missing, _) => {
                 eprintln!("warning: HEAD was updated to {id}; do not retry");
             }
             _ => (),
@@ -496,7 +496,7 @@ pub(crate) fn publish_with<H: HashKind>(
 ) -> Result<()> {
     let committer = ctx.repo.config.reflog_ident()?;
     let logs = if create_log { LogPolicy::Always } else { log_policy(ctx)? };
-    Move::checked(ctx, edits, &committer, logs)?.apply(refs, between, || Ok(()))?.finish()
+    Move::checked(ctx, edits, &committer, logs)?.apply(refs, between, || Ok(()))
 }
 
 /// Git refs.c:refs_delete_refs takes names, not the IDs observed for display or ancestry.
@@ -566,7 +566,7 @@ pub(crate) fn publish_observed<H: HashKind>(
         }
         Ok(())
     };
-    Move::checked(ctx, &[edit], committer, log_policy(ctx)?)?.apply(refs, check, || Ok(()))?.finish()
+    Move::checked(ctx, &[edit], committer, log_policy(ctx)?)?.apply(refs, check, || Ok(()))
 }
 
 pub(crate) fn publish_as<H: HashKind>(
@@ -587,9 +587,7 @@ pub(crate) fn publish_as_in<H: HashKind>(
     edits: &[Edit<'_, H>],
     committer: &[u8],
 ) -> Result<()> {
-    Move::checked_in(ctx, edits, committer, log_policy(ctx)?, Some(objects))?
-        .apply(refs, || Ok(()), || Ok(()))?
-        .finish()
+    Move::checked_in(ctx, edits, committer, log_policy(ctx)?, Some(objects))?.apply(refs, || Ok(()), || Ok(()))
 }
 
 pub(crate) fn publish_as_then<H: HashKind>(
@@ -599,7 +597,7 @@ pub(crate) fn publish_as_then<H: HashKind>(
     committer: &[u8],
     finish: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs, || Ok(()), finish)?.finish()
+    Move::checked(ctx, edits, committer, log_policy(ctx)?)?.apply(refs, || Ok(()), finish)
 }
 
 /// Only a backend write error may be treated as best effort. Validation and
