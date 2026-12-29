@@ -21,13 +21,31 @@ impl<H: HashKind> ObjectStore<H> {
         self.visit_multi_pack_base(object_dir, None, None, visit, |_, _| {})
     }
 
+    /// Sidecars belong to the selected pack name, not its checksum. Discard
+    /// all partial results on error, as for visit_multi_pack_index.
+    pub fn visit_multi_pack_paths(&self, object_dir: &Path, mut visit: impl FnMut(Id<H>, &Path)) -> Result<()> {
+        self.visit_layers(object_dir, None, None, |id, index| visit(id, &index.path), |_, _| {})?;
+        Ok(())
+    }
+
     /// Verify a prefix and optionally recover its global pseudo-pack order.
     pub fn visit_multi_pack_base(
         &self,
         object_dir: &Path,
         through: Option<Id<H>>,
-        mut order: Option<&mut Vec<Id<H>>>,
+        order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, Id<H>),
+        layer_end: impl FnMut(Id<H>, usize),
+    ) -> Result<Vec<Id<H>>> {
+        self.visit_layers(object_dir, through, order, |id, index| visit(id, index.checksum()), layer_end)
+    }
+
+    fn visit_layers(
+        &self,
+        object_dir: &Path,
+        through: Option<Id<H>>,
+        mut order: Option<&mut Vec<Id<H>>>,
+        mut visit: impl FnMut(Id<H>, &PackIndex<H>),
         mut layer_end: impl FnMut(Id<H>, usize),
     ) -> Result<Vec<Id<H>>> {
         // Catalog paths are canonical even if the caller opened the repository
@@ -47,7 +65,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
         let mut packs = Vec::new();
         for layer in &midx.layers {
-            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut |id, index| visit(id, index.checksum()))?);
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?);
             let data = layer.data.all()?;
             if let Some(order) = order.as_deref_mut() {
                 let base = order.len();

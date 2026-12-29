@@ -1174,6 +1174,123 @@ def check_pack_best_effort(repo, tool):
         assert code == 128 and not out and not list(repo.root.glob('invalid-*')), (code, out, err)
 
 
+def duplicate_tree(repo, *, local_blob=False):
+    git = repo.setup
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git('config', 'remote.origin.promisor', 'true')
+    blob = git('hash-object', '-w', '--stdin', data=b'duplicate').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tf\n').strip()
+    stem = '.git/objects/pack/pack'
+    paths = []
+    extra = git('hash-object', '-w', '--stdin', data=b'other').strip() if local_blob else blob
+    for ids in ([tree], [tree, extra]):
+        digest = git('pack-objects', stem, data=b'\n'.join(ids) + b'\n').strip().decode()
+        paths.append(repo.root / f'{stem}-{digest}.pack')
+    plain, marked = paths
+    marked.with_suffix('.promisor').write_bytes(b'peer\n')
+    git('prune-packed')
+    os.utime(plain, (1700000600, 1700000600))
+    os.utime(marked, (1700000000, 1700000000))
+    return plain, marked, tree, blob
+
+
+def check_pack_promisor_order(repo, tool):
+    plain, marked, tree, blob = duplicate_tree(repo)
+    flag = '--exclude-promisor-objects-best-effort'
+    assert pack_members(repo, tool, flag, data=tree + b'\n') == sorted([tree, blob])
+    os.utime(marked, (1700001200, 1700001200))
+    assert pack_members(repo, tool, flag, data=tree + b'\n') == []
+    assert marked.with_suffix('.promisor').read_bytes() == b'peer\n'
+    repo.setup('fsck', '--full', '--strict')
+
+
+def check_index_promisor_owner(repo, tool):
+    git = repo.setup
+    plain, marked, tree, blob = duplicate_tree(repo, local_blob=True)
+    os.utime(marked, (1700001200, 1700001200))
+    git('multi-pack-index', 'write', '--preferred-pack=' + plain.name)
+    tip = git('commit-tree', tree.decode(), '-m', 'tip').strip()
+    data = git('pack-objects', '--stdout', data=tip + b'\n')
+    saved = {p: (p.stat().st_ino, p.read_bytes()) for p in plain.parent.iterdir()}
+    code, out, err = repo.call(tool, ['index-pack', '--stdin', '--promisor'], data)
+    assert (code, out) == (0, b'pack\t' + data[-len(tip)//2:].hex().encode() + b'\n'), (code, out, err)
+    groups = []
+    for idx in set(plain.parent.glob('*.idx')) - saved.keys():
+        assert idx.with_suffix('.promisor').read_bytes() == b''
+        git('verify-pack', str(idx))
+        groups.append({row.split()[1] for row in git('show-index', data=idx.read_bytes()).splitlines()})
+    assert len(groups) == 2 and {tip} in groups and {tree, blob} in groups, groups
+    assert not plain.with_suffix('.promisor').exists() and not list(plain.parent.glob('*.keep'))
+    assert all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in saved.items())
+    git('prune-packed')
+    assert git('cat-file', 'blob', tip.decode() + ':f') == b'duplicate'
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
+def check_pack_promisor_midx(repo, tool):
+    plain, marked, tree, blob = duplicate_tree(repo)
+    flag = '--exclude-promisor-objects-best-effort'
+    git = repo.setup
+    git('multi-pack-index', 'write', '--preferred-pack=' + marked.name)
+    assert pack_members(repo, tool, flag, data=tree + b'\n') == []
+    git('config', 'core.multiPackIndex', 'false')
+    assert pack_members(repo, tool, flag, data=tree + b'\n') == sorted([tree, blob])
+    git('config', 'core.multiPackIndex', 'true')
+    (plain.parent / 'multi-pack-index').unlink()
+    os.utime(marked, (1700001200, 1700001200))
+    git('multi-pack-index', 'write', '--preferred-pack=' + plain.name)
+    assert pack_members(repo, tool, flag, data=tree + b'\n') == sorted([tree, blob])
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full', '--strict')
+
+
+def check_pack_promisor_chain(repo, tool):
+    plain, marked, tree, blob = duplicate_tree(repo)
+    os.utime(marked, (1700001200, 1700001200))
+    directory = plain.parent / 'multi-pack-index.d'
+    for count, path in enumerate((plain, marked), 1):
+        repo.setup('multi-pack-index', 'write', '--incremental', '--stdin-packs',
+                   data=path.with_suffix('.idx').name.encode() + b'\n')
+        repo.setup('multi-pack-index', 'verify')
+        assert len(list(directory.glob('*.midx'))) == count
+        before = {p: p.read_bytes() for p in directory.iterdir()}
+        # The base owns the tree even when the newer marked copy is indexed.
+        ids = pack_members(repo, tool, '--exclude-promisor-objects-best-effort', data=tree + b'\n')
+        assert ids == sorted([tree, blob])
+        assert before == {p: p.read_bytes() for p in directory.iterdir()}
+    repo.setup('fsck', '--full', '--strict')
+
+
+def check_pack_promisor_alias(repo, tool):
+    plain, marked, tree, blob = duplicate_tree(repo)
+    alias = plain.with_name(plain.name.replace('pack-', 'pack-other-', 1))
+    for ext in ('.idx', '.pack'):
+        shutil.copyfile(plain.with_suffix(ext), alias.with_suffix(ext))
+    alias.with_suffix('.promisor').touch()
+    for selected, want in ((plain, sorted([tree, blob])), (alias, [])):
+        (plain.parent / 'multi-pack-index').unlink(missing_ok=True)
+        repo.setup('multi-pack-index', 'write', '--preferred-pack=' + selected.name)
+        assert pack_members(repo, tool, '--exclude-promisor-objects-best-effort', data=tree + b'\n') == want
+        repo.setup('multi-pack-index', 'verify')
+    assert marked.with_suffix('.promisor').read_bytes() == b'peer\n'
+    repo.setup('fsck', '--full', '--strict')
+
+
+def check_pack_promisor_alternate(repo, tool):
+    plain, marked, tree, blob = duplicate_tree(repo)
+    other = repo.root / 'borrowed'
+    (other / 'pack').mkdir(parents=True)
+    for ext in ('.idx', '.pack', '.promisor'):
+        path = marked.with_suffix(ext)
+        path.rename(other / 'pack' / path.name)
+    repo.write('.git/objects/info/alternates', b'../../borrowed\n')
+    repo.setup('multi-pack-index', '--object-dir=borrowed', 'write')
+    assert pack_members(repo, tool, '--exclude-promisor-objects-best-effort', data=tree + b'\n') == sorted([tree, blob])
+    assert plain.exists() and not plain.with_suffix('.promisor').exists()
+    repo.setup('fsck', '--full', '--strict')
+
+
 def check_pack_promisor_boundaries(repo, tool):
     git = repo.setup
     repo.env['GIT_NO_LAZY_FETCH'] = '1'
@@ -4044,6 +4161,12 @@ def main():
                   'index-partial-links',
                   'index-promisor-boundary',
                   'pack-best-effort',
+                  'index-promisor-owner',
+                  'pack-promisor-order',
+                  'pack-promisor-midx',
+                  'pack-promisor-chain',
+                  'pack-promisor-alias',
+                  'pack-promisor-alternate',
                   'pack-promisor-boundaries',
                   'index-promisor-tag',
                   'index-promisor-errors',
@@ -4151,6 +4274,18 @@ def main():
                 check_index_partial_links(repo, args.fori.resolve())
             elif case == 'pack-best-effort':
                 check_pack_best_effort(repo, args.fori.resolve())
+            elif case == 'index-promisor-owner':
+                check_index_promisor_owner(repo, args.fori.resolve())
+            elif case == 'pack-promisor-order':
+                check_pack_promisor_order(repo, args.fori.resolve())
+            elif case == 'pack-promisor-midx':
+                check_pack_promisor_midx(repo, args.fori.resolve())
+            elif case == 'pack-promisor-chain':
+                check_pack_promisor_chain(repo, args.fori.resolve())
+            elif case == 'pack-promisor-alias':
+                check_pack_promisor_alias(repo, args.fori.resolve())
+            elif case == 'pack-promisor-alternate':
+                check_pack_promisor_alternate(repo, args.fori.resolve())
             elif case == 'pack-promisor-boundaries':
                 check_pack_promisor_boundaries(repo, args.fori.resolve())
             elif case == 'index-promisor-tag':
