@@ -451,22 +451,36 @@ fn mixed<H: HashKind>(
     opts: &Options<'_>,
 ) -> Result<()> {
     let sparse = crate::sparse_checkout::Rules::open(ctx)?;
-    let (base, collapsed) = if sparse.is_some() {
-        crate::sparse_checkout::read_expanded::<H>(ctx)?
-    } else {
-        (Snapshot::<H>::read(&ctx.repo.layout.index_file)?, false)
-    };
-    if collapsed && base.index.conflicts().len() != 0 {
+    let physical = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if sparse.is_some() && physical.index.extension(b"sdir").is_some() && physical.index.conflicts().len() != 0 {
         return Err(Error::unsupported("unmerged sparse-index reset"));
     }
     let sparse_work =
         sparse.as_ref().map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let prefix = &ctx.repo.layout.prefix;
-    let paths = crate::ls_files::gitlink_paths(prefix, &base, opts.paths)?;
+    let paths = crate::ls_files::gitlink_paths(prefix, &physical, opts.paths)?;
     let spec = Pathspec::parse(prefix, &paths)?;
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
+    // A positive prefix naming an explicit file cannot select a collapsed
+    // subtree. Keep the physical index for these in-cone path resets.
+    let mut expand = sparse.is_some() && physical.index.extension(b"sdir").is_some();
+    if expand
+        && opts.refresh
+        && !paths.is_empty()
+        && let Some(prefixes) = spec.literal_prefixes()
+    {
+        expand = false;
+        for path in prefixes {
+            if !physical.materialized(&path)? {
+                expand = true;
+                break;
+            }
+        }
+    }
+    let (base, collapsed) =
+        if expand { crate::sparse_checkout::expand_snapshot(ctx, physical)? } else { (physical, false) };
     // The cache-tree proves entire unchanged subtrees. Keep only the
     // target side of differences, including explicit absent entries.
     let mut names = Vec::new();
@@ -533,6 +547,9 @@ fn mixed<H: HashKind>(
         while entry.is_some_and(|e| e.path == path) {
             current = slots.next();
             entry = current.map(|slot| base.index.entry(slot)).transpose()?;
+        }
+        if sparse.is_some() && cached.is_some_and(|e| e.mode == fori_diff::DIRECTORY) {
+            continue;
         }
         if cached.is_some_and(|e| {
             (e.flags.skip_worktree && sparse.is_none())

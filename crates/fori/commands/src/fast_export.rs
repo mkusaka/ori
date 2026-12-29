@@ -33,6 +33,8 @@ struct Options<'a> {
     no_data: bool,
     reference: bool,
     mark_tags: bool,
+    fake_tagger: bool,
+    progress: usize,
     tags: Mode,
     commits: Mode,
     import: Option<(PathBuf, bool)>,
@@ -42,7 +44,8 @@ struct Options<'a> {
     filtered: filter::Tags,
     literal_after: Option<usize>,
     first_parent: bool,
-    refspec: Option<(&'a [u8], &'a [u8])>,
+    refspecs: Vec<crate::transfer::refspec::Spec<'a>>,
+    deletions: Vec<&'a [u8]>,
     quote: bool,
     args: Vec<&'a [u8]>,
 }
@@ -98,22 +101,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--tag-of-filtered-object=drop" => opts.filtered = filter::Tags::Drop,
             b"--tag-of-filtered-object=abort" => opts.filtered = filter::Tags::Abort,
             b"--first-parent" => opts.first_parent = true,
-            b"--refspec" => {
-                let spec = args_iter.next().ok_or_else(invalid)?.as_bytes();
-                let mut parts = spec.splitn(2, |&b| b == b':');
-                let from = parts.next().ok_or_else(invalid)?;
-                let to = parts.next().ok_or_else(invalid)?;
-                if opts.refspec.is_some()
-                    || !to.starts_with(b"refs/")
-                    || !from.is_empty() && !from.starts_with(b"refs/")
-                {
+            flag if flag == b"--refspec" || flag.starts_with(b"--refspec=") => {
+                let raw = flag
+                    .strip_prefix(b"--refspec=")
+                    .or_else(|| args_iter.next().map(|a| a.as_bytes()))
+                    .ok_or_else(invalid)?;
+                let spec = crate::transfer::refspec::Spec::fetch(raw)?;
+                let to = spec.destination.filter(|s| s.starts_with(b"refs/")).ok_or_else(invalid)?;
+                if raw.starts_with(b":") {
+                    opts.deletions.push(to);
+                } else if spec.source.starts_with(b"refs/") {
+                    opts.refspecs.push(spec);
+                } else {
                     return Err(Error::unsupported("fast-export refspec"));
                 }
-                fori_refs::RefName::new(to)?;
-                if !from.is_empty() {
-                    fori_refs::RefName::new(from)?;
-                }
-                opts.refspec = Some((from, to));
             }
             b"--show-original-ids" => opts.original = true,
             b"--full-tree" => opts.full = true,
@@ -121,6 +122,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-data" => opts.no_data = true,
             b"--reference-excluded-parents" => opts.reference = true,
             b"--mark-tags" => opts.mark_tags = true,
+            b"--fake-missing-tagger" | b"--no-fake-missing-tagger" => opts.fake_tagger = arg == "--fake-missing-tagger",
+            flag if flag == b"--progress" || flag.starts_with(b"--progress=") => {
+                let value = flag.strip_prefix(b"--progress=").or_else(|| args_iter.next().map(|a| a.as_bytes()));
+                let Some(n) = value.and_then(|v| std::str::from_utf8(v).ok()?.parse::<i32>().ok()) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.progress = n.unsigned_abs() as usize;
+            }
             flag if flag.starts_with(b"--export-marks=") => {
                 let name = flag.strip_prefix(b"--export-marks=").ok_or_else(invalid)?;
                 opts.export = Some(ctx.cwd.join(OsStr::from_bytes(name)));
@@ -263,19 +272,26 @@ impl<H: HashKind> Sources<H> {
             })?;
             sources.add(store, rev.name.as_deref().unwrap_or(name), rev.id)?;
         }
-        if let Some((from, to)) = opts.refspec {
-            if from.is_empty() {
-                sources.extra.insert(to.to_vec(), Id::null());
-            } else {
-                for name in sources.names.iter_mut().chain(sources.tags.iter_mut().map(|(name, _)| name)) {
-                    if name == from {
-                        *name = to.to_vec();
+        if !opts.refspecs.is_empty() {
+            let remap = |name: &mut Vec<u8>| -> Result<()> {
+                for spec in &opts.refspecs {
+                    if let Some(mapped) = spec.mapped(name)? {
+                        *name = mapped;
+                        break;
                     }
                 }
-                if let Some(id) = sources.extra.remove(from) {
-                    sources.extra.insert(to.to_vec(), id);
-                }
+                Ok(())
+            };
+            for name in sources.names.iter_mut().chain(sources.tags.iter_mut().map(|(name, _)| name)) {
+                remap(name)?;
             }
+            for (mut name, id) in std::mem::take(&mut sources.extra) {
+                remap(&mut name)?;
+                sources.extra.insert(name, id);
+            }
+        }
+        for name in &opts.deletions {
+            sources.extra.insert(name.to_vec(), Id::null());
         }
         Ok(sources)
     }
@@ -342,6 +358,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         marks,
         table,
         next: initial,
+        emitted: 0,
         paths: Vec::new(),
         changes: Vec::new(),
         quoted: Vec::new(),
@@ -390,6 +407,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         stream.send(&name)?;
         if let Some(&mark) = stream.marks.get(&id) {
             write!(stream.out, "\nfrom :{mark}\n\n").map_err(output_error)?;
+            stream.progress()?;
         } else {
             let target = if stream.opts.reference { id } else { Id::null() };
             write!(stream.out, "\nfrom {target}\n\n").map_err(output_error)?;
@@ -419,6 +437,7 @@ struct Stream<'a, H: HashKind> {
     marks: HashMap<Id<H>, u32>,
     table: Option<marks::Table<H>>,
     next: u32,
+    emitted: usize,
     paths: Vec<u8>,
     changes: Vec<(Range<usize>, Option<Item<H>>)>,
     quoted: Vec<u8>,
@@ -426,6 +445,15 @@ struct Stream<'a, H: HashKind> {
 impl<H: HashKind> Stream<'_, H> {
     fn send(&mut self, bytes: &[u8]) -> Result<()> {
         self.out.write_all(bytes).map_err(output_error)
+    }
+    fn progress(&mut self) -> Result<()> {
+        if self.opts.progress != 0 {
+            self.emitted += 1;
+            if self.emitted.is_multiple_of(self.opts.progress) {
+                writeln!(self.out, "progress {} objects", self.emitted).map_err(output_error)?;
+            }
+        }
+        Ok(())
     }
     fn mark(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
         self.next = self.next.checked_add(1).ok_or_else(|| Error::invalid("too many export marks"))?;
@@ -454,7 +482,8 @@ impl<H: HashKind> Stream<'_, H> {
             }
             writeln!(out, "data {size}").map_err(output_error)
         })?;
-        self.send(b"\n")
+        self.send(b"\n")?;
+        self.progress()
     }
     fn commit(
         &mut self,
@@ -539,7 +568,8 @@ impl<H: HashKind> Stream<'_, H> {
             self.send(b"deleteall\n")?;
         }
         self.files()?;
-        self.send(b"\n")
+        self.send(b"\n")?;
+        self.progress()
     }
     fn files(&mut self) -> Result<()> {
         let paths = &self.paths;
@@ -617,6 +647,8 @@ impl<H: HashKind> Stream<'_, H> {
         {
             self.send(tagger)?;
             self.send(b"\n")?;
+        } else if self.opts.fake_tagger {
+            self.send(b"tagger Unspecified Tagger <unspecified-tagger> 0 +0000\n")?;
         }
         writeln!(self.out, "data {}", msg.len()).map_err(output_error)?;
         self.send(msg)?;

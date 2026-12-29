@@ -92,6 +92,10 @@ impl Rewrite {
         Ok(result)
     }
 
+    pub(super) fn is_empty(&self) -> bool {
+        self.selected.is_empty()
+    }
+
     pub(crate) fn publish<H: HashKind>(
         self,
         ctx: &Context<'_>,

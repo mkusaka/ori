@@ -30,12 +30,20 @@ pub(super) fn sparse_conflicts<H: HashKind>(
     }
     if dirty.is_empty() {
         let rules = crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::invalid("missing sparse rules"))?;
-        if merged.plan.conflicts.is_empty() || merged.plan.conflicts.keys().any(|path| !rules.includes(path)) {
-            return Err(Error::unsupported("sparse merge without exclusively in-pattern conflicts"));
+        if merged.plan.conflicts.is_empty() {
+            return Err(Error::unsupported("sparse merge without conflicts"));
+        }
+        for (path, stages) in &merged.plan.conflicts {
+            if !rules.includes(path)
+                && (!stages.iter().all(|side| side.is_some_and(|item| item.mode & 0o170000 == 0o100000))
+                    || image.cursor().get(path, 0)?.is_none())
+            {
+                return Err(Error::unsupported("structural conflict outside sparse patterns"));
+            }
         }
         let source = Proposed { objects, plan: Some(&merged.plan) };
         fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
-            if !rules.includes(change.path) {
+            if !rules.includes(change.path) && !merged.plan.conflicts.contains_key(change.path) {
                 return Err(Error::unsupported("sparse merge changes an excluded path"));
             }
             Ok(())
@@ -60,9 +68,10 @@ pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::
     check(ctx, image, pull, false)
 }
 
-pub(super) fn sparse_forward<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
-    if image.extension(b"sdir").is_some() || image.shared_base().is_some() {
-        return Err(Error::unsupported("fast-forward with collapsed or split sparse checkout"));
+pub(super) fn sparse_merge<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, ours: bool) -> Result<()> {
+    // The ours strategy does not install an overlay or check out any paths.
+    if !ours && image.extension(b"sdir").is_some() || image.shared_base().is_some() {
+        return Err(Error::unsupported("merge with collapsed or split sparse checkout"));
     }
     check(ctx, image, false, true)
 }

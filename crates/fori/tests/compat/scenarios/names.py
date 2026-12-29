@@ -783,6 +783,35 @@ def veto(r):
     yield step('show-ref')
 
 
+def edit_notes(r):
+    seed(r)
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'initial\n').strip().decode()
+    r.write('edit-note', b'#!/bin/sh\nsed -i.bak "1s/^/edited: /" "$1" && rm "$1.bak"\n').chmod(0o755)
+    r.env['GIT_EDITOR'] = './edit-note'
+    yield step('notes', 'add', '-c', blob)
+    yield step('notes', 'show')
+    yield step('notes', 'append', '-m', 'second', '-e')
+    yield step('notes', 'show')
+
+
+def rewrite_notes(r):
+    seed(r)
+    r.setup('notes', 'add', '-m', 'first')
+    r.setup('notes', '--ref=side', 'add', '-m', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('notes', 'add', '-m', 'second')
+    r.setup('commit', '--allow-empty', '-qm', 'third')
+    copy = ('notes', 'copy', '--for-rewrite=rebase')
+    yield step(*copy, data=b'invalid\n')
+    r.setup('config', 'notes.rewriteRef', 'refs/notes/*')
+    yield step('-c', 'notes.rewrite.rebase=false', *copy, data=b'invalid\n')
+    yield step(*copy, data=b'HEAD~2 HEAD\nHEAD~ HEAD\n')
+    yield step('notes', 'show')
+    yield step('notes', '--ref=side', 'show')
+    yield step('notes', 'remove', '--stdin', data=b'HEAD~2\nHEAD~\n')
+    yield step('notes', 'list')
+
+
 def notes(r):
     seed(r)
     yield step('notes', 'get-ref')
@@ -1005,7 +1034,7 @@ def tags(r):
 
 cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
-         'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
+         'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,

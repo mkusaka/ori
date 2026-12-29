@@ -4,7 +4,7 @@ use crate::{
     stage::Snapshot,
     working::{self, Action, LockedIndex, Updates},
 };
-use fori_core::{Error, HashKind, ObjectKind, Result, hash_object};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use fori_odb::ObjectStore;
 use std::path::Path;
 
@@ -184,41 +184,71 @@ pub(super) fn lock<H: HashKind>(
     reservation.bind(base)
 }
 
+// Tree construction must see the new leaves without publishing blobs before
+// the final sparse image and the original index under lock are both checked.
+struct PatchTrees<'a, H: HashKind> {
+    existing: crate::stage::Store<'a, H>,
+    blobs: std::collections::HashSet<Id<H>>,
+    pending: std::cell::RefCell<fori_odb::Transaction<'a, H>>,
+}
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for PatchTrees<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.existing.read_tree(id, out)
+    }
+}
+
+impl<H: HashKind> fori_diff::PublishTrees<H> for PatchTrees<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        for batch in ids.split(|id| self.blobs.contains(id)).filter(|batch| !batch.is_empty()) {
+            self.existing.verify(batch)?;
+        }
+        Ok(())
+    }
+
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
+        self.pending.borrow_mut().write(ObjectKind::Tree, data)
+    }
+}
+
 pub(super) fn publish_sparse<H: HashKind>(
     ctx: &Context<'_>,
-    base: Snapshot<H>,
+    mut base: Snapshot<H>,
     store: &ObjectStore<H>,
     opts: &Options,
     changes: &[Change],
     rules: &crate::sparse_checkout::Rules,
 ) -> Result<()> {
+    let advise = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    let mut trees = PatchTrees {
+        existing: crate::stage::Store(store),
+        blobs: Default::default(),
+        pending: std::cell::RefCell::new(store.transaction()),
+    };
     let mut updates = Updates::for_image(&base);
     for change in changes {
         let Some((bytes, mode)) = &change.result else { return Err(Error::unsupported("sparse patch deletion")) };
-        let id = hash_object::<H>(ObjectKind::Blob, bytes)?;
-        // sparse_reset verifies every leaf before publishing trees. New
-        // blobs need a shared pending object transaction with that check.
-        if !store.contains(&id)? {
-            return Err(Error::unsupported("new patch blob in a sparse directory"));
-        }
+        let id = trees.pending.get_mut().write(ObjectKind::Blob, bytes)?;
+        trees.blobs.insert(id);
         updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
     }
-    let advise = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
-    updates.sparse_reset(
-        ctx,
-        base,
-        |dir| !rules.includes(dir),
-        || {
-            if advise {
-                crate::sparse_checkout::expansion_advice(ctx);
-            }
-            if opts.target == Target::Both {
-                worktree(ctx.root()?, changes, &opts.prefix, true)
-            } else {
-                Ok(Vec::new())
-            }
-        },
-    )
+    let image = updates.project(ctx, &base)?;
+    let plan = image.splice(&[], &Default::default())?.discard_tree();
+    let (_, payload) = fori_diff::trees_for_splice(&trees, &plan)?;
+    let mut bytes = Vec::new();
+    plan.write(Some(&payload), &mut bytes)?;
+    let collapsed = fori_index::Index::<H>::parse(bytes)?.collapse_sparse(|dir| !rules.includes(dir))?;
+    let reservation = LockedIndex::reserve(ctx, &base)?;
+    base.index = fori_index::Image::open(collapsed, base.timestamp(), false)?;
+    // Replaying the same stages on this projection only fills in stat data.
+    let checked = reservation.bind(base)?.check(ctx, updates)?;
+    checked.publish_sparse(ctx, None, || {
+        trees.pending.into_inner().commit()?;
+        if advise {
+            crate::sparse_checkout::expansion_advice(ctx);
+        }
+        if opts.target == Target::Both { worktree(ctx.root()?, changes, &opts.prefix, true) } else { Ok(Vec::new()) }
+    })
 }
 
 pub(super) fn publish<H: HashKind>(

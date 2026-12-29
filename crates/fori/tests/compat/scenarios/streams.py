@@ -317,6 +317,15 @@ def branches(r):
     yield step('show-branch', '--reflog=2,1', '--list', 'branch10')
 
 
+def export_tagger(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    target = r.setup('rev-parse', 'HEAD').strip()
+    raw = b'object ' + target + b'\ntype commit\ntag legacy\n\nmessage\n'
+    tag = r.setup('hash-object', '--literally', '-t', 'tag', '-w', '--stdin', data=raw).strip().decode()
+    r.setup('update-ref', 'refs/tags/legacy', tag)
+    yield step('fast-export', '--fake-missing-tagger', 'legacy')
+
+
 def export_sources(r):
     r.setup('commit', '--allow-empty', '-qm', 'root')
     r.setup('switch', '-qc', 'other')
@@ -345,6 +354,7 @@ def export(r):
     for args in [('--signed-tags=verbatim',), ('--use-done-feature',),
                  ('HEAD',), ('--all',), ('--no-data', 'HEAD'),
                  ('--show-original-ids', '--use-done-feature', '--all'),
+                 ('--progress=2', '--all'), ('--progress', '1', '--no-data', '--all'),
                  ('--full-tree', 'HEAD'), ('HEAD^..HEAD',),
                  ('--reference-excluded-parents', 'HEAD^..HEAD'),
                  ('--tag-of-filtered-object=rewrite', '^v1^{commit}', 'v1'),
@@ -352,6 +362,8 @@ def export(r):
                  ('HEAD', '--', 'dir'), ('HEAD', '--', 'missing'),
                  ('HEAD', '--', '--', 'missing'), ('HEAD', '--', '--first-parent'),
                  ('--refspec', 'refs/heads/main:refs/heads/renamed', 'main'),
+                 ('--refspec=refs/heads/*:refs/export/heads/*', '--refspec=refs/tags/*:refs/export/tags/*',
+                  'refs/heads/main', 'refs/heads/main', 'refs/tags/v1'),
                  ('--refspec', ':refs/heads/deleted')]:
         yield step('fast-export', *args)
     yield step('fast-export', '--import-marks-if-exists=.git/exported',
@@ -400,7 +412,8 @@ def pairs(r):
         yield step('diff-tree', '-r', '--stdin', *args, data=requests)
 
 
-cases = {'streams.modified': modified, 'streams.ingest': ingest, 'streams.import-policy': import_policy,
+cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
+         'streams.import-policy': import_policy,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,

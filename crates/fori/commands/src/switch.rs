@@ -1345,7 +1345,10 @@ fn install_checked<H: HashKind>(
         }
         if let Some(rules) = &sparse_rules {
             let gitlink = next.or(index).is_some_and(|item| item.mode == 0o160000);
-            let excluded = !rules.includes_entry(path, gitlink);
+            // A conflicted file must be available for resolution even when
+            // the clean version would have been skipped.
+            let conflict = operation == Operation::Integrate && overlay.as_ref().is_some_and(|o| o.replaces(path));
+            let excluded = !conflict && !rules.includes_entry(path, gitlink);
             if gitlink
                 && index == next
                 && !collapsed
@@ -1368,11 +1371,10 @@ fn install_checked<H: HashKind>(
                 continue;
             }
             if !excluded && entry.is_some_and(|e| e.flags.skip_worktree) {
-                if gitlink || index != next || work.stat(state.path)?.is_some() {
+                if gitlink || !conflict && index != next || work.stat(state.path)?.is_some() {
                     return Err(Error::unsupported("sparse checkout with stale skip bits"));
                 }
-                // The patterns widened. A previously skipped file needs a
-                // worktree write even when both trees have the same blob.
+                // Write the skipped file even when both trees have the same blob.
                 state.trees = Trees::One;
                 state.index = None;
                 paths.push(state);

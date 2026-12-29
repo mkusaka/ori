@@ -579,6 +579,23 @@ def note_refs(r):
         yield step('-c', config, 'log', *flags)
         yield step('-c', config, 'log', '--format=%H %s%n%N', *flags)
     yield step('show', '--notes=x', '-s')
+    yield step('log', '--pretty=raw', '--show-notes')
+    yield step('show', '-s', '--show-notes=x')
+    yield step('log', '--no-standard-notes', '--show-notes=x', '--standard-notes')
+    yield step('log', '--show-notes=y', '--show-notes=x', '--no-standard-notes')
+
+
+def full_diff(r):
+    seed(r)
+    r.write('b', b'unrelated\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'only b')
+    r.write('a', b'new\n')
+    r.write('b', b'changed\n')
+    r.setup('commit', '-qam', 'both')
+    yield step('log', '-p', '--pretty=%H', '--full-diff', '--parents', '--', 'a')
+    yield step('show', '--full-diff', '--output-indicator-new=>', '--output-indicator-old=<',
+               '--output-indicator-context=.', '--', 'a')
 
 
 def depth_limit(r):
@@ -960,7 +977,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

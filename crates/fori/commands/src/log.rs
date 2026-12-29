@@ -212,6 +212,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         .unwrap_or(b"UTF-8");
     let mut minimum = None;
     let mut notes = notes::Selection::default();
+    let mut standard_notes = None;
+    let mut notes_by_default = false;
+    let mut full_diff = false;
     if let Some(value) = ctx.repo.config.get("log.diffmerges")
         && !matches!(
             value,
@@ -271,9 +274,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         match arg {
             b"--" => {
                 walk.push(a.clone());
-                diff.push(a.clone());
                 walk.extend_from_slice(iter.as_slice());
-                diff.extend_from_slice(iter.as_slice());
+                if !full_diff {
+                    diff.push(a.clone());
+                    diff.extend_from_slice(iter.as_slice());
+                }
                 break;
             }
             _ if end_options => {
@@ -435,12 +440,24 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                     String::from_utf8_lossy(value)
                 )));
             }
-            b"--notes" => {
+            b"--full-diff" => full_diff = true,
+            b"--notes" | b"--show-notes" => {
                 notes.enabled = Some(true);
-                notes.defaults = true;
+                standard_notes = Some(true);
             }
+            b"--show-notes-by-default" => notes_by_default = true,
+            b"--standard-notes" => {
+                notes.enabled.get_or_insert(false);
+                standard_notes = Some(true);
+            }
+            b"--no-standard-notes" => standard_notes = Some(false),
             b"--no-notes" => {
+                standard_notes = Some(false);
                 notes = notes::Selection { enabled: Some(false), ..Default::default() };
+            }
+            _ if let Some(name) = arg.strip_prefix(b"--show-notes=") => {
+                standard_notes.get_or_insert(true);
+                notes.add(name);
             }
             _ if arg.starts_with(b"--notes=") => notes.add(arg.strip_prefix(b"--notes=").unwrap_or_default()),
             b"--mailmap" | b"--use-mailmap" => fmt.use_map = true,
@@ -603,7 +620,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     }
     if let Some(paths) = &stdin {
         crate::rev_list::input::append_paths(&mut walk, paths);
-        crate::rev_list::input::append_paths(&mut diff, paths);
+        if !full_diff {
+            crate::rev_list::input::append_paths(&mut diff, paths);
+        }
     }
     if fmt.style == b"raw" && !explicit_decorate {
         fmt.decorate = false;
@@ -652,7 +671,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         list.revs.push(&merge_range);
     }
     list.walk.simplify_merges |= simplify;
-    if fmt.show_parents && !show && list.has_paths() && !list.walk.simplify_merges {
+    if fmt.show_parents && fmt.custom().is_none() && !show && list.has_paths() && !list.walk.simplify_merges {
         return Err(Error::unsupported("rewritten parent display"));
     }
     if graph.enabled && list.walk.order == fori_history::Order::Default {
@@ -782,6 +801,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     } else {
         None
     };
+    notes.defaults = standard_notes.unwrap_or(false);
+    if standard_notes == Some(false) && notes.extra.is_empty() {
+        notes.enabled = Some(false);
+    }
+    if notes_by_default {
+        notes.enabled.get_or_insert(true);
+    }
     fmt.notes_disabled = notes.enabled == Some(false);
     notes
         .enabled
@@ -1508,6 +1534,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     filter.highlight(&highlighted, &mut out)?;
                 } else {
                     entry.render_with_parents(&opts.fmt, &mut out, display_parents)?;
+                }
+                // The raw formatter returns immediately after the commit body.
+                if opts.fmt.style == b"raw" {
+                    out.extend_from_slice(&note);
                 }
                 if !opts.fmt.multiline() && !opts.fmt.separator {
                     out.push(opts.term);

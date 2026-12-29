@@ -241,10 +241,14 @@ fn select<'a, H: HashKind>(
             if work.stat_candidate(RepoPath::new(name)?, &mut missing)?.is_some() {
                 return Err(Error::unsupported("materialized sparse restore"));
             }
-            if target.is_some_and(|item| item != value(entry)) && spec.matches(path, None)? {
+            if target.is_none_or(|item| item == value(entry)) || !spec.matches(path, None)? {
+                continue;
+            }
+            // Replacing a skipped leaf from a tree clears its skip bit. A
+            // worktree-only restore must not change the index this way.
+            if !opts.staged || index.extension(b"sdir").is_some() || entry.mode == 0o160000 {
                 return Err(Error::unsupported("restore changed skipped entry"));
             }
-            continue;
         }
         if opts.work && cached.is_some_and(|e| e.mode == 0o160000) && source.first_descendant(path)?.is_some() {
             return Err(Error::unsupported("restore over submodule directory"));
@@ -315,6 +319,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
         }
         let mut leaves = Leaves::default();
+        let prefixes = Pathspec::parse(&ctx.repo.layout.prefix, &opts.paths)?.literal_prefixes();
         let mut cursor = base.index.cursor();
         read_tree::unpack_except(
             &Store(&objects),
@@ -325,7 +330,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             },
             |dir, id| {
                 let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
-                if entry.id != id {
+                // A changed subtree outside every positive prefix is irrelevant.
+                if entry.id != id
+                    && prefixes
+                        .as_ref()
+                        .is_none_or(|paths| paths.iter().any(|p| dir.starts_with(p) || p.starts_with(dir)))
+                {
                     return Err(Error::unsupported("restore changed sparse directory"));
                 }
                 Ok(true)

@@ -804,6 +804,45 @@ def reset_blocked_child(r):
     yield step('ls-files', '-t')
 
 
+def restore_source(r):
+    for text in (b'before\n', b'after\n'):
+        for path in ('inside/a', 'outside/b'):
+            r.write(path, text)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', text.decode().strip())
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('restore', '--source=HEAD^', '--staged', 'inside')
+    yield step('ls-files', '--sparse', '-t')
+    r.setup('reset', '--hard')
+    r.setup('sparse-checkout', 'reapply', '--no-sparse-index')
+    yield step('restore', '--source=HEAD^', '--staged', '.')
+    yield step('ls-files', '-t')
+    assert not (r.root / 'outside/b').exists()
+    r.setup('reset', '--hard')
+    r.setup('sparse-checkout', 'reapply')
+    yield step('checkout', 'HEAD^', '--', '.')
+    assert (r.root / 'outside/b').read_bytes() == b'before\n'
+
+
+def stash_create(collapsed):
+    def scenario(r):
+        for path in ('inside/a', 'outside/b'):
+            r.write(path, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--sparse-index' if collapsed else '--no-sparse-index', 'inside')
+        yield step('stash', 'create')
+        r.write('inside/a', b'working\n')
+        yield step('stash', 'create')
+        r.setup('add', 'inside/a')
+        r.write('inside/a', b'changed again\n')
+        yield step('stash', 'create', 'snapshot')
+        yield step('reset', '-q', '--refresh', '--', ':(prefix:0)inside/a')
+        yield step('ls-files', '--sparse', '-t')
+        assert not (r.root / 'outside/b').exists()
+    return scenario
+
+
 def apply_outside(r):
     for path in ('inside/a', 'outside/b', 'outside/c', 'other/d'):
         r.write(path, b'base\n')
@@ -814,6 +853,16 @@ def apply_outside(r):
     patch = r.setup('diff', 'HEAD^', 'HEAD')
     r.setup('reset', '--hard', 'HEAD^')
     r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    fresh = b'--- a/outside/b\n+++ b/outside/b\n@@ -1 +1 @@\n-base\n+fresh\n'
+    yield step('apply', '--cached', data=fresh)
+    yield step('ls-files', '-s', '--sparse')
+    assert not (r.root / 'outside/b').exists()
+    r.setup('reset', '--hard')
+    r.setup('sparse-checkout', 'reapply')
+    yield step('apply', '--index', data=fresh.replace(b'+fresh', b'+written'))
+    assert (r.root / 'outside/b').read_bytes() == b'written\n'
+    r.setup('reset', '--hard')
+    r.setup('sparse-checkout', 'reapply')
     yield step('apply', '--index', data=patch)
     assert (r.root / 'outside/b').read_bytes() == b'changed\n'
     yield step('reset', '--hard')
@@ -827,7 +876,7 @@ def apply_outside(r):
     assert not (r.root / 'outside/b').exists()
 
 
-def merge_inside(r):
+def merge_branches(r):
     for path in ('inside/file', 'outside/file'):
         r.write(path, b'base\n')
     r.setup('add', '.')
@@ -838,6 +887,28 @@ def merge_inside(r):
     r.setup('checkout', '-q', 'main')
     r.write('inside/file', b'main\n')
     r.setup('commit', '-qam', 'main')
+
+
+def merge_ours(r):
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('merge', '-s', 'ours', 'topic')
+    yield step('rev-parse', 'HEAD^{tree}', 'HEAD^2')
+    yield step('ls-files', '-t', '--sparse')
+    assert not (r.root / 'outside/file').exists()
+
+
+def merge_outside(r):
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'outside')
+    assert not (r.root / 'inside/file').exists()
+    yield step('merge', '-s', 'recursive', 'topic')
+    yield step('ls-files', '-t', '--stage')
+    assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
+
+
+def merge_inside(r):
+    merge_branches(r)
     r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
     yield step('merge', 'topic')
     yield step('ls-files', '-t', '--stage')
@@ -860,6 +931,11 @@ def reapply_staged(r):
 cases['sparse.checkout-staged'] = checkout_staged
 cases['sparse.reset-blocked-child'] = reset_blocked_child
 cases['sparse.merge-inside'] = merge_inside
+cases['sparse.merge-ours'] = merge_ours
+cases['sparse.merge-outside'] = merge_outside
+cases['sparse.restore-source'] = restore_source
+cases['sparse.stash-create'] = stash_create(False)
+cases['sparse.stash-create-index'] = stash_create(True)
 cases['sparse.apply-outside'] = apply_outside
 cases['sparse.reapply-staged'] = reapply_staged
 cases.update({f'sparse.add-inside.v{v}': add_inside(v) for v in (2, 4)})

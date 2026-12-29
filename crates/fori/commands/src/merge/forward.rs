@@ -373,7 +373,6 @@ fn execute<H: HashKind>(
     let sparse_merge = !sparse_forward
         && action.is_none()
         && group.is_none()
-        && !opts.ours
         && !autostash
         && !recursive
         && opts.methods.len() <= 1
@@ -382,7 +381,7 @@ fn execute<H: HashKind>(
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let snapshot = if sparse_merge || sparse_forward {
         let snapshot = pending_index::<H>(ctx, false)?;
-        super::preflight::sparse_forward(ctx, &snapshot.index)?;
+        super::preflight::sparse_merge(ctx, &snapshot.index, opts.ours)?;
         snapshot
     } else {
         check_index::<H>(ctx, action.is_some(), action.is_some())?
@@ -422,7 +421,7 @@ fn execute<H: HashKind>(
     let mut graph = ranges::history(ctx, &objects)?;
     let pull_root = recursive.then(|| ctx.root().map(std::path::Path::to_owned)).transpose()?;
     let children = pull_root.as_deref().map(|root| switch::nested::Pull::new(root, action.unwrap_or(b"pull")));
-    if sparse_merge && graph.is_ancestor(before, next)? {
+    if sparse_merge && !opts.ours && graph.is_ancestor(before, next)? {
         return Err(Error::unsupported("sparse merge strategy for fast-forward"));
     }
     if graph.is_ancestor(next, before)? {
@@ -517,7 +516,10 @@ fn execute<H: HashKind>(
                 result => result?,
             }
         };
-        if sparse_merge {
+        if sparse_merge && opts.ours && !staged.is_empty() {
+            return Err(Error::unsupported("sparse ours merge with staged changes"));
+        }
+        if sparse_merge && !opts.ours {
             // Check the exact plan that will be installed, including clean edits.
             let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, old, &merged)?;
             if !dirty.is_empty() {

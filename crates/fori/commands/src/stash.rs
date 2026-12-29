@@ -461,7 +461,8 @@ pub(crate) fn create<H: HashKind>(
     if hooks.find("post-index-change").is_some() || hooks.configured("post-index-change")?.next().is_some() {
         return Err(Error::unsupported("stash temporary-index hooks"));
     }
-    if ctx.repo.config.boolean("core.sparsecheckout", false)? || ctx.repo.config.boolean("submodule.recurse", false)? {
+    let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    if sparse && (push || capture.is_some()) || ctx.repo.config.boolean("submodule.recurse", false)? {
         return Err(Error::unsupported("sparse or recursive stash"));
     }
     let reuse_scan = push
@@ -586,6 +587,11 @@ pub(crate) fn create<H: HashKind>(
             && e.flags == Default::default()
             && actual.is_none_or(|file| file.mode & 0o170000 == 0o040000)
         {
+            continue;
+        }
+        // Explicit create does not reset the worktree. An absent skipped
+        // entry stays in both saved trees, including a collapsed subtree.
+        if sparse && e.flags.skip_worktree && actual.is_none() && !e.flags.intent_to_add && !e.flags.assume_valid {
             continue;
         }
         let in_scope = !scoped || spec.matches(e.path, None)?;
