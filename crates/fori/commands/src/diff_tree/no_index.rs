@@ -335,6 +335,7 @@ impl<H: HashKind> Comparison<H> {
             self.changed |= self.render.file(&self.opts, file, false, None)?;
         }
         if let Some(quote) = self.opts.merge_summary {
+            q.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
             // Different root labels alone do not make a modification a rename.
             for pair in &mut q.pairs {
                 if pair.status == b'M' {
@@ -425,7 +426,7 @@ fn run<H: HashKind>(
     compare.compare(&left, &right, &mut PathBuf::new(), 0)?;
     compare.emit(left.kind == Kind::Tree || right.kind == Kind::Tree)?;
     let render = &mut compare.render;
-    if compare.opts.pickaxe_all && !render.picked {
+    if render.discard(&compare.opts) {
         return Ok(ExitStatus::Success);
     }
     render.finish_patch(&compare.opts);

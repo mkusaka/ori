@@ -411,6 +411,19 @@ def am_abort(r):
     assert not r.setup('ls-files', 'child') and (r.root/'child/keep').read_bytes() == b'untouched\n'
 
 
+def ancestor_blob(r):
+    # Git t1512: the blob and its containing tree share nine leading digits in SHA-1.
+    r.write('a0blgqsjc', b'0\n1\n2\n3\n4\n5\n6\n7\n8\n9\n\nb1rwzyc3\n')
+    r.setup('add', 'a0blgqsjc')
+    tree = r.setup('write-tree')
+    prefix = r.setup('rev-parse', ':a0blgqsjc')[:9]
+    if r.algo == 'sha1':
+        assert tree.startswith(prefix)
+    patch = (b'diff --git a/file b/file\nindex ' + prefix + b'..ffffff 100644\n'
+             b'--- a/file\n+++ b/file\n@@ -12 +12,2 @@\n b1rwzyc3\n+more\n')
+    yield step('apply', '--build-fake-ancestor=ancestor', data=patch)
+
+
 def apply_ancestor(r):
     r.write('f', b'one\n')
     r.setup('add', 'f')
@@ -1125,6 +1138,20 @@ def am_copy_rules(r):
     yield step('am', data=mail)
 
 
+def am_no_utf8(r):
+    r.write('f', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for i in ('one', 'two'):
+        r.write('f', i.encode() + b' caf\xe9\n')
+        r.setup('commit', '-qam', i + ' café\n\nété', '--author=Fréd <test@example.org>')
+        mail = r.setup('-c', 'i18n.logOutputEncoding=ISO8859-1', 'format-patch', '--stdout', '-1')
+        r.write(i, mail)
+    r.setup('reset', '--hard', 'HEAD~2')
+    yield step('am', '--no-utf8', 'one', 'two')
+    yield step('cat-file', 'commit', 'HEAD')
+
+
 def patch_encoding(r):
     for name in ('base', 'tip'):
         r.write('f', name.encode() + b'\n')
@@ -1157,6 +1184,42 @@ def selected_mail(r):
     yield step('mailinfo', 'message', 'patch', data=mail)
     r.setup('reset', '--hard', 'HEAD^')
     yield step('am', data=mail)
+
+
+def rename_size(r):
+    r.write('old', b'line\n' * 10)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('rm', '-q', 'old')
+    r.write('large', b'other\n' * 100)
+    r.write('new', b'line\n' * 20)
+    r.setup('add', '.')
+    for threshold in ('-M50%', '-M51%'):
+        yield step('diff', '--cached', threshold, '--name-status')
+
+
+def pickaxe_filter(r):
+    r.write('modified', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('modified', b'needle\n')
+    r.write('added', b'other  \n')
+    r.write('also', b'needle\n')
+    r.setup('add', '.')
+    for flags in (('-Sneedle', '--diff-filter=M*'), ('-Gother', '--diff-filter=M*'),
+                  ('-Gother', '--pickaxe-all', '--diff-filter=M*'),
+                  ('-Smissing', '--pickaxe-all', '--diff-filter=M*'),
+                  ('-Sneedle', '--pickaxe-all', '--diff-filter=D*'),
+                  ('-Sneedle', '--pickaxe-all', '--diff-filter=Aa')):
+        yield step('diff', '--cached', '--exit-code', '--name-status', *flags)
+    yield step('diff', '--cached', '--check', '-Gother', '--diff-filter=M*')
+    yield step('diff', '--cached', '--stat', '-Sneedle', '--diff-filter=M*')
+    r.write('left/a', b'old\n')
+    r.write('right/a', b'needle\n')
+    r.write('right/b', b'other\n')
+    yield step('diff', '--no-index', '-Sneedle', '--summary', '--diff-filter=M*', 'left', 'right')
+    for extra in ((), ('--pickaxe-all',)):
+        yield step('diff', '--no-index', '-Gother', '--diff-filter=M*', *extra, 'left', 'right')
 
 
 def diff_selection(r):
@@ -1477,7 +1540,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-copy-rules': am_copy_rules,
          'patches.selected-mail': selected_mail,
          'patches.patch-encoding': patch_encoding,
+         'patches.am-no-utf8': am_no_utf8,
          'patches.diff-selection': diff_selection,
+         'patches.pickaxe-filter': pickaxe_filter,
+         'patches.rename-size': rename_size,
          'patches.indexed-rejects': indexed_rejects,
          'patches.verbose-apply': verbose_apply,
          'patches.mail-transport': mail_transport,
@@ -1493,6 +1559,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-retire': am_retire,
          'patches.am-abort': am_abort,
          'patches.apply-ancestor': apply_ancestor,
+         'patches.ancestor-blob': ancestor_blob,
          'patches.apply-operands': apply_operands,
          'patches.inline-colour': inline_colour,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,

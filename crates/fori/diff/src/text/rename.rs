@@ -58,14 +58,17 @@ impl Signature {
     /// Like diffcore-rename, reject impossible sizes before walking either span list.
     pub fn score_at(&self, destination: &Self, minimum: u16) -> u16 {
         let size = self.size.max(destination.size);
-        if size == 0
-            || self.size.min(destination.size) as u128 * u128::from(MAX_SCORE) < size as u128 * u128::from(minimum)
-        {
+        if !possible(self.size as u64, destination.size as u64, minimum) {
             return 0;
         }
         let (common, _) = self.copied_and_added(destination);
         ((common as u128 * u128::from(MAX_SCORE)) / size as u128) as u16
     }
+}
+
+/// Even copying every byte of the smaller file must reach the requested similarity.
+pub fn possible(a: u64, b: u64, minimum: u16) -> bool {
+    a.max(b) != 0 && u128::from(a.min(b)) * u128::from(MAX_SCORE) >= u128::from(a.max(b)) * u128::from(minimum)
 }
 
 /// A deleted or added path; omit empty blobs when --no-rename-empty is set.
@@ -262,6 +265,8 @@ mod tests {
     }
     #[test]
     fn size_bound_includes_the_threshold() {
+        assert!(!possible(4096, (1 << 36) + 1, MAX_SCORE / 2));
+        assert!(possible(u64::MAX, u64::MAX, MAX_SCORE));
         let a = Signature::new(b"a\n", false);
         let b = Signature::new(b"a\nb\n", false);
         assert_eq!(a.score_at(&b, 30000), 30000);

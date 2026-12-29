@@ -790,9 +790,6 @@ impl Options {
         }
         words.compile(ctx, config, &mut options)?;
         options.pickaxe = search.compile()?;
-        if options.pickaxe.is_some() && options.statuses.all_or_none() {
-            return Err(Error::unsupported("all-or-none pickaxe filter"));
-        }
         options.pickaxe_all &= options.pickaxe.is_some();
         let no_output = suppressed
             && !options.patch

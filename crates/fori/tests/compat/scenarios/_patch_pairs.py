@@ -41,13 +41,21 @@ def algorithms(r, count=2000):
     # Both independently built fixtures must publish the same pack names.
     r.setup('config', 'pack.threads', '1')
     r.setup('fast-import', '--quiet', data=data)
+    r.setup('update-server-info')
     target = r.setup('rev-parse', 'HEAD^{tree}')
     flags = ('--minimal', '-w', '-b', '--ignore-blank-lines')
     for algorithm in ('myers', 'minimal', 'patience', 'histogram'):
         # Keep the ignored-change results without walking thousands of loose
         # files in every before/after snapshot of the next algorithm.
         if algorithm != 'myers':
-            r.setup('repack', '-ad', '--keep-unreachable', '-q')
+            # Repack walks unreachable loose objects in directory order. Feed
+            # them in ID order and add at most one new pack to the catalog.
+            objects = r.root / '.git/objects'
+            loose = sorted(p.parent.name + p.name for p in objects.glob('[0-9a-f][0-9a-f]/*'))
+            if loose:
+                r.setup('pack-objects', '-q', '.git/objects/pack/pack', data=('\n'.join(loose) + '\n').encode())
+                r.setup('prune-packed')
+                r.setup('update-server-info')
         for enabled in itertools.product((False, True), repeat=len(flags)):
             extra = itertools.compress(flags, enabled)
             args = ('diff', '--text', '--full-index', '--diff-algorithm=' + algorithm,

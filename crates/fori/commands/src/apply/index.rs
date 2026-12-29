@@ -5,7 +5,7 @@ use crate::{
     working::{self, Action, LockedIndex, Updates},
 };
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
-use fori_odb::ObjectStore;
+use fori_odb::{ObjectStore, Prefix};
 use std::{io::Write, path::Path};
 
 pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patches: &[Patch<'_>]) -> Result<()> {
@@ -25,13 +25,7 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patc
         let id = if patch.gitlink() {
             patch.link_id::<H>(true)?
         } else if let Some((prefix, _)) = patch.index {
-            let fori_odb::Prefix::One(id) = store.find_prefix(prefix)? else {
-                return Err(Error::invalid("unknown patch preimage"));
-            };
-            if store.header(&id)?.0 != ObjectKind::Blob {
-                return Err(Error::invalid("expected blob preimage"));
-            }
-            id
+            ancestor_blob(&store, prefix)?
         } else if patch.hunks.is_empty() && patch.binary.is_none() {
             Snapshot::<H>::read(&ctx.repo.layout.index_file)?
                 .index
@@ -66,6 +60,23 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patc
     let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
     lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
     lock.commit()
+}
+
+fn ancestor_blob<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8]) -> Result<Id<H>> {
+    match store.find_prefix(prefix)? {
+        Prefix::One(id) if store.header(&id)?.0 == ObjectKind::Blob => Ok(id),
+        Prefix::One(_) => Err(Error::invalid("expected blob preimage")),
+        Prefix::None => Err(Error::invalid("unknown patch preimage")),
+        Prefix::Ambiguous => {
+            let mut blob = None;
+            for id in crate::revision::ambiguity::candidates(store, prefix)? {
+                if store.header(&id)?.0 == ObjectKind::Blob && blob.replace(id).is_some() {
+                    return Err(Error::invalid("ambiguous patch preimage"));
+                }
+            }
+            blob.ok_or_else(|| Error::invalid("unknown patch preimage"))
+        }
+    }
 }
 
 fn save_mail_index<H: HashKind>(

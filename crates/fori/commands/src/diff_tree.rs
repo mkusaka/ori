@@ -652,7 +652,7 @@ impl<H: HashKind> Output<'_, H> {
             }
             result => result?,
         };
-        if opts.pickaxe_all && !self.render.picked {
+        if self.render.discard(opts) {
             self.render = Render::default();
             self.queue.clear();
             return Ok(());
