@@ -1098,6 +1098,20 @@ def ref_uri_clone(r):
     yield step('-C', '../copy', 'refs', 'list')
 
 
+def mktag_options(r):
+    seed(r)
+    head = r.setup('rev-parse', 'HEAD').strip()
+    tag = b'object ' + head + b'\ntype commit\ntag mytag\ntagger T A Gger <tagger@example.com> 1206478233 -0500\n'
+    yield step('mktag', '--end-of-options', data=tag)
+    yield step('mktag', '--unknown-option', data=tag)
+    yield step('mktag', '--strict', '--end-of-options', '--unknown-option', data=tag)
+    yield step('mktag', '--no-str', '--', '-x', data=tag)
+    yield step('mktag', '--str', data=tag)
+    yield step('mktag', '-x', data=tag)
+    yield step('mktag', '--no-strict=bad', data=tag)
+    yield step('mktag', '-h')
+
+
 def ref_uri_empty_clone(r):
     seed(r)
     target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
@@ -1450,6 +1464,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-init': ref_uri_init,
          'names.ref-uri-clone': ref_uri_clone,
          'names.ref-uri-empty-clone': ref_uri_empty_clone,
+         'names.mktag-options': mktag_options,
          'names.ref-uri-record': ref_uri_record,
          'names.ref-uri-stage': ref_uri_stage,
          'names.ref-uri-linked': ref_uri_linked,

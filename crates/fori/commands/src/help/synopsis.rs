@@ -171,7 +171,7 @@ pub(super) fn lookup(name: &[u8]) -> Option<&'static str> {
         b"merge-tree" => {
             "usage: git merge-tree [--write-tree] [<options>] <branch1> <branch2>\n   or: git merge-tree [--trivial-merge] <base-tree> <branch1> <branch2>"
         }
-        b"mktag" => "usage: git mktag",
+        b"mktag" => "usage: git mktag\n\n    --[no-]strict         enable more strict checking\n",
         b"mktree" => "usage: git mktree [-z] [--missing] [--batch]",
         b"multi-pack-index" => {
             "usage: git multi-pack-index [<options>] write [--preferred-pack=<pack>]\n         [--[no-]bitmap] [--[no-]incremental] [--[no-]stdin-packs]\n         [--refs-snapshot=<path>] [--[no-]write-chain-file]\n         [--base=<checksum>]\n   or: git multi-pack-index [<options>] compact [--[no-]incremental]\n         [--[no-]bitmap] [--base=<checksum>] [--[no-]write-chain-file]\n         <from> <to>\n   or: git multi-pack-index [<options>] verify\n   or: git multi-pack-index [<options>] expire\n   or: git multi-pack-index [<options>] repack [--batch-size=<size>]"

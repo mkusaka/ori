@@ -5,12 +5,10 @@ use std::ops::Range;
 /// Candidate order is significant (e.g. Git's revision disambiguation rules).
 #[derive(Clone, Copy)]
 pub enum Query<'a> {
+    /// Resolve the entire caller-bounded slice in order; only prefix queries paginate.
     Candidates(&'a [RefName<'a>]),
     /// `refs/` lists ordinary refs. An empty prefix also includes worktree root refs.
-    Prefix {
-        prefix: &'a [u8],
-        after: Option<&'a [u8]>,
-    },
+    Prefix { prefix: &'a [u8], after: Option<&'a [u8]> },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -36,10 +34,11 @@ pub struct RefPage<H: HashKind> {
     bytes: Vec<u8>,
     slots: Vec<Slot<H>>,
     broken: Vec<Range<usize>>,
+    limit: usize,
 }
 impl<H: HashKind> Default for RefPage<H> {
     fn default() -> Self {
-        Self { bytes: Vec::new(), slots: Vec::new(), broken: Vec::new() }
+        Self { bytes: Vec::new(), slots: Vec::new(), broken: Vec::new(), limit: 0 }
     }
 }
 impl<H: HashKind> RefPage<H> {
@@ -61,7 +60,11 @@ impl<H: HashKind> RefPage<H> {
         let saved = self.save(key);
         self.broken.push(saved);
     }
-    pub(crate) fn clear(&mut self) {
+    pub(crate) fn clear(&mut self, query: Query<'_>) {
+        self.limit = match query {
+            Query::Candidates(names) => names.len(),
+            Query::Prefix { .. } => 512,
+        };
         self.broken.clear();
         self.bytes.clear();
         self.slots.clear();
@@ -96,7 +99,7 @@ impl<H: HashKind> RefPage<H> {
             self.report_broken(name);
             return Ok(Next::Done);
         }
-        if self.slots.len() >= 512 {
+        if self.slots.len() >= self.limit {
             return Ok(Next::More);
         }
         let name = self.save(name);

@@ -11,10 +11,32 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut strict = true;
     for arg in args {
         match arg.as_bytes() {
-            b"--strict" => strict = true,
-            b"--no-strict" => strict = false,
-            b"--" => break,
-            arg if arg.starts_with(b"-") => return Ok(ExitStatus::Usage),
+            b"--" | b"--end-of-options" => break,
+            b"-h" | b"--help-all" => return crate::help::usage(ctx.out, b"mktag"),
+            [b'-', b'-', option @ ..] => {
+                let name = option.split(|&b| b == b'=').next().unwrap_or_default();
+                if name == b"no-" {
+                    eprintln!("error: ambiguous option: no- (could be --no-strict or --no-strict)");
+                    return crate::help::usage_error(b"mktag");
+                }
+                strict = if b"strict".starts_with(name) {
+                    true
+                } else if b"no-strict".starts_with(name) {
+                    false
+                } else {
+                    eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                    return crate::help::usage_error(b"mktag");
+                };
+                if name != option {
+                    let option = if strict { "strict" } else { "no-strict" };
+                    eprintln!("error: option `{option}' takes no value");
+                    return Ok(ExitStatus::Usage);
+                }
+            }
+            [b'-', flag, ..] => {
+                eprintln!("error: unknown switch `{}'", char::from(*flag));
+                return crate::help::usage_error(b"mktag");
+            }
             _ => (),
         }
     }

@@ -69,7 +69,7 @@ impl<H: HashKind> Files<H> {
         page: &mut RefPage<H>,
         packed_image: impl FnOnce() -> Result<B>,
     ) -> Result<Next> {
-        page.clear();
+        page.clear(query);
         let (prefix, after) = match query {
             Query::Candidates(names) => return self.candidates(names, page, packed_image),
             Query::Prefix { prefix, after } => (prefix, after),
