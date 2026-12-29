@@ -382,11 +382,31 @@ impl Config {
     fn base(cwd: &Path, args: &[OsString], selection: Selection<'_>) -> Result<(Self, Self)> {
         Ok((Self::files(cwd, selection)?, crate::parameters::command(args)?))
     }
+    /// Git normalizes the system path lexically, but preserves the global path spelling.
+    pub fn system_path() -> PathBuf {
+        let path = PathBuf::from(env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into()));
+        let mut clean = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => (),
+                std::path::Component::ParentDir => {
+                    if !clean.pop() {
+                        return path;
+                    }
+                }
+                other => clean.push(other),
+            }
+        }
+        if path.as_os_str().as_bytes().ends_with(b"/") {
+            clean.push("");
+        }
+        clean
+    }
     fn files(cwd: &Path, selection: Selection<'_>) -> Result<Self> {
         let mut c = Config::default();
         if !env_bool("GIT_CONFIG_NOSYSTEM", false)? {
-            let file = env::var_os("GIT_CONFIG_SYSTEM").unwrap_or_else(|| "/etc/gitconfig".into());
-            if !file.is_empty() {
+            let file = Self::system_path();
+            if !file.as_os_str().is_empty() {
                 load(&mut c, Scope::System, cwd.join(file), selection)?
             }
         }

@@ -21,6 +21,17 @@ def branch_races(base, trace, table, algorithm):
             check(r.git('symbolic-ref HEAD') == b'refs/heads/topic' and r.oid() == r.b, 'lost checkout')
         check(r.run('show-ref --verify --quiet refs/heads/moved').returncode == 1, 'published stale rename')
 
+    # Even when both names point at the same commit, the checkout destination can disappear.
+    for name, command in (('move', 'branch -m topic moved'), ('drop', 'branch -D topic')):
+        r = Repo(base / name, FORI, trace, table, algorithm=algorithm)
+        r.git('branch topic')
+        r.overlap('checkout -q topic', 'create index.lock', command, pause_candidate=True, success=(False, True))
+        check(not r.errors, r.errors)
+        check(r.git('symbolic-ref HEAD') == b'refs/heads/main' and r.oid() == r.b, 'stale checkout')
+        check(r.run('show-ref --verify --quiet refs/heads/topic').returncode == 1, 'topic survived')
+        if name == 'move':
+            check(r.oid('moved') == r.b, 'lost peer rename')
+
 
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:

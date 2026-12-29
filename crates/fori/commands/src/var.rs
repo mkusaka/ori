@@ -134,14 +134,10 @@ fn paths(c: &Config, key: &str) -> Result<Vec<Vec<u8>>> {
             paths.extend(c.path("core.attributesfile")?.or_else(|| xdg().map(|p| p.join("attributes"))))
         }
         _ => {
-            let (disable, default) = if key == "GIT_CONFIG_SYSTEM" {
-                ("GIT_CONFIG_NOSYSTEM", "/etc/gitconfig")
-            } else {
-                ("GIT_ATTR_NOSYSTEM", "/etc/gitattributes")
-            };
+            let system = key == "GIT_CONFIG_SYSTEM";
+            let disable = if system { "GIT_CONFIG_NOSYSTEM" } else { "GIT_ATTR_NOSYSTEM" };
             if !variable(disable).is_some_and(|v| fori_repo::config_boolean(Some(&v)).unwrap_or(false)) {
-                let file = if key == "GIT_CONFIG_SYSTEM" { env::var_os(key) } else { None };
-                paths.push(file.map_or_else(|| PathBuf::from(default), PathBuf::from));
+                paths.push(if system { Config::system_path() } else { PathBuf::from("/etc/gitattributes") });
             }
         }
     }

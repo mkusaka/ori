@@ -20,13 +20,20 @@ pub(super) fn run(
 ) -> Result<ExitStatus> {
     let mut local = Config::default();
     let explicit = file.is_some();
+    let mut list_error = None;
     let config = if let Some(file) = file {
         let data = match fs::read(&file.path) {
             Ok(bytes) => bytes,
             Err(e) if e.kind() == ErrorKind::NotFound && !args.operands.is_empty() => Vec::new(),
             Err(e) => return Err(Error::io("read config", &file.path, e)),
         };
-        local.parse(Source { scope: file.scope, file: Some(file.origin) }, &data)?;
+        if let Err(error) = local.parse(Source { scope: file.scope, file: Some(file.origin) }, &data) {
+            if !args.operands.is_empty() {
+                return Err(error);
+            }
+            // List streams complete entries before reporting a malformed line.
+            list_error = Some(error);
+        }
         if args.includes.unwrap_or(false) {
             let root = ctx.layout.and_then(|layout| layout.worktree.as_deref()).unwrap_or(ctx.cwd);
             local.expand_input(ctx.layout, root)?;
@@ -117,6 +124,9 @@ pub(super) fn run(
             last = Some((source, name, rendered));
         }
     }
+    if let Some(error) = list_error {
+        return Err(error);
+    }
     if let Some((source, name, value)) = last {
         output.write(source, name, value.as_deref())?;
     }
@@ -151,11 +161,9 @@ struct Output<'a, 'b> {
 impl Output<'_, '_> {
     fn path<'a>(&self, source: &'a Source) -> Option<&'a Path> {
         let path = source.file.as_deref()?;
-        Some(if !self.explicit && matches!(source.scope, Scope::Local | Scope::Worktree) {
-            path.strip_prefix(self.cwd).unwrap_or(path)
-        } else {
-            path
-        })
+        let relative = matches!(source.scope, Scope::Local | Scope::Worktree)
+            || (source.scope == Scope::System && Config::system_path().is_relative());
+        Some(if !self.explicit && relative { path.strip_prefix(self.cwd).unwrap_or(path) } else { path })
     }
 
     fn put(&mut self, data: &[u8]) -> Result<()> {

@@ -107,6 +107,18 @@ def config_inputs(r):
     yield step('config', '--file=-', '--includes', 'demo.flag', data=include)
 
 
+def config_origins(r):
+    r.write('system', b'[demo]\nkey=system\n')
+    r.env.pop('GIT_CONFIG_NOSYSTEM', None)
+    r.env['GIT_CONFIG_SYSTEM'] = 'missing/../system'
+    yield step('var', 'GIT_CONFIG_SYSTEM')
+    yield step('config', 'get', '--system', '--show-origin', 'demo.key')
+    yield step('-c', 'demo.key=command', 'config', 'get', '--all', '--show-origin', '--show-scope', 'demo.key')
+    r.write('bad', b'[demo]\nkey=valid\n[broken "sub"\n')
+    yield step('config', 'list', '--file', 'bad')
+    yield step('config', 'get', '--file', 'bad', 'demo.key')
+
+
 def config_selection(r):
     r.write('cfg', b'[http]\nsslVerify=true\n[http "https://*.example.com/"]\nsslVerify=false\n'
             b'[http "https://user@example.com/"]\nproxy=user\n[http "https://example.com/path"]\nproxy=path\n')
@@ -1026,8 +1038,23 @@ def ref_uri_linked(r):
     yield step('worktree', 'add', '-q', '../linked', 'tip')
     yield step('-C', '../linked', 'update-ref', 'refs/worktree/private', 'HEAD')
     yield step('-C', '../linked', 'branch', 'shared', 'HEAD')
+    if target == 'files':
+        yield step('update-ref', 'worktrees/linked/refs/worktree/named', 'HEAD')
+        yield step('-C', '../linked', 'show-ref', '--verify', 'refs/worktree/named')
     yield step('refs', 'list', '--include-root-refs')
     yield step('-C', '../linked', 'refs', 'list', '--include-root-refs')
+
+
+def ref_uri_add(r):
+    target = alternate_store(r, r.root / '.git/alternate')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://alternate')
+    yield step('worktree', 'add', '-q', '-b', 'topic', '../topic')
+    yield step('-C', '../topic', 'symbolic-ref', 'HEAD')
+    yield step('worktree', 'add', '-q', '--orphan', '-b', 'blank', '../blank')
+    yield step('-C', '../blank', 'symbolic-ref', 'HEAD')
+    yield step('worktree', 'add', '-q', '--relative-paths', '--detach', '../relative', 'HEAD')
+    yield step('-C', '../relative', 'rev-parse', 'HEAD')
 
 
 def ref_uri_verify(r):
@@ -1046,6 +1073,8 @@ def ref_uri_readers(r):
     r.setup('config', 'extensions.refStorage', target + '://../../other/.git')
     r.setup('tag', 'release')
     yield step('config', 'get', '--local', '--show-origin', 'extensions.refStorage')
+    yield step('config', 'set', '--local', 'demo.key', 'value')
+    yield step('config', 'unset', '--local', 'demo.key')
     yield step('check-ref-format', '--branch', 'topic')
     yield step('worktree', 'list', '--porcelain')
     yield step('tag', '--list', 'rel*')
@@ -1302,6 +1331,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-writers': ref_uri_writers,
          'names.ref-uri-readers': ref_uri_readers,
          'names.ref-uri-verify': ref_uri_verify,
+         'names.ref-uri-add': ref_uri_add,
+         'names.config-origins': config_origins,
          'names.ref-spelling': ref_spelling,
          'names.config-bytes': config_bytes,
          'names.config-diagnostics': config_diagnostics,

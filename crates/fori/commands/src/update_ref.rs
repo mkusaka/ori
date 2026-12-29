@@ -99,9 +99,6 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
     }) else {
         return Ok(None);
     };
-    if ctx.repo.layout.ref_payload.is_some() {
-        return Err(Error::unsupported("cross-worktree alternate reference transaction"));
-    }
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
         return Err(Error::unsupported("cross-worktree reftable transaction"));
     }

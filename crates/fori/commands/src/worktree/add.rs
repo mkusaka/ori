@@ -311,8 +311,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let layout = &ctx.repo.layout;
     if layout.ref_payload.is_some() {
-        if orphan || create.is_some() || force != 0 || relative.is_some() {
-            return Err(Error::unsupported("alternate worktree with branch creation, forced or relative registration"));
+        if replace || force != 0 {
+            return Err(Error::unsupported("forced alternate worktree registration or branch reset"));
         }
         let destination = super::resolve_root(&path)?;
         if destination.starts_with(layout.ref_dirs().1) || destination.starts_with(&layout.common_dir) {

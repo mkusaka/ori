@@ -27,9 +27,6 @@ struct Command<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
-    if ctx.repo.layout.ref_payload.is_some() && !matches!(action, Action::Get | Action::List) {
-        return Err(Error::unsupported("config write with alternate reference storage"));
-    }
     let input = input_config(Some(ctx), &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
         &mut Command {
@@ -270,10 +267,7 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
         },
         Location::Blob(_) | Location::File(b"-") => return Ok(None),
         Location::File(file) => (PathBuf::from(OsStr::from_bytes(file)), Scope::Command),
-        Location::System => (
-            env::var_os("GIT_CONFIG_SYSTEM").map_or_else(|| PathBuf::from("/etc/gitconfig"), PathBuf::from),
-            Scope::System,
-        ),
+        Location::System => (fori_repo::Config::system_path(), Scope::System),
         Location::Global => {
             let path = if let Some(file) = env::var_os("GIT_CONFIG_GLOBAL") {
                 PathBuf::from(file)

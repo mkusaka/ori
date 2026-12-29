@@ -38,7 +38,7 @@ impl Input<'_> {
             }
         }
     }
-    fn section(&mut self, key: &mut Vec<u8>) -> Result<()> {
+    fn section(&mut self, key: &mut Vec<u8>, line: &mut usize) -> Result<()> {
         self.pop();
         key.clear();
         while self.peek().is_some_and(|c| name(c) || c == b'.') {
@@ -57,6 +57,10 @@ impl Input<'_> {
                     b'\\' => key.push(self.pop().filter(|c| *c != b'\n').ok_or_else(syntax)?),
                     c => key.push(c),
                 }
+            }
+            // After a closed subsection Git counts the newline consumed in place of ']'.
+            if self.0.is_empty() || self.0.starts_with(b"\n") || self.0.starts_with(b"\r\n") {
+                *line += 1;
             }
         }
         if key.is_empty() || self.pop() != Some(b']') {
@@ -154,7 +158,8 @@ pub(crate) fn located(bytes: &[u8], mut entry: impl FnMut(usize, &[u8], Option<&
             None => return Ok(()),
             Some(b'#' | b';' | b'\n' | b'\r') => input.comment(),
             Some(b'[') => {
-                input.section(&mut key).map_err(|_| bad())?;
+                let mut at = line;
+                input.section(&mut key, &mut at).map_err(|_| Error::invalid(format!("bad config line {at}")))?;
                 section = key.len()
             }
             Some(c) if c.is_ascii_alphabetic() => {
