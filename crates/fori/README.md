@@ -2,7 +2,7 @@
 
 An independent Rust client for the same `.git` format as [Git 2.98.0](../../compat/upstream/BASE). Command support is partial. Use disposable repositories.
 
-**Do not use fori on important data.** `fetch --depth` can accept a missing blob. See [open safety problems](STATUS.md#open-safety-problems) and [repairs already made](STATUS.md#safety-repairs), including the stash object fix in `eb1851f7`.
+**Do not use fori on important data.** The latest repairs are not confirmed on Linux yet. See [open safety problems](STATUS.md#open-safety-problems) and [repairs already made](STATUS.md#safety-repairs), including the stash object fix in `eb1851f7`.
 
 Direct `git://` connections are supported. HTTPS clone, fetch, ls-remote and push require [both transport helpers](BUILD.md#http-and-tls-siblings).
 

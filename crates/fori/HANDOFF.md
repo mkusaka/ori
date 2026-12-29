@@ -6,7 +6,7 @@ Start with [setup and CI history](RESUME.md) and [current evidence](STATUS.md). 
 
 ## First investigations
 
-Start with the [open safety problems](STATUS.md#open-safety-problems). For `fetch --depth`, compare complete and incomplete trees. A missing blob must not advance a reference or publish a new shallow boundary. Check connectivity with lazy fetching disabled.
+Start with the [open safety problems](STATUS.md#open-safety-problems): the latest repairs need complete runs on Linux.
 
 The stash loss and late loose-object freshening were addressed in `eb1851f7`. Keep [the overlap regressions](tests/compat/overlap.py) and verify successful receipts against stored objects. See [the repair list](STATUS.md#safety-repairs) for partial clones, reftable switch, journal cleanup and torn reflogs.
 

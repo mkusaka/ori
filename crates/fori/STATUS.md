@@ -2,9 +2,7 @@
 
 ## Open safety problems
 
-**Use disposable repositories. Do not run fori alongside another writer on important data.** One problem remains open:
-
-- `fetch --depth` can accept a missing blob. A shallow boundary limits parent traversal; it does not excuse missing contents of a fetched tree. The ordinary partial-clone fix below does not close this case.
+**Use disposable repositories. Do not run fori alongside another writer on important data.** No known way to lose data is left without a repair on this revision, but the latest repairs still wait for complete runs on Linux: the delayed `pack-refs` (`32d7fe7b`), shallow fetches (`925afb65`) and failed writes (`c66248ec`). Treat them as unconfirmed until the runs for concurrent writers, random upkeep and injected errors pass at one commit.
 
 The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
@@ -19,6 +17,7 @@ These are the checks for each repair, not a claim that every configuration passe
 | `ae3707f3` | Ordinary fetch requires evidence that a partial clone was promised a missing object. [Paired fetch cases](tests/compat/scenarios/transfer.py) check that only the promised blob permits the reference update, then run `fsck` without lazy fetching. |
 | `aa4c05da` | [Switch checks](tests/compat/scenarios/switch.py) cover cherry-pick and revert references without a message file, including reftable. Both ordinary and forced switch must preserve the staged resolution. Checkout also checks for a merge autostash; `cc35c562` covers its handoff. |
 | `f5ee6256` | Journal retirement moves the directory as a unit before deleting entries. [Retirement tests](commands/src/effects/sequence/cleanup.rs) check intact state on a failed move, foreign locks and interruption after each deletion. A partially deleted journal cannot be mistaken for an active rebase. |
+| `925afb65` | A fetch with a depth walks the contents of the wanted commits before it publishes a boundary, `FETCH_HEAD` or a reference. Before, it could accept a commit whose tree was present but whose blob was missing and not promised. [Paired depth cases](tests/compat/scenarios/transfer.py) cover incomplete, complete, deepened and promised transfers. |
 | `32d7fe7b` | A delayed `pack-refs` removes a loose reference only while the packed file it wrote is still installed and no other packer is at work. Before, it could revive a reference that another writer had changed. [Stopped packers](refs/tests/stopped.py) check changed, deleted, recreated and symbolic references with both programs in both roles. Concurrent runs on Linux have not confirmed this yet. |
 | `c66248ec` | A hard reset leaves unchanged files alone, a failed write in `merge-file` leaves its input intact, and a worktree registration disappears in one step. [Injected write errors](tests/compat/io_errors.py) check each case. |
 | `9ac2af0d` | Appending a reflog entry terminates a torn line first. [The interrupted-log check](refs/tests/stopped.py) verifies the fragment and the new tip after expiry and `gc`. |

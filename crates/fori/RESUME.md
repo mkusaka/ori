@@ -1,6 +1,6 @@
 # Resume fori on a fresh clone
 
-Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [an incomplete `fetch --depth`](STATUS.md#open-safety-problems) remains unsafe.
+Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [the latest repairs](STATUS.md#open-safety-problems) are not confirmed on Linux yet.
 
 ## Build and smoke test
 
