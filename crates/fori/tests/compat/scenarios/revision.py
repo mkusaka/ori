@@ -11,6 +11,66 @@ def parse_prefix(r):
     yield step('rev-parse', '--prefix', 'dir/', '--', '../a', 'file')
 
 
+def parse_filters(r):
+    seed(r)
+    args = ('-n', '2', '--stat', '--max-count=2', '--pretty', '--pretty=oneline',
+            '-4', '--topo-order', '--since=@1234567890', 'HEAD', '^main', '--', 'a', '-b')
+    for mode in ('--revs-only', '--no-revs', '--flags', '--no-flags'):
+        yield step('rev-parse', mode, *args)
+    for revisions in ('--revs-only', '--no-revs'):
+        for flags in ('--flags', '--no-flags'):
+            yield step('rev-parse', revisions, flags, *args)
+    yield step('rev-parse', '--stat', '--revs-only', '-n3', 'HEAD', '--no-flags', '--unknown', 'a')
+    yield step('rev-parse', '--revs-only', 'HEAD:missing', 'HEAD')
+    yield step('rev-parse', '--flags', 'HEAD', 'missing', '--stat')
+    yield step('rev-parse', '--no-revs', '--no-flags', '--end-of-options', 'main', '--', '-n')
+    yield step('rev-parse', '--no-revs', '--show-prefix', '--git-dir', 'main', '--', 'a')
+    yield step('rev-parse', 'HEAD', '-n')
+
+
+def parse_quoted(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    prefix = r.setup('rev-parse', 'HEAD').strip().decode()[:12]
+    words = ("one'two!", 'a b', 'line\nbreak', '', '--', '^file')
+    yield step('rev-parse', '--sq', '--', *words)
+    yield step('rev-parse', '--sq-quote', *words)
+    yield step('rev-parse', '--sq', '--prefix', 'dir/', '--', '../a', "one'two!")
+    yield step('rev-parse', '--sq', '--git-dir', '--symbolic', 'HEAD^!', 'HEAD^@', '--not', 'main')
+    yield step('rev-parse', '--sq', '--not', '--disambiguate=' + prefix)
+    yield step('rev-parse', '--sq', '--not', '--short', 'HEAD')
+    yield step('rev-parse', '--sq', '-n', '2', '--before=@1234567890', 'HEAD', '--', '-p')
+    yield step('rev-parse', '--sq', '--default', 'main', '--', 'a')
+
+
+def parse_selection(r):
+    seed(r)
+    yield step('rev-parse', '--verify', '--unknown', 'HEAD', '--not')
+    yield step('rev-parse', '--verify', 'HEAD', '--symbolic')
+    yield step('rev-parse', '--verify', '--default', 'HEAD', '--end-of-options', 'main')
+    yield step('rev-parse', '--quiet', '--verify', '--default', 'HEAD', '--', 'a')
+    yield step('rev-parse', '--default', 'HEAD', '--branches=absent')
+    yield step('rev-parse', '--sq', '--end-of-options', '--unknown')
+    yield step('rev-parse', '--no-revs', '--verify', 'HEAD')
+    yield step('rev-parse', '--output-object-format=storage', 'HEAD')
+    yield step('rev-parse', '--output-object-format=invalid', 'HEAD')
+
+
+def parse_ref_names(r):
+    seed(r)
+    r.setup('tag', 'shared')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('branch', 'shared')
+    r.setup('update-ref', 'refs/other/custom', 'HEAD')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    for mode in ('--abbrev-ref=strict', '--abbrev-ref=loose', '--symbolic-full-name'):
+        yield step('rev-parse', mode, 'refs/heads/shared', 'refs/tags/shared', 'refs/other/custom')
+        yield step('rev-parse', mode, '--remotes', '--branches', '--tags')
+        yield step('rev-parse', mode, 'HEAD^!', 'HEAD^@', 'main...HEAD^')
+    yield step('rev-parse', '--abbrev-ref=unknown', 'HEAD')
+
+
 def verify_options(r):
     seed(r)
     r.setup('update-ref', 'refs/heads/-tricky', 'HEAD')
@@ -1203,6 +1263,10 @@ cases = {
     'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,
     'rev-parse.verify-options': verify_options,
+    'rev-parse.filters': parse_filters,
+    'rev-parse.quoted': parse_quoted,
+    'rev-parse.selection': parse_selection,
+    'rev-parse.ref-names': parse_ref_names,
     'revision.ancestry': ancestry,
     'revision.selectors': selectors,
     'revision.counts': counts,

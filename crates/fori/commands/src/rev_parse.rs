@@ -1,4 +1,5 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
+mod output;
 pub(super) mod parseopt;
 mod paths;
 use crate::{
@@ -31,7 +32,7 @@ pub(super) fn early(
         let mut line = Vec::new();
         for word in args {
             line.push(b' ');
-            parseopt::quote(&mut line, word.as_bytes());
+            parseopt::quote(&mut line, word.as_bytes(), true);
         }
         line.push(b'\n');
         out.write_all(&line).map_err(crate::output_error)?;
@@ -62,6 +63,7 @@ enum Names {
     Symbolic,
     Full,
     Abbrev,
+    Loose,
 }
 
 // Git path.c: common_list. Match components without changing the caller's
@@ -119,13 +121,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let mut output = Vec::new();
-    let mut line = |value: &[u8]| {
-        output.extend_from_slice(value);
-        output.push(b'\n');
-    };
-    // A single tree:path query is also used to check for an optional
-    // gitlink. With --revs-only, a missing path contributes no output.
-    let revs_only = matches!(args, [flag, spec] if flag == "--revs-only" && !spec.as_bytes().starts_with(b"-") && spec.as_bytes().contains(&b':'));
+    let mut select = output::Selection::default();
     let mut verify = false;
     let mut names = Names::Id;
     let mut quiet = false;
@@ -134,7 +130,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut negate = false;
     let mut short = None;
     let mut pending = None;
-    let mut fallback = None;
+    let mut fallback: Option<&[u8]> = None;
     let (mut sha1_index, mut sha256_index) = (Lookup::default(), Lookup::default());
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
@@ -143,63 +139,92 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut exclusions = crate::ranges::groups::Exclusions::default();
     while let Some(arg) = args.next() {
         let layout = &ctx.repo.layout;
+        // Repository facts are raw lines even when argument output is quoted.
+        let mut line = |value: &[u8]| {
+            output.extend_from_slice(value);
+            output.push(b'\n');
+        };
         let filename = |path: &[u8]| match output_prefix {
             Some(prefix) if !path.starts_with(b"/") => [prefix, path].concat(),
             _ => path.to_vec(),
         };
         // After --end-of-options even a flag-shaped name is a revision.
         match if end && arg != "--" { b"".as_slice() } else { arg.as_bytes() } {
-            b"--" => {
-                if !verify {
-                    if let Some(spec) = fallback.take() {
-                        emit_default(ctx, spec, short, names, negate, &mut line)?;
-                    }
-                    line(b"--");
-                    for path in args {
-                        line(&filename(path.as_bytes()));
-                    }
-                }
-                break;
-            }
             _ if paths => {
+                if !select.files() {
+                    continue;
+                }
                 let path = filename(arg.as_bytes());
-                line(&path);
+                select.show(&mut output, &path);
                 if !is_path(ctx, &path, output_prefix.is_some()) {
                     ctx.out.write_all(&output).map_err(crate::output_error)?;
-                    return Err(Error::invalid(format!("{}: no such path in the working tree", arg.to_string_lossy())));
+                    return Err(Error::invalid(format!(
+                        "{}: no such path in the working tree.\nUse 'git <command> -- <path>...' to specify paths that do not exist locally.",
+                        arg.to_string_lossy()
+                    )));
                 }
             }
-            b"--revs-only" if revs_only => (),
-            b"--verify" => verify = true,
+            b"--" | b"--end-of-options" => {
+                if let Some(spec) = fallback.take() {
+                    emit_default(ctx, spec, short, names, &mut |v| select.revision(&mut output, v, negate))?;
+                }
+                if select.separator() {
+                    select.show(&mut output, arg.as_bytes());
+                }
+                if arg == "--" {
+                    if select.files() {
+                        for path in args {
+                            select.show(&mut output, &filename(path.as_bytes()));
+                        }
+                    }
+                    break;
+                }
+                end = true;
+            }
+            b"--revs-only" => select.revs_only = true,
+            b"--no-revs" => select.no_revs = true,
+            b"--flags" => select.flags_only = true,
+            b"--no-flags" => select.no_flags = true,
+            b"--sq" => select.quoted = true,
+            b"--verify" => {
+                select.verify();
+                verify = true;
+            }
             b"--default" => {
                 fallback =
                     Some(args.next().ok_or_else(|| Error::invalid("--default requires an argument"))?.as_bytes());
             }
-            b"--end-of-options" => {
-                end = true;
-                if !verify {
-                    line(arg.as_bytes());
+            b"-n" => {
+                let Some(limit) = args.next() else {
+                    ctx.out.write_all(&output).map_err(crate::output_error)?;
+                    return Err(Error::invalid("-n requires an argument"));
+                };
+                if select.revision_flags() {
+                    select.show(&mut output, b"-n");
+                    select.show(&mut output, limit.as_bytes());
                 }
             }
             b"-q" | b"--quiet" => quiet = true,
             b"--not" => negate = !negate,
-            opt if !verify && (opt.starts_with(b"--exclude=") || opt.starts_with(b"--exclude-hidden=")) => {
+            opt if opt.starts_with(b"--exclude=") || opt.starts_with(b"--exclude-hidden=") => {
                 exclusions.push(ctx, opt)?
             }
             group
-                if !verify
-                    && (matches!(group, b"--bisect" | b"--all" | b"--branches" | b"--tags" | b"--remotes")
-                        || [b"--branches=".as_slice(), b"--tags=", b"--remotes=", b"--glob="]
-                            .iter()
-                            .any(|k| group.starts_with(k))) =>
+                if matches!(group, b"--bisect" | b"--all" | b"--branches" | b"--tags" | b"--remotes")
+                    || [b"--branches=".as_slice(), b"--tags=", b"--remotes=", b"--glob="]
+                        .iter()
+                        .any(|k| group.starts_with(k)) =>
             {
-                fallback = None;
                 if exclusions.incompatible(group) {
                     return Ok(ExitStatus::Negative);
                 }
+                let mut emit = |value: &[u8], negative| {
+                    fallback = None;
+                    select.revision(&mut output, value, negative != negate);
+                };
                 match layout.format {
-                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, negate, &exclusions, &mut line)?,
-                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, negate, &exclusions, &mut line)?,
+                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, &exclusions, &mut emit)?,
+                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, &exclusions, &mut emit)?,
                 }
                 exclusions = crate::ranges::groups::Exclusions::default();
             }
@@ -223,7 +248,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--symbolic" => names = Names::Symbolic,
             b"--symbolic-full-name" => names = Names::Full,
+            b"--abbrev-ref" if !ctx.repo.config.boolean("core.warnambiguousrefs", true)? => names = Names::Loose,
             b"--abbrev-ref" | b"--abbrev-ref=strict" => names = Names::Abbrev,
+            b"--abbrev-ref=loose" => names = Names::Loose,
             b"--git-common-dir" | b"--git-path" => {
                 let path = if arg == "--git-path" {
                     let Some(name) = args.next() else {
@@ -269,6 +296,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--local-env-vars" if !end => line(LOCAL_ENV.trim_ascii_end()),
             b"--resolve-git-dir" if !end => line(git_dir(&ctx.cwd, args.next())?.as_os_str().as_bytes()),
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
+                select.verify();
                 verify = true;
                 short = Some(bytes.strip_prefix(b"--short=").map(revision::number).transpose()?);
             }
@@ -331,6 +359,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let bare = layout.worktree.is_none() && ctx.repo.config.boolean("core.bare", true)?;
                 line(if bare { b"true" } else { b"false" });
             }
+            b"--output-object-format" => return Err(Error::invalid("no object format specified")),
+            bytes if let Some(mode) = bytes.strip_prefix(b"--output-object-format=") => {
+                if mode != b"storage"
+                    && !matches!((layout.format, mode), (Format::Sha1, b"sha1") | (Format::Sha256, b"sha256"))
+                {
+                    return Err(Error::invalid(format!(
+                        "unsupported object format: {}",
+                        String::from_utf8_lossy(mode)
+                    )));
+                }
+            }
             b"--show-object-format"
             | b"--show-object-format=storage"
             | b"--show-object-format=input"
@@ -356,13 +395,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .or_else(|| value.strip_prefix(b"--until="))
                     .or_else(|| value.strip_prefix(b"--before=")) =>
             {
+                if !select.revision_flags() {
+                    continue;
+                }
                 let seconds = crate::rev_list::time(raw)?;
                 let key = if value.starts_with(b"--since=") || value.starts_with(b"--after=") {
                     "max-age"
                 } else {
                     "min-age"
                 };
-                line(format!("--{key}={seconds}").as_bytes());
+                select.show(&mut output, format!("--{key}={seconds}").as_bytes());
             }
             b"--show-object-storage-format" => {
                 let format = ctx.repo.config.entries().rev().find_map(|(source, key, value)| {
@@ -389,12 +431,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             bytes if bytes.starts_with(b"--disambiguate=") => {
                 let prefix = bytes.strip_prefix(b"--disambiguate=").unwrap_or_default();
+                let mut emit = |value: &[u8]| {
+                    fallback = None;
+                    select.revision(&mut output, value, negate);
+                };
                 match layout.format {
-                    Format::Sha1 => matching::<Sha1>(ctx, prefix, &mut line)?,
-                    Format::Sha256 => matching::<Sha256>(ctx, prefix, &mut line)?,
+                    Format::Sha1 => matching::<Sha1>(ctx, prefix, &mut emit)?,
+                    Format::Sha256 => matching::<Sha256>(ctx, prefix, &mut emit)?,
                 }
             }
-            bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("rev-parse option")),
+            bytes if let Some(mode) = bytes.strip_prefix(b"--abbrev-ref=") => {
+                return Err(Error::invalid(format!(
+                    "unknown mode for --abbrev-ref: {}",
+                    String::from_utf8_lossy(mode)
+                )));
+            }
+            bytes if bytes.starts_with(b"-") => {
+                if select.flag(bytes) {
+                    select.show(&mut output, bytes);
+                }
+            }
             _ => {
                 let spec = arg.as_bytes();
                 if !verify
@@ -410,18 +466,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     let left = if left.is_empty() { b"HEAD" } else { left };
                     let right = if right.is_empty() { b"HEAD" } else { right };
                     for (name, exclude) in [(right, negate), (left, negate == symmetric)] {
-                        let mut value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
-                        if !value.is_empty() {
-                            if exclude {
-                                value.insert(0, b'^');
-                            }
-                            line(&value);
-                        }
+                        let value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
+                        select.revision(&mut output, &value, exclude);
                     }
-                    if symmetric && !matches!(names, Names::Abbrev | Names::Full) {
+                    if symmetric {
+                        let mut emit = |value: &[u8]| select.revision(&mut output, value, !negate);
                         match layout.format {
-                            Format::Sha1 => bases::<Sha1>(ctx, left, right, negate, &mut line)?,
-                            Format::Sha256 => bases::<Sha256>(ctx, left, right, negate, &mut line)?,
+                            Format::Sha1 => bases::<Sha1>(ctx, left, right, &mut emit)?,
+                            Format::Sha256 => bases::<Sha256>(ctx, left, right, &mut emit)?,
                         }
                     }
                     continue;
@@ -441,23 +493,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             return Err(Error::invalid("invalid parent number"));
                         }
                         let exclude = !spec.ends_with(b"^@");
-                        let mut emit = |name: &[u8], negative: bool| -> Result<()> {
+                        let mut emit = |name: &[u8], negative: bool, mode| -> Result<()> {
                             fallback = None;
-                            let mut value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
-                            if !value.is_empty() {
-                                if negative != negate {
-                                    value.insert(0, b'^');
-                                }
-                                line(&value);
-                            }
+                            let value = resolve(ctx, name, short, mode, Hint::Committish, !quiet)?;
+                            select.revision(&mut output, &value, negative != negate);
                             Ok(())
                         };
                         if exclude {
-                            emit(name, false)?;
+                            emit(name, false, names)?;
                         }
+                        // Generated parents have no ref name unless symbolic spelling was requested.
+                        let parent_mode = match names {
+                            Names::Abbrev | Names::Loose => Names::Id,
+                            other => other,
+                        };
                         for i in 0..count {
                             if selected.is_none_or(|(_, index)| index == i) {
-                                emit(&[name, format!("^{}", i + 1).as_bytes()].concat(), exclude)?;
+                                emit(&[name, format!("^{}", i + 1).as_bytes()].concat(), exclude, parent_mode)?;
                             }
                         }
                         continue;
@@ -470,7 +522,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         render::<Sha256>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha256_index)
                     }
                 };
-                let mut value = match resolved.or_else(|err| {
+                let value = match resolved.or_else(|err| {
                     if short.is_some() || names != Names::Id || !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                         return Err(err);
                     }
@@ -500,24 +552,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         if !verify
                             && matches!(e.reason(), fori_core::Reason::Invalid(message) if message == "Needed a single revision") =>
                     {
-                        if revs_only {
-                            continue;
-                        }
                         if separator {
+                            ctx.out.write_all(&output).map_err(crate::output_error)?;
                             return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
                         }
+                        if let Some(default) = fallback.take() {
+                            emit_default(ctx, default, short, names, &mut |v| select.revision(&mut output, v, negate))?;
+                        }
+                        paths = true;
+                        if !select.files() {
+                            continue;
+                        }
                         let path = filename(spec);
+                        select.show(&mut output, &path);
                         if is_path(ctx, &path, output_prefix.is_some()) {
-                            if let Some(spec) = fallback.take() {
-                                emit_default(ctx, spec, short, names, negate, &mut line)?;
-                            }
-                            paths = true;
-                            line(&path);
                             continue;
                         }
                         if !spec.contains(&b':') && !spec.windows(2).any(|s| s == b"@{") {
-                            line(spec);
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
+                            if spec.starts_with(b"-") {
+                                return Err(Error::invalid(format!(
+                                    "option '{}' must come before non-option arguments",
+                                    arg.to_string_lossy()
+                                )));
+                            }
                             return Err(revision::unknown_argument(arg.as_bytes()));
                         }
                         let mut parts = spec.splitn(2, |&b| b == b':');
@@ -530,7 +588,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                                 .as_ref()
                                 .is_err_and(|err| matches!(err.reason(), fori_core::Reason::Invalid(_)))
                             {
-                                line(spec);
                                 ctx.out.write_all(&output).map_err(crate::output_error)?;
                             }
                             diagnosis?;
@@ -540,18 +597,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Err(e) => return Err(e),
                 };
                 fallback = None;
-                if !value.is_empty() && negate != spec.starts_with(b"^") {
-                    value.insert(0, b'^');
-                }
+                let negative = spec.starts_with(b"^");
                 if verify {
-                    if pending.replace(value).is_some() {
+                    if pending.replace((value, negative, arg_spec)).is_some() {
+                        ctx.out.write_all(&output).map_err(crate::output_error)?;
                         if quiet {
                             return Ok(ExitStatus::Failure);
                         }
                         return Err(Error::invalid("Needed a single revision"));
                     }
-                } else if !value.is_empty() {
-                    line(&value);
+                } else {
+                    select.revision(&mut output, &value, negative != negate);
                 }
             }
         }
@@ -559,22 +615,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if pending.is_none()
         && let Some(spec) = fallback
     {
-        emit_default(ctx, spec, short, names, negate, &mut |value| {
+        emit_default(ctx, spec, short, names, &mut |value| {
             if verify {
-                pending = Some(value.to_vec());
+                pending = Some((value.to_vec(), false, spec));
             } else {
-                line(value);
+                select.revision(&mut output, value, negate);
             }
         })?;
     }
     if verify {
-        if quiet && pending.is_none() {
-            return Ok(ExitStatus::Failure);
-        }
-        let value = pending.ok_or_else(|| Error::invalid("Needed a single revision"))?;
-        if !value.is_empty() {
-            line(&value);
-        }
+        let Some((value, negative, original)) = pending else {
+            ctx.out.write_all(&output).map_err(crate::output_error)?;
+            if quiet {
+                return Ok(ExitStatus::Failure);
+            }
+            return Err(Error::invalid("Needed a single revision"));
+        };
+        let value = if names == Names::Symbolic { original } else { &value };
+        select.revision(&mut output, value, negative != negate);
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(ExitStatus::Success)
@@ -585,16 +643,10 @@ fn emit_default(
     spec: &[u8],
     short: Option<Option<usize>>,
     names: Names,
-    negate: bool,
     line: &mut impl FnMut(&[u8]),
 ) -> Result<()> {
     match resolve(ctx, spec, short, names, Hint::Any, false) {
-        Ok(mut value) => {
-            if negate {
-                value.insert(0, b'^');
-            }
-            line(&value);
-        }
+        Ok(value) => line(&value),
         Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => (),
         Err(e) => return Err(e),
     }
@@ -605,9 +657,8 @@ fn group_refs<H: HashKind>(
     ctx: &Context<'_>,
     group: &[u8],
     names: Names,
-    negate: bool,
     exclusions: &crate::ranges::groups::Exclusions,
-    line: &mut impl FnMut(&[u8]),
+    line: &mut impl FnMut(&[u8], bool),
 ) -> Result<()> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let mut parts = group.splitn(2, |&b| b == b'=');
@@ -625,16 +676,17 @@ fn group_refs<H: HashKind>(
                 if exclusions.excludes(name) || pattern.as_ref().is_some_and(|p| !p.matches(row.name)) {
                     continue;
                 }
-                let mut value = match names {
+                let value = match names {
                     Names::Id => row.id.hex().as_bytes().to_vec(),
-                    Names::Full => row.name.to_vec(),
                     Names::Symbolic => name.to_vec(),
-                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false, &mut Lookup::default())?,
+                    _ => output::group_name(
+                        store.as_ref(),
+                        name,
+                        names,
+                        ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
+                    )?,
                 };
-                if exclude != negate {
-                    value.insert(0, b'^');
-                }
-                line(&value);
+                line(&value, exclude);
             }
             Ok(())
         })
@@ -747,17 +799,13 @@ fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }
 
-fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], negate: bool, line: &mut impl FnMut(&[u8])) -> Result<()> {
+fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], line: &mut impl FnMut(&[u8])) -> Result<()> {
     let store = ctx.objects::<H>()?;
     let mut history = crate::ranges::history(ctx, &store)?;
     let left = crate::ranges::commit(ctx, &store, a)?;
     let right = crate::ranges::commit(ctx, &store, b)?;
     for id in history.merge_bases(left, &[right])? {
-        let mut value = id.hex().as_bytes().to_vec();
-        if !negate {
-            value.insert(0, b'^');
-        }
-        line(&value);
+        line(id.hex().as_bytes());
     }
     Ok(())
 }
@@ -900,27 +948,10 @@ fn render<H: HashKind>(
     if names == Names::Full {
         return Ok(rev.name.unwrap_or_default());
     }
-    if names == Names::Abbrev {
+    if matches!(names, Names::Abbrev | Names::Loose) {
         let Some(name) = rev.name else { return Ok(Vec::new()) };
-        for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/"] {
-            if let Some(rest) = name.strip_prefix(prefix) {
-                use fori_refs::RefName;
-                let store = revision::refs::<H>(&ctx.repo.layout)?;
-                for other in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
-                    if other == prefix {
-                        continue;
-                    }
-                    let candidate = [other, rest].concat();
-                    if let Ok(reference) = RefName::new(&candidate)
-                        && store.read(reference)?.is_some()
-                    {
-                        return Ok(name.strip_prefix(b"refs/").unwrap_or(&name).to_owned());
-                    }
-                }
-                return Ok(rest.to_owned());
-            }
-        }
-        return Ok(name);
+        let store = revision::refs::<H>(&ctx.repo.layout)?;
+        return output::shorten(store.as_ref(), &name, names);
     }
     let hex = rev.id.hex();
     let bytes = hex.as_bytes();

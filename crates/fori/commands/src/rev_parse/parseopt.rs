@@ -248,14 +248,14 @@ impl Switch<'_> {
             } else if short.is_none() {
                 buf.push(b'=');
             }
-            quote(buf, v);
+            quote(buf, v, true);
         }
     }
 }
-pub(super) fn quote(out: &mut Vec<u8>, word: &[u8]) {
+pub(super) fn quote(out: &mut Vec<u8>, word: &[u8], escape_bang: bool) {
     out.push(b'\'');
     for &byte in word {
-        if matches!(byte, b'\'' | b'!') {
+        if byte == b'\'' || escape_bang && byte == b'!' {
             out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
         } else {
             out.push(byte);
@@ -351,7 +351,7 @@ pub(crate) fn run(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> 
     buf.extend_from_slice(b" --");
     for word in rest {
         buf.push(b' ');
-        quote(&mut buf, word);
+        quote(&mut buf, word, true);
     }
     buf.push(b'\n');
     out.write_all(&buf).map_err(output_error)?;
