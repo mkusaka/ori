@@ -67,7 +67,52 @@ impl<H: HashKind> Reader<'_, H> {
         let pushed;
         let target = if atom.key == b"push" {
             if matches!(arg, b"remotename" | b"remoteref") {
-                return Err(Error::unsupported("push remote fields"));
+                let setting = |key| self.config.branch_values(branch, key).flatten().next_back();
+                let remote = setting(b".pushremote")
+                    .or_else(|| self.config.get("remote.pushdefault"))
+                    .or_else(|| setting(b".remote"));
+                if arg == b"remotename" {
+                    out.extend_from_slice(remote.unwrap_or_default());
+                    return Ok(());
+                }
+                // A sole remote is implicit for refspec lookup, but not for remotename.
+                let remote = remote.unwrap_or_else(|| {
+                    let mut names = crate::transfer::config::ordered_names(self.config);
+                    match (names.next(), names.next()) {
+                        (Some(name), None) => name,
+                        _ => b"origin",
+                    }
+                });
+                for (key, value) in self.config.remote_fields(b".push") {
+                    if key != remote {
+                        continue;
+                    }
+                    let spec = value.ok_or_else(|| Error::invalid("missing push refspec"))?;
+                    if spec.starts_with(b"^") {
+                        return Err(Error::unsupported("negative push mapping"));
+                    }
+                    let spec = crate::transfer::refspec::Spec::fetch(spec)?;
+                    let Some(dst) = spec.destination else { continue };
+                    if !spec.matches(name) {
+                        continue;
+                    }
+                    // Unlike fetch, this atom preserves a shorthand destination verbatim.
+                    if spec.wildcard() {
+                        let mut source = spec.source.split(|&b| b == b'*');
+                        let capture = name
+                            .strip_prefix(source.next().unwrap_or_default())
+                            .and_then(|rest| rest.strip_suffix(source.next().unwrap_or_default()))
+                            .ok_or_else(|| Error::invalid("invalid push mapping"))?;
+                        let mut parts = dst.split(|&b| b == b'*');
+                        out.extend_from_slice(parts.next().unwrap_or_default());
+                        out.extend_from_slice(capture);
+                        out.extend_from_slice(parts.next().unwrap_or_default());
+                    } else {
+                        out.extend_from_slice(dst);
+                    }
+                    break;
+                }
+                return Ok(());
             }
             pushed = match crate::revision::push::target(self.config, branch) {
                 Ok(target) => target,

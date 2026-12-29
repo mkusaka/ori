@@ -189,6 +189,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut list = false;
     let mut current = false;
     let mut forwarded = Vec::new();
+    let mut patterns = Vec::new();
+    let mut ignore_case = false;
     for value in ctx.repo.config.all("branch.sort") {
         let value = value.ok_or_else(|| Error::invalid("missing branch.sort"))?;
         for_each_ref::validate_sort(value)?;
@@ -200,14 +202,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     while let Some(arg) = args.next() {
         let bytes = arg.as_bytes();
         if !options || !bytes.starts_with(b"-") {
-            opts.patterns.push(Pattern::new(bytes, false, false));
+            patterns.push(bytes);
             continue;
         }
         match bytes {
             b"--" => options = false,
             b"--show-current" => current = true,
             b"--list" => list = true,
-            b"--no-sort" => forwarded.push(arg.clone()),
+            b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
+            b"--ignore-case" | b"--no-ignore-case" => ignore_case = bytes == b"--ignore-case",
+            b"--no-all" | b"--no-remotes" => {
+                eprintln!(
+                    "error: unknown option `{}'",
+                    String::from_utf8_lossy(bytes.strip_prefix(b"--").unwrap_or(bytes))
+                );
+                return Ok(ExitStatus::Usage);
+            }
+            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" => (),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
             b"--column" => columns = Some(b"always".as_slice()),
@@ -238,8 +249,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         opts.custom = true;
                         true
                     }
-                    b"--sort" | b"--points-at" => true,
-                    b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => false,
+                    b"--sort" => true,
+                    b"--points-at" | b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
+                        list = true;
+                        key == b"--points-at"
+                    }
                     _ => return Err(Error::unsupported("branch option")),
                 };
                 forwarded.push(arg.clone());
@@ -254,6 +268,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         b'r' => opts.scope = Scope::Remote,
                         b'v' => opts.verbose = opts.verbose.saturating_add(1),
                         b'l' => list = true,
+                        b'i' => ignore_case = true,
+                        b'q' => (),
                         _ => return Err(Error::unsupported("branch option")),
                     }
                 }
@@ -261,6 +277,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("branch operation")),
         }
     }
+    if ignore_case {
+        forwarded.push(OsString::from("--ignore-case"));
+    }
+    opts.patterns = patterns.into_iter().map(|p| Pattern::new(p, false, ignore_case)).collect();
     if !opts.patterns.is_empty() && !list {
         return Err(Error::unsupported("branch creation"));
     }

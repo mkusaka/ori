@@ -63,6 +63,11 @@ impl<H: HashKind> Objects<'_, H> {
         if key == b"objectname" {
             return self.oid(id, arg, out);
         }
+        if key == b"deltabase" || (key == b"objectsize" && arg == b"disk") {
+            let (size, base) = self.store.storage(&id)?;
+            return if key == b"deltabase" { write!(out, "{base}") } else { write!(out, "{size}") }
+                .map_err(output_error);
+        }
         if key == b"objecttype" || key == b"objectsize" || (key == b"raw" && arg == b"size") {
             let (kind, size) = self.store.header(&id)?;
             if key == b"objecttype" {
@@ -114,6 +119,9 @@ impl<H: HashKind> Objects<'_, H> {
             _ => return Ok(()),
         };
         match (key, arg) {
+            (b"trailers", options) => {
+                crate::pretty::trailers::render(message.strip_suffix(signature).unwrap_or(message), options, out)
+            }
             (b"contents", b"") => out.extend_from_slice(message),
             (b"contents", b"size") => write!(out, "{}", message.len()).map_err(output_error)?,
             (b"contents", b"signature") => out.extend_from_slice(signature),
@@ -276,7 +284,7 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
         _ => {
             let invalid = || Error::invalid("invalid reference date");
             let stamp = std::str::from_utf8(seconds).ok().and_then(|s| s.parse::<i64>().ok()).ok_or_else(invalid)?;
-            if arg == b"relative" {
+            if matches!(arg, b"relative" | b"relative-local") {
                 return relative(stamp, out);
             }
             let zone = parts.next().ok_or_else(invalid)?;
@@ -340,6 +348,12 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 }
                 let pattern = match arg {
                     b"short-local" => "%Y-%m-%d",
+                    b"raw-local" => "%s %z",
+                    b"rfc-local" | b"rfc2822-local" => "%a, %-d %b %Y %H:%M:%S %z",
+                    b"iso-strict-local" | b"iso8601-strict-local" if time.offset().seconds() == 0 => {
+                        "%Y-%m-%dT%H:%M:%SZ"
+                    }
+                    b"iso-strict-local" | b"iso8601-strict-local" => "%Y-%m-%dT%H:%M:%S%:z",
                     b"iso-local" | b"iso8601-local" => "%Y-%m-%d %H:%M:%S %z",
                     b"local" | b"default-local" => "%a %b %-d %H:%M:%S %Y",
                     _ => return Err(Error::unsupported("local date format")),

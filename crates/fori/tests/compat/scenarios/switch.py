@@ -55,11 +55,22 @@ def refs(r):
 def linked_transaction(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
+    def inspect(private, shared):
+        yield step('-C', '../linked', 'rev-parse', '--verify', '--quiet', 'refs/bisect/' + private)
+        yield step('-C', '../linked', 'for-each-ref', '--format=%(refname) %(objectname)', 'refs/bisect', 'refs/branches')
+        yield step('rev-parse', '--verify', 'refs/branches/' + shared)
+        yield step('for-each-ref', '--format=%(refname) %(objectname)', 'refs/bisect', 'refs/branches')
+
+    # Compare reads even on backends where the candidate refuses the subsequent write.
+    r.setup('update-ref', '--stdin', data=(
+        b'create worktrees/linked/refs/bisect/seed HEAD\ncreate refs/branches/seed HEAD\n'))
+    yield from inspect('seed', 'seed')
     name = 'worktrees/linked/refs/bisect/first'
     yield step('update-ref', name, 'HEAD')
     yield step('update-ref', '--stdin', data=(
         b'start\ncreate worktrees/linked/refs/bisect/second HEAD\n'
         b'create refs/branches/shared HEAD\nprepare\ncommit\n'))
+    yield from inspect('second', 'shared')
     yield step('update-ref', '-d', name)
 
 

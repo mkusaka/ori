@@ -1,4 +1,5 @@
 mod layout;
+pub(crate) use layout::trailers;
 pub(crate) mod mail;
 pub(crate) mod mailmap;
 use crate::{for_each_ref::object::date_value, revision};
@@ -388,7 +389,7 @@ impl<H: HashKind> Entry<'_, H> {
                     b'(' if tail.starts_with(b"trailers") => {
                         let (spec, next) = layout::arguments(rest)?;
                         let args = spec.strip_prefix(b"trailers:").unwrap_or_default();
-                        layout::trailers(msg, args, out);
+                        trailers::render(msg, args, out);
                         pattern = next;
                     }
                     b'(' if tail.starts_with(b"decorate:") => {

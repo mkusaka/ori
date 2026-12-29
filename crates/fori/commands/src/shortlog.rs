@@ -16,6 +16,7 @@ use std::{
 
 mod width;
 mod wrap;
+pub(crate) use wrap::columns;
 
 #[derive(Default)]
 struct Group {

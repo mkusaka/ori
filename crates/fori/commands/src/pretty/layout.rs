@@ -234,5 +234,4 @@ pub(super) fn decorations(mut refs: &[u8], options: &[u8], out: &mut Vec<u8>) ->
     Ok(())
 }
 
-mod trailers;
-pub(super) use trailers::render as trailers;
+pub(crate) mod trailers;

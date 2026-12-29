@@ -13,6 +13,8 @@ use std::{
 struct Options<'a> {
     names: Vec<&'a [u8]>,
     messages: Vec<&'a [u8]>,
+    trailers: Vec<Vec<u8>>,
+    ignore_case: bool,
     file: Option<&'a [u8]>,
     cleanup: Option<&'a [u8]>,
     annotate: bool,
@@ -76,6 +78,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing tag argument"));
         match key {
             b"--message" => opt.messages.push(required()?),
+            b"--trailer" => opt.trailers.push(required()?.to_vec()),
             b"--file" => opt.file = Some(required()?),
             b"--cleanup" => opt.cleanup = Some(required()?),
             [b'-', b'u', _, ..] => {
@@ -109,6 +112,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
+            b"--no-trailer" => opt.trailers.clear(),
+            b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => opt.filters.push(OsStr::from_bytes(key).to_owned()),
+            b"-i" | b"--ignore-case" | b"--no-ignore-case" => opt.ignore_case = key != b"--no-ignore-case",
             b"--annotate" => opt.annotate = true,
             b"-s" | b"--sign" => opt.sign = Some(true),
             b"--no-sign" => opt.sign = Some(false),
@@ -124,6 +130,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--create-reflog" => opt.log = true,
             _ => return Err(Error::unsupported("tag option")),
         }
+    }
+    if opt.ignore_case {
+        opt.filters.push(OsString::from("--ignore-case"));
+    }
+    if !opt.trailers.is_empty() {
+        crate::mail::check_commit_trailers(&ctx.repo.config)?;
+        opt.annotate = true;
     }
     let explicit_annotate = opt.annotate;
     opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
@@ -273,7 +286,7 @@ pub(crate) struct Listing {
 impl Listing {
     fn new(opt: &Options<'_>) -> Self {
         Self {
-            patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, false)).collect(),
+            patterns: opt.names.iter().map(|p| fori_repo::Pattern::new(p, false, opt.ignore_case)).collect(),
             lines: if opt.filters.iter().any(|a| a == "--format") { 0 } else { opt.lines },
             raw: Vec::new(),
         }
@@ -493,6 +506,11 @@ fn annotated<H: HashKind>(
             ]
             .concat();
         }
+    }
+    if !opt.trailers.is_empty() {
+        crate::mail::commit_trailers(config, &opt.trailers, &mut raw)?;
+    }
+    if opt.edit || !given {
         raw = editor::edit(ctx, "TAG_EDITMSG", &raw)?;
     }
     let mut body = format!("object {id}\ntype {}\ntag ", kind.name()).into_bytes();

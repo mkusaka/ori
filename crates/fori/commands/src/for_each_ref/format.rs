@@ -54,6 +54,13 @@ impl<'a> Atom<'a> {
         let mut pair = spec.strip_prefix(b"*").unwrap_or(spec).splitn(2, |&c| c == b':');
         let key = pair.next().unwrap_or_default();
         let arg = pair.next().unwrap_or_default();
+        let (key, arg) = match (key, arg) {
+            (b"contents", b"trailers") => (b"trailers".as_slice(), b"".as_slice()),
+            (b"contents", arg) if let Some(options) = arg.strip_prefix(b"trailers:") => {
+                (b"trailers".as_slice(), options)
+            }
+            pair => pair,
+        };
         if matches!(key, b"objectname" | b"tree" | b"parent")
             && let Some(n) = arg.strip_prefix(b"short=")
             && crate::revision::number(n)? == 0
@@ -81,10 +88,51 @@ impl<'a> Atom<'a> {
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
             b"subject" => matches!(arg, b"" | b"sanitize"),
-            b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"body" | b"worktreepath"
+            b"objectsize" => matches!(arg, b"" | b"disk"),
+            b"trailers" => {
+                if crate::pretty::trailers::Settings::parse(arg).is_none() {
+                    if arg == b"key" {
+                        return Err(Error::invalid("expected %(trailers:key=<value>)"));
+                    }
+                    return Err(Error::invalid(format!(
+                        "unknown %(trailers) argument: {}",
+                        String::from_utf8_lossy(arg)
+                    )));
+                }
+                true
+            }
+            b"ahead-behind" => {
+                if arg.is_empty() {
+                    return Err(Error::invalid("expected format: %(ahead-behind:<committish>)"));
+                }
+                !peel
+            }
+            b"describe" => {
+                let mut rest = arg;
+                while !rest.is_empty() {
+                    let mut options = rest.splitn(2, |&b| b == b',');
+                    let option = options.next().unwrap_or_default();
+                    let mut pair = option.splitn(2, |&b| b == b'=');
+                    match (pair.next().unwrap_or_default(), pair.next()) {
+                        (b"tags", _) | (b"match" | b"exclude" | b"abbrev", Some(_)) => (),
+                        (b"abbrev", None) => return Err(Error::invalid("argument expected for describe:abbrev")),
+                        (b"match" | b"exclude", None) => {
+                            return Err(Error::invalid(format!(
+                                "value expected describe:{}=",
+                                String::from_utf8_lossy(option)
+                            )));
+                        }
+                        _ => return Err(invalid_arg(rest)),
+                    }
+                    rest = options.next().unwrap_or_default();
+                }
+                true
+            }
+            b"objecttype" | b"deltabase" | b"HEAD" | b"tag" | b"type" | b"object" | b"body" | b"worktreepath"
             | b"numparent" => arg.is_empty(),
             b"is-base" => !peel && !arg.is_empty(),
             b"raw" => matches!(arg, b"" | b"size"),
+            b"contents" if arg.starts_with(b"trailers") => return Err(invalid_arg(arg)),
             b"contents" => {
                 if let Some(count) = arg.strip_prefix(b"lines=") {
                     crate::revision::number(count).map_err(|_| {
@@ -119,6 +167,12 @@ impl<'a> Atom<'a> {
                     b"unix"
                         | b"default"
                         | b"default-local"
+                        | b"relative-local"
+                        | b"raw-local"
+                        | b"rfc-local"
+                        | b"rfc2822-local"
+                        | b"iso-strict-local"
+                        | b"iso8601-strict-local"
                         | b"short-local"
                         | b"iso8601-local"
                         | b"iso-local"
@@ -155,7 +209,50 @@ impl Atom<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Align<'a> {
+    width: usize,
+    position: &'a [u8],
+}
+
+impl<'a> Align<'a> {
+    fn parse(options: &'a [u8]) -> Result<Self> {
+        let mut width = None;
+        let mut position = b"left".as_slice();
+        for item in options.split(|&b| b == b',') {
+            let value = item.strip_prefix(b"position=").unwrap_or(item);
+            if matches!(value, b"left" | b"middle" | b"right") {
+                position = value;
+            } else {
+                let n = crate::revision::number(item.strip_prefix(b"width=").unwrap_or(item))?;
+                if n > 16_384 {
+                    return Err(Error::unsupported("excessive alignment width"));
+                }
+                width = Some(n);
+            }
+        }
+        Ok(Self { width: width.ok_or_else(|| Error::invalid("missing alignment width"))?, position })
+    }
+
+    fn pad(self, out: &mut Vec<u8>, start: usize) {
+        let columns = crate::shortlog::columns(out.get(start..).unwrap_or_default(), true);
+        let spaces = self.width.saturating_sub(columns);
+        let left = match self.position {
+            b"right" => spaces,
+            b"middle" => spaces / 2,
+            _ => 0,
+        };
+        out.extend(std::iter::repeat_n(b' ', spaces));
+        if left != 0
+            && let Some(field) = out.get_mut(start..)
+        {
+            field.rotate_right(left);
+        }
+    }
+}
+
 enum Token<'a> {
+    Align(Align<'a>),
     Text(Vec<u8>),
     Field(Atom<'a>),
     If(&'a [u8]),
@@ -167,13 +264,14 @@ enum Token<'a> {
 pub(super) struct Format<'a> {
     tokens: Vec<Token<'a>>,
     stack: Vec<Frame<'a>>,
-    pub(super) shell: bool,
+    pub(super) quote: Option<super::quote::Quote>,
 }
 
 struct Frame<'a> {
     start: usize,
     test: &'a [u8],
     keep: bool,
+    align: Option<Align<'a>>,
 }
 
 impl<'a> Format<'a> {
@@ -220,6 +318,10 @@ impl<'a> Format<'a> {
                 tokens.push(Token::Text(std::mem::take(&mut text)));
             }
             let token = match name {
+                _ if let Some(options) = name.strip_prefix(b"align:") => {
+                    nesting.push(3);
+                    Token::Align(Align::parse(options)?)
+                }
                 b"if" => {
                     nesting.push(0);
                     Token::If(b"")
@@ -239,7 +341,7 @@ impl<'a> Format<'a> {
                     Token::Else
                 }
                 b"end" => {
-                    if !matches!(nesting.pop(), Some(1 | 2)) {
+                    if !matches!(nesting.pop(), Some(1..=3)) {
                         return Err(invalid());
                     }
                     Token::End
@@ -254,7 +356,7 @@ impl<'a> Format<'a> {
         if !text.is_empty() {
             tokens.push(Token::Text(text));
         }
-        Ok(Self { tokens, stack: Vec::new(), shell: false })
+        Ok(Self { tokens, stack: Vec::new(), quote: None })
     }
 
     pub(super) fn render(
@@ -266,12 +368,15 @@ impl<'a> Format<'a> {
         let mut unquoted = Vec::new();
         for token in &self.tokens {
             // Only the outermost expansion is quoted, never its condition or individual arms.
-            let quote = self.shell && (!self.stack.is_empty() || !matches!(token, Token::Text(_)));
-            let target = if quote { &mut unquoted } else { &mut *out };
+            let quote = self.quote.filter(|_| !self.stack.is_empty() || !matches!(token, Token::Text(_)));
+            let target = if quote.is_some() { &mut unquoted } else { &mut *out };
             match token {
                 Token::Text(bytes) => target.extend_from_slice(bytes),
                 Token::Field(atom) => field(*atom, target)?,
-                Token::If(test) => self.stack.push(Frame { start: target.len(), test, keep: false }),
+                Token::If(test) => self.stack.push(Frame { start: target.len(), test, keep: false, align: None }),
+                Token::Align(align) => {
+                    self.stack.push(Frame { start: target.len(), test: b"", keep: true, align: Some(*align) })
+                }
                 Token::Then => {
                     let f = self.stack.last_mut().ok_or_else(invalid)?;
                     let value = target.get(f.start..).ok_or_else(invalid)?;
@@ -294,21 +399,18 @@ impl<'a> Format<'a> {
                 }
                 Token::End => {
                     let f = self.stack.pop().ok_or_else(invalid)?;
-                    if !f.keep {
+                    if let Some(align) = f.align {
+                        align.pad(target, f.start);
+                    } else if !f.keep {
                         target.truncate(f.start);
                     }
                 }
             }
-            if quote && self.stack.is_empty() {
-                out.push(b'\'');
-                for byte in unquoted.drain(..) {
-                    if matches!(byte, b'\'' | b'!') {
-                        out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
-                    } else {
-                        out.push(byte);
-                    }
-                }
-                out.push(b'\'');
+            if let Some(style) = quote
+                && self.stack.is_empty()
+            {
+                style.append(&unquoted, out);
+                unquoted.clear();
             }
         }
         Ok(())

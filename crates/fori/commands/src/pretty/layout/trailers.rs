@@ -1,7 +1,7 @@
 use super::literal;
 
 #[derive(Default)]
-struct Settings<'a> {
+pub(crate) struct Settings<'a> {
     only: bool,
     value: bool,
     key: bool,
@@ -12,7 +12,7 @@ struct Settings<'a> {
 }
 
 impl<'a> Settings<'a> {
-    fn parse(options: &'a [u8]) -> Option<Self> {
+    pub(crate) fn parse(options: &'a [u8]) -> Option<Self> {
         let mut settings = Self::default();
         for arg in options.split(|&c| c == b',') {
             let mut parts = arg.splitn(2, |&c| c == b'=');
@@ -78,17 +78,32 @@ fn recognized(block: &[u8]) -> bool {
     fields != 0 && (other == 0 || known && fields.saturating_mul(3) >= other)
 }
 
-pub(in crate::pretty) fn render(msg: &[u8], options: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn render(msg: &[u8], options: &[u8], out: &mut Vec<u8>) {
     let Some(settings) = Settings::parse(options) else {
         out.extend_from_slice(b"%(trailers:");
         literal(options, out);
         out.push(b')');
         return;
     };
-    let msg = msg.trim_ascii_end();
-    let Some(at) = msg.windows(2).rposition(|w| w == b"\n\n") else { return };
-    let block = msg.get(at.saturating_add(2)..).unwrap_or_default();
+    let trimmed = msg.trim_ascii_end();
+    let Some(at) = trimmed.windows(2).rposition(|w| w == b"\n\n") else { return };
+    let start = at.saturating_add(2);
+    let block = trimmed.get(start..).unwrap_or_default();
     if !recognized(block) {
+        return;
+    }
+    // An unfiltered block preserves the original spacing and final line terminator.
+    if !settings.only
+        && !settings.key
+        && !settings.value
+        && !settings.unfold
+        && settings.keys.is_empty()
+        && settings.separator.is_none()
+        && settings.delimiter.is_none()
+    {
+        let tail = msg.get(trimmed.len()..).unwrap_or_default();
+        out.extend_from_slice(block);
+        out.extend_from_slice(tail.split_inclusive(|&b| b == b'\n').next().unwrap_or_default());
         return;
     }
     let mut lines = block.split(|&c| c == b'\n').peekable();

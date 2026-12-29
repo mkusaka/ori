@@ -258,6 +258,71 @@ def ref_formats(r):
     yield step('for-each-ref', '--format=%(push:short) %(push:nobracket,track) %(push:trackshort)', 'refs/heads/main')
 
 
+def ref_expansions(r):
+    seed(r)
+    r.setup('tag', '-a', 'v1', '-m', 'First\n\nKey:   one\n continuation\nOther: two')
+    yield step('for-each-ref', '--format=%(trailers)', 'refs/tags/v1')
+    r.setup('commit', '--allow-empty', '-qm', 'Next')
+    r.setup('tag', 'v1-rc1')
+    r.setup('tag', 'v1-post1')
+    yield step('refs', 'list', '--format=%(trailers:key=Key,unfold,valueonly)%(contents:trailers:separator=%x2C,key_value_separator==)', 'refs/tags/v1')
+    yield step('for-each-ref', '--format=%(trailers:key)')
+    yield step('log', '-1', '--format=%(trailers:unknown)')
+    yield step('for-each-ref', '--shell', '--format=%(align:14,middle)%(align:width=6,right)\u754ce\u0301%(end)%(refname:short)%(end)', 'refs/heads')
+    yield step('tag', '-l', '--format=%(refname) %(ahead-behind:HEAD) %(ahead-behind:v1)')
+    yield step('branch', '--format=%(describe:match=v*,abbrev=12) %(describe:tags,exclude=*-post*)')
+    yield step('refs', 'list', '--format=%(objectsize:disk) %(deltabase) %(*objectsize:disk) %(*deltabase)', 'refs/tags/v1')
+    yield step('for-each-ref', '--format=%(authordate:raw-local) %(authordate:rfc2822-local) %(authordate:iso-strict-local)', 'refs/heads')
+    yield step('-c', 'versionsort.suffix=-rc', '-c', 'versionsort.suffix=', '-c', 'versionsort.suffix=-post', 'tag', '-l', '--sort=version:refname')
+    yield step('-c', 'tag.sort=-refname', 'tag', '-l', '--no-sort')
+    r.setup('remote', 'add', 'publish', '.')
+    r.setup('config', 'branch.main.pushRemote', 'publish')
+    r.setup('config', 'remote.publish.push', 'refs/heads/*:refs/heads/topic/*')
+    yield step('for-each-ref', '--format=%(push:remotename) %(push:remoteref)', 'refs/heads')
+    r.setup('branch', 'implicit')
+    r.setup('config', 'remote.publish.push', 'refs/heads/implicit:short')
+    yield step('refs', 'list', '--format=%(push:remotename)|%(push:remoteref)', 'refs/heads/implicit')
+
+
+def ref_languages(r):
+    seed(r)
+    r.setup('tag', '-a', 'Zoo', '-m', "It's $[text]\\n!\n\nBody")
+    r.setup('tag', 'apple')
+    for language in ('--perl', '--python', '--tcl'):
+        yield step('for-each-ref', language, '--format=%(contents)', 'refs/tags/Zoo')
+    yield step('refs', 'list', '--perl', '--format=%(raw)', 'refs/tags/Zoo')
+    yield step('refs', 'list', '--tcl', '--format=%(raw)')
+    yield step('for-each-ref', '--shell', '--python')
+    yield step('for-each-ref', '--ignore-case', '--format=%(refname)', 'REFS/TAGS')
+    yield step('for-each-ref', '--ignore-case', '--format=%(refname)', 'REFS/TAGS/*')
+    yield step('for-each-ref', '--count=1', '--omit-empty', '--sort=refname', '--format=%(tag)', 'refs/heads', 'refs/tags')
+    yield step('tag', '--list', '-i', '--sort=refname', 'Z*', 'A*')
+    yield step('tag', '--list', '--omit-empty', '--format=%(tag)')
+    yield step('branch', '--list', '--ignore-case', '--omit-empty', '--format=%(refname)', 'MA*')
+
+
+def branch_options(r):
+    seed(r)
+    yield step('branch', '--quiet', 'side', 'HEAD')
+    yield step('branch', '--track', 'tracked', 'main')
+    yield step('branch', '--no-track', 'plain', 'main')
+    yield step('branch', '--set-upstream', 'origin/main')
+    yield step('branch', '--contains=main', 'main')
+    yield step('branch', '--no-merged=main', 'main')
+    yield step('branch', '--contains=main', '-m', 'new')
+    yield step('branch', '--list', '-d', 'side')
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    r.setup('branch', '--set-upstream-to=origin/main', 'main')
+    r.setup('symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
+    yield step('branch', '-r', '-d', 'origin/HEAD')
+    yield step('branch', '-r', '-D', '@{upstream}')
+    yield step('branch', '-d', '-r', 'origin/missing')
+    yield step('branch', '-r', '-D', '@{-1}')
+    yield step('tag', '-m', 'release', '--trailer', 'Key=one', '--trailer=Key=two', 'release')
+    yield step('tag', '--list', '--format=%(trailers)', 'release')
+
+
 def branches(r):
     seed(r)
     yield step('branch', 'side')
@@ -947,5 +1012,6 @@ cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-displ
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
-         'names.ref-formats': ref_formats,
+         'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
+         'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

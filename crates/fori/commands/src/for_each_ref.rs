@@ -1,4 +1,6 @@
 mod base;
+mod quote;
+use quote::Quote;
 pub(crate) mod format;
 pub(crate) mod object;
 pub(crate) mod tracking;
@@ -39,6 +41,8 @@ struct Query<'a> {
     omit_empty: bool,
     roots: bool,
     stdin: bool,
+    ignore_case: bool,
+    conflicting_quotes: bool,
 }
 
 impl<'a> Query<'a> {
@@ -54,12 +58,13 @@ impl<'a> Query<'a> {
         let mut omit_empty = false;
         let mut roots = false;
         let mut stdin = false;
-        let mut shell = false;
+        let mut styles = Vec::new();
+        let mut ignore_case = false;
         let mut args = args.iter().map(|v| v.as_bytes()).peekable();
         let mut options = true;
         while let Some(arg) = args.next() {
             if !options || !arg.starts_with(b"-") {
-                patterns.push((arg, Pattern::new(arg, true, false)));
+                patterns.push(arg);
                 continue;
             }
             let mut parts = arg.splitn(2, |&b| b == b'=');
@@ -72,15 +77,27 @@ impl<'a> Query<'a> {
                 b"--format" => template = required()?,
                 b"--no-format" if value.is_none() => template = default,
                 b"--stdin" | b"--no-stdin" if value.is_none() => stdin = key == b"--stdin",
-                b"--shell" | b"-s" if value.is_none() => shell = true,
+                b"--ignore-case" | b"--no-ignore-case" if value.is_none() => ignore_case = key == b"--ignore-case",
+                b"--shell" | b"-s" | b"--perl" | b"-p" | b"--python" | b"--tcl" | b"--no-shell" | b"--no-perl"
+                | b"--no-python" | b"--no-tcl"
+                    if value.is_none() =>
+                {
+                    let style = match key {
+                        b"--shell" | b"-s" | b"--no-shell" => Quote::Shell,
+                        b"--perl" | b"-p" | b"--no-perl" => Quote::Perl,
+                        b"--python" | b"--no-python" => Quote::Python,
+                        _ => Quote::Tcl,
+                    };
+                    styles.retain(|s| *s != style);
+                    if !key.starts_with(b"--no-") {
+                        styles.push(style);
+                    }
+                }
                 b"--count" => count = revision::number(required()?)?,
                 b"--start-after" => start_after = Some(required()?),
-                b"--exclude" => {
-                    let pattern = required()?;
-                    exclude.push((pattern, Pattern::new(pattern, true, false)));
-                }
+                b"--exclude" => exclude.push(required()?),
                 b"--no-exclude" if value.is_none() => exclude.clear(),
-                b"--omit-empty" if value.is_none() => omit_empty = true,
+                b"--omit-empty" | b"--no-omit-empty" if value.is_none() => omit_empty = key == b"--omit-empty",
                 b"--include-root-refs" | b"--no-include-root-refs" if value.is_none() => {
                     roots = key == b"--include-root-refs"
                 }
@@ -126,17 +143,39 @@ impl<'a> Query<'a> {
         }
         sorts.reverse();
         let mut format = format::Format::parse(template)?;
-        if shell && format.atoms().any(|a| a.key == b"raw" && a.arg.is_empty()) {
+        let compile = |raw: &'a [u8]| (raw, Pattern::new(raw, true, ignore_case));
+        format.quote = styles.first().copied();
+        if styles.len() == 1
+            && matches!(format.quote, Some(Quote::Shell | Quote::Python | Quote::Tcl))
+            && format.atoms().any(|a| a.key == b"raw" && a.arg.is_empty())
+        {
             return Err(Error::invalid("--format=raw cannot be used with --python, --shell, --tcl"));
         }
-        format.shell = shell;
-        Ok(Self { format, stdin, sorts, count, start_after, tests, patterns, exclude, tags: None, omit_empty, roots })
+        Ok(Self {
+            format,
+            stdin,
+            ignore_case,
+            conflicting_quotes: styles.len() > 1,
+            sorts,
+            count,
+            start_after,
+            tests,
+            patterns: patterns.into_iter().map(compile).collect(),
+            exclude: exclude.into_iter().map(compile).collect(),
+            tags: None,
+            omit_empty,
+            roots,
+        })
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut input = Vec::new();
     let mut query = Query::parse(args)?;
+    if query.conflicting_quotes {
+        eprintln!("error: more than one quoting style?");
+        return Ok(ExitStatus::Usage);
+    }
     if query.stdin {
         if !query.patterns.is_empty() {
             return Err(Error::invalid("unknown arguments supplied with --stdin"));
@@ -145,7 +184,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             .map_err(|e| Error::io("read", "stdin", e))?;
         for line in input.split_inclusive(|&b| b == b'\n') {
             let pattern = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-            query.patterns.push((pattern, Pattern::new(pattern, true, false)));
+            query.patterns.push((pattern, Pattern::new(pattern, true, query.ignore_case)));
         }
         if query.start_after.is_some() && !query.patterns.is_empty() {
             return Err(Error::invalid("cannot use --start-after with patterns"));
@@ -175,12 +214,6 @@ pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::b
 }
 
 fn dispatch(ctx: &mut Context<'_>, query: Query<'_>, branches: Option<&crate::branch::List>) -> Result<ExitStatus> {
-    if query.sorts.iter().any(|s| s.version)
-        && (ctx.repo.config.raw("versionsort.suffix").is_some()
-            || ctx.repo.config.raw("versionsort.prereleasesuffix").is_some())
-    {
-        return Err(Error::unsupported("configured version sort suffixes"));
-    }
     match ctx.repo.layout.format {
         Format::Sha1 => list::<Sha1>(ctx, query, branches),
         Format::Sha256 => list::<Sha256>(ctx, query, branches),
@@ -205,6 +238,8 @@ struct Reader<'a, H: HashKind> {
     config: &'a fori_repo::Config,
     history: Option<fori_history::History<'a, H>>,
     bases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
+    comparisons: std::collections::BTreeMap<&'a [u8], Id<H>>,
+    descriptions: std::collections::BTreeMap<&'a [u8], crate::describe::Description<'a, H>>,
     worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
     strict: bool,
 }
@@ -282,6 +317,30 @@ impl<H: HashKind> Reader<'_, H> {
                 }
             }
             b"HEAD" => out.push(if row.name == self.head { b'*' } else { b' ' }),
+            b"ahead-behind" | b"describe" => {
+                let (tip, kind, _) = self.objects.peel(row.id, &[])?;
+                if kind != ObjectKind::Commit {
+                    if atom.key == b"ahead-behind" {
+                        eprintln!("error: object {tip} is a {}, not a commit", kind.name());
+                    }
+                    return Ok(());
+                }
+                if atom.key == b"describe" {
+                    if atom.peel && tip == row.id {
+                        return Ok(());
+                    }
+                    let description =
+                        self.descriptions.get_mut(atom.arg).ok_or_else(|| Error::invalid("missing description"))?;
+                    description.render(self.objects.store, tip, &mut self.scratch)?;
+                    out.extend_from_slice(&self.scratch);
+                } else {
+                    let base =
+                        self.comparisons.get(atom.arg).ok_or_else(|| Error::invalid("missing comparison base"))?;
+                    let history = self.history.as_mut().ok_or_else(|| Error::invalid("missing comparison walk"))?;
+                    let counts = history.ahead_behind(tip, *base)?;
+                    write!(out, "{} {}", counts.ahead, counts.behind).map_err(crate::output_error)?;
+                }
+            }
             b"is-base" => {
                 if self.bases.get(atom.arg).is_some_and(|name| name == row.name) {
                     out.push(b'(');
@@ -452,6 +511,8 @@ fn list<H: HashKind>(
         config: &ctx.repo.config,
         history: None,
         bases: Default::default(),
+        comparisons: Default::default(),
+        descriptions: Default::default(),
         worktrees,
     };
     let mut points = Vec::new();
@@ -489,7 +550,27 @@ fn list<H: HashKind>(
     }
     let push_counts =
         q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(|a| a.key == b"push" && a.arg.starts_with(b"track"));
-    if needs_tracking || push_counts || !tests.is_empty() {
+    for atom in q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)) {
+        match atom.key {
+            b"ahead-behind" if !reader.comparisons.contains_key(atom.arg) => {
+                let base = ranges::commit(ctx, &store, atom.arg).map_err(|e| match e.reason() {
+                    fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
+                        Error::invalid(format!("failed to find '{}'", String::from_utf8_lossy(atom.arg)))
+                    }
+                    _ => e,
+                })?;
+                reader.comparisons.insert(atom.arg, base);
+            }
+            b"describe" if !reader.descriptions.contains_key(atom.arg) => {
+                let pattern = [b"%(describe:".as_slice(), atom.arg, b")"].concat();
+                let description = crate::describe::Description::prepare(ctx, &store, &pattern)?
+                    .ok_or_else(|| Error::invalid("missing description"))?;
+                reader.descriptions.insert(atom.arg, description);
+            }
+            _ => (),
+        }
+    }
+    if needs_tracking || push_counts || !reader.comparisons.is_empty() || !tests.is_empty() {
         reader.history = Some(ranges::history(ctx, &store)?);
     }
     // The backend reports names encountered during prefix enumeration, before
@@ -560,7 +641,7 @@ fn list<H: HashKind>(
             }
         }
         rows.push(row);
-        if !find_base && q.sorts.is_empty() && rows.len() == q.count && !q.omit_empty {
+        if !find_base && !q.ignore_case && q.sorts.is_empty() && rows.len() == q.count {
             break;
         }
     }
@@ -568,7 +649,36 @@ fn list<H: HashKind>(
         reader.bases = base::select(ctx, &store, &q.format, &rows)?;
     }
     abbreviate(&reader.objects, &mut rows, &q)?;
+    let by_name = |a: &Row<'_, H>, b: &Row<'_, H>| {
+        if q.ignore_case {
+            a.name
+                .iter()
+                .map(u8::to_ascii_lowercase)
+                .cmp(b.name.iter().map(u8::to_ascii_lowercase))
+                .then(a.name.cmp(b.name))
+        } else {
+            a.name.cmp(b.name)
+        }
+    };
+    if q.ignore_case && q.sorts.is_empty() {
+        rows.sort_unstable_by(by_name);
+    }
     if !q.sorts.is_empty() {
+        let mut suffixes = Vec::new();
+        if q.sorts.iter().any(|s| s.version) {
+            for key in ["versionsort.suffix", "versionsort.prereleasesuffix"] {
+                for value in ctx.repo.config.all(key) {
+                    if let Some(value) = value {
+                        suffixes.push(value);
+                    } else {
+                        eprintln!("error: missing value for '{key}'");
+                    }
+                }
+                if !suffixes.is_empty() {
+                    break;
+                }
+            }
+        }
         let mut keys = Vec::new();
         let mut arena = Vec::new();
         for row in &mut rows {
@@ -576,6 +686,12 @@ fn list<H: HashKind>(
             for sort in &q.sorts {
                 let start = arena.len();
                 reader.field(row, sort.atom, &mut arena)?;
+                if q.ignore_case
+                    && !sort.version
+                    && let Some(key) = arena.get_mut(start..)
+                {
+                    key.make_ascii_lowercase();
+                }
                 keys.push(start..arena.len());
             }
         }
@@ -592,7 +708,7 @@ fn list<H: HashKind>(
                 };
                 let (left, right) = (get(a.key_start), get(b.key_start));
                 let order = if sort.version {
-                    crate::ls_remote::version_order(left, right)
+                    version_order(left, right, &suffixes)
                 } else if sort.numeric {
                     left.len().cmp(&right.len()).then(left.cmp(right))
                 } else {
@@ -602,12 +718,14 @@ fn list<H: HashKind>(
                     return if sort.reverse { order.reverse() } else { order };
                 }
             }
-            a.name.cmp(b.name)
+            by_name(a, b)
         });
     }
     let mut line = Vec::new();
     let mut columns = branches.and_then(|b| b.columns).map(|mode| (mode, Vec::new()));
-    let mut shown = 0usize;
+    if q.count != 0 {
+        rows.truncate(q.count);
+    }
     let width = branches.and_then(|b| rows.iter().map(|r| b.width(r.name)).max()).unwrap_or_default();
     for mut row in rows {
         line.clear();
@@ -645,16 +763,36 @@ fn list<H: HashKind>(
             line.push(b'\n');
             ctx.out.write_all(&line).map_err(crate::output_error)?;
         }
-        shown = shown.saturating_add(1);
-        if shown == q.count {
-            break;
-        }
     }
     drop(reader);
     if let Some((mode, lines)) = columns {
         mode.print(&lines, ctx.out, 1)?;
     }
     Ok(ExitStatus::Success)
+}
+
+fn version_order(left: &[u8], right: &[u8], suffixes: &[&[u8]]) -> Ordering {
+    if !suffixes.is_empty() {
+        // Git versioncmp: prefer the earliest, then longest suffix spanning the first difference.
+        let offset = left.iter().zip(right).take_while(|(a, b)| a == b).count();
+        let rank = |name: &[u8]| {
+            suffixes
+                .iter()
+                .enumerate()
+                .filter_map(|(rank, suffix)| {
+                    (offset.saturating_sub(suffix.len())..=offset)
+                        .find(|&start| name.get(start..).is_some_and(|s| s.starts_with(suffix)))
+                        .map(|start| (start, std::cmp::Reverse(suffix.len()), rank))
+                })
+                .min()
+                .map_or(usize::MAX, |m| m.2)
+        };
+        let order = rank(left).cmp(&rank(right));
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+    crate::ls_remote::version_order(left, right)
 }
 
 fn matches_history<H: HashKind>(

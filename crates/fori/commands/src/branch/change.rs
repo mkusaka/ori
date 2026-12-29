@@ -30,6 +30,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
     for arg in args {
         match arg.as_bytes() {
             b"--list" | b"--show-current" | b"--all" | b"--remotes" => list = true,
+            b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" => (),
             b"--delete"
             | b"--set-upstream"
             | b"--dry-run"
@@ -39,8 +40,6 @@ pub(super) fn handles(args: &[OsString]) -> bool {
             | b"--edit-description"
             | b"--unset-upstream"
             | b"--force"
-            | b"--track"
-            | b"--no-track"
             | b"--create-reflog" => return true,
             opt if opt.starts_with(b"--set-upstream-to")
                 || opt.starts_with(b"--track=")
@@ -64,6 +63,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
 #[derive(Default)]
 struct Options<'a> {
     delete: bool,
+    remote: bool,
     merged: Vec<&'a [u8]>,
     dry: bool,
     rename: bool,
@@ -93,7 +93,15 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     "the '--set-upstream' option is no longer supported. Please use '--track' or '--set-upstream-to' instead.",
                 ));
             }
-            b"--list" => return Err(Error::invalid("options for listing and changing branches are incompatible")),
+            b"--remotes" => opts.remote = true,
+            _ if matches!(
+                arg.split(|&b| b == b'=').next(),
+                Some(b"--list" | b"--contains" | b"--no-contains" | b"--merged" | b"--no-merged" | b"--points-at")
+            ) =>
+            {
+                eprintln!("usage: git branch [--list] [<pattern>...]");
+                return Ok(ExitStatus::Usage);
+            }
             b"--dry-run" => opts.dry = true,
             b"--delete-merged" => {
                 let Some(pattern) = args.next() else {
@@ -123,6 +131,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 for &flag in flags {
                     match flag {
                         b'd' => opts.delete = true,
+                        b'r' => opts.remote = true,
                         b'm' | b'M' => {
                             opts.rename = true;
                             opts.force |= flag == b'M';
@@ -174,6 +183,17 @@ fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[
 }
 
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+    if opts.remote
+        && (!opts.delete
+            || opts.copy
+            || opts.rename
+            || opts.describe
+            || opts.upstream.is_some()
+            || opts.unset
+            || !opts.merged.is_empty())
+    {
+        return Ok(ExitStatus::Usage);
+    }
     if opts.names.is_empty() && (opts.rename || opts.copy || opts.delete) {
         return Err(Error::invalid("branch name required"));
     }
@@ -276,13 +296,45 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let mut names = Vec::new();
     let mut messages = Vec::new();
     let mut sections = Vec::new();
+    let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
+    let kind = if opts.remote { "remote-tracking branch" } else { "branch" };
     for &short in &opts.names {
         // Expand only a local tracking name. Resolving the revision here would
         // follow a symbolic branch and could delete its referent instead.
-        let full = if short.windows(2).any(|s| s == b"@{") {
+        let full = if opts.remote && short.windows(2).any(|s| s == b"@{") {
+            // A previous checkout names a local branch, never a remote-tracking branch.
+            if short.starts_with(b"@{-") && short.ends_with(b"}") {
+                eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
+                result = ExitStatus::Failure;
+                continue;
+            }
+            let Some(pos) = short.iter().rposition(|&b| b == b'@') else { return Ok(ExitStatus::Usage) };
+            let (branch, selector) = short.split_at(pos);
+            if !selector.eq_ignore_ascii_case(b"@{u}") && !selector.eq_ignore_ascii_case(b"@{upstream}") {
+                return Err(Error::unsupported("remote branch selector"));
+            }
+            let branch = if matches!(branch, b"" | b"HEAD") {
+                head.name.strip_prefix(b"refs/heads/").unwrap_or_default()
+            } else {
+                branch
+            };
+            let record = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+                .into_iter()
+                .find(|r| r.branch == branch)
+                .ok_or_else(|| Error::invalid("no upstream configured"))?;
+            let Some(remote) = record.target.strip_prefix(prefix) else {
+                return Err(Error::unsupported("non-remote upstream deletion"));
+            };
+            for other in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/"] {
+                if store.read(RefName::new(&[other, remote].concat())?)?.is_some() {
+                    return Err(Error::unsupported("ambiguous remote branch selector"));
+                }
+            }
+            record.target
+        } else if short.windows(2).any(|s| s == b"@{") {
             local_name(ctx, store, short)?
         } else {
-            [b"refs/heads/".as_slice(), short].concat()
+            [prefix, short].concat()
         };
         let name = RefName::for_deletion(&full)?;
         if let Some((path, bisect)) = in_use(ctx, store, &full)? {
@@ -298,16 +350,17 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         let target = match store.read(name)? {
             Some(target) => target,
             None => {
-                eprintln!("error: branch '{}' not found", String::from_utf8_lossy(short));
+                eprintln!("error: {kind} '{}' not found", String::from_utf8_lossy(short));
                 result = ExitStatus::Failure;
                 continue;
             }
         };
-        let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch"))?;
+        let short = full.strip_prefix(prefix).ok_or_else(|| Error::invalid("invalid branch"))?;
         let broken = RefName::new(&full).is_err();
         if let Target::Direct(id, _) = target
             && !broken
             && !opts.force
+            && !opts.remote
             && !tracking::upstream(&ctx.repo.config, store, short)?
                 .or(head.id)
                 .map(|tip| ranges::history(ctx, &objects)?.is_ancestor(id, tip))
@@ -337,7 +390,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
                     revision::abbreviated(&objects, *id, &hex, minimum)?
                 }
             };
-            messages.push([b"Deleted branch ".as_slice(), short, b" (was ", previous, b")."].concat());
+            messages.push([b"Deleted ".as_slice(), kind.as_bytes(), b" ", short, b" (was ", previous, b")."].concat());
         }
         let section = [b"branch.".as_slice(), short].concat();
         if ctx.repo.config.entries().any(|(_, k, _)| k.rsplitn(2, |&c| c == b'.').nth(1) == Some(&section)) {

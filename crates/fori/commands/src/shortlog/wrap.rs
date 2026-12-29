@@ -55,7 +55,7 @@ impl Wrap {
     }
 }
 
-fn columns(word: &[u8], utf8: bool) -> usize {
+pub(crate) fn columns(word: &[u8], utf8: bool) -> usize {
     if (!utf8 || word.is_ascii()) && !word.contains(&0x1b) {
         return word.len();
     }
