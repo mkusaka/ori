@@ -291,13 +291,22 @@ impl Touched {
 }
 
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
-    duplicates_with(ctx, dry, Vec::<Pack<H>>::new())
+    duplicates_with(ctx, dry, Vec::<Pack<H>>::new(), None)
+}
+
+// Only these loose stamps contributed to the published per-object maxima.
+// Without that proof a cruft copy alone cannot authorize duplicate removal.
+pub(super) struct PublishedAges<H: HashKind> {
+    pub(super) pack: Id<H>,
+    pub(super) stamp: Stamp,
+    pub(super) loose: std::collections::HashMap<Id<H>, Stamp>,
 }
 
 pub(super) fn duplicates_with<H: HashKind>(
     ctx: &mut Context<'_>,
     dry: bool,
     replacements: Vec<Pack<H>>,
+    ages: Option<PublishedAges<H>>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -315,6 +324,12 @@ pub(super) fn duplicates_with<H: HashKind>(
                 continue;
             }
             let Some(stamp) = Stamp::get(path)? else { break };
+            let published = ages.as_ref().filter(|a| a.pack == pack.catalog.checksum());
+            if published.is_some_and(|a| a.loose.get(&id) != Some(&stamp))
+                || Stamp::get(&pack.path.with_extension("mtimes"))? != published.map(|a| a.stamp)
+            {
+                break;
+            }
             if pack.verification != Verification::RepackOutput
                 && let Err(err) = pack.verify()
             {
@@ -358,6 +373,8 @@ pub(super) fn duplicates_with<H: HashKind>(
         if directory(&pack_dir)
             && path.parent().is_some_and(directory)
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
+            && Stamp::get(&pack.path.with_extension("mtimes"))?
+                == ages.as_ref().filter(|a| a.pack == pack.catalog.checksum()).map(|a| a.stamp)
             && stamp.matches(&path)
             && pack.verified_unchanged()
             && let Err(err) = touched.unlink(&path)

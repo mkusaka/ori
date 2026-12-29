@@ -625,6 +625,74 @@ def sidecar(r):
         r.git('rev-list --test-bitmap HEAD')
 
 
+@case('cruft-peer')
+@case('cruft-fresh')
+@case('cruft-publish')
+def cruft_age(r):
+    data = b'single'
+    oid = r.git('hash-object -w --stdin', data).decode()
+    loose = r.dot / 'objects' / oid[:2] / oid[2:]
+    raw = loose.read_bytes()
+    now = int(time.time())
+    old = now - 25 * 86400
+    peer = r.name != 'cruft-fresh'
+    publish = r.name == 'cruft-publish'
+    if publish:
+        # Reuse an ordinary pack so no new-pack keep excludes the peer.
+        checksum = r.git('pack-objects .git/objects/pack/pack', oid.encode() + b'\n').decode()
+        ordinary = r.packs / f'pack-{checksum}.pack'
+        os.utime(ordinary, (old, old))
+    else:
+        age = now - 40 * 86400 if peer else old
+        os.utime(loose, (age, age))
+        r.git('repack --cruft -dn')
+        check(not loose.exists(), 'loose fixture survived setup')
+        loose.parent.mkdir(exist_ok=True)
+        loose.write_bytes(raw)
+    os.utime(loose, (old, old))
+    if r.name == 'cruft-peer' and r.exe != GIT:
+        # A single object cannot be reordered. Even without a peer, fail
+        # before entering a replace-by-rename window or pruning the copy.
+        path, = r.packs.glob('*.mtimes')
+        before = path.read_bytes()
+        result = r.run('repack --cruft -dn', exe=r.exe)
+        check(result.returncode == 128 and b'existing cruft ages differ' in result.stderr, result.stderr)
+        check(path.read_bytes() == before and loose.exists(), 'changed age or lost loose copy on refusal')
+    receipt = []
+
+    def freshened():
+        # At the link gate Git already sees the new ordinary pack, so it
+        # can freshen that instead. Verify the resulting row below.
+        if publish:
+            check(ordinary.stat().st_mtime >= now, 'Git did not freshen ordinary pack')
+        else:
+            check(loose.stat().st_mtime >= now, 'Git did not freshen loose object')
+        if peer:
+            r.git('repack --cruft -dn')
+            sidecar, = r.packs.glob('*.mtimes')
+            check(not loose.exists(), 'peer did not remove duplicate')
+            check(int.from_bytes(sidecar.read_bytes()[12:16], 'big') >= now, 'peer age not advanced')
+            receipt.append((sidecar, sidecar.read_bytes()))
+
+    # Git takes gc.pid.lock before planning. Stop fori after planning or
+    # directly at create-new publication, where a peer can win the name.
+    point = 'link .mtimes' if publish and r.exe != GIT else 'after-create gc.pid.lock'
+    cmd = 'repack --cruft -dn' if point == 'link .mtimes' else 'gc --no-detach --prune=never'
+    r.overlap(cmd, point, 'hash-object -w --stdin', pause_candidate=True, other_input=data,
+              receipt=freshened, success=(r.exe == GIT or not peer, True))
+    check((r.base / 'hit').is_dir(), 'missing stop at ' + point)
+    if peer:
+        (path, expected), = receipt
+        check(path.read_bytes() == expected, 'overwrote newer peer ages')
+    elif r.exe != GIT:
+        check(loose.exists() and loose.stat().st_mtime >= now, 'removed fresh loose copy against older cruft row')
+        r.run('prune-packed', exe=r.exe).check_returncode()
+        check(loose.exists(), 'standalone duplicate pruning lost fresh age')
+    r.git('gc --no-detach')
+    check(r.git('cat-file blob ' + oid) == data, 'lost fresh object on next Git GC')
+    r.detail.append(point + ':survived')
+
+
 @case('server-refs')
 @case('retire')
 @case('retire-chain')

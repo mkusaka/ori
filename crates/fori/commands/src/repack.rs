@@ -859,15 +859,24 @@ fn apply<H: HashKind>(
         bitmap.publish(&dir, &pack.catalog, sync, prior.and_then(|old| old.bitmap))?;
     }
     let mut copies = Vec::new();
+    let mut published_ages = None;
     let cruft_pack = if let Some(cruft) = &mut plan.cruft
         && !cruft.ids.is_empty()
     {
-        let result = store.install_repack_from(&cruft.ids, &opts.pack, &options, &sources)?;
+        // A changed age table needs a distinct pack name. Try a different
+        // object order without overriding compression; collisions fail closed.
+        let mut pack = opts.pack.clone();
+        if cruft.advanced && plan.old.iter().any(|old| old.ages.is_some()) {
+            pack.preserve_order = true;
+            cruft.ids.reverse();
+        }
+        let result = store.install_repack_from(&cruft.ids, &pack, &options, &sources)?;
         let storage = ctx.storage()?;
         let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
         let path = dir.join(format!("pack-{}.mtimes", result.checksum));
-        let prior = plan.old.iter().find(|old| old.ages.is_some() && old.pack.path.with_extension("mtimes") == path);
-        let stamp = cruft.publish(&path, result.checksum, sync, prior.and_then(|old| old.ages))?;
+        let stamp = cruft.publish(&path, result.checksum, sync)?;
+        published_ages =
+            Some(prune_packed::PublishedAges { pack: result.checksum, stamp, loose: std::mem::take(&mut cruft.loose) });
         copies.push((path, stamp));
         Some(result)
     } else {
@@ -962,7 +971,7 @@ fn apply<H: HashKind>(
     }
     if opts.delete {
         let _phase = fori_core::trace::region("fori-repack", "prune-packed");
-        prune_packed::duplicates_with(ctx, false, replacements)?;
+        prune_packed::duplicates_with(ctx, false, replacements, published_ages)?;
     }
     if opts.server {
         server_info::<H>(ctx).map_err(|err| match err.reason() {

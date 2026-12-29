@@ -30,10 +30,14 @@ fn seconds(value: i64) -> Result<u32> {
 }
 
 #[derive(Default)]
-pub(super) struct Ages<H: HashKind>(HashMap<Id<H>, u32>);
+pub(super) struct Ages<H: HashKind> {
+    times: HashMap<Id<H>, u32>,
+    loose: HashMap<Id<H>, Stamp>,
+    advanced: bool,
+}
 impl<H: HashKind> Ages<H> {
     fn record(&mut self, id: Id<H>, time: u32) {
-        self.0.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
+        self.times.entry(id).and_modify(|age| *age = (*age).max(time)).or_insert(time);
     }
     pub(super) fn packed(&mut self, pack: &Pack<H>, stamp: Option<Stamp>, live: &HashSet<Id<H>>) -> Result<()> {
         // Ordinary GC usually has no cruft. Keep the age map proportional
@@ -81,7 +85,7 @@ impl<H: HashKind> Ages<H> {
         Ok(())
     }
     pub(super) fn ids(&self) -> impl Iterator<Item = &Id<H>> {
-        self.0.keys()
+        self.times.keys()
     }
     pub(super) fn loose(&mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<()> {
         count_objects::loose_files::<H>(root, |path, id| {
@@ -90,7 +94,10 @@ impl<H: HashKind> Ages<H> {
                 && !skipped.contains(&id)
                 && let Some(stamp) = Stamp::get(path)?
             {
-                self.record(id, seconds(stamp.seconds())?);
+                let time = seconds(stamp.seconds())?;
+                self.advanced |= self.age(&id).is_some_and(|prior| prior < time);
+                self.loose.insert(id, stamp);
+                self.record(id, time);
             }
             Ok(())
         })
@@ -102,41 +109,37 @@ impl<H: HashKind> Ages<H> {
         skipped: &HashSet<Id<H>>,
         expiry: u64,
     ) -> Result<Cruft<H>> {
-        self.0.retain(|id, _| !live.contains(id) && !skipped.contains(id));
+        self.times.retain(|id, _| !live.contains(id) && !skipped.contains(id));
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
         if expiry != 0 {
-            let recent = self.0.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id)).collect();
+            let recent = self.times.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id)).collect();
             prune::mark(store, recent, live)?;
         }
-        if u32::try_from(self.0.len()).is_err() {
+        if u32::try_from(self.times.len()).is_err() {
             return Err(Error::unsupported("too many objects for a cruft pack"));
         }
-        let mut ids = self.0.keys().filter(|id| expiry == 0 || live.contains(*id)).copied().collect::<Vec<_>>();
+        let mut ids = self.times.keys().filter(|id| expiry == 0 || live.contains(*id)).copied().collect::<Vec<_>>();
         ids.sort_unstable();
         let mut data = header::<H>().to_vec();
         for id in &ids {
-            data.extend_from_slice(&self.0.get(id).ok_or_else(invalid)?.to_be_bytes());
+            data.extend_from_slice(&self.times.get(id).ok_or_else(invalid)?.to_be_bytes());
         }
-        Ok(Cruft { ids, data })
+        Ok(Cruft { ids, data, loose: std::mem::take(&mut self.loose), advanced: self.advanced })
     }
     pub(super) fn age(&self, id: &Id<H>) -> Option<u32> {
-        self.0.get(id).copied()
+        self.times.get(id).copied()
     }
 }
 
 pub(super) struct Cruft<H: HashKind> {
     pub(super) ids: Vec<Id<H>>,
     data: Vec<u8>,
+    pub(super) loose: HashMap<Id<H>, Stamp>,
+    pub(super) advanced: bool,
 }
 impl<H: HashKind> Cruft<H> {
-    pub(super) fn publish(
-        &mut self,
-        path: &Path,
-        id: Id<H>,
-        sync: Option<fori_core::FsyncMethod>,
-        prior: Option<Stamp>,
-    ) -> Result<Stamp> {
+    pub(super) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
         let dir = path.parent().ok_or_else(invalid)?;
         self.data.extend_from_slice(id.as_bytes());
         self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());
@@ -147,11 +150,8 @@ impl<H: HashKind> Cruft<H> {
             {
                 return Ok(stamp);
             }
-            // An identical pack can have newer ages from fresh loose copies.
-            // Replace only the validated input whose ages contributed to the maxima.
-            if prior != Some(stamp) {
-                return Err(Error::invalid("existing cruft ages differ"));
-            }
+            // A peer can advance ages between any stamp check and rename.
+            return Err(Error::invalid("existing cruft ages differ"));
         }
         let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
         temp.write_all(&self.data).map_err(|e| Error::io("write", path, e))?;
@@ -159,14 +159,7 @@ impl<H: HashKind> Cruft<H> {
             fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync", path, e))?;
         }
         let staged = temp.file().metadata().map_err(|e| Error::io("stat", temp.path(), e))?;
-        if let Some(stamp) = prior {
-            if !stamp.matches(path) {
-                return Err(Error::invalid("cruft ages changed"));
-            }
-            temp.persist(path)?;
-        } else {
-            temp.persist_new(path)?;
-        }
+        temp.persist_new(path)?;
         Stamp::get(path)?.filter(|stamp| stamp.published_from(&staged)).ok_or_else(invalid)
     }
 }
