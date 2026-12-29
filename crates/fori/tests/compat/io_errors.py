@@ -10,6 +10,7 @@ import sys
 import tempfile
 
 import module_guard
+import retry_tables
 import writers
 
 ERRORS = (errno.ENOSPC, errno.EIO)
@@ -378,6 +379,20 @@ def check_retry_tables():
         except RuntimeError:
             continue
         raise RuntimeError(('accepted damaged committed HEAD transaction', key))
+    amended = (*log[:-1], b'commit (amend): amended\n')
+    initial = rt.assemble(seed, [previous])
+    tail = header | {'range': (6, 6), main: (0, 1, (tip,)),
+                     ('log', b'HEAD', 6): amended, ('log', main[1], 6): amended}
+    final = previous | tail | {'range': (1, 6), main: (5, 1, (tip,))}
+    if rt.split_publication(initial, rt.assemble(seed, [final]), 'commit-amend', start, tip) != rt.assemble(seed, [previous, tail]):
+        raise RuntimeError('lost shadowed main record or transaction offset')
+    for change in ({main: (4, 1, (tip,))}, {('log', main[1], 6): log}, {('log', b'HEAD', 6): None},
+                   {('log', main[1], 3): (zero, midpoint)}, {original_head: (5, 1, (tip,))}):
+        try:
+            rt.split_publication(initial, rt.assemble(seed, [final | change]), 'commit-amend', start, tip)
+        except RuntimeError:
+            continue
+        raise RuntimeError(('accepted damaged publication', change))
     print('PASS interrupted table controls: ref, log, expiry marker, committed HEAD and tombstone damage rejected')
 
 
@@ -517,15 +532,25 @@ def controls(trace, base):
         assert exc.args[0][1] == ['repo/edit']
     else:
         raise RuntimeError('accepted a truncated retry')
+    for op in ('write', 'close'):
+        assert writers.coupled_log('commit-amend', op, '.git/logs/HEAD') == writers.MAIN
+        assert writers.coupled_log('push', op, '.git/logs/' + writers.TRACKING) == writers.TRACKING
+        assert not writers.coupled_log('push', op, '../source/.git/logs/refs/heads/published')
+        assert not writers.coupled_log('pull', op, '.git/logs/HEAD.lock')
+    assert writers.coupled_log('reset-keep', 'rename', '.git/' + writers.MAIN) == writers.MAIN
     log = 'repo/.git/logs/HEAD'
     site = ('write', 1, '.git/logs/refs/heads/main', errno.ENOSPC)
     original = {log: (33188, b'old\nreset\n')}
     repeated = {log: (33188, b'old\nreset\nreset\n')}
-    assert writers.retry_difference(None, 'reset-merge', site[2], [log], original, repeated) == 'reset-log'
-    for writer, state in [('reset-merge', {log: (33188, b'old\nother\n')}), ('switch', repeated),
+    from types import SimpleNamespace
+    same = SimpleNamespace(exe='oracle', upstream='oracle')
+    native = SimpleNamespace(exe='candidate', upstream='oracle')
+    assert writers.retry_difference(same, 'reset-merge', site[2], [log], original, repeated) == 'reset-log'
+    for writer, state in [('reset-merge', repeated), ('reset-keep', repeated),
+                          ('reset-merge', {log: (33188, b'old\nother\n')}), ('switch', repeated),
                           ('reset-merge', dict(repeated, lost=b''))]:
         try:
-            writers.compare_retry(original, state, None, writer, site)
+            writers.compare_retry(original, state, native, writer, site)
         except RuntimeError:
             continue
         raise RuntimeError('accepted unrelated retry difference')
@@ -738,6 +763,54 @@ def linked_checkout(opts):
                 writers.compare_retry(baseline, image, r, 'linked checkout compaction', site)
 
 
+def late_commit_index(opts, unborn):
+    import overlap
+    # With -a the held index is published after HEAD, unlike an ordinary refresh.
+    for error in (None, *ERRORS):
+        with tempfile.TemporaryDirectory() as td:
+            r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False, seed=opts.io_seed)
+            r.git('branch keep-tip')
+            old = r.oid()
+            branch = 'initial' if unborn else 'main'
+            if unborn:
+                r.git('symbolic-ref HEAD refs/heads/initial')
+            receipts = writers.acknowledged(r)
+            original = (r.dot/'index').read_bytes()
+            (r.root/'two').write_bytes(b'edited\n')
+            args = overlap.argv(r.exe, 'commit -aqm edited')
+            result, events = run(opts.trace_env, r.base, r.root, args, r.env, b'',
+                                 (*site, error) if error else None, 'commit-staged')
+            if not error:
+                site, = (e for e in events if e[0] == 'rename' and e[2] == '.git/index')
+                if result.returncode:
+                    raise RuntimeError(('failed commit -a baseline', result.stderr[:200]))
+                new = r.oid()
+                if r.oid(':two') != r.oid('HEAD:two'):
+                    raise RuntimeError('commit -a baseline did not update index')
+            else:
+                prior = '' if unborn else f' (previously {old})'
+                warning = f'warning: HEAD was updated to {new}{prior}; do not retry'.encode()
+                warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD')]
+                if (result.returncode != 128 or b'fatal: cannot rename ' not in result.stderr
+                        or warnings != [warning] or (r.dot/'index').read_bytes() != original):
+                    raise RuntimeError(('unreported late index failure', result.returncode, result.stderr[:240]))
+            if (r.oid() != new or r.oid(branch) != new or r.git('symbolic-ref HEAD') != f'refs/heads/{branch}'.encode()
+                    or r.git('show -s --format=%P HEAD') != (b'' if unborn else old.encode())
+                    or r.run('show HEAD:two').stdout != b'edited\n' or (r.root/'two').read_bytes() != b'edited\n'
+                    or r.run('show :two').stdout != (b'two\n' if error else b'edited\n')):
+                raise RuntimeError('incorrect committed state after index publication')
+            for ref in ('HEAD', branch):
+                expected = [new.encode()] if unborn and ref == branch else [new.encode(), old.encode()]
+                if r.git(f'reflog -2 --format=%H {ref}').splitlines() != expected:
+                    raise RuntimeError(('wrong receipt after commit -a', ref))
+            writers.check_acknowledged(r, receipts, 'commit-staged')
+            writers.check_locks(r)
+            if opts.kind.endswith('-reftable'):
+                writers.check_listed_tables(r)
+            r.git('fsck --full --strict')
+    print('PASS commit -a late index rename: committed IDs, original index, ENOSPC and EIO', branch, flush=True)
+
+
 def checkout_peer(opts, writer, guard):
     import overlap
     # The committed hook changes HEAD again before the failing transaction returns.
@@ -834,6 +907,9 @@ def effects(opts, trial):
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         for writer in opts.effects:
             try:
+                if writer == 'commit-staged' and opts.fori != opts.upstream:
+                    late_commit_index(opts, False)
+                    late_commit_index(opts, True)
                 if writer == 'import-checkpoint':
                     check_edge_output(opts, base/'edges', refs == 'reftable')
                 baseline = {}
@@ -911,7 +987,10 @@ def effects(opts, trial):
                         record = rerere_record_site(writer, op, path)
                         absorb = opts.fori != opts.upstream and absorption_site(writer, op, path)
                         guard = module_guard.selected(writer, op, path)
-                        compare_image = (op == 'write' or retirement or reset_table or checkout_table
+                        publication = opts.fori != opts.upstream and (
+                            writers.coupled_log(writer, op, path) or writers.driver_install_site(writer, op, path)
+                            or retry_tables.publication_site(writer, op, path))
+                        compare_image = (op == 'write' or retirement or reset_table or checkout_table or publication
                                          or tool_output or record or absorb or guard or writer == 'diagnose'
                                          or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
@@ -1011,7 +1090,8 @@ def effects(opts, trial):
                             if not code:
                                 print('optional in both', writer, site, peer, flush=True)
                         if diagnostics:
-                            raise RuntimeError(('missing recovery location', diagnostics))
+                            reason = 'failed merge recovery' if writer == 'merge-driver' else 'missing recovery location'
+                            raise RuntimeError((reason, diagnostics))
                         passed += 1
                     except Exception as exc:
                         failures += 1

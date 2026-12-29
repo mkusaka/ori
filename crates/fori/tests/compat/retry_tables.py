@@ -149,13 +149,119 @@ def before_compaction(clean, writer, old, new):
     return assemble(clean, [base, previous, moved])
 
 
+FINAL = {'commit-amend': b'refs/heads/main', 'push': b'refs/remotes/origin/published',
+         'import-checkpoint': b'refs/heads/imported', 'revert': b'REVERT_HEAD'}
+
+
+def publication_site(writer, op, path):
+    return (writer in FINAL and op in ('write', 'close', 'rename', 'link')
+            and path.startswith('.git/reftable/'))
+
+
+def split_publication(initial, clean, writer, old, new):
+    # Derive both images from the untouched stack, not from the failed run.
+    base, = parts(initial)
+    start, last = base['range']
+    if start != 1 or base['ref', b'refs/heads/main'][2] != (old,):
+        raise RuntimeError('unexpected initial main transaction')
+    name = FINAL[writer]
+    ref = 'ref', name
+    header = {key: base[key] for key in ('version', 'width')}
+    n = last + 1
+    if writer == 'revert':
+        auto = 'ref', b'AUTO_MERGE'
+        tree = (0, 1, (new,))
+        first = header | {'range': (n, n), auto: tree}
+        second = header | {'range': (n + 1, n + 1), ref: (0, 1, (old,))}
+        combined = [base, header | {'range': (n, n + 1), auto: tree, ref: (1, 1, (old,))}]
+        split = [base, first, second]
+    else:
+        table = parts(clean)[-1]
+        amend = writer == 'commit-amend'
+        previous = old if amend else '0' * len(old)
+        message = {'commit-amend': b'commit (amend): amended\n', 'push': b'update by push\n',
+                   'import-checkpoint': b'fast-import\n'}[writer]
+        entry = table.get(('log', name, n))
+        if not entry or entry[:2] != (previous, new) or entry[-1] != message:
+            raise RuntimeError('wrong published reflog receipt')
+        logs = {('log', name, n): entry}
+        if amend:
+            logs['log', b'HEAD', n] = entry
+        combined = [base | {'range': (1, n), ref: (last, 1, (new,))} | logs]
+        split = [base, header | {'range': (n, n), ref: (0, 1, (new,))} | logs]
+        # A larger base can leave the new tracking table separate even on success.
+        if writer == 'push' and len(parts(clean)) == 2:
+            combined = split
+    if assemble(initial, combined) != members(clean):
+        raise RuntimeError('unexpected uninterrupted transaction or compaction')
+    return assemble(initial, split)
+
+
+def check_publication(r, writer, initial, clean, algorithm, result, site, events, full, tip):
+    writers.check_listed_tables(r)
+    before = writers.retry_state(r, algorithm)
+    name = FINAL[writer]
+    target = before['references'].get(name)
+    warnings = [line for line in result.stderr.splitlines() if line.startswith(b'warning: HEAD was updated to ')]
+    committed = target != initial['references'].get(name)
+    expected = []
+    if writer == 'commit-amend' and committed:
+        expected = [f'warning: HEAD was updated to {r.published} (previously {tip}); do not retry'.encode()]
+    if not result.returncode or warnings != expected:
+        raise RuntimeError(('incorrect publication result', writer, result.returncode, result.stderr[:200]))
+    if not committed:
+        if writer == 'revert' and b'AUTO_MERGE' in before['references']:
+            split = split_publication(initial, clean, writer, tip, r.oid('HEAD~^{tree}'))
+            initial = assemble(initial, parts(split)[:-1])
+        if members(before) != members(initial):
+            raise RuntimeError('failed update changed the initial stack')
+        return
+    missing_marks = writer == 'import-checkpoint' and full
+    status = 1 if writer == 'import-checkpoint' and not full else 128
+    if result.returncode != status or (missing_marks and b'fatal: cannot write marks ' not in result.stderr):
+        raise RuntimeError(('unexpected late transaction error', result.returncode, result.stderr[:200]))
+    if writer == 'import-checkpoint':
+        new = clean['references'][name][1].decode()
+        if clean['marks'][1] != f':1 {new}\n'.encode():
+            raise RuntimeError('mark does not identify the imported commit')
+    elif writer == 'revert':
+        new = r.oid('HEAD~^{tree}')
+        if r.git('ls-files -s -- two') or (r.root/'two').exists():
+            raise RuntimeError('incomplete no-commit revert')
+    elif writer == 'push':
+        new = tip
+        writers.check_peer(r, writer, tip, False)
+    else:
+        new = r.published
+    split = split_publication(initial, clean, writer, tip, new)
+    if before == clean:
+        # fast-import runs another checkpoint at done, even if the explicit one failed.
+        if writer == 'import-checkpoint' and any(path == site[2] for _, _, path in events[site[1]:]):
+            print('verified final checkpoint after failed publication', site, flush=True)
+            return
+        if site[0] == 'close' and site[2] == '.git/reftable/tables.list.lock':
+            print('verified complete publication at list guard failure', writer, site, flush=True)
+            return
+        raise RuntimeError(('unexpected complete image after publication failure', writer, site))
+    required = clean.copy()
+    if missing_marks:
+        del required['marks']
+    check_maintenance(r, writer, required, algorithm, before, split)
+    print('verified exact published transaction and pending compaction', writer, site, flush=True)
+
+
 def maintenance(r, writer, clean, algorithm, old, new):
     writers.check_listed_tables(r)
     before = writers.retry_state(r, algorithm)
     expected = before_compaction(clean, writer, old, new)
+    check_maintenance(r, writer, clean, algorithm, before, expected)
+    print('verified committed HEAD and maintenance-only recovery', writer, old, new, flush=True)
+
+
+def check_maintenance(r, writer, clean, algorithm, before, expected):
     compacted = members(clean)
     if before != {k: v for k, v in clean.items() if k not in compacted} | expected:
-        raise RuntimeError('late HEAD error changed more than pending compaction')
+        raise RuntimeError(('late error changed more than pending compaction', writer))
     # Test maintenance on a copy, retaining the independent command retry check.
     with tempfile.TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -164,7 +270,7 @@ def maintenance(r, writer, clean, algorithm, old, new):
         writers.check_listed_tables(peer)
         initial = writers.retry_state(r, algorithm, base)
         if members(initial) != expected or initial['references'] != before['references']:
-            raise RuntimeError('changed HEAD stack in maintenance copy')
+            raise RuntimeError('changed publication stack in maintenance copy')
         r.git('pack-refs --auto', cwd=copy)
         writers.check_locks(peer)
         writers.check_listed_tables(peer)
@@ -172,7 +278,6 @@ def maintenance(r, writer, clean, algorithm, old, new):
         after = writers.retry_state(r, algorithm, base)
         if after != {k: v for k, v in initial.items() if k not in expected} | compacted:
             raise RuntimeError('maintenance did not restore just the compacted stack')
-    print('verified committed HEAD and maintenance-only recovery', writer, old, new, flush=True)
 
 
 def paired(r, writer, cmd, clean, algorithm):

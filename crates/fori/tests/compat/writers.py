@@ -356,6 +356,38 @@ def check_driver_failure(r, result, tip, full, events):
         raise RuntimeError(('published a failed driver result or wrong failure', result.returncode, result.stderr[:200]))
 
 
+def driver_install_site(writer, op, path):
+    if writer != 'merge-driver':
+        return False
+    if op in ('write', 'close') and path in ('two', '.git/index.lock', '.git/AUTO_MERGE.lock'):
+        return True
+    if op == 'rename' and path in ('.git/index', '.git/AUTO_MERGE'):
+        return True
+    return op in ('write', 'close', 'link', 'rename') and path.startswith('.git/reftable/')
+
+
+def check_driver_install(r, tip, result, site, diagnostics):
+    # This fixture starts clean. A retry can hide a missing tracked file by
+    # saving its deletion as a new stash before installing the merge again.
+    if not result.returncode:
+        if site[2] == 'two':
+            raise RuntimeError('ignored failed merge worktree output')
+        return
+    if (r.oid() != tip or r.oid('main') != tip or r.oid(':two') != r.oid('HEAD:two') or r.git('ls-files -u')
+            or any(os.path.lexists(r.dot/name) for name in MERGE_STATE)):
+        raise RuntimeError(('unexpected index or journal after failed merge installation', site))
+    if site[2].startswith('.git/reftable/'):
+        check_listed_tables(r)
+    work = r.root/'two'
+    if work.is_symlink() or not work.is_file() or work.read_bytes() != b'main\n':
+        problem = ('lost clean merge preimage', site, 'missing' if not os.path.lexists(work) else 'changed')
+        if diagnostics is None:
+            raise RuntimeError(problem)
+        # Still exercise the original command retry and compare the full image.
+        print('failed first-state check', problem, flush=True)
+        diagnostics.append(problem)
+
+
 CHECKOUT_HEAD = ('checkout-topic', 'checkout-detach', 'smudge')
 
 
@@ -409,6 +441,60 @@ def check_head_commit(r, writer, result, old, new):
 TRACKING_FETCH = ('fetch', 'module-fetch', 'fetch-shallow')
 MERGE_STATE = ('MERGE_HEAD', 'MERGE_MODE', 'MERGE_MSG')
 TOOL_OUTPUT = '../.fori-stage-#/right/two'
+
+
+MAIN = 'refs/heads/main'
+TRACKING = 'refs/remotes/origin/published'
+
+
+def coupled_log(writer, op, path):
+    if writer == 'push':
+        branch = TRACKING
+    elif writer in ('commit-staged', 'commit-amend', 'history', 'pull', 'reset-keep', 'reset-merge'):
+        branch = MAIN
+    else:
+        return None
+    if op == 'rename' and path == '.git/' + branch:
+        return branch
+    if op in ('write', 'close') and (path == '.git/logs/' + branch or (branch == MAIN and path == '.git/logs/HEAD')):
+        return branch
+    return None
+
+
+def publication_files(r, branch):
+    # Check the raw bytes: the visible history can hide a partial final line.
+    files = {}
+    for name in {'HEAD', MAIN, branch, 'logs/HEAD', 'logs/' + MAIN, 'logs/' + branch}:
+        path = r.dot/name
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            continue
+        if path.is_symlink() or not path.is_file():
+            raise RuntimeError(('redirected publication file', name))
+        files[name] = info.st_mode, path.read_bytes()
+    return files
+
+
+def unpublished(r, writer, result, branch, previous, tip, clean):
+    expected = 1 if writer in ('reset-merge', 'reset-keep') else 128
+    if (result.returncode != expected or b'warning: HEAD was updated to ' in result.stderr
+            or r.oid() != tip or r.oid('main') != tip or r.git('symbolic-ref HEAD') != MAIN.encode()):
+        raise RuntimeError(('incorrect unpublished reference result', writer, result.returncode, result.stderr[:160]))
+    current = publication_files(r, branch)
+    if current != previous:
+        changed = sorted(k for k in current.keys() | previous.keys() if current.get(k) != previous.get(k))
+        raise RuntimeError(('unpublished update changed reference or log', writer, changed))
+    if branch == TRACKING:
+        if branch.encode() in references(r):
+            raise RuntimeError('failed tracking update became visible')
+        check_peer(r, writer, tip, False)
+        for name in ('refs/heads/published', 'logs/refs/heads/published'):
+            path = r.base/'source/.git'/name
+            if (path.is_symlink() or not path.is_file()
+                    or (path.stat().st_mode, path.read_bytes()) != clean['source/.git/' + name]):
+                raise RuntimeError(('changed receiving publication', name))
+    print('verified unpublished reference and raw logs', writer, branch, flush=True)
 
 
 def check_first_failure(r, writer, result, site=None):
@@ -615,8 +701,8 @@ def retry_difference(r, writer, path, changed, expected, actual):
     if writer == 'difftool-writeback' and path in ('.fori-new-#', TOOL_OUTPUT) and hasattr(r, 'retained_edit'):
         if expected.keys().isdisjoint(r.retained_edit) and actual == expected | r.retained_edit:
             return 'tool-images'
-    if (writer in ('reset-merge', 'reset-keep') and path == '.git/logs/refs/heads/main'
-            and changed == [log]):
+    if (r is not None and writer in ('reset-merge', 'reset-keep') and r.exe == r.upstream
+            and path == '.git/logs/refs/heads/main' and changed == [log]):
         mode, lines = expected[log]
         if actual[log] == (mode, lines + lines.splitlines(keepends=True)[-1]):
             return 'reset-log'
@@ -956,7 +1042,12 @@ def check_publication(r, writer):
         raise RuntimeError('incomplete diff tool output')
     elif writer == 'difftool-writeback' and (r.root/'two').read_bytes() != b'tool edit\n':
         raise RuntimeError('tool edit not published')
-    elif writer in ('rerere-replay', 'merge-driver') and (r.root/'two').read_bytes() != b'resolved\n':
+    elif writer == 'merge-driver':
+        if ((r.root/'two').read_bytes() != b'resolved\n' or r.git('ls-files -u')
+                or r.oid(':two') != r.oid('AUTO_MERGE:two') or r.run('show :two').stdout != b'resolved\n'
+                or r.oid('MERGE_HEAD') != r.oid('side') or r.oid('ORIG_HEAD') != r.oid()):
+            raise RuntimeError('incomplete driver merge publication')
+    elif writer == 'rerere-replay' and (r.root/'two').read_bytes() != b'resolved\n':
         raise RuntimeError('missing resolution')
     elif writer == 'multi-pick':
         if (r.dot/'sequencer').exists() or any(r.oid(':' + f) != r.oid('side:' + f) for f in ('three', 'four')):

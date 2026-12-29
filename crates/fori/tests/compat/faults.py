@@ -602,6 +602,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             receipts = writers.acknowledged(r)
+            native_site = io_site and not oracle and opts.fori != opts.upstream
+            branch = native_site and writers.coupled_log(writer, io_site[0], io_site[2])
+            publication = native_site and retry_tables.publication_site(writer, io_site[0], io_site[2])
+            if branch:
+                raw = writers.publication_files(r, branch)
+            if publication:
+                writers.check_listed_tables(r)
+                initial_stack = writers.retry_state(r, opts.kind.split('-')[0])
             guard = io_site and module_guard.selected(writer, io_site[0], io_site[2])
             if guard:
                 child_target = module_guard.symref(r)
@@ -778,6 +786,13 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                       writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
+                if native_site and phase == 'before' and writers.driver_install_site(writer, io_site[0], io_site[2]):
+                    writers.check_driver_install(r, tip, p, io_site, diagnostics)
+                if branch and phase == 'before':
+                    writers.unpublished(r, writer, p, branch, raw, tip, baseline)
+                if publication and phase == 'before':
+                    retry_tables.check_publication(r, writer, initial_stack, baseline, opts.kind.split('-')[0],
+                                                   p, io_site, events, full, tip)
                 if guard:
                     module_guard.receipts(r, child_target, phase, p if phase == 'before' else retry)
                     if phase == 'before' and not p.returncode and baseline:
@@ -914,6 +929,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         r.git('cat-file -e ' + r.missing)
                     if writer in ('remote-http', 'remote-https') and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
                         raise RuntimeError('retry did not publish download')
+                if io and publication:
+                    writers.check_listed_tables(r)
                 if baseline is not None and not retry_error:
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
