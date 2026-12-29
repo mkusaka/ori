@@ -23,8 +23,8 @@ impl<H: HashKind> Reftable<H> {
     /// writer repeats this decision under the tables.list lock.
     pub fn optimize_required(&self) -> Result<bool> {
         let path = self.dir.join("tables.list");
-        let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
-        let names: Vec<_> = list.lines().collect();
+        let list = super::read_list(&path)?;
+        let names: Vec<_> = super::list_names(&list, false)?.collect();
         Ok(compaction_range::<H>(&self.dir, &names, true, self.settings.factor)?.is_some())
     }
 
@@ -70,9 +70,6 @@ fn compaction_range<H: HashKind>(
     }
     let mut sizes = Vec::new();
     for name in names {
-        if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
-            return Err(invalid());
-        }
         let file = dir.join(name);
         let meta = file.symlink_metadata().map_err(|e| Error::io("inspect reftable", &file, e))?;
         if !meta.is_file() {
@@ -109,9 +106,9 @@ fn compact_prefix<H: HashKind>(
 ) -> Result<()> {
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
-    let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
+    let list = super::read_list(&path)?;
     let invalid = || Error::corrupt("invalid reftable stack");
-    let mut names: Vec<_> = list.lines().collect();
+    let mut names: Vec<_> = super::list_names(&list, false)?.collect();
     if let Some(stop) = stop {
         let Some(end) = names.iter().position(|&name| name == stop) else { return lock.close().map(drop) };
         names.truncate(end);
@@ -124,7 +121,10 @@ fn compact_prefix<H: HashKind>(
     let mut held = Vec::new();
     for name in names.get(range.clone()).ok_or_else(invalid)?.iter().rev() {
         match Lock::take(&dir.join(name), FileMode::Normal) {
-            Ok(lock) => held.push(lock.close()?),
+            Ok(lock) => {
+                let owner = lock.file().metadata().map_err(|e| Error::io("inspect table lock", lock.path(), e))?;
+                held.push((lock.close()?, owner));
+            }
             Err(error) if geometric && held.len() >= 2 && matches!(error.reason(), fori_core::Reason::Locked(_)) => {
                 range.start = range.end.checked_sub(held.len()).ok_or_else(invalid)?;
                 break;
@@ -164,8 +164,13 @@ fn compact_prefix<H: HashKind>(
     }
     let publication = stage(dir, min, snapshot.max, &delta.encode(min, snapshot.max, settings)?, settings.sync)?;
     let lock = settings.timeout.take(&path)?;
-    let latest = fs::read_to_string(&path).map_err(|e| Error::io("reload tables.list", &path, e))?;
-    let current: Vec<_> = latest.lines().collect();
+    let latest = super::read_list(&path)?;
+    let current: Vec<_> = super::list_names(&latest, false)?.collect();
+    // A repeated member outside the segment would still be live when we retire it.
+    let mut seen = std::collections::BTreeSet::new();
+    if current.iter().any(|name| !seen.insert(*name)) {
+        return Err(invalid());
+    }
     let Some(start) = current.windows(selected.len()).position(|window| window == selected) else {
         return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction input changed")) };
     };
@@ -177,7 +182,20 @@ fn compact_prefix<H: HashKind>(
     for name in current.get(..start).ok_or_else(invalid)? {
         writeln!(&mut prefix, "{name}").map_err(|_| invalid())?;
     }
-    publication.publish(lock, &prefix, current.get(end..).ok_or_else(invalid)?, None, settings)?;
+    let suffix = current.get(end..).ok_or_else(invalid)?;
+    let check_inputs = || {
+        for (guard, owner) in &held {
+            crate::publish::check_draft(guard.path(), owner)?;
+        }
+        for (name, expected) in selected.iter().zip(&inputs) {
+            if generation(&dir.join(name)) != Some(*expected) {
+                return Err(Error::invalid(format!("compaction input changed: {name}")));
+            }
+        }
+        Ok(())
+    };
+    let edit = super::write::ListEdit::Compact { prefix: &prefix, suffix, check_inputs: &check_inputs };
+    publication.publish(lock, &latest, edit, settings)?;
     for (name, original) in selected.iter().zip(inputs) {
         let file = dir.join(name);
         // Retry a transient unlink only while the same table is retired.

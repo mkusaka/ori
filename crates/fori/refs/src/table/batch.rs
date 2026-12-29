@@ -15,12 +15,8 @@ fn pin<H: HashKind>(dir: &Path, local: Option<bool>, tables: &mut Vec<Member>) -
     let path = dir.join("tables.list");
     super::reload(|| {
         tables.truncate(start);
-        let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
-        for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
-            let name = std::str::from_utf8(line).map_err(|_| Error::corrupt("invalid table name"))?;
-            if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
-                return Err(Error::corrupt("invalid table name"));
-            }
+        let list = super::read_list(&path)?;
+        for name in super::list_names(&list, false)? {
             let file = dir.join(name);
             let fd = match fs::File::open(&file) {
                 Ok(fd) => fd,
