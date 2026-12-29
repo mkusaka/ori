@@ -2302,11 +2302,7 @@ fn install_checked<H: HashKind>(
     }
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     let before_checkout = || -> Result<()> {
-        if let Some(before) = &patterns
-            && crate::sparse_checkout::read_rules(&ctx.repo.layout.git_dir.join("info/sparse-checkout"))? != *before
-        {
-            return Err(Error::invalid("sparse checkout patterns changed during read-tree"));
-        }
+        crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "read-tree")?;
         if let Some(verify) = verify {
             verify()?;
         }
@@ -2336,7 +2332,8 @@ fn install_checked<H: HashKind>(
     if !collapsed {
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
-    let cleanup = prepared.cleanup_after_reset(base, &plan, retain_restored);
+    let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
+    let cleanup = prepared.cleanup_for_switch(base, &plan, retain_restored, preimages);
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2438,10 +2435,10 @@ fn install_checked<H: HashKind>(
             updates.push(path.as_bytes(), action);
         }
     }
-    if let Some(overlay) = overlay {
-        prime &= overlay.stage(ctx, &mut updates)?;
-    }
     (|| {
+        if let Some(overlay) = overlay {
+            prime &= overlay.stage(ctx, &mut updates)?;
+        }
         let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
         if physical && prime {
             checked.tree(ctx, objects)?;

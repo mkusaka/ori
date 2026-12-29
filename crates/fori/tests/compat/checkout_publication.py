@@ -5,7 +5,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import io_errors
-from overlap import FORI, Repo, build_trace, check, require_dynamic
+import writers
+from overlap import FORI, Repo, argv, build_trace, check, require_dynamic
 
 
 def directory_blocker(base):
@@ -106,6 +107,49 @@ def conflicted_retry(base, trace):
     retry = r.run('checkout --merge topic', exe=FORI)
     check(retry.returncode == 1 and b'git stash list' in retry.stderr, retry.stderr)
     check((r.dot/'index').read_bytes() == before and r.git('show stash:two') == b'local edit', 'lost saved edit')
+    r.git('fsck --strict')
+
+
+def merge_preimage(base, trace):
+    def prepare(name):
+        r = Repo(base/name, FORI, trace, False)
+        cmd, data = writers.prepare(r, 'merge-driver')
+        for path in ('one', 'two'):
+            os.utime(r.root/path, (1700000000,) * 2)
+        r.git('update-index --refresh')
+        return r, cmd, data
+
+    control, cmd, data = prepare('control')
+    args = argv(FORI, cmd)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, data, None, 'merge-driver')
+    check(not p.returncode and (control.root/'two').read_bytes() == b'resolved\n', p.stderr)
+    expected = control.git('cat-file --batch-all-objects --batch-check')
+    auto = [s for s in sites if s[0] == 'write' and s[2] == '.git/AUTO_MERGE.lock']
+    index = next(s for s in reversed(sites) if s[0] == 'write' and s[2] == '.git/index.lock')
+    check(auto and auto[-1][1] < index[1], sites)
+    for site in [*auto, index]:
+        r, _, _ = prepare(str(site[1]))
+        head = r.oid()
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, data, (*site, errno.EIO), 'merge-driver')
+        check(p.returncode and r.oid() == head and r.oid(':two') == r.oid('HEAD:two'), (site, p.stderr))
+        check((r.root/'two').read_bytes() == b'main\n', (site, p.stderr))
+        writers.check_locks(r)
+        r.run(cmd, exe=FORI).check_returncode()
+        check((r.root/'two').read_bytes() == r.git('show :two') + b'\n' == b'resolved\n', site)
+        check(r.git('cat-file --batch-all-objects --batch-check') == expected, site)
+        r.git('fsck --strict')
+
+    r, _, _ = prepare('peer')
+    blocker = r.dot/'AUTO_MERGE.lock'
+    def edit():
+        check((r.root/'two').read_bytes() == b'resolved\n', 'not yet installed')
+        (r.root/'two').write_bytes(b'peer edit\n')
+        blocker.write_bytes(b'held')
+    r.overlap(cmd, 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+              held=['index.lock'], receipt=edit, success=(False, True))
+    check(blocker.read_bytes() == b'held' and (r.root/'two').read_bytes() == b'peer edit\n', r.errors)
+    check(not r.errors and r.oid(':two') == r.oid('HEAD:two'), r.errors)
+    blocker.unlink()
     r.git('fsck --strict')
 
 
@@ -342,6 +386,8 @@ if __name__ == '__main__':
         print('staged restore preserved the index replaced during a monitor query')
         racy_publication(root/'racy')
         print('racy index preparation and failed clean filter recovery passed')
+        merge_preimage(root/'merge-preimage', trace)
+        print('Failed merge stage and index publication restored clean files and kept peer edits')
         merge_addition(root/'addition', trace)
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)

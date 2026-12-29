@@ -474,13 +474,80 @@ fn last_pick(git: &std::path::Path) -> Result<bool> {
     Ok(!data.strip_suffix(b"\n").unwrap_or(&data).contains(&b'\n'))
 }
 
+// Like pathspec_needs_expanded_index, distinguish selecting a collapsed
+// directory as a unit from selecting any subset of its leaves, even on a no-op.
+fn expand_for_paths<H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    rules: &crate::sparse_checkout::Rules,
+    paths: &[OsString],
+    spec: &fori_repo::Pathspec,
+) -> Result<bool> {
+    let defaults = ctx.repo.config.pathspec_defaults.resolved()?;
+    if defaults.literal == Some(true)
+        || defaults.glob
+        || defaults.noglob
+        || defaults.icase
+        || paths.iter().any(|arg| match arg.as_bytes() {
+            [b':', b'/' | b'!' | b'^', ..] => true,
+            // An empty introducer or a serialized prefix alone sets no magic bits.
+            [b':', b'(', rest @ ..] => rest.split(|&b| b == b')').next().is_some_and(|words| {
+                words.split(|&b| b == b',').any(|word| !word.is_empty() && !word.starts_with(b"prefix:"))
+            }),
+            _ => false,
+        })
+    {
+        return Ok(true);
+    }
+    let mut cursor = base.index.cursor();
+    let mut directories = Vec::new();
+    for pattern in spec.patterns() {
+        let Some(n) = pattern.iter().position(|b| b"*?[\\".contains(b)) else {
+            if !rules.includes(pattern)
+                && !cursor.get(pattern, 0)?.is_some_and(|e| e.flags.skip_worktree)
+                && base.index.directory(pattern).is_empty()
+            {
+                return Ok(true);
+            }
+            continue;
+        };
+        let (prefix, rest) = pattern.split_at(n);
+        if rest.iter().all(|&b| b == b'*') && rules.includes(pattern) {
+            continue;
+        }
+        if !base.index.has_sparse_directories() {
+            continue;
+        }
+        if directories.is_empty() {
+            for slot in base.index.slots() {
+                let entry = base.index.entry(slot)?;
+                if entry.mode == fori_diff::DIRECTORY {
+                    directories.push(entry.path);
+                }
+            }
+        }
+        // Directory names are sorted and disjoint. Only the previous row
+        // can contain the fixed prefix, and all its children are contiguous.
+        let at = directories.partition_point(|&dir| dir < prefix);
+        let (before, after) = directories.split_at(at);
+        if before.last().is_some_and(|dir| prefix.starts_with(dir)) {
+            return Ok(true);
+        }
+        let wildcard = fori_repo::Pattern::new(pattern, false, false);
+        if after.iter().take_while(|dir| dir.starts_with(prefix)).any(|dir| !wildcard.matches(dir)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn mixed<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     tree: Option<Id<H>>,
     opts: &Options<'_>,
 ) -> Result<()> {
-    let sparse = crate::sparse_checkout::Rules::open(ctx)?;
+    let (sparse, patterns) = crate::sparse_checkout::Rules::snapshot(&ctx.repo)?.unzip();
     let physical = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if sparse.is_some() && physical.index.extension(b"sdir").is_some() && physical.index.conflicts().len() != 0 {
         return Err(Error::unsupported("unmerged sparse-index reset"));
@@ -493,43 +560,45 @@ fn mixed<H: HashKind>(
     if spec.needs_attributes() {
         return Err(Error::unsupported("reset attribute pathspec"));
     }
-    // The staged walk can compare collapsed subtrees by ID. Expand only
-    // when a selected edit needs an excluded leaf, not for the pathspec alone.
+    let early = if let Some(rules) = &sparse
+        && !paths.is_empty()
+        && physical.index.extension(b"sdir").is_some()
+    {
+        expand_for_paths(ctx, &physical, rules, &paths, &spec)?
+    } else {
+        false
+    };
     let mut names = Vec::new();
     let mut changes = Vec::new();
     let trees = Store(objects).materialize(ctx)?;
     // A logical root cache hit cannot prove the index still matches its replacement.
     let tree = tree.map(|id| trees.resolve(id)).transpose()?;
-    let mut expand = false;
+    let mut expand_at = early.then_some(0);
     fori_diff::staged(&trees, tree, &physical.index, fori_diff::Intent::Show, |change| {
         if !opts.paths.is_empty() && !spec.matches(change.path, None)? {
             return Ok(());
         }
-        expand |= sparse.as_ref().is_some_and(|rules| !rules.includes(change.path));
+        if expand_at.is_none() && sparse.as_ref().is_some_and(|rules| !rules.includes(change.path)) {
+            expand_at = Some(changes.len());
+        }
         let start = names.len();
         names.extend_from_slice(change.path);
         changes.push((start..names.len(), change.before));
         Ok(())
     })?;
+    let rebuild = expand_at == Some(0)
+        && physical.index.extension(b"sdir").is_some()
+        && physical.index.cache_tree()?.is_none_or(|tree| tree.valid.is_none());
     let (base, collapsed) =
-        if expand { crate::sparse_checkout::expand_snapshot(ctx, physical)? } else { (physical, false) };
+        if expand_at.is_some() { crate::sparse_checkout::expand_snapshot(ctx, physical)? } else { (physical, false) };
     let mut updates = Updates::for_image(&base);
     // Git applies the diff in order. Looking up the first affected
     // collapsed directory expands the index, writing the cache tree of
     // the prefix already applied, not just the final reset tree.
     let mut prefix_edits = Vec::new();
-    let mut expands = false;
     if collapsed {
-        let rules = sparse.as_ref().ok_or_else(|| Error::invalid("missing sparse rules"))?;
-        for (range, target) in &changes {
+        for (range, target) in changes.iter().take(expand_at.unwrap_or_default()) {
             let path = names.get(range.clone()).ok_or_else(|| Error::corrupt("reset path offset"))?;
-            if !opts.paths.is_empty() && !spec.matches(path, None)? {
-                continue;
-            }
-            if !rules.includes(path) {
-                expands = true;
-                break;
-            }
             prefix_edits.push(match target {
                 Some(item) => fori_index::Edit::Put(fori_index::Entry {
                     path,
@@ -691,14 +760,15 @@ fn mixed<H: HashKind>(
         }
     }
     drop(cleaner);
+    let verify = || crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "reset");
     if let Some(rules) = sparse.filter(|_| collapsed) {
         // Do not announce expansion on a preflight refusal or lock failure.
         // Validate the intermediate image before writing any tree objects.
-        let advise = expands && crate::sparse_checkout::advise_expansion(ctx)?;
-        let partial = (expands && !prefix_edits.is_empty())
-            .then(|| base.index.splice(&prefix_edits, &Default::default()))
-            .transpose()?;
+        let advise = crate::sparse_checkout::advise_expansion(ctx)?;
+        let partial =
+            (!prefix_edits.is_empty()).then(|| base.index.splice(&prefix_edits, &Default::default())).transpose()?;
         let reservation = LockedIndex::reserve(ctx, &base)?;
+        verify()?;
         if advise {
             crate::sparse_checkout::expansion_advice(ctx);
         }
@@ -715,11 +785,16 @@ fn mixed<H: HashKind>(
             crate::stage::build_trees(objects, &partial).map_err(committed)?;
         }
         let mut checked = reservation.bind(base)?.check(ctx, updates).map_err(committed)?;
+        if rebuild {
+            checked.store_expanded_tree(objects).map_err(committed)?;
+        }
         checked.recollapse(ctx, &rules).map_err(committed)?;
         checked.publish(ctx).map_err(committed)?;
     } else {
         let lock = LockedIndex::after_preflight(ctx, base)?;
-        lock.check(ctx, updates)?.publish(ctx)?;
+        let checked = lock.check(ctx, updates)?;
+        verify()?;
+        checked.publish(ctx)?;
     }
     if !report.is_empty() {
         ctx.line(b"Unstaged changes after reset:")?;

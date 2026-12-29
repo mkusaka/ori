@@ -741,6 +741,43 @@ impl Worktree {
         Ok((fd.as_fd(), leaf))
     }
 
+    /// Prove that a planned removal can be reconstructed from the raw index
+    /// blob without invoking a clean or smudge driver during recovery.
+    pub fn matches_blob<H: HashKind>(
+        &self,
+        name: RepoPath<'_>,
+        expected: crate::FileStat,
+        id: fori_core::Id<H>,
+    ) -> Result<bool> {
+        use std::io::Read;
+        let fail = |e| Error::io("read merge preimage", path(name.as_bytes()), e);
+        let fd = self
+            .at(name.as_bytes(), |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::NONBLOCK, Mode::empty()))
+            .map_err(|e| fail(e.into()))?;
+        let mut file = File::from(fd);
+        let stat = fs::fstat(&file).map_err(|e| fail(e.into()))?;
+        if crate::FileStat::from(stat) != expected || expected.mode & 0o170000 != 0o100000 {
+            return Ok(false);
+        }
+        let mut left = stat.st_size as u64;
+        let mut hash = fori_core::ObjectHasher::<H>::new(fori_core::ObjectKind::Blob, left);
+        let mut data = [0; 8192];
+        while left > 0 {
+            let size = left.min(data.len() as u64) as usize;
+            file.read_exact(&mut data[..size]).map_err(fail)?;
+            hash.update(&data[..size]);
+            left -= size as u64;
+        }
+        Ok(file.read(&mut data).map_err(fail)? == 0
+            && hash.finish()? == id
+            && crate::FileStat::from(fs::fstat(&file).map_err(|e| fail(e.into()))?) == expected)
+    }
+
+    /// Recovery must never replace a peer that filled the gap after discard.
+    pub fn restore_regular(&self, name: RepoPath<'_>, mode: u32, data: &[u8]) -> Result<()> {
+        self.regular(name.as_bytes(), mode, data, &mut None).map(|_| ())
+    }
+
     fn regular<'a>(
         &self,
         name: &'a [u8],
