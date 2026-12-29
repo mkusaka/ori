@@ -20,7 +20,6 @@ pub(super) struct Render {
     picked: bool,
     status_hit: bool,
     pub omitted: std::collections::HashSet<usize>,
-    pub rewrites: Vec<u8>,
     pub moves: super::colour::moved::Buffer,
     pub raw: Vec<u8>,
     pub patch: Vec<u8>,
@@ -157,10 +156,7 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut rewritten;
-        let file = if opts.break_rewrites
-            && (opts.filesystem || opts.detection == super::options::Detection::Off)
-            && file.pair.status == b'M'
-            && file.pair.old.mode & 0o170000 == 0o100000
+        let file = if opts.break_rewrites && !opts.filesystem && !opts.queue_rewrites() && file.pair.rewrite_candidate()
         {
             rewritten = file.pair.clone();
             rewritten.score = super::rewrite::score(file.old, file.new, opts.break_scores).unwrap_or_default();
@@ -327,11 +323,6 @@ impl Render {
         }
         if !opts.quiet {
             if opts.summary() {
-                if rewrite && let Some(quote) = opts.merge_summary {
-                    self.rewrites.extend_from_slice(b" rewrite ");
-                    quote_path(&mut self.rewrites, file.path, quote);
-                    writeln!(self.rewrites, " ({}%)", p.score).map_err(output_error)?;
-                }
                 // A dirty worktree changes the synthetic patch line, not the
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts = if p.old.id == p.new.id && p.dirty != *b".." {

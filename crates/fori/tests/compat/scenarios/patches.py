@@ -1382,6 +1382,74 @@ def sequence_summary(r):
     yield step('-c', 'core.quotePath=false', '-c', 'diff.renameLimit=0', 'revert', '--no-edit', 'HEAD')
 
 
+def merge_regions(r):
+    import tempfile
+    from pathlib import Path
+
+    r.write('old', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'upstream')
+    r.setup('mv', 'old', 'new')
+    r.setup('commit', '-qm', 'move')
+    r.setup('checkout', '-qb', 'topic', 'main')
+    for text in ('first', 'second'):
+        r.write('old', text.encode() + b'\n')
+        r.setup('commit', '-qam', text)
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve() / 'perf'
+        r.env['GIT_TRACE2_PERF'] = str(trace)
+        try:
+            yield step('replay', '--onto', 'upstream', 'main..topic')
+        finally:
+            del r.env['GIT_TRACE2_PERF']
+        lines = trace.read_bytes().splitlines()
+        for label, count in ((b'collect_merge_info', 2), (b'diffcore_rename', 1), (b'process_entries', 2)):
+            for event in (b'region_enter', b'region_leave'):
+                assert sum(event in line and line.endswith(label) for line in lines) == count, (event, label)
+
+
+def rewrite_paths(r):
+    r.write('left/f', b'a\n' * 300)
+    r.write('right/f', b'b\n' * 300)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('left/f', b'b\n' * 300)
+    r.setup('commit', '-qam', 'rewrite')
+    for after in ('HEAD:left/f', 'HEAD:right/f', 'right/f'):
+        for flags in (('--raw',), ('--no-renames', '--name-status'), ('--diff-filter=B',),
+                      ('--diff-filter=M', '--name-status'), ('--summary',)):
+            yield step('diff', '-B', *flags, 'HEAD^:left/f', after)
+    r.write('left/f', b'a\n' * 300)
+    for paths in (('left/f', 'right/f'), ('left', 'right')):
+        for flags in (('--raw',), ('--diff-filter=B',), ('--diff-filter=M',), ('--diff-filter=M*', '--name-status')):
+            yield step('diff', '--no-index', '-B', *flags, *paths)
+    r.write('left/old', b'moved\n')
+    r.write('right/new', b'moved\n')
+    for status in ('M*', 'B*', 'R'):
+        yield step('diff', '--no-index', '-B', '-M', '--summary', '--diff-filter=' + status, 'left', 'right')
+
+
+def ordered_summary(r):
+    for name in ('a', 'b', 'c', 'd', 'z'):
+        r.write('dir/' + name, (name + '\n').encode() * 300)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('dir/a', b'x\n' * 300).chmod(0o755)
+    r.write('dir/e', b'added\n')
+    r.write('dir/copy', b'c\n' * 300).chmod(0o755)
+    r.write('dir/c', b'c\n' * 299)
+    r.setup('mv', 'dir/b', 'dir/renamed')
+    (r.root / 'dir/renamed').chmod(0o755)
+    r.setup('rm', '-q', 'dir/d')
+    r.write('dir/z', b'y\n' * 300)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changes')
+    for flags in (('-C',), ('--no-renames',), ('-C', '--diff-filter=B'), ('-C', '-Sx'),
+                  ('-C', '--diff-filter=R'), ('-C', '--diff-filter=C'), ('-C', '--stat'), ('-C', '-R')):
+        yield step('diff', '--summary', '-B', *flags, 'HEAD^', 'HEAD')
+
+
 def rewrite_scores(r):
     r.write('a', b'a\n' * 300)
     r.write('b', b'b\n')
@@ -1575,6 +1643,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stat-headers': stat_headers,
          'patches.sequence-summary': sequence_summary,
          'patches.rewrite-scores': rewrite_scores,
+         'patches.rewrite-paths': rewrite_paths,
+         'patches.merge-regions': merge_regions,
+         'patches.ordered-summary': ordered_summary,
          'patches.staged-rename': staged_rename,
          'patches.missing-blobs': missing_blobs,
          'patches.diff-sources': diff_sources,

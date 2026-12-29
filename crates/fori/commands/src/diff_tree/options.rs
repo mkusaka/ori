@@ -261,6 +261,10 @@ impl Options {
         }
         Ok(())
     }
+    pub(super) fn queue_rewrites(&self) -> bool {
+        self.break_rewrites
+            && (self.detection != Detection::Off || self.statuses.active() || self.merge_summary.is_some())
+    }
     pub(super) fn summary(&self) -> bool {
         self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
     }

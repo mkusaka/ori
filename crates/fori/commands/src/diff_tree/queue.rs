@@ -24,6 +24,11 @@ pub(crate) struct Pair<H: HashKind> {
 }
 
 impl<H: HashKind> Pair<H> {
+    // A rewrite replaces one path. Blob and filesystem comparisons can have two labels.
+    pub(super) fn rewrite_candidate(&self) -> bool {
+        self.from.is_none() && self.status == b'M' && self.old.mode & 0o170000 == 0o100000 && self.old.id != self.new.id
+    }
+
     pub(super) fn filter_status(&self) -> u8 {
         if self.status == b'M' && self.score != 0 { b'B' } else { self.status }
     }
@@ -171,9 +176,9 @@ impl<H: HashKind> Queue<H> {
         let (mut old, mut new) = (Vec::new(), Vec::new());
         let empty = Item { mode: 0, id: Id::null() };
         for mut p in std::mem::take(&mut self.pairs) {
-            let score = if p.status == b'T' && (p.old.mode == 0o120000 || p.new.mode == 0o120000) {
+            let score = if p.from.is_none() && p.status == b'T' && (p.old.mode == 0o120000 || p.new.mode == 0o120000) {
                 Some(100)
-            } else if p.status == b'M' && p.old.mode & 0o170000 == 0o100000 && p.old.id != p.new.id {
+            } else if p.rewrite_candidate() {
                 for (id, buf) in [(p.old.id, &mut old), (p.new.id, &mut new)] {
                     if let Some(bytes) = self.content(id) {
                         buf.clear();
@@ -188,6 +193,10 @@ impl<H: HashKind> Queue<H> {
             };
             if let Some(score) = score {
                 p.score = score;
+                if opts.detection == Detection::Off {
+                    self.pairs.push(p);
+                    continue;
+                }
                 original.insert(p.path.start, p.clone());
                 self.pairs.push(Pair { status: b'D', new: empty, ..p.clone() });
                 p.status = b'A';

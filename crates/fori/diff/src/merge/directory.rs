@@ -123,6 +123,7 @@ pub(super) fn apply<H: HashKind>(
     policy: DirectoryRenames,
     moves: &mut Moves,
     plan: &mut Plan<H>,
+    mut reuse: Option<&mut super::cache::Reuse>,
 ) -> Result<()> {
     if wanted.iter().all(BTreeSet::is_empty) {
         return Ok(());
@@ -173,6 +174,10 @@ pub(super) fn apply<H: HashKind>(
                     location.renamed_from = Some(original.clone());
                     pair[side - 1] = Some(target.clone());
                 }
+            }
+            // The next pick sees the added path as its base, not the original rename source.
+            if let Some(cache) = reuse.as_deref_mut() {
+                cache.sides[2 - side].insert(source.clone(), Some(target.clone()));
             }
             plan.locations.insert(source.clone(), location);
             let kind = if policy == DirectoryRenames::Conflict {

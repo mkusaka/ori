@@ -599,7 +599,7 @@ impl<H: HashKind> Output<'_, H> {
                 return Ok(());
             }
         }
-        let needed = if opts.break_rewrites && (opts.detection != Detection::Off || opts.statuses.active()) {
+        let needed = if opts.queue_rewrites() {
             self.queue.detect_rewrites(self.store, opts)?
         } else {
             self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?
@@ -678,7 +678,6 @@ impl<H: HashKind> Output<'_, H> {
                         self.queue.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
                     }
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
-                    self.render.raw.append(&mut self.render.rewrites);
                 }
             }
             if !self.render.raw.is_empty() && !self.render.patch.is_empty() {

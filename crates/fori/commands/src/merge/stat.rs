@@ -32,9 +32,17 @@ pub(crate) fn summary<H: HashKind>(queue: &Queue<H>, out: &mut Vec<u8>, quote: b
         |span: std::ops::Range<usize>| queue.paths.get(span).ok_or_else(|| Error::corrupt("missing summary path"));
     for pair in &queue.pairs {
         let path = name(pair.path.clone())?;
-        if let Some(from) = &pair.from {
-            out.extend_from_slice(b" rename ");
-            compact(out, name(from.clone())?, path, quote);
+        let moved = matches!(pair.status, b'R' | b'C');
+        let rewrite = matches!(pair.status, b'M' | b'T') && pair.score != 0;
+        if moved {
+            let from = pair.from.clone().ok_or_else(|| Error::corrupt("missing summary source"))?;
+            out.extend_from_slice(if pair.status == b'C' { b" copy " } else { b" rename " });
+            compact(out, name(from)?, path, quote);
+        } else if rewrite {
+            out.extend_from_slice(b" rewrite ");
+            fori_diff::quote_path(out, path, quote);
+        }
+        if moved || rewrite {
             writeln!(out, " ({}%)", pair.score).map_err(output_error)?;
         }
         let old = pair.old.mode;
@@ -42,6 +50,10 @@ pub(crate) fn summary<H: HashKind>(queue: &Queue<H>, out: &mut Vec<u8>, quote: b
         match (old, new) {
             (0, _) => write!(out, " create mode {new:06o} "),
             (_, 0) => write!(out, " delete mode {old:06o} "),
+            _ if old != new && (moved || rewrite) => {
+                writeln!(out, " mode change {old:06o} => {new:06o}").map_err(output_error)?;
+                continue;
+            }
             _ if old != new => write!(out, " mode change {old:06o} => {new:06o} "),
             _ => continue,
         }

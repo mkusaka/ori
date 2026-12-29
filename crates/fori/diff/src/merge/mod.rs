@@ -211,10 +211,14 @@ fn integrate<H: HashKind>(
         return Ok(Merged { root, plan });
     }
     let mut scan = Scan { max_depth: options.max_depth, ..Scan::default() };
-    scan.open(store, &mut Vec::new(), roots.map(Some))?;
+    {
+        let _collect = fori_core::trace::region("merge", "collect_merge_info");
+        scan.open(store, &mut Vec::new(), roots.map(Some))?;
+    }
     let mut entries = Entries::new();
     let mut merger = Merger::default();
     let moves = rename::apply(&mut scan, store, options, &mut merger, &mut plan, reuse)?;
+    let _process = fori_core::trace::region("merge", "process_entries");
     let mut completed = plan.batch(store, options, &scan, &moves)?;
     for (path, &stages) in scan.pending.iter().rev() {
         if let [base, Some(a), Some(b)] = stages
