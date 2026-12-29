@@ -160,6 +160,19 @@ def functions(r):
     yield step('blame', '--', 'file')
 
 
+def recursive_conversion(r):
+    r.write('a', b'data\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', './', 'sub')
+    r.write('sub/.gitattributes', b'a diff=upper\n')
+    r.setup('-C', 'sub', 'add', '.gitattributes')
+    r.write('sub/a', b'changed data\n')
+    for source in ((), ('--cached',)):
+        yield step('-c', 'diff.upper.textconv=tr a-z A-Z <', 'grep', '--textconv',
+                   '--recurse-submodules', *source, 'DATA')
+
+
 def cat_conversion(r):
     r.write('.gitattributes', b'*.txt eol=crlf diff=sample\n')
     r.write('text.txt', b'hello\n')
@@ -402,6 +415,7 @@ cases = {'search.sources': sources, 'search.patterns': patterns, 'search.display
 cases['search.directory'] = directory
 cases['search.drivers'] = drivers
 cases['search.cat-conversion'] = cat_conversion
+cases['search.recursive-conversion'] = recursive_conversion
 cases['search.functions'] = functions
 cases['search.attribution'] = attribution
 cases['search.promised'] = promised

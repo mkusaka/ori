@@ -322,6 +322,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let (mut report, revs) = parse(args)?;
     report.fmt.map.load(ctx)?;
     let mut list = Listing::parse(ctx, &revs)?;
+    // Listing consumes walk options and leaves ref selectors for Range.
+    for &arg in &list.revs {
+        if arg == b"--default" {
+            if list.revs.last() != Some(&arg) {
+                return Err(Error::unsupported("shortlog default revision"));
+            }
+            eprintln!("error: bad --default argument");
+            return Ok(ExitStatus::Usage);
+        }
+        if arg.starts_with(b"-")
+            && !arg.contains(&b'=')
+            && !matches!(
+                arg,
+                b"--all" | b"--branches" | b"--tags" | b"--remotes" | b"--not" | b"--reflog" | b"--alternate-refs"
+            )
+        {
+            eprintln!("error: unknown option `{}'", String::from_utf8_lossy(arg));
+            return Ok(ExitStatus::Usage);
+        }
+    }
     if list.count || list.objects || list.sides {
         return Err(Error::unsupported("shortlog revision option"));
     }

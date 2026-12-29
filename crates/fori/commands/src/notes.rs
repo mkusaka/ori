@@ -75,7 +75,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         };
     }
     if !matches!(action, b"list" | b"show" | b"add" | b"append" | b"edit" | b"copy" | b"remove" | b"prune") {
-        return Err(Error::unsupported("notes subcommand"));
+        eprintln!("error: unknown subcommand: `{}'", String::from_utf8_lossy(action));
+        return Ok(ExitStatus::Usage);
     }
     let mut opts = Options { action, separator: Some(b"\n"), ..Options::default() };
     while let Some(arg) = it.next() {

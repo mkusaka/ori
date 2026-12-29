@@ -525,6 +525,7 @@ fn create_with<H: HashKind>(
     let mut buf = Vec::new();
     objects.read(&id, &mut buf)?;
     let base = Commit::<H>::parse(&buf)?;
+    let trees = Store(&objects).materialize(ctx)?;
     let branch = head.name.strip_prefix(b"refs/heads/").unwrap_or(b"(no branch)");
     let hex = id.hex();
     let short = revision::abbreviated(&objects, id, &hex, revision::minimum(&ctx.repo.config, &objects)?)?;
@@ -547,8 +548,12 @@ fn create_with<H: HashKind>(
         }
         return Ok(ExitStatus::Fatal);
     }
+    let effective = trees.resolve(base.tree)?;
+    if effective != base.tree && !fori_diff::merge::staged_paths(&trees, effective, index)?.is_empty() {
+        return Err(Error::refused("stash index differs from replacement tree"));
+    }
     let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree))
-        || sparse && push && fori_diff::merge::staged_paths(&Store(&objects), base.tree, index)?.is_empty();
+        || sparse && push && fori_diff::merge::staged_paths(&trees, base.tree, index)?.is_empty();
     if sparse && push {
         snapshot.sparse_rules(ctx, true)?;
         crate::merge::preflight::sparse_merge(ctx, index)?;
@@ -632,7 +637,7 @@ fn create_with<H: HashKind>(
         if !staged || !scoped || spec.literal_prefixes().is_none() {
             return Err(Error::unsupported("sparse stash with staged changes"));
         }
-        fori_diff::staged(&Store(&objects), Some(base.tree), index, fori_diff::Intent::Show, |change| {
+        fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
             if !spec.matches(change.path, None)? || !snapshot.materialized(change.path)? || change.before.is_none() {
                 return Err(Error::unsupported("unselected or structural sparse staged change"));
             }
@@ -731,7 +736,7 @@ fn create_with<H: HashKind>(
     let mut recreated = Vec::new();
     let missing = candidates.iter().any(|(_, actual, selected)| *selected && actual.is_none());
     if !exact && !staged {
-        fori_diff::staged(&Store(&objects), Some(base.tree), index, fori_diff::Intent::Show, |change| {
+        fori_diff::staged(&trees, Some(base.tree), index, fori_diff::Intent::Show, |change| {
             if change.before.is_none() && missing {
                 additions.insert(change.path.to_vec());
             }
@@ -753,7 +758,7 @@ fn create_with<H: HashKind>(
     let original;
     let staged_image;
     let reverse = if staged {
-        original = crate::restore::Leaves::explicit(&Store(&objects), Some(base.tree), index)?;
+        original = crate::restore::Leaves::explicit(&trees, Some(base.tree), index)?;
         // The reverse plan borrows names past publication of the refreshed index.
         staged_image = Snapshot::read(&ctx.repo.layout.index_file)?;
         Some(staged::Reverse::prepare(ctx, &objects, &original, &staged_image)?)
@@ -862,7 +867,7 @@ fn create_with<H: HashKind>(
         index_tree != base.tree
     } else {
         let mut changed = false;
-        for path in fori_diff::merge::staged_paths(&tree_store, base.tree, index)? {
+        for path in fori_diff::merge::staged_paths(&trees, base.tree, index)? {
             if spec.matches(&path, None)? {
                 changed = true;
                 break;

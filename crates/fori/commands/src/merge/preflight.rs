@@ -44,7 +44,7 @@ pub(super) fn sparse_conflicts<H: HashKind>(
                 return Err(Error::unsupported("structural conflict outside sparse patterns"));
             }
         }
-        let source = Proposed { objects, plan: Some(&merged.plan) };
+        let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
         fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
             if !rules.includes(change.path) && !merged.plan.conflicts.contains_key(change.path) && !replacement(&change)
             {
@@ -127,7 +127,7 @@ fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: boo
 
 /// Look up attributes in the proposed tree without installing any objects.
 pub(super) struct Proposed<'a, H: HashKind> {
-    pub(super) objects: &'a ObjectStore<H>,
+    pub(super) trees: &'a stage::Materialize<'a, H>,
     pub(super) plan: Option<&'a Plan<H>>,
 }
 impl<H: HashKind> ReadTrees<H> for Proposed<'_, H> {
@@ -137,7 +137,7 @@ impl<H: HashKind> ReadTrees<H> for Proposed<'_, H> {
             out.extend_from_slice(bytes);
             return Ok(());
         }
-        stage::Store(self.objects).read_tree(id, out)
+        self.trees.read_tree(id, out)
     }
 }
 
@@ -226,7 +226,7 @@ fn inspect_with<H: HashKind>(
     // while the proposed objects and all steps are still private.
     let rules = if restrict_sparse { crate::sparse_checkout::Rules::open(ctx)? } else { None };
     let mut plain = true;
-    let source = Proposed { objects, plan };
+    let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan };
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
         if let Some(plan) = plan {
             for (kind, items) in [(ObjectKind::Tree, &plan.trees), (ObjectKind::Blob, &plan.blobs)] {
@@ -237,7 +237,7 @@ fn inspect_with<H: HashKind>(
                 }
             }
         }
-        objects.read(id, buf)
+        objects.read(&source.trees.resolve(*id)?, buf)
     })?;
     let conversion = &ctx.repo.policies()?.conversion;
     let mut work = None;

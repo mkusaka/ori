@@ -140,10 +140,11 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         };
         return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
+    let store = Store(&objects).materialize(ctx)?;
     let root = root.filter(|id| *id != empty);
     if !earlier.is_empty() {
         let ours = earlier.pop().flatten();
-        return multi(ctx, &Store(&objects), earlier.pop(), ours, root, &opts);
+        return multi(ctx, &store, earlier.pop(), ours, root, &opts);
     }
     let snapshot =
         crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, !opts.merge && !opts.reset)?;
@@ -151,7 +152,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();
     let mut current = cursor.advance()?;
-    let payload = unpack(&Store(&objects), root, |path, item| {
+    let payload = unpack(&store, root, |path, item| {
         let checked = RepoPath::checked(path, hfs, ntfs)?;
         if item.mode == 0o120000 {
             checked.check_symlink(hfs, ntfs)?;
@@ -215,7 +216,7 @@ fn file_parent<H: HashKind>(tree: &crate::restore::Leaves<H>, end: usize, path: 
 
 fn multi<H: HashKind>(
     ctx: &Context<'_>,
-    store: &Store<'_, H>,
+    store: &impl ReadTrees<H>,
     ancestor: Option<Option<Id<H>>>,
     ours: Option<Id<H>>,
     theirs: Option<Id<H>>,

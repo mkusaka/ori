@@ -380,6 +380,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let base = &snapshot;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut directories = Vec::new();
+    let trees = Store(&objects).materialize(ctx)?;
     let source = if base.index.extension(b"sdir").is_some() {
         if !sparse || base.index.conflicts().len() != 0 {
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
@@ -388,7 +389,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         let prefixes = Pathspec::parse(&ctx.repo.layout.prefix, &opts.paths)?.literal_prefixes();
         let mut cursor = base.index.cursor();
         read_tree::unpack_except(
-            &Store(&objects),
+            &trees,
             root,
             |path, item| {
                 leaves.push(path, item);
@@ -434,7 +435,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         )?;
         leaves
     } else {
-        Leaves::read(&Store(&objects), root)?
+        Leaves::read(&trees, root)?
     };
     let all = !sparse
         && root.is_none()
@@ -575,10 +576,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
     if !plan.files.is_empty() {
         // Resolve checkout bytes without replacing the logical IDs in index edits.
-        let replacements = crate::ranges::replacements(ctx)?;
         for (_, item) in &mut plan.files {
             if item.mode != 0o160000 {
-                item.id = replacements.resolve(item.id)?;
+                item.id = trees.resolve(item.id)?;
             }
         }
     }

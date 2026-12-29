@@ -159,6 +159,47 @@ impl<H: HashKind> Snapshot<H> {
 
 pub(super) struct Store<'a, H: HashKind>(pub &'a ObjectStore<H>);
 
+// Read replacement contents without changing logical IDs in cache trees or commits.
+pub(super) struct Materialize<'a, H: HashKind>(Store<'a, H>, fori_history::Overrides<H>);
+
+impl<'a, H: HashKind> Store<'a, H> {
+    // A replacement can synthesize ancestors that were never written to the ODB.
+    pub(super) fn repair(&self, cache: &mut fori_index::CacheTree<'_, H>) -> Result<()> {
+        for child in &mut cache.children {
+            self.repair(child)?;
+            if child.valid.is_none() {
+                cache.valid = None;
+            }
+        }
+        if let Some((_, id)) = cache.valid
+            && !self.0.stored(&id)?
+        {
+            cache.valid = None;
+        }
+        Ok(())
+    }
+
+    pub(super) fn materialize(&self, ctx: &crate::Context<'_>) -> Result<Materialize<'a, H>> {
+        Ok(Materialize(Store(self.0), crate::ranges::replacements(ctx)?))
+    }
+}
+
+impl<H: HashKind> Materialize<'_, H> {
+    pub(super) fn resolve(&self, id: Id<H>) -> Result<Id<H>> {
+        self.1.resolve(id)
+    }
+
+    pub(super) fn can_skip_subtrees(&self) -> bool {
+        self.1.allows_graph()
+    }
+}
+
+impl<H: HashKind> ReadTrees<H> for Materialize<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.0.read_tree(self.1.resolve(id)?, out)
+    }
+}
+
 impl<H: HashKind> ReadTrees<H> for Store<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if self.0.read(&id, out)? != ObjectKind::Tree {

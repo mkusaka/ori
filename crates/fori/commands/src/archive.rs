@@ -357,6 +357,7 @@ fn collect<H: HashKind>(
         .transpose()?;
     let mut described = false;
     let mut reader = objects.reader();
+    let replacements = crate::ranges::replacements(ctx)?;
     let mut tree = Vec::new();
     let mut attribute_data = Vec::new();
     let limit = usize::try_from(config.integer("core.maxtreedepth", 2048)?)
@@ -454,7 +455,7 @@ fn collect<H: HashKind>(
                 return Err(Error::invalid("exceeded maximum allowed tree depth"));
             }
             directories.push(relative.is_none_or(<[u8]>::is_empty));
-            if reader.read(&item.id, &mut tree)? != ObjectKind::Tree {
+            if reader.read(&replacements.resolve(item.id)?, &mut tree)? != ObjectKind::Tree {
                 return Err(Error::corrupt("expected archive tree"));
             }
             todo.push(None);

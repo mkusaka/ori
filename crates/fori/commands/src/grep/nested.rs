@@ -99,7 +99,12 @@ impl<H: HashKind> Search<'_, H> {
 }
 
 impl<H: HashKind> Search<'_, H> {
-    pub(super) fn work(&self, ctx: &Context<'_>, out: &mut Matches) -> Result<()> {
+    pub(super) fn work(
+        &self,
+        ctx: &Context<'_>,
+        out: &mut Matches,
+        converters: Option<&super::Converters>,
+    ) -> Result<()> {
         if self.opts.source == Source::Directory {
             return self.directory(&ctx.cwd, out);
         }
@@ -107,7 +112,7 @@ impl<H: HashKind> Search<'_, H> {
         let image = &snapshot.index;
         let entries = image.slots().map(|slot| image.entry(slot));
         if !self.opts.recurse {
-            return self.index(image, entries, out, None);
+            return self.index(image, entries, out, converters);
         }
         let cached = self.opts.source == Source::Cached;
         let replacements = cached.then(|| crate::ranges::replacements::<H>(ctx)).transpose()?;
@@ -131,7 +136,7 @@ impl<H: HashKind> Search<'_, H> {
                 }
                 other => Some(other),
             });
-            self.index(image, run, out, None)?;
+            self.index(image, run, out, converters)?;
             let Some(path) = link else { return Ok(()) };
             if children.is_none() {
                 children = Some(Children::active(ctx, &snapshot)?);
@@ -172,7 +177,8 @@ impl<H: HashKind> Search<'_, H> {
                 }
                 Ok(())
             }
-            None => nested.work(&child, out),
+            None if self.opts.textconv => nested.converted(&child, out),
+            None => nested.work(&child, out, None),
         }
     }
 }

@@ -225,14 +225,7 @@ fn refresh<H: HashKind>(
     crate::effects::index::check_write_config(ctx)?;
     let head = crate::revision::head::<H>(&ctx.repo.layout)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
     let tree = crate::revision::tree(objects, head, &mut Vec::new())?;
-    // The cache tree records logical IDs, even when the entries come from a replacement.
-    struct Trees<'a, H: HashKind>(crate::stage::Store<'a, H>, fori_history::Overrides<H>);
-    impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
-        fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
-            self.0.read_tree(self.1.resolve(id)?, out)
-        }
-    }
-    let trees = Trees(crate::stage::Store(objects), ranges::replacements(ctx)?);
+    let trees = crate::stage::Store(objects).materialize(ctx)?;
     let changed = || Error::invalid("index no longer matches HEAD during filter-branch");
     let mut slots = base.index.slots();
     let payload = crate::read_tree::unpack(&trees, Some(tree), |path, item| {

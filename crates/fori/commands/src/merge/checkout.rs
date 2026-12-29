@@ -17,14 +17,18 @@ pub(crate) struct Overlay<'a, H: HashKind> {
     labels: Option<[&'a [u8]; 3]>,
 }
 impl<H: HashKind> Overlay<'_, H> {
-    pub(crate) fn check(&self, objects: &ObjectStore<H>, image: &fori_index::Image<H>) -> Result<()> {
-        if !staged_paths(&stage::Store(objects), self.ours, image)?.is_empty() {
+    pub(crate) fn check(&self, trees: &stage::Materialize<'_, H>, image: &fori_index::Image<H>) -> Result<()> {
+        if !staged_paths(trees, self.ours, image)?.is_empty() {
             return Err(Error::invalid("local changes would be overwritten by merge"));
         }
         Ok(())
     }
-    pub(crate) fn target(&self, objects: &ObjectStore<H>, tree: Option<Id<H>>) -> Result<crate::restore::Leaves<H>> {
-        let source = super::preflight::Proposed { objects, plan: self.labels.is_none().then_some(self.plan) };
+    pub(crate) fn target(
+        &self,
+        trees: &stage::Materialize<'_, H>,
+        tree: Option<Id<H>>,
+    ) -> Result<crate::restore::Leaves<H>> {
+        let source = super::preflight::Proposed { trees, plan: self.labels.is_none().then_some(self.plan) };
         crate::restore::Leaves::read(&source, tree)
     }
     pub(crate) fn attributes(&self, destination: Option<Id<H>>) -> Option<Id<H>> {
@@ -93,7 +97,8 @@ pub(crate) fn automatic<H: HashKind>(
     super::preflight::target(ctx, objects, ours, merged.root, Some(&merged.plan))?;
     // Attribute loading normally opens the destination tree from disk.
     // Use the old tree only when all its attribute files are unchanged.
-    let source = super::preflight::Proposed { objects, plan: Some(&merged.plan) };
+    let source =
+        super::preflight::Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
     fori_diff::tree_to_tree(&source, Some(ours), Some(merged.root), |change| {
         if change.path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes") {
             return Err(Error::unsupported("automatic merge changes attributes"));

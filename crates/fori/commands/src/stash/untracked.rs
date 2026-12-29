@@ -141,7 +141,7 @@ impl Extras {
 }
 
 pub(super) fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, tree: Id<H>) -> Result<bool> {
-    let source = Leaves::read(&Store(objects), Some(tree))?;
+    let source = Leaves::read(&Store(objects).materialize(ctx)?, Some(tree))?;
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let mut n = 0;
     let mut paths = Vec::new();

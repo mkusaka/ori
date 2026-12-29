@@ -260,7 +260,8 @@ fn distribute(text: &str) -> Option<String> {
     let (group, suffix) = rest.split_once(')')?;
     if !group.contains('|')
         || group.contains(['(', ')'])
-        || text.contains(['\\', '['])
+        || prefix.contains(['\\', '['])
+        || group.contains(['\\', '['])
         || prefix.contains([')', '|'])
         || suffix.contains(['(', ')', '|'])
         || suffix.starts_with(['*', '+', '?', '{'])
@@ -396,6 +397,15 @@ fn longest_at_first_position() -> Result<()> {
     let suffix = Pattern::compile(b".*needle$", settings)?;
     assert!(!suffix.possible(b"haystack"));
     assert_eq!(suffix.find(b"the needle", 0)?, Some(0..10));
+    Ok(())
+}
+
+#[test]
+fn group_before_posix_class() -> Result<()> {
+    let settings = Settings { syntax: Syntax::Extended, ..Default::default() };
+    let pattern = Pattern::compile(br"(.|.)[\d]", settings)?;
+    assert_eq!(pattern.find(b"1d", 0)?, Some(0..2));
+    assert_eq!(pattern.find(b"12", 0)?, None);
     Ok(())
 }
 

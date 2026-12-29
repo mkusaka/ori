@@ -97,6 +97,7 @@ struct Search<'a, H: HashKind> {
     prefix: &'a [u8],
     base: &'a [u8],
     depth: u8,
+    checking_conversions: bool,
     quote: bool,
 }
 
@@ -147,13 +148,19 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         prefix: &repo.layout.prefix,
         base: b"",
         depth: 0,
+        checking_conversions: opts.textconv && opts.recurse && opts.revisions.is_empty(),
         quote: repo.config.boolean("core.quotepath", true)?,
     };
     let mut matches = Matches::default();
     if opts.textconv {
+        // Check all child indexes and driver configurations before running the first converter.
+        if search.checking_conversions {
+            search.converted(ctx, &mut matches)?;
+            search.checking_conversions = false;
+        }
         search.converted(ctx, &mut matches)?;
     } else if search.opts.revisions.is_empty() {
-        search.work(ctx, &mut matches)?;
+        search.work(ctx, &mut matches, None)?;
     } else {
         let mut pending = Vec::new();
         for name in &opts.revisions {
@@ -285,8 +292,8 @@ impl<H: HashKind> Search<'_, H> {
     // that might refuse the converted bytes before starting any program.
     fn converted(&self, ctx: &Context<'_>, out: &mut Matches) -> Result<()> {
         let opts = self.opts;
-        if opts.recurse
-            || opts.source != Source::Work
+        if !matches!(opts.source, Source::Work | Source::Cached)
+            || (opts.recurse || opts.source == Source::Cached) && !opts.revisions.is_empty()
             || opts.body
             || opts.function
             || !opts.patterns.iter().all(pattern::Pattern::accepts_bytes)
@@ -295,11 +302,7 @@ impl<H: HashKind> Search<'_, H> {
         }
         let drivers = Converters::build(Some(ctx), &ctx.repo.config, ctx.root()?, false, true)?;
         match opts.revisions.as_slice() {
-            [] => {
-                let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
-                let image = &snapshot.index;
-                self.index(image, image.slots().map(|slot| image.entry(slot)), out, drivers.as_deref())?;
-            }
+            [] => self.work(ctx, out, drivers.as_deref())?,
             [name] if opts.paths.is_empty() => {
                 let name = name.as_bytes();
                 let rev = revision::resolve_in(ctx, name, &self.store)?;
@@ -323,7 +326,9 @@ impl<H: HashKind> Search<'_, H> {
             }
             _ => return Err(Error::unsupported("grep textconv revisions")),
         }
-        if let Some(drivers) = drivers {
+        if !self.checking_conversions
+            && let Some(drivers) = drivers
+        {
             drivers.publish(ctx);
         }
         Ok(())
@@ -366,6 +371,9 @@ impl<H: HashKind> Search<'_, H> {
                 }
             }
             if entry.mode == fori_diff::DIRECTORY && cached {
+                if converters.is_some() {
+                    return Err(Error::unsupported("grep textconv sparse directory"));
+                }
                 // Keep the physical order, including ordinary files on both
                 // sides of this tree. Never replace the index by its leaves.
                 if !paths.is_empty() {
@@ -396,11 +404,14 @@ impl<H: HashKind> Search<'_, H> {
             }
             paths.push(entry.path);
         }
+        if converters.is_some() && !assumed.is_empty() {
+            return Err(Error::unsupported("grep textconv assumed paths"));
+        }
+        if self.checking_conversions {
+            return Ok(());
+        }
         if let Some(converters) = converters {
-            if !assumed.is_empty() {
-                return Err(Error::unsupported("grep textconv assumed paths"));
-            }
-            return self.scan_files(image, &paths, out, Some(converters));
+            return self.scan_files(image, &paths, out, Some(converters), &ids);
         }
         if cached {
             return self.cached(image, &paths, &ids, out);
@@ -504,7 +515,7 @@ impl Options {
 
 impl<H: HashKind> Search<'_, H> {
     fn files(&self, image: &Image<H>, paths: &[&[u8]], out: &mut Matches) -> Result<()> {
-        self.scan_files(image, paths, out, None)
+        self.scan_files(image, paths, out, None, &[])
     }
 
     fn scan_files(
@@ -513,6 +524,7 @@ impl<H: HashKind> Search<'_, H> {
         paths: &[&[u8]],
         out: &mut Matches,
         converters: Option<&Converters>,
+        ids: &[Id<H>],
     ) -> Result<()> {
         let mut reader = self.store.reader();
         let mut files = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, bytes| {
@@ -525,16 +537,37 @@ impl<H: HashKind> Search<'_, H> {
         let mut body = Vec::new();
         let mut name = Vec::new();
         let mut scratch = Vec::new();
-        for path in paths {
-            if !files.read_raw(path, &mut body)? {
-                continue;
-            }
-            let converted = match converters {
-                Some(table) => table.convert_for_display(path, &mut body, 0o100644, None)?,
-                None => false,
+        for (i, path) in paths.iter().enumerate() {
+            let key = if let Some(id) = ids.get(i) {
+                if self.store.read(id, &mut body)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected grep blob"));
+                }
+                Some(id.hex())
+            } else {
+                if !files.read_raw(path, &mut body)? {
+                    continue;
+                }
+                None
+            };
+            let attrs = if converters.is_some() { Some(files.checkout_attributes(path)?) } else { None };
+            let converted = match (converters, &attrs) {
+                (Some(table), Some(attrs)) => table.convert_with_attribute(
+                    path,
+                    &mut body,
+                    0o100644,
+                    key.as_ref().map(|k| k.as_bytes()),
+                    attrs.get(b"diff"),
+                )?,
+                _ => false,
             };
             let Some(candidate) = self.opts.candidate(&body) else { continue };
-            let mut kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
+            let mut kind = self.kind(
+                match attrs {
+                    Some(attrs) => attrs,
+                    None => files.attributes(path, false)?,
+                },
+                &mut drivers,
+            )?;
             if converted {
                 kind.binary = Some(false);
             }

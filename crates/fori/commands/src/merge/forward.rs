@@ -495,7 +495,7 @@ fn execute<H: HashKind>(
         let staged = if autostash {
             Vec::new()
         } else {
-            fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?
+            fori_diff::merge::staged_paths(&stage::Store(&objects).materialize(ctx)?, old, &snapshot.index)?
         };
         // Each built-in strategy requires the index to match HEAD. A dirty
         // index fails before any leg needs to compute its result tree.
@@ -690,7 +690,9 @@ fn execute<H: HashKind>(
         return Ok(ExitStatus::Failure);
     }
     let target = revision::tree(&objects, next, &mut scratch)?;
-    if sparse_forward && !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
+    if sparse_forward
+        && !fori_diff::merge::staged_paths(&stage::Store(&objects).materialize(ctx)?, old, &snapshot.index)?.is_empty()
+    {
         return Err(Error::unsupported("sparse fast-forward with staged changes"));
     }
     let collision = if !autostash && children.is_none() {

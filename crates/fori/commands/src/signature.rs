@@ -296,7 +296,8 @@ fn ssh_verify(
         }
         return Ok(None);
     }
-    for principal in output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+    let mut principals = output.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()).peekable();
+    while let Some(principal) = principals.next() {
         let mut command = Provider::Ssh.command(ctx)?;
         command
             .args(["-Y", "verify", "-n", "git", "-f"])
@@ -314,6 +315,12 @@ fn ssh_verify(
         if result.status.success() && result.stdout.starts_with(b"Good \"git\" signature for ") {
             diagnostics.write_all(&result.stdout).map_err(|e| Error::io("write", "signature diagnostics", e))?;
             return Ok(Some(principal.to_vec()));
+        }
+        if principals.peek().is_none() {
+            diagnostics
+                .write_all(&result.stdout)
+                .and_then(|()| diagnostics.write_all(&result.stderr))
+                .map_err(|e| Error::io("write", "signature diagnostics", e))?;
         }
     }
     Ok(None)

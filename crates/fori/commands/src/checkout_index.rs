@@ -353,9 +353,10 @@ pub(super) fn preflight_tree<H: HashKind>(
     crate::effects::index::check_write_config(ctx)?;
     let (hfs, ntfs) = protection(ctx)?;
     let mut reader = objects.reader();
-    let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| reader.read(id, buf))?;
+    let trees = crate::stage::Store(objects).materialize(ctx)?;
+    let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| reader.read(&trees.resolve(*id)?, buf))?;
     let config = &ctx.repo.policies()?.conversion;
-    crate::read_tree::unpack(&crate::stage::Store(objects), Some(tree), |path, item| {
+    crate::read_tree::unpack(&trees, Some(tree), |path, item| {
         RepoPath::checked(path, hfs, ntfs)?;
         if item.mode & 0o170000 == 0o100000 {
             Smudge::select(&attrs.query(path, false)?, config)?;
@@ -412,7 +413,8 @@ pub(super) fn prepare_paths<H: HashKind>(
         .transpose()?;
     let mut reader = store.reader();
     let config = &ctx.repo.policies()?.conversion;
-    let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(id, buf);
+    let replacements = crate::ranges::replacements(ctx)?;
+    let read = |id: &fori_core::Id<H>, buf: &mut Vec<u8>| reader.read(&replacements.resolve(*id)?, buf);
     // A worktree-backed Cleaner already falls back to index attributes.
     // Opening the tree resolver too would read the root tree and rule files
     // again without ever querying them.

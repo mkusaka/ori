@@ -19,7 +19,7 @@ fn sparse_apply<H: HashKind>(
     saved: Id<H>,
     report_dirty: bool,
 ) -> Result<Option<ExitStatus>> {
-    let store = Store(objects);
+    let store = Store(objects).materialize(ctx)?;
     if !fori_diff::merge::staged_paths(&store, base, &local.index)?.is_empty()
         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
     {
@@ -297,7 +297,7 @@ pub(super) fn run<H: HashKind>(
 pub(crate) fn unstage<H: HashKind>(ctx: &Context<'_>, store: &Store<'_, H>, tree: Id<H>) -> Result<()> {
     let lock = LockedIndex::<H>::take(ctx)?;
     let base = lock.base();
-    let saved = Leaves::explicit(store, Some(tree), &base.index)?;
+    let saved = Leaves::explicit(&store.materialize(ctx)?, Some(tree), &base.index)?;
     let mut updates = Updates::for_image(base);
     let mut cursor = base.index.cursor();
     let mut n = 0;

@@ -483,6 +483,7 @@ esac
     yield step('tag', '-v', 'one')
     r.setup('tag', '-m', 'unsigned', 'three')
     yield step('tag', '-v', 'three')
+    yield step('-c', 'gpg.program=~/repo/sign', 'tag', '-s', '-m', 'home', 'home-signed')
 
 
 def verified_tags(r):
@@ -523,7 +524,7 @@ case "$2" in
 find-principals) echo 'principal with spaces';;
 verify)
     cat >/dev/null
-    test ! -f bad || exit 1
+    test ! -f bad || { echo 'Signature verification failed' >&2; exit 1; }
     echo 'Good "git" signature for principal with spaces with ED25519 key SHA256:fixture';;
 *) exit 1;;
 esac
@@ -535,6 +536,7 @@ esac
     yield step('-c', 'gpg.minTrustLevel=ultimate', 'log', '-1', '--format=%G?%n%GT%n%GS', ssh)
     r.write('bad', b'')
     yield step('log', '-1', fmt, ssh)
+    yield step('verify-commit', ssh)
 
 
 def ssh_signatures(r):

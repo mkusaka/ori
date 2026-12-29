@@ -10,6 +10,7 @@ mod graft;
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Write,
+    Edit,
     Graft,
     List,
     Delete,
@@ -27,8 +28,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 names.extend(iter);
                 break;
             }
-            b"-l" | b"--list" | b"-d" | b"--delete" | b"-g" | b"--graft" => {
+            b"-l" | b"--list" | b"-d" | b"--delete" | b"-g" | b"--graft" | b"-e" | b"--edit" => {
                 let next = match arg {
+                    b"-e" | b"--edit" => Mode::Edit,
                     b"-l" | b"--list" => Mode::List,
                     b"-g" | b"--graft" => Mode::Graft,
                     _ => Mode::Delete,
@@ -52,7 +54,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if names.is_empty() && mode == Mode::Write {
         mode = Mode::List;
     }
-    if (force && !matches!(mode, Mode::Write | Mode::Graft)) || (format.is_some() && mode != Mode::List) {
+    if (force && !matches!(mode, Mode::Write | Mode::Graft | Mode::Edit)) || (format.is_some() && mode != Mode::List) {
         return Ok(ExitStatus::Usage);
     }
     let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
@@ -98,7 +100,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                     return Ok(ExitStatus::Negative);
                 }
             }
-            install(ctx, &*refs, opts, old, new, None)
+            install(ctx, &*refs, opts, old, Some(new), None)
+        }
+        (Mode::Edit, [object]) => {
+            let Some(old) = resolve::<H>(ctx, object)? else { return Ok(ExitStatus::Negative) };
+            install(ctx, &*refs, opts, old, None, None)
         }
         (Mode::Graft, [source, parents @ ..]) => {
             let Some(graft::Graft { old, body }) = graft::prepare::<H>(ctx, source, parents)? else {
@@ -109,7 +115,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                 eprintln!("error: new commit is the same as the old one: '{}'", old);
                 return Ok(ExitStatus::Negative);
             }
-            install(ctx, &*refs, opts, old, new, Some(&body))
+            install(ctx, &*refs, opts, old, Some(new), Some(&body))
         }
         _ => Ok(ExitStatus::Usage),
     }
@@ -160,7 +166,7 @@ fn install<H: HashKind>(
     refs: &dyn RefStore<H>,
     opts: Options<'_>,
     old: Id<H>,
-    new: Id<H>,
+    new: Option<Id<H>>,
     body: Option<&[u8]>,
 ) -> Result<ExitStatus> {
     let full = [opts.prefix, old.hex().as_str().as_bytes()].concat();
@@ -173,9 +179,27 @@ fn install<H: HashKind>(
             return Ok(ExitStatus::Negative);
         }
     };
-    let edit = Edit { name, expected, change: Change::Set(new), follow: Follow::NoDeref, message: b"" };
     let committer = ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
+    let edited;
+    let (new, body) = if let Some(new) = new {
+        (new, body)
+    } else {
+        let mut raw = Vec::new();
+        let kind = ctx.objects::<H>()?.read(&old, &mut raw)?;
+        if kind != fori_core::ObjectKind::Commit {
+            return Err(Error::unsupported("replace --edit non-commit"));
+        }
+        edited = crate::config::editor::edit(ctx, "REPLACE_EDITOBJ", &raw)?;
+        fori_history::Commit::<H>::parse(&edited)?;
+        let new = fori_core::hash_object::<H>(kind, &edited)?;
+        if new == old {
+            eprintln!("error: new object is the same as the old one: '{old}'");
+            return Ok(ExitStatus::Negative);
+        }
+        (new, Some(edited.as_slice()))
+    };
+    let edit = Edit { name, expected, change: Change::Set(new), follow: Follow::NoDeref, message: b"" };
     if let Some(body) = body {
         ctx.objects::<H>()?.write(fori_core::ObjectKind::Commit, body)?;
     }

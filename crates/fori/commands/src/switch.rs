@@ -1192,8 +1192,9 @@ fn install_checked<H: HashKind>(
     }
     // A one-tree read can reapply changed patterns to the same staged
     // tree. Replacing staged paths also needs unpack-trees conflict checks.
+    let trees = Store(objects).materialize(ctx)?;
     if reapply {
-        fori_diff::staged(&Store(objects), Some(to), &base.index, fori_diff::Intent::Show, |_| {
+        fori_diff::staged(&trees, Some(to), &base.index, fori_diff::Intent::Show, |_| {
             Err(Error::unsupported("sparse read-tree with index changes"))
         })?;
     }
@@ -1204,7 +1205,7 @@ fn install_checked<H: HashKind>(
         return Err(Error::unsupported("unmerged checkout"));
     }
     if let Some(overlay) = &overlay {
-        overlay.check(objects, &base.index)?;
+        overlay.check(&trees, &base.index)?;
     }
     let (hfs, ntfs) = checkout_index::protection(ctx)?;
     let empty_tree = hash_object::<H>(ObjectKind::Tree, b"")?;
@@ -1218,16 +1219,18 @@ fn install_checked<H: HashKind>(
     if let Some(batch) = &mut nested {
         batch.incoming(ctx, objects, destination)?;
     }
+    // Git opens the root even when the cache matches, but can reuse unchanged child directories.
+    let unchanged_root = trees.resolve(to)? == to;
     let incremental = recursion.is_none()
         && !unmerged
         && sparse_rules.is_none()
         && overlay.is_none()
         && base.index.extension(b"sdir").is_none()
-        && base
-            .index
-            .cache_tree()?
-            .and_then(|root| root.valid)
-            .is_some_and(|(n, id)| n == base.index.len() && (Some(id) == from || discard));
+        && base.index.cache_tree()?.and_then(|root| root.valid).is_some_and(|(n, id)| {
+            n == base.index.len()
+                && (Some(id) == from || discard)
+                && (trees.can_skip_subtrees() || id == to && unchanged_root)
+        });
     // A missing subtree is diagnosed by unpack-trees, not by the later blob checkout.
     let tree_error = |error: Error| match error.reason() {
         fori_core::Reason::Missing(id) if branch.is_some() && id.as_bytes() != to.hex().as_bytes() => {
@@ -1239,11 +1242,11 @@ fn install_checked<H: HashKind>(
     let mut updates = Updates::for_image(base);
     let (old, target) = if let Some((target, edits)) = physical_target {
         updates = edits;
-        (Leaves::explicit(&Store(objects), from.filter(|_| !discard), &base.index)?, target)
+        (Leaves::explicit(&trees, from.filter(|_| !discard), &base.index)?, target)
     } else if incremental {
         let mut old = Leaves::default();
         let mut target = Leaves::default();
-        fori_diff::staged(&Store(objects), destination, &base.index, fori_diff::Intent::Show, |change| {
+        fori_diff::staged(&trees, destination, &base.index, fori_diff::Intent::Show, |change| {
             if let Some(item) = change.after {
                 old.push(change.path, item);
             }
@@ -1256,10 +1259,10 @@ fn install_checked<H: HashKind>(
         (old, target)
     } else {
         (
-            Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?,
+            Leaves::read(&trees, from.filter(|id| *id != empty_tree))?,
             match &overlay {
-                Some(overlay) => overlay.target(objects, destination)?,
-                None => Leaves::read(&Store(objects), destination).map_err(tree_error)?,
+                Some(overlay) => overlay.target(&trees, destination)?,
+                None => Leaves::read(&trees, destination).map_err(tree_error)?,
             },
         )
     };
@@ -1903,8 +1906,17 @@ fn install_checked<H: HashKind>(
         }
     }
     let objects = refreshed.as_ref().unwrap_or(objects);
-    let payload =
-        if prime && incremental { Some(checkout_cache(&Store(objects), &base.index, &plan, to)?) } else { None };
+    // Unlike reset/read-tree, unpack-trees repairs TREE from the resulting entries.
+    let repair = !incremental
+        && !physical
+        && overlay.is_none()
+        && !trees.can_skip_subtrees()
+        && matches!(operation, Operation::Switch | Operation::Integrate);
+    let payload = if prime && (incremental || repair) {
+        Some(checkout_cache(&Store(objects), &base.index, &plan, incremental.then_some(to))?)
+    } else {
+        None
+    };
     // Full walks supply the target cache. Physical splices instead
     // invalidate conflict ancestors in the existing sparse cache.
     let conflict_cache = match &overlay {
@@ -2083,7 +2095,7 @@ fn checkout_cache<H: HashKind>(
     store: &Store<'_, H>,
     index: &fori_index::Image<H>,
     plan: &fori_work::checkout::Plan<'_, H>,
-    target: Id<H>,
+    target: Option<Id<H>>,
 ) -> Result<Vec<u8>> {
     struct CacheOnly<'a, H: HashKind>(&'a Store<'a, H>);
     impl<H: HashKind> fori_diff::ReadTrees<H> for CacheOnly<'_, H> {
@@ -2117,10 +2129,17 @@ fn checkout_cache<H: HashKind>(
     }
     let splice = index.splice(&edits, &Default::default())?;
     let (actual, payload) = fori_diff::trees_for_splice(&CacheOnly(store), &splice)?;
-    if actual != target {
-        return Err(Error::corrupt("checkout tree does not match target"));
+    if let Some(target) = target {
+        if actual != target {
+            return Err(Error::corrupt("checkout tree does not match target"));
+        }
+        return Ok(payload);
     }
-    Ok(payload)
+    let mut cache = fori_index::Index::checkout_cache(&payload, splice.len(), actual)?;
+    store.repair(&mut cache)?;
+    let mut out = Vec::new();
+    cache.encode(&mut out)?;
+    Ok(out)
 }
 
 pub(super) fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool {

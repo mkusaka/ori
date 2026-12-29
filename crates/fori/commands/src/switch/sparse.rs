@@ -34,7 +34,7 @@ pub(super) fn target<H: HashKind>(
     let mut leaves = Leaves::default();
     let mut outside = false;
     crate::read_tree::unpack_except(
-        &Store(objects),
+        &Store(objects).materialize(ctx)?,
         Some(to),
         |path, item| {
             outside |= !rules.includes_entry(path, item.mode == 0o160000);

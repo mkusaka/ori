@@ -182,8 +182,22 @@ impl Drivers {
         mode: u32,
         key: Option<&[u8]>,
     ) -> Result<bool> {
-        let work = key.is_none();
-        if let Cow::Owned(converted) = self.choose(name, mode).convert_blob(name, data, mode, work, key)? {
+        let mut attrs = self.attrs.borrow_mut();
+        let attr = attrs.query(name, false);
+        self.convert_with_attribute(name, data, mode, key, attr.get(b"diff"))
+    }
+
+    pub(crate) fn convert_with_attribute(
+        &self,
+        name: &[u8],
+        data: &mut Vec<u8>,
+        mode: u32,
+        key: Option<&[u8]>,
+        attr: Attribute<'_>,
+    ) -> Result<bool> {
+        if let Cow::Owned(converted) =
+            self.for_attribute(attr, mode).convert_blob(name, data, mode, key.is_none(), key)?
+        {
             *data = converted;
             return Ok(true);
         }
@@ -199,6 +213,9 @@ impl Drivers {
         }
     }
     pub(super) fn choose(&self, path: &[u8], mode: u32) -> Choice<'_> {
+        self.for_attribute(self.attrs.borrow_mut().query(path, false).get(b"diff"), mode)
+    }
+    fn for_attribute(&self, attr: Attribute<'_>, mode: u32) -> Choice<'_> {
         let mut choice = Choice {
             drivers: self,
             ext: &self.global,
@@ -212,7 +229,7 @@ impl Drivers {
         if mode == 0o120000 {
             return choice;
         }
-        match self.attrs.borrow_mut().query(path, false).get(b"diff") {
+        match attr {
             Attribute::Set => choice.binary = Some(false),
             Attribute::Unset => choice.binary = Some(true),
             Attribute::Value(name) => {

@@ -468,8 +468,11 @@ fn mixed<H: HashKind>(
     // when a selected edit needs an excluded leaf, not for the pathspec alone.
     let mut names = Vec::new();
     let mut changes = Vec::new();
+    let trees = Store(objects).materialize(ctx)?;
+    // A logical root cache hit cannot prove the index still matches its replacement.
+    let tree = tree.map(|id| trees.resolve(id)).transpose()?;
     let mut expand = false;
-    fori_diff::staged(&Store(objects), tree, &physical.index, fori_diff::Intent::Show, |change| {
+    fori_diff::staged(&trees, tree, &physical.index, fori_diff::Intent::Show, |change| {
         if !opts.paths.is_empty() && !spec.matches(change.path, None)? {
             return Ok(());
         }

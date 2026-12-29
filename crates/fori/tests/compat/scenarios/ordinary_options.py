@@ -39,6 +39,8 @@ def shortlog_groups(r):
     yield step('shortlog', '-ns', '--group=trailer:key', '--output=summary', 'HEAD')
     yield step('shortlog', '-s', '--group=committer', '--no-group', '--group=%an', '--group=%cn', 'HEAD')
     yield step('shortlog', '-s', '--date=format:%Y', '--group=format:%cN (%cd)', 'HEAD')
+    yield step('shortlog', '--default')
+    yield step('shortlog', '-n', '--no-such-option')
 
 
 def describe_options(r):
@@ -239,6 +241,56 @@ def shell_filter(r):
     yield step('log', '-1', '--format=%an %B')
 
 
+def replacement_tree(r):
+    r.write('dir/file', b'original\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip().decode()
+    r.write('dir/file', b'replaced\n')
+    r.setup('add', '.')
+    other = r.setup('write-tree').strip().decode()
+    r.setup('reset', '--hard', 'HEAD')
+    r.setup('replace', tree, other)
+    yield step('reset', '--mixed', 'HEAD')
+    yield step('reset', '--hard', 'HEAD')
+    yield step('ls-files', '--stage')
+    yield step('archive', 'HEAD')
+    yield step('-c', 'core.useReplaceRefs=false', 'read-tree', 'HEAD')
+    yield step('restore', '--source=HEAD', '--staged', '--worktree', '.')
+    yield step('read-tree', 'HEAD')
+
+
+def replacement_child(r):
+    r.write('dir/file', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('dir/file', b'original\n')
+    r.setup('commit', '-qam', 'topic')
+    r.setup('branch', 'topic')
+    child = r.setup('rev-parse', 'topic:dir').strip().decode()
+    r.write('dir/file', b'replaced\n')
+    r.setup('add', '.')
+    other = r.setup('write-tree', '--prefix=dir/').strip().decode()
+    r.setup('reset', '--hard', 'HEAD~')
+    r.write('dir/file', b'original\n')
+    r.setup('stash', 'push', '-q')
+    r.setup('replace', child, other)
+    yield step('stash', 'apply')
+    yield step('reset', '--hard', 'HEAD')
+    yield step('switch', 'topic')
+    yield step('checkout', '-')
+    yield step('merge', '--ff-only', 'topic')
+
+
+def edit_replacement(r):
+    seed(r)
+    r.env['GIT_EDITOR'] = 'f() { echo revised >>"$1"; }; f'
+    yield step('replace', '--edit', 'HEAD')
+    yield step('cat-file', 'commit', 'HEAD')
+    yield step('replace', '-d', 'HEAD')
+    yield step('notes', 'HEAD^^')
+
+
 def filter_all(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
@@ -403,6 +455,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.shell-filter': shell_filter,
          'ordinary.filter-refs': filter_refs,
          'ordinary.filter-all': filter_all,
+         'ordinary.replacement-tree': replacement_tree,
+         'ordinary.replacement-child': replacement_child,
+         'ordinary.edit-replacement': edit_replacement,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,

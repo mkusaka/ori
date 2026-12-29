@@ -249,7 +249,7 @@ pub(super) fn integrate<H: HashKind>(
     };
     let source = Source {
         objects,
-        trees: stage::Store(objects),
+        trees: stage::Store(objects).materialize(ctx)?,
         driver_root,
         pending: None,
         children: Some(children::Children::new(ctx)),
