@@ -656,7 +656,7 @@ fn group_refs<H: HashKind>(
 
 pub(super) fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
     fn tracked<H: HashKind>(index: &Path, name: &[u8]) -> Result<bool> {
-        let base = crate::stage::Snapshot::<H>::read(index)?;
+        let base = crate::stage::Snapshot::<H>::read_for_lookup(index)?;
         let mut cursor = base.index.cursor();
         for stage in 0..=3 {
             if cursor.get(name, stage)?.is_some_and(|entry| entry.mode == 0o160000) {

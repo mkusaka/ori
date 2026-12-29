@@ -194,6 +194,44 @@ class Measurement(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     symbol_order.check_order(symbols, names, True)
 
+    def test_design_batches(self):
+        import join
+
+        expected = set().union(*join.required().values())
+        paced = {name for name in expected if '-ssh' in name}
+        for algo in ('sha1', 'sha256'):
+            for refs in ('files', 'reftable'):
+                found = {False: set(), True: set()}
+                for batch in ('local', 'net', 'upkeep'):
+                    rows = shards.design(batch, algo, refs)
+                    self.assertLessEqual(len(rows) * len(shards.runners('main')), 256)
+                    self.assertEqual(len(rows), len({r['id'] for r in rows}))
+                    for r in rows:
+                        self.assertEqual((r['algo'], r['refs']), (algo, refs))
+                        names = r['ops'].split() if batch != 'upkeep' else ['gc', 'repack', 'commit-graph']
+                        seen = found[r.get('paced', False)]
+                        for op in names:
+                            key = r['size'] + '/' + op
+                            self.assertNotIn(key, seen)
+                            seen.add(key)
+                self.assertFalse(expected - found[False])
+                self.assertFalse(paced - found[True])
+                self.assertIn('many/many', found[False])
+
+    def test_server_required(self):
+        import join
+
+        pair = dict(a=dict(wall_ns=200, server_ns=10), b=dict(wall_ns=100))
+        row = dict(group='Network', state='ok', pairs=[pair] * 20)
+        def result(name):
+            return join.gate([name], [{name: row}] * 5)[2]
+        self.assertEqual(result('small/clone-local'), 'INCOMPLETE')
+        pair['b'].update(server_ns=0, server_calls=0)
+        self.assertEqual(result('small/clone-local'), 'PASS')
+        self.assertEqual(result('small/clone-ssh'), 'INCOMPLETE')
+        pair['b'].update(server_ns=10, server_calls=1)
+        self.assertEqual(result('small/clone-ssh'), 'PASS')
+
     def test_design_gate(self):
         import join
 

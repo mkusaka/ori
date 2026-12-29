@@ -105,7 +105,7 @@ def required():
             if op not in extra and not op.endswith("-uptodate"):
                 expected[groups[op]].append(f"{shard['size']}/{op}")
     expected["Upkeep"] = [
-        f"{size}/{op}" for size in ("go", "linux") for op in ("gc", "repack", "commit-graph")
+        f"{size}/{op}" for size in ("small", "go", "linux") for op in ("gc", "repack", "commit-graph")
     ]
     return expected
 
@@ -120,6 +120,11 @@ def gate(names, jobs, upkeep=False):
         if not rows or any(
             r["state"] != "ok" or len(r.get("pairs", [])) < 20
             or any(p[s]["wall_ns"] <= 0 for p in r["pairs"] for s in "ab")
+            or (r.get('group') == 'Network' and any(
+                p[s].get('server_ns', -1) <= 0 and not (
+                    name in ('small/clone-local', 'go-200/clone-local') and s == 'b'
+                    and p[s].get('server_calls') == 0 and p[s].get('server_ns') == 0
+                ) for p in r['pairs'] for s in 'ab'))
             or (upkeep and not (r.get("size_ok") and r.get("memory_ok")))
             for r in rows
         ):
@@ -172,13 +177,15 @@ def design(commit):
     for platform in ("ubuntu", "macos"):
         for algo in ("sha1", "sha256"):
             for refs in ("files", "reftable"):
-                controls = ["plain", "untrackedCache", "watcher"]
+                controls = ["plain", "untrackedCache", "watcher", "paced"]
                 if platform == "ubuntu":
                     controls.extend(("plain-cold", "untrackedCache-cold"))
                 for control in controls:
                     key = f"{algo}-{refs}-{control}"
                     for group, names in expected.items():
-                        if not control.startswith("plain"):
+                        if control == 'paced':
+                            names = [n for n in names if '-ssh' in n]
+                        elif not control.startswith("plain"):
                             names = [n for n in names if ("/status-" in n and group == "Looking") or n.endswith("/add-all")]
                         if control.endswith("-cold"):
                             names = [n for n in names if n.endswith(("/head", "/status-clean"))]
@@ -190,9 +197,6 @@ def design(commit):
                         else:
                             both = linux[key, group] & measured
                             shared.append((key, group, len(names), both))
-                        if group == "Network":
-                            missing.extend(("limited rate/delay", "separate server time"))
-                            result = "INCOMPLETE"
                         results[group].add(result)
                         print(f"|{platform} / {key}|{group}|{point}|{ci}|{result}|{', '.join(missing)}|{', '.join(slow)}|")
     print("\nValid measurements on both systems (not necessarily five jobs; cold is Linux-only):")
@@ -252,6 +256,9 @@ def main():
             continue
         point, boot = estimate(rows, panel, panels, rng)
         groups[group].append((name, point, boot, list(metrics(rows))))
+        if all('server_ns' in p[s] for r in rows for p in r['pairs'] for s in 'ab'):
+            values = [stats.median(p[s]['server_ns'] for r in rows for p in r['pairs']) / 1e6 for s in 'ab']
+            print(f'|{name} server (included)|—|—|{values[0]:.3f}|{values[1]:.3f}|—|—|—|—|service wall ms|')
     for group in sorted(groups.keys() | missing.keys()):
         if not groups[group]:
             print(f"|**{group}**|—|—|—|—|—|—|—|—|no valid results|")

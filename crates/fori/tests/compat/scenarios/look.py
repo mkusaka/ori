@@ -635,6 +635,8 @@ def short_history(r):
                  ('--decorate', '--decorate-refs-exclude=tags/outer', '--oneline'),
                  ('--pretty=raw', '--no-abbrev'), ('--format=%S %s', 'main', 'topic')]:
         yield step('log', *args)
+    yield step('rev-parse', ':dir/z', ':binary', ':dir/z')
+    yield step('cat-file', '--batch-check', data=b':binary\n:missing\n:binary\n')
     yield step('log', '-p', '--first-parent')
     yield step('show', 'HEAD', 'HEAD^1')
     yield step('show', 'HEAD^1')

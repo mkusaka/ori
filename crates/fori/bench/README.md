@@ -23,7 +23,42 @@ cache and watcher rows. A panel needs five jobs of at least 20 pairs per
 row, successful preflights and applicable upkeep checks. A lower bound
 below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
 intervals use available valid rows only; a passing panel cannot compensate
-for missing panels. Limited network and server controls are not collected yet.
+for missing panels. A missing server observation invalidates a network row.
+
+### Complete revision
+
+Point all twelve `fori-ci/bench-design-{local,net,upkeep}-{sha1,sha256}-{files,reftable}-1`
+branches at **one** commit. Each combination runs both systems, five jobs per
+shard per system and 20 pairs per job. Preview any one with `GITHUB_REF_NAME=`
+set to its full branch name and `python3 shards.py bench --runners`. Use
+`join.py --design` above for the combined verdict, not a single run's summary.
+Do not mix exploratory samples at this revision with the acceptance run.
+
+|Batch per storage combination|Jobs|Planning minutes per job|Runner minutes|
+|---|---:|---:|---:|
+|local (compact panels and many files)|110|10–25|1,100–2,750|
+|net (full and paced)|80|10–25|800–2,000|
+|upkeep (small, Go, kernel)|30|10–30|300–900|
+
+These are estimates excluding queues, not measured bounds. Stage the batches;
+each allows ten concurrent jobs and 90 minutes per job. Public sources stay
+pinned SHA-1 in the cache. SHA-256 jobs stream the same snapshots through
+fast-export/import and compare paths and modes before checkout. They measure
+re-encoded objects, not the identical compressed bytes. The many-file diagnostic
+changes every path in 100 directories of 100 files (10 by 10 for tiny); checkout
+starts clean and replaces every file. It is separate from the DESIGN means.
+Git's watcher control primes its built-in daemon and restores the watched
+index without replacing the socket. Like the cache control it compares to
+plain fori, not to a separately primed candidate.
+
+Network pairs include upstream service wall time. The summary shows the sum
+of service lifetimes separately; raw pairs also retain invocation counts and
+maximum service RSS. A complete local clone can copy directly without a service.
+The paced panel repeats the SSH loopback operations with 20 ms setup delay per
+connection and a 16 MiB/s cap in the pack direction. This includes relay startup,
+not a model of per-packet latency. Service time includes backpressure and can
+overlap client work; do not subtract it to infer CPU. `profile-transfer-*` also
+compares `pack.threads=1` and `4` on no-checkout SSH clone and the larger fetch.
 
 Unset `FORI_BENCH` for real runs. `fori-ci/bench**` runs five independent
 replicates per OS. Each size and operation panel is scheduled separately,

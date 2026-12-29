@@ -99,6 +99,21 @@ def rooted_history(store, tip, length):
     return commit
 
 
+def convert_snapshot(store, rooted):
+    # Rebuild IDs from the pinned SHA-1 history, not a synthetic size proxy.
+    with sp.Popen([A, '-C', store, 'fast-export', 'refs/heads/main'], stdout=sp.PIPE) as export:
+        sp.run([A, 'fast-import', '--quiet'], stdin=export.stdout, check=True)
+    if export.returncode:
+        raise ValueError('snapshot export failed')
+    listing = ['ls-tree', '-rz', '--format=%(objectmode) %(path)']
+    if git(*listing, 'HEAD') != git('-C', store, *listing, 'refs/heads/main'):
+        raise ValueError('changed snapshot paths or modes')
+    if not rooted:
+        Path('.git/shallow').write_bytes(git('rev-parse', 'HEAD'))
+    git('repack', '-ad')
+    return 'HEAD'
+
+
 def fixture(name, root, cache=None):
     repo = root / name
     repo.mkdir()
@@ -122,7 +137,7 @@ def fixture(name, root, cache=None):
         store = cache / (oid + "-200" if rooted else oid)
         if not store.exists():
             store.mkdir(parents=True)
-            git("-C", store, "init", "-q", "--bare")
+            git("-C", store, "init", "-q", "--bare", "--object-format=sha1", "--ref-format=files")
             git(
                 "-C",
                 store,
@@ -138,13 +153,16 @@ def fixture(name, root, cache=None):
             else:
                 git("-C", store, "update-ref", "refs/heads/main", oid)
                 git("-C", store, "repack", "-ad")
-        # Reuse the exact pack, without alternates or a network remote.
-        for p in (store / "objects/pack").glob("pack-*"):
-            shutil.copyfile(p, Path(".git/objects/pack") / p.name)
-        if rooted:
-            oid = git("-C", store, "rev-parse", "refs/heads/main").strip()
+        if git('rev-parse', '--show-object-format').strip() == b'sha256':
+            oid = convert_snapshot(store, rooted)
         else:
-            shutil.copyfile(store / "shallow", ".git/shallow")
+            # Reuse the exact pack, without alternates or a network remote.
+            for p in (store / "objects/pack").glob("pack-*"):
+                shutil.copyfile(p, Path(".git/objects/pack") / p.name)
+            if rooted:
+                oid = git("-C", store, "rev-parse", "refs/heads/main").strip()
+            else:
+                shutil.copyfile(store / "shallow", ".git/shallow")
         git("reset", "-q", "--hard", oid)
         if rooted:
             if git("rev-list", "--count", "HEAD").strip() != b"200":
@@ -207,6 +225,27 @@ def snapshot(root, ref):
         shutil.copytree(base, ".git", copy_function=copy)
 
     return restore
+
+
+def watcher(root):
+    # Never replace the daemon's live socket or its watched directory.
+    monitor = ('-c', 'core.fsmonitor=true')
+    git(*monitor, 'fsmonitor--daemon', 'start')
+    git(*monitor, 'status', '--porcelain=v2', '-z')
+    git(*monitor, 'fsmonitor--daemon', 'status')
+    if b'FSMN' not in Path('.git/index').read_bytes():
+        raise ValueError('watcher did not prime the index')
+    shutil.copy2('.git/index', root / 'watched')
+
+    def reset(index):
+        def restore():
+            shutil.copy2(index, '.git/index')
+            shutil.rmtree('.git/objects')
+            shutil.copytree(root / 'plain/objects', '.git/objects', copy_function=lambda s, d:
+                            os.link(s, d) if '/objects/pack/' in s else shutil.copy2(s, d))
+        return restore
+
+    return reset(root / 'watched'), reset(root / 'plain/index')
 
 
 def workloads(repo, root, selected):
@@ -363,7 +402,12 @@ def run(row, commands, data, restore, args):
                     return
             if not result.returncode and "/" in row["name"]:
                 try:
-                    edits.append(cases.check_edit(git, row["name"].split("/")[1], cmd))
+                    label = row['name'].split('/')[1]
+                    if row['name'].startswith('many/'):
+                        import many_files
+                        edits.append(many_files.check(label, git))
+                    else:
+                        edits.append(cases.check_edit(git, label, cmd))
                 except (OSError, sp.CalledProcessError, ValueError) as error:
                     row.update(state="invalid", error=f"incorrect edit: {error}")
                     return
@@ -402,9 +446,21 @@ def run(row, commands, data, restore, args):
         for j in (first, 1 - first):
             restore[j]()
             try:
-                pair["ab"[j]] = measure(
-                    args.exe, commands[j], data, row["starts"], row["cold"]
-                )
+                server = os.getenv('FORI_SERVER_LOG') if row.get('group') == 'Network' else None
+                if server:
+                    Path(server).unlink(missing_ok=True)
+                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'])
+                if server:
+                    if Path(server).exists():
+                        calls = [list(map(int, line.split())) for line in Path(server).read_text().splitlines()]
+                        sample.update(server_ns=sum(t for t, _ in calls), server_rss_bytes=max(m for _, m in calls),
+                                      server_calls=len(calls))
+                    elif j == 1 and row['name'].startswith(('small/clone-local/', 'go-200/clone-local/')):
+                        sample.update(server_ns=0, server_rss_bytes=0, server_calls=0)
+                    else:
+                        row.update(state='invalid', error='missing server observation')
+                        return
+                pair['ab'[j]] = sample
             except Failed as e:
                 row.update(
                     state="invalid",
@@ -415,6 +471,12 @@ def run(row, commands, data, restore, args):
     row["ratio"] = median(p["a"]["wall_ns"] / p["b"]["wall_ns"] for p in pairs)
 
 
+def reference(ref):
+    algo = os.getenv('GIT_DEFAULT_HASH', 'sha1')
+    refs = os.getenv('GIT_DEFAULT_REF_FORMAT', 'files')
+    return ref if (algo, refs) == ('sha1', 'files') else f'{algo}-{refs}-{ref}'
+
+
 def main():
     global A
     parser = argparse.ArgumentParser()
@@ -423,9 +485,13 @@ def main():
     parser.add_argument("--pairs", type=int, default=2 if TINY else 20)
     parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
     parser.add_argument("--cold", action="store_true")
+    parser.add_argument('--design', action='store_true')
+    parser.add_argument('--paced', action='store_true')
     parser.add_argument("--ops", nargs="+", choices=LABELS)
-    parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES, "go-200"])
+    parser.add_argument("--sizes", nargs="+", choices=["small", *SOURCES, "go-200", "many"])
     args = parser.parse_args()
+    if args.paced and (not args.design or not args.ops or any('-ssh' not in op for op in args.ops)):
+        parser.error('paced panels require explicit DESIGN loopback operations')
     if args.pairs < (1 if TINY else 20):
         parser.error("need 20 pairs")
     A = args.a.absolute()
@@ -446,7 +512,21 @@ def main():
         root = Path(tmp).resolve()
         args.exe = launcher(root)
         environment(root)
+        if args.design:
+            os.environ.update(FORI_LAUNCHER=str(args.exe), FORI_SERVER_LOG=str(root / 'server'))
+            if args.paced:
+                os.environ.update(FORI_PYTHON=sys.executable, FORI_PACE=str(HERE / 'pace.py'))
         for size in sizes:
+            if size == 'many':
+                import many_files
+                for label, words, reset in many_files.fixture(root, git, snapshot, TINY):
+                    ref = reference('plain')
+                    row = dict(name=f'many/{label}/{ref}', reference=ref, host=host,
+                               group='Many files', cold=False, starts=1, state='ok')
+                    run(row, [[p, *words] for p in (A, B)], Path(os.devnull), (reset, reset), args)
+                    rows.append(row)
+                    output.write_text(json.dumps(rows))
+                continue
             selected = args.ops or LABELS
             if size == "go-200":
                 selected = [label for label in selected if label.startswith("clone-")]
@@ -476,43 +556,45 @@ def main():
                     "add-all",
                 )
                 for ref in (
-                    ["plain", "untrackedCache"]
+                    (['plain', 'untrackedCache', 'watcher'] if args.design else ['plain', 'untrackedCache'])
                     if cacheable and not CONTROL
                     else ["plain"]
                 ):
                     # Populate the optional extension before taking the snapshot.
-                    if ref != "plain":
+                    if ref == 'untrackedCache':
                         git("config", "core.untrackedCache", "true")
                         git("status", "--porcelain=v2", "-z")
-                    restore = save(ref)
-                    if ref == "plain":
-                        plain = restore
+                    commands = [command(p) for p in (A, B)]
+                    if ref == 'watcher':
+                        restores = watcher(root)
+                        commands[0][1:1] = ['-c', 'core.fsmonitor=true']
+                    else:
+                        restore = save(ref)
+                        if ref == 'plain':
+                            plain = restore
+                        restores = (restore, plain)
                     for cold in (
                         [False, True]
-                        if LINUX and args.cold and label in ("head", "status-clean")
+                        if LINUX and args.cold and ref != 'watcher' and label in ("head", "status-clean")
                         else [False]
                     ):
-                        reference = ref
-                        if storage != ("sha1", "files"):
-                            reference = "-".join((*storage, ref))
-                        name = f"{size}/{label}/{reference}" + ("/cold" if cold else "")
+                        key = reference('paced' if args.paced else ref)
+                        name = f"{size}/{label}/{key}" + ("/cold" if cold else "")
                         print(f"measuring {name}", file=sys.stderr, flush=True)
                         row = dict(
                             host=host,
                             name=name,
                             group=group,
-                            reference=reference,
+                            reference=key,
                             cold=cold,
                             starts=1 if TINY or cold else count,
                             state="ok",
                         )
-                        run(
-                            row,
-                            [command(p) for p in (A, B)],
-                            data,
-                            (restore, plain),
-                            args,
-                        )
+                        try:
+                            run(row, commands, data, restores, args)
+                        finally:
+                            if ref == 'watcher':
+                                git('-c', 'core.fsmonitor=true', 'fsmonitor--daemon', 'stop')
                         plain()
                         rows.append(row)
                         output.write_text(json.dumps(rows))

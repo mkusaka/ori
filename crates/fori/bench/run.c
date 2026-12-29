@@ -2,6 +2,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <spawn.h>
+#include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/resource.h>
@@ -19,8 +20,10 @@ static long long ns(void) {
 
 int main(int argc, char **argv) {
     posix_spawn_file_actions_t actions;
+    int server = argc > 2 && !strcmp(argv[1], "--server");
+    if (server) argv++;
     if (argc < 2 || posix_spawn_file_actions_init(&actions) ||
-        posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0)) return 2;
+        (!server && posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0))) return 2;
     pid_t pid;
     struct rusage u;
     int status;
@@ -33,6 +36,13 @@ int main(int argc, char **argv) {
 #ifdef __linux__
     rss *= 1024;
 #endif
+    if (server) {
+        const char *path = getenv("FORI_SERVER_LOG");
+        if (!path) return 2;
+        FILE *log = fopen(path, "a");
+        if (!log || fprintf(log, "%lld %ld\n", elapsed, rss) < 0 || fclose(log)) return 2;
+        return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+    }
     printf("%d %lld %.6f %ld %ld %ld\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
            elapsed, u.ru_utime.tv_sec + u.ru_stime.tv_sec +
            (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, rss, u.ru_minflt, u.ru_majflt);

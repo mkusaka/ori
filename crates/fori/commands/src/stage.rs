@@ -93,12 +93,26 @@ impl<H: HashKind> Snapshot<H> {
     }
 
     pub(super) fn read_for_replacement(path: &Path, allow_empty: bool) -> Result<Self> {
+        Self::load(path, allow_empty, false)
+    }
+
+    /// Name lookups need validation, not worktree timestamps or eager directory ranges.
+    pub(super) fn read_for_lookup(path: &Path) -> Result<Self> {
+        Self::load(path, false, true)
+    }
+
+    fn load(path: &Path, allow_empty: bool, lookup: bool) -> Result<Self> {
         // Coarse racy slots form a superset; refine under the configured stat policy.
         Self::read_with(path, |bytes, before| {
             if allow_empty && bytes.is_empty() {
                 return Ok(Image::empty_file());
             }
-            let image = Image::open_with(bytes, StatData::from(before).mtime, false, |id| read_shared(path, id))?;
+            let shared = |id| read_shared(path, id);
+            let image = if lookup {
+                Image::open_for_diff_with(bytes, shared)?
+            } else {
+                Image::open_with(bytes, StatData::from(before).mtime, false, shared)?
+            };
             if let Some(shared) = image.shared_base() {
                 shared.verify_checksum()?;
                 if shared.checksum().is_null()

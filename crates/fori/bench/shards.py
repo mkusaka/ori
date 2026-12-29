@@ -96,6 +96,26 @@ def format_panels():
     ]
 
 
+def design(batch, algo, refs):
+    if algo not in ('sha1', 'sha256') or refs not in ('files', 'reftable'):
+        raise ValueError('invalid storage')
+    rows = []
+    for row in compact(plan('bench', '')):
+        network = row['id'].startswith(('clone-', 'fetch-', 'network-'))
+        if batch == ('net' if network else 'local'):
+            rows.append(row)
+            if network:
+                paced = [op for op in row['ops'].split() if '-ssh' in op]
+                rows.append(dict(row, id='paced-' + row['id'], ops=' '.join(paced), paced=True))
+    if batch == 'upkeep':
+        rows = [dict(id='upkeep-' + size, size=size, ops='upkeep') for size in ('small', 'go', 'linux')]
+    if batch == 'local':
+        rows.append(dict(id='many', size='many', ops='many'))
+    if not rows or len(rows) * 10 > 256:
+        raise ValueError('invalid DESIGN batch')
+    return [dict(row, algo=algo, refs=refs) for row in rows]
+
+
 def runners(ref):
     linux, mac = "ubuntu-24.04-arm", "macos-26"
     schedules = {linux: [20] * 5, mac: [20] * 5}
@@ -170,6 +190,9 @@ if __name__ == "__main__":
         if selected.strip():
             parser.error("format panels require the fixed small selection")
         rows = format_panels()
+    if args.mode == 'bench' and ref.startswith('fori-ci/bench-design-'):
+        batch, algo, refs, _ = ref.removeprefix('fori-ci/bench-design-').split('-', 3)
+        rows = design(batch, algo, refs)
     if args.mode == "bench" and ref.startswith("fori-ci/bench-apfs-"):
         rows = [row for row in rows if row["size"] == "linux"]
         if not rows:

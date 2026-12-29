@@ -103,15 +103,28 @@ def transport(label, directory, source, service):
             # Checkout must fetch the tip blobs from this disposable server.
             os.environ.pop("GIT_NO_LAZY_FETCH", None)
             config = "-c uploadpack.allowFilter=true -c uploadpack.allowAnySHA1InWant=true "
+        wrapper = ''
+        if 'FORI_SERVER_LOG' in os.environ:
+            wrapper = '"$FORI_LAUNCHER" --server '
+            if 'FORI_PACE' in os.environ:
+                wrapper = '"$FORI_PYTHON" "$FORI_PACE" ' + wrapper
         script.write_text(
             '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
             '[ "$1" = loopback ] || exit 2\n'
-            f'exec "$FORI_SERVER" {config}{service} "$FORI_SOURCE"\n'
+            f'exec {wrapper}"$FORI_SERVER" {config}{service} "$FORI_SOURCE"\n'
         )
         script.chmod(0o700)
         os.environ.update(
             GIT_SSH=str(script), GIT_SSH_VARIANT="ssh", FORI_SOURCE=str(source)
         )
+    elif 'FORI_SERVER_LOG' in os.environ:
+        # Keep local cloning local: --upload-pack would force a service even
+        # for clients that can copy a complete source without starting one.
+        helper = directory / ('git-' + service)
+        helper.write_text('#!/bin/sh\nunset GIT_EXEC_PATH\n'
+                          f'exec "$FORI_LAUNCHER" --server "$FORI_SERVER" {service} "$@"\n')
+        helper.chmod(0o700)
+        os.environ.update(GIT_EXEC_PATH=str(directory), PATH=str(directory) + os.pathsep + os.environ['PATH'])
     return url
 
 
@@ -193,6 +206,7 @@ def verify_push(binary, name):
 
 def network(git, label, directory, argv):
     source = Path.cwd()
+    os.environ['FORI_SOURCE'] = str(source)
     url = transport(label, directory, source, "upload-pack")
     os.chdir(directory)
     if label.startswith("clone-"):
@@ -269,6 +283,8 @@ def check_clone(git, label):
         or clone("status", "--porcelain")
     ):
         raise ValueError("incorrect clone checkout")
+    if label not in LIMITED_CLONES:
+        return tip
     if label == "clone-ssh-depth":
         boundary = Path("checkout/.git/shallow").read_bytes()
         if clone("rev-list", "HEAD") != tip or boundary != tip:
@@ -309,8 +325,13 @@ def check_parallel(git, label, directory):
 
 
 def check_edit(git, label, cmd):
-    if label in LIMITED_CLONES:
+    if label.startswith('clone-'):
         return check_clone(git, label)
+    if label.startswith('fetch-'):
+        tip = git('rev-parse', 'refs/remotes/origin/main')
+        if tip != git('-C', os.environ['FORI_SOURCE'], 'rev-parse', 'HEAD'):
+            raise ValueError('wrong fetched tip')
+        return tip
     if label in ("add-20", "commit-20"):
         return check_parallel(git, label, cmd[1])
     if label == "reset":

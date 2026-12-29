@@ -416,7 +416,7 @@ pub(super) fn index_path<H: HashKind>(
     };
     let path = revision_path(ctx, path)?;
     if cache.is_none() {
-        *cache = Some(crate::stage::Snapshot::read(&ctx.repo.layout.index_file)?);
+        *cache = Some(crate::stage::Snapshot::read_for_lookup(&ctx.repo.layout.index_file)?);
     }
     let image = cache.as_ref().ok_or_else(missing)?;
     let mut cursor = image.index.cursor();

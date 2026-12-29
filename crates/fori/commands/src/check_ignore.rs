@@ -111,7 +111,11 @@ pub(super) fn relative(root: Option<&Path>, prefix: &[u8], path: &[u8]) -> Resul
 
 fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Result<ExitStatus> {
     let root = ctx.repo.layout.worktree.as_deref();
-    let image = if o.no_index { Image::<H>::empty() } else { Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index };
+    let image = if o.no_index {
+        Image::<H>::empty()
+    } else {
+        Snapshot::<H>::read_for_lookup(&ctx.repo.layout.index_file)?.index
+    };
     let mut cursor = image.cursor();
     let store = ctx.objects::<H>()?;
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &image, |id, data| store.read(id, data).map(|_| ()))?;

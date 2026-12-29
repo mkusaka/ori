@@ -68,7 +68,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', type=Path, required=True)
     parser.add_argument('--fori', type=Path, required=True)
-    parser.add_argument('--size', choices=('go', 'linux'), required=True)
+    parser.add_argument('--size', choices=('small', 'go', 'linux'), required=True)
     parser.add_argument('--pairs', type=int, default=20)
     parser.add_argument('--rss-limit', type=int, required=True)
     args = parser.parse_args()
@@ -86,7 +86,7 @@ def main():
         for cmd in [('gc', '--no-detach', '-q'), ('repack', '-adqn'),
                     ('commit-graph', 'write', '--reachable', '--changed-paths')]:
             row = dict(name=f'{args.size}/{cmd[0]}', host=bench.machine(), group='Upkeep',
-                       starts=1, reference='files', cold=False, state='ok', rss_limit=args.rss_limit)
+                       starts=1, reference=bench.reference('plain'), cold=False, state='ok', rss_limit=args.rss_limit)
             commands = [[tool, *cmd] for tool in tools]
             bench.run(row, commands, empty, (reset, reset), args)
             results.append(row)

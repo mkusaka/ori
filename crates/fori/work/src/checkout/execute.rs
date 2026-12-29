@@ -27,6 +27,15 @@ pub struct Worktree {
 
 type WriteSet<'a, H> = [(RepoPath<'a>, Item<H>)];
 
+#[test]
+fn collision_keys_share_lowercase_paths() -> Result<()> {
+    let tree = Worktree::open(Path::new("."), &Config::default())?;
+    let key = tree.collision_key(RepoPath::new(b"dir/file")?);
+    assert!(matches!(key, std::borrow::Cow::Borrowed(_)));
+    assert_eq!(key, tree.collision_key(RepoPath::new(b"Dir/FILE")?));
+    Ok(())
+}
+
 fn inspect(
     fd: OwnedFd,
     name: &mut Vec<u8>,
@@ -647,6 +656,15 @@ impl Worktree {
         Ok(failure)
     }
 
+    fn collision_key<'a>(&self, name: RepoPath<'a>) -> std::borrow::Cow<'a, [u8]> {
+        let bytes = name.as_bytes();
+        if bytes.is_ascii() && !bytes.iter().any(u8::is_ascii_uppercase) {
+            std::borrow::Cow::Borrowed(bytes)
+        } else {
+            std::borrow::Cow::Owned(self.fold(name))
+        }
+    }
+
     fn fold(&self, name: RepoPath<'_>) -> Vec<u8> {
         let mut scratch = String::new();
         self.precompose.name(name.as_bytes(), &mut scratch).to_ascii_lowercase()
@@ -819,8 +837,8 @@ impl Worktree {
         }
         let mut begin = 0;
         for (i, (name, item)) in plan.files.iter().enumerate() {
-            let key = self.ignore_case.then(|| self.fold(*name));
-            let directory = key.as_ref().is_some_and(|k| directories.contains(k));
+            let key = self.ignore_case.then(|| self.collision_key(*name));
+            let directory = key.as_ref().is_some_and(|k| directories.contains(k.as_ref()));
             let prior = key.and_then(|k| folded.insert(k, i));
             if begin < i && (i - begin == page_size || prior.is_some() || directory) {
                 let files = plan.files.get(begin..i).ok_or_else(|| Error::invalid("checkout batch"))?;
