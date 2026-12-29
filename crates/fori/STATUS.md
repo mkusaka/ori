@@ -90,7 +90,7 @@ Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux ar
 
 | Problem | State |
 |---|---|
-| `https://` is refused | Waits for a decision, see [PLAN.md](PLAN.md) |
+| `https://` is refused | The way is decided, see [PLAN.md](PLAN.md#decided-on-the-way); being built |
 | `add` with a sparse index was three times slower than Git at `e3983507` | Changed in `93426d43`, not measured again yet |
 | Beside a `repack` of another Git, `stash push` once stopped with "object is missing" although the object was there; nothing was lost | Repaired in `170b208b`: a reader looks once more |
 | `reflog show --all` and other options are refused | [COMMANDS.md](COMMANDS.md) |

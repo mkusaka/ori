@@ -13,7 +13,7 @@ Where things stand is in [STATUS.md](STATUS.md). The goal is fixed in [DESIGN.md
 
 5. **Revision 2 of the design.** One review of the structure is done. Every change on disk goes through a few typed places; duplicated work becomes one piece; `commands`, about four fifths of the time to build, is prepared to be cut into several crates.
 6. **All conditions at one commit,** on macOS and Linux, four kinds, speed with 95 % intervals.
-7. **HTTPS** by the way that is chosen below.
+7. **HTTPS** through the separate helper program, see [Decided on the way](#decided-on-the-way).
 8. **Before a release:** notices of all licences (among them PCRE2, the Unicode tables and glibc, which Linux programs contain), installation, a warning about what is not supported.
 
 ## Later
@@ -23,14 +23,13 @@ Where things stand is in [STATUS.md](STATUS.md). The goal is fixed in [DESIGN.md
 
 ## Open decisions
 
-| Question | Choices | Needed for |
-|---|---|---|
-| Cryptography for `https://` | A: a separate program without code from Git, under its own licence, with `rustls` and `ring` (proposed). B: libcurl, as upstream. C: later, only ssh and `http://` for now | `https://` |
+None.
 
 ## Decided on the way
 
 | Decision | Reason |
 |---|---|
+| `https://` is done by a separate program without code from Git, under its own licence, with `rustls` and `ring` | The usual providers of cryptography for `rustls` have licences that do not go with GPL-2.0-only. Chosen by the owner over libcurl and over leaving HTTPS out |
 | fori never adds a `.keep` to a pack that others can see already | Another program may have decided on that pack before |
 | An entry of a reflog is removed only if its place and bytes are the same under the lock | Entries can be added meanwhile |
 | A command made of others asks all of them whether they can do it before the first change | No half-done work before a refusal |
