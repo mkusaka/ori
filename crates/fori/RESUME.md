@@ -1,6 +1,6 @@
 # Resume fori on a fresh clone
 
-Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use a disposable repository for concurrent work.
+Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use disposable repositories: [an incomplete `fetch --depth`](STATUS.md#open-safety-problems) remains unsafe.
 
 ## Build and smoke test
 
@@ -31,22 +31,16 @@ Check each [hash and reference combination](tests/compat/run.py). See [BUILD.md]
 
 ## CI backlog
 
-Names below omit `fori-ci/`. Treat them as used even if the branch was deleted. These are lookup keys, not passing results. Check the head commit before comparing jobs. Do not repeat an older request if an integrated run already covers it.
+Start with [finished jobs and their commits](STATUS.md#finished-ci-evidence). Check each job, not just the overall run. Match the commit, system, repository format, seed and test selection before comparing results.
 
-| Check | Used or replaced names | Inspect next |
-|---|---|---|
-| [Integration](../../.github/workflows/fori-branches.yml) | `check-integrated-1` and `check-integrated-2` cancelled | `check-integrated-3` for overlap, helper and compatibility checks |
-| [Writer sites](../../.github/workflows/fori-mixed.yml) | `mixed-effects-1` through `mixed-effects-4`; the last was cancelled | `mixed-effects-5` for nonempty baselines and recovery |
-| [Concurrent writers and kills](../../.github/workflows/fori-mixed.yml) | `mixed-10` has the stash failure | `mixed-11` for receipts and object connectivity |
-| [Random series](tests/compat/mixed_jobs.py) | `mixed-series-1` | `mixed-series-2` for state differences and refusals |
-| [Upkeep](../../.github/workflows/fori-upkeep.yml) | `upkeep-6` failed the random check; `upkeep-7` cancelled | `upkeep-8` for retention and paired samples |
-| [Upstream tests](../../.github/workflows/fori-official.yml) | `official-daily-1` | `official-integrated-1` for comparable parts and native counts |
-| [Search](../../.github/workflows/fori-search.yml), [watcher](../../.github/workflows/fori-watch.yml) and [benchmarks](../../.github/workflows/fori-bench.yml) | Check existing runs before requesting more | `search-integrated-1`, `watch-6`, `bench-integrated-1` |
+- [Mixed writers](../../.github/workflows/fori-mixed.yml): compare the Linux SHA-256/reftable result from `bafc5c0a` (run `52519403205`) with a macOS repeat of seed 2002. Check receipts, object connectivity and the forced stash overlap.
+- [Writer injection](tests/compat/writers.py): use `a0bbd82d` (run `52507757289`) for the failing migration and pull sites. Repeat with `baacacf7` or later and require each injected failure to be observed.
+- [Integration](../../.github/workflows/fori-branches.yml) and [upstream tests](../../.github/workflows/fori-official.yml): check the [repaired cases](STATUS.md#safety-repairs) together and compare native calls on matching parts. Keep random series and performance results separate from safety checks.
 
 Inspect the matching [workflows](../../.github/workflows) and run history before choosing a fresh trigger. The default mixed push does not include writer-site injection or random series. Those use `mixed-effects-` and `mixed-series-` respectively.
 
 ```bash
-gh run list --branch fori-ci/mixed-11 --json databaseId,headSha,status,conclusion
+gh run list --limit 50 --json databaseId,headBranch,headSha,status,conclusion
 # Set RUN and JOB from the matching run and job list.
 gh run view "$RUN" --json headSha,jobs
 gh api --allow-escape-sequences "repos/{owner}/{repo}/actions/jobs/$JOB/logs"

@@ -339,6 +339,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             _ if arg.starts_with(b"--max-count-oldest=") => {
                 graph.oldest = Some(revision::number(arg.strip_prefix(b"--max-count-oldest=").unwrap_or_default())?)
             }
+            _ if arg == b"--grep-reflog" || arg.starts_with(b"--grep-reflog=") => {
+                return Err(Error::invalid("the option '--grep-reflog' requires '--walk-reflogs'"));
+            }
             _ if grep.option(arg) => (),
             b"--source" | b"--no-source" => source_header = arg == b"--source",
             b"--bisect" if !show => match ctx.repo.layout.format {

@@ -4,10 +4,10 @@
 
 ## Now
 
-1. **Find the cause of the [missing stash object](STATUS.md#open-missing-stash-object).** Reproduce the loss in a disposable repository. Trace publication and retirement against the receipt. Add a deterministic regression before accepting a repair.
-2. **Check every writer.** Explain the empty `send-pack` baseline. Repeat migration rollback, overlap, concurrent writers, interruption and random series on the same commit. Require the controls to fire. Extend interruption, disk-full and I/O error tests to each write site.
+1. **Close the [open safety gap](STATUS.md#open-safety-problems).** Reject a missing blob during `fetch --depth` before publishing a reference or shallow boundary. Test both complete and incomplete shallow transfers. Confirm the `pack-refs` repair (`32d7fe7b`) in concurrent runs on Linux.
+2. **Check every writer.** Repeat migration close errors and the missed `pull` interruption after `baacacf7`. Verify rollback, overlap, concurrent writers and random series on one commit. Require the controls to fire. Keep the [stash and late freshening regressions](STATUS.md#safety-repairs) in the matrix.
 3. **Close compatibility gaps.** Compare stored state, exit status and machine output before wording. Start with recovery after failed operations, sparse worktrees and transfers. Rank refusals by actual client calls. Explain each upstream case not passed by fori alone.
-4. **Measure the slow paths.** Check single picks and reverts, sparse adds, checkout, clone, short history and startup. Separate walk, copy, indexing and sync costs in upkeep. Do not trade publication safety for speed.
+4. **Measure the slow paths.** Count allocations, reads and file lookups during sparse operations separately from timing. Check single picks and reverts, checkout, clone, short history and startup. Separate walk, copy, indexing and sync costs in upkeep. Do not trade publication safety for speed.
 
 ## Then
 

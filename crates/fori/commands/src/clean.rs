@@ -117,13 +117,13 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let root = ctx.root()?.to_owned();
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("clean sparse index"));
-    }
+    // Sparse directories must go through the scan: tracked::sparse checks
+    // that every collapsed subtree is absent before treating files as untracked.
     // An unreadable untracked directory cannot be enumerated. For a single
     // explicit root with ignores disabled, rmdir can still prove emptiness
     // atomically. Never infer that descendants are safe to remove.
     if opts.all
+        && base.index.extension(b"sdir").is_none()
         && !opts.interactive
         && opts.excludes.is_none()
         && opts.patterns.is_none()
@@ -249,6 +249,18 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let mut reports: Vec<_> =
         plan.iter().map(|(path, _)| (*path, false)).chain(dirs.iter().map(|d| (d.name.as_slice(), true))).collect();
     reports.sort_unstable();
+    // A collapsed directory could have appeared during enumeration. Its
+    // children are not explicit index entries, so never unlink from that plan.
+    if !reports.is_empty() && base.index.has_sparse_directories() {
+        let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+        for slot in base.index.slots() {
+            if let Some(dir) = base.index.path(slot)?.strip_suffix(b"/")
+                && cleaner.stat_cached(dir)?.is_some()
+            {
+                return Err(Error::unsupported("materialized sparse directory"));
+            }
+        }
+    }
     if !base.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed during clean"));
     }

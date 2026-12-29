@@ -720,6 +720,9 @@ def reflog_display(r):
     for timestamp in (1700000200, 1700000100):
         r.env['GIT_COMMITTER_DATE'] = f'{timestamp} +0000'
         r.setup('commit', '--allow-empty', '-qm', str(timestamp))
+    yield step('log', '-g', '--grep-reflog=commit: 1700000200', '--grep-reflog=checkout:', '--format=%gd:%s')
+    yield step('log', '-g', '--grep-reflog=commit:', '--author=absent-author', '--format=%s')
+    yield step('log', '--grep-reflog=commit:')
     yield step('log', '-g', '--format=%gd:%gs', '--date=raw', 'HEAD@{99}')
     yield step('log', '-g', '--format=%gd:%gs', '--date=raw', 'HEAD@{2023-11-14 23:13:30 +0100}')
 

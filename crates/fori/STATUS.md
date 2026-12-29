@@ -1,62 +1,53 @@
 # Status
 
-**Do not run fori and another Git at the same time in a repository that matters.** Use disposable copies. The [completion criteria](DESIGN.md#goal-fixed) remain open.
+## Open safety problems
 
-## Open: missing stash object
+**Use disposable repositories. Do not run fori alongside another writer on important data.** One problem remains open:
 
-In [run 52476891664, concurrent writers](https://github.com/mkusaka/ori/actions/runs/52476891664/job/162356350591) at `26e4776f`, a stash succeeded on macOS with SHA-256 and reftable (seed `2002`). Its receipt names commit `6e11c80a`. Afterwards Git could not resolve its second parent's tree. `fsck` found a broken link from the stash to missing commit `7753aaea`. The cause is unknown. Investigation is under way. The repairs below do not establish that this loss is fixed.
+- `fetch --depth` can accept a missing blob. A shallow boundary limits parent traversal; it does not excuse missing contents of a fetched tree. The ordinary partial-clone fix below does not close this case.
 
-## Open: found by review, repairs under way
+The [completion criteria](DESIGN.md#goal-fixed) still require one commit to meet the compatibility, safety and speed targets on both systems, with both hashes and reference backends.
 
-Each was reproduced on small repositories with `5c658df2` on macOS.
+## Safety repairs
 
-- `gc` and `repack --cruft` can still remove a loose copy that another program freshens between the last check and the deletion. The object is unreferenced, and the next `gc` of either program may expire it. Avoid `gc` and `repack` of fori in a repository that matters.
-- An ordinary fetch into a partial clone can advance a reference although a new blob is missing and was never promised.
-- With reftable, `switch` does not see a cherry-pick or revert in progress when its message file is gone, and can discard a staged resolution. `checkout` during a merge with an autostash leaves the autostash behind.
-- If removing the journal of a rebase fails half way, `rebase --abort` cannot be repeated.
+These are the checks for each repair, not a claim that every configuration passed CI.
 
-## Implemented through `d4c7e6a2`
-
-- fori reads and writes Git repositories with SHA-1 or SHA-256 and files or reftable references. Command support is partial. Check the [command inventory](COMMANDS.md) and [refusals](REFUSALS.md) before trying an operation.
-- HTTPS clone, fetch, ls-remote and push use [both helpers](BUILD.md#http-and-tls-siblings) (`8e59e72d`). Direct `git://` connections and configured proxies are supported (`196bd2e3`). These are client transports, not servers.
-- Reference listings support mapped identities, tracking information, trailer formatting, alignment, quoting and ancestry counts (`3d79cff7`, `d4c7e6a2`). Older suite counts below do not measure these changes.
-
-## Repairs checked locally on macOS arm64
-
-These focused checks covered the individual changes, not the integrated Linux build.
-
-| Change | Regression and observed result |
+| Fixed in | What changed and how to check it |
 |---|---|
-| `d4e3fad5` | `rebase --abort` used to overwrite an untracked file. `sequence.rebase-abort-untracked` now stops and preserves both the file and the rebase journal. |
-| `09afa809` | In `cruft-peer`, stale `gc` planning could overwrite newer object ages published by another writer. The fresh unreferenced object now survives. Publication stops if the existing age table differs. |
-| `09afa809` | In `cruft-fresh`, `gc` could delete a loose copy freshened after planning. It now rechecks the loose file and its coverage in the cruft pack. The fresh unreferenced object survives. |
-| `c20f6a4d` | Migration rollback continues after an undo fails. Injected operation errors exercised cleanup and diagnostics for retained files. This change came after the Linux interruption test. |
+| `eb1851f7` | Duplicate cleanup retains loose copies of unpublished objects. [The original stash failure](https://github.com/mkusaka/ori/actions/runs/52476891664/job/162356350591) at `26e4776f` involved a missing second parent. The [pending-stash overlap](tests/compat/overlap.py) pauses publication and checks `refs/stash^2` after competing upkeep. |
+| `eb1851f7` | A loose copy freshened after the cruft age was recorded survives cleanup. `cruft-late-new` and `cruft-late-reused` check its timestamp and read the blob after another `gc`. `9ac2af0d` also renews or refuses objects that cannot be freshened. |
+| `ae3707f3` | Ordinary fetch requires evidence that a partial clone was promised a missing object. [Paired fetch cases](tests/compat/scenarios/transfer.py) check that only the promised blob permits the reference update, then run `fsck` without lazy fetching. |
+| `aa4c05da` | [Switch checks](tests/compat/scenarios/switch.py) cover cherry-pick and revert references without a message file, including reftable. Both ordinary and forced switch must preserve the staged resolution. Checkout also checks for a merge autostash; `cc35c562` covers its handoff. |
+| `f5ee6256` | Journal retirement moves the directory as a unit before deleting entries. [Retirement tests](commands/src/effects/sequence/cleanup.rs) check intact state on a failed move, foreign locks and interruption after each deletion. A partially deleted journal cannot be mistaken for an active rebase. |
+| `32d7fe7b` | A delayed `pack-refs` removes a loose reference only while the packed file it wrote is still installed and no other packer is at work. Before, it could revive a reference that another writer had changed. [Stopped packers](refs/tests/stopped.py) check changed, deleted, recreated and symbolic references with both programs in both roles. Concurrent runs on Linux have not confirmed this yet. |
+| `c66248ec` | A hard reset leaves unchanged files alone, a failed write in `merge-file` leaves its input intact, and a worktree registration disappears in one step. [Injected write errors](tests/compat/io_errors.py) check each case. |
+| `9ac2af0d` | Appending a reflog entry terminates a torn line first. [The interrupted-log check](refs/tests/stopped.py) verifies the fragment and the new tip after expiry and `gc`. |
 
-## Earlier CI measurements
+On macOS arm64, focused checks on the tree based on `4c12982f` passed all three overlap pairs, the journal retirement test and the torn-log check. Across both hashes and both reference backends, `fetch.promised-blob`, `fetch.unpromised-blob`, `switch.operation-refs` and `checkout.autostash` matched state and exit status with clean `fsck`. The last three differed in human-readable messages.
 
-### Reference migration
+## Implemented through `4c12982f`
 
-At `8836d71a`, [run 52499426751](https://github.com/mkusaka/ori/actions/runs/52499426751/job/162417749219) recovered **170 of 170** migration kill sites on Linux arm64. For each of SHA-1 and SHA-256, files recovered 41/41 and reftable 44/44. The job still failed. The `send-pack` baseline recorded no write sites, so it could not test interruptions there.
+- SHA-1 and SHA-256 repositories with files or reftable references. See [command coverage](COMMANDS.md) and [refusals](REFUSALS.md); support is partial.
+- Sparse merge, stash, restore and reset (`4eb08952`), then switch, fast-forward and replay across matching collapsed directory boundaries (`84ae3931`). Interactive patches and scoped stashes also advanced (`19e31ca5`).
+- Incremental multi-pack indexes, layered bitmaps and split cruft packs (`45f83bc7`, `bca8faab`); history walks with line ranges and rewritten parents (`61357a25`).
+- HTTP/2 and pack URI downloads (`fe8f2569`), upstream tracking on push and remote branch selection (`4c12982f`). HTTPS needs [both helpers](BUILD.md#http-and-tls-siblings).
 
-### Upstream suite
+## Finished CI evidence
 
-At `170b208b`, [run 52476726442](https://github.com/mkusaka/ori/actions/runs/52476726442) produced these Linux SHA-1/files case counts. The last row includes the final part.
+A row describes the named jobs only. A successful job does not certify the rest of its run or later commits.
 
-| Parts | Passed | Failed | Of those passed, by fori alone |
-|---|---:|---:|---:|
-| First 15 of 16 | 30,938 | 1,185 | 20,448 |
-| [Part 16](https://github.com/mkusaka/ori/actions/runs/52476726442/job/162358945264) only | 1,230 | 89 | 915 |
-| All 16 | 32,168 | 1,274 | 21,363 |
+| Commit and run | Observation |
+|---|---|
+| `bafc5c0a`, [52519403205](https://github.com/mkusaka/ori/actions/runs/52519403205/job/162485159947) | Concurrent Linux arm64 SHA-256/reftable passed seeds 2002 and 2001 (230 and 203 epochs). This is not the original macOS environment. |
+| `a0bbd82d`, [52507757289](https://github.com/mkusaka/ori/actions/runs/52507757289/job/162447772427) | `send-pack` recovered both recorded sites. The job failed on migration close errors. [Another job](https://github.com/mkusaka/ori/actions/runs/52507757289/job/162447772358) missed a `pull` interruption. Recheck after the directory-close and interposition changes in `baacacf7`. |
+| `3e255b9f`, [52505310082](https://github.com/mkusaka/ori/actions/runs/52505310082/job/162437304859) | Linux arm64 random upkeep passed seeds 150–199, including SHA-256/files seed 159 with both `gc` modes, both repacks and both prune cutoffs. |
+| `cbaae498`, [52509513291](https://github.com/mkusaka/ori/actions/runs/52509513291) | Random grep and blame, the middle fixture and both startup jobs passed. |
+| `93426d43`, [52474289706](https://github.com/mkusaka/ori/actions/runs/52474289706) | The `sparse-linux` timing artifact gives Git/fori median time ratios of 3.63 for status, 1.47 for add and 1.21 for commit. These are not allocation counts or group confidence bounds. |
 
-Passed includes assisted cases. [Passed by fori alone](tests/official/README.md) requires a baseline pass, a passing comparison and at least one client call. Every client call must be fori's. Server-only and no-call cases earn no such credit.
+### Earlier upstream suite
 
-### Upkeep speed
+At `170b208b`, [run 52476726442](https://github.com/mkusaka/ori/actions/runs/52476726442) reported 32,168 passes and 1,274 failures across 16 Linux SHA-1/files parts. Only 21,363 passed [by fori alone](tests/official/README.md): a passing baseline and comparison, at least one client call, all client calls native. Do not count assisted, server-only or no-call cases as native.
 
-At `1cf4ba5f`, [run 52475342010](https://github.com/mkusaka/ori/actions/runs/52475342010) measured `gc` and `repack` at **1.14–1.38 times Git's speed** on Linux arm64. Each range spans five job medians per fixture. Each median uses 20 paired wall-time ratios (Git time divided by fori time).
+### Earlier upkeep timings
 
-| Fixture | `gc` | `repack` |
-|---|---:|---:|
-| Linux | 1.289–1.320 | 1.274–1.294 |
-| Go | 1.205–1.382 | 1.140–1.313 |
-
-These are not group confidence bounds. A [separate random check](https://github.com/mkusaka/ori/actions/runs/52475342010/job/162336614445) failed on SHA-256/files. Seed `159` showed extra objects, not missing ones. Recheck the revised `AUTO_MERGE` expectation (`feb984db`) before drawing conclusions about retention.
+At `1cf4ba5f`, [run 52475342010](https://github.com/mkusaka/ori/actions/runs/52475342010) measured Linux arm64 Git/fori ratios over five job medians of 20 pairs each. On the Linux fixture `gc` ranged from 1.289 to 1.320 and `repack` from 1.274 to 1.294. On Go the ranges were 1.205–1.382 and 1.140–1.313. The random retention check failed in that run; see the later seed 159 result above.

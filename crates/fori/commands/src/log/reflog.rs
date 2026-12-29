@@ -73,7 +73,8 @@ pub(crate) fn show<H: HashKind>(
         None
     };
     let mut arg = None;
-    let mut grep = Vec::new();
+    let mut grep = super::search::Query::default();
+    let mut messages = super::search::Query::default();
     let mut all = false;
     let mut branches = Vec::new();
     let mut limit = usize::MAX;
@@ -91,7 +92,14 @@ pub(crate) fn show<H: HashKind>(
     while let Some(value) = args.next() {
         match value {
             b"--no-color" => (),
-            _ if let Some(pattern) = value.strip_prefix(b"--grep=") => grep.push(pattern),
+            _ if grep.option(value) => (),
+            _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
+                messages.terms.push((super::search::Field::Message, pattern));
+            }
+            b"--grep-reflog" => {
+                let pattern = args.next().ok_or_else(|| Error::invalid("missing reflog pattern"))?;
+                messages.terms.push((super::search::Field::Message, pattern));
+            }
             b"--oneline" | b"--pretty=oneline" | b"--format=oneline" => {
                 multiline = None;
                 template = None;
@@ -146,13 +154,20 @@ pub(crate) fn show<H: HashKind>(
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
-    let filter = super::MessageFilter::messages(ctx, &grep)?;
+    // Reflog patterns form a separate header group, not commit message terms.
+    messages.syntax = grep.syntax;
+    messages.fold = grep.fold;
+    let reflog_filter = messages.compile(ctx, false)?;
+    let filter = grep.compile(ctx, false)?;
+    let mut identity = Vec::new();
     let fields = compile(template, date)?;
     let mut standard = pretty::Format { abbrev: abbreviate, date: date.to_vec(), ..Default::default() };
     if let Some(style) = multiline {
         standard.style = style.to_vec();
     }
-    if multiline.is_some() && ctx.repo.config.boolean("log.mailmap", true)? {
+    if (multiline.is_some() || filter.as_ref().is_some_and(super::MessageFilter::identities))
+        && ctx.repo.config.boolean("log.mailmap", true)?
+    {
         standard.use_map = true;
         standard.map.load(ctx)?;
     }
@@ -287,8 +302,13 @@ pub(crate) fn show<H: HashKind>(
         let encoding = original.encoding();
         let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
         let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
+        if let Some(filter) = &reflog_filter
+            && !filter.matches_message(record.message)?
+        {
+            continue;
+        }
         if let Some(filter) = &filter
-            && !filter.matches_message(commit.message())?
+            && !filter.matches(bytes, commit.message(), &standard, &mut identity)?
         {
             continue;
         }

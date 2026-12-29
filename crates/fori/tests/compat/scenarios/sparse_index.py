@@ -141,6 +141,33 @@ def sparse_forward(version, cone, dirty, collapsed=False):
     return scenario
 
 
+def clean_collapsed(r):
+    for path in ('in/tracked', 'out/tracked'):
+        r.write(path, b'keep\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    r.write('in/untracked', b'remove\n')
+    r.write('extra/nested/file', b'remove\n')
+    yield step('clean', '-fd')
+    yield step('ls-files', '--sparse', '-t')
+    assert not (r.root / 'extra').exists() and not (r.root / 'out').exists()
+    assert (r.root / 'in/tracked').read_bytes() == b'keep\n'
+
+
+def clone_sparse(r):
+    for path in ('root', 'outside/file'):
+        r.write(path, b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    yield step('clone', '-q', '--sparse', '--template=', '--no-local', '--ref-format='+refs, '.', '../client')
+    yield step('-C', '../client', 'ls-files', '-t')
+    assert (r.base / 'client/root').is_file() and not (r.base / 'client/outside').exists()
+    yield step('-C', '../client', 'sparse-checkout', 'reapply', '--no-cone')
+    yield step('-C', '../client', 'sparse-checkout', 'list')
+
+
 def switch_directories(r):
     for path in ('in/a', 'out/a', 'other/a'):
         r.write(path, b'base\n')
@@ -974,6 +1001,25 @@ def merge_outside(r):
     assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
 
 
+def merge_populated_child(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', f'--object-format={r.algo}', f'--ref-format={refs}', 'child')
+    r.write('child/keep', b'child\n')
+    r.setup('-C', 'child', 'add', 'keep')
+    r.setup('-C', 'child', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './child')
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--no-cone', '/*', '!/*/', 'outside')
+    assert not (r.root / 'inside/file').exists()
+    yield step('merge', 'topic')
+    yield step('grep', '-e', 'topic', '--', 'inside/file')
+    assert b'<<<<<<< HEAD' in (r.root / 'inside/file').read_bytes()
+    assert (r.root / 'child/keep').read_bytes() == b'child\n'
+    yield step('merge', '--abort')
+    assert (r.root / 'inside/file').read_bytes() == b'main\n'
+    yield step('ls-files', '-t')
+
+
 def merge_inside(r):
     merge_branches(r)
     r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
@@ -1088,6 +1134,8 @@ def reapply_staged(r):
 
 
 cases['sparse.checkout-staged'] = checkout_staged
+cases['sparse.clean-collapsed'] = clean_collapsed
+cases['sparse.clone'] = clone_sparse
 cases['sparse.switch-directories'] = switch_directories
 cases['sparse.overlay-selected'] = overlay_selected
 cases['sparse.forward-collapsed'] = sparse_forward(2, True, False, True)
@@ -1106,6 +1154,7 @@ cases['sparse.reset-directory'] = reset_directory
 cases['sparse.merge-clean-collapsed'] = merge_clean_collapsed
 cases['sparse.merge-ours'] = merge_ours
 cases['sparse.merge-outside'] = merge_outside
+cases['sparse.merge-populated-child'] = merge_populated_child
 cases['sparse.restore-source'] = restore_source
 cases['sparse.stash-create'] = stash_create(False)
 cases['sparse.stash-create-index'] = stash_create(True)

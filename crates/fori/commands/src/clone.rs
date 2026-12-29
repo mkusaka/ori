@@ -42,6 +42,7 @@ struct Options<'a> {
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
     no_checkout: bool,
+    sparse: bool,
     no_tags: bool,
     local: Option<bool>,
     verbose: bool,
@@ -231,6 +232,8 @@ fn prepare<'a>(
             b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
             b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
             b"-n" | b"--no-checkout" => opts.no_checkout = true,
+            b"--sparse" => opts.sparse = true,
+            b"--no-sparse" => opts.sparse = false,
             b"--single-branch" => single = Some(true),
             b"--no-single-branch" => single = Some(false),
             b"--no-tags" => opts.no_tags = true,
@@ -294,6 +297,16 @@ fn prepare<'a>(
     }
     if opts.init.bare && opts.init.separate.is_some() {
         return Err(Error::invalid("options '--bare' and '--separate-git-dir' cannot be used together"));
+    }
+    if opts.sparse
+        && (opts.init.bare
+            || opts.no_checkout
+            || opts.recursive
+            || opts.filter.is_some()
+            || std::env::var_os("GIT_INDEX_FILE").is_some()
+            || std::env::var_os("GIT_WORK_TREE").is_some())
+    {
+        return Err(Error::unsupported("combined sparse clone options or external index/worktree"));
     }
     if opts.mirror && opts.single {
         return Err(Error::unsupported("single branch mirror"));
@@ -1020,6 +1033,18 @@ fn download<'a, H: HashKind>(
     // Git's dissociating repack also updates the public ref and pack listings.
     if opts.borrowed && ctx.repo.config.boolean("repack.updateserverinfo", true)? {
         crate::update_server_info::run(&mut ctx, &[])?;
+    }
+    if opts.sparse {
+        // As in builtin/clone.c, write worktreeConfig after branch tracking
+        // and reload it before the first checkout.
+        let status = crate::sparse_checkout::run(&mut ctx, &["set".into(), "--cone".into()])?;
+        if status != ExitStatus::Success {
+            return Err(Error::invalid("cannot initialize sparse checkout"));
+        }
+        ctx.repo = Repository::discover_with(
+            &ctx.cwd,
+            &fori_repo::DiscoverOptions { git_dir: Some(&git), worktree: Some(&ctx.cwd), overrides },
+        )?;
     }
     // A checkout failure must leave a usable repository for recovery.
     for directory in pending {

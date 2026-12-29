@@ -1187,7 +1187,9 @@ fn install_checked<H: HashKind>(
     if collapsed && overlay.is_some() {
         return Err(Error::unsupported("merge overlay with collapsed sparse index"));
     }
-    if unmerged && sparse_checkout && !(force && physical_target.is_some()) {
+    let merge_reset =
+        operation == Operation::Merge && branch.is_some() && !collapsed && base.index.extension(b"sdir").is_none();
+    if unmerged && sparse_checkout && !merge_reset && !(force && physical_target.is_some()) {
         return Err(Error::unsupported("unmerged sparse checkout"));
     }
     // A one-tree read can reapply changed patterns to the same staged
@@ -1440,7 +1442,8 @@ fn install_checked<H: HashKind>(
             let gitlink = next.or(index).is_some_and(|item| item.mode == 0o160000);
             // A conflicted file must be available for resolution even when
             // the clean version would have been skipped.
-            let conflict = operation == Operation::Integrate && overlay.as_ref().is_some_and(|o| o.replaces(path));
+            let conflict = operation == Operation::Integrate && overlay.as_ref().is_some_and(|o| o.replaces(path))
+                || merge_reset && entry.is_some_and(|e| e.stage != 0);
             let excluded = !conflict && !rules.includes_entry(path, gitlink);
             if gitlink
                 && index == next

@@ -46,13 +46,16 @@ pub(super) fn sparse_conflicts<H: HashKind>(
         }
         let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
         fori_diff::tree_to_tree(&source, Some(old), Some(merged.root), |change| {
-            if !rules.includes(change.path) && !merged.plan.conflicts.contains_key(change.path) && !replacement(&change)
+            let gitlink = [change.before, change.after].into_iter().flatten().any(|item| item.mode == 0o160000);
+            if !rules.includes_entry(change.path, gitlink)
+                && !merged.plan.conflicts.contains_key(change.path)
+                && !replacement(&change)
             {
                 return Err(Error::unsupported("sparse merge changes an excluded path"));
             }
             Ok(())
         })?;
-        sparse_paths(image, &rules, &mut cleaner)?;
+        check_paths(image, &rules, &mut cleaner, Some(ctx))?;
     }
     Ok(dirty)
 }
@@ -62,12 +65,33 @@ pub(crate) fn sparse_paths<H: HashKind>(
     rules: &crate::sparse_checkout::Rules,
     cleaner: &mut fori_work::Cleaner<'_, H>,
 ) -> Result<()> {
+    check_paths(image, rules, cleaner, None)
+}
+
+fn check_paths<H: HashKind>(
+    image: &fori_index::Image<H>,
+    rules: &crate::sparse_checkout::Rules,
+    cleaner: &mut fori_work::Cleaner<'_, H>,
+    merge: Option<&Context<'_>>,
+) -> Result<()> {
     let sparse_index = image.extension(b"sdir").is_some();
     for slot in image.slots() {
         let entry = image.entry(slot)?;
         let path = entry.path.strip_suffix(b"/").unwrap_or(entry.path);
+        let included = rules.includes_entry(entry.path, entry.mode == 0o160000);
+        // The merge delta above excludes gitlink edits. Checkout retains a
+        // populated child even when its directory is outside the patterns.
+        if let Some(ctx) = merge
+            && !sparse_index
+            && !included
+            && entry.mode == 0o160000
+            && cleaner.stat_cached(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000)
+            && crate::submodule::children::merge_child(ctx, path, &mut std::io::sink())?.is_some()
+        {
+            continue;
+        }
         if sparse_index && entry.flags.skip_worktree && entry.mode != fori_diff::DIRECTORY
-            || entry.flags.skip_worktree == rules.includes_entry(entry.path, entry.mode == 0o160000)
+            || entry.flags.skip_worktree == included
             || entry.flags.skip_worktree && cleaner.stat_cached(path)?.is_some()
         {
             return Err(Error::unsupported("sparse checkout with stale skip bits"));
