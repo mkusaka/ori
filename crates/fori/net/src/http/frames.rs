@@ -90,6 +90,17 @@ pub(crate) fn start_response(
         if marker == [0] {
             return Ok(());
         }
+        if marker == [4] {
+            let mut bytes = [0; 8];
+            input.read_exact(&mut bytes)?;
+            fori_core::trace::number("http", "http/429-retry-after", i64::from_be_bytes(bytes));
+            input.read_exact(&mut bytes)?;
+            let delay = u64::from_be_bytes(bytes);
+            if delay > 0 {
+                fori_core::trace::number("http", "http/retry-sleep-seconds", delay);
+            }
+            continue;
+        }
         let handler = login.as_mut().ok_or_else(|| invalid("missing credential handler"))?;
         match marker {
             [1] => {
@@ -128,7 +139,10 @@ mod tests {
         let mut body = Vec::new();
         Entity::new(wire).read_to_end(&mut body)?;
         assert_eq!(body, b"x");
-        for bad in [b"".as_slice(), b"\x01", b"\x02", b"\x03", b"\xff"] {
+        let mut retry = [0; 18];
+        retry[0] = 4;
+        start_response(&retry[..], io::sink(), &mut None)?;
+        for bad in [b"".as_slice(), b"\x01", b"\x02", b"\x03", b"\x04", b"\xff"] {
             assert!(start_response(bad, io::sink(), &mut None).is_err());
         }
         Ok(())

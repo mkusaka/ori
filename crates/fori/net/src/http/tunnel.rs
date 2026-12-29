@@ -49,6 +49,7 @@ pub(super) async fn open(
     resolved: Option<&Uri>,
     proxy: Option<&Uri>,
     login: Option<&HeaderValue>,
+    socks: Option<&std::path::Path>,
 ) -> io::Result<Tunnel> {
     let (flags, paths) = policy.transport(same(url, origin));
     let host = url.host().ok_or_else(|| invalid("missing HTTPS host"))?.trim_matches(['[', ']']);
@@ -59,13 +60,13 @@ pub(super) async fn open(
     } else {
         String::new()
     };
-    let mut hello = b"TLS1".to_vec();
+    let mut hello = if socks.is_some() { b"TLS2" } else { b"TLS1" }.to_vec();
     hello.extend_from_slice(&flags);
     for field in paths.into_iter().chain([
         host.as_bytes(),
         port.as_bytes(),
         address.as_bytes(),
-        proxy.as_bytes(),
+        socks.map_or(proxy.as_bytes(), |path| path.as_os_str().as_encoded_bytes()),
         login.map_or(&[][..], HeaderValue::as_bytes),
     ]) {
         if field.len() > 65536 {
@@ -83,6 +84,9 @@ pub(super) async fn open(
     output.read_exact(&mut response).await?;
     if response != [0] {
         return Err(invalid("invalid TLS handshake reply"));
+    }
+    if socks.is_some() {
+        fori_core::trace::curl_info("SOCKS4 request granted");
     }
     let status =
         Box::pin(

@@ -32,7 +32,42 @@ pub use policy::Tls;
 mod target;
 pub use target::Target;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retry {
+    pub attempts: u32,
+    pub after: u32,
+    pub limit: u32,
+    codes: [u8; 25],
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        let mut retry = Self { attempts: 0, after: 10, limit: 300, codes: [0; 25] };
+        retry.status_codes(b"429");
+        retry
+    }
+}
+
+impl Retry {
+    pub fn status_codes(&mut self, list: &[u8]) {
+        self.codes.fill(0);
+        for word in list.split(|b| *b == b',' || b.is_ascii_whitespace()) {
+            if let Some(code @ 400..=599) = std::str::from_utf8(word).ok().and_then(|s| s.parse::<usize>().ok()) {
+                self.codes[(code - 400) / 8] |= 1 << (code % 8);
+            }
+        }
+    }
+
+    pub fn allows(&self, code: u16) -> bool {
+        !matches!(code, 401 | 404)
+            && (400..600).contains(&code)
+            && self.codes[usize::from(code - 400) / 8] & (1 << (code % 8)) != 0
+    }
+}
+
 pub struct Settings {
+    pub retry: Retry,
+    pub original_only: bool,
     pub tls: Option<Tls>,
     pub credentials: Option<Box<dyn Credentials>>,
     pub follow: u8,
@@ -52,6 +87,8 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             credentials: None,
+            retry: Retry::default(),
+            original_only: false,
             tls: None,
             follow: 1,
             post_buffer: 16 * 65520,
@@ -86,7 +123,12 @@ impl Settings {
     pub(crate) fn send(&self, out: &mut impl Write) -> io::Result<()> {
         // Old helpers reject an unknown redirect mode instead of mistaking
         // the optional address for a URL or an extra header.
-        out.write_all(&[self.follow | (u8::from(self.resolve.is_some()) << 7) | (u8::from(self.tls.is_some()) << 6)])?;
+        let flags = self.follow
+            | (u8::from(self.resolve.is_some()) << 7)
+            | (u8::from(self.tls.is_some()) << 6)
+            | (u8::from(self.retry.attempts > 0) << 5)
+            | (u8::from(self.original_only) << 4);
+        out.write_all(&[flags])?;
         out.write_all(&self.post_buffer.to_be_bytes())?;
         out.write_all(&self.speed.to_be_bytes())?;
         out.write_all(&self.seconds.to_be_bytes())?;
@@ -114,6 +156,12 @@ impl Settings {
             for path in &tls.paths {
                 field(out, path)?;
             }
+        }
+        if self.retry.attempts > 0 {
+            for n in [self.retry.attempts, self.retry.after, self.retry.limit] {
+                out.write_all(&n.to_be_bytes())?;
+            }
+            out.write_all(&self.retry.codes)?;
         }
         Ok(())
     }
@@ -169,11 +217,22 @@ impl Settings {
                 paths: [read(input)?, read(input)?, read(input)?, read(input)?],
             })
         };
+        let mut retry = Retry::default();
+        if follow & 32 != 0 {
+            for value in [&mut retry.attempts, &mut retry.after, &mut retry.limit] {
+                let mut bytes = [0; 4];
+                input.read_exact(&mut bytes)?;
+                *value = u32::from_be_bytes(bytes);
+            }
+            input.read_exact(&mut retry.codes)?;
+        }
         Ok(Self {
             credentials: None,
+            retry,
+            original_only: follow & 16 != 0,
             tls,
             resolve,
-            follow: follow & 63,
+            follow: follow & 15,
             post_buffer: u64::from_be_bytes(size),
             report_post: report_post == 1,
             headers,
@@ -220,6 +279,24 @@ mod tests {
         assert_eq!(socks_socket(b"socks4://localhost/tmp/%2530.sock")?, Some("/tmp/%30.sock".into()));
         assert!(socks_socket(b"socks4://localhost.example/tmp/x").is_err());
         assert!(socks_socket(b"socks4://localhost/tmp/%00").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn retry_and_redirect_policy() -> io::Result<()> {
+        let mut settings = Settings { original_only: true, tls: Some(Tls::default()), ..Settings::default() };
+        settings.retry.attempts = 2;
+        settings.retry.status_codes(b"401,404 429, 502 503");
+        let mut wire = Vec::new();
+        settings.send(&mut wire)?;
+        let parsed = Settings::receive(&mut wire.as_slice())?;
+        assert!(parsed.original_only);
+        assert_eq!(parsed.retry, settings.retry);
+        for code in 400..600 {
+            assert_eq!(parsed.retry.allows(code), matches!(code, 429 | 502 | 503));
+        }
+        settings.retry.status_codes(b"");
+        assert!(!settings.retry.allows(429));
         Ok(())
     }
 

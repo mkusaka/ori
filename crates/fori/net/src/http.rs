@@ -1,6 +1,10 @@
 //! One client per command. Credentials must never be shared across origins.
 #[path = "http/cookies.rs"]
 mod cookies;
+#[path = "http/retry.rs"]
+mod retry;
+#[path = "../tls/src/socks.rs"]
+mod socks;
 #[path = "http/tunnel.rs"]
 mod tunnel;
 
@@ -47,10 +51,21 @@ pub enum Operation {
     Rpc(Bytes),
 }
 
+impl Operation {
+    fn probe(&self) -> bool {
+        matches!(self, Self::Rpc(bytes) if bytes.as_ref() == b"0000")
+    }
+}
+
+type RetryTrace = fn(Option<u64>, Duration) -> io::Result<()>;
+
 pub struct Client<C> {
     connect: C,
     active: Mutex<Option<(Uri, Sender)>>,
     follow: Follow,
+    pub(crate) retry: super::http_settings::Retry,
+    pub(crate) retry_trace: Option<RetryTrace>,
+    pub(crate) original_only: bool,
     service: Service,
     protocol: Protocol,
     strict: bool,
@@ -205,16 +220,55 @@ async fn bad_rpc(response: Response<Incoming>, deadline: Instant) -> io::Error {
     invalid(message)
 }
 
+#[test]
+fn language_preferences() {
+    assert_eq!(language_tags("ko_KR.UTF-8").as_deref(), Some("ko-KR, *;q=0.9"));
+    assert_eq!(language_tags("fr_CA:fr@euro::en").as_deref(), Some("fr-CA, fr;q=0.9, en;q=0.8, *;q=0.7"));
+    assert!(language_tags("a:b:c:d:e:f:g:h:i:j").is_some_and(|s| s.ends_with("j;q=0.91, *;q=0.90")));
+}
+
 fn language() -> Option<String> {
-    let locale = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+    let (name, locale) = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
         .into_iter()
-        .filter_map(|name| std::env::var(name).ok())
-        .find(|v| !v.is_empty())?;
-    let lang = locale.split([':', '.', '@']).next()?.replace('_', "-");
-    if matches!(lang.as_str(), "" | "C" | "POSIX") || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        .find_map(|name| std::env::var(name).ok().filter(|v| !v.is_empty()).map(|v| (name, v)))?;
+    if name != "LANGUAGE" && matches!(locale.as_str(), "C" | "POSIX") {
         return None;
     }
-    Some(format!("{lang}, *;q=0.9"))
+    language_tags(&locale)
+}
+
+// Git http.c:write_accept_language reserves the last quality value for '*'.
+fn language_tags(locale: &str) -> Option<String> {
+    let tags: Vec<_> = locale
+        .split(':')
+        .map(|s| s.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').next().unwrap_or_default())
+        .filter(|s| !s.is_empty())
+        .take(999)
+        .collect();
+    if tags.is_empty() {
+        return None;
+    }
+    let (max, width) = match tags.len() {
+        1..=9 => (10, 1),
+        10..=99 => (100, 2),
+        _ => (1000, 3),
+    };
+    let mut out = String::new();
+    for (i, tag) in tags.into_iter().chain(["*"]).enumerate() {
+        let previous = out.len();
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&tag.replace('_', "-"));
+        if i > 0 {
+            out.push_str(&format!(";q=0.{:0width$}", max - i));
+        }
+        if out.len() + "Accept-Language: ".len() > 4000 {
+            out.truncate(previous);
+            break;
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn same(a: &Uri, b: &Uri) -> bool {
@@ -282,33 +336,6 @@ async fn http_one(socket: impl AsyncRead + AsyncWrite + Send + Unpin + 'static) 
     Ok(Sender::One(send))
 }
 
-async fn socks_connect(path: &std::path::Path, url: &Uri) -> io::Result<smol::net::unix::UnixStream> {
-    use smol::io::{AsyncReadExt, AsyncWriteExt};
-    let host = url.host().ok_or_else(|| invalid("missing SOCKS4 destination"))?;
-    let port = url.port_u16().unwrap_or(80);
-    let address = smol::net::resolve((host, port))
-        .await?
-        .into_iter()
-        .find_map(|addr| match addr {
-            std::net::SocketAddr::V4(addr) => Some(addr.ip().octets()),
-            _ => None,
-        })
-        .ok_or_else(|| unsupported("SOCKS4 requires an IPv4 destination"))?;
-    let mut socket = smol::net::unix::UnixStream::connect(path).await?;
-    // SOCKS4 CONNECT, local name resolution and an empty user ID.
-    let [hi, lo] = port.to_be_bytes();
-    let [a, b, c, d] = address;
-    socket.write_all(&[4, 1, hi, lo, a, b, c, d, 0]).await?;
-    let mut reply = [0; 8];
-    socket.read_exact(&mut reply).await?;
-    if !matches!(reply, [0, 90, ..]) {
-        return Err(invalid("SOCKS4 connection refused"));
-    }
-    // Diagnostic expected by Git t5564 (libcurl SOCKS trace).
-    fori_core::trace::curl_info("SOCKS4 request granted");
-    Ok(socket)
-}
-
 impl<C, F, T> Client<C>
 where
     C: Fn(Uri) -> F,
@@ -320,6 +347,9 @@ where
             connect,
             active: Mutex::new(None),
             follow,
+            retry: Default::default(),
+            retry_trace: None,
+            original_only: false,
             service: Service::Upload,
             protocol: Protocol::V2,
             strict: false,
@@ -413,17 +443,28 @@ where
         // Substitute only the TCP destination. Host, credential scope and
         // redirect checks always see the original authority.
         let resolved = self.resolved.as_ref().filter(|_| self.origin.as_ref().is_some_and(|base| same(base, url)));
-        if let Some(path) = &self.socks {
-            if url.scheme_str() != Some("http") {
-                return Err(unsupported("SOCKS4 is only available for plain HTTP"));
-            }
-            return http_one(socks_connect(path, resolved.unwrap_or(url)).await?).await;
+        if let Some(path) = &self.socks
+            && url.scheme_str() == Some("http")
+        {
+            let host = resolved.unwrap_or(url).host().ok_or_else(|| invalid("missing SOCKS4 destination"))?;
+            let socket = socks::connect(path, host, url.port_u16().unwrap_or(80)).await?;
+            fori_core::trace::curl_info("SOCKS4 request granted");
+            return http_one(socket).await;
         }
         if self.strict && url.scheme_str() == Some("https") {
             let policy = self.tls.as_ref().ok_or_else(|| unsupported("HTTPS requires TLS policy"))?;
             let origin = self.origin.as_ref().ok_or_else(|| invalid("missing HTTP origin"))?;
             return http_one(
-                tunnel::open(url, origin, policy, resolved, self.proxy.as_ref(), self.proxy_login.as_ref()).await?,
+                tunnel::open(
+                    url,
+                    origin,
+                    policy,
+                    resolved,
+                    self.proxy.as_ref(),
+                    self.proxy_login.as_ref(),
+                    self.socks.as_deref(),
+                )
+                .await?,
             )
             .await;
         }
@@ -454,6 +495,9 @@ where
             transfer.await
         }
     }
+    pub(crate) fn large_post(&self, bytes: &[u8]) -> bool {
+        self.strict && bytes != b"0000" && bytes.len().saturating_add(LARGE_PACKET) > self.post_buffer
+    }
     async fn exchange(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {
         let mut active = self.active.lock().await;
         if fresh
@@ -480,7 +524,7 @@ where
                     .method("POST")
                     .header(CONTENT_TYPE, self.service.media("request"))
                     .header("accept", self.service.media("result"));
-                if self.strict && bytes.len().saturating_add(LARGE_PACKET) > self.post_buffer {
+                if self.large_post(bytes) {
                     if matches!(sender, Sender::One(_)) {
                         builder = builder.header("transfer-encoding", "chunked");
                     }
@@ -493,13 +537,15 @@ where
                 }
             }
         };
-        if let Some(lang) = language() {
+        if !(self.headers.contains_key("accept-language") && self.origin.as_ref().is_some_and(|base| same(base, url)))
+            && let Some(lang) = language()
+        {
             builder = builder.header("accept-language", lang);
         }
         if matches!(op, Operation::Discovery) {
             builder = builder.header("pragma", "no-cache");
         }
-        builder = match self.protocol {
+        builder = match if op.probe() { Protocol::V0 } else { self.protocol } {
             Protocol::V0 => builder,
             Protocol::V1 => builder.header("git-protocol", "version=1"),
             Protocol::V2 => builder.header("git-protocol", "version=2"),
@@ -563,6 +609,30 @@ where
             }
         }
     }
+    // Consume small error entities before reusing a persistent connection.
+    async fn discard(&self, response: Response<Incoming>) {
+        use http_body_util::BodyExt;
+        let drain = async {
+            let mut body = response.into_body();
+            let mut remaining = 65536usize;
+            while let Some(frame) = body.frame().await {
+                let Ok(frame) = frame else { return false };
+                if let Some(bytes) = frame.data_ref() {
+                    let Some(left) = remaining.checked_sub(bytes.len()) else { return false };
+                    remaining = left;
+                }
+            }
+            true
+        };
+        if !or(drain, async {
+            Timer::after(Duration::from_secs(1)).await;
+            false
+        })
+        .await
+        {
+            *self.active.lock().await = None;
+        }
+    }
     /// Only a redirect that preserves the entire service suffix can rebase the RPC.
     pub async fn discover(&self, base: &Uri, limit: Duration) -> io::Result<(Uri, Body)> {
         let suffix = format!("/info/refs?service={}", self.service.name());
@@ -595,7 +665,10 @@ where
                 } else {
                     false
                 };
-                for _ in 0..=20 {
+                let push = matches!(op, Operation::Rpc(_)) && matches!(self.service, Service::Receive);
+                let mut attempts = 0;
+                let mut hops = 0;
+                while hops <= 20 {
                     let response = match self.once(&url, &op, false).await {
                         // A reset during GET can be retried once. A malformed
                         // response is final, even if a second GET might work.
@@ -620,7 +693,34 @@ where
                             }
                         }
                     }
-                    if response.status().as_u16() == 401
+                    let status = response.status().as_u16();
+                    let retryable = !push && self.retry.allows(status);
+                    let header = response
+                        .headers()
+                        .get_all("retry-after")
+                        .iter()
+                        .next_back()
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(retry::retry_after);
+                    if retryable && let Some(delay) = retry::delay(&self.retry, attempts, header) {
+                        // Probe and payload share 64 controls, including up to 21 auth rounds each.
+                        if attempts < 8
+                            && let Some(trace) = self.retry_trace
+                        {
+                            trace(header, delay)?;
+                        }
+                        attempts += 1;
+                        self.discard(response).await;
+                        if !delay.is_zero() {
+                            let reason =
+                                if status == 429 { "rate limited".to_owned() } else { format!("HTTP {status}") };
+                            eprintln!("warning: {reason}, waiting {} seconds before retry", delay.as_secs());
+                            Timer::after(delay).await;
+                        }
+                        continue;
+                    }
+                    if (!push || op.probe())
+                        && status == 401
                         && let Some(auth) = &self.auth
                         && self.origin.as_ref().is_some_and(|origin| same(origin, &url))
                         && !self.headers.contains_key("authorization")
@@ -662,7 +762,8 @@ where
                         *value = Some((auth.fill)(&request)?);
                         drop(value);
                         approving = true;
-                        *self.active.lock().await = None;
+                        hops += 1;
+                        self.discard(response).await;
                         continue;
                     }
                     if response.status().is_success() {
@@ -691,15 +792,18 @@ where
                         }
                         return Ok((url, body));
                     }
-                    if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                    if push
+                        || !matches!(status, 301 | 302 | 303 | 307 | 308)
                         || self.follow == Follow::Never
                         || (self.follow == Follow::Initial && matches!(op, Operation::Rpc(_)))
                     {
-                        return Err(io::Error::other(format!(
-                            // Git http.c: HTTP status diagnostic.
-                            "The requested URL returned error: {}",
-                            response.status().as_u16()
-                        )));
+                        return Err(io::Error::other(if matches!(op, Operation::Rpc(_)) {
+                            format!("RPC failed; HTTP {status}")
+                        } else if retryable && status == 429 {
+                            "rate limited (HTTP 429)".to_owned()
+                        } else {
+                            format!("The requested URL returned error: {status}")
+                        }));
                     }
                     let location = response
                         .headers()
@@ -713,10 +817,12 @@ where
                     if !same(&url, &target) && matches!(op, Operation::Rpc(_)) {
                         return Err(unsupported("cross-origin RPC redirect"));
                     }
-                    url = target;
-                    if response.version() != Version::HTTP_2 {
-                        *self.active.lock().await = None;
+                    if self.original_only && self.origin.as_ref().is_some_and(|base| base.scheme() == target.scheme()) {
+                        return Err(invalid("redirect to user-only protocol denied"));
                     }
+                    hops += 1;
+                    self.discard(response).await;
+                    url = target;
                 }
                 Err(invalid("too many redirects"))
             },

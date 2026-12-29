@@ -123,6 +123,14 @@ fn fill(challenge: &[u8]) -> io::Result<crate::http::Authorization> {
     Ok(crate::http::Authorization { value, continues: next.is_some() })
 }
 
+fn retry_trace(header: Option<u64>, delay: Duration) -> io::Result<()> {
+    let mut out = io::stdout().lock();
+    out.write_all(&[4])?;
+    out.write_all(&header.unwrap_or(u64::MAX).to_be_bytes())?;
+    out.write_all(&delay.as_secs().to_be_bytes())?;
+    out.flush()
+}
+
 fn confirm(accepted: bool) -> io::Result<()> {
     let mut output = io::stdout().lock();
     output.write_all(&[if accepted { 2 } else { 3 }])?;
@@ -163,7 +171,7 @@ impl Rpc {
             bytes: 0,
         });
         let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&settings.cookie_file));
-        let client = Client::new(connect, follow)
+        let mut client = Client::new(connect, follow)
             .cookie_file(&base, path, settings.save_cookies)?
             .header_timeout(speed.as_ref().map(|s| s.window))
             .smart(service.unwrap_or(Service::Upload), version)
@@ -176,6 +184,9 @@ impl Rpc {
             .tls(settings.tls)
             .resolve(&base, settings.resolve)?
             .configure(&base, &settings.proxy, &settings.headers)?;
+        client.retry = settings.retry;
+        client.retry_trace = Some(retry_trace);
+        client.original_only = settings.original_only;
         let client = if settings.proxy_login.is_empty() {
             client
         } else {
@@ -184,6 +195,9 @@ impl Rpc {
         let (target, body, prefix) = match service {
             Some(service) => {
                 let (target, mut body) = block_on(client.discover(&base, LIMIT))?;
+                if let Some(speed) = &mut speed {
+                    speed.reset();
+                }
                 let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service)?);
                 (target, body, prefix)
             }
@@ -208,6 +222,17 @@ impl Rpc {
 
     pub fn exchange(&mut self, request: Vec<u8>) -> io::Result<()> {
         self.end_response()?;
+        if self.client.large_post(&request) {
+            // Git remote-curl.c:probe_rpc authenticates a flush, never a push body.
+            let probe = Operation::Rpc(Bytes::from_static(b"0000"));
+            let (_, mut body) = block_on(self.client.request(self.target.clone(), probe, LIMIT))?;
+            if let Some(speed) = &mut self.speed {
+                speed.reset();
+            }
+            if io::copy(&mut Blocking(&mut body, &mut self.speed).take(65537), &mut io::sink())? > 65536 {
+                return Err(invalid("oversized HTTP probe response"));
+            }
+        }
         let op = Operation::Rpc(Bytes::from(request));
         let (_, body) = block_on(self.client.request(self.target.clone(), op, LIMIT))?;
         if let Some(speed) = &mut self.speed {

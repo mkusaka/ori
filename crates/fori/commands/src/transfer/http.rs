@@ -4,6 +4,10 @@ use fori_net::http_settings::{Settings, Target};
 use fori_repo::{Config, config_boolean, config_integer};
 use std::{collections::HashMap, env, os::unix::ffi::OsStrExt};
 
+fn retry_number(value: &[u8]) -> Result<u32> {
+    u32::try_from(config_integer(value)?.max(0)).map_err(|_| Error::invalid("invalid HTTP retry setting"))
+}
+
 pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let target = Target::parse(url).ok_or_else(|| Error::invalid("invalid HTTP URL"))?;
     if let Some(user) = target.user
@@ -37,6 +41,7 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let mut tls = fori_net::http_settings::Tls::default();
     let mut best = HashMap::new();
     let mut proxy = None;
+    let mut wildcard = None;
     for (_, key, value) in config.entries() {
         let Some(rest) = key.strip_prefix(b"http.") else { continue };
         let mut parts = rest.rsplitn(2, |&c| c == b'.');
@@ -60,6 +65,10 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                     _ => 0,
                 }
             }
+            b"maxretries" => prefs.retry.attempts = retry_number(required()?)?,
+            b"retryafter" => prefs.retry.after = retry_number(required()?)?,
+            b"maxretrytime" => prefs.retry.limit = retry_number(required()?)?,
+            b"retrystatuscodes" => prefs.retry.status_codes(required()?),
             b"postbuffer" => prefs.post_buffer = config_integer(required()?)?.max(65520) as u64,
             b"extraheader" => {
                 let line = required()?;
@@ -106,26 +115,7 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                 return Err(Error::unsupported("automatic HTTP Negotiate authentication"));
             }
             b"emptyauth" if !config_boolean(value)? => (),
-            b"curloptresolve" => {
-                let bad = || Error::unsupported("HTTP resolve entry (expected host:port:address)");
-                let line = std::str::from_utf8(required()?).map_err(|_| bad())?;
-                if line.is_empty() {
-                    prefs.resolve = None;
-                    continue;
-                }
-                let mut parts = line.splitn(3, ':');
-                let host = parts.next().ok_or_else(bad)?;
-                let port = parts.next().and_then(|s| s.parse::<u16>().ok()).ok_or_else(bad)?;
-                let address = parts.next().ok_or_else(bad)?;
-                let address = address.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(address);
-                let ip = address.parse().map_err(|_| bad())?;
-                if host.is_empty() || host.starts_with(['*', '+', '-']) {
-                    return Err(bad());
-                }
-                if target.host.eq_ignore_ascii_case(host) && port == target.port {
-                    prefs.resolve = Some(ip);
-                }
-            }
+            b"curloptresolve" => resolve(&target, required()?, &mut prefs.resolve, &mut wildcard)?,
             b"proxy" => proxy = Some(required()?.to_vec()),
             b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") => (),
             b"version" if value == Some(b"HTTP/1.1") => (),
@@ -134,6 +124,21 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
             n if n.starts_with(b"ssl") => tls.set(n, value)?,
             _ => return Err(Error::unsupported(format!("http.{}", String::from_utf8_lossy(name)))),
         }
+    }
+    prefs.resolve = prefs.resolve.or(wildcard);
+    prefs.original_only =
+        prefs.follow != 0 && !super::allowed(config, if target.secure { "https" } else { "http" }, false)?;
+    for (name, setting) in [
+        ("GIT_HTTP_MAX_RETRIES", &mut prefs.retry.attempts),
+        ("GIT_HTTP_RETRY_AFTER", &mut prefs.retry.after),
+        ("GIT_HTTP_MAX_RETRY_TIME", &mut prefs.retry.limit),
+    ] {
+        if let Some(value) = env::var_os(name) {
+            *setting = retry_number(value.as_bytes())?;
+        }
+    }
+    if let Some(value) = env::var_os("GIT_HTTP_RETRY_STATUS_CODES") {
+        prefs.retry.status_codes(value.as_bytes());
     }
     for (name, setting) in
         [("GIT_HTTP_LOW_SPEED_LIMIT", &mut prefs.speed), ("GIT_HTTP_LOW_SPEED_TIME", &mut prefs.seconds)]
@@ -172,8 +177,6 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                 if !p.path.is_empty() || prefs.proxy.contains(&b'?') || prefs.proxy.contains(&b'#') {
                     return Err(Error::unsupported("HTTP proxy path"));
                 }
-            } else if target.secure {
-                return Err(Error::unsupported("SOCKS4 with TLS"));
             }
             if env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"basic")) {
                 return Err(Error::unsupported("HTTP proxy authentication method"));
@@ -181,6 +184,41 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
         }
     }
     Ok(prefs)
+}
+
+fn resolve(
+    target: &Target<'_>,
+    value: &[u8],
+    exact: &mut Option<std::net::IpAddr>,
+    wildcard: &mut Option<std::net::IpAddr>,
+) -> Result<()> {
+    let bad = || Error::unsupported("HTTP resolve entry (expected host:port:address)");
+    let line = std::str::from_utf8(value).map_err(|_| bad())?;
+    if line.is_empty() {
+        *exact = None;
+        *wildcard = None;
+        return Ok(());
+    }
+    let remove = line.starts_with('-');
+    let line = line.strip_prefix(['-', '+']).unwrap_or(line);
+    let (host, rest) = if line.starts_with('[') {
+        let end = line.find("]:").ok_or_else(bad)?;
+        (&line[..=end], &line[end + 2..])
+    } else {
+        line.split_once(':').ok_or_else(bad)?
+    };
+    let (port, address) = rest.split_once(':').map_or((rest, None), |(p, a)| (p, Some(a)));
+    let port = port.parse::<u16>().map_err(|_| bad())?;
+    if host.is_empty() || remove == address.is_some() {
+        return Err(bad());
+    }
+    if port == target.port && (host == "*" || target.host.eq_ignore_ascii_case(host)) {
+        let slot = if host == "*" { wildcard } else { exact };
+        *slot = address
+            .map(|s| s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(s).parse().map_err(|_| bad()))
+            .transpose()?;
+    }
+    Ok(())
 }
 
 pub(super) fn open(
@@ -213,6 +251,21 @@ pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn resolve_matching_entries() -> Result<()> {
+        let Some(url) = Target::parse(b"https://example.org/repo") else { panic!("URL") };
+        let (mut exact, mut wildcard) = (None, None);
+        for entry in ["+EXAMPLE.org:443:[::1]", "*:443:127.0.0.1", "example.org:80:127.0.0.2"] {
+            resolve(&url, entry.as_bytes(), &mut exact, &mut wildcard)?;
+        }
+        assert_eq!(exact.or(wildcard), Some(std::net::Ipv6Addr::LOCALHOST.into()));
+        resolve(&url, b"-example.org:443", &mut exact, &mut wildcard)?;
+        assert_eq!(exact.or(wildcard), Some(std::net::Ipv4Addr::LOCALHOST.into()));
+        resolve(&url, b"", &mut exact, &mut wildcard)?;
+        assert_eq!(exact.or(wildcard), None);
+        Ok(())
+    }
+
     #[test]
     fn host_and_path_boundaries() {
         let Some(url) = Target::parse(b"http://git.example.org:80/foo/bar") else { panic!("URL") };

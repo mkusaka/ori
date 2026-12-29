@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod config;
+mod socks;
 use rustls::pki_types::ServerName;
 use smol::{
     Async,
@@ -79,7 +80,8 @@ async fn run() -> io::Result<()> {
     let mut input = File::from(rustix::io::dup(io::stdin())?);
     let mut header = [0; 6];
     input.read_exact(&mut header)?;
-    if &header[..4] != b"TLS1" || header[4] > 1 {
+    let socks = &header[..4] == b"TLS2";
+    if !socks && &header[..4] != b"TLS1" || header[4] > 1 {
         return Err(invalid());
     }
     let paths = [field(&mut input)?, field(&mut input)?, field(&mut input)?, field(&mut input)?];
@@ -90,13 +92,22 @@ async fn run() -> io::Result<()> {
     let name = ServerName::try_from(host.clone()).map_err(|_| invalid())?;
     let port = text()?.parse::<u16>().map_err(|_| invalid())?;
     let address = text()?;
-    let proxy = text()?;
+    let proxy = field(&mut input)?;
     let login = field(&mut input)?;
     if login.iter().any(u8::is_ascii_control) {
         return Err(invalid());
     }
+    if socks {
+        let path = Path::new(OsStr::from_bytes(&proxy));
+        if !path.is_absolute() || !login.is_empty() {
+            return Err(invalid());
+        }
+        let dest = if address.is_empty() { &host } else { &address };
+        let socket = socks::connect(path, dest, port).await?;
+        return serve(input, socket, config, name).await;
+    }
     let socket = if !proxy.is_empty() {
-        let mut socket = TcpStream::connect(proxy).await?;
+        let mut socket = TcpStream::connect(std::str::from_utf8(&proxy).map_err(|_| invalid())?).await?;
         tunnel(&mut socket, &host, port, &login).await?;
         socket
     } else if address.is_empty() {
@@ -105,6 +116,15 @@ async fn run() -> io::Result<()> {
         TcpStream::connect((address.parse::<IpAddr>().map_err(|_| invalid())?, port)).await?
     };
     socket.set_nodelay(true)?;
+    serve(input, socket, config, name).await
+}
+
+async fn serve(
+    input: File,
+    socket: impl AsyncRead + AsyncWrite + Unpin,
+    config: rustls::ClientConfig,
+    name: ServerName<'static>,
+) -> io::Result<()> {
     let stream = futures_rustls::TlsConnector::from(std::sync::Arc::new(config))
         .connect(name, socket)
         .await
