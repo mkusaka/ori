@@ -61,9 +61,12 @@ installing them. The workflow runs this advisory check even on a tool cache hit.
 In GitHub Actions (`.github/workflows/proofs.yml`), the proofs run on Linux x86_64 when
 `FORI_LINUX_X64` names a runner, otherwise on Linux arm64. The tools cache is keyed by
 architecture and the contents of `tools.sh`. The weekly schedule runs all items; a manual run
-runs all of them or those named. A push runs what its changes can affect: proofs whose row in the table is new or changed, and those
-with a function in a changed file, by the list of an earlier run in `compat/verify/costs.tsv`. Files that a proof takes only
-constants or types from are not in that list, so everything is run again for each candidate.
+runs all of them or those named. A push selects new or changed proof rows and items whose
+recorded inputs in `compat/verify/costs.tsv` changed. For Verus the runner also reads each current
+harness's direct `#[path]` and sibling modules, so adding a module does not require refreshing the
+timing table. Keep those imports at the root: the runner selects the harness on every push if it
+finds nested file imports or an unsupported include. Kani items without a file list always run;
+their recorded lists can miss files used only for types or constants. Run everything for each candidate.
 
 Each proof and each control is an item of its own, divided among machines by the times in the same file. A machine has 16 GB and runs one harness at a time, with
 limits of 14.5 GB and one hour. The last job checks that each item has exactly one result.
