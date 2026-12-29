@@ -1,0 +1,98 @@
+# Status
+
+As of 2026-12-29, 16:30 JST, `main` at [`62a72132`](https://github.com/mkusaka/ori/commit/62a72132). Numbers name the commit they were measured at; most are older than `main`.
+
+**In short:** the everyday commands work and are mostly faster than Git, `gc` and `repack` were 3 to 4 times slower when last measured. Several ways to lose data beside another Git were found and repaired today; the long runs that have to confirm the repairs are not finished. HTTPS is missing.
+
+## Finished when (see [DESIGN.md](DESIGN.md))
+
+| Condition | State |
+|---|---|
+| 1. Every command and option has a result, no unexplained difference | Open: 153 commands work in part, 6 are refused, 19 are out of scope ([COMMANDS.md](COMMANDS.md)) |
+| 2. Mixed and simultaneous use with upstream loses nothing | Open: repairs made, long runs under way |
+| 3. Each group at least 1.2 times as fast, no operation below 0.95 | Open: see Speed |
+
+All three have to hold at one commit, on macOS and Linux, for SHA-1 and SHA-256, files and reftable.
+
+## Compatibility
+
+**Upstream's own test suite** on Linux arm64. A call that fori refuses is done by upstream, so that the rest of a script can run: "passed" contains that help, "alone" does not. *Alone* is the number that counts.
+
+| Run | Commit | Passed | Alone | Calls done by fori |
+|---|---|---:|---:|---:|
+| [3](https://github.com/mkusaka/ori/actions/runs/52420095990) | `6dd5a5e7` | 87.6 % | 28 % | about 70 % |
+| [4](https://github.com/mkusaka/ori/actions/runs/52428789118) | `9298705f` | 88.9 % | 36 % | 75 % |
+| [5](https://github.com/mkusaka/ori/actions/runs/52463082193) | `e9e44918` | 94.5 % | 52 % | 81 % |
+
+Run 5 covers three of the four kinds and 4 of 32 parts of the fourth.
+
+**Own comparison** (state, exit status and output after every step): at `e9e44918`, 933 scenarios in each of the four kinds on Linux arm64: about 884 equal, 32 equal but for wording, 15 refused, 2 different. Both differences (fetch into submodules, form of the URL in `FETCH_HEAD`) were handed to be repaired; the check of `62a72132` is running.
+
+**Damaged repositories** (a working state shortly before `7ff6da19`): 244 repositories with one damaged file, 1,464 commands that only read: no crash, no hang.
+
+## Use beside another Git
+
+Losses found by running fori and upstream at the same time, all repaired in `main`, each with a test that stops one program at the critical place:
+
+| Found | Repaired in |
+|---|---|
+| `gc`, `repack`, `prune-packed`: objects lost when upstream repacked at the same moment | [`36e412cb`](https://github.com/mkusaka/ori/commit/36e412cb) |
+| `stash drop`/`pop`, `reflog delete`: an entry that was added meanwhile was removed | [`b5f45c09`](https://github.com/mkusaka/ori/commit/b5f45c09) |
+| `fetch --append`: one of two records in `FETCH_HEAD` lost | `b5f45c09` |
+| `cherry-pick --skip`: went on although another Git had locked its steps | [`7ff6da19`](https://github.com/mkusaka/ori/commit/7ff6da19) |
+| `remote add -f`, `fetch --multiple`: refused after the first change | `7ff6da19` |
+
+| Check | Result so far |
+|---|---|
+| Simultaneous writers, 2 x 10 minutes for each kind | `7760d779`: 4 of 8 combinations of kind and system ran, all passed; 22,863 acknowledged changes checked, none lost. The others were stopped for a newer commit |
+| Killed at a system call, then continued by upstream | `7760d779`: 250 kills for each of the four kinds on Linux, all recovered; macOS is running with a new way to stop at an exact place |
+| 59 pairs stopped at chosen places | run in CI on every change |
+
+Until the runs at a newer commit have passed: do not use fori and another Git at the same time in a repository that matters.
+
+## Speed
+
+Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux arm64, not yet with the 95 % interval that the goal asks for, and not at one commit.
+
+| Group | Ratio | Lowest operation | Commit |
+|---|---:|---|---|
+| Recording | 1.52 | `reset`, small: 1.03 | `b38a796d` |
+| `switch` | 1.39 | near, small: 1.13 | `b38a796d` |
+| Looking | 1.39 | `show`, small: 1.05 | `b38a796d` |
+| Asked by tools | 1.35 | `branch`, small: 1.22 | `b38a796d` |
+| Network | 1.29 | local `clone`, fixture go-200: 0.97 | `7760d779` |
+| Worktrees | 1.15 | `worktree add`, go: 1.00 | `7760d779` |
+| `pack-objects` | 1.76 | small: 1.15 | `7760d779` |
+| `rebase` / `revert` / `cherry-pick` | 1.48 to 1.57 / 1.00 to 1.16 / 0.97 to 1.09 | one `cherry-pick`: 0.97 | `abbbc368` |
+| Sparse index: `status` / `commit` / `add` | 2.88 / 1.02 / **0.30** | `add` | `e3983507` |
+| `gc`, `repack` | **0.22 to 0.31** | `repack`, linux: 0.22 | `7760d779` |
+
+- `gc` and `repack` were rewritten after this measurement (`62a72132`: copy and prove by checksums instead of unpacking everything). The new time is not known yet. For the go repository the pack was as large as upstream's and peak memory about a quarter lower.
+- macOS: single measurements at `7760d779` only: `fetch` and `push` 1.2 to 2.6, `worktree add` of the go repository 0.90.
+- Linux programs are linked statically, which takes about 0.2 ms off every start.
+
+## Known problems
+
+| Problem | State |
+|---|---|
+| `https://` is refused | Waits for a decision, see [PLAN.md](PLAN.md) |
+| `add` with a sparse index is three times slower than Git | Being repaired |
+| `add` of a path inside a submodule that is not checked out succeeds, upstream refuses it | Being repaired |
+| `reflog show --all` and other options are refused | [COMMANDS.md](COMMANDS.md) |
+| A damaged pack index or multi-pack-index stops reading commands where upstream warns and goes on | Being repaired |
+| One test of the configuration fails on Linux x86-64 with the static program | Being looked for |
+| Random repositories: fori keeps a few more objects than upstream after `prune` | Partly intended (what a merge under way needs); the rest is being explained |
+
+Differences that are intended are listed with their reason in [COMMANDS.md](COMMANDS.md).
+
+## Being checked now
+
+| Question | Run |
+|---|---|
+| Are the losses gone, for all kinds, on Linux and macOS? | [mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762) |
+| 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
+| All scenarios, tests and counts of system calls | [check-13](https://github.com/mkusaka/ori/actions/runs/52471699443) |
+| Upstream's test suite | [official-mac-1](https://github.com/mkusaka/ori/actions/runs/52471808431) |
+| Speed of the main operations on both systems | [ops-all-1](https://github.com/mkusaka/ori/actions/runs/52471845369) |
+| Import and export of 100,000 commits | [profile-streams-1](https://github.com/mkusaka/ori/actions/runs/52471956046) |
+| The watcher against full scans, last run | [watch-5](https://github.com/mkusaka/ori/actions/runs/52463081920) |
