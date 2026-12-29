@@ -104,7 +104,11 @@ impl LocalObjects {
                     let _ = fs::remove_file(to);
                     return Err(Error::invalid("object changed during hard link"));
                 }
-                Err(e) if self.require_link || e.kind() == io::ErrorKind::AlreadyExists => {
+                Err(e)
+                    if self.require_link
+                        || matches!(e.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::StorageFull)
+                        || e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) =>
+                {
                     return Err(Error::io("link", to, e));
                 }
                 Err(_) => self.link = false,

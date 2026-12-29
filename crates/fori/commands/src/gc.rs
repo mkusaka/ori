@@ -556,8 +556,7 @@ fn finish_collection<H: HashKind>(
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {
-            // Git's graph encoder treats a failed data write as fatal, unlike finalization.
-            if matches!(e.reason(), fori_core::Reason::Io { action: "write graph" | "write graph chain", .. }) {
+            if matches!(e.reason(), fori_core::Reason::Io { .. }) {
                 return Err(e);
             }
             eprintln!("warning: could not write commit-graph: {e}");

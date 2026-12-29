@@ -186,7 +186,7 @@ impl<H: HashKind> Files<H> {
         for (name, id) in candidates {
             let file = self.path(name, false)?;
             let lock = match self.loose_timeout.take(&file) {
-                Ok(lock) => lock,
+                Ok(lock) => lock.close()?,
                 Err(e) if matches!(e.reason(), Reason::Locked(_)) || e.is_not_found() => continue,
                 Err(e) => return Err(e),
             };

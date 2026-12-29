@@ -490,7 +490,8 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     let mail = Mail::parse(&input, &opts)?;
     for (path, body) in [(message, mail.message), (patch, mail.patch)] {
         let path = cwd.join(path);
-        std::fs::write(&path, body).map_err(|e| Error::io("write mail", path, e))?;
+        let mut file = std::fs::File::create(&path).map_err(|e| Error::io("create mail", &path, e))?;
+        file.write_all(&body).and_then(|()| fori_core::close(file)).map_err(|e| Error::io("write mail", path, e))?;
     }
     if input.trim_ascii().is_empty() {
         return Ok(ExitStatus::Failure);

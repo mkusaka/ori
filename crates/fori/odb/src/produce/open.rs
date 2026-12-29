@@ -86,7 +86,7 @@ impl<H: HashKind> ObjectStore<H> {
         // leave a race for another process to retain a readable descriptor.
         let probe = self.pack_temp()?;
         let permissions = probe.file().metadata().map_err(failure)?.permissions();
-        drop(probe);
+        probe.discard()?;
         let temp = TempFile::new(&self.root.join("pack"), FileMode::Private)?;
         let sink = Sink { file: BufWriter::with_capacity(65536, temp), crc: Default::default() };
         let mut out = Output::start(sink, 0, options.version_three)?;
@@ -380,6 +380,9 @@ impl<H: HashKind> OpenPack<'_, H> {
         if self.failed {
             return Err(invalid());
         }
+        if self.is_empty() {
+            return self.out.sink.file.into_parts().0.discard().map(|()| None);
+        }
         self.out.sink.flush().map_err(failure)?;
         let file = self.out.sink.file.get_ref().file();
         let mut data = Vec::new();
@@ -398,6 +401,7 @@ impl<H: HashKind> OpenPack<'_, H> {
             }
             Ok(())
         })?;
+        self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?.discard()?;
         Ok(None)
     }
 

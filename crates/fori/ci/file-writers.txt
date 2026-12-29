@@ -58,12 +58,12 @@ commands/src/gc.rs Lock::take fs::remove_dir fs::remove_dir_all fs::remove_file*
 commands/src/index_pack.rs .persist
 commands/src/log.rs file.write_all
 commands/src/log/tests.rs fs::create_dir fs::remove_dir_all
-commands/src/mail/info.rs fs::write
+commands/src/mail/info.rs File::create file.write_all
 commands/src/mail/split.rs File::create_new
 commands/src/maintenance.rs Lock::take
 commands/src/maintenance/background.rs .write Lock::take lock.commit
 commands/src/merge_one_file/content.rs .persist_new TempFile::new temp.write_all
-commands/src/mergetool.rs .persist .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename
+commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename
 commands/src/monitor/state.rs .persist TempFile::new fs::remove_file tmp.write_all
 commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir fs::hard_link fs::remove_file*5 lock.commit*2 lock.write_all*2
 commands/src/mv.rs fs::renameat
@@ -105,7 +105,7 @@ odb/src/receive/thin.rs .write_all_at*3
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir fs::remove_file import:utimensat linkat utimensat
 odb/src/write/tests.rs .set_modified TempFile::new*2 fs::create_dir*3 fs::remove_dir*6 fs::remove_dir_all fs::remove_file*6 fs::symlink fs::write*2
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
-refs/src/log.rs Lock::take*2 fs::remove_file
+refs/src/log.rs Lock::take*3 fs::remove_file
 refs/src/pack.rs .persist*2 TempFile::create fs::remove_file tmp.write_all*5
 refs/src/publish.rs .append*2 .create_new .persist*2 .persist_new*3 .set_permissions*2 Lock::take*3 TempFile::create TempFile::new*2 file.write_all*3 fs::create_dir fs::create_dir_all fs::hard_link*4 fs::remove_dir*3 fs::remove_file*5 fs::rename fs::symlink lock.commit*2 lock.write_all writeln!
 refs/src/table/compact.rs Lock::take fs::remove_file

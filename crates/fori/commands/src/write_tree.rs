@@ -43,8 +43,7 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
         let mut checked = lock.check(ctx, updates)?;
         let root = checked.tree(ctx, &objects)?;
         let id = subtree(&store, root, prefix)?;
-        // As in write_index_as_tree, failure to cache a finished tree isn't fatal.
-        let _ = checked.refresh(ctx);
+        checked.publish(ctx)?;
         id
     } else {
         let index = Snapshot::<H>::read(path)?;

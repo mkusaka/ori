@@ -729,7 +729,7 @@ impl<H: HashKind> CheckedIndex<H> {
     fn finish(mut self, ctx: &Context<'_>, optional: bool, edit: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.encoded.is_none() {
             if self.updates.is_empty() {
-                return Ok(());
+                return self.lock.close().map(drop);
             }
             self.encode(ctx, None)?;
         }

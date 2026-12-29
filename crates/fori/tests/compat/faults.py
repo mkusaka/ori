@@ -397,7 +397,7 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
 
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
-                 full=False, diagnostics=None, volume=None):
+                 full=False, diagnostics=None, volume=None, baseline=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -587,8 +587,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                       writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
+                if (phase == 'before' and not oracle and writer in ('stash-drop', 'stash-pop') and io_site
+                        and io_site[0] == 'rename' and io_site[2] == '.git/refs/stash'
+                        and r.git('rev-parse refs/stash') != receipts[1][b'refs/stash']):
+                    raise RuntimeError('failed stash rename changed the selected entry')
                 if not interrupted or (phase == 'after' and not retry_error):
                     writers.check_publication(r, writer)
+                if not oracle and interrupted_io and p.returncode and phase == 'before':
+                    writers.check_first_failure(r, writer, p)
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
@@ -621,6 +627,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         r.git('cat-file -e ' + r.missing)
                     if writer in ('remote-http', 'remote-https') and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
                         raise RuntimeError('retry did not publish download')
+                if baseline is not None and not retry_error:
+                    image = writers.retry_state(r, opts.kind.split('-')[0])
+                    if not interrupted_io:
+                        baseline.update(image)
+                    else:
+                        writers.compare_retry(baseline, image, r, writer, io_site)
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:

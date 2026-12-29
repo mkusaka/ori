@@ -169,11 +169,11 @@ impl Recovery {
     }
 }
 
-fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsString, TempFile)> {
+fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsString, fori_core::ClosedTemp)> {
     let name = role_name(path, role);
     let mut file = TempFile::create(root.join(&name), FileMode::Normal)?;
     file.write_all(data).map_err(|e| Error::io("write", file.path(), e))?;
-    Ok((name, file))
+    Ok((name, file.close()?))
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[OsString]) -> Result<ExitStatus> {
@@ -557,8 +557,7 @@ fn resolve<H: HashKind>(
                 dir.retain();
             }
             for file in [base_file, local_file, remote_file] {
-                let name = file.path().to_owned();
-                file.persist(&name)?;
+                file.keep();
             }
         }
         eprintln!("merge of {label} failed");

@@ -540,7 +540,7 @@ enum Phase {
 }
 
 pub(super) struct Permit {
-    _lock: Option<Lock>,
+    _lock: Option<fori_core::ClosedLock>,
 }
 
 #[derive(Clone, Copy)]
@@ -563,7 +563,7 @@ impl Invocation {
             drop(hooks.configured("pre-auto-gc")?);
         }
         let path = ctx.repo.layout.objects_dir.join("maintenance");
-        match Lock::take(&path, FileMode::Normal) {
+        match Lock::take(&path, FileMode::Normal).and_then(Lock::close) {
             Ok(_) if self.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto => Ok(None),
             Ok(lock) => Ok(Some(Permit { _lock: Some(lock) })),
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {

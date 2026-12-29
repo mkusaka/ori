@@ -272,10 +272,33 @@ impl<H: HashKind> Files<H> {
         if let Some(method) = self.sync {
             fori_core::fsync_with(output.file(), method).map_err(|e| Error::io("sync reflog", &path, e))?;
         }
+        let restore = advance && name.as_bytes() == b"refs/stash";
+        let installed = if restore {
+            Some(output.file().metadata().map_err(|e| Error::io("stat reflog", &path, e))?)
+        } else {
+            None
+        };
         output.commit()?;
         crate::published();
         if advance {
-            hold.commit()?;
+            hold.commit_or_rollback(|| {
+                use std::os::unix::fs::MetadataExt;
+                let Some(expected) = installed else { return Ok(()) };
+                // The ref lock still excludes stash pushes. Do not undo a replaced log.
+                let mut prior = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+                prior.write_all(&log.0).map_err(|e| Error::io("restore reflog", &path, e))?;
+                crate::publish::adjust(prior.file(), &path, self.shared)?;
+                if let Some(method) = self.sync {
+                    fori_core::fsync_with(prior.file(), method).map_err(|e| Error::io("sync reflog", &path, e))?;
+                }
+                let prior = prior.close()?;
+                let current = fs::symlink_metadata(&path).map_err(|e| Error::io("stat reflog", &path, e))?;
+                let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+                if stamp(&current) != stamp(&expected) {
+                    return Err(Error::invalid("stash log changed during rollback"));
+                }
+                prior.commit()
+            })?;
             crate::published();
         }
         Ok(())

@@ -129,7 +129,12 @@ impl Guard {
         &self.0
     }
 
-    fn publish(self, to: &Path, new: bool) -> Result<()> {
+    pub fn keep(self) {
+        check_interrupt();
+        live().retain(|file| !Arc::ptr_eq(file, &self.0));
+    }
+
+    fn publish(&self, to: &Path, new: bool) -> Result<()> {
         check_interrupt();
         let mut files = live();
         if new {
@@ -227,8 +232,7 @@ impl TempFile {
     pub fn into_closed_path(self) -> Result<PathBuf> {
         let guard = self.close()?;
         let path = guard.0.to_path_buf();
-        check_interrupt();
-        live().retain(|f| !Arc::ptr_eq(f, &guard.0));
+        guard.keep();
         Ok(path)
     }
 
@@ -341,5 +345,14 @@ impl ClosedLock {
 
     pub fn commit(self) -> Result<()> {
         self.guard.publish(&self.target, false)
+    }
+
+    /// On rename failure the lock must still exclude writers during rollback.
+    pub fn commit_or_rollback(self, rollback: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.guard.publish(&self.target, false).inspect_err(|_| {
+            if let Err(error) = rollback() {
+                eprintln!("warning: rollback failed: {error}");
+            }
+        })
     }
 }

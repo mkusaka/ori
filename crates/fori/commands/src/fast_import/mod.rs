@@ -259,6 +259,8 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
         }
     }
     state.checkpoint(ctx)?;
+    // The final checkpoint also opens a fresh, empty pack.
+    state.objects.pack.finish_import(&state.opts.install, 0)?;
     if state.opts.stats {
         let stats = &state.objects.stats;
         eprintln!(

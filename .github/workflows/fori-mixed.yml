@@ -198,7 +198,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.io != ''
     name: writer errors ${{ matrix.os }} ${{ matrix.shard }}
-    timeout-minutes: 60
+    # Every write gets a persistent failure and a clean-run state comparison.
+    timeout-minutes: 90
     strategy:
       max-parallel: 4
       fail-fast: false

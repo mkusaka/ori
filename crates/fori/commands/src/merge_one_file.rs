@@ -141,7 +141,30 @@ pub(super) fn apply<H: HashKind>(
                 );
                 return Ok(ExitStatus::Failure);
             }
-            if ours.is_none() && before.is_some() {
+            if ours.is_none()
+                && let Some(actual) = before
+            {
+                // A failed index publication can leave the exact stage-three addition on disk.
+                let mut cursor = base.index.cursor();
+                if cursor.get(name, 1)?.is_none()
+                    && cursor.get(name, 2)?.is_none()
+                    && cursor.get(name, 3)?.is_some_and(|e| e.id == theirs.id && e.mode == theirs.mode)
+                    && matches!(theirs.mode, 0o100644 | 0o100755)
+                    && actual.mode & 0o170100 == theirs.mode & 0o170100
+                    && cleaner.read_raw_stat(name, &mut body)? == Some(actual)
+                    && hash_object::<H>(ObjectKind::Blob, &body)? == theirs.id
+                {
+                    drop(cleaner);
+                    updates.push(name, Action::Stage(0, theirs.id, theirs.mode, actual.stat, Default::default()));
+                    LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish_after(ctx, || {
+                        if tree.stat(path)? != before {
+                            return Err(Error::invalid("merge destination changed"));
+                        }
+                        Ok(())
+                    })?;
+                    announce(ctx, message, name)?;
+                    return Ok(ExitStatus::Success);
+                }
                 announce(ctx, message, name)?;
                 eprintln!("ERROR: untracked {label} is overwritten by the merge.");
                 return Ok(ExitStatus::Failure);

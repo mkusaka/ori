@@ -112,6 +112,7 @@ pub(crate) fn probe_composition(git: &Path) -> Result<Option<bool>> {
         return Err(Error::invalid("pathname probe replaced"));
     }
     fs::remove_file(&nfc).map_err(|e| Error::io("remove pathname probe", &nfc, e))?;
+    fori_core::close(file).map_err(|e| Error::io("close pathname probe", &nfc, e))?;
     Ok(Some(accessible))
 }
 

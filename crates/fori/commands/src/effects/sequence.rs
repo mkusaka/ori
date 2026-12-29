@@ -120,11 +120,9 @@ pub(crate) fn refresh_snapshot<H: HashKind>(
     // SKIP_IF_UNCHANGED tests cache_changed, not has_racy_timestamp.
     // A racy entry required comparing content, not necessarily a write.
     updates.force_write = false;
-    if let Some(reservation) = held
-        && !updates.is_empty()
-    {
+    if let Some(reservation) = held {
+        published = !updates.is_empty();
         reservation.bind(base)?.check(ctx, updates)?.publish(ctx)?;
-        published = true;
     }
     Ok(Refresh { blocked, clean, published })
 }

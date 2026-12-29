@@ -269,6 +269,151 @@ def check_acknowledged(r, receipts, writer):
             raise RuntimeError('lost stashed work')
 
 
+def retry_state(r, algorithm):
+    from state import snapshot
+    import os
+    import re
+    import overlap
+    image = snapshot(overlap.GIT, r.base, r.env, algorithm)
+    for name in ('io.log', 'injected'):
+        image.pop(name, None)
+    for name, entry in list(image.items()):
+        if isinstance(entry, tuple) and isinstance(entry[1], bytes):
+            image[name] = entry[0], entry[1].replace(os.fsencode(r.base), b'<ROOT>')
+        if re.fullmatch(r'repo/\.merge_file_[a-z0-9]{6}', name):
+            image.setdefault('inspection files', []).append(image.pop(name))
+    if 'inspection files' in image:
+        image['inspection files'].sort()
+    return image
+
+
+def check_first_failure(r, writer, result):
+    if writer in STASH_PUSH + STASH_POP + ('stash-save', 'stash-pop'):
+        tip = r.run('rev-parse --verify refs/stash')
+        if not tip.returncode and tip.stdout.strip() in result.stderr and b'stash@{0}' in result.stderr:
+            if r.git('rev-parse stash@{0}') != tip.stdout.strip() or r.run('show stash@{0}:two').stdout != b'saved\n':
+                raise RuntimeError('named stash lost tracked content')
+            if writer in STASH_PUSH + STASH_POP and r.run('show stash@{0}^3:extra').stdout != b'untracked edit\n':
+                raise RuntimeError('named stash lost untracked content')
+            r.first_stash = tip.stdout.strip()
+    elif writer == 'module-add' and (r.root/'.gitmodules').exists():
+        if (r.git('config -f .gitmodules submodule.sub.path') != b'sub'
+                or r.git('config -f .gitmodules submodule.sub.url') != b'../source'
+                or r.git('config submodule.sub.active') != b'true'
+                or r.git('config submodule.sub.url') != bytes((r.root/'../source').resolve())
+                or r.git('-C sub rev-parse HEAD') != r.git('-C ../source rev-parse HEAD')
+                or r.git('-C sub status --porcelain') or (r.root/'sub/two').read_bytes() != b'two\n'):
+            raise RuntimeError('incomplete named submodule')
+
+
+# Only after verifying the first failure's named content, never by exit status alone.
+ACCEPTED_RETRY = {
+    'stash-again': 'A second push can add an entry above the complete original stash.',
+    'stash-reset': 'A clean retry need not repeat the interrupted reset metadata update.',
+    'pop-staged': 'The restored file can remain staged if the first unstage failed.',
+    'reset-log': 'Retry can repeat the HEAD line written before the branch log failed.',
+}
+
+
+def stash_view(image):
+    # Compare logical records across different compaction boundaries, including unrelated logs.
+    view = image.copy()
+    root = 'repo/.git/reftable/'
+    if root + 'tables.list' in view:
+        mode, stack = view.pop(root + 'tables.list')
+        view['stack mode'] = mode
+        for name in stack.decode().splitlines():
+            permissions, table = view.pop(root + name)
+            for key in sorted(k for k in table if isinstance(k, tuple)):
+                kind, ref = key[:2]
+                path = 'repo/.git/' + ('logs/' if kind == 'log' else '') + ref.decode()
+                if kind == 'ref' and ref not in (b'refs/stash', b'ORIG_HEAD'):
+                    path = 'table:' + path
+                if kind == 'log':
+                    view.setdefault(path, (permissions, []))[1].append(table[key])
+                else:
+                    view[path] = permissions, table[key][1:]
+    else:
+        for name in ('HEAD', 'refs/stash'):
+            path = 'repo/.git/logs/' + name
+            mode, lines = view[path]
+            view[path] = mode, lines.splitlines(keepends=True)
+    return view
+
+
+def stash_difference(r, expected, actual, path):
+    old, new = stash_view(expected), stash_view(actual)
+    saved = old['references'][b'refs/stash'][1]
+    if r.first_stash != saved or saved not in r.git('reflog show --format=%H stash').splitlines():
+        return None
+    if path == 'two':
+        if (r.git('reflog show --format=%H stash').splitlines() != [r.git('rev-parse stash'), saved]
+                or new['repo/.git/refs/stash'][0] != old['repo/.git/refs/stash'][0]):
+            return None
+        refs = new['references'].copy()
+        refs[b'refs/stash'] = old['references'][b'refs/stash']
+        new['references'] = refs
+        new['repo/.git/refs/stash'] = old['repo/.git/refs/stash']
+        log = 'repo/.git/logs/refs/stash'
+        mode, entries = new[log]
+        new[log] = mode, entries[:-1]
+        extra = set(r.git('rev-list --objects --no-object-names stash ^stash@{1}').splitlines())
+        extra.difference_update(old['objects'])
+        new['objects'] = {k: v for k, v in new['objects'].items() if k not in extra}
+        return 'stash-again' if new == old else None
+    if path in ('.git/index.lock', '.git/ORIG_HEAD.lock', '.git/logs/HEAD', '.git/reftable/tmp', '.git/reftable/tables.list.lock'):
+        if b'ORIG_HEAD' not in new['references']:
+            old['references'] = old['references'].copy()
+            old['references'].pop(b'ORIG_HEAD')
+            old.pop('repo/.git/ORIG_HEAD')
+        log = 'repo/.git/logs/HEAD'
+        if old[log] != new[log]:
+            mode, entries = old[log]
+            old[log] = mode, entries[:-1]
+        return 'stash-reset' if new == old else None
+
+
+def retry_difference(r, writer, path, changed, expected, actual):
+    log = 'repo/.git/logs/HEAD'
+    if (writer in ('reset-merge', 'reset-keep') and path == '.git/logs/refs/heads/main'
+            and changed == [log]):
+        mode, lines = expected[log]
+        if actual[log] == (mode, lines + lines.splitlines(keepends=True)[-1]):
+            return 'reset-log'
+    if not hasattr(r, 'first_stash'):
+        return None
+    if writer in STASH_PUSH + ('stash-save',):
+        return stash_difference(r, expected, actual, path)
+    index = 'repo/.git/index'
+    if writer in STASH_POP + ('stash-pop',) and path == '.git/index.lock' and changed == [index]:
+        mode, before = expected[index]
+        after = actual[index][1]
+        if (actual[index][0] == mode and after['checksum'] and r.run('show :two').stdout == b'saved\n'
+                and (r.root/'two').read_bytes() == b'saved\n' and not r.git('ls-files -u')):
+            def other(entries):
+                result = {}
+                for k, v in entries.items():
+                    if isinstance(k, tuple) and k[-1] == b'TREE':
+                        continue  # Staging changes the derived cache tree too.
+                    if isinstance(k, int) and v['path'] == b'two':
+                        v = {f: v[f] for f in ('path', 'mode', 'flags', 'stage')}
+                    result[k] = v
+                return result
+            if other(before) == other(after):
+                return 'pop-staged'
+
+
+def compare_retry(expected, actual, r=None, writer=None, site=None):
+    changed = sorted(key for key in expected.keys() | actual.keys() if expected.get(key) != actual.get(key))
+    if changed:
+        reason = retry_difference(r, writer, site[2], changed, expected, actual) if site else None
+        if not reason:
+            raise RuntimeError(('retry differs from uninterrupted run', changed))
+        print('accepted retry difference', writer, site, reason, ACCEPTED_RETRY[reason], flush=True)
+    else:
+        print('PASS retry state', writer, site, flush=True)
+
+
 def disk_state(r, writer):
     if writer == 'fetch':
         remote = r.git('for-each-ref --format=%(objectname) refs/remotes/origin/main').decode()
@@ -504,6 +649,13 @@ def check_publication(r, writer):
             if int.from_bytes(pack.read_bytes()[8:12], 'big') != r.thin_count + 1:
                 raise RuntimeError('missing appended thin base')
             r.git('cat-file -e ' + r.target_blob)
+    elif writer == 'module-add':
+        if (r.git('rev-parse :sub') != r.git('-C sub rev-parse HEAD')
+                or r.git('show :.gitmodules') != (r.root/'.gitmodules').read_bytes().rstrip(b'\n')):
+            raise RuntimeError('incomplete submodule registration')
+    elif writer in ('merge-index', 'merge-one-file'):
+        if (r.root/'three').read_bytes() != b'two\n' or r.oid(':three') != r.oid(':two') or r.git('ls-files -u'):
+            raise RuntimeError('incomplete stage-three addition')
     elif writer == 'merge-content':
         if (r.root/'two').read_bytes() != b'left\ncommon\nright\n' or r.git('show :two') != b'left\ncommon\nright':
             raise RuntimeError('missing content merge')
@@ -742,6 +894,11 @@ def prepare(r, name):
                 (r.root/'two').write_text(text + '\n')
                 r.git('stash push -qm ' + text)
             r.older = r.git('rev-parse stash@{1}')
+            if name == 'stash-pop':
+                # A racy, unchanged sibling otherwise adds a random final status write.
+                import os
+                os.utime(r.root/'one', (1000000000, 1000000000))
+                r.git('update-index --refresh')
         elif name == 'checkout-topic':
             r.git('switch -qc topic')
             r.published = r.commit('three')

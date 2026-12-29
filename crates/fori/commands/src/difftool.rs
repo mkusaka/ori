@@ -143,7 +143,7 @@ impl<H: HashKind> Side<'_, H> {
         &'a self,
         objects: &ObjectStore<H>,
         buf: &mut Vec<u8>,
-        files: &'a mut Option<(TempFile, BlobDir)>,
+        files: &'a mut Option<(fori_core::ClosedTemp, BlobDir)>,
     ) -> Result<&'a OsStr> {
         match self {
             Self::Missing => Ok(OsStr::new("/dev/null")),
@@ -155,7 +155,7 @@ impl<H: HashKind> Side<'_, H> {
                 let dir = BlobDir::create()?;
                 let mut tmp = TempFile::create(dir.0.join(base), FileMode::Private)?;
                 tmp.write_all(buf).map_err(|e| Error::io("write", tmp.path(), e))?;
-                Ok(files.insert((tmp, dir)).0.path().as_os_str())
+                Ok(files.insert((tmp.close()?, dir)).0.path().as_os_str())
             }
         }
     }

@@ -380,6 +380,9 @@ fn checked<H: HashKind>(
                 message: &msg,
             };
             if let Err(error) = refs::try_publish_as(ctx, &*store, &[edit], &committer)? {
+                if matches!(error.reason(), fori_core::Reason::Io { .. }) {
+                    return Err(error);
+                }
                 report_ref("ORIG_HEAD", &error);
             }
         }

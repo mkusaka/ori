@@ -391,7 +391,11 @@ pub(crate) fn remote_head<H: HashKind>(
         };
         // Even a create-only attempt that finds an existing HEAD runs preparing.
         let committer = ctx.repo.config.reflog_ident()?;
-        let _ = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?;
+        if let Err(error) = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?
+            && matches!(error.reason(), fori_core::Reason::Io { .. })
+        {
+            return Err(error);
+        }
         if let Some(old) = previous {
             let (description, old_name): (&[u8], Vec<u8>) = match old {
                 fori_refs::Target::Symbolic(old) if old != target.as_bytes() => {

@@ -71,10 +71,14 @@ impl Rules {
         path: &Path,
         maildir: bool,
         mut create: impl FnMut() -> Result<W>,
+        close: impl Fn(W) -> io::Result<()>,
     ) -> Result<bool> {
         let mut input = input;
         let mut buf = Vec::new();
         let mut current: Option<BufWriter<W>> = None;
+        let finish = |dest: BufWriter<W>| {
+            close(dest.into_inner().map_err(|e| output_error(e.into_error()))?).map_err(output_error)
+        };
         let mut bare = false;
         loop {
             buf.clear();
@@ -96,8 +100,8 @@ impl Rules {
                 }
                 current = Some(BufWriter::new(create()?));
             } else if !bare && envelope(line) {
-                if let Some(mut prev) = current.take() {
-                    prev.flush().map_err(output_error)?;
+                if let Some(prev) = current.take() {
+                    finish(prev)?;
                 }
                 if maildir {
                     return Ok(true);
@@ -114,8 +118,8 @@ impl Rules {
                 dest.write_all(line).map_err(output_error)?;
             }
         }
-        if let Some(mut dest) = current {
-            dest.flush().map_err(output_error)?;
+        if let Some(dest) = current {
+            finish(dest)?;
         } else if path != Path::new("-") {
             eprintln!("error: empty mbox: '{}'", path.display());
             return Ok(false);
@@ -224,7 +228,7 @@ pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<
     for name in if files.is_empty() { &stdin[..] } else { files } {
         let path = cwd.join(name);
         if name == "-" {
-            if !rules.read(io::stdin().lock(), Path::new("-"), false, &mut create)? {
+            if !rules.read(io::stdin().lock(), Path::new("-"), false, &mut create, fori_core::close)? {
                 return Ok(ExitStatus::Failure);
             }
             continue;
@@ -233,7 +237,7 @@ pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<
         let paths = if maildir { maildir_paths(&path)? } else { vec![path] };
         for file in paths {
             let input = File::open(&file).map_err(|e| Error::io("open mbox", &file, e))?;
-            if !rules.read(BufReader::new(input), &file, maildir, &mut create)? {
+            if !rules.read(BufReader::new(input), &file, maildir, &mut create, fori_core::close)? {
                 return Ok(ExitStatus::Failure);
             }
         }
@@ -260,10 +264,16 @@ mod tests {
                 }
             }
             let mut count = 0;
-            rules.read(input.as_slice(), Path::new("-"), false, || {
-                count += 1;
-                Ok(io::sink())
-            })?;
+            rules.read(
+                input.as_slice(),
+                Path::new("-"),
+                false,
+                || {
+                    count += 1;
+                    Ok(io::sink())
+                },
+                |_| Ok(()),
+            )?;
             assert!(count <= input.len());
         }
         Ok(())

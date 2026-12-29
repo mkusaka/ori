@@ -89,6 +89,7 @@ pub(super) fn write<H: HashKind>(
             let prior = if maps.is_some() { Stamp::get(&sidecar)? } else { None };
             options.pack_path = Some(path.clone());
             store.receive_pack(file.file(), &options)?;
+            file.discard()?;
             if let Some(cruft) = &selection.cruft {
                 let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
                 let start = selection.ids.len() - remaining.len();

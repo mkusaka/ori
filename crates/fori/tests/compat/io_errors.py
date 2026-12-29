@@ -24,7 +24,17 @@ EQUIVALENT = {
 }
 
 
-def table_unlink(op, path):
+def unordered_leaf(op, path):
+    # Loose publication order follows a hash map; target the actual object.
+    if op == 'link' and re.fullmatch(r'[0-9a-f]{38}|[0-9a-f]{62}', path):
+        return True
+    if op == 'close' and re.fullmatch(r'\.git/reftable/0x[0-9a-f]+-0x[0-9a-f]+-#\.ref\.lock', path):
+        return True
+    if op == 'rename' and path == '.git/refs/stash':
+        return True
+    # Journal retirement walks a directory, after an optional index refresh.
+    if op == 'close' and path.startswith(('.git/rebase-merge/', '.git/rebase-apply/', '.git/sequencer/')):
+        return path.endswith('.lock')
     # Directory enumeration changes with each table's random filename.
     return op == 'unlink' and (path == 'tables.list' or re.fullmatch(r'0x[0-9a-f]+-0x[0-9a-f]+-#\.ref', path))
 
@@ -50,14 +60,14 @@ def sites(log, root):
         path = re.sub(r'(^|/)git-blob-[a-zA-Z0-9]{6}/', r'\1git-blob-#/', path)
         path = re.sub(r'(^|/)\.merge_file_[0-9a-z]{6}$', r'\1.merge_file_#', path)
         counts[op] += 1
-        if table_unlink(op, path):
+        if unordered_leaf(op, path):
             counts[op, path] += 1
             yield op, counts[op, path], path
         else:
             yield op, counts[op], path
 
 
-# Exercise both the midpoint and a data write, not just metadata setup.
+# Require the distinguishing data write even if the fixture changes.
 FULL_DISK = {'clone-local': '../copy/two', 'fetch': '.git/FETCH_HEAD',
              'gc-full': '.git/objects/pack/tmp', 'linked-add': '../.fori-stage-#/.fori-stage-#/two',
              'checkout-merge': 'two', 'merge-autostash': 'two', 'stash-untracked': 'two',
@@ -84,8 +94,9 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         if full:
             assert op == 'write' and error == errno.ENOSPC
             env['OV_IO_FULL'] = '1'
-        if table_unlink(op, path):
-            env['OV_IO_LEAF'] = path.replace('#', '????????')
+        if unordered_leaf(op, path):
+            leaf = path.replace('#', '????????')
+            env['OV_IO_LEAF'] = str(root / leaf) if op in ('close', 'rename') else leaf
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
@@ -176,6 +187,26 @@ def controls(trace, base):
     assert list(purposes([('write', 1, FULL_DISK['linked-add'])], 'linked-add')) == [('write', '../linked/two', 1)]
     assert list(replays('add-path', [('write', 1, index)])) == [
         (('write', 1, index), ('write', index, 1), full) for full in (True, False)]
+    chunks = [('write', n, index) for n in range(1, 5)]
+    assert [site for site, _, full in replays('add-path', chunks) if full] == chunks
+    try:
+        writers.compare_retry({'repo/edit': (33188, b'saved')}, {'repo/edit': (33188, b'')})
+    except RuntimeError as exc:
+        assert exc.args[0][1] == ['repo/edit']
+    else:
+        raise RuntimeError('accepted a truncated retry')
+    log = 'repo/.git/logs/HEAD'
+    site = ('write', 1, '.git/logs/refs/heads/main', errno.ENOSPC)
+    original = {log: (33188, b'old\nreset\n')}
+    repeated = {log: (33188, b'old\nreset\nreset\n')}
+    assert writers.retry_difference(None, 'reset-merge', site[2], [log], original, repeated) == 'reset-log'
+    for writer, state in [('reset-merge', {log: (33188, b'old\nother\n')}), ('switch', repeated),
+                          ('reset-merge', dict(repeated, lost=b''))]:
+        try:
+            writers.compare_retry(original, state, None, writer, site)
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted unrelated retry difference')
     counts = Counter()
     compare(128, ('retry', 1), None, (1, ('retry', 128)), counts)
     assert counts == {'both refused': 1}
@@ -259,15 +290,14 @@ def compare(code, retry_error, peer, git, counts):
 def replays(writer, events):
     sites = list(zip(events, purposes(events, writer), strict=True))
     writes = [row for row in sites if row[0][0] == 'write']
-    persistent = [writes[len(writes) // 2]] if writes else []
+    # Keep every ordinal: successive writes to one file can fail differently.
     if writer in FULL_DISK:
         if len(writes) < 3:
             raise RuntimeError(('no mid-command write', writer))
         targets = [row for row in writes if row[0][2] == FULL_DISK[writer]]
         if not targets:
             raise RuntimeError(('missing full disk target', writer, FULL_DISK[writer]))
-        persistent.extend(targets)
-    for site, purpose in dict.fromkeys(persistent):
+    for site, purpose in writes:
         yield site, purpose, True
     for event, purpose in sites:
         yield event, purpose, False
@@ -287,7 +317,8 @@ def effects(opts, trial):
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
         for writer in opts.effects:
             try:
-                candidate = trial(opts, writer)
+                baseline = {}
+                candidate = trial(opts, writer, baseline=baseline)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
                 trials = list(replays(writer, candidate))
@@ -316,11 +347,29 @@ def effects(opts, trial):
                     site = (op, nth, path, error)
                     try:
                         diagnostics = []
-                        code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics)
+                        code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
+                                                  baseline=baseline if op == 'write' else None)
+                        if not code and writer == 'clone-claimed' and op == 'close' and path.endswith('/ä'):
+                            raise RuntimeError('ignored pathname probe close')
+                        if not code and writer == 'clone-claimed' and op == 'link' and '/modules/sub/objects/' in path:
+                            raise RuntimeError('ignored child object link I/O error')
+                        if writer in ('merge-index', 'merge-one-file') and path in ('.git/index', '.git/index.lock'):
+                            if not code or retry_error:
+                                raise RuntimeError(('stage-three retry failed', code, retry_error))
+                        if not code and op == 'close' and writer in (
+                                'mailsplit', 'mailinfo', 'mergetool', 'difftool', 'pack-objects', 'import-checkpoint',
+                                'maintenance-pack', 'pack-branches', 'write-tree'):
+                            raise RuntimeError('ignored output or guard close')
                         if (not code and op == 'close' and path.endswith('.lock')
                                 and path.startswith(('.git/sequencer/', '.git/rebase-apply/', '.git/rebase-merge/'))):
                             raise RuntimeError('ignored journal close')
-                        if writer == 'repack-rollup' and op == 'rename' and path.endswith('/multi-pack-index-chain'):
+                        if writer == 'module-add' and path in ('.git/index', '.git/index.lock') and (not code or retry_error):
+                            raise RuntimeError(('submodule registration retry failed', code, retry_error))
+                        if writer in ('stash-drop', 'stash-pop') and op == 'rename' and path == '.git/refs/stash':
+                            if not code or (writer == 'stash-drop' and retry_error):
+                                raise RuntimeError(('stash rollback failed', code, retry_error))
+                            retries['stash rollback verified'] += 1
+                        elif writer == 'repack-rollup' and op == 'rename' and path.endswith('/multi-pack-index-chain'):
                             # The old chain must still name both inputs until the replacement is visible.
                             if not code:
                                 raise RuntimeError('ignored chain publication failure')

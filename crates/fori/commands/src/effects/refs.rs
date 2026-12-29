@@ -575,7 +575,11 @@ pub(crate) fn cleanup_auto_merge<H: HashKind>(
         follow: Follow::NoDeref,
         message: b"",
     }];
-    // sequencer.c: cleanup is best effort except for a transaction hook veto.
-    let _ = try_publish_as(ctx, refs, &edits, committer)?;
+    // A refused cleanup is optional; a failed filesystem operation is not.
+    if let Err(error) = try_publish_as(ctx, refs, &edits, committer)?
+        && matches!(error.reason(), fori_core::Reason::Io { .. })
+    {
+        return Err(error);
+    }
     Ok(())
 }
