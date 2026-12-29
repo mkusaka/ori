@@ -1,7 +1,8 @@
 #!/bin/sh
 # The steps of .github/workflows/proofs.yml:
 #   ci.sh list|shares|libraries|run I/N
-# IDS has the proofs to run. For a push it is empty, and BEFORE is the commit that the branch had.
+# IDS names optional proofs. Empty IDS and BEFORE run everything, including on grouped pushes.
+# Set BEFORE locally to compare against a known base, not a potentially skipped pending push.
 set -eu
 cd "$(dirname "$0")/../.."
 

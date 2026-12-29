@@ -5,32 +5,8 @@ use fori_core::{Error, HashKind, Id, Result};
 
 use crate::{History, Position};
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Side {
-    Left,
-    Right,
-    Common,
-    Older,
-}
-
-impl Side {
-    fn joined(self, other: Self) -> Self {
-        if self == other {
-            self
-        } else if self == Self::Older || other == Self::Older {
-            Self::Older
-        } else {
-            Self::Common
-        }
-    }
-}
-
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Goal {
-    First,
-    All,
-    Counts,
-}
+mod paint;
+use paint::{Goal, Side};
 
 struct Mark {
     side: Side,
@@ -161,35 +137,20 @@ impl<H: HashKind> History<'_, H> {
         }
         let mut steps = 0usize;
         while let Some((generation, time, _, pos)) = f.queue.pop() {
-            // Inspect the buckets before removing the head. Only below the
-            // generation ceiling is every unvisited parent behind its child.
-            if f.pending.common == 0 {
-                if f.pending.left == 0 && f.pending.right == 0 {
-                    // In unordered history stale paint may still have to
-                    // eliminate earlier candidates or correct ahead/behind.
-                    if generation < ceiling || (goal != Goal::Counts && f.live_candidates <= 1) {
-                        break;
-                    }
-                } else if goal != Goal::Counts && generation < ceiling && (f.pending.left == 0 || f.pending.right == 0)
-                {
-                    break;
-                }
+            if goal.stop(generation, ceiling, f.pending.left, f.pending.right, f.pending.common, f.live_candidates) {
+                break;
             }
             let Some(mark) = f.marks.get_mut(&pos) else { continue };
             mark.queued = false;
             let side = mark.side;
             f.pending.remove(side);
             steps = steps.saturating_add(1);
-            let inherit = if side == Side::Common {
+            let (candidate, inherit) = side.parents(goal, generation, ceiling);
+            if candidate {
                 f.candidates.push((time, pos));
                 f.live_candidates = f.live_candidates.saturating_add(1);
-                if goal == Goal::First && generation < ceiling {
-                    break;
-                }
-                Side::Older
-            } else {
-                side
-            };
+            }
+            let Some(inherit) = inherit else { break };
             for i in 0..self.get(pos)?.parents.len() {
                 if let Some(&parent) = self.get(pos)?.parents.get(i) {
                     f.add(self, parent, inherit)?;
