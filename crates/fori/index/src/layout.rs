@@ -6,6 +6,8 @@ use super::{
 use fori_core::{Error, HashKind, Id, Result};
 use std::ops::Range;
 
+mod name;
+
 #[derive(Clone, Copy)]
 pub(super) struct Span {
     pub offset: u32,
@@ -21,7 +23,7 @@ impl Span {
     }
     #[inline]
     pub(super) fn path(self, names: &[u8]) -> Result<&[u8]> {
-        names.get(self.name as usize..).and_then(|s| s.get(..self.len as usize)).ok_or_else(bad)
+        name::path(names, self.name as usize, self.len as usize).ok_or_else(bad)
     }
     // The fixed fields stay in the image. Project only when a consumer needs them.
     pub(super) fn entry<'a, H: HashKind>(self, bytes: &[u8], path: &'a [u8], valid: bool) -> Result<Entry<'a, H>> {
@@ -73,12 +75,11 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
     let suffix = take(data, memchr::memchr(0, data).ok_or_else(bad)?)?;
     take(data, 1)?;
     let name = names.len();
-    let len = keep.checked_add(suffix.len()).ok_or_else(bad)?;
-    if len > limit.saturating_sub(name) {
-        return Err(Error::unsupported("expanded index names exceed storage limit"));
-    }
-    let start = name.checked_sub(previous).ok_or_else(bad)?;
-    names.extend_from_within(start..start + keep);
+    let (prefix, len) = name::expanded(name, previous, keep, suffix.len(), limit).map_err(|error| match error {
+        name::Failure::Invalid => bad(),
+        name::Failure::Limit => Error::unsupported("expanded index names exceed storage limit"),
+    })?;
+    names.extend_from_within(prefix);
     names.extend_from_slice(suffix);
     Ok((name, len))
 }
@@ -86,14 +87,7 @@ fn compressed(data: &mut &[u8], names: &mut Vec<u8>, previous: usize, limit: usi
 #[inline]
 fn plain(data: &mut &[u8], expected: usize, header: usize) -> Result<usize> {
     let len = if expected == 4095 { memchr::memchr(0, data).filter(|&n| n >= 4095).ok_or_else(bad)? } else { expected };
-    let Some((_, tail)) = data.split_at_checked(len) else { return Err(bad()) };
-    // The header and name are disjoint parts of this row, both in the image.
-    let pad = 8 - ((header + len) % 8);
-    let Some((padding, next)) = tail.split_at_checked(pad) else { return Err(bad()) };
-    if padding.iter().any(|&b| b != 0) {
-        return Err(bad());
-    }
-    *data = next;
+    *data = name::next(data, header, len).ok_or_else(bad)?;
     Ok(len)
 }
 
@@ -292,4 +286,39 @@ impl Layout {
         }
         Ok(layout)
     }
+}
+
+#[test]
+fn aligned_names_still_require_eight_zero_bytes() -> Result<()> {
+    // The 62-byte SHA-1 header and two-byte name end on a row boundary.
+    let row = b"ab\0\0\0\0\0\0\0\0next";
+    let mut data = row.as_slice();
+    assert_eq!(plain(&mut data, 2, 62)?, 2);
+    assert_eq!(data, b"next");
+    for i in 2..10 {
+        let mut short = &row[..i];
+        assert!(plain(&mut short, 2, 62).is_err());
+        assert_eq!(short, &row[..i]);
+        let mut corrupt = *row;
+        corrupt[i] = 1;
+        let mut data = corrupt.as_slice();
+        assert!(plain(&mut data, 2, 62).is_err());
+        assert_eq!(data, corrupt);
+    }
+    Ok(())
+}
+
+#[test]
+fn compressed_name_uses_only_the_last_prefix_and_fits_exactly() -> Result<()> {
+    let mut names = b"olderdir/a".to_vec();
+    let mut data = b"\x01b\0next".as_slice();
+    assert!(compressed(&mut data, &mut names, 5, 14).is_err());
+    assert_eq!(names, b"olderdir/a");
+    let mut data = b"\x01b\0next".as_slice();
+    let (start, len) = compressed(&mut data, &mut names, 5, 15)?;
+    assert_eq!(name::path(&names, start, len), Some(b"dir/b".as_slice()));
+    assert_eq!(names, b"olderdir/adir/b");
+    assert_eq!(data, b"next");
+    assert_eq!(name::path(&names, start, usize::MAX), None);
+    Ok(())
 }

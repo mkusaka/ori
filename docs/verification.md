@@ -585,6 +585,34 @@ continuation tests, shifts, cursor advancement, the overflow guard, accumulation
 and pairing. A Rust test checks a maximal source, extended zero target, all shorter
 prefixes and invalid tenth bytes in either field.
 
+### F17 — index name spans and row boundaries
+
+`compat/verify/fori_name.rs` imports the production helpers from
+`crates/fori/index/src/layout/name.rs`. `layout.rs` uses them for both borrowed
+names in the index image and expanded names in the version 4 arena.
+
+* `Span::path` uses `path` to select exactly the requested bytes. It rejects
+  an invalid start or length, including a mathematical end beyond `usize::MAX`,
+  without first adding the two machine integers.
+* For a plain row, `next` requires one through eight zero bytes after the name,
+  up to the next eight-byte boundary measured from the start of the header.
+  An already aligned name still needs eight bytes. Success leaves exactly the
+  subsequent input. The harness recombines name, padding and remainder and
+  checks rejection of a nonzero byte anywhere in the padding.
+* For a compressed row, `expanded` checks the retained prefix and suffix length
+  against the remaining arena capacity. It distinguishes arithmetic overflow or
+  a missing previous span from a representable length exceeding the storage
+  limit. The harness checks that the source range starts at the previous name,
+  ends before the stripped bytes and yields the exact new length with the suffix.
+  With the caller's 32-bit arena limit, both the offset and end fit in 32 bits.
+
+The plain header and remaining input must fit together in the image. The caller
+supplies the resolved name length, a retained length no larger than the previous
+name and an arena already within its limit. Varint and delimiter decoding, the
+actual vector extension, directory ordering and path validity are not proved.
+Controls change span selection, prefix arithmetic, capacity and error decisions,
+alignment, zero checking and the returned cursor.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
