@@ -12,7 +12,14 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patc
     use fori_index::{Edit, Entry, Index};
     let store = ctx.objects::<H>()?;
     let mut entries = std::collections::BTreeMap::new();
+    let mut operand = None;
     for patch in patches {
+        // Each new input replaces the fake ancestor. Validate the previous
+        // image without publishing it ahead of a possible later refusal.
+        if operand.replace(patch.input).is_some_and(|prior| !std::ptr::eq(prior, patch.input)) {
+            Index::<H>::empty().splice(&entries.into_values().collect::<Vec<_>>(), &Default::default())?;
+            entries = std::collections::BTreeMap::new();
+        }
         let Some(name) = patch.old.as_deref() else { continue };
         let mode = patch.before.unwrap_or(0o100644);
         let id = if patch.gitlink() {

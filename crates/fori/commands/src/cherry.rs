@@ -1,5 +1,5 @@
 use crate::{Context, ExitStatus, patch_id::Upstream, ranges, revision};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
@@ -56,7 +56,7 @@ fn compare<H: HashKind>(
     let mut patches = Upstream::collect(&store, &mut history, upstream, head)?;
     let refreshed;
     let store = if crate::submodule::children::partial(&ctx.repo) {
-        let ids = patches.cherry_blobs(&store, &mut history, head, &excluded, verbose)?;
+        let ids = patches.cherry_blobs(&store, &mut history, head, &excluded)?;
         if crate::transfer::promisor::ensure(ctx, &store, ids)? {
             refreshed = ctx.objects::<H>()?;
             &refreshed
@@ -69,6 +69,8 @@ fn compare<H: HashKind>(
     let mut page = Page::default();
     let mut buf = Vec::new();
     let mut out = Vec::new();
+    let utf8 = crate::log::Encoding::parse(b"UTF-8")?;
+    let mut converted = Vec::new();
     let mut opts = Options { reverse: true, ..Default::default() };
     opts.parents.max = Some(1);
     let mut walk = history.excluding(&[head], &excluded, opts)?;
@@ -85,9 +87,8 @@ fn compare<H: HashKind>(
                 out.extend_from_slice(revision::abbreviated(store, id, &hex, minimum)?);
             }
             if verbose {
-                if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-                    return Err(Error::unsupported("cherry encoding"));
-                }
+                let raw = utf8.convert(commit.encoding(), raw, &mut converted)?;
+                let commit = Commit::<H>::parse(raw)?;
                 out.push(b' ');
                 for (n, line) in commit
                     .message()

@@ -35,19 +35,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn describe<H: HashKind>(store: &ObjectStore<H>, id: Id<H>, minimum: usize, out: &mut Vec<u8>) -> Result<Id<H>> {
+fn describe<H: HashKind>(
+    store: &ObjectStore<H>,
+    id: Id<H>,
+    minimum: usize,
+    output: &crate::log::Encoding,
+    out: &mut Vec<u8>,
+) -> Result<Id<H>> {
     let mut raw = Vec::new();
     if store.read(&id, &mut raw)? != ObjectKind::Commit {
         return Err(Error::corrupt("request-pull commit"));
     }
-    let commit = Commit::parse(&raw)?;
+    let encoding = Commit::<H>::parse(&raw)?.encoding();
+    let mut converted = Vec::new();
+    let raw = output.convert(encoding, &raw, &mut converted)?;
+    let commit = Commit::parse(raw)?;
     let tree = commit.tree;
-    let encoding = commit.encoding();
-    if encoding.is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-        return Err(Error::refused("request-pull: non-UTF-8 commit encoding"));
-    }
     let fmt = pretty::Format { style: b"format:%H:%n%n  %s (%ci)%n%n".to_vec(), ..Default::default() };
-    pretty::Entry { id, commit, raw: &raw, encoding, store, minimum, width: None, refs: b"", notes: b"" }
+    pretty::Entry { id, commit, raw, encoding, store, minimum, width: None, refs: b"", notes: b"" }
         .render(&fmt, out)?;
     Ok(tree)
 }
@@ -85,10 +90,11 @@ fn render<H: HashKind>(
     let Some(&common) = bases.first() else { return Err(Error::invalid("no commits in common")) };
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let mut header = b"The following changes since commit ".to_vec();
-    let old_tree = describe(&store, common, minimum, &mut header)?;
+    let output = crate::log::Encoding::configured(&ctx.repo.config)?;
+    let old_tree = describe(&store, common, minimum, &output, &mut header)?;
     header.extend_from_slice(b"are available in the Git repository at:\n\n  ");
     let mut body = b"\n\nfor you to fetch changes up to ".to_vec();
-    let new_tree = describe(&store, tip, minimum, &mut body)?;
+    let new_tree = describe(&store, tip, minimum, &output, &mut body)?;
     body.extend_from_slice(RULE);
     let mut raw = Vec::new();
     if store.read(&head.id, &mut raw)? == ObjectKind::Tag {

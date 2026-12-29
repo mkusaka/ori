@@ -199,6 +199,9 @@ pub(super) fn prepare<H: HashKind>(
     if !cover && comparison.is_none() {
         return Ok(false);
     }
+    if !cover && opts.multipart.is_some() {
+        return Err(Error::unsupported("multipart commentary without cover letter"));
+    }
     if !cover && series.len() > 1 {
         let flag = if spec.interdiff.is_some() { "--interdiff" } else { "--range-diff" };
         return Err(Error::invalid(format!("{flag} requires --cover-letter or single patch")));
@@ -215,13 +218,9 @@ pub(super) fn prepare<H: HashKind>(
             let before = crate::ranges::commit(ctx, &store, prior)?;
             let tree = revision::tree(&store, tip, &mut Vec::new())?;
             let mut patch = Vec::new();
-            LogDiff::mail(ctx, &["-p".into(), "--no-color".into()], !opts.no_binary)?.render(
-                &store,
-                minimum,
-                Some(before),
-                tree,
-                &mut patch,
-            )?;
+            let mut flags = vec!["-p".into(), "--no-color".into(), "--".into()];
+            flags.extend_from_slice(opts.paths);
+            LogDiff::mail(ctx, &flags, !opts.no_binary)?.render(&store, minimum, Some(before), tree, &mut patch)?;
             for line in patch.split_inclusive(|&c| c == b'\n') {
                 if !cover {
                     comment.extend_from_slice(b"  ");
@@ -356,6 +355,8 @@ pub(super) fn prepare<H: HashKind>(
         let mut flags = vec!["--stat".into(), "--no-color".into()];
         flags.extend(opts.diff.iter().filter(|a| *a == "--no-renames" || *a == "-M").cloned());
         flags.extend_from_slice(&opts.widths);
+        flags.push("--".into());
+        flags.extend_from_slice(opts.paths);
         let diff = LogDiff::parse(ctx, &flags)?.with_merge_summary();
         let mut scratch = Vec::new();
         diff.render(
@@ -368,6 +369,9 @@ pub(super) fn prepare<H: HashKind>(
     }
     if comment.is_empty() && !content.ends_with(b"\n\n") {
         content.push(b'\n');
+    }
+    if base.is_none() && content.ends_with(b"\n\n") && comment.starts_with(b"\n") {
+        content.pop();
     }
     content.extend_from_slice(&comment);
     if !opts.signature.is_empty() {

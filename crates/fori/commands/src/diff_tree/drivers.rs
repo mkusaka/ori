@@ -123,10 +123,11 @@ impl Drivers {
         }
         // A later file may select an unsupported regexp. Do not discover
         // that after an earlier external program has already run.
-        if named.values().any(|d| d.function.is_some())
-            && (global.command.is_some() || named.values().any(|d| d.command.is_some() || d.convert.is_some()))
-        {
-            return Err(Error::unsupported("custom function pattern with external diff or textconv"));
+        if global.command.is_some() || named.values().any(|d| d.command.is_some() || d.convert.is_some()) {
+            let mut text = fori_diff::text::Workspace::default();
+            for function in named.values().filter_map(|d| d.function.as_ref()) {
+                function.select(&mut text)?;
+            }
         }
         for (name, d) in &mut named {
             if d.cache

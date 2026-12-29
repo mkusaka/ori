@@ -245,7 +245,17 @@ impl<'a> MailPatch<'a> {
                 }
             }
             if patch.copy {
-                return Err(Error::unsupported("am copy"));
+                let old = patch.old.as_deref().ok_or_else(|| Error::invalid("copy without source"))?;
+                if !resumable
+                    || !first
+                    || after_skip
+                    || three
+                    || opts.reject
+                    || !cursor.get(old, 0)?.is_some_and(|e| matches!(e.mode, 0o100644 | 0o100755))
+                    || super::files::stat(ctx.root()?, old)?.is_none()
+                {
+                    return Err(Error::unsupported("am copy without a known regular preimage"));
+                }
             }
             for name in patch.paths() {
                 for parent in super::obstructions::parents(name) {
@@ -281,7 +291,13 @@ impl<'a> MailPatch<'a> {
                     let Some(changed) = &mut attributes else {
                         return Err(Error::unsupported("patch changes attributes"));
                     };
-                    if patches.len() != 1
+                    let dir = super::obstructions::parents(name).last().unwrap_or_default();
+                    if patches.iter().filter(|other| !std::ptr::eq(*other, patch)).flat_map(parse::Patch::paths).any(
+                        |path| {
+                            dir.is_empty()
+                                || super::obstructions::parents(path).any(|parent| parent.eq_ignore_ascii_case(dir))
+                        },
+                    ) || patch.copy
                         || patch.rename
                         || patch.gitlink()
                         || three
@@ -290,7 +306,6 @@ impl<'a> MailPatch<'a> {
                     {
                         return Err(Error::unsupported("am mixed or non-regular attributes change"));
                     }
-                    let dir = super::obstructions::parents(name).last().unwrap_or_default();
                     changed.insert(dir.to_ascii_lowercase());
                 }
                 if let Some(entry) = entry

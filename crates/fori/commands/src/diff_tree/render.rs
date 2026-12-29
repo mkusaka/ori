@@ -164,21 +164,16 @@ impl Render {
             file
         };
         let p = file.pair;
-        if opts.check {
-            if !opts.quiet {
-                self.check_failed |= super::check::inspect(opts, &file, &mut self.text, &mut self.raw)?;
-            }
-            return Ok(true);
-        }
         let mut unified = opts.unified;
         let anchors;
         if !opts.anchors.is_empty() {
             anchors = opts.anchors.iter().map(Vec::as_slice).collect::<Vec<_>>();
             unified.diff.algorithm = fori_diff::text::Algorithm::Patience(&anchors);
         }
-        let mut binary = false;
+        let raw = (file.old, file.new);
+        let mut driver_binary = None;
         let (old, new);
-        let file = if let Some(drivers) = &opts.drivers {
+        let file = if let Some(drivers) = opts.drivers.as_ref().filter(|_| !opts.check) {
             let mode = if p.old.mode == 0 { p.new.mode } else { p.old.mode };
             let choice = drivers.choose(file.from.unwrap_or(file.path), mode);
             if !opts.explicit_algorithm
@@ -213,20 +208,27 @@ impl Render {
             unified.force_text |= choice.binary == Some(false)
                 || matches!(old, std::borrow::Cow::Owned(_))
                 || matches!(new, std::borrow::Cow::Owned(_));
-            binary = choice.binary == Some(true) && !unified.force_text;
+            driver_binary = choice.binary;
             File { old: &old, new: &new, ..file }
         } else {
             file
         };
         if let Some(search) = &opts.pickaxe {
-            if search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)? {
-                self.picked = true;
-            } else if !opts.pickaxe_all {
+            let hit = search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)?;
+            self.picked |= hit;
+            let selected = if opts.pickaxe_all { opts.statuses.matches(p.filter_status()) } else { hit };
+            if !selected {
                 if opts.merge_summary.is_some() {
                     self.omitted.insert(p.path.start);
                 }
                 return Ok(false);
             }
+        }
+        if opts.check {
+            if !opts.quiet {
+                self.check_failed |= super::check::inspect(opts, &file, &mut self.text, &mut self.raw)?;
+            }
+            return Ok(true);
         }
         // Driver lookup and conversion use repository paths. Only the
         // labels and statistics use the caller's requested prefix.
@@ -254,6 +256,11 @@ impl Render {
         self.hunks.clear();
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
         let rewrite = p.status == b'M' && p.score != 0;
+        let large = raw.0.len().max(raw.1.len()) > opts.big_file_threshold;
+        // --binary needs the whole payload. A preceding stat pass can already
+        // have classified the file from its size alone.
+        let size_only = large && (opts.binary_level.is_none() || opts.stat || opts.shortstat || opts.numstat);
+        let binary = !unified.force_text && driver_binary.unwrap_or(size_only);
         let stat = if let Some(body) = self.clipped.take() {
             self.hunks = body;
             let mut added = 0;
@@ -267,7 +274,6 @@ impl Render {
             }
             Stat::Text { added, deleted }
         } else if binary
-            || !unified.force_text && file.old.len().max(file.new.len()) > opts.big_file_threshold
             || unchanged_blob && fori_diff::text::is_binary(file.old)
             || rewrite
                 && !unified.force_text
@@ -317,10 +323,22 @@ impl Render {
                 }
                 // A dirty worktree changes the synthetic patch line, not the
                 // recorded gitlink. Diffstat counts only commit movement.
-                let counts =
-                    if p.old.id == p.new.id && p.dirty != *b".." { Stat::Text { added: 0, deleted: 0 } } else { stat };
+                let counts = if p.old.id == p.new.id && p.dirty != *b".." {
+                    Stat::Text { added: 0, deleted: 0 }
+                } else if unified.force_text
+                    && driver_binary.unwrap_or_else(|| {
+                        large || fori_diff::text::is_binary(raw.0) || fori_diff::text::is_binary(raw.1)
+                    })
+                {
+                    // Diffstat counts the original blobs, even with --text or textconv.
+                    Stat::Binary { old: raw.0.len(), new: raw.1.len() }
+                } else if !std::ptr::eq(raw.0, file.old) || !std::ptr::eq(raw.1, file.new) {
+                    self.text.stat(raw.0, raw.1, unified)?
+                } else {
+                    stat
+                };
                 if let Some(settings) = opts.dirstat {
-                    self.directories.record(settings, file.path, counts, file.old, file.new);
+                    self.directories.record(settings, file.path, counts, raw.0, raw.1);
                 }
                 if opts.stat || opts.shortstat || opts.numstat {
                     self.stats.record(opts, Some(counts), &file, unchanged_blob)?;
@@ -342,11 +360,12 @@ impl Render {
                 } else {
                     self.patch(&file, opts, stat)?;
                 }
-                if opts.colour.enabled() || opts.words.is_some() {
+                let words = opts.words.as_ref().filter(|_| !rewrite);
+                if opts.colour.enabled() || words.is_some() {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(self.patch.get(start..).unwrap_or_default());
                     self.patch.truncate(start);
-                    if let Some(words) = &opts.words {
+                    if let Some(words) = words {
                         words.render(&mut self.words, &opts.colour, file.path, &self.scratch, &mut self.patch)?;
                     } else {
                         let style = opts

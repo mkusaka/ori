@@ -38,6 +38,8 @@ def algorithms(r, count=2000):
             body = pair[version]
             data.extend(f'M 100644 inline pair-{i:04}\ndata {len(body)}\n'.encode() + body + b'\n')
         data.extend(b'\n')
+    # Both independently built fixtures must publish the same pack names.
+    r.setup('config', 'pack.threads', '1')
     r.setup('fast-import', '--quiet', data=data)
     target = r.setup('rev-parse', 'HEAD^{tree}')
     flags = ('--minimal', '-w', '-b', '--ignore-blank-lines')

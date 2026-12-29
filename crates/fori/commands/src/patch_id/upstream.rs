@@ -61,7 +61,6 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         history: &mut History<'_, H>,
         head: Id<H>,
         excluded: &[Id<H>],
-        verbose: bool,
     ) -> Result<Vec<Id<H>>> {
         let mut opts = Options::default();
         opts.parents.max = Some(1);
@@ -72,9 +71,6 @@ impl<'a, H: HashKind> Upstream<'a, H> {
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (_, bytes) in page.bodies() {
                 let commit = Commit::<H>::parse(bytes)?;
-                if verbose && commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-                    return Err(fori_core::Error::unsupported("cherry encoding"));
-                }
                 let base = commit.parents().next().map(|p| revision::tree(store, p, &mut raw)).transpose()?;
                 let header = self.fingerprints.compute(store, base, commit.tree, true)?;
                 if let Some(matches) = self.entries.get(&header) {

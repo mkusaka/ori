@@ -81,6 +81,7 @@ pub(super) fn attempt<H: HashKind>(
         theirs: opts.mail_subject.as_deref().unwrap_or(b"theirs"),
         style: opts.style,
         favor: opts.favor,
+        marker_size: opts.marker_size,
         ..Settings::low_level()
     };
     let result = if base == ours {

@@ -23,6 +23,12 @@ pub(crate) struct Pair<H: HashKind> {
     pub dirty: [u8; 2],
 }
 
+impl<H: HashKind> Pair<H> {
+    pub(super) fn filter_status(&self) -> u8 {
+        if self.status == b'M' && self.score != 0 { b'B' } else { self.status }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Queue<H: HashKind> {
     pub paths: Vec<u8>,
@@ -71,12 +77,17 @@ impl<H: HashKind> Queue<H> {
     }
 
     pub(super) fn filter(&mut self, opts: &super::Options) {
+        // A match on a filtered-out file can select the whole changeset.
+        if opts.pickaxe_all {
+            return;
+        }
+        let matches = |p: &Pair<H>| opts.statuses.matches(p.filter_status());
         if opts.statuses.all_or_none() {
-            if !self.pairs.iter().any(|p| opts.statuses.matches(p.status)) {
+            if !self.pairs.iter().any(matches) {
                 self.clear();
             }
         } else if opts.statuses.active() {
-            self.pairs.retain(|p| opts.statuses.matches(p.status));
+            self.pairs.retain(matches);
         }
     }
 
