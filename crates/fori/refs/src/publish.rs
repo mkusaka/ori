@@ -1,6 +1,7 @@
 use crate::{
     Change, Edit, Expected, Files, Follow, LogPolicy, PackedRefs, Phase, RefName, RefStore, Target, Transaction,
     TransactionHook,
+    pack::{PackedGuard, Rewrite},
     transaction::{hook_line, log_record, notify},
 };
 use fori_core::{ClosedLock, ClosedTemp, Error, FileMode, HashKind, Id, Lock, Result, TempFile};
@@ -26,8 +27,7 @@ enum Action {
     Delete(usize),
     Hold,
 }
-// During a files rename the source log is hidden from deletion hooks. Keep
-// its inode recoverable until the destination has been published.
+// Keep a hidden reflog recoverable until the replacement has been published.
 struct SavedLog {
     original: PathBuf,
     saved: PathBuf,
@@ -37,7 +37,7 @@ struct SavedLog {
     depth: usize,
 }
 impl SavedLog {
-    fn backup(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
+    fn backup(original: &Path, saved: PathBuf, shared: i32, depth: usize) -> Result<Option<Self>> {
         let stamp = match original.symlink_metadata() {
             Ok(meta) if meta.is_file() => meta,
             Ok(_) => return Err(Error::invalid("expected a regular reflog")),
@@ -45,14 +45,13 @@ impl SavedLog {
             Err(e) => return Err(Error::io("inspect reflog", original, e)),
         };
         fs::hard_link(original, &saved).map_err(|e| Error::io("save reflog", original, e))?;
-        let backup =
-            Self { original: original.to_owned(), saved, restore: false, stamp, shared, depth: depth(name, true) };
+        let backup = Self { original: original.to_owned(), saved, restore: false, stamp, shared, depth };
         check_draft(&backup.saved, &backup.stamp)?;
         Ok(Some(backup))
     }
 
-    fn hide(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
-        let Some(mut backup) = Self::backup(original, saved, shared, name)? else { return Ok(None) };
+    fn hide(original: &Path, saved: PathBuf, shared: i32, depth: usize) -> Result<Option<Self>> {
+        let Some(mut backup) = Self::backup(original, saved, shared, depth)? else { return Ok(None) };
         check_draft(original, &backup.stamp)?;
         fs::remove_file(original).map_err(|e| Error::io("move reflog", original, e))?;
         backup.restore = true;
@@ -268,9 +267,8 @@ impl Nested {
     }
 }
 struct PackedDelete {
-    _lock: ClosedLock,
-    replacement: Option<TempFile>,
-    path: PathBuf,
+    guard: PackedGuard,
+    replacement: Option<Rewrite>,
     lines: Vec<u8>,
 }
 
@@ -302,7 +300,7 @@ impl Drop for NewParents {
 pub struct Prepared<'a> {
     shared: i32,
     updates: Vec<Update>,
-    packed: Option<PackedDelete>,
+    packed: Option<Box<PackedDelete>>,
     destination: Option<Box<Destination>>,
     replay: Vec<ClosedLock>,
     hook: Option<&'a mut dyn TransactionHook>,
@@ -445,7 +443,7 @@ fn expect_absent(path: &Path) -> Result<()> {
     match path.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(Error::io("inspect reflog", path, e)),
-        Ok(_) => Err(Error::invalid(format!("reflog appeared during relocation: {}", path.display()))),
+        Ok(_) => Err(Error::invalid(format!("reflog appeared during reference update: {}", path.display()))),
     }
 }
 
@@ -544,6 +542,9 @@ impl Prepared<'_> {
                 check_draft(draft.file.path(), &draft.stamp)?;
             }
         }
+        if let Some(packed) = &self.packed {
+            packed.guard.check(packed.replacement.as_ref())?;
+        }
         let mut hook = self.hook.take();
         for log in self.replay.drain(..) {
             log.commit()?;
@@ -568,11 +569,27 @@ impl Prepared<'_> {
                 crate::published();
             }
         }
+        // Keep deletion logs recoverable until the packed rewrite closes and renames.
+        let rewriting = self.packed.as_ref().is_some_and(|p| p.replacement.is_some());
+        let mut hidden = Vec::new();
         for item in &self.updates {
             if let Action::Delete(depth) = item.action {
                 if self.destination.is_some() {
                     // The old log was already hidden. A new entry belongs to a peer.
                     expect_absent(&item.log)?;
+                } else if rewriting {
+                    if !item.log.symlink_metadata().is_ok_and(|m| m.is_dir())
+                        && let Some(log) = SavedLog::hide(
+                            &item.log,
+                            item.log.with_added_extension("lock"),
+                            self.shared,
+                            item.log_depth,
+                        )?
+                    {
+                        hidden.push((log, depth));
+                        crate::published();
+                    }
+                    continue;
                 } else {
                     unlink(&item.log)?;
                     crate::published();
@@ -583,8 +600,17 @@ impl Prepared<'_> {
         if let Some(packed) = &mut self.packed
             && let Some(file) = packed.replacement.take()
         {
-            file.persist(&packed.path)?;
-            crate::published();
+            for (log, _) in &hidden {
+                check_draft(&log.saved, &log.stamp)?;
+                expect_absent(&log.original)?;
+            }
+            packed.guard.install(file)?;
+            for (mut log, depth) in hidden {
+                log.restore = false;
+                let path = log.original.clone();
+                drop(log);
+                prune(&path, depth);
+            }
             let _ = notify(&mut hook, Phase::Committed, &packed.lines);
         }
         for item in &self.updates {
@@ -753,8 +779,12 @@ impl<H: HashKind> Files<H> {
                 }
                 same = true;
                 tx.edits = &tx.edits[..1];
-                let saved =
-                    SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?;
+                let saved = SavedLog::hide(
+                    &src,
+                    self.common.join("logs/refs/.tmp-renamed-log"),
+                    self.shared,
+                    depth(source.name, true),
+                )?;
                 (Some(lock), saved)
             } else {
                 drop(lock);
@@ -803,8 +833,12 @@ impl<H: HashKind> Files<H> {
             &log_record(id, id, committer, dest.message),
         )? {
             let stamp = log.path().symlink_metadata().map_err(|e| Error::io("inspect reflog lock", log.path(), e))?;
-            destination.replaced =
-                SavedLog::backup(&dst, self.common.join("logs/refs/.tmp-replaced-log"), self.shared, dest.name)?;
+            destination.replaced = SavedLog::backup(
+                &dst,
+                self.common.join("logs/refs/.tmp-replaced-log"),
+                self.shared,
+                depth(dest.name, true),
+            )?;
             destination.log = Some((log, dst, stamp));
         }
         prepared.destination = Some(Box::new(destination));
@@ -816,7 +850,8 @@ impl<H: HashKind> Files<H> {
         let path = self.path(name, false)?;
         check_path(&path, name, false)?;
         let lock = self.loose_timeout.take_loose(&path, name, false, self.shared)?;
-        let saved = SavedLog::hide(src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, name)?;
+        let saved =
+            SavedLog::hide(src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, depth(name, true))?;
         Ok((Some(lock), saved))
     }
 
@@ -1261,7 +1296,7 @@ impl<H: HashKind> Files<H> {
         }
         prepared.lines.extend_from_slice(&redirected);
         if !deletes.is_empty() {
-            prepared.packed = Some(self.stage_deletes(&deletes, &mut tx.hook)?);
+            prepared.packed = Some(Box::new(self.stage_deletes(&deletes, &mut tx.hook)?));
         }
         prepared.hook = tx.hook;
         notify(&mut prepared.hook, Phase::Prepared, &prepared.lines)?;
@@ -1398,8 +1433,9 @@ impl<H: HashKind> Files<H> {
     pub(crate) fn remove_last_stash(&self, reference: &Path, log: &Path) -> Result<()> {
         let mut packed = self.stage_deletes(&[b"refs/stash".to_vec()], &mut None)?;
         if let Some(file) = packed.replacement.take() {
-            file.persist(&packed.path)?;
-            crate::published();
+            packed.guard.install(file)?;
+        } else {
+            packed.guard.check(None)?;
         }
         unlink(reference)?;
         crate::published();
@@ -1409,8 +1445,8 @@ impl<H: HashKind> Files<H> {
     }
 
     fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
-        let path = self.packed_destination()?;
-        let lock = self.packed_timeout.take(&path)?.close()?;
+        let guard = self.lock_packed()?;
+        let path = guard.path.clone();
         let bytes = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
         let mut lines = Vec::new();
@@ -1461,6 +1497,7 @@ impl<H: HashKind> Files<H> {
             if let Some(method) = self.sync {
                 fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", &path, e))?;
             }
+            let tmp = Rewrite::new(tmp)?;
             if let Err(err) = notify(hook, Phase::Prepared, &lines) {
                 drop(tmp);
                 let _ = notify(hook, Phase::Aborted, &lines);
@@ -1471,6 +1508,6 @@ impl<H: HashKind> Files<H> {
             let _ = notify(hook, Phase::Aborted, &lines);
             None
         };
-        Ok(PackedDelete { _lock: lock, replacement, path, lines })
+        Ok(PackedDelete { guard, replacement, lines })
     }
 }

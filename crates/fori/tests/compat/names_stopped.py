@@ -22,6 +22,94 @@ def fail_close(r, command, lock, error):
     return result
 
 
+def packed_deletion(base, trace, algorithm):
+    r = Repo(base, FORI, trace, False, algorithm=algorithm)
+    r.git('branch old HEAD^')
+    r.git('branch nested/topic')
+    r.git('pack-refs --all')
+    r.git('branch -f old HEAD')
+    packed = r.dot / 'packed-refs'
+    logs = [r.dot / 'logs/refs/heads' / name for name in ('old', 'nested/topic')]
+    data = b'delete refs/heads/old\ndelete refs/heads/nested/topic\n'
+    command = 'update-ref --stdin'
+
+    def state():
+        return (packed.read_bytes(), r.git('show-ref'), *(log.read_bytes() for log in logs))
+
+    before = state()
+    for op, path in [('close', r.dot / 'packed-refs.new'), ('rename', packed)]:
+        events, hit = base / f'{op}-events', base / f'{op}-hit'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(path),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            p = r.run(command, data, exe=FORI)
+        check(hit.is_dir() and p.returncode and b'packed-refs' in p.stderr, (op, p))
+        check(state() == before and not list(r.dot.rglob('*.lock')), op)
+        check(not (r.dot / 'packed-refs.new').exists(), op)
+    # Obstruction on the second log must restore the first without touching the peer.
+    peer = logs[1].with_name('topic.lock')
+    peer.write_bytes(b'held')
+    inode = peer.stat().st_ino
+    p = r.run(command, data, exe=FORI)
+    check(p.returncode and state() == before and peer.read_bytes() == b'held' and peer.stat().st_ino == inode, p)
+    peer.unlink()
+    r.run(command, data, exe=FORI).check_returncode()
+    check(not any(log.exists() for log in logs) and not logs[1].parent.exists(), logs)
+    check(r.git('for-each-ref --format=%(refname)') == b'refs/heads/main', command)
+    check(not list(r.dot.rglob('*.lock')), command)
+    r.git('fsck --full --strict')
+
+
+def packed_peer(base, trace, command, target):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic')
+    r.git('pack-refs --all')
+    r.git('branch loose')
+    packed = r.dot / 'packed-refs'
+    log = r.dot / 'logs/refs/heads/topic'
+    history, old = log.read_bytes(), packed.read_bytes()
+    peer = base / 'peer'
+    peer.write_bytes(old.replace(r.b.encode() + b' refs/heads/topic', r.a.encode() + b' refs/heads/topic'))
+    path = r.dot / target
+    gate = 'after-create packed-refs.new'
+    if target == 'prune':
+        # Overwrite the installed file in place while the pruner holds the loose lock.
+        gate = 'after-create refs/heads/loose.lock'
+    elif target == 'redirect':
+        packed.rename(r.dot / 'original')
+        packed.symlink_to('original')
+        gate = 'after-create original.new'
+
+    def replace():
+        if target == 'prune':
+            packed.write_bytes(old)
+        elif target == 'redirect':
+            packed.unlink()
+            packed.symlink_to(peer)
+        else:
+            path.unlink()
+            path.hardlink_to(peer)
+
+    r.overlap(command, gate, 'rev-parse HEAD', receipt=replace, pause_candidate=True,
+              success=(target == 'prune', True))
+    check(not r.errors and r.oid('loose') == r.b and log.read_bytes() == history, (target, r.errors))
+    if target == 'prune':
+        check(packed.read_bytes() == old, target)
+    elif target == 'redirect':
+        check(packed.samefile(peer) and (r.dot / 'original').read_bytes() == old, target)
+    else:
+        check(path.samefile(peer) and (path == packed or packed.read_bytes() == old), target)
+    check(r.oid('topic') == (r.a if target in ('packed-refs', 'redirect') else r.b), target)
+    check(list(r.dot.rglob('*.lock')) == ([path] if target == 'packed-refs.lock' else []), target)
+    if target == 'redirect':
+        # The fixture owns the deliberately invalid storage link; fsck requires a regular file.
+        result = r.run('fsck --full --strict')
+        check(result.returncode and b'badRefFiletype' in result.stderr, result)
+        packed.unlink()
+        (r.dot / 'original').rename(packed)
+    r.git('fsck --full --strict')
+
+
 def deletion_close(base, trace, command):
     r = Repo(base, FORI, trace, False)
     (r.root / 'two').write_bytes(b'saved\n')
@@ -75,10 +163,11 @@ def failed_list(base, trace, command):
 
     before = stack()
     tip = r.oid('refs/stash')
-    for op, leaf, error in (('write', 'tables.list.lock', errno.ENOSPC), ('rename', 'tables.list', errno.EIO)):
+    for op, leaf, error in (('write', 'tables.list.lock', errno.ENOSPC), ('rename', 'tables.list', errno.EIO),
+                            ('unlink', 'tmp_fori_*', errno.EIO)):
         events, hit = base / f'{op}-events', base / f'{op}-hit'
         events.touch()
-        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op,
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_UNLINK='1',
                         OV_IO_LEAF=str(directory / leaf), OV_IO_NTH='1',
                         OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
             result = r.run(command, exe=FORI)
@@ -94,6 +183,46 @@ def failed_list(base, trace, command):
             check(len(listed) == 1, listed)
         else:
             check(r.oid('new') == r.b, command)
+    r.git('fsck --full --strict')
+
+
+def partial_link(base, trace, target):
+    r = Repo(base, FORI, trace, True)
+    directory = r.dot / 'reftable'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    before = set(directory.glob('*.ref'))
+    peer = base / 'peer'
+    events, hit = base / 'events', base / 'injected'
+    events.touch()
+    r.env.update(OV_IO_LOG=str(events), OV_IO_UNLINK='1', OV_IO_OP='unlink',
+                 OV_IO_LEAF=str(directory / 'tmp_fori_*'), OV_IO_NTH='1',
+                 OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
+
+    def replace():
+        table, = set(directory.glob('*.ref')) - before
+        draft, = directory.glob('tmp_fori_*')
+        check(draft.samefile(table), target)
+        if target == 'adopt':
+            listing.write_bytes(original + os.fsencode(table.name) + b'\n')
+            return
+        path = draft if target == 'draft' else table
+        stat = path.stat()
+        peer.write_bytes(path.read_bytes())
+        os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        path.unlink()
+        path.hardlink_to(peer)
+
+    # Stop after link succeeds and unlink fails, but before the error reaches rollback.
+    r.overlap('update-ref refs/heads/new HEAD', 'failed-unlink ', 'rev-parse HEAD', pause_candidate=True,
+              held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
+    check(hit.is_dir() and not r.errors and not list(directory.glob('*.lock')), (target, r.errors))
+    remaining = set(directory.iterdir()) - before - {listing}
+    path, = remaining
+    if target == 'adopt':
+        check(r.oid('new') == r.b and listing.read_bytes() == original + os.fsencode(path.name) + b'\n', target)
+    else:
+        check(path.samefile(peer) and listing.read_bytes() == original and not r.git('for-each-ref refs/heads/new'), target)
     r.git('fsck --full --strict')
 
 
@@ -475,6 +604,8 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        for algo in ('sha1', 'sha256'):
+            packed_deletion(root / 'delete' / algo, injection, algo)
         for case in ('rename', 'force', 'packed', 'copy', 'same', 'equal', 'checked'):
             relocation_failure(root / 'relocate' / case, injection, case)
         for target in ('source', 'backup', 'destination', 'equal', 'lock'):
@@ -488,10 +619,16 @@ if __name__ == '__main__':
         failed_list(root / 'update', injection, 'update-ref refs/heads/new HEAD')
         failed_list(root / 'drop', injection, 'stash drop')
         failed_list(root / 'compact', injection, 'pack-refs --all')
+        for target in ('draft', 'table', 'adopt'):
+            partial_link(root / 'partial' / target, injection, target)
         for target in ('update', 'table', 'lock', 'rollback'):
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
+        for cmd in ('pack-refs --all', 'update-ref -d refs/heads/topic'):
+            for target in ('packed-refs', 'packed-refs.lock', 'packed-refs.new', 'redirect'):
+                packed_peer(root / cmd / target, trace, cmd, target)
+        packed_peer(root / 'prune', trace, 'pack-refs --all', 'prune')
         update = 'update-ref refs/heads/new HEAD'
         changed_stack(root / 'append-peer', trace, update)
         changed_stack(root / 'adopt-peer', trace, update, adopt=True)

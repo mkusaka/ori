@@ -1,15 +1,89 @@
-use crate::{Files, PackedRefs, Peel, RefName, Scope, Target, files::loose, publish::prune};
-use fori_core::{Error, FileMode, HashKind, Id, Reason, Result, TempFile};
+use crate::{
+    Files, PackedRefs, Peel, RefName, Scope, Target,
+    files::{loose, packed_destination, same_generation},
+    publish::{check_draft, prune},
+};
+use fori_core::{ClosedLock, Error, FileMode, HashKind, Id, Reason, Result, TempFile};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
-    os::unix::fs::MetadataExt,
+    path::{Path, PathBuf},
 };
 
 pub(crate) const HEADER: &[u8] = b"# pack-refs with: peeled fully-peeled sorted \n";
 
+pub(crate) struct PackedGuard {
+    common: PathBuf,
+    pub(crate) path: PathBuf,
+    lock: ClosedLock,
+    owner: fs::Metadata,
+    original: Option<fs::Metadata>,
+}
+
+pub(crate) struct Rewrite {
+    file: TempFile,
+    stamp: fs::Metadata,
+}
+
+fn generation(path: &Path) -> Result<Option<fs::Metadata>> {
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => Ok(Some(meta)),
+        Ok(_) => Err(Error::invalid(format!("expected regular file: {}", path.display()))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(Error::io("inspect packed references", path, e)),
+    }
+}
+
+fn unchanged(path: &Path, expected: Option<&fs::Metadata>) -> Result<()> {
+    match (generation(path)?, expected) {
+        (None, None) => Ok(()),
+        (Some(now), Some(old)) if same_generation(&now, old) => Ok(()),
+        _ => Err(Error::invalid(format!("{} changed during packed reference update", path.display()))),
+    }
+}
+
+impl Rewrite {
+    pub(crate) fn new(file: TempFile) -> Result<Self> {
+        let stamp = file.file().metadata().map_err(|e| Error::io("inspect packed draft", file.path(), e))?;
+        Ok(Self { file, stamp })
+    }
+}
+
+impl PackedGuard {
+    pub(crate) fn check(&self, draft: Option<&Rewrite>) -> Result<()> {
+        if packed_destination(&self.common)? != self.path {
+            return Err(Error::invalid("packed reference destination changed"));
+        }
+        unchanged(&self.path, self.original.as_ref())?;
+        unchanged(self.lock.path(), Some(&self.owner))?;
+        if let Some(draft) = draft {
+            unchanged(draft.file.path(), Some(&draft.stamp))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn install(&self, draft: Rewrite) -> Result<fs::Metadata> {
+        self.check(Some(&draft))?;
+        draft.file.persist(&self.path)?;
+        crate::published();
+        Ok(draft.stamp)
+    }
+}
+
 impl<H: HashKind> Files<H> {
+    pub(crate) fn lock_packed(&self) -> Result<PackedGuard> {
+        self.lock_packed_at(packed_destination(&self.common)?)
+    }
+
+    fn lock_packed_at(&self, path: PathBuf) -> Result<PackedGuard> {
+        let lock = self.packed_timeout.take(&path)?;
+        let owner = lock.file().metadata().map_err(|e| Error::io("inspect packed lock", lock.path(), e))?;
+        let lock = lock.close()?;
+        let original = generation(&path)?;
+        Ok(PackedGuard { common: self.common.clone(), path, lock, owner, original })
+    }
+
     /// Pack all direct shared references. The caller supplies object peeling;
     /// None means the object was checked and is not an annotated tag.
     pub fn pack_refs(&self, peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>) -> Result<()> {
@@ -53,8 +127,7 @@ impl<H: HashKind> Files<H> {
         };
         phase(Phase::Preparing)?;
         phase(Phase::Prepared)?;
-        let path = self.common.join("packed-refs");
-        let _lock = self.packed_timeout.take(&path)?.close()?;
+        let guard = self.lock_packed_at(self.common.join("packed-refs"))?;
         let mut loose = BTreeMap::new();
         let mut broken = BTreeSet::new();
         self.overlay(b"refs/", false, &mut loose, &mut broken)?;
@@ -62,10 +135,9 @@ impl<H: HashKind> Files<H> {
             return Err(Error::invalid("initial reference store is not empty"));
         }
         phase(Phase::Preparing)?;
-        let tmp = self.stage_packed(&path, records, peel)?;
+        let tmp = self.stage_packed(&guard.path, records, peel)?;
         phase(Phase::Prepared)?;
-        tmp.persist(&path)?;
-        crate::published();
+        guard.install(tmp)?;
         Ok(())
     }
 
@@ -106,9 +178,9 @@ impl<H: HashKind> Files<H> {
         if auto && !self.pack_required(&selected)? {
             return Ok(());
         }
-        let path = self.packed_destination()?;
-        let packed_lock = self.packed_timeout.take(&path)?.close()?;
-        let data = Self::packed_at(&path)?;
+        let guard = self.lock_packed()?;
+        let path = &guard.path;
+        let data = Self::packed_at(path)?;
         let packed = PackedRefs::<H>::parse_in(&data, Some(&self.common))?;
         let mut records = BTreeMap::new();
         for record in packed.scan(b"") {
@@ -139,23 +211,24 @@ impl<H: HashKind> Files<H> {
                 }
             }
         }
-        let staged = self.stage_packed(&path, records, peel)?;
+        let staged = self.stage_packed(path, records, peel)?;
         // Pin this generation across rename and pruning so its inode cannot be recycled.
         let pinned = (!candidates.is_empty())
-            .then(|| staged.file().try_clone())
+            .then(|| staged.file.file().try_clone())
             .transpose()
-            .map_err(|e| Error::io("pin packed references", &path, e))?;
-        staged.persist(&path)?;
-        crate::published();
+            .map_err(|e| Error::io("pin packed references", path, e))?;
+        let stamp = guard.install(staged)?;
         let Some(pinned) = pinned else { return Ok(()) };
-        let installed = pinned.metadata().map_err(|e| Error::io("stat packed references", &path, e))?;
-        let packing = packed_lock.path().to_owned();
-        drop(packed_lock);
+        let installed = pinned.metadata().map_err(|e| Error::io("stat packed references", path, e))?;
+        // Rename changes ctime. Check the draft before using the new generation for pruning.
+        check_draft(path, &stamp)?;
+        let packing = guard.lock.path().to_owned();
+        drop(guard);
         let path = self.common.join("packed-refs");
         self.prune_packed(candidates, || {
             // An in-flight packer could already have sampled an intervening loose value.
             matches!(packing.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                && path.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (installed.dev(), installed.ino()))
+                && path.metadata().is_ok_and(|m| same_generation(&m, &installed))
         })?;
         fori_core::close(pinned).map_err(|e| Error::io("close packed references", &path, e))
     }
@@ -165,7 +238,7 @@ impl<H: HashKind> Files<H> {
         path: &std::path::Path,
         records: BTreeMap<RefName<'_>, (Id<H>, Peel<H>)>,
         mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
-    ) -> Result<TempFile> {
+    ) -> Result<Rewrite> {
         let mut tmp = TempFile::create(path.with_added_extension("new"), FileMode::Normal)?;
         crate::publish::adjust(tmp.file(), path, self.shared)?;
         let err = |e| Error::io("write packed references", path, e);
@@ -188,7 +261,7 @@ impl<H: HashKind> Files<H> {
         if let Some(method) = self.sync {
             fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", path, e))?;
         }
-        Ok(tmp)
+        Rewrite::new(tmp)
     }
 
     fn prune_packed(&self, candidates: Vec<(RefName<'_>, Id<H>)>, still_installed: impl Fn() -> bool) -> Result<()> {
