@@ -454,22 +454,7 @@ fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
         return Ok(limit < 0);
     }
     let store = crate::effects::refs::store::<H>(ctx)?;
-    let key = fori_refs::RefName::new(b"HEAD")?;
-    if !store.reflog_exists(key)? {
-        return Ok(false);
-    }
-    let policy = reflog::expire::Policy::new(ctx, [None, None])?;
-    let cut = policy.cut(ctx, store.as_ref(), key)?;
-    let mut count = 0;
-    for (pos, row) in store.reflog(key)?.checked_entries().rev().enumerate() {
-        if cut.removes(pos, &row?) {
-            count += 1;
-            if count >= limit {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
+    reflog::expire::Policy::new(ctx, [None, None])?.due(ctx, store.as_ref(), limit)
 }
 
 fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
