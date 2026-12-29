@@ -76,6 +76,29 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(packs)
     }
 
+    /// A bitmap requires every pack, unlike an individual object lookup.
+    /// Retry once with a fresh catalog if publication raced the directory scan.
+    pub fn bitmap_names(&self, root: &Path, checksum: Id<H>) -> Result<Vec<Id<H>>> {
+        let dir = root.join("pack");
+        for refresh in [false, true] {
+            let catalog = self.indexes(refresh)?;
+            let indexes = catalog.iter().as_slice();
+            let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
+            let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
+            if midx.incremental || !layer.data.all()?.ends_with(checksum.as_bytes()) {
+                return Err(invalid());
+            }
+            if let Some(pack) = &layer.first_missing {
+                eprintln!("warning: could not open pack {}", pack.to_string_lossy());
+                continue;
+            }
+            let mut names = Vec::new();
+            Self::verify_layer(layer, indexes, &dir, &mut |id, _| names.push(id))?;
+            return Ok(names);
+        }
+        Err(invalid())
+    }
+
     /// Visit the actual owner of each flat MIDX row. The first pseudo-pack
     /// position identifies the preferred pack, not the first PNAM slot.
     pub fn visit_bitmap_sources(

@@ -19,6 +19,7 @@ pub(super) struct MultiIndex {
 struct Layer {
     data: Table,
     packs: Vec<Option<usize>>,
+    first_missing: Option<std::ffi::OsString>,
     unavailable: std::collections::BTreeMap<usize, Unavailable>,
     names: Range<usize>,
     offsets: Range<usize>,
@@ -285,6 +286,7 @@ impl Layer {
             return Err(invalid());
         }
         let mut unavailable = std::collections::BTreeMap::new();
+        let mut first_missing = None;
         let packs = data.with(pack_names, |raw| {
             let mut packs = Vec::new();
             let mut previous = None;
@@ -312,6 +314,9 @@ impl Layer {
                 previous = Some(name);
                 let pack = dir.join(std::ffi::OsStr::from_bytes(name)).with_extension("pack");
                 let slot = indexes.iter().position(|idx| idx.path == pack);
+                if slot.is_none() && first_missing.is_none() {
+                    first_missing = Some(std::ffi::OsStr::from_bytes(name).to_owned());
+                }
                 // Keep diagnostics lazy: an unavailable pack matters only
                 // when a requested object actually points into it.
                 if slot.is_none()
@@ -324,7 +329,7 @@ impl Layer {
             }
             Ok(packs)
         })?;
-        Ok(Some(Self { data, packs, unavailable, names, offsets, large, count, fan }))
+        Ok(Some(Self { data, packs, first_missing, unavailable, names, offsets, large, count, fan }))
     }
     fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         let (row, matched) = self.fan.search(&self.data, id.as_bytes(), self.names.start, H::LEN)?;

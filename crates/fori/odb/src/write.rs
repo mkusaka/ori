@@ -192,6 +192,16 @@ impl<H: HashKind> Transaction<'_, H> {
         if self.pending.contains_key(&id) || self.existing(&id)? {
             return Ok(id);
         }
+        let temp = self.compressed(kind, data)?;
+        let method = match self.store.options.fsync_method {
+            FsyncMethod::Batch => FsyncMethod::default(),
+            method => method,
+        };
+        self.store.finish(&temp, method)?;
+        self.stage(id, temp)?;
+        Ok(id)
+    }
+    fn compressed(&mut self, kind: ObjectKind, data: &[u8]) -> Result<TempFile> {
         let level = self.store.options.compression.unwrap_or(1);
         let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
         if level != 1 || !tiny::encode(kind, data, &mut temp)? {
@@ -208,13 +218,7 @@ impl<H: HashKind> Transaction<'_, H> {
             z.reset();
             result?;
         }
-        let method = match self.store.options.fsync_method {
-            FsyncMethod::Batch => FsyncMethod::default(),
-            method => method,
-        };
-        self.store.finish(&temp, method)?;
-        self.stage(id, temp)?;
-        Ok(id)
+        Ok(temp)
     }
     fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Path> {
         // The private name is already unique. Only the final fanout link needs the ID.
@@ -354,11 +358,11 @@ impl<H: HashKind> ObjectStore<H> {
             return Ok(id);
         }
         let path = self.destination(&id)?;
-        self.encode(kind, data.len() as u64, data, Some((id, path.clone())), None, None)?;
+        self.encode(kind, data, id, &path, None, None)?;
         // A concurrent pack and retirement can consume the new loose name
         // before link returns. Restore it while the caller still owns the bytes.
         if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-            self.encode(kind, data.len() as u64, data, Some((id, path)), None, None)?;
+            self.encode(kind, data, id, &path, None, None)?;
         }
         Ok(id)
     }
@@ -392,7 +396,7 @@ impl<H: HashKind> ObjectStore<H> {
         let read = || fanout_dir(dir).and_then(|parent| loose_file(&parent, leaf));
         let file = match read() {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                self.encode(kind, data.len() as u64, data, Some((id, path.clone())), mtime, Some(&mut published))?;
+                self.encode(kind, data, id, &path, mtime, Some(&mut published))?;
                 read()
             }
             result => result,
@@ -406,9 +410,6 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(published)
     }
 
-    pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
-        self.encode(kind, size, input, None, None, None)
-    }
     fn finish(&self, temp: &TempFile, method: FsyncMethod) -> Result<()> {
         if self.options.shared_repository != 0 {
             share_file(temp.file(), temp.path(), self.options.shared_repository)?;
@@ -418,47 +419,46 @@ impl<H: HashKind> ObjectStore<H> {
         }
         Ok(())
     }
-    fn encode(
-        &self,
-        kind: ObjectKind,
-        size: u64,
-        mut input: impl Read,
-        known: Option<(Id<H>, PathBuf)>,
-        mtime: Option<u32>,
-        publication: Option<&mut Option<fs::Metadata>>,
-    ) -> Result<Id<H>> {
+    pub fn write_stream(&self, kind: ObjectKind, size: u64, mut input: impl Read) -> Result<Id<H>> {
         // Prune can remove both empty fanouts and tmp_* files directly under objects/.
         let mut staging = self.transaction();
         let mut temp = TempFile::new(staging.private_dir()?, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
         let mut out = io::BufWriter::new(&mut temp);
         header(&mut z, kind, size, &mut out)?;
-        let mut hash = known.is_none().then(|| ObjectHasher::<H>::new(kind, size));
+        let mut hash = ObjectHasher::<H>::new(kind, size);
         let mut buf = [0; 32768];
         let mut left = size;
         while left != 0 {
             let n = left.min(buf.len() as u64) as usize;
             let chunk = &mut buf[..n];
             input.read_exact(chunk).map_err(|e| Error::io("read object input", out.get_ref().path(), e))?;
-            if let Some(hash) = hash.as_mut() {
-                hash.update(chunk);
-            }
+            hash.update(chunk);
             compress(&mut z, chunk, &mut out)?;
             left -= n as u64;
         }
         compress(&mut z, &[], &mut out)?;
         out.flush().map_err(|e| Error::io("write object", out.get_ref().path(), e))?;
         drop(out);
-        let (id, path) = match known {
-            Some(pair) => pair,
-            None => {
-                let id = hash.ok_or_else(|| Error::invalid("missing stream hash"))?.finish()?;
-                if self.freshen(&id)? {
-                    return Ok(id);
-                }
-                (id, self.destination(&id)?)
-            }
-        };
+        let id = hash.finish()?;
+        if !self.freshen(&id)? {
+            let path = self.destination(&id)?;
+            self.finish(&temp, self.options.fsync_method)?;
+            self.publish_pending(&id, staging.stage(id, temp)?, &path, true)?;
+        }
+        Ok(id)
+    }
+    fn encode(
+        &self,
+        kind: ObjectKind,
+        data: &[u8],
+        id: Id<H>,
+        path: &Path,
+        mtime: Option<u32>,
+        publication: Option<&mut Option<fs::Metadata>>,
+    ) -> Result<()> {
+        let mut staging = self.transaction();
+        let temp = staging.compressed(kind, data)?;
         // Preserve packed age only on our private file. Never backdate an
         // existing loose copy or a concurrent publisher.
         if let Some(seconds) = mtime {
@@ -474,11 +474,11 @@ impl<H: HashKind> ObjectStore<H> {
             .transpose()
             .map_err(|e| Error::io("stat", temp.path(), e))?;
         let source = staging.stage(id, temp)?;
-        if self.publish_pending(&id, source, &path, publication.is_none())?
+        if self.publish_pending(&id, source, path, publication.is_none())?
             && let Some(slot) = publication
         {
             *slot = identity;
         }
-        Ok(id)
+        Ok(())
     }
 }

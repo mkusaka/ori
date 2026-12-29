@@ -45,7 +45,7 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let bytes = b"pending";
     store.destination(&id)?;
     fs::remove_dir(dir)?;
-    store.encode(ObjectKind::Blob, bytes.len() as u64, &bytes[..], Some((id, dest.clone())), None, None)?;
+    store.encode(ObjectKind::Blob, bytes, id, &dest, None, None)?;
     data.clear();
     super::super::loose::read(&dest, &id, Some(&mut data))?;
     assert_eq!(data, bytes);

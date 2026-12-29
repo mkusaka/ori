@@ -108,6 +108,25 @@ fn collision_errors_propagate_from_both_received_pack_and_object_digest() -> Res
     Ok(())
 }
 #[test]
+fn small_leaf_inherits_reconstruction_peak() -> Result<()> {
+    use fori_core::{FileMode, TempFile};
+    let mut file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let mut sender = super::flight::Producer::<Sha1>::new(file.file(), 3, 8)?;
+    let mut pack = b"PACK\0\0\0\x02\0\0\0\x03\x3c".to_vec();
+    pack.extend(compressed(b"large parent")?);
+    for (base, byte) in [(b"large parent".as_slice(), b'a'), (b"a", b'b')] {
+        pack.push(0x74);
+        pack.extend_from_slice(hash_object::<Sha1>(ObjectKind::Blob, base)?.as_bytes());
+        pack.extend(compressed(&[base.len() as u8, 1, 1, byte])?);
+    }
+    checksum::<Sha1>(&mut pack);
+    super::scan_pages(pack.as_slice(), &mut file, false, Some(&mut sender))?;
+    let work = sender.close()?.finish()?.ok_or_else(super::invalid)?;
+    assert_eq!(work.items.last().map(|item| item.work), Some(12 + 4 + 1));
+    Ok(())
+}
+
+#[test]
 fn deltas_finish_while_the_sender_is_paused() -> Result<()> {
     use fori_core::{Error, FileMode, TempFile};
     use std::io::Read;

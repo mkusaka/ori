@@ -823,7 +823,11 @@ fn show<H: HashKind>(
             _ => None,
         };
         let use_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
-        let index = match fori_history::Bitmap::open(&store, test.or(direct), use_midx) {
+        let read_ridx = std::env::var_os("GIT_TEST_MIDX_READ_RIDX")
+            .map(|value| fori_repo::config_boolean(Some(value.as_bytes())))
+            .transpose()?
+            .unwrap_or(true);
+        let index = match fori_history::Bitmap::open(&store, test.or(direct), use_midx, read_ridx) {
             Ok(index) => index,
             Err(e) if test.is_none() => {
                 eprintln!("error: {e}");

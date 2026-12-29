@@ -243,6 +243,9 @@ impl<H: HashKind> Objects<H> {
                         } else {
                             b""
                         };
+                        if list.verify && kind == ObjectKind::Blob && result.provided.insert(rev.id) {
+                            Self::verify_one(store, rev.id, kind, true)?;
+                        }
                         result.direct.push((rev.id, kind, path.to_vec()));
                     }
                     continue;
@@ -375,13 +378,34 @@ impl<H: HashKind> Objects<H> {
         info.extend_from_slice(b" type=");
         info.extend_from_slice(kind.name().as_bytes());
     }
+    fn verify_one(store: &ObjectStore<H>, id: Id<H>, kind: ObjectKind, direct: bool) -> Result<()> {
+        // Git diagnoses a misplaced leaf but rejects a bad command-line tip.
+        match store.stream(&id, &mut std::io::sink()) {
+            Ok(actual) if actual == kind => Ok(()),
+            Ok(_) => Err(Error::corrupt(format!("object {id} is not a {}", kind.name()))),
+            Err(err) if kind == ObjectKind::Blob => {
+                use std::io::ErrorKind::{InvalidData, UnexpectedEof};
+                let truncated = matches!(err.reason(), fori_core::Reason::Io { source, .. }
+                    if matches!(source.kind(), UnexpectedEof | InvalidData));
+                if !truncated && !err.is_hash_path_mismatch() {
+                    return Err(err);
+                }
+                eprintln!("error: hash mismatch {id}");
+                if direct {
+                    return Err(Error::invalid(format!("bad object {id}")));
+                }
+                if truncated { Err(err) } else { Ok(()) }
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(super) fn verify(&self, store: &ObjectStore<H>) -> Result<()> {
-        let mut data = Vec::new();
         let mut objects: Vec<_> = self.seen.iter().collect();
         objects.sort_unstable_by_key(|&(id, _)| *id);
         for (id, &kind) in objects {
-            if store.read(id, &mut data)? != kind || fori_core::hash_object::<H>(kind, &data)? != *id {
-                return Err(Error::corrupt(format!("hash mismatch for object {id}")));
+            if !self.provided.contains(id) {
+                Self::verify_one(store, *id, kind, false)?;
             }
         }
         Ok(())

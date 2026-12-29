@@ -369,6 +369,15 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         *registered = items.len();
         while !ready.is_empty() {
+            // Eviction can make even a tiny leaf rebuild a much larger ancestor.
+            if workers > 1 {
+                for &key in &ready {
+                    let item = items.get(key).ok_or_else(invalid)?;
+                    let parent = self.parent(item).and_then(|i| items.get(i)).ok_or_else(invalid)?;
+                    let peak = item.work.max(parent.work);
+                    items.get_mut(key).ok_or_else(invalid)?.work = peak;
+                }
+            }
             let chunks = wave::ranges(&ready, workers, self.limit, |key| {
                 let item = items.get(key).ok_or_else(invalid)?;
                 Ok(usize::try_from(item.work).unwrap_or(usize::MAX))

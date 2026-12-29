@@ -67,34 +67,43 @@ fn xor(mut data: &[u8], mut dest: &mut [u64]) -> Result<()> {
     Ok(())
 }
 
-fn midx<H: HashKind>(store: &ObjectStore<H>, dir: &Path, checksum: Id<H>) -> Result<(Vec<Id<H>>, Vec<usize>)> {
+fn midx<H: HashKind>(
+    store: &ObjectStore<H>,
+    dir: &Path,
+    checksum: Id<H>,
+    read_ridx: bool,
+) -> Result<(Vec<Id<H>>, Vec<usize>)> {
     let pack = dir.join("pack");
     let data = checked::<H>(&pack.join("multi-pack-index"))?;
-    let mut names = Vec::new();
-    store.visit_multi_pack_index(dir, |id, _| names.push(id))?;
+    let names = store.bitmap_names(dir, checksum)?;
     let chunks = usize::from(*data.get(6).ok_or_else(invalid)?);
     let mut table = data.get(12..).ok_or_else(invalid)?;
     let mut reverse = None;
     for _ in 0..chunks {
         let tag = take::<4>(&mut table)?;
         let offset = usize::try_from(u64::from_be_bytes(take(&mut table)?)).map_err(|_| invalid())?;
-        if &tag == b"RIDX" {
+        if read_ridx && &tag == b"RIDX" {
             let mut next = table.get(4..).ok_or_else(invalid)?;
             let end = usize::try_from(u64::from_be_bytes(take(&mut next)?)).map_err(|_| invalid())?;
             reverse = Some(data.get(offset..end).ok_or_else(invalid)?);
         }
     }
     let external;
-    let mut bytes = if let Some(bytes) = reverse {
-        bytes
+    let (mut bytes, source) = if let Some(bytes) = reverse {
+        (bytes, "midx")
     } else {
         external = checked::<H>(&pack.join(format!("multi-pack-index-{checksum}.rev")))?;
-        external.get(12..).and_then(|s| s.strip_suffix(checksum.as_bytes())).ok_or_else(invalid)?
+        let mut input = external.as_slice();
+        if &take::<8>(&mut input)? != b"RIDX\0\0\0\x01" || word(&mut input)? != if H::LEN == 20 { 1 } else { 2 } {
+            return Err(invalid());
+        }
+        (input.strip_suffix(checksum.as_bytes()).ok_or_else(invalid)?, "rev")
     };
     if bytes.len() != names.len() * 4 {
         return Err(invalid());
     }
     let order = (0..names.len()).map(|_| word(&mut bytes)).collect::<Result<_>>()?;
+    fori_core::trace::data("load_midx_revindex", "source", source);
     Ok((names, order))
 }
 
@@ -153,7 +162,7 @@ pub struct Bitmap<H: HashKind> {
 }
 
 impl<H: HashKind> Bitmap<H> {
-    pub fn open(store: &ObjectStore<H>, test: Option<Id<H>>, use_midx: bool) -> Result<Option<Self>> {
+    pub fn open(store: &ObjectStore<H>, test: Option<Id<H>>, use_midx: bool, read_ridx: bool) -> Result<Option<Self>> {
         for dir in store.dirs() {
             let pack = dir.join("pack");
             let layers = pack.join("multi-pack-index.d");
@@ -247,7 +256,7 @@ impl<H: HashKind> Bitmap<H> {
                     if !bytes.ends_with(checksum.as_bytes()) {
                         continue;
                     }
-                    midx(store, dir, checksum)?
+                    midx(store, dir, checksum, read_ridx)?
                 };
                 let mut bitmap = Self { positions: BTreeMap::new(), groups: Vec::new(), expected: None };
                 let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);

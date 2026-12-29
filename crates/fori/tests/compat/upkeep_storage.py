@@ -2008,6 +2008,67 @@ def check_pack_missing(repo, tool):
     assert status == 128 and b'not supported by fori' not in err, err
 
 
+def check_verify_objects(repo, tool):
+    oid = repo.setup('hash-object', '-w', '--stdin', data=b'blob\n').strip().decode()
+    path = repo.root/'.git/objects'/oid[:2]/oid[2:]
+    bad = oid[:2] + 'f'*(len(oid)-2)
+    path.rename(path.with_name(bad[2:]))
+    tree = repo.setup('mktree', data=f'100644 blob {bad}\tx\n'.encode()).strip().decode()
+    tip = repo.setup('commit-tree', tree, data=b'bad leaf').strip().decode()
+    for name in (tip, bad):
+        args = ['rev-list', '--verify-objects', name]
+        expected = repo.call(repo.git, args)
+        assert f'error: hash mismatch {bad}'.encode() in expected[2]
+        assert repo.call(tool, args) == expected
+    path.with_name(bad[2:]).rename(path)
+    path.chmod(0o644)
+    path.write_bytes(path.read_bytes()[:-6])
+    code, out, err = repo.call(tool, ['rev-list', '--verify-objects', oid])
+    assert code == 128 and not out and f'error: hash mismatch {oid}'.encode() in err, (code, out, err)
+
+
+def check_loose_encoding(repo, tool):
+    repo.write('small', b'bench-new-0\n')
+    oid = repo.setup('hash-object', 'small').strip().decode()
+    path = repo.root/'.git/objects'/oid[:2]/oid[2:]
+    candidate(repo, tool, 'hash-object', '-w', 'small')
+    single = path.read_bytes()
+    path.unlink()
+    candidate(repo, tool, 'add', 'small')
+    assert path.read_bytes() == single
+    for level in (1, 0, 9):
+        for payload in (b'first\n', b'aaaaa', b'', bytes(range(80))):
+            args = ['-c', f'core.looseCompression={level}', 'hash-object', '-w', '--stdin']
+            data = bytes([level]) + payload
+            oid = repo.setup(*args, data=data).strip().decode()
+            path = repo.root/'.git/objects'/oid[:2]/oid[2:]
+            expected = path.read_bytes()
+            path.unlink()
+            assert repo.call(tool, args, data=data)[:2] == (0, (oid+'\n').encode())
+            assert repo.setup('cat-file', 'blob', oid) == data
+            assert path.read_bytes()[:2] == expected[:2]
+
+
+def check_stale_bitmap(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-adn')
+    repo.setup('commit', '--allow-empty', '-qm', 'next')
+    repo.setup('repack', '-dn')
+    repo.setup('multi-pack-index', 'write', '--bitmap')
+    directory = repo.root/'.git/objects/pack'
+    files = {p:p.read_bytes() for p in directory.glob('multi-pack-index*')}
+    for path in files:
+        path.unlink()
+    repo.setup('repack', '-adn')
+    for path, data in files.items():
+        path.write_bytes(data)
+    args = ['rev-list', '--count', '--objects', '--use-bitmap-index', 'HEAD']
+    expected = repo.setup('rev-list', '--count', '--objects', 'HEAD')
+    for binary in (repo.git, tool):
+        status, out, err = repo.call(binary, args)
+        assert not status and out == expected and err.count(b'could not open pack') == 2, (status, out, err)
+
+
 def check_empty_midx(repo, tool):
     refs = repo.setup('rev-parse', '--show-ref-format').strip().decode()
     repo.setup('init', '-q', '--bare', '--object-format=' + repo.algo, '--ref-format=' + refs, '../empty.git')
@@ -2029,6 +2090,13 @@ def check_empty_midx(repo, tool):
         repo.setup('multi-pack-index', 'verify')
         rev, = directory.glob('multi-pack-index-*.rev')
         reverse.append((rev.name, rev.read_bytes()))
+        repo.env['GIT_TEST_MIDX_READ_RIDX'] = '0'
+        candidate(repo, tool, 'rev-list', '--test-bitmap', 'HEAD')
+        rev.chmod(0o644)
+        rev.write_bytes(reverse[-1][1][:-1])
+        assert repo.call(tool, ['rev-list', '--test-bitmap', 'HEAD'])[0] != 0
+        del repo.env['GIT_TEST_MIDX_READ_RIDX']
+        candidate(repo, tool, 'rev-list', '--test-bitmap', 'HEAD')
         for path in directory.glob('multi-pack-index*'):
             path.unlink()
     assert reverse[0] == reverse[1]
@@ -2317,6 +2385,9 @@ def main():
                   'standalone-index',
                   'pack-v3',
                   'pack-damage',
+                  'verify-objects',
+                  'loose-encoding',
+                  'stale-bitmap',
                   'sparse-edges',
                   'pack-runs',
                   'bitmap-runs',
@@ -2356,6 +2427,12 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'verify-objects':
+                check_verify_objects(repo, args.fori.resolve())
+            elif case == 'loose-encoding':
+                check_loose_encoding(repo, args.fori.resolve())
+            elif case == 'stale-bitmap':
+                check_stale_bitmap(repo, args.fori.resolve())
             elif case == 'sparse-edges':
                 check_sparse_edges(repo, args.fori.resolve())
             elif case == 'pack-runs':
