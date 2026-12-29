@@ -168,12 +168,20 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
     }
 }
 
-pub(crate) fn release(log: Option<&Path>) -> Result<Option<Lock>> {
+pub(crate) fn release(log: Option<(&Path, Option<Stamp>)>) -> Result<Option<Lock>> {
     // The parent waits through foreground work. This acknowledgement, not
     // the earlier re-exec, is the point where maintenance detaches.
     let _detach = log.is_none().then(|| fori_core::trace::region("maintenance", "detach"));
     let null = File::options().write(true).open("/dev/null").map_err(|e| Error::io("open", "/dev/null", e))?;
-    let lock = log.map(|path| Lock::take(path, FileMode::Normal)).transpose()?;
+    let lock = if let Some((path, previous)) = log {
+        let lock = Lock::take(path, FileMode::Normal)?;
+        if Stamp::get(path)? != previous {
+            return Err(Error::invalid("gc.log changed before detach"));
+        }
+        Some(lock)
+    } else {
+        None
+    };
     rustix::stdio::dup2_stderr(lock.as_ref().map_or(&null, Lock::file))
         .map_err(|e| Error::io("redirect", "stderr", e.into()))?;
     let mut stdout = io::stdout().lock();
@@ -182,17 +190,33 @@ pub(crate) fn release(log: Option<&Path>) -> Result<Option<Lock>> {
     Ok(lock)
 }
 
-pub(crate) fn finish(log: Option<Lock>, result: Result<ExitStatus>) -> Result<ExitStatus> {
-    let Some(lock) = log else { return result };
+pub(crate) fn finish(
+    log: Option<Lock>,
+    result: Result<ExitStatus>,
+    path: &Path,
+    previous: Option<Stamp>,
+) -> Result<ExitStatus> {
     let status = match result {
         Ok(status) => status,
-        Err(err) => {
+        Err(err) if log.is_some() => {
             eprintln!("fatal: {err}");
             ExitStatus::Failure
         }
+        Err(err) => return Err(err),
     };
-    if lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?.len() != 0 {
-        lock.commit()?;
+    // Never retire the old log before a replacement has closed successfully.
+    match log {
+        Some(lock) if lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?.len() != 0 => {
+            let lock = lock.close()?;
+            if Stamp::get(path)? != previous {
+                return Err(Error::invalid("gc.log changed during collection"));
+            }
+            lock.commit()?;
+        }
+        _ if status == ExitStatus::Success && previous.is_some_and(|stamp| stamp.matches(path)) => {
+            std::fs::remove_file(path).map_err(|e| Error::io("remove old gc.log", path, e))?;
+        }
+        _ => {}
     }
     Ok(status)
 }

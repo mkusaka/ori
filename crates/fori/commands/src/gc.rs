@@ -8,8 +8,9 @@ use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256};
 use rustix::process::{Pid, test_kill_process};
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -222,13 +223,14 @@ fn collect<H: HashKind>(
             && stamp.seconds() >= 0
             && stamp.seconds() as u64 >= cutoff
         {
+            let file = open_state(&log, stamp)?;
             let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
             eprintln!(
                 "warning: The last gc run reported the following. Please correct the root cause\nand remove {}\nAutomatic cleanup will not be performed until the file is removed.\n",
                 log.strip_prefix(base).unwrap_or(&log).display()
             );
-            let mut file = fs::File::open(&log).map_err(|e| Error::io("read gc log", &log, e))?;
-            std::io::copy(&mut file, &mut std::io::stderr()).map_err(|e| Error::io("report gc log", &log, e))?;
+            std::io::copy(&mut file.take(stamp.len), &mut std::io::stderr())
+                .map_err(|e| Error::io("report gc log", &log, e))?;
             eprintln!();
             return Ok(ExitStatus::Success);
         }
@@ -511,7 +513,7 @@ fn finish_collection<H: HashKind>(
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
     } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
-        background::release(Some(&log))?
+        background::release(Some((&log, old_log)))?
     } else {
         None
     };
@@ -566,12 +568,23 @@ fn finish_collection<H: HashKind>(
                 _ => eprintln!("warning: could not write commit-graph: {e}"),
             }
         }
-        if old_log.is_some_and(|s| s.matches(&log)) {
-            let _ = fs::remove_file(log);
-        }
         Ok(ExitStatus::Success)
     })();
-    background::finish(log_lock, result)
+    background::finish(log_lock, result, &log, old_log)
+}
+
+fn open_state(path: &Path, stamp: Stamp) -> Result<fs::File> {
+    use rustix::fs::OFlags;
+    let file = fs::File::options()
+        .read(true)
+        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+        .map_err(|e| Error::io("open", path, e))?;
+    let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+    if !meta.is_file() || Stamp::from_metadata(&meta) != stamp {
+        return Err(Error::invalid(format!("GC file changed: {}", path.display())));
+    }
+    Ok(file)
 }
 
 fn active(path: &Path, host: &[u8], auto: bool) -> Result<bool> {
@@ -583,7 +596,11 @@ fn active(path: &Path, host: &[u8], auto: bool) -> Result<bool> {
     if stamp.len > 4096 {
         return Err(Error::invalid("oversized gc.pid"));
     }
-    let bytes = fs::read(path).map_err(|e| Error::io("read gc.pid", path, e))?;
+    let mut bytes = Vec::new();
+    open_state(path, stamp)?.take(stamp.len).read_to_end(&mut bytes).map_err(|e| Error::io("read gc.pid", path, e))?;
+    if !stamp.matches(path) {
+        return Err(Error::invalid("gc.pid changed"));
+    }
     let mut fields = bytes.split(u8::is_ascii_whitespace).filter(|s| !s.is_empty());
     let Some(pid) = fields
         .next()
@@ -615,6 +632,7 @@ struct Guard {
 impl Guard {
     fn take(path: &Path, host: &[u8], auto: bool) -> Result<Option<Self>> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
+        let previous = Stamp::get(path)?;
         if active(path, host, auto)? {
             return Ok(None);
         }
@@ -622,11 +640,13 @@ impl Guard {
             .and_then(|()| lock.write_all(host))
             .map_err(|e| Error::io("write gc.pid", path, e))?;
         let meta = lock.file().metadata().map_err(|e| Error::io("stat gc.pid", path, e))?;
+        let lock = lock.close()?;
+        if Stamp::get(path)? != previous {
+            return Err(Error::invalid("gc.pid changed"));
+        }
         lock.commit()?;
-        use std::os::unix::fs::MetadataExt;
-        let stamp = Stamp::get(path)?
-            .filter(|s| s.device == meta.dev() && s.inode == meta.ino())
-            .ok_or_else(|| Error::invalid("gc.pid changed"))?;
+        let stamp =
+            Stamp::get(path)?.filter(|s| s.published_from(&meta)).ok_or_else(|| Error::invalid("gc.pid changed"))?;
         Ok(Some(Self { path: path.to_owned(), stamp }))
     }
 }
