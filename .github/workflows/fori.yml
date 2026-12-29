@@ -115,6 +115,7 @@ jobs:
           fi
           bin="target/$(rustc -vV | awk '/^host:/ {print $2}')/release"
           python3 -B tests/compat/https.py "$bin/fori-http" "$FORI"
+          python3 -B net/tls/socks.py "$FORI"
       - name: Verify the public repository with the system trust store
         if: matrix.kind == 'sha1-files' && runner.os == 'Linux'
         shell: bash
