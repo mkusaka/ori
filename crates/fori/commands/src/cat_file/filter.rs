@@ -15,10 +15,29 @@ impl Filter {
             Self::Type(want) => kind != *want,
         }
     }
+}
 
-    pub(crate) fn parse(value: &[u8]) -> Result<Option<Self>> {
+// Validate each argument immediately, but --no-filter can still clear a valid traversal filter.
+pub(super) enum Choice {
+    Object(Filter),
+    Traversal(&'static str),
+}
+
+impl Choice {
+    pub(super) fn parse(value: &[u8]) -> Result<Self> {
+        if value.starts_with(b"combine:") {
+            crate::rev_list::each_filter(value, |part| Self::single(part).map(drop))?;
+            return Ok(Self::Traversal("combine"));
+        }
+        Self::single(value)
+    }
+
+    fn single(value: &[u8]) -> Result<Self> {
+        if value == b"auto" {
+            return Err(Error::invalid("'auto' filter not supported by this command"));
+        }
         if value == b"blob:none" {
-            return Ok(Some(Self::BlobLimit(0)));
+            return Ok(Self::Object(Filter::BlobLimit(0)));
         }
         if let Some(kind) = value.strip_prefix(b"object:type=") {
             let want = ObjectKind::from_name(kind).ok_or_else(|| {
@@ -27,7 +46,7 @@ impl Filter {
                     String::from_utf8_lossy(kind)
                 ))
             })?;
-            return Ok(Some(Self::Type(want)));
+            return Ok(Self::Object(Filter::Type(want)));
         }
         if value.starts_with(b"sparse:path=") {
             return Err(Error::invalid("sparse:path filters support has been dropped"));
@@ -35,19 +54,16 @@ impl Filter {
         if let Some(raw) = value.strip_prefix(b"blob:limit=")
             && let Some(limit) = size(raw)
         {
-            return Ok(Some(Self::BlobLimit(limit)));
+            return Ok(Self::Object(Filter::BlobLimit(limit)));
         }
-        let unsupported = if value.strip_prefix(b"tree:").and_then(size).is_some() {
-            "tree"
-        } else if value.starts_with(b"sparse:oid=") {
-            "sparse:oid"
-        } else if value.starts_with(b"combine:") {
-            return Err(Error::unsupported("combined cat-file filter"));
-        } else {
-            return Err(Error::invalid(format!("invalid filter-spec '{}'", String::from_utf8_lossy(value))));
-        };
-        eprintln!("usage: objects filter not supported: '{unsupported}'");
-        Ok(None)
+        if let Some(depth) = value.strip_prefix(b"tree:") {
+            size(depth).ok_or_else(|| Error::invalid("expected 'tree:<depth>'"))?;
+            return Ok(Self::Traversal("tree"));
+        }
+        if value.starts_with(b"sparse:oid=") {
+            return Ok(Self::Traversal("sparse:oid"));
+        }
+        Err(Error::invalid(format!("invalid filter-spec '{}'", String::from_utf8_lossy(value))))
     }
 }
 
@@ -58,5 +74,17 @@ fn size(raw: &[u8]) -> Option<u64> {
         [n @ .., b'g' | b'G'] => (n, 1024 * 1024 * 1024),
         _ => (raw, 1),
     };
-    std::str::from_utf8(digits).ok()?.parse::<u64>().ok()?.checked_mul(unit)
+    let text = std::str::from_utf8(digits).ok()?.trim_ascii_start();
+    let unsigned = text.strip_prefix('+').unwrap_or(text);
+    let (n, radix) = if let Some(hex) = unsigned.strip_prefix("0x").or_else(|| unsigned.strip_prefix("0X")) {
+        (hex, 16)
+    } else if unsigned.starts_with('0') {
+        (unsigned, 8)
+    } else {
+        (unsigned, 10)
+    };
+    if n.starts_with('+') {
+        return None;
+    }
+    u64::from_str_radix(n, radix).ok()?.checked_mul(unit)
 }

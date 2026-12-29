@@ -266,7 +266,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut explicit_abbrev = false;
     let mut explicit_decorate = false;
     let mut simplify = false;
-    let mut no_patch = false;
+    let mut quiet = false;
+    let mut suppress_diff = None;
+    let mut names = false;
     let mut line_specs = Vec::new();
     let mut follow = None;
     let mut follow_merges = false;
@@ -536,8 +538,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
             b"--root" => root = true,
             b"--no-root" => root = false,
-            b"-s" | b"--no-patch" => no_patch = true,
-            b"-q" | b"--quiet" if show => no_patch = true,
+            b"-s" | b"--no-patch" => suppress_diff = Some(true),
+            b"-q" | b"--quiet" | b"--no-quiet" => quiet = arg != b"--no-quiet",
             b"-p"
             | b"--patch"
             | b"--patch-with-stat"
@@ -554,6 +556,11 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             | b"--name-only"
             | b"--name-status"
             | [b'-', b'U', ..] => {
+                if matches!(arg, b"--name-only" | b"--name-status") {
+                    names = true;
+                } else {
+                    suppress_diff = Some(false);
+                }
                 output = true;
                 diff.push(a.clone());
             }
@@ -629,7 +636,10 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 || arg.starts_with(b"--dirstat=")
                 || arg.starts_with(b"--dirstat-by-file=") =>
             {
-                output |= !arg.starts_with(b"--inter-hunk-context=");
+                if !arg.starts_with(b"--inter-hunk-context=") {
+                    output = true;
+                    suppress_diff = Some(false);
+                }
                 diff.push(a.clone())
             }
             _ if arg.starts_with(b"--abbrev=") => {
@@ -658,6 +668,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             }
             _ => walk.push(a.clone()),
         }
+    }
+    // Git parses quiet before diff options, regardless of its position in argv.
+    let no_patch = suppress_diff.unwrap_or(quiet);
+    if names && no_patch {
+        return Err(Error::invalid(
+            "options '--name-only', '--name-status', '--check', and '-s' cannot be used together",
+        ));
     }
     if let Some(paths) = &stdin {
         crate::rev_list::input::append_paths(&mut walk, paths);

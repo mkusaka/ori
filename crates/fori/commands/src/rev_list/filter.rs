@@ -27,12 +27,8 @@ pub(super) struct Rules {
     predicates: Vec<Filter>,
 }
 
-impl Rules {
-    pub(super) fn add(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
-        self.parse(ctx, spec, 0)
-    }
-
-    fn parse(&mut self, ctx: &Context<'_>, spec: &[u8], nesting: usize) -> Result<()> {
+pub(crate) fn each_filter(spec: &[u8], mut visit: impl FnMut(&[u8]) -> Result<()>) -> Result<()> {
+    fn parse(spec: &[u8], nesting: usize, visit: &mut dyn FnMut(&[u8]) -> Result<()>) -> Result<()> {
         if let Some(combined) = spec.strip_prefix(b"combine:") {
             if nesting >= 32 {
                 return Err(Error::unsupported("filter nesting exceeds 32 levels"));
@@ -40,7 +36,7 @@ impl Rules {
             if combined.is_empty() {
                 return Err(Error::invalid("expected something after combine:"));
             }
-            for part in combined.split(|&b| b == b'+') {
+            for part in combined.split(|&b| b == b'+').filter(|part| !part.is_empty()) {
                 if let Some(&byte) = part.iter().find(|&&b| reserved(b)) {
                     return Err(Error::invalid(format!("must escape char in sub-filter-spec: '{}'", char::from(byte))));
                 }
@@ -63,12 +59,19 @@ impl Rules {
                     bytes.push(value);
                     rest = tail;
                 }
-                self.parse(ctx, &bytes, nesting + 1)?;
+                parse(&bytes, nesting + 1, visit)?;
             }
             Ok(())
         } else {
-            self.part(ctx, spec)
+            visit(spec)
         }
+    }
+    parse(spec, 0, &mut visit)
+}
+
+impl Rules {
+    pub(super) fn add(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
+        each_filter(spec, |part| self.part(ctx, part))
     }
 
     fn part(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
