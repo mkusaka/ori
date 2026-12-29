@@ -124,6 +124,27 @@ fn failed_strategy<H: HashKind>(
         let index_tree = revision::tree(objects, index, &mut Vec::new())?;
         let staged = revision::tree(objects, base, &mut Vec::new())? != index_tree;
         sequence::restore_backup(ctx, objects, index_tree, tree, staged)?;
+    } else {
+        // Git's restore_state runs read-tree --reset even without a stash.
+        // Repair only the cache, never reset a peer's staged or worktree edits.
+        let base = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if base.index.extension(b"sdir").is_none()
+            && base.index.cache_tree()?.is_some_and(|tree| tree.valid.is_none())
+            && base.index.conflicts().next().is_none()
+            && let Some(tip) = revision::head::<H>(&ctx.repo.layout)?.id
+        {
+            let tree = revision::tree(objects, tip, &mut Vec::new())?;
+            let store = stage::Store(objects).materialize(ctx)?;
+            if store.can_skip_subtrees()
+                && fori_diff::merge::staged_paths(&store, tree, &base.index)?.is_empty()
+                && let Some(lock) = crate::effects::index::LockedIndex::optional(ctx, base)
+            {
+                let updates = crate::effects::index::Updates::for_image(lock.base());
+                let mut checked = lock.check(ctx, updates)?;
+                checked.prime(ctx, &crate::read_tree::unpack(&store, Some(tree), |_, _| Ok(()))?)?;
+                checked.refresh(ctx)?;
+            }
+        }
     }
     Ok(ExitStatus::Code(2))
 }
@@ -642,6 +663,17 @@ fn execute<H: HashKind>(
         }
         if source.signed_tag.is_some() && (!clean || !opts.commit) && !opts.squash {
             return Err(Error::unsupported("pending signed tag merge"));
+        }
+        // A known lock must not leave a checked-out merge without its recovery files.
+        // Publication still takes each lock in case another writer arrives later.
+        if staged.is_empty() && !automatic.failed && !opts.squash && (!clean || !opts.commit) {
+            let layout = &ctx.repo.layout;
+            let ort = !opts.ours && !octopus && !resolve;
+            let names = ["MERGE_HEAD.lock", "MERGE_MODE.lock", "MERGE_MSG.lock"]
+                .into_iter()
+                .chain((ort && !clean).then_some("MERGE_LABELS.lock"))
+                .chain((ort && layout.ref_storage == fori_repo::RefStorage::Files).then_some("AUTO_MERGE.lock"));
+            crate::sequence::check_locks(names.map(|name| layout.git_dir.join(name)))?;
         }
         source.annotate(ctx, &mut message)?;
         super::verify::tip(ctx, &objects, &opts, next)?;

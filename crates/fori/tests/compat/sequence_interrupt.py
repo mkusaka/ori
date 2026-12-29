@@ -19,7 +19,7 @@ import tempfile
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import divergence
+from scenarios.sequence import divergence, promised_replay
 from state import snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
@@ -154,6 +154,90 @@ def check_retry(base, trace, kind):
     assert r.setup('rev-parse', 'stash@{1}').strip() == oid
     assert not r.call(TOOLS[1], ['stash', 'apply', oid.decode()])[0]
     assert (r.root/'file').read_bytes() == b'saved\n' and (r.root/'extra').read_bytes() == b'untracked edit\n'
+
+    check_promised_refusal(base/'promised', kind)
+    check_pending_merge_locks(base/'merge', kind, False)
+    check_pending_merge_locks(base/'conflict', kind, True)
+    if kind.endswith('-files'):
+        check_pop_drop_lock(base/'drop', kind)
+
+
+def check_promised_refusal(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    steps = promised_replay('rebase')(r)
+    args, data = next(steps)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'missing' in err and r.state(raw=True) == before, err
+    del r.env['GIT_NO_LAZY_FETCH']
+
+    # A later strategy refusal must discard even a successful private download.
+    r.setup('-C', '../partial', 'config', 'merge.sample.driver', 'false')
+    attrs = r.write('../partial/.git/info/attributes', b'a merge=sample\n')
+    trace = base.parent/'promised-packets'
+    r.env['GIT_TRACE_PACKET'] = str(trace)
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code == 128 and b'not supported by fori yet: custom merge driver' in err, err
+    assert b'want ' in trace.read_bytes() and r.state(raw=True) == before
+    del r.env['GIT_TRACE_PACKET']
+    attrs.unlink()
+    assert not r.call(TOOLS[1], args, data)[0]
+    assert next(steps, None) is None
+
+
+def check_pending_merge_locks(base, kind, conflict):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, conflict)
+    git = r.root/'.git'
+    cmd = ['merge', '--no-ff', 'topic'] if conflict else ['merge', '--no-commit', '--no-ff', 'topic']
+    names = ['MERGE_LABELS'] if conflict else ['MERGE_MODE', 'MERGE_MSG', 'MERGE_HEAD']
+    if not conflict and kind.endswith('-files'):
+        names.append('AUTO_MERGE')
+    before = (git/'index').read_bytes()
+    for name in names:
+        lock = git/(name + '.lock')
+        with lock.open('xb') as out:
+            out.write(b'peer')
+        code, _, err = r.call(TOOLS[1], cmd)
+        assert code == 128 and lock.name.encode() in err, err
+        assert lock.read_bytes() == b'peer' and (git/'index').read_bytes() == before
+        assert not (r.root/'topic').exists() and not (git/'ORIG_HEAD').exists()
+        assert (r.root/'file').read_bytes() == b'main\n'
+        assert not any((git/file).exists() for file in names)
+        lock.unlink()
+    assert r.call(TOOLS[1], cmd)[0] == (1 if conflict else 0)
+    assert (git/'MERGE_MODE').read_bytes() == b'no-ff'
+    assert (git/'MERGE_HEAD').read_bytes().strip() == r.setup('rev-parse', 'topic').strip()
+    assert (git/'MERGE_MSG').read_bytes()
+    if conflict:
+        assert (git/'MERGE_LABELS').read_bytes() and r.setup('ls-files', '-u')
+    else:
+        assert (r.root/'topic').read_bytes() == b'topic\n'
+
+
+def check_pop_drop_lock(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    r.write('file', b'saved\n')
+    r.write('extra', b'untracked edit\n')
+    r.setup('stash', 'push', '-qu')
+    oid = r.setup('rev-parse', 'stash').strip()
+    log = r.root/'.git/logs/refs/stash'
+    before = log.read_bytes()
+    lock = log.with_suffix('.lock')
+    with lock.open('xb') as out:
+        out.write(b'peer')
+    for first in (True, False):
+        code, _, err = r.call(TOOLS[1], ['stash', 'pop', '-q'])
+        assert code == 128 and b'git stash apply ' + oid in err and b'entry kept' in err, err
+        assert (b'applied but not dropped' in err) == first, err
+        assert log.read_bytes() == before and r.setup('rev-parse', 'stash').strip() == oid
+        assert (r.root/'file').read_bytes() == b'saved\n' and (r.root/'extra').read_bytes() == b'untracked edit\n'
+        if first:
+            assert lock.read_bytes() == b'peer'
+            lock.unlink()
 
 
 def writes(log, root):

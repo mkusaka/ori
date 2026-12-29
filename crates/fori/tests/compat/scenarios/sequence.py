@@ -86,9 +86,24 @@ def rename_collision(r):
     for branch, src, deleted in [('main', 'a', 'b'), ('other', 'b', 'a')]:
         r.setup('switch', '-q', branch)
         r.setup('mv', src, 'dest')
+        # mv can retain the source ctime. Record the destination's actual stat.
+        r.setup('update-index', '--force-remove', 'dest')
+        r.setup('add', 'dest')
         r.setup('rm', '-q', deleted)
         r.setup('commit', '-qm', branch)
     yield step('merge-tree', '-z', 'main', 'other')
+
+
+def merge_blocked_cache(r):
+    divergence(r, False)
+    r.setup('read-tree', 'HEAD')
+    r.write('topic/peer', b'preserve\n')
+    r.setup('add', '-u')
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('merge', '--no-edit', 'topic')
+    assert r.setup('rev-parse', 'HEAD') == before
+    assert (r.root/'topic/peer').read_bytes() == b'preserve\n'
+    assert not (r.root/'.git/MERGE_HEAD').exists()
 
 
 def tree_bad_inputs(r):
@@ -539,6 +554,76 @@ def merge_hook(r):
                 (b'echo amended > "$1"\n' if hook == 'prepare-commit-msg' else b''))
         (r.root / path).chmod(0o755)
     yield step('merge', '--no-stat', '--no-edit', 'topic')
+
+
+def commit_pathspec_errors(r):
+    divergence(r, False)
+    r.write('list', b'file\n')
+    r.write('empty', b'')
+    before = r.setup('rev-parse', 'HEAD')
+    for args in (['--interactive'], ['--patch'], ['--all'], ['--', 'file']):
+        yield step('commit', '-m', 'reject', '--pathspec-from-file=list', *args)
+    yield step('commit', '-m', 'reject', '--pathspec-file-nul')
+    for mode in ('--include', '--only'):
+        yield step('commit', '-m', 'reject', '--pathspec-from-file=empty', mode)
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def promised_replay(command):
+    def run(r):
+        # The base is needed for the three-way merge; the intermediate
+        # version on the destination branch must never be fetched.
+        def write(first, last):
+            for path in ('a', 'd/b'):
+                r.write(path, f'{first}\ncommon\n{last}\n'.encode() + path.encode() + b'\n')
+
+        write('base', 'old')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('branch', 'topic')
+        write('base', 'unused')
+        r.setup('commit', '-qam', 'intermediate')
+        write('topic' if command == 'revert' else 'base', 'new')
+        r.setup('commit', '-qam', 'destination')
+        r.setup('switch', '-q', 'topic')
+        write('topic', 'old')
+        r.setup('commit', '-qam', 'pick')
+        r.setup('config', 'uploadpack.allowFilter', 'true')
+        r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+        refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
+        r.setup('clone', '-q', '--filter=blob:none', '--no-checkout', '--ref-format=' + refs,
+                r.root.as_uri(), '../partial')
+        client = ['-C', '../partial']
+        for ref in ('main', 'topic') if command == 'rebase' else ('topic', 'main'):
+            r.setup(*client, 'checkout', '-q', 'origin/' + ref)
+
+        def missing():
+            lines = r.setup(*client, 'rev-list', '--all', '--objects', '--missing=print').splitlines()
+            return {line[1:] for line in lines if line.startswith(b'?')}
+
+        def blobs(ref):
+            return {r.setup('rev-parse', ref + ':' + path).strip() for path in ('a', 'd/b')}
+
+        unused = blobs('main~')
+        assert missing() == unused | blobs('main~2')
+        if command == 'rebase':
+            yield step(*client, 'rebase', '--merge', '--reapply-cherry-picks', 'origin/main')
+        elif command == 'revert':
+            yield step(*client, 'revert', '--no-edit', 'origin/topic')
+        else:
+            yield step(*client, 'cherry-pick', 'origin/topic')
+        assert missing() == unused
+        first = 'base' if command == 'revert' else 'topic'
+        for path in ('a', 'd/b'):
+            assert (r.base/'partial'/path).read_bytes() == f'{first}\ncommon\nnew\n{path}\n'.encode()
+        assert not r.setup(*client, 'status', '--porcelain')
+        r.setup(*client, 'fsck', '--strict')
+    return run
+
+
+def replay_missing_mode(r):
+    divergence(r, False)
+    yield step('replay', 'main..topic')
 
 
 def unborn_merge(r):
@@ -1398,6 +1483,28 @@ def apply_second_conflict(control):
     return run
 
 
+def rebase_apply_companion(r):
+    r.write('base', b'base\n')
+    r.setup('add', 'base')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'topic')
+    r.write('file', b'other\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'other')
+    r.setup('switch', '-q', 'main')
+    r.write('file', b'local\n')
+    r.write('added', b'companion\n')
+    r.setup('add', 'file', 'added')
+    r.setup('commit', '-qm', 'both')
+    r.write('base', b'dirty\n')
+    yield step('rebase', '--apply', '--autostash', 'topic')
+    assert r.setup('ls-files', '-u', 'file') and r.setup('show', ':added') == b'companion\n'
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    assert (r.root/'base').read_bytes() == b'dirty\n'
+
+
 def rebase_apply_obstructed(control):
     def run(r):
         divergence(r, True)
@@ -1633,6 +1740,17 @@ def rebase_notes(fold):
             yield step('rebase', '-i', '--onto', 'HEAD~2', 'HEAD^')
             assert r.setup('notes', 'show') == b'last\n'
     return run
+
+
+def rebase_reword_fold_reload(r):
+    for name in ('base', 'first', 'second', 'third'):
+        r.write('file', name.encode() + b'\n')
+        r.setup('add', 'file')
+        r.setup('commit', '-qm', name)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'printf "reword main~2\\nsquash main~\\nfixup main\\n" >"$1"; :'
+    r.env['GIT_EDITOR'] = 'echo "exec echo $(cat file) >>seen" >>.git/rebase-merge/git-rebase-todo; :'
+    yield step('rebase', '-i', 'HEAD~3')
+    assert (r.root/'seen').read_bytes() == b'first\nthird\n'
 
 
 def rebase_reword_reload(r):
@@ -2318,6 +2436,24 @@ def reset_obstruction(mode, kind):
         obstruct(r, kind)
         yield step(*args)
     return run
+
+
+def stash_pop_dirty_child(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/file', b'base\n')
+    r.setup('-C', 'sub', 'add', 'file')
+    r.setup('-C', 'sub', 'commit', '-qm', 'base')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.setup('config', 'submodule.recurse', 'true')
+    r.write('file', b'saved\n')
+    r.write('sub/file', b'child edit\n')
+    r.setup('stash', 'push', '-q')
+    yield step('stash', 'pop')
+    assert (r.root/'sub/file').read_bytes() == b'child edit\n'
+    assert (r.root/'file').read_bytes() == b'saved\n' and not r.setup('stash', 'list')
 
 
 def nested_obstruction(mode, kind):
@@ -3541,6 +3677,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.apply-next-' + c: apply_second_conflict('--' + c) for c in ('skip', 'continue')},
          **{'sequence.apply-stop-' + c: rebase_apply_recover('--' + c, True)
             for c in ('abort', 'quit', 'skip', 'continue')},
+         'sequence.rebase-apply-companion': rebase_apply_companion,
          'sequence.rebase-apply-obstructed-skip': rebase_apply_obstructed('--skip'),
          'sequence.rebase-apply-obstructed-continue': rebase_apply_obstructed('--continue'),
          'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
@@ -3556,6 +3693,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
          'sequence.rebase-reword-reload': rebase_reword_reload,
+         'sequence.rebase-reword-fold-reload': rebase_reword_fold_reload,
          'sequence.rebase-reschedule-merge': reschedule_merge,
          'sequence.rebase-fixup-edit': rebase_message('fixup -c'),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),
@@ -3638,6 +3776,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
             for mode in ('merge-auto', 'rebase-auto', 'checkout-auto', 'stash-push', 'hard', 'merge', 'keep',
                          'read-tree', 'switch', 'discard', 'preserve', 'stash-apply', 'stash-pop', 'extra-apply', 'extra-pop')
             for k in ('untracked', 'ignored', 'directory')},
+         'sequence.stash-pop-dirty-child': stash_pop_dirty_child,
          **{'sequence.guard-' + mode + '-' + k: nested_obstruction(mode, k)
             for mode in ('nested', 'submodule', 'worktree') for k in ('untracked', 'ignored', 'directory')},
          'sequence.rebase-abort-untracked': rebase_abort_untracked,
@@ -3769,6 +3908,12 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
          'merge.hook-changes': merge_hook_changes, 'merge.branch-options': branch_options,
          'merge.detached': detached_merge, 'merge.suppress-destination': suppress_destination,
+         'sequence.commit-pathspec-errors': commit_pathspec_errors,
+         'sequence.replay-missing-mode': replay_missing_mode,
+         'sequence.promised-rebase': promised_replay('rebase'),
+         'sequence.promised-pick': promised_replay('cherry-pick'),
+         'sequence.promised-revert': promised_replay('revert'),
+         'merge.blocked-cache': merge_blocked_cache,
          'merge.unborn': unborn_merge,
          **{'sequence.restore-conflict-' + action: restore_conflict(action) for action in ('ff', 'merge', 'rebase')},
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,

@@ -189,7 +189,7 @@ impl<H: HashKind> Session<'_, H> {
                 Apply::save(ctx, "head-name", &[branch, b"\n"].concat())?;
                 Apply::save(ctx, "orig-head", format!("{original}\n").as_bytes())?;
                 Apply::save(ctx, "onto", format!("{onto}\n").as_bytes())?;
-                return super::conflict::stop(ctx, machine, tree, &step, i.saturating_add(1));
+                return super::conflict::stop(ctx, machine, tree, &step, id, i.saturating_add(1));
             }
             if !switch::transition(
                 ctx,

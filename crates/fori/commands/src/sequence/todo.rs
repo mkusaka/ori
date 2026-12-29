@@ -134,10 +134,11 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
 
 pub(super) fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
-    machine: &Replay<'_, H>,
+    replay: Replay<'_, H>,
     tip: Id<H>,
     mut todo: Todo<H>,
 ) -> Result<ExitStatus> {
+    let machine = &replay;
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let start = super::plan::start_with_body(ctx, machine, tip, &image.index, todo.first_body.as_ref())?;
     let super::plan::Start::Ready(tree, pending) = start else {
@@ -159,7 +160,18 @@ pub(super) fn execute<H: HashKind>(
         }
         return Err(Error::invalid(format!("{action} failed")));
     };
-    let mut batch = Batch::prepare(ctx, machine, tree, pending, todo)?;
+    let inputs = match todo.steps.as_slice() {
+        [(id, _)] if !machine.opts.no_commit => super::promised::Inputs::prepare(ctx, machine, tree, *id)?,
+        _ => None,
+    };
+    let store = machine.objects;
+    let mut machine = Replay { objects: inputs.as_ref().map_or(store, |i| &i.objects), ..replay };
+    let mut batch = Batch::prepare(ctx, &machine, tree, pending, todo)?;
+    let installed;
+    if let Some(inputs) = &inputs {
+        installed = inputs.install(ctx, store)?;
+        machine.objects = &installed;
+    }
     let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
     batch.defer &= refresh.clean && refresh.blocked.is_none();
     batch.refreshed = !refresh.published && refresh.blocked.is_none();
@@ -168,7 +180,7 @@ pub(super) fn execute<H: HashKind>(
     {
         return Err(lock_failure(&path, machine.action));
     }
-    batch.publish(ctx, machine, Ready { tip, tree }, false)
+    batch.publish(ctx, &machine, Ready { tip, tree }, false)
 }
 
 fn lock_failure(path: &std::path::Path, action: super::Action) -> Error {

@@ -178,17 +178,28 @@ pub(super) fn run<H: HashKind>(
         // For a staged-only stash, installing its worktree already installs
         // the requested index. No second merge or read-tree is needed.
         let staged_only = index && staged == commit.tree && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+        let recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
         let sparse = branch.is_none()
             && (!index || staged_only)
             && ctx.repo.config.boolean("core.sparsecheckout", false)?
-            && !ctx.repo.config.boolean("submodule.recurse", false)?;
+            && !recurse;
         if sparse {
             let report_dirty = verb == b"apply" && !quiet && extra.is_none();
             if let Some(status) = sparse_apply(ctx, &objects, &local, base, commit.tree, report_dirty)? {
                 return Ok(status);
             }
         } else {
-            merge::preflight::checked_index(ctx, &local.index, false)?;
+            // Plain stash replay merges the superproject without resetting child worktrees.
+            let nonrecursive = recurse && branch.is_none() && !index;
+            if nonrecursive {
+                fori_diff::tree_to_tree(&Store(&objects), Some(base), Some(commit.tree), |change| {
+                    if [change.before, change.after].into_iter().flatten().any(|item| item.mode == 0o160000) {
+                        return Err(Error::unsupported("recursive stash gitlink change"));
+                    }
+                    Ok(())
+                })?;
+            }
+            merge::preflight::checked_index(ctx, &local.index, nonrecursive)?;
         }
         let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;
@@ -291,6 +302,11 @@ pub(super) fn run<H: HashKind>(
             if let Ok(log) = store.reflog(name)
                 && log.entries().rev().nth(n).is_some_and(|entry| entry.new == id)
             {
+                if verb == b"pop" {
+                    eprintln!(
+                        "hint: The stash was applied but not dropped. Check 'git status' and 'git stash list' before dropping it. Do not repeat 'git stash pop'."
+                    );
+                }
                 return Err(error);
             }
             if let Some(saved) = recovery {

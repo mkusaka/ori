@@ -2,6 +2,7 @@
 //! publication can produce the starting tip for the next step.
 mod message;
 mod plan;
+mod promised;
 pub(crate) mod rebase;
 mod record;
 mod resolution;
@@ -105,6 +106,10 @@ pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> 
             paths.push(layout.common_dir.join(std::ffi::OsStr::from_bytes(branch)).with_added_extension("lock"));
         }
     }
+    check_locks(paths)
+}
+
+pub(crate) fn check_locks(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Result<()> {
     for path in paths {
         match path.symlink_metadata() {
             Ok(_) => return Err(fori_core::Reason::Locked(path).into()),
@@ -295,7 +300,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         return Ok(status);
     }
     let tip = tip.ok_or_else(|| Error::unsupported("replay onto unborn branch"))?;
-    todo::execute(ctx, &machine, tip, todo)
+    todo::execute(ctx, machine, tip, todo)
 }
 
 impl<H: HashKind> Ready<H> {
