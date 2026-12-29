@@ -1,10 +1,10 @@
 //! Every embedded repository is guarded before the first relocation.
 use crate::{output_error, rev_parse, submodule::sync};
-use fori_core::{Error, FileMode, Lock, Result, TempFile};
+use fori_core::{ClosedLock, ClosedTemp, Error, FileMode, Lock, Result, TempFile};
 use std::{
     fs,
     io::{self, Write},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::PathBuf,
 };
 
@@ -14,8 +14,11 @@ pub(crate) struct Prepared {
     config: Vec<u8>,
     replacement: Vec<u8>,
     display: Vec<u8>,
-    gitfile: TempFile,
-    guard: Lock,
+    gitfile: ClosedTemp,
+    guard: ClosedLock,
+    original: fs::Metadata,
+    pointer: Vec<u8>,
+    link: fs::Metadata,
 }
 
 impl Prepared {
@@ -27,22 +30,40 @@ impl Prepared {
         display: Vec<u8>,
     ) -> Result<Self> {
         let file = source.join("config");
-        let guard = Lock::take(&file, FileMode::Private)?;
-        if sync::read(&file)?.0 != config {
+        let mut lock = Lock::take(&file, FileMode::Private)?;
+        let original = file.symlink_metadata().map_err(|e| Error::io("inspect", &file, e))?;
+        let (bytes, mode) = sync::read(&file)?;
+        if bytes != config {
             return Err(Error::invalid("submodule config changed before migration"));
         }
+        lock.write_all(&replacement).map_err(|e| Error::io("write", &file, e))?;
+        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &file, e))?;
+        let guard = lock.close()?;
         let dir = source.parent().ok_or_else(|| Error::invalid("missing submodule parent"))?;
         let mut gitfile = TempFile::new(dir, FileMode::Normal)?;
-        gitfile
-            .write_all(b"gitdir: ")
-            .and_then(|()| gitfile.write_all(&rev_parse::relative(dir, &target)))
-            .and_then(|()| gitfile.write_all(b"\n"))
-            .map_err(|e| Error::io("write", &source, e))?;
-        Ok(Self { source, target, config, replacement, display, gitfile, guard })
+        let relative = rev_parse::relative(dir, &target);
+        let parts = [b"gitdir: ".as_slice(), &relative, b"\n"];
+        for part in parts {
+            gitfile.write_all(part).map_err(|e| Error::io("write", &source, e))?;
+        }
+        let pointer = parts.concat();
+        let link = gitfile.file().metadata().map_err(|e| Error::io("inspect", gitfile.path(), e))?;
+        Ok(Self {
+            source,
+            target,
+            config,
+            replacement,
+            display,
+            gitfile: gitfile.close()?,
+            guard,
+            original,
+            pointer,
+            link,
+        })
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        let Self { gitfile, guard, .. } = self;
+        let Self { gitfile, mut guard, .. } = self;
         let parent = self.target.parent().ok_or_else(|| Error::invalid("missing modules parent"))?;
         fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
         let mut stderr = io::stderr().lock();
@@ -57,28 +78,59 @@ impl Prepared {
         ] {
             stderr.write_all(part).map_err(output_error)?;
         }
-        // The source lock owns a path inside the directory being moved.
+        // Guard cleanup can warn while holding the file registry lock.
+        drop(stderr);
         use super::registration::{pin, unchanged};
         let source = pin(&self.source)?;
-        super::submodule::unlock(guard)?;
-        super::claim::move_new(&self.source, &self.target)
-            .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
-        if let Err(error) = gitfile.persist_new(&self.source) {
-            // Restore only the repository we moved and never replace a concurrent gitfile.
-            if unchanged(&self.target, &source) {
-                let _ = super::claim::move_new(&self.target, &self.source);
+        let matches = |path: &std::path::Path, expected: &fs::Metadata| {
+            path.symlink_metadata().is_ok_and(|now| {
+                (now.dev(), now.ino(), now.mode()) == (expected.dev(), expected.ino(), expected.mode())
+            })
+        };
+        let pointer = (self.pointer, self.link.permissions());
+        let verify = |dir: &std::path::Path, lock: &ClosedLock| -> Result<()> {
+            let (draft, permissions) = sync::read(lock.path())?;
+            let file = dir.join("config");
+            let (original, mode) = sync::read(&file)?;
+            if draft != self.replacement
+                || original != self.config
+                || mode != permissions
+                || !matches(&file, &self.original)
+                || !unchanged(dir, &source)
+            {
+                return Err(Error::invalid("submodule config changed during migration"));
+            }
+            Ok(())
+        };
+        verify(&self.source, &guard)?;
+        guard.move_parent(&self.target)?;
+        let restore = |lock: &mut ClosedLock| -> Result<()> {
+            if !unchanged(&self.target, &source) {
+                return Err(Error::invalid("relocated submodule changed"));
+            }
+            if matches(&self.source, &self.link) {
+                if sync::read(&self.source)? != pointer || !matches(&self.source, &self.link) {
+                    return Err(Error::invalid("submodule gitfile changed"));
+                }
+                fs::remove_file(&self.source).map_err(|e| Error::io("remove gitfile", &self.source, e))?;
+            }
+            lock.move_parent(&self.source)
+        };
+        let publish = || -> Result<()> {
+            verify(&self.target, &guard)?;
+            gitfile.persist_new(&self.source)?;
+            if !matches(&self.source, &self.link) || sync::read(&self.source)? != pointer {
+                return Err(Error::invalid("submodule gitfile changed"));
+            }
+            verify(&self.target, &guard)
+        };
+        if let Err(error) = publish() {
+            if let Err(rollback) = restore(&mut guard) {
+                eprintln!("warning: cannot restore submodule from '{}': {rollback}", self.target.display());
             }
             return Err(error);
         }
-        let file = self.target.join("config");
-        let mut lock = Lock::take(&file, FileMode::Private)?;
-        let (bytes, mode) = sync::read(&file)?;
-        if bytes != self.config {
-            return Err(Error::invalid("submodule config changed during migration"));
-        }
-        lock.write_all(&self.replacement).map_err(|e| Error::io("write", &file, e))?;
-        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &file, e))?;
-        lock.commit()
+        guard.commit_or_restore(restore)
     }
 }
 
@@ -89,8 +141,33 @@ fn failed_gitfile_publication_restores_embedded_directory() -> std::result::Resu
     let target = root.path().join("modules/child");
     fs::create_dir(&source)?;
     fs::write(source.join("config"), b"# original\n")?;
-    let prepare =
-        || Prepared::prepare(source.clone(), target.clone(), b"# original\n".to_vec(), Vec::new(), b"child".to_vec());
+    let prepare = || {
+        Prepared::prepare(
+            source.clone(),
+            target.clone(),
+            b"# original\n".to_vec(),
+            b"# moved\n".to_vec(),
+            b"child".to_vec(),
+        )
+    };
+    let pending = prepare()?;
+    let reserved = source.join("config.lock");
+    assert_eq!(fs::read(&reserved)?, b"# moved\n");
+    let peer = root.path().join("peer");
+    fs::write(&peer, b"# moved\n")?;
+    let ino = peer.metadata()?.ino();
+    fs::rename(&peer, &reserved)?;
+    assert!(pending.publish().is_err());
+    assert_eq!(reserved.metadata()?.ino(), ino);
+    assert!(!target.exists());
+    fs::remove_file(&reserved)?;
+    let pending = prepare()?;
+    fs::write(&peer, b"# original\n")?;
+    let ino = peer.metadata()?.ino();
+    fs::rename(&peer, source.join("config"))?;
+    assert!(pending.publish().is_err());
+    assert_eq!(source.join("config").metadata()?.ino(), ino);
+    assert!(!target.exists() && !reserved.exists());
     let pending = prepare()?;
     fs::remove_file(pending.gitfile.path())?;
     assert!(pending.publish().is_err());
@@ -98,5 +175,7 @@ fn failed_gitfile_publication_restores_embedded_directory() -> std::result::Resu
     assert!(!target.exists());
     prepare()?.publish()?;
     assert!(source.is_file() && target.is_dir());
+    assert_eq!(fs::read(target.join("config"))?, b"# moved\n");
+    assert!(!target.join("config.lock").exists());
     Ok(())
 }

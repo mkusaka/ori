@@ -100,10 +100,11 @@ FS_OP = (r'create_dir(?:_all)?|remove_(?:dir(?:_all)?|file)|write|copy|rename|ha
 WRITER = re.compile(
     rf'\bfs\s*::\s*(?:{FS_OP})\b|\bfs\s*::\s*\{{[^}};]*\b(?:{FS_OP})\b|'
     r'\bfs\s*::\s*(?:\*|\{[^};]*\bself\s+as\b)|\bfs\s+as\s+\w+|'
+    r'\bTempFile\s*::\s*with_suffix\b|'
     r'\b(?:File|TempFile|DirBuilder)\s*::\s*(?:create(?:_new)?|new)\b|'
     r'\b(?:OpenOptions|TempFile|File|DirBuilder|Lock|OFlags)\s+as\s+\w+|'
     r'\bLock\s*::\s*take(?:_index)?\b|\bOFlags\s*::\s*(?:CREATE|WRONLY|RDWR|TRUNC|APPEND|TMPFILE)\b|'
-    r'\.\s*(?:create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
+    r'\.\s*(?:move_parent|commit_or_restore|create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
     r'\.\s*(?:create|truncate|append|write)\s*\(\s*true\b|'
     r'\b(?:file|tmp|temp|lock|gitfile|\w+_lock)\s*\.\s*(?:file_mut\(\)\.)?write(?:_all|_vectored)?\s*\(|'
     r'\bwrite(?:ln)?!\(\s*(?:file|tmp|temp|lock|gitfile|\w+_lock)\b|'
@@ -135,6 +136,8 @@ def file_writers(source):
 
 
 # A second call in a reviewed file must not inherit the first one's approval.
+if file_writers('TempFile::with_suffix(dir, mode, ".diff")?;') != 'TempFile::with_suffix':
+    errors.append('direct writer check missed a suffixed temporary')
 if file_writers('fs::write(a, data)?; fs::write(b, data)?; lock.commit()?;') != 'fs::write*2 lock.commit':
     errors.append('direct writer check missed a repeated call or lock publication')
 

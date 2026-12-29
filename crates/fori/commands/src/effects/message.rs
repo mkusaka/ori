@@ -32,7 +32,8 @@ impl Message {
     }
 
     pub(crate) fn patch(dir: &Path, text: &[u8]) -> Result<fori_core::ClosedTemp> {
-        let mut file = TempFile::create(dir.join("addp-hunk-edit.diff"), FileMode::Private)?;
+        // Atomic editor saves replace the inode. Leave replacements alone and never reuse their name.
+        let mut file = TempFile::with_suffix(dir, FileMode::Private, ".diff")?;
         file.write_all(text).map_err(|e| Error::io("write", file.path(), e))?;
         file.close()
     }
@@ -102,4 +103,30 @@ impl Message {
     pub(crate) fn edit(&self, ctx: &Context<'_>, prepared: &[u8]) -> Result<Vec<u8>> {
         editor::edit(ctx, self.name, prepared)
     }
+}
+
+#[test]
+fn separate_hunk_drafts_keep_atomic_saves() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = super::claim::Claimed::scratch(None)?;
+    let dir = root.path();
+    let reserved = dir.join("addp-hunk-edit.diff");
+    fs::write(&reserved, b"peer")?;
+    let first = Message::patch(dir, b"first")?;
+    let saved = first.path().to_owned();
+    assert_eq!(saved.extension().unwrap(), "diff");
+    assert!(TempFile::with_suffix(dir, FileMode::Private, "/other").is_err());
+    assert_eq!(saved.metadata()?.permissions().mode() & 0o077, 0);
+    let replacement = dir.join("replacement");
+    fs::write(&replacement, b"edited")?;
+    fs::rename(replacement, &saved)?;
+    drop(first);
+    let next = Message::patch(dir, b"second")?;
+    assert_ne!(next.path(), saved);
+    assert_eq!(fs::read(next.path())?, b"second");
+    drop(next);
+    assert_eq!(fs::read(&reserved)?, b"peer");
+    assert_eq!(fs::read(saved)?, b"edited");
+    assert_eq!(fs::read_dir(dir)?.count(), 2);
+    Ok(())
 }
