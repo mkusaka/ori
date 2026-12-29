@@ -12,6 +12,17 @@ import upkeep_faults as faults
 
 
 class RecoveryControls(unittest.TestCase):
+    def test_each_recovery_command_has_an_independent_ci_step(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-upkeep.yml').read_text()
+        job = workflow.split('\n  recovery:', 1)[1].split('\n  stress:', 1)[0]
+        self.assertIn("&run-recovery ${{ !cancelled() && steps.oracle.outcome == 'success' }}", job)
+        steps = job.split('\n      - name: ')[1:]
+        self.assertCountEqual([step.splitlines()[0] for step in steps], faults.COMMANDS.keys())
+        for step in steps:
+            name = step.splitlines()[0]
+            self.assertIn('if: *run-recovery' if step != steps[0] else 'if: &run-recovery', step)
+            self.assertIn('upkeep_faults.py" --kind \'${{ matrix.kind }}\' --command ' + name, step)
+
     def test_failed_control_cannot_mask_candidate_effect(self):
         args = SimpleNamespace(kind='sha1-files', command='pack-refs', git_site=[1], site=[1],
                                error=['EIO'], list=False)

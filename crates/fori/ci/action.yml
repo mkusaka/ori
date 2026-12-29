@@ -8,7 +8,7 @@ inputs:
     description: Install the HTTP and TLS helpers alongside the selected CLI
     default: 'false'
   mode:
-    description: lint, tests, controls or release
+    description: lint, tests, controls, release or interpose (Linux dynamic client only)
     default: release
 runs:
   using: composite
@@ -33,7 +33,7 @@ runs:
       with:
         path: |
           ~/.cargo/registry
-          crates/fori/target
+          crates/fori/${{ inputs.mode == 'interpose' && 'target-dynamic' || 'target' }}
         key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock', 'crates/fori/net/tls/Cargo.lock', 'crates/fori/.cargo/config.toml') }}
     - if: inputs.mode == 'release'
       shell: bash
@@ -51,7 +51,7 @@ runs:
         for bin in fori fori-watch; do ln -sfn "../$host/release/$bin" "target/release/$bin"; done
         test target/release/fori -ef "target/$host/release/fori"
         if [[ "$RUNNER_OS" == Linux ]]; then bash ci/static.sh target/release/fori; fi
-    - if: inputs.mode == 'release' && inputs.dynamic == 'true' && runner.os == 'Linux'
+    - if: runner.os == 'Linux' && (inputs.mode == 'interpose' || (inputs.mode == 'release' && inputs.dynamic == 'true'))
       shell: bash
       working-directory: crates/fori
       env:
