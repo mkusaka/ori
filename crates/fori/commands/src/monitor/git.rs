@@ -65,6 +65,7 @@ impl Changes for Git<'_> {
                     };
                     cmd.current_dir(root).arg(v).arg(OsStr::from_bytes(old));
                     repo.child_env(&mut cmd);
+                    let _query = fori_core::trace::region("fsm_hook", "query");
                     watch::hook(cmd, LIMIT)
                 };
                 if version != Some(1) {

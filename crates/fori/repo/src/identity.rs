@@ -35,7 +35,20 @@ fn canonical_name(host: &str) -> Option<String> {
     addresses.next()?.ok()?.canonname.filter(|name| name.contains('.'))
 }
 
-fn account_email(login: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
+fn identity_hint(author: bool, purpose: Purpose) {
+    if purpose == Purpose::Object {
+        let who = if author { "Author" } else { "Committer" };
+        eprintln!(
+            "{who} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  \
+             git config --global user.email \"you@example.com\"\n  \
+             git config --global user.name \"Your Name\"\n\n\
+             to set your account's default identity.\n\
+             Omit --global to set the identity only in this repository.\n"
+        );
+    }
+}
+
+fn account_email(login: &[u8], purpose: Purpose, author: bool) -> Result<Vec<u8>> {
     let mut email = login.to_vec();
     email.push(b'@');
     if let Ok(file) = File::open("/etc/mailname") {
@@ -53,15 +66,23 @@ fn account_email(login: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
         Ok(host) => {
             if let Some(name) = host.to_str().and_then(canonical_name) {
                 email.extend_from_slice(name.as_bytes());
-            } else if purpose == Purpose::Reflog {
+            } else {
                 email.extend_from_slice(host.as_bytes());
                 email.extend_from_slice(b".(none)");
-            } else {
-                return Err(Error::invalid("missing identity email"));
+                if purpose != Purpose::Reflog {
+                    identity_hint(author, purpose);
+                    return Err(Error::invalid(format!(
+                        "unable to auto-detect email address (got '{}')",
+                        String::from_utf8_lossy(&email)
+                    )));
+                }
             }
         }
         Err(_) if purpose == Purpose::Reflog => email.extend_from_slice(b"(none)"),
-        _ => return Err(Error::invalid("missing identity email")),
+        Err(_) => {
+            identity_hint(author, purpose);
+            return Err(Error::invalid("missing identity email"));
+        }
     }
     Ok(email)
 }
@@ -122,6 +143,10 @@ impl Config {
             .or_else(|| self.get(email_key).filter(|s| !s.is_empty()))
             .or_else(|| self.get("user.email"))
             .or_else(|| fallback.as_deref().map(OsStrExt::as_bytes).filter(|s| !s.is_empty() && !config_only));
+        if config_only && email.is_none() {
+            identity_hint(author, purpose);
+            return Err(Error::invalid("no email was given and auto-detection is disabled"));
+        }
         let needs_name = name.is_none() || (purpose == Purpose::Reflog && name == Some(b""));
         let account = if !config_only && (needs_name || email.is_none()) {
             match User::from_uid(Uid::current()) {
@@ -146,20 +171,13 @@ impl Config {
                 if account.is_none() && purpose != Purpose::Reflog {
                     return Err(Error::invalid("missing identity email"));
                 }
-                default_email = account_email(login, purpose)?;
+                default_email = account_email(login, purpose, author)?;
                 &default_email
             }
         };
         if name.is_empty() && purpose != Purpose::Reflog {
-            if n.is_none() && purpose == Purpose::Object {
-                let who = if author { "Author" } else { "Committer" };
-                eprintln!(
-                    "{who} identity unknown\n\n*** Please tell me who you are.\n\nRun\n\n  \
-                     git config --global user.email \"you@example.com\"\n  \
-                     git config --global user.name \"Your Name\"\n\n\
-                     to set your account's default identity.\n\
-                     Omit --global to set the identity only in this repository.\n"
-                );
+            if n.is_none() {
+                identity_hint(author, purpose);
             }
             return Err(Error::invalid(format!(
                 "empty ident name (for <{}>) not allowed",

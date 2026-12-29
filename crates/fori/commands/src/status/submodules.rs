@@ -1,6 +1,6 @@
 //! Gitlinks name commits in the child store. Never ask the superproject
 //! for a child's history, even while preparing a status summary.
-use super::{Options, Record};
+use super::{Options, Record, Untracked};
 use crate::submodule::children::{Check, Child};
 use crate::{Context, output_error, revision};
 use fori_core::{Error, HashKind, Id, Result};
@@ -16,6 +16,15 @@ pub(crate) enum Ignore {
     All,
 }
 impl Ignore {
+    pub(super) fn listing(self, untracked: Untracked, explicit: Option<Self>) -> Untracked {
+        // An explicit --ignore-submodules=none overrides -uno for the child.
+        match (explicit, self) {
+            (_, Self::Untracked) => Untracked::No,
+            (Some(Self::None), _) => Untracked::Normal,
+            _ => untracked,
+        }
+    }
+
     pub(crate) fn parse(s: &[u8]) -> Result<Self> {
         match s {
             b"none" => Ok(Self::None),
@@ -71,6 +80,49 @@ pub(super) fn policy<H: HashKind>(
         (n == name).then_some(value).flatten()
     });
     Ignore::parse(value.or_else(|| config.get("diff.ignoresubmodules")).unwrap_or(b"none"))
+}
+
+// diff-lib.c:run_diff_files obtains the disk mode from the first stage, then
+// compares the worktree to stage two, never the last stage in the group.
+pub(super) fn conflict<H: HashKind>(
+    ctx: &Context<'_>,
+    index: &fori_index::Image<H>,
+    opts: &Options,
+    first: fori_index::Entry<'_, H>,
+    ours: fori_diff::Item<H>,
+    directory: bool,
+    disk: u32,
+) -> Result<(u32, [u8; 4])> {
+    let path = first.path;
+    let mut gitlink = directory && first.mode == 0o160000;
+    if directory && !gitlink {
+        let cwd = ctx.root()?.join(OsStr::from_bytes(path));
+        if fori_repo::Repository::resolve_child_git_dir(&cwd)?.is_some() {
+            let child = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, Check::Worktree("submodule layout"))?;
+            gitlink = revision::head::<H>(&child.repo.layout)?.id.is_some();
+        }
+    }
+    if !gitlink {
+        let sub = if !directory && ours.mode == 0o160000 && policy(ctx, index, path, opts.ignore)? != Ignore::All {
+            *b"S..."
+        } else {
+            *b"N..."
+        };
+        return Ok((disk, sub));
+    }
+    let sub = if ours.mode == 0 {
+        *b"S..."
+    } else if ours.mode != 0o160000 {
+        *b"SC.."
+    } else {
+        let ignore = policy(ctx, index, path, opts.ignore)?;
+        if ignore == Ignore::All {
+            *b"S..."
+        } else {
+            super::submodule(ctx, path, ours.id, ignore.listing(opts.untracked, opts.ignore), ignore == Ignore::Dirty)?
+        }
+    };
+    Ok((0o160000, sub))
 }
 
 pub(super) fn summaries<H: HashKind>(

@@ -28,6 +28,94 @@ def status_advice(r):
     yield step('status')
 
 
+def status_rename_score(r):
+    r.write('original', b'1\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    (r.root / 'original').unlink()
+    r.write('renamed', b'1\n2\n')
+    r.setup('add', '.')
+    for score in ('100%', '01%'):
+        yield step('status', '-M=' + score)
+        yield step('status', '--short', '--find-renames=' + score)
+    yield step('status', '--short', '-M01%', '--no-renames')
+    r.write('copy', b'1\n2\n')
+    r.setup('add', 'copy')
+    for flag in ('-M=01%', '--find-renames=01%', '-M'):
+        yield step('-c', 'status.renames=copies', 'status', '--porcelain=v2', flag)
+
+
+def status_conflict_child(r):
+    r.write('outer', b'file\n')
+    r.setup('add', 'outer')
+    r.setup('commit', '-qm', 'outer')
+    blob = r.setup('rev-parse', 'HEAD:outer').strip()
+    r.setup('init', '-qb', 'main', '--object-format=' + r.algo, 'child')
+    commits = []
+    for value in ('base', 'ours', 'theirs'):
+        r.write('child/a', value.encode() + b'\n')
+        r.setup('-C', 'child', 'add', 'a')
+        r.setup('-C', 'child', 'commit', '-qm', value)
+        commits.append(r.setup('-C', 'child', 'rev-parse', 'HEAD').strip())
+    r.setup('update-index', '--add', '--cacheinfo', '160000,' + commits[0].decode() + ',child')
+    r.setup('commit', '-qm', 'track child')
+
+    def stages(mask):
+        rows = [b'0 ' + b'0' * len(blob) + b'\tchild\n']
+        for stage, kind in enumerate(mask, 1):
+            if kind != '-':
+                item = b'160000 ' + commits[stage - 1] if kind == 's' else b'100644 ' + blob
+                rows.append(item + b' %d\tchild\n' % stage)
+        r.setup('update-index', '--index-info', data=b''.join(rows))
+
+    for mask in ('s--', '-s-', '--s', 'ss-', 's-s', '-ss', 'sff', 'fsf', 'sss'):
+        stages(mask)
+        yield step('status', '--porcelain=v2')
+    yield step('status', '--porcelain=v2', '--ignore-submodules=all')
+    yield step('status', '--porcelain=v2', '--', 'outer')
+    r.setup('-C', 'child', 'checkout', '-q', commits[1].decode())
+    yield step('status', '--porcelain=v2', '-z')
+    r.write('child/new', b'untracked\n')
+    yield step('status', '--porcelain=v2')
+    r.write('child/a', b'changed\n')
+    for args in ((), ('-uno',), ('-uno', '--ignore-submodules=none'), ('--ignore-submodules=dirty',)):
+        yield step('status', '--porcelain=v2', *args)
+    yield step('status', '--short')
+    r.setup('-C', 'child', 'symbolic-ref', 'HEAD', 'refs/heads/unborn')
+    yield step('status', '--porcelain=v2')
+    yield step('status', '--porcelain=v2', '--ignore-submodules=dirty')
+    (r.root / 'child').rename(r.base / 'saved-child')
+    yield step('status', '--porcelain=v2')
+    yield step('-c', 'diff.ignoreSubmodules=all', 'status', '--porcelain=v2')
+    (r.root / 'child').mkdir()
+    yield step('status', '--porcelain=v2')
+    (r.root / 'child').rmdir()
+    r.write('child', b'replacement\n')
+    yield step('status', '--porcelain=v2')
+    yield step('ls-files', '--unmerged')
+
+
+def status_monitor_query(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.write('.git/watch', b'#!/bin/sh\nprintf "token\\0"\n').chmod(0o755)
+    r.setup('config', 'core.fsmonitor', '.git/watch')
+    r.setup('config', 'core.fsmonitorHookVersion', '2')
+    r.setup('status', '--short')
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve() / 'trace'
+        r.env['GIT_TRACE2_EVENT'] = str(trace)
+        try:
+            yield step('status', '--porcelain=v2')
+        finally:
+            del r.env['GIT_TRACE2_EVENT']
+        events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+        assert [e['event'] for e in events if e.get('category') == 'fsm_hook' and e.get('label') == 'query'] == [
+            'region_enter', 'region_leave']
+
+
 def split_status(r):
     seed(r)
     r.write('a', b'second\n')
@@ -842,6 +930,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.attached-switch': attached_switch,
          'ordinary.update-untracked': update_untracked,
          'ordinary.status-advice': status_advice,
+         'ordinary.status-rename-score': status_rename_score,
+         'ordinary.status-conflict-child': status_conflict_child,
+         'ordinary.status-monitor-query': status_monitor_query,
          'ordinary.split-status': split_status,
          'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,

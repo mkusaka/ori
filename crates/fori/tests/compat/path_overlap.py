@@ -26,6 +26,14 @@ def trial(base, trace, seed, writer, left, reverse, stop=None, dirty=False):
         second = 'add two'
     if reverse:
         first, second = second, first
+    if stop is None and removing and not reverse and not dirty:
+        indexed = r.git('rev-parse :sub')
+        committed = r.git('rev-parse HEAD:sub')
+        head = r.git('-C sub rev-parse HEAD')
+        status = r.git('--no-optional-locks -C sub status --porcelain')
+        print(writer, 'baseline', left.name, ':sub', indexed, 'HEAD:sub', committed, 'private_tip', r.private_tip,
+              'child HEAD', head, 'status', status, flush=True)
+        check(indexed == committed == r.private_tip == head and not status, 'unexpected removal input')
     events = []
     gates = base/'gates'
     gates.mkdir()
@@ -269,6 +277,36 @@ def dirty_move_advice(base):
     print('PASS dirty move preserved edits and path notice without hints', flush=True)
 
 
+def replaced_hunk(base):
+    for kind in ('symlink', 'fifo', 'regular'):
+        r = Repo(base/kind, FORI, {}, False)
+        (r.root/'one').write_bytes(b'changed\n')
+        index = (r.dot/'index').read_bytes()
+        editor = r.base/'editor'
+        editor.write_text('''#!/bin/sh
+set -e
+printf '%s' "$1" >../draft
+mv "$1" ../original
+case "$SAVE" in
+    symlink) ln -s "$PWD/../original" "$1" ;;
+    fifo) mkfifo "$1" ;;
+    regular) cp ../original "$1" ;;
+esac
+''')
+        editor.chmod(0o755)
+        r.env.update(GIT_EDITOR='../editor', SAVE=kind)
+        result = r.run('add -p one', b'e\n', exe=FORI)
+        draft = Path((r.base/'draft').read_text())
+        if kind == 'regular':
+            check(result.returncode == 0 and r.git('show :one') == b'changed', (kind, result.stderr))
+        else:
+            check(result.returncode == 128 and (r.dot/'index').read_bytes() == index, (kind, result.stderr))
+            check(draft.is_symlink() if kind == 'symlink' else draft.is_fifo(), ('lost replacement', kind))
+        check((r.root/'one').read_bytes() == b'changed\n' and not (r.dot/'index.lock').exists(), kind)
+        check(b'+changed' in (r.base/'original').read_bytes(), ('lost editor copy', kind))
+    print('PASS hunk reader accepted regular save and refused symlink and pipe', flush=True)
+
+
 def failed_difftool(base):
     r = Repo(base, FORI, {}, False)
     r.env['TMPDIR'] = str(base)
@@ -320,6 +358,7 @@ def main():
         if FORI != GIT:
             skipped_move(base/'skipped', trace)
             dirty_move_advice(base/'advice')
+            replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
         seed = Repo(base/'seed', GIT, {}, False)
