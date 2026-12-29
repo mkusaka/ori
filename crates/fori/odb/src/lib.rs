@@ -320,12 +320,36 @@ impl<H: HashKind> ObjectStore<H> {
     }
 
     pub fn find_prefix(&self, digits: &[u8]) -> Result<Prefix<H>> {
+        let mut found = Prefix::None;
+        self.visit_prefix(digits, |id| {
+            if matches!(found, Prefix::One(other) if other != id) {
+                found = Prefix::Ambiguous;
+                return false;
+            }
+            found = Prefix::One(id);
+            true
+        })?;
+        Ok(found)
+    }
+
+    /// All distinct matches in object ID order, including alternates.
+    pub fn prefix_ids(&self, digits: &[u8]) -> Result<Vec<Id<H>>> {
+        let mut ids = Vec::new();
+        self.visit_prefix(digits, |id| {
+            ids.push(id);
+            true
+        })?;
+        ids.sort_unstable();
+        ids.dedup();
+        Ok(ids)
+    }
+
+    fn visit_prefix(&self, digits: &[u8], mut visit: impl FnMut(Id<H>) -> bool) -> Result<()> {
         if !(4..=2 * H::LEN).contains(&digits.len()) || !digits.iter().all(u8::is_ascii_hexdigit) {
-            return Ok(Prefix::None);
+            return Ok(());
         }
         let lower = digits.to_ascii_lowercase();
         let (dir, prefix) = lower.split_at(2);
-        let mut found = Prefix::None;
         let mut hex = [0; 64];
         let full = hex.get_mut(..2 * H::LEN).ok_or_else(|| Error::unsupported("object hash length"))?;
         full.split_at_mut(2).0.copy_from_slice(dir);
@@ -343,11 +367,10 @@ impl<H: HashKind> ObjectStore<H> {
                     continue;
                 }
                 full.split_at_mut(2).1.copy_from_slice(bytes);
-                if let Some(id) = Id::from_hex(full) {
-                    if matches!(found,Prefix::One(other) if other!=id) {
-                        return Ok(Prefix::Ambiguous);
-                    }
-                    found = Prefix::One(id);
+                if let Some(id) = Id::from_hex(full)
+                    && !visit(id)
+                {
+                    return Ok(());
                 }
             }
         }
@@ -362,12 +385,11 @@ impl<H: HashKind> ObjectStore<H> {
                 if !id.hex().as_str().as_bytes().starts_with(&lower) {
                     break;
                 }
-                if matches!(found,Prefix::One(other) if other!=id) {
-                    return Ok(Prefix::Ambiguous);
+                if !visit(id) {
+                    return Ok(());
                 }
-                found = Prefix::One(id);
             }
         }
-        Ok(found)
+        Ok(())
     }
 }

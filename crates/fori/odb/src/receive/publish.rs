@@ -122,22 +122,38 @@ impl KeepGuard {
         }
     }
     pub(crate) fn current(&self) -> bool {
-        let Some(path) = &self.path else { return false };
+        self.stamp().is_some()
+    }
+    fn stamp(&self) -> Option<PackStamp> {
+        let path = self.path.as_ref()?;
         // A peer can adopt a pin by rewriting it without replacing the inode.
-        let Ok(before) = self.file.metadata() else { return false };
+        let before = self.file.metadata().ok()?;
         if before.len() != self.expected.len() as u64 {
-            return false;
+            return None;
         }
         let mut bytes = [0; 1024];
         let mut offset = 0;
         for chunk in self.expected.chunks(bytes.len()) {
-            let Some(buf) = bytes.get_mut(..chunk.len()) else { return false };
-            if self.file.read_exact_at(buf, offset).is_err() || buf != chunk {
-                return false;
+            let buf = bytes.get_mut(..chunk.len())?;
+            self.file.read_exact_at(buf, offset).ok()?;
+            if buf != chunk {
+                return None;
             }
             offset += chunk.len() as u64;
         }
-        fs::symlink_metadata(path).is_ok_and(|after| PackStamp::from(before) == PackStamp::from(after))
+        let stamp = PackStamp::from(before);
+        (stamp == PackStamp::from(fs::symlink_metadata(path).ok()?)).then_some(stamp)
+    }
+    fn release(&self, mut unlink: impl FnMut(&Path) -> io::Result<()>) -> io::Result<()> {
+        let (Some(path), Some(stamp)) = (&self.path, self.stamp()) else { return Ok(()) };
+        // Retry once while the original descriptor is live, never across a peer change.
+        if let Err(err) = unlink(path)
+            && err.kind() != io::ErrorKind::NotFound
+            && self.stamp() == Some(stamp)
+        {
+            unlink(path)?;
+        }
+        Ok(())
     }
     pub fn persist(mut self) {
         self.path.take();
@@ -146,9 +162,10 @@ impl KeepGuard {
 impl Drop for KeepGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path
-            && self.current()
+            && let Err(err) = self.release(|p| fs::remove_file(p))
+            && err.kind() != io::ErrorKind::NotFound
         {
-            let _ = fs::remove_file(path);
+            let _ = writeln!(io::stderr(), "warning: unable to remove '{}': {err}", path.display());
         }
     }
 }
@@ -394,6 +411,33 @@ pub(crate) fn install_index_files<H: HashKind>(
 mod tests {
     use super::*;
     use fori_core::Sha1;
+
+    #[test]
+    fn failed_keep_unlink_rechecks_ownership() -> Result<()> {
+        let dir = std::env::temp_dir();
+        for replaced in [false, true] {
+            let temp = TempFile::new(&dir, FileMode::Private)?;
+            let guard = KeepGuard::pin(temp.path())?.ok_or_else(invalid)?;
+            let mut attempts = 0;
+            let result = guard.release(|path| {
+                attempts += 1;
+                if replaced {
+                    fs::remove_file(path)?;
+                    fs::hard_link(temp.path(), path)?;
+                }
+                Err(io::ErrorKind::PermissionDenied.into())
+            });
+            assert_eq!(attempts, if replaced { 1 } else { 2 });
+            assert_eq!(result.is_ok(), replaced);
+            drop(guard);
+            let path = temp.path().with_extension("keep");
+            assert_eq!(path.exists(), replaced);
+            if replaced {
+                fs::remove_file(path).map_err(io_error)?;
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn peer_adopts_pack_after_custom_index_failure() -> Result<()> {

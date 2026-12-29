@@ -83,6 +83,31 @@ impl Repo {
 }
 
 #[test]
+fn prefix_matches_loose_and_packed_alternates() -> Test {
+    let repo = Repo::new::<Sha1>("prefix")?;
+    let other = Repo::new::<Sha1>("prefix-alt")?;
+    let first = other.git(&["hash-object", "-w", "--stdin"], b"1071");
+    other.git(&["pack-objects", ".git/objects/pack/pack"], &first);
+    other.git(&["prune-packed"], &[]);
+    let second = repo.git(&["hash-object", "-w", "--stdin"], b"1251");
+    other.git(&["hash-object", "-w", "--stdin"], b"1251");
+    let store = ObjectStore::<Sha1>::open(
+        repo.objects(),
+        &StoreOptions { alternates: vec![other.objects()], ..Default::default() },
+    )?;
+    let a = Id::parse(first.trim_ascii())?;
+    let b = Id::parse(second.trim_ascii())?;
+    assert_eq!(store.prefix_ids(b"F0ACB")?, [a, b]);
+    assert_eq!(store.find_prefix(b"f0acb")?, Prefix::Ambiguous);
+    assert_eq!(store.prefix_ids(b"f0acbc")?, [b]);
+    assert_eq!(store.find_prefix(b"f0acbc")?, Prefix::One(b));
+    assert_eq!(store.prefix_ids(first.trim_ascii())?, [a]);
+    assert!(store.prefix_ids(b"f0a")?.is_empty());
+    assert!(store.prefix_ids(b"f0ag")?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn patch_reuse_is_display_only_and_respects_page_limits() -> Test {
     let repo = Repo::new::<Sha1>("patch-reuse")?;
     let name = repo.git(&["hash-object", "-w", "--stdin"], b"body");
