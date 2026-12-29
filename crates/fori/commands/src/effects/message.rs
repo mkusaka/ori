@@ -31,11 +31,28 @@ impl Message {
         Ok(Self { name, path })
     }
 
-    pub(crate) fn patch(dir: &Path, text: &[u8]) -> Result<fori_core::ClosedTemp> {
+    pub(crate) fn patch(dir: &Path, text: &[u8]) -> Result<(fori_core::ClosedTemp, std::fs::Metadata)> {
         // Atomic editor saves replace the inode. Leave replacements alone and never reuse their name.
         let mut file = TempFile::with_suffix(dir, FileMode::Private, ".diff")?;
         file.write_all(text).map_err(|e| Error::io("write", file.path(), e))?;
-        file.close()
+        let original = file.file().metadata().map_err(|e| Error::io("stat", file.path(), e))?;
+        Ok((file.close()?, original))
+    }
+
+    pub(crate) fn read_patch(draft: fori_core::ClosedTemp, original: std::fs::Metadata) -> Result<Vec<u8>> {
+        use std::os::unix::fs::MetadataExt;
+        let identity = |m: &std::fs::Metadata| (m.dev(), m.ino());
+        let path = draft.path();
+        let (bytes, opened) = Self::budget().regular_file(path)?;
+        if identity(&original) != identity(&opened) {
+            let current = path.symlink_metadata().map_err(|e| Error::io("stat", path, e))?;
+            if identity(&current) != identity(&opened) {
+                return Err(Error::invalid("edited patch replaced during read"));
+            }
+            // A successful atomic save is expected, but its replacement is never ours to unlink.
+            draft.keep();
+        }
+        Ok(bytes)
     }
 
     pub(crate) fn discard_tag(ctx: &Context<'_>) {
@@ -112,7 +129,7 @@ fn separate_hunk_drafts_keep_atomic_saves() -> std::result::Result<(), Box<dyn s
     let dir = root.path();
     let reserved = dir.join("addp-hunk-edit.diff");
     fs::write(&reserved, b"peer")?;
-    let first = Message::patch(dir, b"first")?;
+    let (first, original) = Message::patch(dir, b"first")?;
     let saved = first.path().to_owned();
     assert_eq!(saved.extension().unwrap(), "diff");
     assert!(TempFile::with_suffix(dir, FileMode::Private, "/other").is_err());
@@ -120,11 +137,11 @@ fn separate_hunk_drafts_keep_atomic_saves() -> std::result::Result<(), Box<dyn s
     let replacement = dir.join("replacement");
     fs::write(&replacement, b"edited")?;
     fs::rename(replacement, &saved)?;
-    drop(first);
-    let next = Message::patch(dir, b"second")?;
+    assert_eq!(Message::read_patch(first, original)?, b"edited");
+    let (next, original) = Message::patch(dir, b"second")?;
     assert_ne!(next.path(), saved);
     assert_eq!(fs::read(next.path())?, b"second");
-    drop(next);
+    assert_eq!(Message::read_patch(next, original)?, b"second");
     assert_eq!(fs::read(&reserved)?, b"peer");
     assert_eq!(fs::read(saved)?, b"edited");
     assert_eq!(fs::read_dir(dir)?.count(), 2);

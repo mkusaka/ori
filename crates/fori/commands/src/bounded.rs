@@ -31,14 +31,15 @@ impl Budget {
         self.read(file, path)
     }
 
-    pub(crate) fn regular_file(&mut self, path: &Path) -> Result<Vec<u8>> {
+    pub(crate) fn regular_file(&mut self, path: &Path) -> Result<(Vec<u8>, std::fs::Metadata)> {
         use rustix::fs::{Mode, OFlags, open};
         let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
         let file = File::from(open(path, flags, Mode::empty()).map_err(|e| Error::io("open", path, e.into()))?);
-        if !file.metadata().map_err(|e| Error::io("stat", path, e))?.is_file() {
+        let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+        if !meta.is_file() {
             return Err(Error::invalid("expected a regular file"));
         }
-        self.read(file, path)
+        Ok((self.read(file, path)?, meta))
     }
 
     pub(crate) fn stdin(&mut self) -> Result<Vec<u8>> {

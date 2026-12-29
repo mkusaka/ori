@@ -380,21 +380,28 @@ def check_checkout_commit(r, writer, result, old, new):
     return True
 
 
-def check_reset_commit(r, writer, result, old, new):
+def check_head_commit(r, writer, result, old, new):
     warning = b'warning: HEAD was updated to '
     if r.oid() == old:
         if warning in result.stderr:
-            raise RuntimeError('reported a reset that did not commit')
+            raise RuntimeError(('reported an update that did not commit', writer))
         return False
     expected = warning + f'{new} (previously {old}); do not retry'.encode()
     lines = result.stderr.splitlines()
-    # The HEAD transaction reports status 1; later state cleanup can fail fatally.
-    error = {1: b'error: ', 128: b'fatal: '}.get(result.returncode)
+    # Reset reports a HEAD transaction error as 1. A failed pull or later cleanup is fatal.
+    statuses = {128: b'fatal: '} if writer == 'pull' else {1: b'error: ', 128: b'fatal: '}
+    error = statuses.get(result.returncode)
     if (not error or not any(line.startswith(error) for line in lines)
             or [line for line in lines if line.startswith(warning)] != [expected]
             or r.oid('main') != new or r.oid('ORIG_HEAD') != old
             or r.oid('HEAD@{1}') != old or r.oid('main@{1}') != old or r.git('symbolic-ref HEAD') != b'refs/heads/main'):
-        raise RuntimeError(('unverified late reset failure', result.returncode, result.stderr[:300]))
+        raise RuntimeError(('unverified late HEAD failure', writer, result.returncode, result.stderr[:300]))
+    if writer == 'pull':
+        action = b'pull --ff-only origin main: '
+        if (r.oid('origin/main') != new or r.oid('FETCH_HEAD') != new
+                or r.git('reflog --format=%H%x20%gs origin/main') != new.encode() + b' ' + action + b'storing head'
+                or (r.dot/'FETCH_HEAD').read_bytes() != new.encode() + b"\t\tbranch 'main' of ../source\n"):
+            raise RuntimeError('missing fast-forward fetch receipts')
     check_publication(r, writer)
     return True
 
