@@ -190,10 +190,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
     let signoff = read(&dir, "signoff")?.is_some();
+    // The stopped message already has trailers. The remaining picks need
+    // the arguments persisted by the process that started the rebase.
+    let mut trailers = Vec::new();
+    if let Some(raw) = read(&dir, "trailer")? {
+        crate::mail::check_commit_trailers(&ctx.repo.config)?;
+        for line in raw.split_inclusive(|&c| c == b'\n') {
+            let arg = line.strip_suffix(b"\n").unwrap_or(line);
+            if arg.is_empty() || arg.contains(&0) {
+                return Err(Error::invalid("invalid rebase trailer"));
+            }
+            trailers.push(arg.to_vec());
+        }
+    }
     let author_date = read(&dir, "cdate_is_adate")?.is_some();
     let mut request = Request {
         action: &action,
         signoff,
+        trailers,
         author_date,
         force: signoff || author_date,
         root: sentinel == Some(tip),
@@ -241,7 +255,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     // Only a pending resolution replaces the tip used during planning.
     // After an exec failure unchanged descendants still fast-forward.
-    request.force = tree != base;
+    request.force = tree != base || !request.trailers.is_empty();
     let final_fixup = matches!(ids.as_slice(), [step] if step.mode == super::fold::Mode::Fixup);
     let edit_resolution =
         ids.first().is_some_and(|s| s.mode.edits_fold()) && !ids.iter().any(|s| s.mode == super::fold::Mode::Merge);

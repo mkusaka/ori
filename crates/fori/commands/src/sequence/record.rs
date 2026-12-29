@@ -21,6 +21,9 @@ fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8
     let draft = crate::effects::message::Message::replay(ctx, &text)?;
     let outcome = if edit { draft.prepare_merge(ctx, true)? } else { draft.prepare(ctx)? };
     if outcome == Outcome::Veto {
+        if !edit {
+            eprintln!("error: 'prepare-commit-msg' hook failed");
+        }
         return Ok(None);
     }
     let mut prepared = draft.read()?;
@@ -105,7 +108,7 @@ pub(super) fn commit<H: HashKind>(
         editor::strip(&text, comments, &mut cleaned);
         text = cleaned;
     }
-    if text.is_empty() && !machine.opts.empty_message {
+    if edited && text.is_empty() && !machine.opts.empty_message {
         return Ok(Progress::Stopped);
     }
     let committer = ctx.repo.config.committer()?;
@@ -274,8 +277,10 @@ impl<H: HashKind> Summary<'_, H> {
                 summary.extend_from_slice(b"\n Author: ");
                 summary.extend_from_slice(who);
             }
-            summary.extend_from_slice(b"\n Date: ");
-            crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
+            if !date.is_empty() {
+                summary.extend_from_slice(b"\n Date: ");
+                crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
+            }
         }
         let title = [title, summary.as_slice()].concat();
         if old.is_none() {

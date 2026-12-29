@@ -288,14 +288,7 @@ fn restore<H: HashKind>(
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
-    if !crate::switch::transition(
-        ctx,
-        objects,
-        None,
-        tree,
-        (crate::switch::Operation::Merge, crate::switch::Ignored::Overwrite),
-        true,
-    )? {
+    if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }
     crate::effects::sequence::finish_merge(ctx, refs)

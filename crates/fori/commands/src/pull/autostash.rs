@@ -56,17 +56,10 @@ impl<H: HashKind> Saved<H> {
         let edit =
             Edit { name, expected: Expected::Missing, change: Change::Set(id), follow: Follow::NoDeref, message: b"" };
         refs::publish(ctx, &*store, &[edit], false)?;
-        if !switch::transition(
-            ctx,
-            objects,
-            None,
-            base,
-            (switch::Operation::Discard, switch::Ignored::Overwrite),
-            true,
-        )? {
+        ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
+        if !switch::restore_saved(ctx, objects, base, switch::Operation::DiscardTracked)? {
             return Err(Error::invalid("could not reset worktree; changes saved in MERGE_AUTOSTASH"));
         }
-        ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
         Ok(Some(saved))
     }
 

@@ -436,7 +436,19 @@ fn record<H: HashKind>(
         author = picked.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
         opts.picked = true;
     }
-    if (replay.is_some() || merge.is_some()) && !opts.supplied {
+    // A clean edited revert supplies MERGE_MSG without setting REVERT_HEAD.
+    let merge_message = if opts.supplied || opts.reuse.is_some() || opts.amend {
+        false
+    } else {
+        let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
+        match path.symlink_metadata() {
+            Ok(meta) if meta.is_file() => true,
+            Ok(_) => return Err(Error::invalid("invalid MERGE_MSG")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => replay.is_some() || merge.is_some(),
+            Err(e) => return Err(Error::io("stat", path, e)),
+        }
+    };
+    if merge_message {
         let message = crate::effects::message::Message::merge_text(ctx)?;
         reused.get_or_insert_with(Vec::new).extend_from_slice(&message);
     }
@@ -587,7 +599,7 @@ fn record<H: HashKind>(
         prefix.append(&mut message);
         message = prefix;
     }
-    opts.finish(&mut message, &committer, &ctx.repo.config)?;
+    opts.finish(&mut message, &committer, ctx)?;
     if let Some(editor) = &editor
         && opts.include_status
     {
@@ -626,7 +638,7 @@ fn record<H: HashKind>(
         Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
         None if opts.supplied => Hook::PrepareMessage(index, message_arg),
         None if squash => Hook::SquashMessage(index, message_arg),
-        None if replay.is_some() || merge.is_some() => Hook::ResolutionMessage(index, message_arg),
+        None if merge_message => Hook::ResolutionMessage(index, message_arg),
         None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
     };
     if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {

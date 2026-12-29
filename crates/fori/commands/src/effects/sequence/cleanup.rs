@@ -59,6 +59,38 @@ pub(crate) fn retire_rebase(dir: &Path) -> Result<()> {
         }
         files.push(entry.path());
     }
-    remove(files)?;
+    remove_rebase(files)?;
     fs::remove_dir(dir).map_err(|e| Error::io("remove", dir, e))
+}
+
+fn remove_rebase(mut files: Vec<PathBuf>) -> Result<()> {
+    // Keep abort retryable if unlink fails before the basic state is retired.
+    files.sort_by_key(|path| match path.file_name().map(|s| s.as_encoded_bytes()) {
+        Some(b"orig-head") => 1,
+        Some(b"head-name" | b"onto" | b"rebasing" | b"autostash") => 2,
+        _ => 0,
+    });
+    remove(files)
+}
+
+#[test]
+fn early_unlink_failure_preserves_abort_state() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let dir = std::env::temp_dir().join(format!("fori-rebase-retire-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let basic = ["head-name", "onto", "orig-head", "rebasing", "autostash"].map(|s| dir.join(s));
+    for path in &basic {
+        fs::write(path, b"saved")?;
+    }
+    let todo = dir.join("git-rebase-todo");
+    // Simulate a file replaced by a directory after enumeration.
+    fs::create_dir(&todo)?;
+    let mut files = basic.to_vec();
+    files.push(todo.clone());
+    assert!(remove_rebase(files).is_err());
+    for path in &basic {
+        assert_eq!(fs::read(path)?, b"saved");
+    }
+    fs::remove_dir(todo)?;
+    retire_rebase(&dir)?;
+    Ok(())
 }

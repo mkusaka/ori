@@ -45,6 +45,7 @@ struct Request<'a> {
     onto: &'a [u8],
     action: &'a [u8],
     signoff: bool,
+    trailers: Vec<Vec<u8>>,
     author_date: bool,
     quiet: bool,
     stat: bool,
@@ -285,6 +286,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
         onto: onto.unwrap_or(upstream),
         action: b"rebase",
         signoff,
+        trailers: Vec::new(),
         author_date,
         quiet,
         stat,
@@ -386,8 +388,15 @@ fn prepare<H: HashKind>(
     let mut picks = Vec::new();
     let mut tree = start.tree;
     let mut tip = start.tip;
-    let committer = ctx.repo.config.committer()?;
-    let (who, _) = identity(&committer)?;
+    // Fast-forwards and no-ops do not create a commit or require an identity.
+    let cached = std::cell::OnceCell::<Vec<u8>>::new();
+    let committer = || -> Result<&[u8]> {
+        if let Some(ident) = cached.get() {
+            return Ok(ident);
+        }
+        let ident = ctx.repo.config.committer()?;
+        Ok(cached.get_or_init(|| ident))
+    };
     let mut dynamic = false;
     for (pos, &fold::Step { id: source, mode }) in ids.iter().enumerate() {
         let link = links.get(pos);
@@ -441,7 +450,7 @@ fn prepare<H: HashKind>(
             );
             merge::preflight::target(ctx, machine.objects, tree, step.merged.root, Some(&pending))?;
             tree = step.merged.root;
-            let body = record::encode(tree, &[tip, parent], author, &committer, &step.text);
+            let body = record::encode(tree, &[tip, parent], author, committer()?, &step.text);
             tip = hash_object(ObjectKind::Commit, &body)?;
             picks.push(Pick { source, mode, plan: step, commit: Outcome::Commit(tip, body) });
             continue;
@@ -449,6 +458,9 @@ fn prepare<H: HashKind>(
         let hex = source.hex();
         let short = revision::abbreviated(machine.objects, source, &hex, machine.minimum)?;
         let mut step = plan::for_commit(ctx, machine, tree, (source, &original, short), &mut pending, &mut integrate)?;
+        if !folding && !request.trailers.is_empty() {
+            crate::mail::commit_trailers(&ctx.repo.config, &request.trailers, &mut step.text)?;
+        }
         if !step.merged.plan.clean() {
             let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
             if folding
@@ -469,7 +481,7 @@ fn prepare<H: HashKind>(
             Outcome::Drop
         } else if folding {
             tree = step.merged.root;
-            let body = fold::amend(machine.objects, picks.last(), tip, tree, mode, &mut step.text, &committer)?;
+            let body = fold::amend(machine.objects, picks.last(), tip, tree, mode, &mut step.text, committer()?)?;
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         } else if !request.force
@@ -489,10 +501,10 @@ fn prepare<H: HashKind>(
         } else {
             let dated;
             let actor = if request.author_date {
-                dated = [who, identity(author)?.1].concat();
+                dated = [identity(committer()?)?.0, identity(author)?.1].concat();
                 &dated
             } else {
-                &committer
+                committer()?
             };
             tree = step.merged.root;
             let parent = (!new_root).then_some(tip);
@@ -599,27 +611,20 @@ fn clean_saved<H: HashKind>(
     checkout: Ready<H>,
     image: &stage::Snapshot<H>,
     id: Id<H>,
-) -> Result<bool> {
+) -> Result<()> {
     state::state(ctx, "rebase-merge/autostash", format!("{id}\n").as_bytes())?;
     if !image.unchanged(&ctx.repo.layout.index_file)
         || machine.refs.resolve(RefName::new(b"HEAD")?)?.id != Some(checkout.tip)
     {
         return Err(Error::invalid("repository changed while stashing"));
     }
-    if !switch::transition(
-        ctx,
-        machine.objects,
-        None,
-        checkout.tree,
-        (switch::Operation::Discard, switch::Ignored::Overwrite),
-        true,
-    )? {
-        return Ok(false);
-    }
     let hex = id.hex();
     let short = revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
     ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
-    Ok(true)
+    if !switch::restore_saved(ctx, machine.objects, checkout.tree, switch::Operation::DiscardTracked)? {
+        return Err(Error::invalid("could not reset --hard"));
+    }
+    Ok(())
 }
 
 fn finish_saved<H: HashKind>(ctx: &Context<'_>, saved: Option<Id<H>>) -> Result<()> {
@@ -875,9 +880,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         let saved = capture(ctx, &machine, request.autostash)?;
         if let Some(id) = saved {
             state::RebaseDir::create(ctx)?;
-            if !clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)? {
-                return Ok(ExitStatus::Failure);
-            }
+            clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)?;
         } else if let Some(updates) = refresh {
             crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
         }
@@ -1010,9 +1013,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     // files even when it exits unsuccessfully. Record the receipt and put
     // the worktree at the original tree before giving it control.
     if let Some(id) = captured {
-        if !clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)? {
-            return Ok(ExitStatus::Failure);
-        }
+        clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)?;
     } else if let Some(updates) = refresh {
         crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
     }
@@ -1273,7 +1274,13 @@ impl<H: HashKind> Chain<H> {
         // A resumed journal is already public. In particular --skip resets
         // the conflict before locking the todo, but must not check out the
         // next pick until its todo update succeeds.
+        // A filter can observe a removal and re-addition even when the final
+        // blob matches the starting index (e.g. after an attributes change).
+        let filtered = ctx.repo.config.entries().any(|(_, key, _)| {
+            key.starts_with(b"filter.") && (key.ends_with(b".smudge") || key.ends_with(b".process"))
+        });
         let observed = resume.is_some()
+            || filtered
             || journal.observed()
             || journal.edits_merge()
             || request.commit_hook
@@ -1310,7 +1317,7 @@ impl<H: HashKind> Chain<H> {
             }
         }
         let operation = if resume.as_ref().is_some_and(|r| r.skip) {
-            switch::Operation::Discard
+            switch::Operation::DiscardTracked
         } else {
             switch::Operation::Switch
         };
@@ -1328,6 +1335,9 @@ impl<H: HashKind> Chain<H> {
                 true,
             )?
         {
+            if operation == switch::Operation::DiscardTracked {
+                return Err(Error::invalid("could not discard worktree changes"));
+            }
             if resume.is_none() {
                 if request.autostash
                     && let Some(id) = control::autostash::<H>(ctx)?

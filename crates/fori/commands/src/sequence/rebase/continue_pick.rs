@@ -145,6 +145,51 @@ enum Purpose {
     Fixup,
     Squash,
 }
+// Git quote.c:sq_dequote accepts only an escaped quote or bang between quoted parts.
+fn dequote(mut input: &[u8]) -> Option<Vec<u8>> {
+    let mut value = Vec::new();
+    loop {
+        let part = input.strip_prefix(b"'")?;
+        let (text, tail) = part.split_at(part.iter().position(|&b| b == b'\'')?);
+        value.extend_from_slice(text);
+        match tail {
+            b"'" => return Some(value),
+            [b'\'', b'\\', c @ (b'\'' | b'!'), rest @ ..] => {
+                value.push(*c);
+                input = rest;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn script_author(script: &[u8]) -> Option<Vec<u8>> {
+    let (mut name, mut email, mut date) = (None, None, None);
+    if script.contains(&0) {
+        return None;
+    }
+    for line in script.split_inclusive(|&b| b == b'\n') {
+        let mut fields = line.strip_suffix(b"\n").unwrap_or(line).splitn(2, |&b| b == b'=');
+        let slot = match fields.next()? {
+            b"GIT_AUTHOR_NAME" => &mut name,
+            b"GIT_AUTHOR_EMAIL" => &mut email,
+            b"GIT_AUTHOR_DATE" => &mut date,
+            _ => return None,
+        };
+        if slot.replace(dequote(fields.next()?)?).is_some() {
+            return None;
+        }
+    }
+    let date = fori_repo::parse_date(std::str::from_utf8(&date?).ok()?).ok()?;
+    let clean = |mut value: Vec<u8>| {
+        value.retain(|b| !matches!(b, b'<' | b'>'));
+        value
+    };
+    let name = clean(name?);
+    let email = clean(email?);
+    Some([name.trim_ascii(), b" <", email.trim_ascii(), b"> ", date.as_bytes()].concat())
+}
+
 pub(super) struct Resolution<H: HashKind> {
     purpose: Purpose,
     parent: Option<Id<H>>,
@@ -170,16 +215,17 @@ impl<H: HashKind> Resolution<H> {
         };
         let mut raw = Vec::new();
         machine.objects.read(&source, &mut raw)?;
-        // Never silently substitute the original author for a damaged replay journal.
-        if amend.is_none()
-            && crate::sequence::resume::read(&dir, "author-script")?.as_deref() != Some(&super::Pause::author(&raw))
-        {
-            eprintln!("error: missing or changed rebase author-script");
-            return Ok(None);
-        }
         let commit = Commit::<H>::parse(&raw)?;
-        let author =
-            commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
+        let author = if amend.is_some() {
+            commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec()
+        } else if let Some(author) =
+            crate::sequence::resume::read(&dir, "author-script")?.as_deref().and_then(script_author)
+        {
+            author
+        } else {
+            eprintln!("error: missing or invalid rebase author-script");
+            return Ok(None);
+        };
         let (parent, purpose) = if amend.is_some() {
             let mut parents = commit.parents();
             let parent = parents.next();
@@ -266,14 +312,20 @@ impl<H: HashKind> Resolution<H> {
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
             template.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
+            let (who, date) = super::identity(&author)?;
+            let show_author = !config.committer()?.starts_with(who);
+            if show_author {
+                template.extend_from_slice(b"# Author:    ");
+                template.extend_from_slice(who);
+                template.push(b'\n');
+            }
             if purpose != Purpose::Continue {
                 template.extend_from_slice(b"# Date:      ");
-                crate::for_each_ref::object::date_value(
-                    super::identity(&author)?.1.trim_ascii(),
-                    b"default",
-                    &mut template,
-                )?;
-                template.extend_from_slice(b"\n#\n");
+                crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut template)?;
+                template.push(b'\n');
+            }
+            if show_author || purpose != Purpose::Continue {
+                template.extend_from_slice(b"#\n");
             }
             template.extend_from_slice(b"# interactive rebase in progress; onto ");
             template.extend_from_slice(short);
@@ -348,7 +400,7 @@ impl<H: HashKind> Resolution<H> {
         }
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
-        let author = if self.purpose == Purpose::Continue { b"".as_slice() } else { &self.author };
+        let author = if self.purpose == Purpose::Continue { super::identity(&self.author)?.0 } else { &self.author };
         let mut subject = Vec::new();
         crate::pretty::commit_subject(&text, &mut subject);
         record::summary(ctx, machine.objects, old, self.tree, id, author, &subject)?;

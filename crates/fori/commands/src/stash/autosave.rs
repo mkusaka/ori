@@ -56,7 +56,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
     let edit =
         Edit { name, expected: Expected::Missing, follow: Follow::NoDeref, change: Change::Set(id), message: b"" };
     refs::publish(ctx, store, &[edit], false)?;
-    if !transition(ctx, objects, None, old, (Operation::Discard, Ignored::Overwrite), true)? {
+    if !crate::switch::restore_saved(ctx, objects, old, Operation::DiscardTracked)? {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }
     let switched = transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?;

@@ -409,16 +409,19 @@ impl Options {
         Ok(())
     }
 
-    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8], config: &fori_repo::Config) -> Result<()> {
+    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8], ctx: &Context<'_>) -> Result<()> {
+        let config = &ctx.repo.config;
         if self.signoff
             && let Some(end) = committer.iter().rposition(|&b| b == b'>')
             && let Some(who) = committer.get(..=end)
         {
+            let tail = message.split_off(message_end(message, crate::config::editor::comment(ctx)?));
             if self.edit && message.is_empty() {
                 // Leave room for the subject and separator in a new draft.
                 message.push(b'\n');
             }
             trailer(message, &[b"Signed-off-by: ".as_slice(), who, b"\n"].concat(), config);
+            message.extend_from_slice(&tail);
         }
         if !self.trailers.is_empty() {
             crate::mail::commit_trailers(config, &self.trailers, message)?;
@@ -516,6 +519,25 @@ fn author_date(value: &str) -> Result<String> {
     let Some(clock) = clock else { return Err(error) };
     date.push_str(clock);
     fori_repo::parse_date(&date)
+}
+
+// Git commit.c:ignored_log_message_bytes excludes trailing comments and
+// the uncommented conflict list written by older versions.
+fn message_end(message: &[u8], comment: &[u8]) -> usize {
+    let (mut end, mut offset, mut conflicts) = (0, 0, false);
+    for line in message.split_inclusive(|&c| c == b'\n') {
+        offset += line.len();
+        if line == b"\n" || line.starts_with(comment) {
+            continue;
+        }
+        if line == b"Conflicts:\n" {
+            conflicts = true;
+        } else if !conflicts || !line.starts_with(b"\t") {
+            conflicts = false;
+            end = offset;
+        }
+    }
+    end
 }
 
 pub(crate) fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {

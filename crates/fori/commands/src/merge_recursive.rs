@@ -128,7 +128,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Stra
         return Err(Error::invalid("Merging is not possible because you have unmerged files."));
     }
     let objects = ctx.objects::<H>()?;
-    let heads = [ranges::commit(ctx, &objects, left.as_bytes())?, ranges::commit(ctx, &objects, right.as_bytes())?];
+    // A single explicit base needs no ancestry walk. Root replay can pass
+    // the empty tree as either the base (pick) or the other head (revert).
+    let input = |name: &[u8]| {
+        if bases.len() == 1 && !name.starts_with(b":/") {
+            Ok(revision::resolve_in(ctx, &[name, b"^{}"].concat(), &objects)?.id)
+        } else {
+            ranges::commit(ctx, &objects, name)
+        }
+    };
+    let heads = [ranges::commit(ctx, &objects, left.as_bytes())?, input(right.as_bytes())?];
     let [a, b] = heads;
     let ours = revision::tree(&objects, a, &mut Vec::new())?;
     let left = label(left.as_bytes(), a.hex().as_str().len());
@@ -160,7 +169,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Stra
     let ids = if bases.is_empty() {
         ranges::history(ctx, &objects)?.merge_bases(a, &[b])?
     } else {
-        bases.iter().map(|name| ranges::commit(ctx, &objects, name)).collect::<Result<Vec<_>>>()?
+        bases.iter().copied().map(input).collect::<Result<Vec<_>>>()?
     };
     if verbosity == 5 && ids.len() > 1 {
         return Err(Error::unsupported("verbose recursive base messages"));

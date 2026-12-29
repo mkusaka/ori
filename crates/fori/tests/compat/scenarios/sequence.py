@@ -2151,6 +2151,96 @@ def rebase_conflict(control):
     return run
 
 
+def obstruct(r, kind, prefix=''):
+    if kind == 'ignored':
+        r.write(prefix + '.gitignore', b'/file\n')
+    r.write(prefix + ('file/child' if kind == 'directory' else 'file'), b'precious\0bytes\n')
+
+
+def recovery_obstruction(command, action, kind):
+    def run(r):
+        divergence(r, True)
+        if command == 'am':
+            mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+            assert r.call(r.git, ('am', '-3'), mail)[0] == 128
+        elif command == 'apply':
+            interrupted(r, 'rebase', '--apply', 'topic')
+        else:
+            interrupted(r, command, 'topic')
+        r.setup('rm', '-f', 'file')
+        obstruct(r, kind)
+        yield step('rebase' if command == 'apply' else command, '--' + action)
+    return run
+
+
+def reset_obstruction(mode, kind):
+    def run(r):
+        r.write('base', b'base\n')
+        r.setup('add', 'base')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'target')
+        r.write('file', b'tracked\n')
+        r.write('base', b'incoming\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'target')
+        if mode in ('merge-auto', 'rebase-auto', 'checkout-auto', 'stash-push'):
+            if mode == 'merge-auto':
+                r.setup('switch', '-qc', 'ahead')
+                r.setup('commit', '--allow-empty', '-qm', 'ahead')
+                r.setup('switch', '-q', 'target')
+            r.setup('rm', 'file')
+            r.write('base', b'dirty\n')
+            args = {'merge-auto': ('merge', '--autostash', 'ahead'),
+                    'rebase-auto': ('rebase', '--autostash', 'main'),
+                    'checkout-auto': ('checkout', '-m', 'main'),
+                    'stash-push': ('stash', 'push')}[mode]
+        else:
+            r.setup('switch', '-q', 'main')
+            if mode in ('stash-apply', 'stash-pop'):
+                r.setup('checkout', 'target', '--', 'file')
+                r.setup('stash', 'push')
+            elif mode in ('extra-apply', 'extra-pop'):
+                r.write('file', b'saved\n')
+                r.setup('stash', 'push', '-u')
+            args = {'hard': ('reset', '--hard', 'target'), 'merge': ('reset', '--merge', 'target'),
+                    'keep': ('reset', '--keep', 'target'), 'read-tree': ('read-tree', '--reset', '-u', 'target'),
+                    'switch': ('switch', '-f', 'target'), 'discard': ('switch', '--discard-changes', 'target'),
+                    'preserve': ('switch', '--discard-changes', '--no-overwrite-ignore', 'target'),
+                    'stash-apply': ('stash', 'apply'), 'stash-pop': ('stash', 'pop'),
+                    'extra-apply': ('stash', 'apply'), 'extra-pop': ('stash', 'pop')}[mode]
+        obstruct(r, kind)
+        yield step(*args)
+    return run
+
+
+def nested_obstruction(mode, kind):
+    def run(r):
+        if mode == 'worktree':
+            divergence(r, False)
+            obstruct(r, kind, '../linked/')
+            yield step('worktree', 'add', '--detach', '../linked', 'main')
+            return
+        r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+        for name in ('base', 'file'):
+            r.write('sub/' + name, b'tracked\n')
+            r.setup('-C', 'sub', 'add', name)
+            r.setup('-C', 'sub', 'commit', '-qm', name)
+            if name == 'base':
+                r.setup('submodule', 'add', './sub', 'sub')
+            r.setup('add', 'sub')
+            r.setup('commit', '-qm', name)
+        r.setup('submodule', 'absorbgitdirs', 'sub')
+        r.setup('-C', 'sub', 'checkout', '-q', '--detach', 'HEAD^')
+        if mode == 'nested':
+            r.setup('switch', '-q', '--detach', 'HEAD^')
+        obstruct(r, kind, 'sub/')
+        if mode == 'nested':
+            yield step('reset', '-q', '--hard', '--recurse-submodules', 'main')
+        else:
+            yield step('submodule', 'update', '--force', 'sub')
+    return run
+
+
 def rebase_abort_untracked(r):
     divergence(r, True)
     interrupted(r, 'rebase', 'topic')
@@ -2172,6 +2262,93 @@ def rebase_broken_author(r):
         r.write(script, data)
         yield step('rebase', '--continue')
         assert (r.root / '.git/rebase-merge').is_dir()
+
+
+def rebase_saved_trailers(r):
+    divergence(r, True)
+    r.write('more', b'more\n')
+    r.setup('add', 'more')
+    r.setup('commit', '-qm', 'later')
+    interrupted(r, 'rebase', '--trailer', 'Review: Example', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    assert r.setup('log', '-2', '--format=%B').count(b'Review: Example') == 2
+
+
+def rebase_edited_author(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.write('.git/rebase-merge/author-script',
+            b"GIT_AUTHOR_DATE='@1234567890 -0430'\nGIT_AUTHOR_EMAIL='edited@example.invalid'\n"
+            br"GIT_AUTHOR_NAME='O'\''Brien'\!''")
+    yield step('rebase', '--continue')
+    assert b"author O'Brien! <edited@example.invalid> 1234567890 -0430\n" in r.setup('cat-file', 'commit', 'HEAD')
+
+
+def revert_draft(r):
+    divergence(r, False)
+    r.env['GIT_EDITOR'] = 'false'
+    interrupted(r, '-c', 'core.commentChar=%', 'revert', '--edit', '--reference', 'HEAD')
+    assert not (r.root / '.git/REVERT_HEAD').exists()
+    r.env['GIT_EDITOR'] = ':'
+    yield step('-c', 'core.commentChar=%', 'commit', '-n', '-e', '--no-status')
+    assert r.setup('log', '-1', '--format=%B').startswith(b'This reverts commit ')
+
+
+def replay_signoff(r):
+    divergence(r, True)
+    interrupted(r, 'cherry-pick', '-s', 'topic')
+    yield step('commit', '-a', '-s', '--no-status')
+    draft = (r.root / '.git/COMMIT_EDITMSG').read_bytes()
+    assert draft.count(b'Signed-off-by:') == 1
+    assert draft.index(b'Signed-off-by:') < draft.index(b'# Conflicts:')
+
+
+def replay_empty_message(r):
+    divergence(r, False)
+    r.setup('switch', '-q', 'topic')
+    r.setup('commit', '--amend', '--allow-empty-message', '-m', '')
+    r.setup('switch', '-q', 'main')
+    yield step('cherry-pick', 'topic')
+
+
+def replay_hook_veto(r):
+    divergence(r, False)
+    hook = '.git/hooks/prepare-commit-msg'
+    r.write(hook, b'#!/bin/sh\nexit 1\n')
+    (r.root / hook).chmod(0o755)
+    yield step('cherry-pick', 'topic')
+
+
+def rebase_smudge(r):
+    divergence(r, False)
+    r.setup('switch', '-q', 'topic')
+    r.setup('config', 'filter.test.clean', 'sed s/smudged/clean/g')
+    r.setup('config', 'filter.test.smudge', 'sed s/clean/smudged/g')
+    r.write('.gitattributes', b'*.txt filter=test\n')
+    r.setup('add', '.gitattributes')
+    r.setup('commit', '-qm', 'attributes')
+    r.write('a.txt', b'clean\n')
+    r.setup('add', 'a.txt')
+    r.setup('commit', '-qm', 'filtered')
+    yield step('rebase', 'main')
+    assert (r.root / 'a.txt').read_bytes() == b'smudged\n'
+
+
+def rebase_no_ident(r):
+    divergence(r, False)
+    r.setup('config', 'user.useConfigOnly', 'true')
+    for role in ('AUTHOR', 'COMMITTER'):
+        del r.env['GIT_' + role + '_EMAIL']
+    yield step('rebase', '-i', 'HEAD^')
+
+
+def recursive_tree_base(r):
+    divergence(r, False)
+    yield step('merge-recursive', 'HEAD^^{tree}', '--', 'HEAD', 'topic')
 
 
 def rebase_from_git(control):
@@ -2560,8 +2737,23 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-from-git-continue': rebase_from_git('--continue'),
          'sequence.rebase-from-git-skip': rebase_from_git('--skip'),
          'sequence.rebase-shared-branch': rebase_shared_branch,
+         **{'sequence.guard-' + cmd + '-' + op + '-' + k: recovery_obstruction(cmd, op, k)
+            for cmd in ('rebase', 'apply', 'cherry-pick', 'revert', 'merge', 'am')
+            for op in ('abort', 'skip', 'quit') if (cmd, op) != ('merge', 'skip')
+            for k in ('untracked', 'ignored', 'directory')},
+         **{'sequence.guard-' + mode + '-' + k: reset_obstruction(mode, k)
+            for mode in ('merge-auto', 'rebase-auto', 'checkout-auto', 'stash-push', 'hard', 'merge', 'keep',
+                         'read-tree', 'switch', 'discard', 'preserve', 'stash-apply', 'stash-pop', 'extra-apply', 'extra-pop')
+            for k in ('untracked', 'ignored', 'directory')},
+         **{'sequence.guard-' + mode + '-' + k: nested_obstruction(mode, k)
+            for mode in ('nested', 'submodule', 'worktree') for k in ('untracked', 'ignored', 'directory')},
          'sequence.rebase-abort-untracked': rebase_abort_untracked,
          'sequence.rebase-broken-author': rebase_broken_author,
+         'sequence.rebase-edited-author': rebase_edited_author, 'sequence.recursive-tree-base': recursive_tree_base,
+         'sequence.replay-signoff': replay_signoff, 'sequence.replay-empty-message': replay_empty_message,
+         'sequence.revert-draft': revert_draft,
+         'sequence.replay-hook-veto': replay_hook_veto, 'sequence.rebase-no-ident': rebase_no_ident,
+         'sequence.rebase-smudge': rebase_smudge, 'sequence.rebase-saved-trailers': rebase_saved_trailers,
          'sequence.rebase-from-git-abort': rebase_from_git('--abort'),
          'sequence.rebase-from-git-quit': rebase_from_git('--quit'),
          'sequence.rebase-to-git-continue': rebase_conflict('--continue'),

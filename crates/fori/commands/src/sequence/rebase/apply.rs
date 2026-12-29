@@ -110,10 +110,10 @@ impl<H: HashKind> Session<'_, H> {
                 objects,
                 None,
                 before.tree,
-                (switch::Operation::Merge, switch::Ignored::Overwrite),
+                (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
                 true,
             )? {
-                return Ok(ExitStatus::Failure);
+                return Err(Error::invalid("could not discard worktree changes"));
             }
             // The outer reset and the am child each clear branch state.
             for _ in 0..2 {

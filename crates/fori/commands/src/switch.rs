@@ -767,6 +767,37 @@ pub(super) fn initial_pull<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore
     transition(ctx, objects, None, to, (Operation::Integrate, Ignored::Preserve), false)
 }
 
+/// Autostash and am both write the index tree before resetting paths. A
+/// successful checkout replaces that cache; on refusal it remains visible.
+pub(super) fn restore_saved<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    to: Id<H>,
+    operation: Operation,
+) -> Result<bool> {
+    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if transition(ctx, objects, None, to, (operation, Ignored::Overwrite), true)? {
+        return Ok(true);
+    }
+    if image.index.conflicts().next().is_none()
+        && let Some(lock) = LockedIndex::optional(ctx, image)
+    {
+        let mut updates = Updates::for_image(lock.base());
+        // am first runs a same-tree two-way checkout, clearing resolve-undo.
+        updates.discard_undo = operation == Operation::Merge;
+        let empty = lock.base().index.is_empty();
+        let mut checked = lock.check(ctx, updates)?;
+        if empty {
+            // The empty tree is virtual; do not leave a loose object on refusal.
+            checked.prime(ctx, &crate::restore::Leaves::read(&Store(objects), None)?.cache)?;
+        } else {
+            checked.tree(ctx, objects)?;
+        }
+        checked.refresh(ctx)?;
+    }
+    Ok(false)
+}
+
 pub(super) fn transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
