@@ -165,10 +165,7 @@ impl<H: HashKind> Snapshot<H> {
     fn block(&mut self, kind: u8, payload: &[u8], base: usize, layout: &Layout) -> Result<()> {
         let (body, count) = payload.split_last_chunk::<2>().ok_or_else(bad)?;
         let count = usize::from(u16::from_be_bytes(*count));
-        if count == 0 {
-            return Err(bad());
-        }
-        let end = body.len().checked_sub(count.checked_mul(3).ok_or_else(bad)?).ok_or_else(bad)?;
+        let end = seek::block::records_end(body.len(), count).ok_or_else(bad)?;
         let (records, offsets) = body.split_at_checked(end).ok_or_else(bad)?;
         let mut restarts = Input(offsets);
         let mut next = Some(restarts.u24()?);
@@ -186,13 +183,8 @@ impl<H: HashKind> Snapshot<H> {
                 }
                 next = if restarts.0.is_empty() { None } else { Some(restarts.u24()?) };
             }
-            if prefix > key.len() {
-                return Err(bad());
-            }
             let value = input.len()?;
-            key.truncate(prefix);
-            key.extend_from_slice(input.take(value >> 3)?);
-            if key.len() > 65536 {
+            if !seek::block::rebuild(&mut key, prefix, input.take(value >> 3)?) {
                 return Err(bad());
             }
             self.record(kind, value & 7, &key, &mut input, layout)?;
