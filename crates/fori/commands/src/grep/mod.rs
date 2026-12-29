@@ -134,8 +134,10 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     }
     let repo = &ctx.repo;
     let paths = repo.config.pathspec(&repo.layout.prefix, &opts.paths)?;
-    if paths.needs_attributes() {
-        return Err(Error::unsupported("grep attribute pathspec"));
+    if paths.needs_attributes()
+        && (opts.revisions.is_empty() || opts.recurse || opts.textconv || repo.layout.worktree.is_none())
+    {
+        return Err(Error::unsupported("grep attribute pathspec outside a checkout tree search"));
     }
     if opts.recurse && opts.source == Source::Untracked {
         return Err(Error::invalid("--untracked not supported with --recurse-submodules"));
@@ -238,13 +240,13 @@ impl<H: HashKind> Search<'_, H> {
         scratch
     }
 
-    fn selected(&self, path: &[u8], scratch: &mut Vec<u8>) -> Result<bool> {
+    fn selected(&self, path: &[u8], scratch: &mut Vec<u8>, attrs: Option<&Resolved<'_>>) -> Result<bool> {
         let path = self.full(path, scratch);
         let relative = path.strip_prefix(self.prefix);
         if (self.opts.paths.is_empty() || self.paths.only_negative()) && relative.is_none() {
             return Ok(false);
         }
-        Ok(self.paths.matches(path, None)? && self.opts.within_depth(relative.unwrap_or(path))?)
+        Ok(self.paths.matches(path, attrs)? && self.opts.within_depth(relative.unwrap_or(path))?)
     }
 
     fn name(&self, path: &[u8], tree: &[u8], buffer: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<()> {
@@ -390,7 +392,7 @@ impl<H: HashKind> Search<'_, H> {
                 self.cached_directory(image, entry, scan, out)?;
                 continue;
             }
-            if !self.selected(entry.path, &mut scratch)? {
+            if !self.selected(entry.path, &mut scratch, None)? {
                 continue;
             }
             if entry.mode & 0o170000 != 0o100000 {
@@ -425,7 +427,7 @@ impl<H: HashKind> Search<'_, H> {
         if self.opts.source == Source::Untracked {
             scan = fori_work::scan(self.repo, image, Untracked::All)?;
             for path in scan.untracked.iter() {
-                if !path.ends_with(b"/") && self.selected(path, &mut scratch)? {
+                if !path.ends_with(b"/") && self.selected(path, &mut scratch, None)? {
                     paths.push(path);
                 }
             }

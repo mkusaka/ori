@@ -231,6 +231,65 @@ def everyday(r):
     yield step('-c', 'blame.date=unix', 'blame', 'new.txt')
 
 
+def release_history(r):
+    seed(r)
+    r.setup('tag', '-a', 'release', '-m', 'release')
+    r.setup('switch', '-qc', 'topic')
+    r.write('feature', b'new feature\n')
+    r.setup('add', 'feature')
+    r.setup('commit', '-qm', 'feature')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '--no-ff', '-qm', 'integrate', 'topic')
+    r.setup('mv', 'feature', 'renamed')
+    r.setup('commit', '-qm', 'rename')
+    yield step('log', '--first-parent', '-Sfeature', '--format=%s', '--', 'feature')
+    yield step('log', '--reverse', '-Gfeature', '--format=%s', '--', 'feature')
+    yield step('log', '--follow', '--diff-filter=R', '--oneline', '--', 'renamed')
+    yield step('-c', 'log.date=rfc', 'log', '--pretty=reference')
+    yield step('-c', 'log.date=rfc', 'log', '--date=iso', '--pretty=reference')
+    yield step('show', '-s', '--format=%h:%s', 'release')
+    yield step('show', '-s', '--pretty=format:%s', 'release')
+    yield step('show', '-s', '--pretty=fuller', 'release')
+
+
+def pending_history(r):
+    seed(r)
+    r.setup('branch', 'topic')
+    for branch in ('main', 'topic'):
+        r.setup('switch', '-q', branch)
+        r.write('a', b'shared change\n')
+        r.setup('commit', '-qam', 'shared on ' + branch)
+        r.write('a', branch.encode() + b'\n')
+        r.setup('commit', '-qam', branch)
+    yield step('log', '--cherry-pick', '--right-only', '--oneline', 'main...topic')
+    yield step('log', '--left-only', '--cherry-pick', '--format=%H', 'main...topic')
+    yield step('log', '--right-only', '--skip=1', '--format=%s', 'main...topic')
+
+
+def tree_attributes(r):
+    seed(r)
+    r.write('sub/b', b'first\n')
+    r.write('.gitattributes', b'a label\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attributes')
+    r.write('.gitattributes', b'a -label\nsub/* label=here\n')
+    yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:-label)')
+    yield step('grep', '-l', 'first', 'HEAD', ':(attr:label=here)sub/')
+    yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:label)')
+
+
+def perl_search(r):
+    seed(r)
+    r.write('a', b'value (a+b) 1|\nCALL(arg)\n')
+    r.setup('commit', '-qam', 'Second 1|')
+    yield step('log', '-P', '-i', '--grep=s[e]c', '--format=%s')
+    yield step('log', '-P', r'--grep=[\d]\|', '--format=%s')
+    yield step('grep', '-P', '-o', r'\p{Ps}.*?\p{Pe}', 'HEAD')
+    yield step('grep', '-P', '-i', r'call\([^\d]+\)')
+    yield step('grep', '-P', '-o', r'a\x{2b}b|a')
+    yield step('grep', '-P', '-o', 'a|arg')
+
+
 def reflog_formats(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -512,6 +571,10 @@ cases = {
     'revision.reflog-limits': reflog_limits,
     'revision.bisect-gitlink': bisect_gitlink,
     'revision.everyday': everyday,
+    'revision.release-history': release_history,
+    'revision.pending-history': pending_history,
+    'revision.perl-search': perl_search,
+    'revision.tree-attributes': tree_attributes,
     'revision.reflog-formats': reflog_formats,
     'revision.history-options': history_options,
     'revision.bisect-mailmap': bisect_mailmap,

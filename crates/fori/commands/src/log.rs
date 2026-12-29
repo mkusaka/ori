@@ -205,7 +205,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     let mut fmt =
         Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
     fmt.abbrev = ctx.repo.config.boolean("log.abbrevcommit", false)?;
-    fmt.date = ctx.repo.config.get("log.date").unwrap_or_default().to_vec();
+    let mut only_left = None;
+    let mut cherry_pick = false;
     if let Some(setting) = ctx.repo.config.all("log.decorate").last() {
         let value = setting.unwrap_or(b"true");
         fmt.decorate = match value {
@@ -633,6 +634,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
             _ if arg.starts_with(b"--abbrev=") => {
                 minimum = Some(revision::number(arg.strip_prefix(b"--abbrev=").unwrap_or_default())?.max(4))
             }
+            b"--cherry-pick" if !show => cherry_pick = true,
+            b"--left-only" | b"--right-only" if !show => {
+                let left = arg == b"--left-only";
+                if only_left.replace(left).is_some_and(|previous| previous != left) {
+                    return Err(Error::invalid("incompatible side options"));
+                }
+            }
             _ if arg.starts_with(b"--date=") => fmt.date = arg.strip_prefix(b"--date=").unwrap_or_default().to_vec(),
             b"--pretty" => {
                 fmt.style = b"medium".to_vec();
@@ -650,6 +658,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         if !full_diff {
             crate::rev_list::input::append_paths(&mut diff, paths);
         }
+    }
+    if fmt.date.is_empty() && fmt.style != b"reference" {
+        fmt.date = ctx.repo.config.get("log.date").unwrap_or_default().to_vec();
     }
     if fmt.style == b"raw" && !explicit_decorate {
         fmt.decorate = false;
@@ -687,6 +698,16 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         output = true;
     }
     let mut list = Listing::parse_log(ctx, &walk, !show && !output)?;
+    if (cherry_pick || only_left.is_some())
+        && (only_left.is_none()
+            || list.has_paths()
+            || list.walk.first_parent
+            || graph.enabled
+            || graph.boundary
+            || !matches!(list.revs.as_slice(), [arg] if arg.windows(3).any(|w| w == b"...")))
+    {
+        return Err(Error::unsupported("log side filter outside one symmetric range"));
+    }
     let merge_range;
     if merge_selection_requested {
         if show && matches!(list.revs.as_slice(), [b"HEAD"]) {
@@ -796,8 +817,13 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         return Err(Error::unsupported("log diff-filter with merge comparisons"));
     }
     let pickaxe = pickaxe || status_filter || object.is_some();
-    if pickaxe && show && !remerge || (pickaxe || filter.is_some()) && (follow || list.walk.reverse) {
-        return Err(Error::unsupported("log search with show, follow or reverse"));
+    if pickaxe && show && !remerge
+        || follow && (filter.is_some() || pickaxe && (!status_filter || follow_merges))
+        || (pickaxe || filter.is_some() || only_left.is_some())
+            && list.walk.reverse
+            && (list.walk.skip != 0 || list.walk.max_count.is_some())
+    {
+        return Err(Error::unsupported("log search with show, follow or limited reverse"));
     }
     // `show` defaults to no walk, but an explicit count or a range
     // asks for ordinary history traversal with show's patch defaults.
@@ -893,6 +919,8 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
         root,
         filter,
         pickaxe,
+        only_left,
+        cherry_pick,
         require_change,
         ignore_missing,
         follow,
@@ -934,6 +962,8 @@ struct Options {
     root: bool,
     filter: Option<search::Filter>,
     pickaxe: bool,
+    only_left: Option<bool>,
+    cherry_pick: bool,
     require_change: bool,
     ignore_missing: bool,
     follow: bool,
@@ -1250,8 +1280,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if let Some(overrides) = &mut replacements {
             ranges::read_grafts(ctx, overrides)?;
         }
-        let Some((commit, bytes)) = crate::show::object(ctx, &trees, id, arg, &opts.fmt.date, replacements.as_ref())?
-        else {
+        let Some((commit, bytes)) = crate::show::object(ctx, &trees, id, arg, &opts.fmt, replacements.as_ref())? else {
             return Ok(ExitStatus::Success);
         };
         if single {
@@ -1340,7 +1369,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         }
         Some(trace)
     };
-    if opts.filter.is_some() || opts.pickaxe || opts.require_change || lines.is_some() {
+    if follow.is_none()
+        && (opts.filter.is_some() || opts.pickaxe || opts.require_change || lines.is_some() || opts.only_left.is_some())
+    {
         skip = std::mem::take(&mut list.walk.skip);
         remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
     }
@@ -1366,6 +1397,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && !opts.verify
         && !opts.follow
         && !opts.pickaxe
+        && opts.only_left.is_none()
         && opts.diff.is_none()
         && opts.filter.is_none()
         && lines.is_none()
@@ -1375,8 +1407,14 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && opts.graph.linear.is_none()
         && opts.graph.prefix.is_empty();
     let need = if ids_only { Need::Ids } else { Need::Bodies };
+    let mut comparison = None;
     let mut walk = if let Some(history) = &mut history {
-        if list.sides && !range.left.is_empty() {
+        if opts.cherry_pick {
+            let [a, b] = range.tips.as_slice() else { return Err(Error::unsupported("multiple cherry ranges")) };
+            let (upstream, head) = if opts.only_left == Some(true) { (*b, *a) } else { (*a, *b) };
+            comparison = Some(crate::patch_id::Upstream::collect(&store, history, upstream, head)?);
+        }
+        if (list.sides || opts.only_left.is_some()) && !range.left.is_empty() {
             for id in history.excluding(
                 &range.left,
                 &range.negative,
@@ -1517,6 +1555,15 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let mut parents = commit.parents();
             let parent = parents.next();
             let merge = parents.next().is_some();
+            if opts.only_left.is_some_and(|side| side != left.contains(&id)) {
+                continue;
+            }
+            if !merge
+                && let Some(upstream) = &mut comparison
+                && upstream.contains(&store, parent.map(|p| trees.parent_tree(p)).transpose()?, commit.tree)?
+            {
+                continue;
+            }
             if let Some(lines) = &mut lines {
                 patch.clear();
                 if !lines.step(&store, id, &commit, first_parent, &mut patch)?
@@ -1530,10 +1577,10 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 continue;
             }
-            let preselect = opts.pickaxe || opts.require_change && !merge;
+            let preselect = opts.pickaxe && follow.is_none() || opts.require_change && !merge;
             if preselect && let Some(diff) = &opts.diff {
                 patch.clear();
-                let matched = if merge {
+                let matched = if merge && opts.merge_diff != MergeDiff::First {
                     opts.merge_diff == MergeDiff::Remerge && diff.remerge(ctx, &store, minimum, &commit, &mut patch)?
                 } else {
                     diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, None)?

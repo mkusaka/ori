@@ -68,6 +68,18 @@ impl Pattern {
         }
         let mut input = Input::Bytes;
         let engine = if settings.syntax == Syntax::Perl {
+            #[cfg(not(feature = "pcre2"))]
+            let settings = {
+                // Unicode case folding and dot are available; the reduced class
+                // tables below are valid only on ASCII input.
+                if bytes
+                    .windows(2)
+                    .any(|s| s == b"\\p" || settings.utf && matches!(s, [b'\\', c] if b"dDwWsS".contains(c)))
+                {
+                    input = Input::Ascii;
+                }
+                Settings { utf: settings.utf && matches!(input, Input::Bytes), ..settings }
+            };
             perl(bytes, settings)?
         } else if literal && !settings.fold {
             Engine::Literal(Finder::new(bytes).into_owned())
@@ -169,8 +181,68 @@ impl Branch {
 }
 
 #[cfg(not(feature = "pcre2"))]
-fn perl(_: &[u8], _: Settings) -> Result<Engine> {
-    Err(Error::unsupported("Perl regular expressions without PCRE2"))
+fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
+    // Use one leftmost-first regex, never the POSIX longest-alternative split.
+    let unsupported = || Error::unsupported("Perl regular expressions without PCRE2");
+    let bytes = bytes.strip_prefix(b"(*NO_JIT)").unwrap_or(bytes);
+    let mut text = std::str::from_utf8(bytes).map_err(|_| unsupported())?;
+    let mut pattern = String::new();
+    let mut class = false;
+    while !text.is_empty() {
+        if let Some(rest) = text.strip_prefix(r"\p{Ps}").filter(|_| !class) {
+            pattern.push_str(r"[({\[]");
+            text = rest;
+        } else if let Some(rest) = text.strip_prefix(r"\p{Pe}").filter(|_| !class) {
+            pattern.push_str(r"[)}\]]");
+            text = rest;
+        } else if let Some(rest) = text.strip_prefix(r"\x{") {
+            let (hex, rest) = rest.split_once('}').ok_or_else(unsupported)?;
+            let byte = u8::from_str_radix(hex, 16).map_err(|_| unsupported())?;
+            if !byte.is_ascii() || hex.starts_with('+') {
+                return Err(unsupported());
+            }
+            pattern.push_str(&format!(r"\x{byte:02x}"));
+            text = rest;
+        } else if let Some(rest) = text.strip_prefix('\\') {
+            let mut chars = rest.chars();
+            let escaped = chars.next().ok_or_else(unsupported)?;
+            if !escaped.is_ascii_punctuation() && !"dDwWsSnrt".contains(escaped) {
+                return Err(unsupported());
+            }
+            pattern.push('\\');
+            pattern.push(escaped);
+            text = chars.as_str();
+        } else {
+            let mut chars = text.chars();
+            let c = chars.next().ok_or_else(unsupported)?;
+            if text.starts_with("(?") && !text.starts_with("(?i)") && !text.starts_with("(?:")
+                || ["(*", "++", "*+", "?+", "&&", "--", "~~"].iter().any(|prefix| text.starts_with(prefix))
+                || matches!(c, '{' | '}')
+                || c == '[' && class
+            {
+                return Err(unsupported());
+            }
+            if c == '[' || c == ']' {
+                class = c == '[';
+            }
+            if settings.utf || c.is_ascii() {
+                pattern.push(c);
+            } else {
+                // In byte mode a bracket expression sees each encoded byte separately.
+                for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+                    pattern.push_str(&format!(r"\x{byte:02x}"));
+                }
+            }
+            text = chars.as_str();
+        }
+    }
+    let re = RegexBuilder::new(&pattern)
+        .unicode(settings.utf)
+        .multi_line(true)
+        .case_insensitive(settings.fold)
+        .build()
+        .map_err(|_| Error::invalid("invalid Perl regular expression"))?;
+    Ok(Engine::Posix(vec![Branch { required: None, re }]))
 }
 
 #[cfg(feature = "pcre2")]
@@ -380,6 +452,19 @@ fn branches(text: &str, fold: bool, utf: bool) -> Result<Vec<Branch>> {
         return Err(Error::invalid("unfinished regular expression"));
     }
     Ok(result)
+}
+
+#[test]
+fn perl_character_boundaries() -> Result<()> {
+    let settings = Settings { syntax: Syntax::Perl, utf: true, fold: true, ..Default::default() };
+    let line = "Halló".as_bytes();
+    assert_eq!(Pattern::compile(b"ll.", settings)?.find(line, 0)?, Some(2..6));
+    assert_eq!(Pattern::compile("H.LLÓ".as_bytes(), settings)?.find(line, 0)?, Some(0..6));
+    let data = "æ\0ð".as_bytes();
+    assert_eq!(Pattern::compile("[Æ]\0Ð".as_bytes(), settings)?.find(data, 0)?, Some(0..5));
+    let byte_mode = Settings { utf: false, ..settings };
+    assert_eq!(Pattern::compile("[æ]\0ð".as_bytes(), byte_mode)?.find(data, 0)?, Some(1..5));
+    Ok(())
 }
 
 #[test]

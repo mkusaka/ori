@@ -58,7 +58,7 @@ pub(crate) fn object<H: HashKind>(
     store: &Trees<'_, H>,
     mut id: Id<H>,
     arg: &[u8],
-    date: &[u8],
+    fmt: &crate::pretty::Format,
     replacements: Option<&fori_history::Overrides<H>>,
 ) -> Result<Option<(Id<H>, Vec<u8>)>> {
     let mut buf = Vec::new();
@@ -93,20 +93,29 @@ pub(crate) fn object<H: HashKind>(
                 out.extend_from_slice(b"tag ");
                 out.extend_from_slice(tag.name);
                 out.push(b'\n');
-                if let Some(tagger) =
-                    buf.split(|&b| b == b'\n').take_while(|s| !s.is_empty()).find_map(|s| s.strip_prefix(b"tagger "))
+                let style = fmt.style.as_slice();
+                if style != b"oneline"
+                    && let Some(tagger) = buf
+                        .split(|&b| b == b'\n')
+                        .take_while(|s| !s.is_empty())
+                        .find_map(|s| s.strip_prefix(b"tagger "))
                     && let Some(end) = tagger.iter().position(|&b| b == b'>')
                 {
                     let (name, time) = tagger.split_at(end.saturating_add(1));
-                    out.extend_from_slice(b"Tagger: ");
+                    let fuller = style == b"fuller";
+                    out.extend_from_slice(if fuller { b"Tagger:     " } else { b"Tagger: " });
                     out.extend_from_slice(name);
-                    out.extend_from_slice(b"\nDate:   ");
-                    date_value(time.trim_ascii(), date, &mut out)?;
+                    if matches!(style, b"" | b"medium" | b"fuller") {
+                        out.extend_from_slice(if fuller { b"\nTaggerDate: " } else { b"\nDate:   " });
+                        date_value(time.trim_ascii(), &fmt.date, &mut out)?;
+                    }
                     out.push(b'\n');
                 }
                 out.push(b'\n');
                 out.extend_from_slice(tag.message());
-                out.push(b'\n');
+                if fmt.multiline() || fmt.separator {
+                    out.push(b'\n');
+                }
                 ctx.out.write_all(&out).map_err(output_error)?;
                 id = tag.target;
             }

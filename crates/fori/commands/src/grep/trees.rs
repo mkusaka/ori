@@ -78,7 +78,7 @@ impl<H: HashKind> Search<'_, H> {
         let mut ids = Vec::new();
         names.spans.clear();
         names.bytes.clear();
-        self.walk(entry.id, &mut entry.path.to_vec(), 0, names, &mut ids)?;
+        self.walk(entry.id, &mut entry.path.to_vec(), 0, names, &mut ids, &mut None)?;
         if !names.links.is_empty() {
             return Err(Error::unsupported("recursive grep in a sparse directory"));
         }
@@ -100,7 +100,10 @@ impl<H: HashKind> Search<'_, H> {
     ) -> Result<Option<super::nested::Download<H>>> {
         let mut names = Names::default();
         let mut ids = Vec::new();
-        self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids)?;
+        // A pathspec on a named tree consults the current checkout, just like its diff drivers.
+        let empty = Image::<H>::empty();
+        let mut attrs = self.paths.needs_attributes().then(|| Cleaner::new(self.repo, &empty)).transpose()?;
+        self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids, &mut attrs)?;
         let download = self.promises(ctx, &ids, &names.links)?;
         let mut start = 0;
         if !names.links.is_empty() {
@@ -186,6 +189,7 @@ impl<H: HashKind> Search<'_, H> {
         depth: usize,
         names: &mut Names,
         ids: &mut Vec<Id<H>>,
+        attrs: &mut Option<Cleaner<'_, H>>,
     ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep grep tree"));
@@ -210,14 +214,18 @@ impl<H: HashKind> Search<'_, H> {
             match entry.item.mode {
                 DIRECTORY => {
                     path.push(b'/');
-                    self.walk(entry.item.id, path, depth.saturating_add(1), names, ids)?;
+                    self.walk(entry.item.id, path, depth.saturating_add(1), names, ids, attrs)?;
                 }
                 0o160000 if self.opts.recurse && self.tree_link(path, &mut names.scratch)? => {
                     names.links.push((ids.len(), path.clone()));
                     names.spans.push(0..0);
                     ids.push(entry.item.id);
                 }
-                0o100644 | 0o100755 if self.selected(path, &mut names.scratch)? => {
+                0o100644 | 0o100755 => {
+                    let resolved = attrs.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
+                    if !self.selected(path, &mut names.scratch, resolved.as_ref())? {
+                        continue;
+                    }
                     let start = names.bytes.len();
                     names.bytes.extend_from_slice(path);
                     names.spans.push(start..names.bytes.len());
