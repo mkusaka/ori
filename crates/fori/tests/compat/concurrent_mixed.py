@@ -121,6 +121,8 @@ def exercise(opts, base, log, shared, peer):
     cuts = mixed_cuts.Cuts(shared, restore, refs)
     staged = {'a': oid(shared, ':a')}
     fetched, objects = {}, set()
+    shared_files = {'a': b'first\n'}
+    peer_index = {'a': oid(peer, ':a')}
     counts = {}
     planned, succeeded = set(), set()
     delays = 0
@@ -140,6 +142,7 @@ def exercise(opts, base, log, shared, peer):
             name = f'entry-{epoch}-{i}'
             content = name.encode()+b'\n'
             shared.write(name, content)
+            shared_files[name] = content  # Even a rejected add must preserve the user's file.
             blob = shared.setup('hash-object', '--stdin', data=content).strip()
             job(shared, 'add', '--', name, receipt=('stage', name, blob))
         # Force a clean-but-stat-dirty refresh against the same index as both adds.
@@ -155,9 +158,11 @@ def exercise(opts, base, log, shared, peer):
         source = 'refs/heads/export'+token
         shared.setup('update-ref', source, parent.decode())
         refs[source] = parent
-        peer.write('remote', b'from peer '+token.encode())
+        remote_data = b'from peer '+token.encode()
+        peer.write('remote', remote_data)
         peer.setup('add', 'remote')
         peer.setup('commit', '-qm', 'peer '+token)
+        peer_index['remote'] = oid(peer, ':remote')
         remote = oid(peer, 'HEAD')
         fetched['refs/heads/main'] = remote
         # Compute the expected hash without writing the commit to the shared ODB.
@@ -270,8 +275,8 @@ def exercise(opts, base, log, shared, peer):
             if oid(shared, tip.decode()+'^{tree}') != tree or oid(shared, tip.decode()+'^2^{tree}') != tree:
                 raise Loss(('stash trees', token, tree))
         mixed_cuts.verify_graph(shared, cuts.removed)
-        check(shared, refs, staged, sorted(objects))
-        check(peer, fetched, {})
+        check(shared, refs, staged, sorted(objects), shared_files)
+        check(peer, fetched, peer_index, worktree={'a': b'first\n', 'remote': remote_data})
         for r, allowed in ((record, (content,)), (shelf, shelf_contents)):
             indexed = r.setup('show', ':a')
             if indexed not in allowed or (r.cwd/'a').read_bytes() != indexed:

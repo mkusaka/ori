@@ -1,5 +1,10 @@
 //! Standalone test executable. No part of this ships in fori.
 #![forbid(unsafe_code)]
+use rustix::process::{Pid, Signal, kill_process};
+use signal_hook::{
+    consts::signal::{SIGCHLD, SIGTERM},
+    iterator::Signals,
+};
 use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
@@ -203,9 +208,25 @@ fn main() -> io::Result<()> {
         Some(file) => Stdio::from(file.try_clone()?),
         None => Stdio::piped(),
     };
+    // An editor can signal the exec'd commit PID. Relay before reaping so the
+    // PID cannot be reused, and wait for the client to clean up its own locks.
+    let signals = (cmd == "commit").then(|| Signals::new([SIGTERM, SIGCHLD])).transpose()?;
     let mut child = Command::new(root.join("fori")).args(&args).stdout(stdout).stderr(err.try_clone()?).spawn()?;
-    let output = child.stdout.take().map(forward);
-    let status = child.wait()?;
+    let mut terminated = false;
+    let (output, status) = if let Some(mut signals) = signals {
+        let stream = child.stdout.take().map(|pipe| std::thread::spawn(move || forward(pipe)));
+        for sig in signals.forever() {
+            if sig == SIGTERM {
+                terminated = true;
+                kill_process(Pid::from_child(&child), Signal::TERM)?;
+            } else if child.try_wait()?.is_some() {
+                break;
+            }
+        }
+        (stream.map(|t| t.join().expect("stdout forwarder")), child.wait()?)
+    } else {
+        (child.stdout.take().map(forward), child.wait()?)
+    };
     let stdout_end = merged.as_mut().map(Seek::stream_position).transpose()?.unwrap_or(0);
     let output = output.unwrap_or(Ok(stdout_end != 0));
     let broken_pipe = matches!(&output, Err(e) if e.kind() == io::ErrorKind::BrokenPipe);
@@ -220,7 +241,9 @@ fn main() -> io::Result<()> {
         first.clear();
         Read::by_ref(&mut err).take(4096).read_to_end(&mut first)?;
     }
-    if !status.success() && status.signal().is_none() && stderr_end != 0 && refused(&first) {
+    if terminated {
+        record("signal", &format!("forwarded TERM: {status}"))?;
+    } else if !status.success() && status.signal().is_none() && stderr_end != 0 && refused(&first) {
         let why = String::from_utf8_lossy(&first);
         let after = snapshot(&fixture);
         match (before, after, output) {
@@ -249,6 +272,9 @@ fn main() -> io::Result<()> {
     }
     err.rewind()?;
     io::copy(&mut err, &mut io::stderr().lock())?;
+    if terminated && status.signal() == Some(SIGTERM) {
+        signal_hook::low_level::emulate_default_handler(SIGTERM)?;
+    }
     // A small reply may fit in the inner pipe before the outer reader disappears.
     if broken_pipe {
         std::process::exit(141);

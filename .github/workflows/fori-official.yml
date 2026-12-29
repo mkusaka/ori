@@ -39,7 +39,8 @@ jobs:
           cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori-net --features plain-http --bin fori-http
           cargo build --manifest-path crates/fori/net/tls/Cargo.toml --target-dir crates/fori/target --locked --release -p fori-tls
           cp crates/fori/target/release/{fori,fori-http,fori-tls} "$ORI_WORK/"
-          rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
+          cargo rustc --manifest-path crates/fori/Cargo.toml --locked --release -p fori-core --example official-wrapper -- -Dwarnings
+          cp crates/fori/target/release/examples/official-wrapper "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
           tar -C "$ORI_WORK" -cf build.tar upstream git fori fori-http fori-tls
       - name: Check Git using the HTTP and HTTPS remote helpers

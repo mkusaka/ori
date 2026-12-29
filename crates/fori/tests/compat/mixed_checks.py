@@ -11,7 +11,7 @@ class Loss(Exception):
     pass
 
 
-def check(repo, refs, staged, objects=()):
+def check(repo, refs, staged, objects=(), worktree=None):
     locks = sorted(p.relative_to(repo.root) for p in (repo.root/'.git').rglob('*.lock'))
     if locks:
         raise Loss(('lock', locks))
@@ -20,12 +20,20 @@ def check(repo, refs, staged, objects=()):
     for name, oid in refs.items():
         if actual.get(name.encode()) != oid:
             raise Loss(('reference', name, oid, actual.get(name.encode())))
+    if worktree is not None:
+        code, head, _ = repo.call(repo.git, ['symbolic-ref', '--no-recurse', 'HEAD'])
+        if code or head != b'refs/heads/main\n':
+            raise Loss(('HEAD', code, head))
+        for name, data in worktree.items():
+            path = repo.root/name
+            if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
+                raise Loss(('worktree', name))
     entries = {}
-    for line in repo.setup('ls-files', '--stage', '-z').split(b'\0')[:-1]:
+    for line in repo.setup('ls-files', '-v', '--stage', '-z').split(b'\0')[:-1]:
         fields, path = line.split(b'\t', 1)
         entries.setdefault(path, []).append(fields)
     for path, oid in staged.items():
-        if entries.get(path.encode()) != [b'100644 '+oid+b' 0']:
+        if entries.get(path.encode()) != [b'H 100644 '+oid+b' 0']:
             raise Loss(('index', path, oid, entries.get(path.encode())))
     if objects:
         found = repo.setup('cat-file', '--batch-check=%(objectname)', data=b'\n'.join(objects)+b'\n')
@@ -95,7 +103,8 @@ def controls(opts, verify, compare=None):
         with tempfile.TemporaryDirectory() as tmp:
             prune_control(Repo(Path(tmp).resolve(), opts.upstream, opts.kind), opts.fori)
     for fault, expected in [('lost', 'index'), ('rollback', 'reference'), ('stale', 'index'),
-                            ('leftover', 'lock'), ('missing', 'object')]:
+                            ('leftover', 'lock'), ('missing', 'object'), ('detached', 'HEAD'),
+                            ('truncated', 'worktree'), ('assume-unchanged', 'index'), ('skip-worktree', 'index')]:
         with tempfile.TemporaryDirectory() as tmp:
             r = Repo(Path(tmp).resolve(), opts.upstream, opts.kind)
             seed(r)
@@ -108,7 +117,7 @@ def controls(opts, verify, compare=None):
             r.write('b', b'new')
             r.setup('add', 'b')
             oid = r.setup('rev-parse', ':b').strip()
-            args = (r, refs, {'b': oid}, [oid])
+            args = (r, refs, {'b': oid}, [oid], {'b': b'new'})
             verify(*args)
             before = r.state() if compare else None
             if fault == 'lost':
@@ -117,6 +126,12 @@ def controls(opts, verify, compare=None):
                 r.setup('update-ref', 'refs/heads/main', 'HEAD^')
             elif fault == 'stale':
                 index.write_bytes(stale)
+            elif fault == 'detached':
+                r.setup('update-ref', '--no-deref', 'HEAD', 'HEAD')
+            elif fault == 'truncated':
+                r.write('b', b'')
+            elif fault in ('assume-unchanged', 'skip-worktree'):
+                r.setup('update-index', '--'+fault, 'b')
             elif fault == 'leftover':
                 r.write('.git/index.lock', b'')
             else:

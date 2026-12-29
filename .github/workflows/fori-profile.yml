@@ -93,7 +93,8 @@ jobs:
           git clone -q --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
           bash compat/upstream/build.sh
           cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori
-          rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
+          cargo rustc --manifest-path crates/fori/Cargo.toml --locked --release -p fori-core --example official-wrapper -- -Dwarnings
+          cp crates/fori/target/release/examples/official-wrapper "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
           python3 -B "$SUITE/run.py" --upstream "$ORI_WORK/upstream" --wrapper "$ORI_WORK/git" \
             --fori crates/fori/target/release/fori --out results --kind sha1-files --timeout 300 \

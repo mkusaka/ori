@@ -5,10 +5,15 @@ From the repository root with the pinned Git 2.98.0 build and a built fori:
 ```sh
 d=crates/fori/tests/official
 w=$(mktemp -d)
-rustc --edition 2024 -Dwarnings "$d/wrapper.rs" -o "$w/git"
+cargo rustc --manifest-path crates/fori/Cargo.toml --locked -p fori-core --example official-wrapper -- -Dwarnings
+cp "$CARGO_TARGET_DIR/debug/examples/official-wrapper" "$w/git"
 python3 -B "$d/controls.py" "$w/git" .work/upstream
 python3 "$d/run.py" --wrapper "$w/git" --fori "$CARGO_TARGET_DIR/debug/fori" --out "$w/results" t2200
 ```
+
+### Known trace difference
+
+In `t0213.2` through `t0213.5`, Git's alias chain includes a separate Git process. fori expands ordinary aliases in process, so Trace2 does not show the same child and ancestry events. Report the difference; do not invent processes in the trace or exclude these cases from comparison.
 
 ### Choosing coverage
 
