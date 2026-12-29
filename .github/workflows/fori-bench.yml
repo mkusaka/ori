@@ -113,7 +113,7 @@ jobs:
             if [[ $GITHUB_REF_NAME == fori-ci/bench-hour-perf13-* ]]; then
               args+=(--cold)
               if [[ $OPS == *clone-ssh* ]]; then args+=(--design); fi
-            elif [[ $HOUR == true ]]; then
+            elif [[ $HOUR == true || $GITHUB_REF_NAME == fori-ci/bench-push-* ]]; then
               args+=(--design --plain)
             else
               args+=(--cold)

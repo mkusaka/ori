@@ -63,6 +63,9 @@ def artifacts(commit):
         if run["head_sha"] != commit:
             raise ValueError("unexpected workflow commit")
         workflow = Path(run["path"]).name
+        # The push diagnostic deliberately repeats only a subset of the network rows.
+        if workflow == 'fori-bench.yml' and (run.get('head_branch') or '').startswith('fori-ci/bench-push-'):
+            continue
         if workflow not in ("fori-bench.yml", "fori-upkeep.yml"):
             continue
         for item in pages(f"runs/{run['id']}/artifacts?per_page=100", "artifacts"):
@@ -395,6 +398,71 @@ def service_report(jobs):
             print(f'{prefix}{fields}|{verdict(boot)[0]}|{split}|{closure}|')
 
 
+def transport_delta(rows):
+    # Draw the same machines for both transports, but never pair independent
+    # local and SSH rounds by ordinal. Each round already pairs the clients.
+    def gaps(row, key):
+        return [(p['b'][key] - p['a'][key]) / 1e6 for p in row['pairs']]
+
+    def contrast(local, ssh):
+        return stats.median(ssh) - stats.median(local)
+
+    for pair in rows:
+        for row in pair:
+            if (row['state'] != 'ok' or row['cold'] or row['reference'] != 'plain'
+                    or row['group'] != 'Network' or row['starts'] != 1 or len(row['pairs']) < 20
+                    or any('before_server_ns' not in arm or not valid_service_split(arm)
+                           for p in row['pairs'] for arm in (p['a'], p['b']))):
+                raise ValueError('need valid warm pairs with one nested service')
+    keys = ('before_server_ns', 'server_ns', 'after_server_ns', 'wall_ns')
+    fields = [stats.median(contrast(gaps(local, key), gaps(ssh, key)) for local, ssh in rows) for key in keys]
+    wall = [(gaps(local, 'wall_ns'), gaps(ssh, 'wall_ns')) for local, ssh in rows]
+    rng = random.Random(42)
+    draws = [stats.median(contrast(rng.choices(a, k=len(a)), rng.choices(b, k=len(b)))
+                          for a, b in rng.choices(wall, k=len(wall))) for _ in range(2000)]
+    return fields, verdict(draws)[0]
+
+
+def check_push_wire(row, volume):
+    for side in 'ab':
+        wire = row['push_wire'][side]
+        if volume == 'uptodate':
+            if wire != dict(commands=0, objects=0, pack_bytes=0, wire_bytes=4):
+                raise ValueError('expected flush-only probe')
+        elif not (wire['commands'] == 1 and wire['objects'] > 0 and 0 < wire['pack_bytes'] < wire['wire_bytes']):
+            raise ValueError('expected one update with a pack')
+
+
+def push_report(jobs):
+    sizes = sorted({name.split('/')[0] for job in jobs for name, row in job.items()
+                    if 'push_wire' in row and name.endswith('/push-ssh-uptodate/plain')})
+    if not sizes:
+        return
+    print('\n### SSH minus local: change in the paired fori − Git gap')
+    print('Median of within-job differences in median gaps (ms). Positive means SSH favors Git more. '
+          'Wrapper and scheduling costs are included. Separate medians need not add up.\n')
+    print('|Control|Jobs|Before|Service|After|Wall|95% wall|')
+    print('|---|---:|---:|---:|---:|---:|---|')
+    for size in sizes:
+        for op, volume in [('push', 'uptodate'), ('push', 'one'), ('fetch', 'none')]:
+            names = [f'{size}/{op}-{transport}-{volume}/plain' for transport in ('local', 'ssh')]
+            panel = [job for job in jobs if any(name in job for name in names)]
+            prefix = f'|{cell(size)}/{op}-{volume}|{len(panel)}|'
+            try:
+                if len(panel) < 5:
+                    raise ValueError('need five jobs')
+                rows = [[job[name] for name in names] for job in panel]
+                if op == 'push':
+                    for pair in rows:
+                        for row in pair:
+                            check_push_wire(row, volume)
+                fields, interval = transport_delta(rows)
+            except (KeyError, ValueError) as error:
+                print(prefix + '—|—|—|—|' + cell(str(error)) + '|')
+                continue
+            print(prefix + '|'.join(f'{v:.3f}' for v in fields) + f'|{interval}|')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--design", metavar="COMMIT", help="read this commit's sample artifacts via gh")
@@ -475,6 +543,7 @@ def main():
         print("\n</details>")
     cold_report(jobs)
     service_report(jobs)
+    push_report(jobs)
 
 
 if __name__ == "__main__":

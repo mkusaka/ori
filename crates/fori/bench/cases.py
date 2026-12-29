@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess as sp
 import tempfile
@@ -108,12 +109,17 @@ def transport(label, directory, source, service):
             wrapper = '"$FORI_LAUNCHER" --server '
             if 'FORI_PACE' in os.environ:
                 wrapper = '"$FORI_PYTHON" "$FORI_PACE" ' + wrapper
+        # Match connect.c and sq_quote_buf without evaluating remote shell text.
+        quoted = ''.join("'\\" + c + "'" if c in "'!" else c for c in str(source))
+        request = shlex.quote(f"git-{service} '{quoted}'")
         script.write_text(
             '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
-            '[ "$1" = loopback ] || exit 2\n'
+            f'[ "$#" = 2 ] && [ "$1" = loopback ] && [ "$2" = {request} ] || exit 2\n'
             f'exec {wrapper}"$FORI_SERVER" {config}{service} "$FORI_SOURCE"\n'
         )
         script.chmod(0o700)
+        # Both clients prefer this override to the fixture's GIT_SSH.
+        os.environ.pop('GIT_SSH_COMMAND', None)
         os.environ.update(
             GIT_SSH=str(script), GIT_SSH_VARIANT="ssh", FORI_SOURCE=str(source)
         )

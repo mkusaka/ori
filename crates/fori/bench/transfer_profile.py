@@ -14,95 +14,12 @@ from pathlib import Path
 import re
 import statistics
 import subprocess as sp
-import sys
 import tempfile
-
-
-# A pipe to tee would hold stdout open waiting for EOF while send-pack waits
-# for the receiver. Stop copying when the actual receiver exits instead.
-def record():
-    import threading
-
-    env = os.environ.copy()
-    env.pop("GIT_EXEC_PATH", None)
-    env["PATH"] = env["ORIGINAL_PATH"]
-    peer = env["PROFILE_PEER"]
-    if sys.argv[1:] not in ([peer], ["receive-pack", peer]):
-        raise SystemExit("unexpected receive-pack arguments")
-    with sp.Popen(
-        [env["REAL_GIT"], "receive-pack", peer], stdin=sp.PIPE, env=env, bufsize=0
-    ) as child:
-
-        def copy():
-            with open(env["WIRE"], "xb", buffering=0) as wire:
-                while block := os.read(0, 65536):
-                    wire.write(block)
-                    view = memoryview(block)
-                    while view:
-                        view = view[os.write(child.stdin.fileno(), view) :]
-                child.stdin.close()
-
-        threading.Thread(target=copy, daemon=True).start()
-        raise SystemExit(child.wait())
-
-
-if (
-    __name__ == "__main__"
-    and os.environ.get("WIRE")
-    and Path(sys.argv[0]).name == "git-receive-pack"
-):
-    record()
 
 import bench
 import cases
 import file_trace
-
-
-def capture(cmd, root, peer):
-    wire = root / "input.pack-stream"
-    wire.unlink(missing_ok=True)
-    helper = root / "helpers" / "git-receive-pack"
-    if not helper.exists():
-        helper.parent.mkdir()
-        helper.write_bytes(
-            f"#!{sys.executable}\n".encode() + Path(__file__).read_bytes()
-        )
-        helper.chmod(0o700)
-    env = dict(
-        os.environ,
-        PROFILE_PEER=str(peer),
-        WIRE=str(wire),
-        REAL_GIT=str(bench.A),
-        FORI_SERVER=str(helper),
-        GIT_EXEC_PATH=str(helper.parent),
-        ORIGINAL_PATH=os.environ["PATH"],
-        PATH=str(helper.parent) + os.pathsep + os.environ["PATH"],
-    )
-    sp.run(cmd, env=env, check=True, timeout=60)
-    return wire
-
-
-def describe(wire):
-    data = wire.read_bytes()
-    offset = commands = 0
-    while True:
-        size = int(data[offset : offset + 4], 16)
-        if not size:
-            offset += 4
-            break
-        if size < 4 or size > len(data) - offset:
-            raise ValueError("bad push pkt-line")
-        commands += 1
-        offset += size
-    pack = data[offset:]
-    if pack and (not pack.startswith(b"PACK") or len(pack) < 32):
-        raise ValueError("expected pack after commands")
-    return dict(
-        commands=commands,
-        wire_bytes=len(data),
-        pack_bytes=len(pack),
-        objects=int.from_bytes(pack[8:12], "big"),
-    )
+import push_wire
 
 
 def events(cmd, root, data):
@@ -214,6 +131,7 @@ def operations(size):
 
 def profile(args, root):
     bench.environment(root)
+    host = bench.machine()
     repo = bench.fixture(args.size, root, args.cache)
     exe = None if args.smoke else bench.launcher(root)
     for _, label, _, data, command, save in bench.workloads(repo, root, operations(args.size)):
@@ -222,7 +140,7 @@ def profile(args, root):
         peer = Path.cwd().parent / "receiver"
         for client in (bench.A, args.b):
             cmd = command(client)
-            row = dict(op=label, client=client.name, size=args.size)
+            row = dict(op=label, client=client.name, size=args.size, host=host)
 
             def run(argv, stdin):
                 samples = []
@@ -246,9 +164,9 @@ def profile(args, root):
             row["full"] = run(cmd, data)
             if push:
                 restore()
-                wire = capture(cmd, root, peer)
+                wire, counts = push_wire.capture(cmd, root, bench.A, label)
                 cases.verify_push(bench.A, args.size + "/" + label + "/plain")
-                row.update(describe(wire))
+                row.update(counts)
                 server = [bench.A, "receive-pack", peer]
                 row["server"] = run(server, wire)
                 restore()
