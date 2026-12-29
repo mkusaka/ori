@@ -19,7 +19,7 @@ import tempfile
 import io_errors
 import overlap
 from run import Repo, difference
-from scenarios.sequence import divergence, promised_replay
+from scenarios.sequence import divergence, promised_replay, rebase_updates, replay_gitlink
 from state import snapshot, verified_subtree
 
 TOOLS = (overlap.GIT, overlap.FORI)
@@ -155,11 +155,100 @@ def check_retry(base, trace, kind):
     assert not r.call(TOOLS[1], ['stash', 'apply', oid.decode()])[0]
     assert (r.root/'file').read_bytes() == b'saved\n' and (r.root/'extra').read_bytes() == b'untracked edit\n'
 
+    for command in ('cherry-pick', 'revert'):
+        for action in ('--skip', '--continue'):
+            check_torn_receipt(base/command/action, kind, command, action)
+    check_replay_messages(base/'messages', kind)
+    check_late_message_lock(base/'late-message', kind)
+    check_message_lock(base/'skip', kind, '--skip')
+    check_message_lock(base/'continue', kind, '--continue')
     check_promised_refusal(base/'promised', kind)
     check_pending_merge_locks(base/'merge', kind, False)
     check_pending_merge_locks(base/'conflict', kind, True)
     if kind.endswith('-files'):
         check_pop_drop_lock(base/'drop', kind)
+
+
+def check_replay_messages(base, kind):
+    # The scenario comparison records wording separately. Check ordering and advice explicitly.
+    r = Repo(base/'refs', TOOLS[0], kind)
+    for args, data in rebase_updates(False)(r):
+        code, _, err = r.call(TOOLS[1], args, data)
+        assert not code and err.index(b'Successfully rebased') < err.index(b'Updated the following refs'), err
+    for enabled in (True, False):
+        r = Repo(base/str(enabled), TOOLS[0], kind)
+        for args, data in replay_gitlink('rebase', enabled)(r):
+            code, _, err = r.call(TOOLS[1], args, data)
+            tip = r.setup('-C', 'sub', 'rev-parse', '--short', 'HEAD').strip()
+            hint = b'go to submodule (sub), and either merge commit ' + tip
+            assert code == 1 and (hint in err) == enabled, err
+
+
+def check_torn_receipt(base, kind, command, action):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, command)
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    receipt = r.root/'.git/sequencer/abort-safety'
+    assert receipt.read_bytes().strip() == r.setup('rev-parse', 'HEAD').strip()
+    receipt.write_bytes(b'')
+    if action == '--continue':
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+    before = r.state(raw=True)
+    assert r.call(TOOLS[1], [command, '--abort'])[0] != 0
+    assert r.state(raw=True) == before
+    code, _, err = r.call(TOOLS[1], [command, action])
+    assert not code and not receipt.parent.exists(), err
+    assert not r.setup('status', '--porcelain')
+    assert (r.root/'file').read_bytes() == (b'resolved\n' if action == '--continue' else b'opposing edit\n')
+    assert (r.root/'three').exists() == (command == 'cherry-pick')
+    assert (r.root/'one').exists() == (command == 'cherry-pick')
+    r.setup('fsck', '--strict')
+
+
+def check_late_message_lock(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    series(r, 'rebase')
+    topic = r.setup('rev-parse', 'topic').strip()
+    # The exec runs after preflight, just before the clean pick.
+    r.env['GIT_SEQUENCE_EDITOR'] = (
+        'printf "exec printf peer >.git/MERGE_MSG.lock\\npick %s third\\n" ' + topic.decode() + ' >"$1"; :')
+    code, _, err = r.call(TOOLS[1], ['rebase', '-i', 'main'])
+    lock = r.root/'.git/MERGE_MSG.lock'
+    assert code == 1 and b'MERGE_MSG' in err and lock.read_bytes() == b'peer', err
+    assert r.setup('rev-parse', 'topic').strip() == topic
+    assert r.setup('rev-parse', 'HEAD') == r.setup('rev-parse', 'main')
+    assert (lock.parent/'rebase-merge/git-rebase-todo').read_bytes() == b'pick ' + topic + b' third\n'
+    lock.unlink()
+    assert r.call(TOOLS[1], ['rebase', '--skip'])[0] == 0
+    assert r.setup('log', '--format=%s', 'main..topic') == b'third\n'
+    r.setup('fsck', '--strict')
+
+
+def check_message_lock(base, kind, action):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, 'rebase')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    if action == '--continue':
+        r.write('file', b'resolved\n')
+        r.setup('add', 'file')
+    lock = r.root/'.git/MERGE_MSG.lock'
+    with lock.open('xb') as peer:
+        peer.write(b'foreign')
+    inode = lock.stat().st_ino
+    before = r.state(raw=True)
+    code, _, err = r.call(TOOLS[1], ['rebase', action])
+    assert code == 1 and b'MERGE_MSG.lock' in err and b'Successfully rebased' not in err, err
+    assert lock.stat().st_ino == inode and lock.read_bytes() == b'foreign'
+    assert r.state(raw=True) == before, action
+    lock.unlink()
+    code, _, err = r.call(TOOLS[1], ['rebase', action])
+    assert not code and not (lock.parent/'rebase-merge').exists(), err
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/topic\n'
+    expected = b'third\nsecond\nfirst\n' if action == '--continue' else b'third\nfirst\n'
+    assert r.setup('log', '--format=%s', 'main..topic') == expected
+    assert (r.root/'file').read_bytes() == (b'resolved\n' if action == '--continue' else b'opposing edit\n')
+    r.setup('fsck', '--strict')
 
 
 def check_promised_refusal(base, kind):

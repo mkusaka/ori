@@ -290,7 +290,15 @@ pub(super) fn run<H: HashKind>(
         if outcome != ExitStatus::Success {
             if verb == b"pop" {
                 ctx.line(b"The stash entry is kept in case you need it again.")?;
-                // Keep the recovery guard armed: the selector can move before retry.
+                // Only a fully installed conflict with the original selector needs no recovery warning.
+                if outcome == ExitStatus::Failure
+                    && let Some((n, _)) = position
+                    && let Ok(log) = store.reflog(name)
+                    && log.entries().rev().nth(n).is_some_and(|entry| entry.new == id)
+                    && let Some(saved) = recovery
+                {
+                    saved.done();
+                }
             }
             return Ok(outcome);
         }

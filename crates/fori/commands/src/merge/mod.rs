@@ -24,7 +24,7 @@ pub(crate) mod preflight;
 mod rules;
 pub(crate) use forward::{preflight_pull, pull, run};
 mod messages;
-pub(super) use messages::{display, submodule_advice};
+pub(super) use messages::{display, display_with_children, submodule_advice};
 
 /// Explicit patterns replace the built-in defaults; an empty entry
 /// clears patterns accumulated from earlier configuration sources.
@@ -368,16 +368,31 @@ pub(super) fn integrate<H: HashKind>(
     Ok((merged, label))
 }
 
+pub(super) trait ReplayMerge<H: HashKind>:
+    FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>>
+{
+}
+impl<H: HashKind, F> ReplayMerge<H> for F where F: FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>> {}
+
 /// Use an empty attribute index, as in integrate. The cursor lasts until a
 /// hook takes control. Carry rename evidence across adjacent tree triples;
 /// trees_with_cache invalidates it at a conflict or unrelated base.
-#[expect(clippy::type_complexity, reason = "keep the borrowing replay closure unboxed and statically dispatched")]
 pub(crate) fn replay_trees<'a, H: HashKind>(
     repo: &'a fori_repo::Repository,
     objects: &'a ObjectStore<H>,
     index: &'a fori_index::Image<H>,
     disk: Id<H>,
-) -> Result<impl FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>> + 'a> {
+) -> Result<impl ReplayMerge<H> + 'a> {
+    replay_with_children(repo, objects, index, disk, None)
+}
+
+pub(super) fn replay_with_children<'a, H: HashKind>(
+    repo: &'a fori_repo::Repository,
+    objects: &'a ObjectStore<H>,
+    index: &'a fori_index::Image<H>,
+    disk: Id<H>,
+    ctx: Option<&'a Context<'_>>,
+) -> Result<impl ReplayMerge<H> + 'a> {
     let mut cleaner = repo
         .layout
         .worktree
@@ -394,7 +409,7 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
             trees: crate::show::Trees::new(objects),
             driver_root: None,
             pending: Some(pending),
-            children: None,
+            children: ctx.map(children::Children::new),
             attrs: RefCell::new(|path: &[u8]| {
                 // Bare replay has no worktree cursor or disk tree. Honor
                 // the repository attribute stack just as integrate does.

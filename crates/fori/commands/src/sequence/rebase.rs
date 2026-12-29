@@ -489,7 +489,7 @@ fn prepare<H: HashKind>(
             .ok_or_else(|| Error::corrupt("missing label tip"))
     };
     let attr_index = fori_index::Image::empty();
-    let mut integrate = merge::replay_trees(&ctx.repo, machine.objects, &attr_index, disk)?;
+    let mut integrate = merge::replay_with_children(&ctx.repo, machine.objects, &attr_index, disk, Some(ctx))?;
     let mut scratch = Vec::new();
     let mut picks = Vec::new();
     let mut tree = start.tree;
@@ -2138,6 +2138,7 @@ impl<H: HashKind> Chain<H> {
                     return Ok(ExitStatus::Failure);
                 }
                 ctx.out.write_all(&step.output).map_err(crate::output_error)?;
+                merge::submodule_advice(&step.merged.plan, &ctx.repo.config)?;
                 let combined = if matches!(
                     pick.mode,
                     fold::Mode::Fixup | fold::Mode::Squash | fold::Mode::Replace | fold::Mode::EditFixup
@@ -2215,6 +2216,11 @@ impl<H: HashKind> Chain<H> {
                 continue;
             }
             if !prepared && matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
+                // A peer can take the lock after preflight. Never publish HEAD past a failed draft.
+                if let Err(error) = state::state(ctx, "MERGE_MSG", &pick.plan.text) {
+                    eprintln!("error: {error}");
+                    return journal.retry(ctx, pos);
+                }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
             }
             let title = message::subject(&pick.plan.text);
@@ -2281,7 +2287,7 @@ impl<H: HashKind> Chain<H> {
                     notes.amended(ctx, refs, objects, format!("{previous} {id}\n").as_bytes());
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
-                if transaction || request.commit_hook {
+                if prepared || matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
                     state::discard(ctx, "MERGE_MSG")?;
                 }
                 if reword {
@@ -2331,9 +2337,9 @@ impl<H: HashKind> Chain<H> {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
             restore.apply(ctx, objects, refs)?;
         }
-        if !updates.finish(ctx, refs, request.quiet) {
+        let Some(updated) = updates.finish(ctx, refs, request.quiet) else {
             return Ok(ExitStatus::Failure);
-        }
+        };
         if let Err(error) = journal.finish(ctx) {
             // The branch is already published. Retrying the pick or aborting can undo it.
             eprintln!("fatal: {error}");
@@ -2347,6 +2353,7 @@ impl<H: HashKind> Chain<H> {
         labels.finish(ctx, refs)?;
         if !request.quiet {
             eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
+            updates::report(&updated, &[]);
         }
         Ok(ExitStatus::Success)
     }

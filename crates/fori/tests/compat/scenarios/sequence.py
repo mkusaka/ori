@@ -556,6 +556,56 @@ def merge_hook(r):
     yield step('merge', '--no-stat', '--no-edit', 'topic')
 
 
+def merge_ancestor_commit(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD^'))
+    yield step('commit', '-qm', 'finish merge')
+    assert r.setup('log', '-1', '--format=%P').strip() == tip
+    assert r.setup('reflog', '-1', '--format=%gs') == b'commit (merge): finish merge\n'
+    assert not (r.root/'.git/MERGE_HEAD').exists()
+    after = r.setup('rev-parse', 'HEAD')
+    yield step('commit', '-qm', 'ordinary empty')
+    assert r.setup('rev-parse', 'HEAD') == after
+
+
+def author_boundaries(r):
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    for name, email, expected in [
+            ('"A U. Thor"', 'author@example.org', b'A U. Thor <author@example.org>'),
+            (";O'Neil, Jr.:", '"alias@example.org"', b"O'Neil, Jr. <alias@example.org>")]:
+        yield step('commit', '--amend', '-q', '--author=' + name + ' <' + email + '>', '-F', '-', data=b'amended\n')
+        assert r.setup('log', '-1', '--format=%an <%ae>').strip() == expected
+
+
+def replay_gitlink(action, advice):
+    def run(r):
+        r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+        links = []
+        for name in ('base', 'middle', 'tip'):
+            r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', name)
+            if not links:
+                r.setup('submodule', 'add', './sub', 'sub')
+            links.append(r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip())
+            r.setup('add', 'sub')
+            r.setup('commit', '-qm', name)
+        if not advice:
+            r.setup('config', 'advice.submoduleMergeConflict', 'false')
+        if action == 'rebase':
+            yield step('rebase', '--onto', 'HEAD^^', 'HEAD^', 'HEAD^0')
+        else:
+            r.setup('switch', '-q', '--detach', 'HEAD^^')
+            yield step('cherry-pick', 'main')
+        base, middle, tip = links
+        assert r.setup('ls-files', '-s', 'sub') == b''.join(
+            b'160000 %s %d\tsub\n' % (oid, stage) for stage, oid in enumerate((middle, base, tip), 1))
+        assert r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip() == tip
+    return run
+
+
 def commit_pathspec_errors(r):
     divergence(r, False)
     r.write('list', b'file\n')
@@ -3908,6 +3958,11 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
          'merge.hook-changes': merge_hook_changes, 'merge.branch-options': branch_options,
          'merge.detached': detached_merge, 'merge.suppress-destination': suppress_destination,
+         'sequence.merge-ancestor-commit': merge_ancestor_commit,
+         'sequence.author-boundaries': author_boundaries,
+         'sequence.rebase-gitlink': replay_gitlink('rebase', True),
+         'sequence.rebase-gitlink-quiet-advice': replay_gitlink('rebase', False),
+         'sequence.pick-gitlink': replay_gitlink('cherry-pick', True),
          'sequence.commit-pathspec-errors': commit_pathspec_errors,
          'sequence.replay-missing-mode': replay_missing_mode,
          'sequence.promised-rebase': promised_replay('rebase'),

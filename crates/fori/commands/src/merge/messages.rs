@@ -54,7 +54,7 @@ pub(crate) fn display<H: HashKind>(out: &mut Vec<u8>, plan: &Plan<H>, names: [&[
     display_with_children(out, plan, names, nul, None)
 }
 
-pub(super) fn display_with_children<H: HashKind>(
+pub(crate) fn display_with_children<H: HashKind>(
     out: &mut Vec<u8>,
     plan: &Plan<H>,
     [ours, theirs]: [&[u8]; 2],

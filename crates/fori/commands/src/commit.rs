@@ -670,7 +670,8 @@ fn record<H: HashKind>(
     } else {
         old_tree
     };
-    if !opts.allow_empty && parents.len() < 2 && candidate.tree == compare.unwrap_or(empty) {
+    // FROM_MERGE permits an unchanged tree even when parent reduction leaves only HEAD.
+    if merge.is_none() && !opts.allow_empty && parents.len() < 2 && candidate.tree == compare.unwrap_or(empty) {
         // This is already a failed commit, not a refusal. Optional diagnostics
         // must neither publish an index refresh nor replace that exit status.
         if let Ok(report) = status::empty_commit(ctx, &opts.status) {

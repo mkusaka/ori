@@ -409,10 +409,11 @@ impl Options {
             let name = parts.next().unwrap_or_default();
             let mail = parts.next().ok_or_else(|| Error::invalid("invalid author"))?;
             let mail = mail.strip_suffix(b">").ok_or_else(|| Error::invalid("invalid author"))?;
-            if name.trim_ascii().is_empty() || value.contains(&b'\n') || mail.iter().any(|b| matches!(b, b'<' | b'>')) {
+            let name = ident_field(name);
+            if name.is_empty() || value.contains(&b'\n') || mail.iter().any(|b| matches!(b, b'<' | b'>')) {
                 return Err(Error::invalid("invalid author"));
             }
-            [name.trim_ascii(), b" <", mail.trim_ascii(), b">"].concat()
+            [name.as_slice(), b" <", &ident_field(mail), b">"].concat()
         } else {
             identity.to_vec()
         };
@@ -499,6 +500,16 @@ impl Options {
         }
         Ok(bytes)
     }
+}
+
+// Explicit --author bypasses Config::author. Apply ident.c's boundary rules to both fields.
+fn ident_field(field: &[u8]) -> Vec<u8> {
+    let crud = |b: &u8| matches!(*b, 0..=32 | b',' | b':' | b';' | b'<' | b'>' | b'"' | b'\\' | b'\'');
+    let mut clean: Vec<_> = field.iter().copied().skip_while(crud).filter(|&b| b != b'>').collect();
+    while clean.last().is_some_and(crud) {
+        clean.pop();
+    }
+    clean
 }
 
 // Search all reachable commits by mapped identity, newest first.

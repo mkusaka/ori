@@ -137,7 +137,7 @@ impl<H: HashKind> Updates<H> {
         entry.1 = tip;
         self.save(ctx)
     }
-    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> bool {
+    pub(super) fn finish(self, ctx: &Context<'_>, store: &dyn RefStore<H>, quiet: bool) -> Option<Vec<Vec<u8>>> {
         let mut updated = Vec::new();
         let mut failed = Vec::new();
         for (key, (old, new)) in self.0 {
@@ -154,18 +154,29 @@ impl<H: HashKind> Updates<H> {
                 }
             }
         }
-        if !quiet && (!updated.is_empty() || !failed.is_empty()) {
-            eprintln!("Updated the following refs with --update-refs:");
-            for key in updated {
-                eprintln!("\t{}", String::from_utf8_lossy(&key));
-            }
-            if !failed.is_empty() {
-                eprintln!("Failed to update the following refs with --update-refs:");
-                for key in &failed {
-                    eprintln!("\t{}", String::from_utf8_lossy(key));
-                }
-            }
+        if failed.is_empty() {
+            return Some(updated);
         }
-        failed.is_empty()
+        if !quiet {
+            report(&updated, &failed);
+        }
+        None
+    }
+}
+
+// Delay only the success listing, not the ref updates or their error checks.
+pub(super) fn report(updated: &[Vec<u8>], failed: &[Vec<u8>]) {
+    if updated.is_empty() && failed.is_empty() {
+        return;
+    }
+    eprintln!("Updated the following refs with --update-refs:");
+    for key in updated {
+        eprintln!("\t{}", String::from_utf8_lossy(key));
+    }
+    if !failed.is_empty() {
+        eprintln!("Failed to update the following refs with --update-refs:");
+        for key in failed {
+            eprintln!("\t{}", String::from_utf8_lossy(key));
+        }
     }
 }
