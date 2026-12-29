@@ -244,12 +244,16 @@ def exit_status(results):
                    for r in results))
 
 
-def share(scripts, spec):
+def share(scripts, spec, *, balanced=False):
     if not re.fullmatch(r'[1-9][0-9]*/[1-9][0-9]*', spec):
         raise ValueError('expected --share K/N, both positive')
     k, total = map(int, spec.split('/'))
     if k > total:
         raise ValueError('need 1 <= K <= N')
+    if balanced:
+        if total > len(scripts):
+            raise ValueError('more balanced shares than scripts')
+        return plan.balanced(scripts, total)[k-1]
     return scripts[k-1::total]
 
 
@@ -261,7 +265,9 @@ def main():
     ap.add_argument('--wrapper', type=Path, required=True)
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--timeout', type=int, default=180)
-    ap.add_argument('--share', default='1/1')
+    shares = ap.add_mutually_exclusive_group()
+    shares.add_argument('--share', default='1/1')
+    shares.add_argument('--balanced-share', metavar='K/N')
     ap.add_argument('--scope', choices=plan.SCOPES, default='full')
     ap.add_argument('--kind', choices=plan.KINDS,
                     default=os.getenv('GIT_TEST_DEFAULT_HASH', 'sha1')+'-'+os.getenv('GIT_TEST_DEFAULT_REF_FORMAT', 'files'))
@@ -274,7 +280,9 @@ def main():
         if not any(s.startswith(prefix) for s in scripts):
             ap.error('unknown script: ' + prefix)
     try:
-        scripts = share([s for s in scripts if not a.scripts or s.startswith(tuple(a.scripts))], a.share)
+        selected = [s for s in scripts if not a.scripts or s.startswith(tuple(a.scripts))]
+        scripts = share(selected, a.balanced_share if a.balanced_share is not None else a.share,
+                        balanced=a.balanced_share is not None)
     except ValueError as error:
         ap.error(str(error))
     if not scripts:

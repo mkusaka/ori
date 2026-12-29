@@ -147,6 +147,14 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_count_queue_moves_whole_panels_without_changing_explicit_selections(self):
+        scheduled = shards.plan("counts", "")
+        explicit = shards.plan("counts", " ".join(bench.LABELS))
+        self.assertCountEqual(scheduled, explicit)
+        self.assertEqual([r["id"] for r in scheduled[:4]],
+                         ["fetch-both", "clone-both", "edits-both", "parallel-both"])
+        self.assertEqual(shards.plan("counts", "grep status-clean")[0]["id"], "contents-both")
+
     def test_edit_panels(self):
         for row in shards.format_panels():
             self.assertTrue(set(row["ops"].split()) <= set(bench.LABELS))
