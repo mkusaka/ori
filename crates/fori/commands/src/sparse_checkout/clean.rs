@@ -125,7 +125,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
         cleanup.names.push(raw.to_vec());
         cleanup.before.push(stat);
     }
-    let advice = expanded && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    let advice = expanded && super::advise_expansion(ctx)?;
     if !dry && !cleanup.names.is_empty() {
         let Decision::Ready(mut removals) = plan::<H>(std::iter::empty(), Mode::Discard)? else {
             return Err(Error::invalid("invalid sparse cleanup plan"));

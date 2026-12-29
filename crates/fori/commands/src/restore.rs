@@ -724,11 +724,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             if prepared.has_filters() {
                 return Err(Error::unsupported("recursive restore filters"));
             }
-            for (_, item) in &plan.files {
-                if item.mode != 0o160000 && objects.header(&item.id)?.0 != ObjectKind::Blob {
-                    return Err(Error::corrupt("invalid restore blob"));
-                }
-            }
+            prepared.check_blobs(&objects, &plan)?;
         }
         if opts.staged || root.is_none() {
             checkout_index::preflight_index(ctx, &objects, base, &plan)?;

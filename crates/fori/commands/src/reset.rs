@@ -694,7 +694,7 @@ fn mixed<H: HashKind>(
     if let Some(rules) = sparse.filter(|_| collapsed) {
         // Do not announce expansion on a preflight refusal or lock failure.
         // Validate the intermediate image before writing any tree objects.
-        let advise = expands && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+        let advise = expands && crate::sparse_checkout::advise_expansion(ctx)?;
         let partial = (expands && !prefix_edits.is_empty())
             .then(|| base.index.splice(&prefix_edits, &Default::default()))
             .transpose()?;

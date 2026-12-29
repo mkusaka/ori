@@ -171,7 +171,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         }
         if expand {
             snapshot = crate::sparse_checkout::read_expanded(ctx)?.0;
-            if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+            if crate::sparse_checkout::advise_expansion(ctx)? {
                 crate::sparse_checkout::expansion_advice(ctx);
             }
         }
@@ -409,6 +409,15 @@ impl<H: HashKind> Prepared<H> {
         base: &Snapshot<H>,
         plan: &Plan<'_, H>,
     ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
+        self.cleanup_after_reset(base, plan, false)
+    }
+
+    pub(super) fn cleanup_after_reset(
+        &self,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+        retain_restored: bool,
+    ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
         let original = base.metadata.as_ref().map(StatData::from);
         let mut names = Vec::new();
         let files: Vec<_> = plan
@@ -429,13 +438,45 @@ impl<H: HashKind> Prepared<H> {
             let lock = LockedIndex::<H>::take(ctx).ok();
             let unchanged = lock.as_ref().is_some_and(|l| l.base().metadata.as_ref().map(StatData::from) == original);
             let store = ctx.objects::<H>().ok();
+            let mut tracked = lock.as_ref().filter(|_| unchanged && retain_restored).map(|l| l.base().index.cursor());
             let mut start = 0;
             for ((end, item, recipe, external), &stat) in files.into_iter().zip(stats) {
                 let path = &names[start..end];
                 start = end;
-                discard(work, store.as_ref().filter(|_| unchanged && !external), path, item, recipe, stat);
+                // Dropping an already-restored tracked file would turn the next stash into a deletion.
+                let keep = tracked.as_mut().is_some_and(|cursor| match cursor.get(path, 0) {
+                    Ok(Some(e)) => {
+                        !e.flags.skip_worktree && !e.flags.intent_to_add && e.id == item.id && e.mode == item.mode
+                    }
+                    Ok(None) => false,
+                    Err(_) => true,
+                });
+                discard(work, store.as_ref().filter(|_| unchanged && !external && !keep), path, item, recipe, stat);
             }
         }
+    }
+
+    // Validate fallible built-in conversions before removing any tracked preimage.
+    pub(super) fn check_blobs(&self, objects: &ObjectStore<H>, plan: &Plan<'_, H>) -> Result<()> {
+        let mut reader = self.refreshed.as_ref().unwrap_or(objects).reader();
+        let mut data = Vec::new();
+        let mut scratch = Vec::new();
+        for ((_, item), (recipe, _)) in plan.files.iter().zip(&self.recipes) {
+            if item.mode == 0o160000 {
+                continue;
+            }
+            if let Some((recipe, eol)) = recipe {
+                data.clear();
+                if reader.read(&item.id, &mut data)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("invalid checkout blob"));
+                }
+                let crlf = eol.convert(&data);
+                recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
+            } else if reader.header(&item.id)?.0 != ObjectKind::Blob {
+                return Err(Error::corrupt("invalid checkout blob"));
+            }
+        }
+        Ok(())
     }
 
     pub(super) fn has_filters(&self) -> bool {
@@ -481,6 +522,10 @@ pub(super) fn prepare<H: HashKind>(
     source: Option<fori_core::Id<H>>,
     plan: &Plan<'_, H>,
 ) -> Result<Prepared<H>> {
+    prepare_paths(ctx, store, base, source, plan, use_worktree_attributes(base, plan)?)
+}
+
+pub(super) fn use_worktree_attributes<H: HashKind>(base: &Snapshot<H>, plan: &Plan<'_, H>) -> Result<bool> {
     // In checkout direction an installed attributes file wins. When none
     // is tracked, consult per-directory worktree rules (e.g. read-tree -u
     // with an untracked .gitattributes). Never reuse a deleted rule file.
@@ -488,8 +533,7 @@ pub(super) fn prepare<H: HashKind>(
         .edits
         .iter()
         .any(|(path, _)| path.as_bytes() == b".gitattributes" || path.as_bytes().ends_with(b"/.gitattributes"));
-    let fallback = !changes_rules && base.index.cursor().get(b".gitattributes", 0)?.is_none();
-    prepare_paths(ctx, store, base, source, plan, fallback)
+    Ok(!changes_rules && base.index.cursor().get(b".gitattributes", 0)?.is_none())
 }
 
 pub(super) fn promised<H: HashKind>(

@@ -165,6 +165,22 @@ def sparse_forward(version, cone, dirty, collapsed=False):
     return scenario
 
 
+def quiet_sparse(r):
+    for name in ('inside/a', 'outside/b'):
+        r.write(name, b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'inside')
+    r.env['GIT_ADVICE'] = 'false'
+    yield step('mv', 'inside/a', 'outside')
+    yield step('-c', 'advice.updateSparsePath=true', 'mv', 'inside/a', 'outside')
+    assert (r.root/'inside/a').read_bytes() == b'tracked\n'
+    r.setup('sparse-checkout', 'reapply', '--sparse-index')
+    r.write('outside/untracked', b'keep\n')
+    yield step('sparse-checkout', 'clean', '--dry-run')
+    assert (r.root/'outside/untracked').read_bytes() == b'keep\n'
+
+
 def clean_collapsed(r):
     for path in ('in/tracked', 'out/tracked'):
         r.write(path, b'keep\n')
@@ -1444,6 +1460,7 @@ def reapply_staged(r):
 
 cases['sparse.checkout-staged'] = checkout_staged
 cases['sparse.clean-collapsed'] = clean_collapsed
+cases['sparse.quiet-advice'] = quiet_sparse
 cases['sparse.clone'] = clone_sparse
 cases['sparse.switch-directories'] = switch_directories
 cases['sparse.overlay-selected'] = overlay_selected

@@ -1230,6 +1230,7 @@ fn install_checked<H: HashKind>(
     // fresh merge it keeps undo stages saved by an earlier resolution.
     let preserve_undo = operation == Operation::ApplyPatch;
     let hard_reset = operation == Operation::HardReset;
+    let retain_restored = hard_reset || observed.is_some();
     let operation = match operation {
         Operation::ApplyPatch => Operation::Integrate,
         Operation::HardReset => Operation::Discard,
@@ -1265,7 +1266,18 @@ fn install_checked<H: HashKind>(
     let destination = (to != empty_tree).then_some(to);
     // A treeless clone needs the incoming tree before even the sparse path walk.
     // Never send unpublished overlay IDs to the remote.
-    let refreshed = if overlay.is_none() && operation != Operation::Integrate {
+    // Only the child verification pass may contact its promisor. Never start a
+    // download after another child has already changed its index or HEAD.
+    let local_child = if recursion.is_some() && crate::submodule::children::partial(&ctx.repo) {
+        match recursion {
+            Some(nested::Phase::Check(1.., None, _)) => false,
+            Some(nested::Phase::Apply(1.., None)) => true,
+            _ => return Err(Error::unsupported("recursive partial checkout")),
+        }
+    } else {
+        false
+    };
+    let refreshed = if !local_child && overlay.is_none() && operation != Operation::Integrate {
         checkout_index::promised(ctx, objects, || Ok(destination.into_iter().collect()))?
     } else {
         None
@@ -2105,6 +2117,11 @@ fn install_checked<H: HashKind>(
         state.disk = Disk::Untracked;
     }
     if !untracked_removals.is_empty() {
+        // A staged deletion also needs the -m recovery ref before the protected reset.
+        if !preserve_ignored && let Some(retry) = retry {
+            *retry = true;
+            return Ok(false);
+        }
         eprintln!("error: The following untracked working tree files would be removed by checkout:");
         for path in untracked_removals {
             eprintln!("\t{}", String::from_utf8_lossy(path));
@@ -2169,9 +2186,6 @@ fn install_checked<H: HashKind>(
             .collect();
         drop(observed_files);
     }
-    if recursion.is_some() && crate::submodule::children::partial(&ctx.repo) {
-        return Err(Error::unsupported("recursive partial checkout"));
-    }
     // Unlike reset/read-tree, unpack-trees repairs TREE from the resulting entries.
     let repair = !incremental
         && !physical
@@ -2203,13 +2217,17 @@ fn install_checked<H: HashKind>(
         && !plan.files.is_empty()
         && std::fs::read_dir(ctx.root()?)
             .is_ok_and(|mut dir| dir.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git")));
-    let mut prepared = if fresh
+    let mut prepared = if local_child {
+        let fallback = checkout_index::use_worktree_attributes(base, &plan)?;
+        checkout_index::prepare_resolved(ctx, objects, base, destination, &plan, fallback)?
+    } else if fresh
         && !plan.files.iter().any(|(path, _)| {
             path.as_bytes()
                 .rsplit(|&b| b == b'/')
                 .next()
                 .is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitattributes"))
-        }) {
+        })
+    {
         let mut incoming = checkout_index::prepare_paths(ctx, objects, base, None, &plan, false)?;
         incoming.source = destination;
         incoming
@@ -2235,12 +2253,9 @@ fn install_checked<H: HashKind>(
         if prepared.has_filters() {
             return Err(Error::unsupported("recursive filtered checkout"));
         }
-        for (_, item) in &plan.files {
-            if item.mode != 0o160000 && objects.header(&item.id)?.0 != ObjectKind::Blob {
-                return Err(Error::corrupt("invalid checkout blob"));
-            }
-        }
+        prepared.check_blobs(objects, &plan)?;
         if matches!(recursion, Some(nested::Phase::CheckLocal | nested::Phase::Check(..))) {
+            checkout_index::preflight_index(ctx, objects, base, &plan)?;
             return Ok(true);
         }
     }
@@ -2276,7 +2291,7 @@ fn install_checked<H: HashKind>(
     if !collapsed {
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
-    let cleanup = prepared.cleanup(base, &plan);
+    let cleanup = prepared.cleanup_after_reset(base, &plan, retain_restored);
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2297,7 +2312,7 @@ fn install_checked<H: HashKind>(
         updates.discard_undo = !preserve_undo && base.index.extension(b"REUC").is_some();
         let mut names = Vec::new();
         let retained = sparse::retain(&plan, &mut names)?;
-        let advise = expanded_on_disk && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+        let advise = expanded_on_disk && crate::sparse_checkout::advise_expansion(ctx)?;
         let mut written = Vec::new();
         updates
             .sparse_reset(
@@ -2398,20 +2413,6 @@ pub(super) fn checkout_cache<H: HashKind>(
     plan: &fori_work::checkout::Plan<'_, H>,
     target: Option<Id<H>>,
 ) -> Result<Vec<u8>> {
-    struct CacheOnly<'a, H: HashKind>(&'a Store<'a, H>);
-    impl<H: HashKind> fori_diff::ReadTrees<H> for CacheOnly<'_, H> {
-        fn read_tree(&self, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
-            self.0.read_tree(id, buf)
-        }
-    }
-    impl<H: HashKind> fori_diff::PublishTrees<H> for CacheOnly<'_, H> {
-        fn verify(&self, _: &[Id<H>]) -> Result<()> {
-            Ok(())
-        }
-        fn store(&self, data: &[u8]) -> Result<Id<H>> {
-            hash_object(ObjectKind::Tree, data)
-        }
-    }
     let mut edits = Vec::with_capacity(plan.edits.len());
     for (name, change) in &plan.edits {
         let path = name.as_bytes();
@@ -2428,8 +2429,29 @@ pub(super) fn checkout_cache<H: HashKind>(
             _ => return Err(Error::invalid("unexpected checkout cache edit")),
         });
     }
-    let splice = index.splice(&edits, &Default::default())?;
-    let (actual, payload) = fori_diff::trees_for_splice(&CacheOnly(store), &splice)?;
+    repair_cache(store, &index.splice(&edits, &Default::default())?, target)
+}
+
+pub(super) fn repair_cache<H: HashKind>(
+    store: &Store<'_, H>,
+    splice: &fori_index::Splice<'_, H>,
+    target: Option<Id<H>>,
+) -> Result<Vec<u8>> {
+    struct CacheOnly<'a, H: HashKind>(&'a Store<'a, H>);
+    impl<H: HashKind> fori_diff::ReadTrees<H> for CacheOnly<'_, H> {
+        fn read_tree(&self, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
+            self.0.read_tree(id, buf)
+        }
+    }
+    impl<H: HashKind> fori_diff::PublishTrees<H> for CacheOnly<'_, H> {
+        fn verify(&self, _: &[Id<H>]) -> Result<()> {
+            Ok(())
+        }
+        fn store(&self, data: &[u8]) -> Result<Id<H>> {
+            hash_object(ObjectKind::Tree, data)
+        }
+    }
+    let (actual, payload) = fori_diff::trees_for_splice(&CacheOnly(store), splice)?;
     if let Some(target) = target {
         if actual != target {
             return Err(Error::corrupt("checkout tree does not match target"));

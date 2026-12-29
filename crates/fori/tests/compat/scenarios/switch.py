@@ -1561,6 +1561,49 @@ def read_three(r):
     yield step('read-tree', '-mi', 'topic', 'side', 'main')
 
 
+def read_update(kind):
+    def run(r):
+        for name in ('a', 'b', 'c', 'out/file', 'in/base'):
+            r.write(name, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'remote')
+        r.write('a', b'incoming\n')
+        r.write('in/new', b'new\n').chmod(0o755)
+        r.write('out/file', b'outside\n')
+        r.write('out/new', b'excluded\n')
+        if kind == 'delete':
+            r.setup('rm', '-q', 'b')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'remote')
+        r.setup('switch', '-q', 'main')
+        if kind == 'conflict':
+            r.write('a', b'ours\n')
+            r.setup('commit', '-qam', 'ours')
+        if kind.startswith('sparse'):
+            r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'in')
+        r.write('c', b'unstaged\n')
+        if kind == 'dirty':
+            r.write('a', b'local edit\n')
+        if kind == 'untracked':
+            r.write('in/new', b'keep\n')
+        args = ['--aggressive'] if kind == 'delete' else []
+        if kind != 'sparse-two':
+            args.append('HEAD^' if kind == 'conflict' else 'HEAD')
+        yield step('read-tree', '-mu', *args, 'HEAD', 'remote')
+        yield step('ls-files', '-st')
+        assert (r.root/'c').read_bytes() == b'unstaged\n'
+        if kind.startswith('sparse'):
+            assert not (r.root/'out').exists()
+        if kind == 'conflict':
+            assert (r.root/'a').read_bytes() == b'ours\n' and r.setup('ls-files', '-u')
+        if kind == 'untracked':
+            assert (r.root/'in/new').read_bytes() == b'keep\n' and (r.root/'a').read_bytes() == b'base\n'
+        if kind == 'dirty':
+            assert (r.root/'a').read_bytes() == b'local edit\n' and not (r.root/'in/new').exists()
+    return run
+
+
 def checkout_overlay_shape(r):
     r.write('shape/sub/one', b'one\n')
     r.write('shape/two', b'two\n')
@@ -3118,6 +3161,13 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout-index.refresh': index_refresh, 'restore.paths': restore,
          'read-tree.undo': read_undo, 'restore.sides': restore_sides,
          'read-tree.multi': read_multi, 'read-tree.three': read_three,
+         'read-tree.update-forward': read_update('forward'),
+         'read-tree.update-conflict': read_update('conflict'),
+         'read-tree.update-delete': read_update('delete'),
+         'read-tree.update-dirty': read_update('dirty'),
+         'read-tree.update-untracked': read_update('untracked'),
+         'read-tree.update-sparse-two': read_update('sparse-two'),
+         'read-tree.update-sparse-three': read_update('sparse-three'),
          'checkout.head': checkout_head, 'checkout.unborn': unborn,
          'checkout.orphan': orphan, 'switch.remote': remote,
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,

@@ -87,7 +87,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
-        && (opts.dry_run || if sparse { opts.reset || opts.recurse || opts.aggressive } else { opts.earlier.len() > 1 })
+        && (opts.dry_run
+            || sparse && (opts.reset || opts.recurse || opts.aggressive)
+            || opts.earlier.len() > 1 && opts.recurse)
     {
         return Err(Error::unsupported("read-tree worktree options"));
     }
@@ -142,8 +144,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(prefix) = opts.prefix {
             return prefix_update(ctx, &objects, to, prefix, hfs);
         }
-        if config.boolean("core.sparsecheckout", false)? && !earlier.is_empty() {
-            return Err(Error::unsupported("full sparse read-tree merge"));
+        if earlier.len() == 2 || !earlier.is_empty() && config.boolean("core.sparsecheckout", false)? {
+            let ours = earlier.pop().flatten();
+            return multi(ctx, &objects, earlier.pop(), ours, root.filter(|id| *id != empty), &opts);
         }
         let from = earlier.pop().flatten();
         let applied = if opts.recurse {
@@ -153,12 +156,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         };
         return if applied { Ok(ExitStatus::Success) } else { Ok(ExitStatus::Fatal) };
     }
-    let store = Store(&objects).materialize(ctx)?;
     let root = root.filter(|id| *id != empty);
     if !earlier.is_empty() {
         let ours = earlier.pop().flatten();
-        return multi(ctx, &store, earlier.pop(), ours, root, &opts);
+        return multi(ctx, &objects, earlier.pop(), ours, root, &opts);
     }
+    let store = Store(&objects).materialize(ctx)?;
     let snapshot =
         crate::stage::Snapshot::<H>::read_for_replacement(&ctx.repo.layout.index_file, !opts.merge && !opts.reset)?;
     let base = &snapshot;
@@ -284,12 +287,7 @@ fn prefix_update<H: HashKind>(
     let cache = crate::switch::checkout_cache(&Store(objects), &snapshot.index, &plan, None)?;
     let blobs = checkout_index::promised(ctx, objects, || Ok(plan.files.iter().map(|(_, item)| item.id).collect()))?;
     let objects = blobs.as_ref().unwrap_or(objects);
-    let mut reader = objects.reader();
-    for (_, item) in &plan.files {
-        if reader.header(&item.id)?.0 != fori_core::ObjectKind::Blob {
-            return Err(Error::corrupt("invalid read-tree blob"));
-        }
-    }
+    prepared.check_blobs(objects, &plan)?;
     let cleanup = prepared.cleanup(&snapshot, &plan);
     let lock = LockedIndex::reserve(ctx, &snapshot)?;
     if work.stat(path)? != present {
@@ -527,20 +525,33 @@ fn file_parent<H: HashKind>(tree: &crate::restore::Leaves<H>, end: usize, path: 
 
 fn multi<H: HashKind>(
     ctx: &Context<'_>,
-    store: &impl ReadTrees<H>,
+    objects: &fori_odb::ObjectStore<H>,
     ancestor: Option<Option<Id<H>>>,
     ours: Option<Id<H>>,
     theirs: Option<Id<H>>,
     opts: &Options<'_>,
 ) -> Result<ExitStatus> {
-    use crate::{restore::Leaves, stage::Snapshot};
-    use fori_work::checkout::{Change, Disk, Mode, PathState, Trees};
+    use crate::{checkout_index, restore::Leaves, stage::Snapshot};
+    use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Trees, Worktree, plan};
+    let store = &Store(objects).materialize(ctx)?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if snapshot.index.conflicts().len() != 0 {
         return Err(Error::invalid("you need to resolve your current index first"));
     }
-    let mut verifier = if opts.verify_worktree {
-        if opts.recurse || ctx.repo.config.boolean("core.sparsecheckout", false)? {
+    let mut paths = Vec::new();
+    let mut observed = std::collections::BTreeMap::new();
+    let mut rules = None;
+    let work = if opts.update {
+        if !store.can_skip_subtrees() || snapshot.index.extension(b"sdir").is_some() {
+            return Err(Error::unsupported("read-tree update with replacements or collapsed entries"));
+        }
+        rules = crate::sparse_checkout::Rules::open(ctx)?;
+        Some(Worktree::open(ctx.root()?, &ctx.repo.config)?)
+    } else {
+        None
+    };
+    let mut verifier = if opts.verify_worktree || opts.update {
+        if opts.recurse || opts.verify_worktree && ctx.repo.config.boolean("core.sparsecheckout", false)? {
             return Err(Error::unsupported("recursive or sparse read-tree verification"));
         }
         Some((fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?, crate::effects::index::policy(ctx)?))
@@ -581,7 +592,8 @@ fn multi<H: HashKind>(
         if cached.is_some() {
             entry = cursor.advance()?;
         }
-        if cached.is_some_and(|e| e.flags.skip_worktree || e.flags.intent_to_add) {
+        let excluded = rules.as_ref().is_some_and(|r| !r.includes(path));
+        if cached.is_some_and(|e| e.flags.skip_worktree != excluded || e.flags.intent_to_add) {
             return Err(Error::unsupported("read-tree special flags"));
         }
         let index = cached.map(|e| Item { id: e.id, mode: e.mode });
@@ -611,19 +623,59 @@ fn multi<H: HashKind>(
         if [base, old, target].into_iter().flatten().any(|item| item.mode == 0o120000) {
             state.path.check_symlink(hfs, true)?;
         }
-        let stage = |n, item: Item<H>| Action::Stage(n, item.id, item.mode, StatData::default(), Default::default());
-        let change = state.decide(Mode::IndexOnly).map_err(|_| {
-            Error::invalid(format!("Entry '{}' would be overwritten by merge", String::from_utf8_lossy(path)))
-        })?;
+        let stage = |n, item: Item<H>| {
+            Action::Stage(
+                n,
+                item.id,
+                item.mode,
+                StatData::default(),
+                fori_index::Flags { skip_worktree: excluded, ..Default::default() },
+            )
+        };
+        let change = match state.decide(Mode::IndexOnly) {
+            Ok(change) => change,
+            Err(_) if opts.update => {
+                eprintln!(
+                    "error: Entry '{}' would be overwritten by merge. Cannot merge.",
+                    String::from_utf8_lossy(path)
+                );
+                return Ok(ExitStatus::Fatal);
+            }
+            Err(_) => {
+                return Err(Error::invalid(format!(
+                    "Entry '{}' would be overwritten by merge",
+                    String::from_utf8_lossy(path)
+                )));
+            }
+        };
+        if let Some(work) = &work
+            && !matches!(change, Change::Keep)
+        {
+            if [base, old, target, index].into_iter().flatten().any(|e| !matches!(e.mode, 0o100644 | 0o100755))
+                || path.rsplit(|&b| b == b'/').next() == Some(b".gitattributes")
+                || work.blocker(state.path)?.is_some()
+            {
+                return Err(Error::unsupported("special or obstructed read-tree update"));
+            }
+            if excluded && (matches!(change, Change::Conflict { .. }) || work.stat(state.path)?.is_some()) {
+                return Err(Error::unsupported("conflicted or populated excluded read-tree entry"));
+            }
+        }
+        let mut disk = Disk::Missing;
         // Without -u Git checks replaced entries, but never checks for
         // untracked obstructions: no working files will be written.
         if let (Some((cleaner, policy)), Some(e)) = (&mut verifier, cached)
+            && !excluded
             && !matches!(change, Change::Keep)
         {
             if e.flags.assume_valid || e.mode == 0o160000 {
                 return Err(Error::unsupported("read-tree special worktree entry"));
             }
             if let Some(file) = cleaner.stat(path)? {
+                if opts.update && matches!(change, Change::Replace(_)) {
+                    disk = Disk::Clean;
+                    observed.insert(path.to_vec(), file);
+                }
                 let status = e.stat.compare(e.mode, &file.stat, file.mode, *policy, e.id == empty, false);
                 // Unlike a refresh, verify_uptodate rejects even a pure
                 // stat change. Only a racy match needs a content check.
@@ -641,6 +693,27 @@ fn multi<H: HashKind>(
                     return Ok(ExitStatus::Fatal);
                 }
             }
+        }
+        if let Some(work) = &work
+            && !excluded
+            && let Change::Replace(next) = change
+        {
+            // Borrow the name from a tree, not the snapshot consumed by the index lock.
+            let name = [a, b, c]
+                .into_iter()
+                .flatten()
+                .find(|e| e.0 == path)
+                .ok_or_else(|| Error::invalid("missing read-tree path"))?
+                .0;
+            let path = RepoPath::new(name)?;
+            if index.is_none() && work.stat(path)?.is_some() {
+                eprintln!(
+                    "error: Untracked working tree file '{}' would be overwritten by merge.",
+                    String::from_utf8_lossy(name)
+                );
+                return Ok(ExitStatus::Fatal);
+            }
+            paths.push(PathState { path, trees: Trees::One, index, target: next, disk });
         }
         match change {
             Change::Keep => exact &= index == target,
@@ -660,7 +733,59 @@ fn multi<H: HashKind>(
             }
         }
     }
-    if !opts.dry_run {
+    if let Some(work) = work {
+        let Decision::Ready(mut plan) = plan(paths, Mode::Protect { overwrite_ignored: false })? else {
+            return Err(Error::unsupported("unsafe read-tree checkout"));
+        };
+        for name in &plan.removals {
+            let stat = observed.get(name.as_bytes()).ok_or_else(|| Error::invalid("unverified read-tree removal"))?;
+            plan.expected.push(Some(*stat));
+        }
+        crate::effects::index::check_checkout(ctx, &plan)?;
+        let blobs =
+            checkout_index::promised(ctx, objects, || Ok(plan.files.iter().map(|(_, item)| item.id).collect()))?;
+        let objects = blobs.as_ref().unwrap_or(objects);
+        let prepared = checkout_index::prepare_resolved(ctx, objects, &snapshot, None, &plan, true)?;
+        if prepared.has_filters() {
+            return Err(Error::unsupported("filtered multi-tree checkout"));
+        }
+        prepared.check_blobs(objects, &plan)?;
+        let cleanup = prepared.cleanup(&snapshot, &plan);
+        let clean = !updates.discard_tree;
+        let mut snapshot = snapshot;
+        let lock = LockedIndex::reserve(ctx, &snapshot)?;
+        if clean {
+            // Repair TREE from the complete result, including paths omitted from the worktree.
+            let projected = updates.project(ctx, &snapshot)?;
+            let splice = projected.splice(&[], &Default::default())?;
+            let cache = crate::switch::repair_cache(&Store(objects), &splice, None)?;
+            let mut bytes = Vec::new();
+            splice.write(Some(&cache), &mut bytes)?;
+            snapshot.index = fori_index::Image::open(bytes, snapshot.timestamp(), false)?;
+            updates = Updates::for_image(&snapshot);
+            updates.force_write = true;
+            updates.updated_workdir = true;
+            for (path, item) in &plan.files {
+                updates.push(
+                    path.as_bytes(),
+                    Action::Stage(0, item.id, item.mode, Default::default(), Default::default()),
+                );
+            }
+        }
+        let checked = lock.bind(snapshot)?.check(ctx, updates)?;
+        let mut written = Vec::new();
+        let edit = || {
+            for (name, _) in &plan.files {
+                if !observed.contains_key(name.as_bytes()) && work.stat(*name)?.is_some() {
+                    return Err(Error::invalid("read-tree destination changed during preflight"));
+                }
+            }
+            written = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+            Ok(plan.files.iter().zip(&written).map(|((p, _), &s)| (p.as_bytes().to_vec(), s)).collect())
+        };
+        if clean { checked.publish_sparse(ctx, None, edit) } else { checked.publish_paths(ctx, edit) }
+            .inspect_err(|_| cleanup(ctx, &work, &written))?;
+    } else if !opts.dry_run {
         let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         if exact {
             checked.prime(ctx, &right.cache)?;
