@@ -48,6 +48,40 @@ jobs:
           name: log-walk
           path: crates/fori/log-profile
           if-no-files-found: error
+  revision-count:
+    if: startsWith(github.ref_name, 'fori-ci/profile-notes-count-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3, 4, 5]
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - working-directory: crates/fori
+        run: python3 bench/revision_count.py --fori target/release/fori --replica ${{ matrix.repeat }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: revision-count-${{ matrix.repeat }}
+          path: crates/fori/samples.json
+          if-no-files-found: error
+  revision-count-summary:
+    needs: revision-count
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: revision-count-*
+          path: profiles
+      - run: python3 crates/fori/bench/revision_count.py --summary profiles >> "$GITHUB_STEP_SUMMARY"
   history-graph:
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-graph-')
     runs-on: ubuntu-24.04-arm

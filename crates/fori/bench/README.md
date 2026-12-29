@@ -68,14 +68,17 @@ or expanded schedules. Change is the new Git/fori ratio divided by the old;
 above one favors the new result. Resample jobs then pairs independently for
 each run, not by matching replica numbers across runners. Read both clients'
 absolute times too. A ratio change alone does not isolate a patch's effect.
-Service details follow each run in shard order (kernel then Go, replicas 1–5).
+Compare median CPU and peak RSS in the second table, especially on short
+walks where reduced CPU need not mean lower elapsed time. Service details
+follow each run in shard order (kernel then Go, replicas 1–5).
 
 For the corresponding ARM transfer profiles use
 `python3 hour_compare.py transfer BEFORE AFTER` with the manifests and all
 three `transfer-profile-*.zip` files per run. These are ratios of full-command
 medians (five independent starts per client, not paired samples). Compare
 fori's process-tree `pread64` totals separately from successful receiver
-pack/index reads and untimed closure visits. A dash means unavailable, not zero.
+pack/index reads, repeated bytes and untimed closure visits. Each field
+shows old → new. A dash means unavailable, not zero.
 
 For all seven groups and the shortfalls from run 52509511730, use
 `fori-ci/bench-hour-perf13-1` instead. Preview with
@@ -387,6 +390,31 @@ relocations or Apple chained fixups with unused dylibs stripped;
 `fori-ci/profile-start-size-*` tests `opt-level=s`. The flags apply only to
 the alternate build, not the baseline. Both GNU variants retain the static
 PIE baseline's linkage. Check for a RELR section in the GNU layout result.
+
+`fori-ci/profile-notes-count-*` compares unrestricted `rev-list --count HEAD`
+with four controls on Linux ARM. Five jobs each run 20 warm pairs per row
+with one process per arm, rotating the first operation across jobs. Each
+repository has 19,999 reachable commits: a chain with changing trees or
+6,666 consecutive diamonds sharing a root and using empty trees. Each
+fork has two children and one merge with tied timestamps. Compare controls
+within a fixture, not the two fixtures as a topology-only experiment.
+Run on packed objects first, then with a verified commit graph. The limit
+exceeds the reachable count by one, so the limited walk must finish with
+exactly the unrestricted result. First-parent selects the full chain but
+only 13,333 commits in the diamonds. `HEAD~12..HEAD` exercises exclusions;
+`rev-list HEAD` checks exact ID order and includes output cost. These
+commands test observable behavior; a ratio does not prove which internal
+path ran. Keep the ordinary hour benchmark as the short shallow control.
+
+`revision-count-1` through `revision-count-5` contain `samples.json` with
+argv, expected counts, native pairs, CPU, RSS and fault counters. Run
+`python3 bench/revision_count.py --summary profiles` after downloading
+all five artifacts of one run into separate directories under `profiles`.
+The summary rejects incomplete or duplicated replicas and resamples jobs
+then pairs as in `join.py`. These are diagnostics, not additional DESIGN
+rows. `python3 bench/revision_count.py --check --fori "$FORI"` checks
+25-commit fixtures without timings or network access.
+
 `fori-ci/profile-notes-log-*` profiles one 100,001-commit fast-import chain
 on Linux ARM with no graph, an ancestry graph and changed-path filters.
 The `log-walk` artifact pairs per-symbol CPU profiles with syscall counts,
@@ -394,7 +422,10 @@ bytes inflated in a separate counter build and Trace2 Bloom statistics.
 The root changes every commit: `dense` changes every time and `rare` every
 hundredth time. Comparisons are inferred from definite negatives, including
 the root versus the empty tree. Compare plain log to decoration, raw date
-and ID-only controls; do not treat these single profiles as paired timings.
+and ID-only controls. `count` and `limit` profile the same full walk with
+and without a nonbinding count limit. For graph-backed counts and ID-only
+log, a missing inflation log requires a positive `log -1` body control
+before it is recorded as zero. Do not treat these profiles as paired timings.
 Before graph creation, `display-*` records five separate warm starts, inflation
 and a CPU profile for `log -1001 -p`, `show`, `cat-file --batch` and its header-only
 control over objects from the same range. These are diagnostics, not a hash-only

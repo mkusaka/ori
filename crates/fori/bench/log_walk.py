@@ -62,6 +62,23 @@ def shallow(padding):
         raise RuntimeError('incomplete shallow history')
 
 
+def inflation(name, argv, binary, root, side):
+    def read(args):
+        return count.inflated([binary, *args], Path(os.devnull), lambda: None, root, side)
+
+    row = read(argv)
+    if 'bytes_inflated' in row:
+        return row
+    # Graph-only walks can avoid every inflation. Require a positive body
+    # control from the same binary before interpreting a missing counter.
+    if name.startswith(('graph-', 'bloom-')) and (
+            argv == ['log', '--format=%H'] or argv[:2] == ['rev-list', '--count']):
+        observed = read(['log', '-1']).get('bytes_inflated')
+        if observed:
+            return dict(bytes_inflated=0, control_bytes_inflated=observed)
+    raise RuntimeError(f'missing inflate counter: {name}')
+
+
 def probe(prefix, cmd, inflate, root, length, path, side):
     trace = root / "trace"
     events = root / "events"
@@ -83,13 +100,7 @@ def probe(prefix, cmd, inflate, root, length, path, side):
     row["bloom"] = bloom
     # One first-parent comparison per commit (root vs empty), except definite negatives.
     row["comparisons_per_commit"] = (length - bloom.get("definitely_not", 0)) / length if path else 0
-    row.update(count.inflated([inflate, *cmd[1:]], Path(os.devnull), lambda: None, root, side))
-    if "bytes_inflated" not in row:
-        # An ID-only walk can be answered entirely by the commit graph.
-        control = count.inflated([inflate, "log", "-1"], Path(os.devnull), lambda: None, root, side)
-        if cmd[1:] != ["log", "--format=%H"] or not control.get("bytes_inflated"):
-            raise RuntimeError(f"missing inflate counter: {prefix.name}")
-        row.update(bytes_inflated=0, control_bytes_inflated=control["bytes_inflated"])
+    row.update(inflation(prefix.name, cmd[1:], inflate, root, side))
     prefix.with_suffix(".json").write_text(json.dumps(row, indent=2))
     print(prefix.name, row, flush=True)
     if not prefix.name.startswith('shallow-'):
@@ -165,11 +176,13 @@ def main():
             if graph != "none":
                 bench.git("commit-graph", "write", "--reachable",
                           "--changed-paths" if graph == "bloom" else "--no-changed-paths")
-            for label, flags in [("log", []), ("dense", ["--", "dense"]), ("rare", ["--", "rare"]),
-                                 ("decorate", ["--decorate"]), ("date", ["--date=raw"]),
-                                 ("ids", ["--format=%H"])]:
+            for label, argv in [('log', ['log']), ('dense', ['log', '--', 'dense']),
+                                ('rare', ['log', '--', 'rare']), ('decorate', ['log', '--decorate']),
+                                ('date', ['log', '--date=raw']), ('ids', ['log', '--format=%H']),
+                                ('count', ['rev-list', '--count', 'HEAD']),
+                                ('limit', ['rev-list', '--count', f'--max-count={length + 1}', 'HEAD'])]:
                 for side, exe in [("git", bench.A), ("fori", binary)]:
-                    cmd = [exe, "log", *flags]
+                    cmd = [exe, *argv]
                     data = sp.check_output(cmd)
                     if side == "git":
                         expected = data

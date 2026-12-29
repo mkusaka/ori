@@ -147,14 +147,18 @@ class Measurement(unittest.TestCase):
             }))
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 hour_compare.compare_transfer(old, new)
-            self.assertIn('|go/fetch-ssh-little|1.0000|0.5000|1.000 → 1.000|1.000 → 2.000|7 → 6|0 + 5|2/100|1/10|—/—|',
+            self.assertIn('|go/fetch-ssh-little|1.0000|0.5000|1.000 → 1.000|1.000 → 2.000|7 → 6|— → 0 + 5|— → 2/100|— → 1/10|— → —/—|',
                           out.getvalue())
             reads = new[name]['fori'][1]['receiver_pread']
+            old[name]['fori'][1].update(receiver_pread=copy.deepcopy(reads), closure_objects=[])
             reads['.pack']['repeated_bytes'] = 30
             reads['.idx']['repeated_bytes'] = 0
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 hour_compare.compare_transfer(old, new)
-            self.assertIn('|2/100|1/10|30/0|', out.getvalue())
+            self.assertIn('|no event → 0 + 5|2/100 → 2/100|1/10 → 1/10|—/— → 30/0|', out.getvalue())
+            reads['.pack']['repeated_bytes'] = 101
+            with self.assertRaisesRegex(ValueError, 'repeated bytes'), contextlib.redirect_stdout(io.StringIO()):
+                hour_compare.compare_transfer(old, new)
             data['go'].pop()
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
@@ -163,13 +167,15 @@ class Measurement(unittest.TestCase):
         import hour_compare
 
         def jobs(wall):
-            pair = dict(a=dict(wall_ns=1_000_000), b=dict(wall_ns=wall))
+            pair = dict(a=dict(wall_ns=1_000_000, cpu_s=.001, rss_bytes=1 << 20),
+                        b=dict(wall_ns=wall, cpu_s=wall / 1e9, rss_bytes=2 << 20))
             return [{'example': dict(pairs=[pair] * 20)} for _ in range(5)]
 
         with contextlib.redirect_stdout(io.StringIO()) as out:
             hour_compare.compare(jobs(1_000_000), jobs(2_000_000))
         self.assertIn('|example|1.0000|0.5000|0.500–0.500|0.5000|0.500–0.500|', out.getvalue())
         self.assertIn('|1.000 → 1.000|1.000 → 2.000|0.95 and 1.2|', out.getvalue())
+        self.assertIn('|example|1.000 → 1.000|1.000 → 2.000|1.000 → 1.000|2.000 → 2.000|', out.getvalue())
 
     def test_floor_order(self):
         import floor
@@ -210,6 +216,74 @@ class Measurement(unittest.TestCase):
         for bad in (arm([]), arm([1]), arm([5, 0, 1]), arm([1, float('nan'), 1])):
             with self.assertRaises(ValueError):
                 floor.comparison(dict(arms, variant=bad))
+
+    def test_revision_counts(self):
+        import revision_count as rc
+
+        self.assertEqual(rc.LENGTH % 3, 1)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            rc.diamond(25)
+            self.assertEqual(bench.git('rev-list', '--count', '--merges', 'HEAD'), b'8\n')
+            for _, argv, n in rc.operations('diamonds', 25):
+                out = bench.git(*argv)
+                self.assertEqual(len(out.splitlines()) if '--count' not in argv else int(out), n)
+
+    def test_revision_collector(self):
+        import revision_count as rc
+        from types import SimpleNamespace
+
+        git = Path(os.getenv('FORI_GIT', 'git'))
+        args = SimpleNamespace(check=False, fori=git, replica=2)
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', git, create=True), patch.object(rc, 'LENGTH', 25), \
+                patch.object(bench, 'launcher', return_value=None), \
+                patch.object(bench, 'measure', return_value=dict(wall_ns=1)) as measure:
+            root = Path.cwd()
+            bench.environment(root)
+            rows = list(rc.collect(args, root))
+            self.assertEqual(len(rows), 20)
+            self.assertEqual(rows[0]['name'], 'linear-pack/limit/plain')
+            self.assertTrue(all(r['ratio'] == 1 and len(r['pairs']) == 20 for r in rows))
+            self.assertEqual(measure.call_count, 800)
+
+    def test_revision_summary(self):
+        import revision_count as rc
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for replica in range(1, 6):
+                folder = root / str(replica)
+                folder.mkdir()
+                pair = {s: dict(wall_ns=v, cpu_s=.001, rss_bytes=1024) for s, v in zip('ab', (200, 100))}
+                rows = [dict(name=f'{shape}-{graph}/{label}/plain', argv=argv, commits=n, cold=False,
+                             state='ok', replica=replica, starts=1, pairs=[pair] * 20)
+                        for shape in ('linear', 'diamonds') for graph in ('pack', 'graph')
+                        for label, argv, n in rc.operations(shape, rc.LENGTH)]
+                path = folder / 'samples.json'
+                path.write_text(json.dumps(rows))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                rc.summary(root)
+            self.assertEqual(out.getvalue().count('|2.000|2.000–2.000|'), 20)
+            for bad in (rows[1:], [dict(r, replica=1) for r in rows],
+                        [dict(rows[0], pairs=rows[0]['pairs'][:-1]), *rows[1:]],
+                        [dict(rows[0], argv=rows[1]['argv']), *rows[1:]]):
+                path.write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    rc.summary(root)
+
+    def test_revision_inflation_control(self):
+        import log_walk
+
+        for args in (['rev-list', '--count', 'HEAD'], ['rev-list', '--count', '--max-count=100002', 'HEAD']):
+            with patch.object(count, 'inflated', side_effect=[{}, {'bytes_inflated': 72}]):
+                self.assertEqual(log_walk.inflation('graph-count-git', args, 'git', Path('.'), 'git'),
+                                 dict(bytes_inflated=0, control_bytes_inflated=72))
+        for label, control in [('none-count-git', {'bytes_inflated': 72}), ('graph-count-git', {})]:
+            with patch.object(count, 'inflated', side_effect=[{}, control]), self.assertRaises(RuntimeError):
+                log_walk.inflation(label, ['rev-list', '--count', 'HEAD'], 'git', Path('.'), 'git')
 
     def test_history_floor_commands(self):
         import startup
