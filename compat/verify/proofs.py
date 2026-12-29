@@ -74,6 +74,12 @@ RETIREMENT = "crates/fori/commands/src/repack/retirement.rs"
 OWNERSHIP = "crates/fori/commands/src/effects/registration/ownership.rs"
 LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
 TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
+INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
+INDEX_RETIRE = """    match old_base {
+        Some(old) if result.is_ok() => retire(old),
+        _ => (),
+    }
+"""
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -243,6 +249,30 @@ PROOFS = [
         ("finish", TABLE_PUBLICATION, "Ok(()) => commit()", "Ok(()) => Ok(())", "postcondition not satisfied"),
         ("finish", TABLE_PUBLICATION, "Ok(()) => commit()", "Ok(()) => { let _ = commit(); Ok(()) }",
          "postcondition not satisfied"),
+    ]),
+    ("F07", "verus", "compat/verify/fori_index.rs", set(), [
+        ("finish", INDEX_PUBLICATION, "    edited?;", "    let _ = edited;",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "    edited?;", "    if edited.is_err() { return Ok(()); }",
+         "postcondition not satisfied"),
+        ("finish", INDEX_PUBLICATION, "let result = commit();", "let result = Ok::<(), E>(());",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "if result.is_ok() => retire(old)", "if result.is_ok() || optional => retire(old)",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "if result.is_ok() => retire(old)", "if result.is_err() => retire(old)",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "=> retire(old)", "=> ()",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, INDEX_RETIRE + "    notify()?;",
+         "    let notice = notify();\n" + INDEX_RETIRE + "    notice?;",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "    let result = commit();\n" + INDEX_RETIRE + "    notify()?;",
+         "    let notice = notify();\n    let result = commit();\n" + INDEX_RETIRE + "    notice?;",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("finish", INDEX_PUBLICATION, "    notify()?;", "    let _ = notify();", "postcondition not satisfied"),
+        ("finish", INDEX_PUBLICATION, "    notify()?;", "    if result.is_ok() { notify()?; }", "postcondition not satisfied"),
+        ("finish", INDEX_PUBLICATION, "if optional { Ok(()) } else { result }", "Ok(())", "postcondition not satisfied"),
+        ("finish", INDEX_PUBLICATION, "if optional { Ok(()) } else { result }", "result", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

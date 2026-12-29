@@ -1,3 +1,4 @@
+mod publication;
 mod split;
 use crate::{Context, stage::Snapshot};
 use fori_core::{Error, HashKind, Id, Lock, Result};
@@ -751,15 +752,14 @@ impl<H: HashKind> CheckedIndex<H> {
         let retired = split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, Some(encoded))?;
         let held = self.lock.close()?;
         std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
-        edit()?;
-        let result = held.commit();
-        if result.is_ok()
-            && let Some(old) = retired
-        {
-            old.after_commit();
-        }
-        ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
-        if optional { Ok(()) } else { result }
+        publication::finish(
+            edit(),
+            || held.commit(),
+            retired,
+            split::Retired::after_commit,
+            || ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree),
+            optional,
+        )
     }
 
     pub(crate) fn close(mut self, ctx: &Context<'_>) -> Result<Held> {
@@ -782,10 +782,7 @@ impl Held {
         self.0.editable_path()
     }
     pub(super) fn publish(self) -> Result<()> {
-        self.0.commit()?;
-        if let Some(old) = self.1 {
-            old.after_commit();
-        }
-        Ok(())
+        // The hook already ran when this index was closed.
+        publication::finish(Ok(()), || self.0.commit(), self.1, split::Retired::after_commit, || Ok(()), false)
     }
 }

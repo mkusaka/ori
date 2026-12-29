@@ -23,6 +23,7 @@ on:
       - 'crates/fori/commands/src/effects/registration/ownership.rs'
       - 'crates/fori/core/src/files/ownership.rs'
       - 'crates/fori/refs/src/table/write/publication.rs'
+      - 'crates/fori/commands/src/effects/index/publication.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
