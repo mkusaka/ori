@@ -48,13 +48,6 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
     Ok(())
 }
 
-pub(super) fn check_editor(ctx: &Context<'_>) -> Result<()> {
-    if editor::comment(ctx)? != b"#" {
-        return Err(Error::unsupported("rebase commit editor comment prefix"));
-    }
-    check_todo(ctx)
-}
-
 pub(super) fn check_todo(ctx: &Context<'_>) -> Result<()> {
     let config = &ctx.repo.config;
     editor::comment(ctx)?;
@@ -141,6 +134,8 @@ enum Purpose {
     Continue,
     ContinueEdit,
     ContinueFold,
+    CleanFold,
+    EditFold,
     Reword,
     Fixup,
     Squash,
@@ -242,6 +237,19 @@ impl<H: HashKind> Resolution<H> {
             (Some(ready.tip), Purpose::Continue)
         };
         let mut template = required("message")?;
+        let mut purpose = purpose;
+        if purpose == Purpose::ContinueFold && commit.tree == ready.tree {
+            // Dropping the failed command leaves HEAD's intermediate message.
+            template = commit.message().to_vec();
+            let current = required("current-fixups")?;
+            let mut previous = current.rsplit(|&b| b == b'\n');
+            previous.next();
+            if !previous.any(|row| row.starts_with(b"squash ") || row.starts_with(b"fixup -c ")) {
+                purpose = Purpose::CleanFold;
+            } else {
+                purpose = Purpose::EditFold;
+            }
+        }
         if amend.is_some() {
             let raw = std::mem::take(&mut template);
             editor::strip(&raw, None, &mut template);
@@ -306,8 +314,9 @@ impl<H: HashKind> Resolution<H> {
         let Position { branch, onto, .. } = position;
         let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
-        check_editor(ctx)?;
-        if config.boolean("commit.status", true)? {
+        check_todo(ctx)?;
+        if purpose != Purpose::CleanFold && config.boolean("commit.status", true)? {
+            let start = template.len();
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
@@ -334,7 +343,7 @@ impl<H: HashKind> Resolution<H> {
             if branch == b"detached HEAD" {
                 template.extend_from_slice(b"# You are currently rebasing.\n#\n");
             } else {
-                if matches!(purpose, Purpose::Reword | Purpose::ContinueEdit) {
+                if matches!(purpose, Purpose::Reword | Purpose::ContinueEdit | Purpose::EditFold) {
                     template.extend_from_slice(b"# You are currently editing a commit while rebasing branch '");
                 } else {
                     template.extend_from_slice(b"# You are currently rebasing branch '");
@@ -345,6 +354,7 @@ impl<H: HashKind> Resolution<H> {
                 template.extend_from_slice(b"'.\n#\n");
             }
             resolution::changes(ctx, machine.objects, parent, &mut template)?;
+            message::comment_instructions(&mut template, start, editor::comment(ctx)?);
         }
         Ok(Self { tree, author, template, purpose, parent, second })
     }
@@ -367,12 +377,19 @@ impl<H: HashKind> Resolution<H> {
         }
         ctx.author_env = Some(commit::author_environment(&self.author)?);
         let draft = crate::effects::message::Message::replay(ctx, &self.template)?;
-        if draft.prepare(ctx)? == Outcome::Veto {
+        if ctx.commit_hook(
+            Hook::PrepareMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?),
+            self.purpose != Purpose::CleanFold,
+        )? == Outcome::Veto
+        {
             return Ok(None);
         }
-        let edited = draft.edit(ctx, &draft.read()?)?;
+        let mut edited = draft.read()?;
+        if self.purpose != Purpose::CleanFold {
+            edited = draft.edit(ctx, &edited)?;
+        }
         let mut text = Vec::new();
-        editor::strip(&edited, Some(b"#"), &mut text);
+        editor::strip(&edited, Some(editor::comment(ctx)?), &mut text);
         if text.is_empty() {
             return Ok(None);
         }
@@ -383,7 +400,11 @@ impl<H: HashKind> Resolution<H> {
         };
         let id = super::write_commit(ctx, machine, self.tree, parents, &self.author, &text)?;
         let verb: &[u8] = match self.purpose {
-            Purpose::Continue | Purpose::ContinueEdit | Purpose::ContinueFold => b" (continue): ",
+            Purpose::Continue
+            | Purpose::ContinueEdit
+            | Purpose::ContinueFold
+            | Purpose::CleanFold
+            | Purpose::EditFold => b" (continue): ",
             Purpose::Reword if self.second.is_some() => b" (merge): ",
             Purpose::Reword => b" (reword): ",
             Purpose::Squash => b" (squash): ",
@@ -392,7 +413,7 @@ impl<H: HashKind> Resolution<H> {
         let log = [super::reflog_action().as_ref(), verb, title].concat();
         update(ctx, machine.refs, b"HEAD", Expected::Id(before.tip), Change::Set(id), &log)?;
         state::finish_resolution(ctx, machine.refs)?;
-        if self.purpose == Purpose::ContinueFold {
+        if matches!(self.purpose, Purpose::ContinueFold | Purpose::CleanFold | Purpose::EditFold) {
             state::discard(ctx, "SQUASH_MSG")?;
         }
         if machine.rerere {
@@ -400,6 +421,9 @@ impl<H: HashKind> Resolution<H> {
         }
         ctx.hook(Hook::PostCommit)?;
         ctx.author_env = None;
+        if self.purpose == Purpose::CleanFold {
+            return Ok(Some(id));
+        }
         let author = if self.purpose == Purpose::Continue { super::identity(&self.author)?.0 } else { &self.author };
         let mut subject = Vec::new();
         crate::pretty::commit_subject(&text, &mut subject);

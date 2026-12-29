@@ -448,9 +448,9 @@ fn record<H: HashKind>(
             Err(e) => return Err(Error::io("stat", path, e)),
         }
     };
-    if merge_message {
-        let message = crate::effects::message::Message::merge_text(ctx)?;
-        reused.get_or_insert_with(Vec::new).extend_from_slice(&message);
+    // squash_message already appended MERGE_MSG before cleaning the combined draft.
+    if merge_message && !squash {
+        reused = Some(crate::effects::message::Message::merge_text(ctx)?);
     }
     if reused.is_some()
         && let Some(editor) = &mut editor
@@ -541,7 +541,7 @@ fn record<H: HashKind>(
     }
     // Prepare optional status text before reserving either index: unsupported
     // display modes must not be discovered after a hook or object write.
-    let draft = if let Some(editor) = &editor
+    let mut draft = if let Some(editor) = &editor
         && opts.paths.is_empty()
         && !opts.interactive
         && !opts.patch
@@ -574,6 +574,18 @@ fn record<H: HashKind>(
         let Some(selected) = partial(ctx, &objects, opts, head.id)? else { return Ok(ExitStatus::Failure) };
         selected
     };
+    // The preflight projection cannot see how -a resolves unmerged entries.
+    // Render the checked candidate, without publishing it before the editor.
+    if opts.all
+        && replay.is_some()
+        && !draft.is_empty()
+        && let (Some(editor), Some(lock)) = (&editor, &candidate.lock)
+    {
+        let original = std::mem::replace(&mut ctx.repo.layout.index_file, lock.path().to_owned());
+        let staged = editor.status(ctx, opts, old_tree, &author, &committer);
+        ctx.repo.layout.index_file = original;
+        draft = staged?;
+    }
     ctx.author_env = Some(author_env);
     let layout = &ctx.repo.layout;
     let index = temporary

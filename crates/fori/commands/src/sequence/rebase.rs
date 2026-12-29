@@ -40,6 +40,7 @@ struct Request<'a> {
     merges: bool,
     autosquash: bool,
     exec: Vec<&'a [u8]>,
+    reschedule: bool,
     upstream: &'a [u8],
     other: Option<&'a [u8]>,
     onto: &'a [u8],
@@ -96,9 +97,31 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     let mut no_verify = false;
     let mut interactive = false;
     let mut exec = Vec::new();
+    let mut reschedule = None;
+    let mut trailers = Vec::new();
     while let Some(arg) = args.next() {
         match arg {
             b"--onto" => onto = Some(args.next().ok_or_else(|| Error::invalid("missing --onto argument"))?),
+            b"--reschedule-failed-exec" => reschedule = Some(true),
+            b"--no-reschedule-failed-exec" => reschedule = Some(false),
+            b"--no-trailer" => trailers.clear(),
+            _ if arg == b"--trailer" || arg.starts_with(b"--trailer=") => {
+                let value = arg
+                    .strip_prefix(b"--trailer=")
+                    .or_else(|| args.next())
+                    .ok_or_else(|| Error::invalid("missing --trailer argument"))?;
+                if value.is_empty() {
+                    return Err(Error::invalid("empty --trailer argument"));
+                }
+                let separators = ctx.repo.config.get("trailer.separators").unwrap_or(b":");
+                if value.first().is_some_and(|c| *c == b'=' || separators.contains(c)) {
+                    return Err(Error::invalid("invalid trailer: missing key before separator"));
+                }
+                if value.contains(&b'\n') {
+                    return Err(Error::unsupported("multiline rebase trailer"));
+                }
+                trailers.push(value.to_vec());
+            }
             b"--signoff" => signoff = true,
             b"--no-signoff" => signoff = false,
             b"--ignore-whitespace" => strategy.push(b"ignore-space-change")?,
@@ -207,6 +230,15 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             _ => upstream = Some(arg),
         }
     }
+    if !trailers.is_empty() {
+        if apply {
+            return Err(Error::invalid("--trailer requires the merge backend"));
+        }
+        crate::mail::check_commit_trailers(&ctx.repo.config)?;
+    }
+    if apply && reschedule == Some(true) {
+        return Err(Error::invalid("--reschedule-failed-exec requires the merge backend"));
+    }
     if root && stat {
         return Err(Error::unsupported("root rebase diffstat"));
     }
@@ -286,13 +318,14 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
         onto: onto.unwrap_or(upstream),
         action: b"rebase",
         signoff,
-        trailers: Vec::new(),
+        reschedule: reschedule.unwrap_or(ctx.repo.config.boolean("rebase.reschedulefailedexec", false)?),
         author_date,
         quiet,
         stat,
         verbose: verbose.then(|| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()])).transpose()?,
         reapply,
-        force: force || signoff || author_date,
+        force: force || signoff || author_date || !trailers.is_empty(),
+        trailers,
     }))
 }
 
@@ -315,7 +348,7 @@ enum Outcome<H: HashKind> {
     Commit(Id<H>, Vec<u8>),
     Drop,
     Empty(Pause),
-    Conflict(Pause),
+    Conflict(Pause, Option<Box<fold::Messages>>),
 }
 struct Pick<H: HashKind> {
     source: Id<H>,
@@ -371,7 +404,7 @@ fn prepare<H: HashKind>(
 ) -> Result<Chain<H>> {
     let (ids, journal) = program;
     if ids.iter().any(|s| s.mode.edits_fold() || s.mode == fold::Mode::Reword) || journal.edits_merge() {
-        continue_pick::check_editor(ctx)?;
+        continue_pick::check_todo(ctx)?;
     }
     let mut slots = Vec::new();
     let links = topology::links(journal, machine.refs, machine.objects, &mut slots)?;
@@ -450,6 +483,12 @@ fn prepare<H: HashKind>(
             );
             merge::preflight::target(ctx, machine.objects, tree, step.merged.root, Some(&pending))?;
             tree = step.merged.root;
+            if !request.force && !journal.edits_merge() && tree == original.tree && original.parents().eq([tip, parent])
+            {
+                tip = source;
+                picks.push(Pick { source, mode, plan: step, commit: Outcome::FastForward });
+                continue;
+            }
             let body = record::encode(tree, &[tip, parent], author, committer()?, &step.text);
             tip = hash_object(ObjectKind::Commit, &body)?;
             picks.push(Pick { source, mode, plan: step, commit: Outcome::Commit(tip, body) });
@@ -458,18 +497,15 @@ fn prepare<H: HashKind>(
         let hex = source.hex();
         let short = revision::abbreviated(machine.objects, source, &hex, machine.minimum)?;
         let mut step = plan::for_commit(ctx, machine, tree, (source, &original, short), &mut pending, &mut integrate)?;
-        if !folding && !request.trailers.is_empty() {
+        if (!folding || matches!(mode, fold::Mode::Replace | fold::Mode::EditFixup)) && !request.trailers.is_empty() {
             crate::mail::commit_trailers(&ctx.repo.config, &request.trailers, &mut step.text)?;
         }
         if !step.merged.plan.clean() {
             let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
-            if folding
-                && (!matches!(mode, fold::Mode::Fixup | fold::Mode::Squash)
-                    || !picks.last().map_or(journal.completed != 0, |p| p.mode == fold::Mode::Pick))
-            {
-                return Err(Error::unsupported("conflict within a fixup chain"));
+            if folding && picks.is_empty() && journal.completed == 0 {
+                return Err(Error::invalid("cannot fixup without a previous commit"));
             }
-            picks.push(Pick { source, mode, plan: step, commit: Outcome::Conflict(pause) });
+            picks.push(Pick { source, mode, plan: step, commit: Outcome::Conflict(pause, None) });
             break;
         }
         // The synthetic empty commit is a checkout target, never an
@@ -515,7 +551,7 @@ fn prepare<H: HashKind>(
         dynamic |= mode == fold::Mode::Reword || mode.edits_fold();
         picks.push(Pick { source, mode, plan: step, commit });
     }
-    fold::combine(machine.objects, &mut picks)?;
+    fold::combine(machine.objects, &mut picks, crate::config::editor::comment(ctx)?)?;
     Ok(Chain { pending, picks, start, end: Ready { tip, tree } })
 }
 
@@ -1474,6 +1510,9 @@ impl<H: HashKind> Chain<H> {
                     }
                     let command = fields.next().map(<[u8]>::trim_ascii_start);
                     let next = match edit::observe(ctx, machine, head, command, request.quiet)? {
+                        std::ops::ControlFlow::Break(ExitStatus::Failure) if request.reschedule => {
+                            return journal.retry(ctx, pos);
+                        }
                         std::ops::ControlFlow::Break(status) => return Ok(status),
                         std::ops::ControlFlow::Continue(id) => id,
                     };
@@ -1510,8 +1549,10 @@ impl<H: HashKind> Chain<H> {
                         }
                         if pick.mode == fold::Mode::Merge {
                             // Git leaves the planned second parent and mode, but no message, on retry.
-                            let Outcome::Commit(_, body) = &pick.commit else {
-                                return Err(Error::corrupt("missing planned merge commit"));
+                            let body = match &pick.commit {
+                                Outcome::Commit(_, body) => body,
+                                Outcome::FastForward => &raw,
+                                _ => return Err(Error::corrupt("missing planned merge commit")),
                             };
                             let parent = Commit::<H>::parse(body)?
                                 .parents()
@@ -1614,7 +1655,7 @@ impl<H: HashKind> Chain<H> {
                 position.empty(machine, pick.source, message::subject(&pick.plan.text))?;
                 return Ok(ExitStatus::Failure);
             }
-            if let Outcome::Conflict(pause) = pick.commit {
+            if let Outcome::Conflict(pause, messages) = pick.commit {
                 if !rewritten.is_empty() {
                     state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
                 }
@@ -1629,9 +1670,15 @@ impl<H: HashKind> Chain<H> {
                     return Ok(ExitStatus::Failure);
                 }
                 ctx.out.write_all(&step.output).map_err(crate::output_error)?;
-                let combined = if matches!(pick.mode, fold::Mode::Fixup | fold::Mode::Squash) {
+                let combined = if matches!(
+                    pick.mode,
+                    fold::Mode::Fixup | fold::Mode::Squash | fold::Mode::Replace | fold::Mode::EditFixup
+                ) {
                     state::state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
-                    Some(fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?)
+                    Some(match messages {
+                        Some(messages) => messages.stop(ctx, &folding, !next_folds)?,
+                        None => fold::stop(ctx, objects, head, pick.source, pick.mode, &folding, !next_folds)?,
+                    })
                 } else {
                     None
                 };

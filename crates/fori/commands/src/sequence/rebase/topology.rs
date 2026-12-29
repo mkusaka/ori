@@ -135,7 +135,7 @@ pub(super) fn links<'a, H: HashKind>(
                 }
                 Some(Join::Slots { base: a, other })
             }
-            b"pick" | b"p" => None,
+            b"pick" | b"p" | b"edit" | b"e" => None,
             b"noop" | b"drop" | b"d" | b"update-ref" | b"u" => continue,
             _ => return Err(Error::unsupported("observed rebase graph")),
         };
@@ -144,6 +144,9 @@ pub(super) fn links<'a, H: HashKind>(
             slots.push(None);
         }
         point = links.len();
+        if i >= journal.completed && matches!(op, b"edit" | b"e") {
+            break;
+        }
     }
     if point != links.len() {
         return Err(Error::unsupported("final rebase reset"));
@@ -267,6 +270,10 @@ pub(super) fn generate<H: HashKind>(
         if main.len().saturating_add(other.len()).saturating_sub(shared).saturating_add(tail.len()) != ids.len() {
             return Err(Error::unsupported("complex rebase graph"));
         }
+        let title = message::subject(tip.message());
+        let label = title.strip_prefix(b"Merge branch '").and_then(|s| s.strip_suffix(b"'")).unwrap_or(b"side");
+        name(label)?;
+        body = [b"label onto\n\n# Branch ".as_slice(), label, b"\nreset onto\n"].concat();
         let (common, left) = main.split_at_checked(shared).ok_or_else(|| Error::corrupt("invalid merge fork"))?;
         picks(&mut body, common)?;
         let base = if common.is_empty() {
@@ -276,12 +283,9 @@ pub(super) fn generate<H: HashKind>(
             b"branch-point"
         };
         picks(&mut body, other.get(shared..).ok_or_else(|| Error::corrupt("invalid merge side"))?)?;
-        let title = message::subject(tip.message());
-        let label = title.strip_prefix(b"Merge branch '").and_then(|s| s.strip_suffix(b"'")).unwrap_or(b"side");
-        name(label)?;
         body.extend_from_slice(b"label ");
         body.extend_from_slice(label);
-        body.extend_from_slice(b"\nreset ");
+        body.extend_from_slice(b"\n\nreset ");
         body.extend_from_slice(base);
         body.push(b'\n');
         picks(&mut body, left)?;

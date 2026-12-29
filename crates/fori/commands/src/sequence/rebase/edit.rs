@@ -109,9 +109,7 @@ fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head:
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let tree = revision::tree(machine.objects, head, &mut Vec::new())?;
     let staged = !fori_diff::merge::staged_paths(&crate::stage::Store(machine.objects), tree, &image.index)?.is_empty();
-    let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
-    let mut dirty = false;
-    crate::status::refresh_after(ctx, &image, machine.objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+    let dirty = unstaged(ctx, machine.objects, &image)?;
     if dirty {
         eprintln!("error: cannot rebase: You have unstaged changes.");
     }
@@ -121,9 +119,29 @@ fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head:
     Ok(staged || dirty)
 }
 
+pub(super) fn unstaged<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    image: &crate::stage::Snapshot<H>,
+) -> Result<bool> {
+    let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
+    let mut dirty = false;
+    crate::status::refresh_after(ctx, image, objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+    Ok(dirty)
+}
+
 pub(super) fn word(line: &[u8]) -> (&[u8], &[u8]) {
     let mut fields = line.trim_ascii_start().splitn(2, u8::is_ascii_whitespace);
     (fields.next().unwrap_or_default(), fields.next().unwrap_or_default().trim_ascii_start())
+}
+
+pub(super) fn modifier<'a>(action: &[u8], arg: &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if action == b"fixup" && matches!(arg, [b'-', b'c' | b'C', ..]) {
+        let (flag, rest) = arg.split_at_checked(2)?;
+        return Some((flag, rest.trim_ascii_start()));
+    }
+    let (flag, rest) = word(arg);
+    (action == b"merge" && matches!(flag, b"-c" | b"-C")).then_some((flag, rest))
 }
 
 pub(super) fn command(op: &[u8]) -> Option<&'static [u8]> {
@@ -154,21 +172,24 @@ pub(super) fn render<H: HashKind>(
     short: Option<usize>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    for line in raw.split(|b| *b == b'\n') {
-        let (op, mut arg) = word(line);
+    for line in raw.split_inclusive(|b| *b == b'\n') {
+        if line == b"\n" || (short.is_some() && line.starts_with(b"# Branch ")) {
+            out.extend_from_slice(line);
+            continue;
+        }
+        let (op, mut arg) = word(line.strip_suffix(b"\n").unwrap_or(line));
         let action = command(op).ok_or_else(|| Error::invalid("invalid rebase command"))?;
         if action.is_empty() {
             continue;
         }
         out.extend_from_slice(action);
-        let (flag, rest) = word(arg);
-        let modifier = matches!(action, b"fixup" | b"merge") && matches!(flag, b"-c" | b"-C");
-        if modifier {
+        let modifier = modifier(action, arg);
+        if let Some((flag, rest)) = modifier {
             out.push(b' ');
             out.extend_from_slice(flag);
             arg = rest;
         }
-        if modifier || matches!(action, b"pick" | b"edit" | b"reword" | b"fixup" | b"squash" | b"drop") {
+        if modifier.is_some() || matches!(action, b"pick" | b"edit" | b"reword" | b"fixup" | b"squash" | b"drop") {
             let (name, text) = word(arg);
             if name.is_empty() {
                 return Err(Error::invalid("missing todo commit"));
@@ -188,6 +209,9 @@ pub(super) fn render<H: HashKind>(
             out.extend_from_slice(arg);
         }
         out.push(b'\n');
+    }
+    while out.ends_with(b"\n\n") || out == b"\n" {
+        out.pop();
     }
     Ok(out)
 }

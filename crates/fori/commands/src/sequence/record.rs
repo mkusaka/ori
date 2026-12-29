@@ -95,7 +95,9 @@ pub(super) fn commit<H: HashKind>(
     };
     let edited = machine.opts.edit == Some(true);
     if edited {
+        let start = text.len();
         template(ctx, machine, ready.tip, source_id, &author, &mut text)?;
+        message::comment_instructions(&mut text, start, editor::comment(ctx)?);
     }
     let Some(mut text) = prepare(ctx, text, edited)? else { return Ok(Progress::Stopped) };
     if !edited

@@ -66,6 +66,7 @@ struct Options {
     mail: bool,
     no_commit: bool,
     origin: bool,
+    reference: bool,
     mainline: Option<usize>,
     edit: Option<bool>,
     allow_empty: bool,
@@ -132,12 +133,11 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         return Err(Error::unsupported("replay in progress"));
     }
     let config = &ctx.repo.config;
-    if config.get("i18n.commitencoding").is_some()
-        || (action == Action::Revert && config.boolean("revert.reference", false)?)
-    {
+    if config.get("i18n.commitencoding").is_some() {
         return Err(Error::unsupported("replay configuration"));
     }
     let mut opts = Options {
+        reference: action == Action::Revert && config.boolean("revert.reference", false)?,
         scissors: config.get("commit.cleanup") == Some(b"scissors"),
         signing: config.boolean("commit.gpgsign", false)?.then(Vec::new),
         ..Default::default()
@@ -153,6 +153,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             }
             b"-n" | b"--no-commit" => opts.no_commit = true,
             b"-x" if action == Action::Pick => opts.origin = true,
+            b"--reference" | b"--no-reference" if action == Action::Revert => opts.reference = arg == b"--reference",
             b"-s" | b"--signoff" => opts.signoff = true,
             b"--no-signoff" => opts.signoff = false,
             b"--no-gpg-sign" => opts.signing = None,
@@ -208,7 +209,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         return Err(Error::unsupported("replay scissors with editor or custom comment"));
     }
     if opts.edit == Some(true) && !opts.no_commit {
-        if config.get("commit.cleanup").is_some() || crate::config::editor::comment(ctx)? != b"#" {
+        if config.get("commit.cleanup").is_some() || (!opts.reference && crate::config::editor::comment(ctx)? != b"#") {
             return Err(Error::unsupported("replay editor configuration"));
         }
         config.boolean("commit.status", true)?;

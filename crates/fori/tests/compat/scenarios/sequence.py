@@ -1461,6 +1461,13 @@ def rebase_graph(r, edit=False, tail=False):
         r.write('more', b'after merge\n')
         r.setup('commit', '-qam', 'after merge')
     merge = 'HEAD~' if tail else 'HEAD'
+    if edit == 'pause':
+        r.env['GIT_SEQUENCE_EDITOR'] = ('grep -v "^#" "$1" | sed "4s/^pick /edit /" >new && mv new "$1"; :')
+        yield step('rebase', '-i', '--rebase-merges', 'HEAD~2')
+        assert (r.root / '.git/rebase-merge/amend').is_file()
+        yield step('rebase', '--continue')
+        assert not (r.root / '.git/rebase-merge').exists()
+        return
     if edit:
         r.env['GIT_SEQUENCE_EDITOR'] = 'sed "s/^merge -C /merge -c /" "$1" >new && mv new "$1"; :'
         r.env['GIT_EDITOR'] = 'cat "$1" >view; echo edited >"$1"; :'
@@ -1705,6 +1712,32 @@ def rebase_fold_conflict(pattern):
         assert r.setup('log', '-1', '--format=%B').count(b'ONCE') == (2 if pattern == 'fs' else 1)
         mappings = (r.root / 'rewrites').read_bytes().splitlines()
         assert len(mappings) == len(pattern) + 1 and {row.split()[1] for row in mappings} == {r.setup('rev-parse', 'HEAD').strip()}
+    return run
+
+
+def rebase_chain(commands, skips):
+    def run(r):
+        r.setup('commit', '-qm', 'base', '--allow-empty')
+        for i in range(4):
+            r.write('file', f'{i}\n'.encode())
+            r.setup('add', 'file')
+            r.setup('commit', '-qm', f'part {i}')
+            r.setup('tag', f'v{i}')
+        verbs = {'s': 'squash ', 'f': 'fixup ', 'c': 'fixup -c', 'C': 'fixup -C'}
+        todo = 'pick v0\n' + ''.join(verbs[x] + 'v' + i + '\n' for x, i in zip(commands[::2], commands[1::2]))
+        r.env['GIT_SEQUENCE_EDITOR'] = 'printf "' + todo + '" > "$1"; :'
+        r.env['GIT_EDITOR'] = 'echo edit >> calls; :'
+        yield step('rebase', '-i', 'HEAD~4')
+        for _ in range(skips):
+            assert (r.root / '.git/rebase-merge/message-squash').is_file()
+            assert not (r.root / 'calls').exists()
+            yield step('rebase', '--skip')
+        assert not (r.root / '.git/rebase-merge').exists()
+        if commands == 'f1s3':
+            assert not (r.root / 'calls').exists()
+            assert r.setup('log', '-1', '--format=%B').strip() == b'part 0'
+        else:
+            assert (r.root / 'calls').read_bytes() == b'edit\n'
     return run
 
 
@@ -2044,6 +2077,28 @@ def rebase_exec_dirty(r):
         r.setup('rebase', '--abort')
 
 
+def rebase_retry_dirty(r):
+    divergence(r, False)
+    yield step('rebase', '--reschedule-failed-exec', '-x', 'echo dirty >file && false', 'HEAD^')
+    done = r.root / '.git/rebase-merge/done'
+    before = done.read_bytes()
+    yield step('rebase', '--continue')
+    assert done.read_bytes() == before
+
+
+def rebase_retry(mode):
+    def run(r):
+        divergence(r, False)
+        if mode != 'switch':
+            r.setup('config', 'rebase.rescheduleFailedExec', 'true')
+        flags = {'switch': ['--reschedule-failed-exec'], 'config': [], 'negative': ['--no-reschedule-failed-exec']}
+        yield step('rebase', '-x', 'false', *flags[mode], 'HEAD^')
+        todo = r.root / '.git/rebase-merge/git-rebase-todo'
+        assert (b'exec false' in todo.read_bytes()) == (mode != 'negative')
+        yield step('rebase', '--continue')
+    return run
+
+
 def rebase_exec(r):
     divergence(r, False)
     r.write('more', b'more\n')
@@ -2306,6 +2361,37 @@ def revert_draft(r):
     r.env['GIT_EDITOR'] = ':'
     yield step('-c', 'core.commentChar=%', 'commit', '-n', '-e', '--no-status')
     assert r.setup('log', '-1', '--format=%B').startswith(b'This reverts commit ')
+
+
+def rebase_resolution_hook(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho "$2 ${GIT_EDITOR-unset}" >hook-output\n').chmod(0o755)
+    r.env['GIT_EDITOR'] = 'true'
+    yield step('rebase', '--continue')
+    assert (r.root / 'hook-output').read_bytes() == b'message true\n'
+
+
+def replay_status(r):
+    divergence(r, True)
+    interrupted(r, 'cherry-pick', '-s', 'topic')
+    yield step('commit', '-a', '-s')
+    draft = (r.root / '.git/COMMIT_EDITMSG').read_bytes()
+    assert b'CHERRY_PICK_HEAD' in draft and b'Changes to be committed:' in draft and b'Unmerged paths:' not in draft
+
+
+def revert_reference(r):
+    divergence(r, False)
+    yield step('-c', 'core.commentChar=%', 'revert', '--edit', '--reference', 'HEAD')
+    assert b' (main, ' in r.setup('log', '-1', '--format=%B')
+
+
+def rebase_trailer_start(r):
+    divergence(r, True)
+    yield step('rebase', '--trailer', 'Review: Example', 'topic')
+    assert (r.root / '.git/rebase-merge/trailer').read_bytes() == b'Review: Example\n'
 
 
 def replay_signoff(r):
@@ -2669,6 +2755,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip', 'detached')},
          'sequence.rebase-graph': rebase_graph, 'sequence.rebase-graph-edit': lambda r: rebase_graph(r, True),
          **{'sequence.rebase-fork-resolve-' + pos: rebase_fork_resolve(pos) for pos in ('common', 'side', 'main')},
+         'sequence.rebase-graph-pause': lambda r: rebase_graph(r, edit='pause'),
          'sequence.rebase-graph-tail': lambda r: rebase_graph(r, tail=True),
          'sequence.rebase-graph-amend': lambda r: rebase_graph(r, edit=True, tail=True),
          'sequence.rebase-reword': rebase_message(None), 'sequence.rebase-squash': rebase_message('squash'),
@@ -2760,6 +2847,12 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-abort-untracked': rebase_abort_untracked,
          'sequence.rebase-broken-author': rebase_broken_author,
          'sequence.rebase-edited-author': rebase_edited_author, 'sequence.recursive-tree-base': recursive_tree_base,
+         'sequence.rebase-resolution-hook': rebase_resolution_hook,
+         **{'sequence.rebase-chain-' + k: rebase_chain(k, skips) for k, skips in
+            [('f1s3', 1), ('c1f3', 1), ('c1f3f2', 1), ('s1s0s2s0s3s0', 3), ('C1c2c3', 0), ('s1f2c3', 0)]},
+         **{'sequence.rebase-retry-' + k: rebase_retry(k) for k in ('switch', 'negative', 'config')},
+         'sequence.replay-status': replay_status, 'sequence.revert-reference': revert_reference,
+         'sequence.rebase-trailer-start': rebase_trailer_start, 'sequence.rebase-retry-dirty': rebase_retry_dirty,
          'sequence.replay-signoff': replay_signoff, 'sequence.replay-empty-message': replay_empty_message,
          'sequence.revert-draft': revert_draft,
          'sequence.replay-hook-veto': replay_hook_veto, 'sequence.rebase-no-ident': rebase_no_ident,

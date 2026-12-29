@@ -145,6 +145,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         remove()?;
         return Ok(ExitStatus::Success);
     }
+    if command == b"--continue"
+        && (snapshot.index.conflicts().next().is_some() || super::edit::unstaged(ctx, &objects, &snapshot)?)
+    {
+        ctx.line(b"You must edit all merge conflicts and then\nmark them as resolved using git add")?;
+        return Ok(ExitStatus::Failure);
+    }
     if apply {
         let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree } };
         return session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip");
@@ -206,6 +212,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let author_date = read(&dir, "cdate_is_adate")?.is_some();
     let mut request = Request {
         action: &action,
+        reschedule: read(&dir, "reschedule-failed-exec")?.is_some(),
         signoff,
         trailers,
         author_date,
@@ -301,9 +308,34 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         pick.mode = super::fold::Mode::CombinedSquash;
     }
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
+    let prior = fixups.as_deref().and_then(|rows| rows.iter().rposition(|&b| b == b'\n').and_then(|n| rows.get(..n)));
+    let dropped_fold = tree == base && amend == Some(tip) && resolved.is_some() && prior.is_some();
+    let finish_fold = dropped_fold && !super::starts_fold(&journal, completed)?;
+    if dropped_fold
+        && !finish_fold
+        && let (Some(&first), Some(rows)) = (folding.first(), prior)
+    {
+        super::fold::resume(&objects, first, rows, &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+    }
     if skip {
         crate::rerere::run(ctx, &["clear".into()])?;
-    } else if tree != base {
+        if finish_fold
+            && !switch::transition(
+                ctx,
+                &objects,
+                Some(tree),
+                tree,
+                (switch::Operation::DiscardTracked, switch::Ignored::Overwrite),
+                true,
+            )?
+        {
+            return Err(Error::invalid("could not discard worktree changes"));
+        }
+        if finish_fold {
+            state::finish_merge(ctx, &*refs)?;
+        }
+    }
+    if tree != base || finish_fold {
         let Some(resolution) = super::continue_pick::Resolution::prepare(
             ctx,
             &machine,
@@ -354,6 +386,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels, notes },
         journal,
-        Some(Resume { onto, completed, skip, rewritten, folding, resolved }),
+        Some(Resume { onto, completed, skip: skip && !finish_fold, rewritten, folding, resolved }),
     )
 }

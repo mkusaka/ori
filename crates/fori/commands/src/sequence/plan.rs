@@ -166,7 +166,8 @@ pub(super) fn for_commit<H: HashKind>(
         (message::subject(commit.message()).to_vec(), b"constructed fake ancestor".to_vec())
     } else {
         let label = [short, b" (", message::subject(commit.message()), b")"].concat();
-        let ancestor = [b"parent of ".as_slice(), &label].concat();
+        let ancestor =
+            if parent.is_none() { b"(empty tree)".to_vec() } else { [b"parent of ".as_slice(), &label].concat() };
         (label, ancestor)
     };
     let (base_tree, target, base_label, next_label) = match machine.action {
@@ -175,7 +176,7 @@ pub(super) fn for_commit<H: HashKind>(
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
     let merged = integrate([base_tree, ours, target], &options, pending)?;
-    let mut text = message::prepare(machine, id, commit, parent);
+    let mut text = message::prepare(ctx, machine, id, commit, parent)?;
     message::trailers(ctx, machine, id, &mut text)?;
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;

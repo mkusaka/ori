@@ -241,8 +241,12 @@ impl Journal {
         if request.root && request.onto.is_empty() {
             write(ctx, "squash-onto", format!("{onto}\n").as_bytes())?;
         }
-        for file in ["interactive", "no-reschedule-failed-exec"] {
-            write(ctx, file, b"")?;
+        write(ctx, "interactive", b"")?;
+        write(ctx, if request.reschedule { "reschedule-failed-exec" } else { "no-reschedule-failed-exec" }, b"")?;
+        if !request.trailers.is_empty() {
+            let mut body = request.trailers.join(&b'\n');
+            body.push(b'\n');
+            write(ctx, "trailer", &body)?;
         }
         if request.quiet {
             write(ctx, "quiet", b"")?;
@@ -312,7 +316,7 @@ impl Journal {
         }
         Ok(publication)
     }
-    /// A failed checkout has already consumed a command in `done`. Put
+    /// A failed checkout or exec already consumed a command in `done`. Put
     /// that same line back at the front of the todo without undoing done.
     pub(super) fn retry(&self, ctx: &Context<'_>, pos: usize) -> Result<crate::ExitStatus> {
         let line = self.line(pos)?;

@@ -174,6 +174,20 @@ impl Editor {
         if !text.is_empty() && !text.ends_with(b"\n") {
             text.push(b'\n');
         }
+        if opts.picked {
+            for line in [
+                "",
+                " It looks like you may be committing a cherry-pick.",
+                " If this is not correct, please run",
+                "\tgit update-ref -d CHERRY_PICK_HEAD",
+                " and try again.",
+            ] {
+                text.extend_from_slice(&self.prefix);
+                text.extend_from_slice(line.as_bytes());
+                text.push(b'\n');
+            }
+            text.push(b'\n');
+        }
         text.push(b'\n');
         if opts.cleanup == Cleanup::Scissors {
             self.scissors(text);

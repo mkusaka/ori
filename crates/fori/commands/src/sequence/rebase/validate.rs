@@ -24,8 +24,7 @@ pub(super) fn invalid<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, 
             }
             Some(b"label" | b"update-ref") => invalid_name(action == Some(b"label"), arg.trim_ascii_end()),
             Some(verb @ (b"pick" | b"reword" | b"edit" | b"fixup" | b"squash" | b"drop")) => {
-                let (name, rest) = word(arg);
-                let name = if verb == b"fixup" && matches!(name, b"-c" | b"-C") { word(rest).0 } else { name };
+                let name = word(super::edit::modifier(verb, arg).map_or(arg, |(_, rest)| rest)).0;
                 match ranges::commit(ctx, objects, name) {
                     Ok(id) => {
                         objects.read(&id, &mut raw)?;

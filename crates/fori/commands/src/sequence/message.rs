@@ -8,30 +8,75 @@ pub(super) fn subject(message: &[u8]) -> &[u8] {
 }
 
 pub(super) fn prepare<H: HashKind>(
+    ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     id: Id<H>,
     commit: &Commit<'_, H>,
     parent: Option<Id<H>>,
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     match machine.action {
-        Action::Pick => commit.message().to_vec(),
+        Action::Pick => Ok(commit.message().to_vec()),
         Action::Revert => {
             let title = subject(commit.message());
             // Only unwrap a single revert, not a pre-existing nested title.
-            let mut text = match title.strip_prefix(b"Revert \"") {
-                Some(original) if !original.starts_with(b"Revert \"") => [b"Reapply \"".as_slice(), original].concat(),
-                _ => [b"Revert \"".as_slice(), title, b"\""].concat(),
+            let mut text = if machine.opts.reference {
+                [crate::config::editor::comment(ctx)?, b" *** SAY WHY WE ARE REVERTING ON THE TITLE LINE ***"].concat()
+            } else {
+                match title.strip_prefix(b"Revert \"") {
+                    Some(original) if !original.starts_with(b"Revert \"") => {
+                        [b"Reapply \"".as_slice(), original].concat()
+                    }
+                    _ => [b"Revert \"".as_slice(), title, b"\""].concat(),
+                }
             };
             text.extend_from_slice(b"\n\nThis reverts commit ");
-            text.extend_from_slice(id.hex().as_bytes());
+            let refer = |out: &mut Vec<u8>, id: Id<H>| -> Result<()> {
+                let hex = id.hex();
+                if !machine.opts.reference {
+                    out.extend_from_slice(hex.as_bytes());
+                    return Ok(());
+                }
+                let mut raw = Vec::new();
+                machine.objects.read(&id, &mut raw)?;
+                out.extend_from_slice(crate::revision::abbreviated(machine.objects, id, &hex, machine.minimum)?);
+                out.extend_from_slice(b" (");
+                crate::pretty::commit_subject(Commit::<H>::parse(&raw)?.message(), out);
+                out.extend_from_slice(b", ");
+                let author = crate::pretty::Person::parse(&raw, b"author ");
+                crate::for_each_ref::object::date_value(author.date, b"short", out)?;
+                out.push(b')');
+                Ok(())
+            };
+            refer(&mut text, id)?;
             if commit.parents().count() > 1
                 && let Some(parent) = parent
             {
                 text.extend_from_slice(b", reversing\nchanges made to ");
-                text.extend_from_slice(parent.hex().as_bytes());
+                refer(&mut text, parent)?;
             }
             text.extend_from_slice(b".\n");
-            text
+            Ok(text)
+        }
+    }
+}
+
+pub(super) fn comment_instructions(text: &mut Vec<u8>, start: usize, prefix: &[u8]) {
+    if prefix != b"#" {
+        let instructions = text.split_off(start);
+        for line in instructions.split_inclusive(|&b| b == b'\n') {
+            if let Some(rest) = line.strip_prefix(b"#") {
+                text.extend_from_slice(prefix);
+                if let Some(tail) = rest.strip_prefix(b" with '#'") {
+                    text.extend_from_slice(b" with '");
+                    text.extend_from_slice(prefix);
+                    text.push(b'\'');
+                    text.extend_from_slice(tail);
+                } else {
+                    text.extend_from_slice(rest);
+                }
+            } else {
+                text.extend_from_slice(line);
+            }
         }
     }
 }

@@ -273,8 +273,13 @@ pub(super) fn integrate<H: HashKind>(
         Input::Resolved(heads, bases) => (heads, true, Some(bases)),
     };
     let history = RefCell::new(ranges::history(ctx, objects)?);
-    // Read trees through the same replacement-aware history as merge bases.
+    // A single explicit base needs no ancestry walk; merge-recursive can
+    // receive a tree for the base or incoming side. Keep commits replacement-aware.
+    let single = resolved.as_ref().is_some_and(|ids| ids.len() == 1);
     let tree_for = |id| -> Result<_> {
+        if single && objects.header(&id)?.0 == ObjectKind::Tree {
+            return Ok(id);
+        }
         let mut history = history.borrow_mut();
         let pos = history.position(id)?;
         Ok(history.get(pos)?.tree)
