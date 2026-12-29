@@ -188,7 +188,7 @@ pub(super) fn resolve(
             cmd.env("GIT_WORK_TREE", tree);
         }
         cmd.current_dir(cwd).args(args);
-        crate::trace::begin(&Config::early(cwd)?, None, "_run_dashed_");
+        crate::trace::early(cwd, *options, "_run_dashed_")?;
         if let Some(done) = run(&mut cmd, "dashed")? {
             return Ok(done);
         }

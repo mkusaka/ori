@@ -133,8 +133,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
         Err(e) => return Err(Error::io("get working directory", ".", e)),
     };
     if plain_version {
-        let config = fori_repo::Config::early(&cwd)?;
-        crate::trace::begin(&config, None, "version");
+        crate::trace::early(&cwd, DiscoverOptions::default(), "version")?;
         fori_core::trace::builtin("version", &[]);
         return crate::version::print(out);
     }
@@ -166,12 +165,12 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             b"--help" | b"-h" => b"help",
             other => other,
         };
+        let options = DiscoverOptions {
+            git_dir: git_dir.as_deref().map(Path::new),
+            worktree: worktree.as_deref(),
+            overrides: &overrides,
+        };
         if matches!(name, b"pack-redundant" | b"whatchanged") && attr_source.is_none() {
-            let options = DiscoverOptions {
-                git_dir: git_dir.as_deref().map(Path::new),
-                worktree: worktree.as_deref(),
-                overrides: &overrides,
-            };
             match crate::alias::configured(
                 arg,
                 args.as_slice(),
@@ -208,7 +207,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 return Ok(ExitStatus::Usage);
             }
             b"--man-path" | b"--info-path" | b"--html-path" => {
-                crate::trace::begin(&fori_repo::Config::early(&cwd)?, None, "_query_");
+                crate::trace::early(&cwd, options, "_query_")?;
                 let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
                 let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
                 let prefix = if dir.ends_with("bin") { dir.parent().unwrap_or(dir) } else { dir };
@@ -223,7 +222,7 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                 return Ok(ExitStatus::Success);
             }
             b"--exec-path" => {
-                crate::trace::begin(&fori_repo::Config::early(&cwd)?, None, "_query_");
+                crate::trace::early(&cwd, options, "_query_")?;
                 let path = match exec_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
                     Some(path) => path,
                     None => {
@@ -332,11 +331,6 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
                     return Err(Error::unsupported("attribute source for external command"));
                 }
                 None => {
-                    let options = DiscoverOptions {
-                        git_dir: git_dir.as_deref().map(Path::new),
-                        worktree: worktree.as_deref(),
-                        overrides: &overrides,
-                    };
                     match crate::alias::resolve(
                         arg,
                         args.as_slice(),
@@ -378,10 +372,21 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
     if bare_transfer {
         git_dir = Some(cwd.clone().into_os_string());
     }
+    let options = DiscoverOptions {
+        git_dir: git_dir.as_deref().map(Path::new),
+        worktree: worktree.as_deref(),
+        overrides: &overrides,
+    };
     let trace = |config: &fori_repo::Config, layout: Option<&fori_repo::Layout>, words: &[OsString]| {
         if let Ok(command) = std::str::from_utf8(name) {
             let setup = layout.map(|layout| crate::trace::Setup { layout, cwd: &cwd, explicit: git_dir.as_deref() });
-            crate::trace::begin(config, setup, command);
+            let lookup = (layout.is_none()
+                || matches!(
+                    name,
+                    b"config" | b"rev-parse" | b"symbolic-ref" | b"branch" | b"tag" | b"show-ref" | b"for-each-ref"
+                ))
+            .then_some((cwd.as_path(), options));
+            crate::trace::begin(config, setup, command, lookup);
             fori_core::trace::builtin(command, words);
         }
     };
@@ -436,11 +441,6 @@ pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -
             }
             run(&mut ctx, &args)
         })
-    };
-    let options = DiscoverOptions {
-        git_dir: git_dir.as_deref().map(Path::new),
-        worktree: worktree.as_deref(),
-        overrides: &overrides,
     };
     // Only exact, read-only forms can use a projection. All options, writes,
     // aliases that expand to a different shape, and non-ASCII keys subject

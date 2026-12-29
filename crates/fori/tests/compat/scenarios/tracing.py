@@ -422,6 +422,126 @@ def bloom(r):
         del r.env['GIT_TRACE2_PERF']
 
 
+def parameter_trace(scenario):
+    import tempfile
+    from pathlib import Path
+
+    def run(r):
+        with tempfile.TemporaryDirectory() as tmp:
+            yield from scenario(r, Path(tmp).resolve()/'events')
+    return run
+
+
+def selected_params(path):
+    import json
+    records = [json.loads(line) for line in path.read_bytes().splitlines()]
+    path.unlink()
+    return [(e['sid'].count('/'), e['scope'], e['param'], e.get('value'))
+            for e in records if e['event'] == 'def_param']
+
+
+@parameter_trace
+def early_params(r, path):
+    seed(r)
+    r.env['GIT_CONFIG_GLOBAL'] = str(r.base/'global')
+    r.setup('config', '--global', 'sample.key', 'global')
+    r.setup('config', 'sample.key', 'local')
+    r.setup('config', 'alias.clientversion', 'version')
+    r.setup('config', 'alias.nestedversion', '-c sample.key=inner clientversion')
+    r.env.update(GIT_TRACE2_EVENT=str(path), GIT_TRACE2_CONFIG_PARAMS='sample.*',
+                 GIT_CONFIG_COUNT='1', GIT_CONFIG_KEY_0='sample.key', GIT_CONFIG_VALUE_0='numbered',
+                 GIT_CONFIG_PARAMETERS="'sample.key'='inherited'")
+    base = [('global', 'sample.key', 'global'), ('local', 'sample.key', 'local'),
+            ('command', 'sample.key', 'numbered'), ('command', 'sample.key', 'inherited')]
+    extra = [('command', 'sample.key', 'cli'), ('command', 'sample.bare', None), ('command', 'sample.empty', '')]
+    try:
+        yield step('version')
+        assert selected_params(path) == [(0, *row) for row in base]
+        for name in ('version', 'clientversion', 'nestedversion'):
+            yield step('-c', 'sample.key=cli', '-c', 'sample.bare', '-c', 'sample.empty=', name)
+            expected = [(0, *row) for row in base + extra]
+            if name != 'version':
+                expected.extend((1, *row) for row in base + extra)
+            if name == 'nestedversion':
+                expected.append((1, 'command', 'sample.key', 'inner'))
+            actual = selected_params(path)
+            assert actual == expected, (name, actual)
+        yield step('-C', '..', '-c', 'sample.key=outside', 'version')
+        assert selected_params(path) == [(0, *row) for row in base if row[0] != 'local'] + [
+            (0, 'command', 'sample.key', 'outside')]
+    finally:
+        del r.env['GIT_TRACE2_EVENT']
+
+
+@parameter_trace
+def projected_params(r, path):
+    seed(r)
+    r.env['GIT_CONFIG_GLOBAL'] = str(r.base/'global')
+    r.setup('config', '--global', 'trace2.configParams', '  sample.* , sample.key, ')
+    r.setup('config', '--global', 'trace2.envVars', ' SAMPLE_COLOR , MISSING, SAMPLE_COLOR ')
+    r.setup('config', '--global', 'sample.key', 'global')
+    r.setup('config', 'sample.key', 'local')
+    r.write('.git/selected', b'[sample]\n\tkey = included\n')
+    r.setup('config', 'include.path', 'selected')
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    r.setup('config', '--worktree', 'sample.key', 'worktree')
+    r.env.update(GIT_TRACE2_EVENT=str(path), SAMPLE_COLOR='blue')
+    expected = [(0, 'global', 'sample.key', 'global'), (0, 'local', 'sample.key', 'local'),
+                (0, 'local', 'sample.key', 'included'), (0, 'command', 'sample.key', 'cli')]
+    expected.extend([(0, 'command', 'SAMPLE_COLOR', 'blue')] * 2)
+    try:
+        for cmd in [('rev-parse', 'HEAD'), ('config', '--get', 'core.bare'), ('config', '--get', 'sample.key'),
+                    ('for-each-ref',), ('show-ref',), ('status', '--porcelain'), ('version',)]:
+            yield step('-c', 'sample.key=cli', *cmd)
+            actual = selected_params(path)
+            assert actual == expected, (cmd, actual)
+        # The traced command still uses its own worktree value.
+        yield step('config', '--get', 'sample.key')
+        assert selected_params(path) == [row for row in expected if row[-1] != 'cli']
+    finally:
+        del r.env['GIT_TRACE2_EVENT']
+
+
+@parameter_trace
+def linked_params(r, path):
+    seed(r)
+    r.setup('config', 'sample.key', 'common')
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    r.setup('config', '--worktree', 'sample.key', 'main')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked', 'HEAD')
+    r.setup('-C', '../linked', 'config', '--worktree', 'sample.key', 'linked')
+    r.env.update(GIT_TRACE2_EVENT=str(path), GIT_TRACE2_CONFIG_PARAMS='sample.*')
+    try:
+        for cmd in [('version',), ('config', '--get', 'sample.key'), ('rev-parse', 'HEAD'), ('status', '--porcelain')]:
+            yield step('-C', '../linked', *cmd)
+            actual = selected_params(path)
+            assert actual == [(0, 'local', 'sample.key', 'common')], (cmd, actual)
+    finally:
+        del r.env['GIT_TRACE2_EVENT']
+
+
+@parameter_trace
+def parameter_trust(r, path):
+    seed(r)
+    other = r.base/'unrequested'
+    r.setup('config', 'trace2.eventTarget', str(other))
+    r.setup('config', 'trace2.configParams', 'sample.*')
+    r.setup('config', 'trace2.envVars', 'SAMPLE_COLOR')
+    r.setup('config', 'sample.key', 'local')
+    yield step('version')
+    assert not other.exists()
+    r.env.update(GIT_TRACE2_EVENT=str(path), SAMPLE_COLOR='blue')
+    try:
+        for cmd in [('status', '--porcelain'), ('version',), ('-c', 'alias.showversion=version', 'showversion')]:
+            yield step('-c', 'trace2.configParams=sample.*', '-c', 'trace2.envVars=SAMPLE_COLOR', *cmd)
+            assert not selected_params(path) and not other.exists()
+        r.env['GIT_TRACE2_CONFIG_PARAMS'] = 'sample.*'
+        yield step('version')
+        assert selected_params(path) == [(0, 'local', 'sample.key', 'local')]
+    finally:
+        del r.env['GIT_TRACE2_EVENT']
+
+
 def alias_process(r):
     import json
     import tempfile
@@ -652,6 +772,10 @@ def services(r):
 
 
 cases = {
+    'trace.early-params': early_params,
+    'trace.projected-params': projected_params,
+    'trace.linked-params': linked_params,
+    'trace.parameter-trust': parameter_trust,
     'trace.alias-process': alias_process,
     'trace.alias-destinations': alias_destinations,
     'trace.alias-parameters': alias_parameters,
