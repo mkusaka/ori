@@ -19,6 +19,7 @@ struct Filter<'a> {
     force: bool,
     prune: bool,
     branches: Vec<&'a [u8]>,
+    paths: Option<fori_repo::Pathspec>,
     subdir: Option<&'a [u8]>,
     state: Option<RefName<'a>>,
     tags: Option<&'a OsStr>,
@@ -30,6 +31,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         force: false,
         prune: false,
         branches: Vec::new(),
+        paths: None,
         subdir: None,
         state: None,
         tags: None,
@@ -55,7 +57,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"-f" | b"--force" if !literal => filter.force = true,
             b"--prune-empty" if !literal => filter.prune = true,
+            b"--remap-to-ancestor" if !literal => (),
             b"--" if !literal => literal = true,
+            b"--" => {
+                filter.paths = Some(fori_repo::Pathspec::parse(b"", args.as_slice())?);
+                break;
+            }
             b"--tag-name-filter" if !literal => {
                 filter.tags = Some(args.next().ok_or_else(|| Error::invalid("missing tag filter"))?)
             }
@@ -75,7 +82,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 filter.subdir = Some(path);
             }
             name if literal && name.starts_with(b":") => {
-                return Err(Error::refused("filter-branch pathspec remapping"));
+                let mut paths = vec![arg.clone()];
+                paths.extend(args.cloned());
+                filter.paths = Some(fori_repo::Pathspec::parse(b"", &paths)?);
+                break;
             }
             name if !name.starts_with(b"-") => filter.branches.push(name),
             option if !literal && option.starts_with(b"-") => {
@@ -83,6 +93,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ => return Err(Error::refused("filter-branch: expected one branch")),
         }
+    }
+    if filter.paths.as_ref().is_some_and(|spec| {
+        spec.needs_attributes() || filter.subdir.is_some() || filter.state.is_some() || !filter.scripts.is_empty()
+    }) {
+        return Err(Error::refused("filter-branch combined path filters"));
     }
     if filter.branches.is_empty() {
         filter.branches.push(b"HEAD");
@@ -418,6 +433,26 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
                 updated.push(pair);
             }
         }
+        if let Some(spec) = &filter.paths {
+            let mut unchanged = None;
+            for parent in parents.iter().copied().map(Some).chain(parents.is_empty().then_some(None)) {
+                let prior = parent.map(|p| crate::revision::tree(&objects, p, &mut Vec::new())).transpose()?;
+                let mut changed = false;
+                fori_diff::tree_to_tree(&crate::stage::Store(&objects), prior, Some(commit.tree), |change| {
+                    changed |= spec.matches(change.path, None)?;
+                    Ok(())
+                })?;
+                if !changed {
+                    unchanged =
+                        Some(parent.and_then(|p| mapped.get(&p).copied().unwrap_or_else(|| prior.map(|t| (p, t)))));
+                    break;
+                }
+            }
+            if let Some(prior) = unchanged {
+                mapped.insert(id, prior);
+                continue;
+            }
+        }
         let mut tree = commit.tree;
         if let Some(path) = filter.subdir {
             let mut buf = Vec::new();
@@ -586,7 +621,10 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             }
         }
     }
-    if (scratch.is_some() || filter.subdir.is_some()) && checkout && ctx.repo.layout.worktree.is_some() {
+    if (scratch.is_some() || filter.subdir.is_some() || filter.paths.is_some())
+        && checkout
+        && ctx.repo.layout.worktree.is_some()
+    {
         let args = ["-u", "-m", "HEAD"].map(OsString::from);
         let status = crate::read_tree::run(ctx, &args)?;
         if status != ExitStatus::Success {

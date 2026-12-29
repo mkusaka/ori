@@ -125,7 +125,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
     let store = ctx.objects::<H>()?;
     refs::log_policy(ctx)?;
     let mut marks = Marks::new(&ctx.repo.layout.git_dir);
-    if let Some((path, optional)) = &opts.import {
+    for (path, optional) in &opts.import {
         marks.load(&store, path, *optional)?;
     }
     let reply: Box<dyn Write> = match opts.fd {

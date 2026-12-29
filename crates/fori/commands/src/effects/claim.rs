@@ -81,6 +81,10 @@ impl Claimed {
         fs::create_dir(self.path.join("pack")).map_err(|e| Error::io("create pack directory", &self.path, e))
     }
 
+    pub(crate) fn retain(mut self) {
+        self.published = true;
+    }
+
     pub(crate) fn publish(mut self, destination: &Path) -> Result<()> {
         if !self.ours() {
             return Err(Error::invalid("staging directory changed"));

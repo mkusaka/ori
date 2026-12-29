@@ -41,7 +41,7 @@ pub(super) struct Options {
     pub stats: bool,
     pub date: DateFormat,
     pub no_active_branches: bool,
-    pub import: Option<(PathBuf, bool)>,
+    pub import: Vec<(PathBuf, bool)>,
     pub export: Option<PathBuf>,
     pub fd: i32,
     pub pack: PackOptions,
@@ -90,10 +90,20 @@ impl Options {
         // Refuse unsupported argv before reading a producer's pipe. Stream
         // settings come first, and explicit argv overrides them.
         let mut cli = Self::default();
-        for arg in args {
-            let option =
-                arg.as_bytes().strip_prefix(b"--").ok_or_else(|| Error::unsupported("fast-import argument"))?;
-            cli.option(ctx, option, true)?;
+        let mut argv = Vec::new();
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            let mut option =
+                arg.as_bytes().strip_prefix(b"--").ok_or_else(|| Error::unsupported("fast-import argument"))?.to_vec();
+            if matches!(
+                option.as_slice(),
+                b"depth" | b"date-format" | b"import-marks" | b"import-marks-if-exists" | b"export-marks"
+            ) {
+                option.push(b'=');
+                option.extend_from_slice(args.next().ok_or_else(|| Error::invalid("missing option value"))?.as_bytes());
+            }
+            cli.option(ctx, &option, true)?;
+            argv.push(option);
         }
         opts.allow_unsafe_features = cli.allow_unsafe_features;
         while let Some(line) = input.next()? {
@@ -106,12 +116,11 @@ impl Options {
                 break;
             }
         }
-        for arg in args {
-            opts.option(
-                ctx,
-                arg.as_bytes().strip_prefix(b"--").ok_or_else(|| Error::invalid("invalid option"))?,
-                true,
-            )?;
+        if !cli.import.is_empty() {
+            opts.import.clear();
+        }
+        for arg in argv {
+            opts.option(ctx, &arg, true)?;
         }
         Ok(opts)
     }
@@ -241,7 +250,10 @@ impl Options {
                 if key == b"export-marks" {
                     self.export = Some(path);
                 } else {
-                    self.import = Some((path, key == b"import-marks-if-exists"));
+                    if !trusted && !self.import.is_empty() {
+                        return Err(Error::invalid("Only one import-marks command allowed per stream"));
+                    }
+                    self.import.push((path, key == b"import-marks-if-exists"));
                 }
             }
             _ if trusted => return Err(Error::unsupported("fast-import option")),

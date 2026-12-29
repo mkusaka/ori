@@ -93,6 +93,10 @@ def import_policy(r):
     yield step('fast-import', '--quiet', '--stats', data=b'blob\ndata 4\ntip\n\ndone\n')
     yield step('fast-import', '--quiet', '--allow-unsafe-features', data=(
         b'feature export-marks=marks\nblob\nmark :1\ndata 4\ntip\n\ndone\n'))
+    yield step('fast-import', '--quiet', '--export-marks=more', data=b'blob\nmark :2\ndata 2\nb\n\ndone\n')
+    yield step('fast-import', '--quiet', '--depth', '5', '--date-format', 'raw', '--import-marks=marks',
+               '--import-marks=more', '--allow-unsafe-features',
+               data=b'feature import-marks=absent\nfeature export-marks=combined\ndone\n')
     # A fatal import creates a PID-named crash report, so compare abort on unsigned input here.
     yield step('fast-import', '--quiet', '--signed-commits=abort', data=(
         b'commit refs/heads/unsigned\ncommitter A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\ndone\n'))

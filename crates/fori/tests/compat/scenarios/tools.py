@@ -76,6 +76,16 @@ def diagnostic_output(r, args, data):
 reports.observe = diagnostic_output
 
 
+def directory_diff(r):
+    r.write('dir/file', b'old\n')
+    r.setup('add', '.')
+    r.write('dir/file', b'new\n')
+    r.setup('config', 'difftool.probe.cmd',
+            'cat "$LOCAL/dir/file" "$REMOTE/dir/file"; echo resolved >"$REMOTE/dir/file"')
+    yield step('difftool', '-d', '--no-symlinks', '-t', 'probe')
+    yield step('difftool', '-d', '--symlinks', '-t', 'probe')
+
+
 def diff_paths(r):
     r.write('dir/with spaces.txt', b'first\n')
     r.setup('add', 'dir')
@@ -131,6 +141,25 @@ def hunk_functions(r):
         r.write(name, b'Section outer\n  public inner\nstatic ignored\n  context\n  after\n')
     yield step('diff', '-U1')
     yield step('diff', '-W', '--', 'a.cfg')
+
+
+def merge_choices(r):
+    lines = []
+    for i, text in enumerate((b'base', b'ours', b'theirs'), 1):
+        oid = r.setup('hash-object', '-w', '--stdin', data=text).strip().decode()
+        lines.append(f'120000 {oid} {i}\tlink\n')
+        if i != 3:
+            lines.append(f'100644 {oid} {i}\tnested/delete\n')
+            lines.append(f'100644 {oid} {i}\tnested/keep\n')
+    r.setup('update-index', '--index-info', data=''.join(lines).encode())
+    (r.cwd / 'link').symlink_to('ours')
+    r.write('nested/delete', b'ours')
+    r.write('nested/keep', b'edited')
+    r.setup('config', 'merge.tool', 'choose')
+    r.setup('config', 'mergetool.choose.trustExitCode', 'true')
+    r.setup('config', 'mergetool.choose.cmd', 'false')
+    yield step('mergetool', '--no-prompt', 'link', 'nested/delete', 'nested/keep', data=b'r\nd\nm\n')
+    yield step('ls-files', '--stage')
 
 
 def merge_command(r):
@@ -207,6 +236,8 @@ def request(r):
 cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.correction': correction,
          'tools.reports': reports, 'tools.diff-paths': diff_paths, 'tools.merge-command': merge_command,
          'tools.build-details': build_details,
+         'tools.directory-diff': directory_diff,
+         'tools.merge-choices': merge_choices,
          'tools.request': request, 'tools.remote-metadata': remote_metadata,
          'tools.path-endings': path_endings, 'tools.hunk-functions': hunk_functions,
          'tools.clone-options': clone_options, 'tools.object-filters': object_filters}

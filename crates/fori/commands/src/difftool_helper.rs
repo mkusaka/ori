@@ -225,6 +225,11 @@ impl Tool {
                     .arg(&self.name);
                 c
             }
+            Launcher::External if merged.is_none() => {
+                let mut c = Command::new(&self.name);
+                c.arg(local).arg(remote);
+                c
+            }
             Launcher::External => {
                 let mut script = OsString::from("MERGED=$1; LOCAL=$2; REMOTE=$3; ");
                 script.push(&self.name);

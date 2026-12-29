@@ -13,6 +13,7 @@ commands/src/diff_tree.rs .set_len OFlags::CREATE OFlags::WRONLY
 commands/src/diff_tree/batch/tests.rs fs::create_dir fs::remove_dir_all
 commands/src/diff_tree/drivers.rs TempFile::create tmp.write_all*4
 commands/src/difftool.rs DirBuilder::new TempFile::create fs::remove_dir tmp.write_all
+commands/src/difftool/directory.rs OFlags::CREATE OFlags::WRONLY file.write_all fs::rename fs::set_permissions import:symlink import:unlinkat renameat_with symlink unlinkat*2
 commands/src/effects/absorb.rs .persist_new .set_permissions Lock::take*2 TempFile::new fs::create_dir_all gitfile.write_all*3 import:renameat_with lock.commit lock.write_all renameat_with
 commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .write Lock::take*2 TempFile::new*3 fs::create_dir fs::create_dir_all*2 fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions import:symlink lock.commit lock.write_all symlink temp.write_all*2
 commands/src/effects/claim.rs DirBuilder::new fs::create_dir*2 fs::remove_dir_all fs::rename import:renameat_with renameat_with
@@ -59,7 +60,7 @@ commands/src/maintenance.rs Lock::take
 commands/src/maintenance/background.rs .write Lock::take lock.commit
 commands/src/merge_file.rs fs::write
 commands/src/merge_one_file/content.rs .persist_new TempFile::new temp.write_all
-commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link fs::remove_file fs::rename
+commands/src/mergetool.rs .persist_new TempFile::create TempFile::new file.write_all*2 fs::hard_link*2 fs::remove_dir fs::remove_file fs::rename import:renameat_with renameat_with
 commands/src/monitor/state.rs .persist TempFile::new fs::remove_file tmp.write_all
 commands/src/multi_pack_index.rs Lock::take*9 fs::create_dir fs::hard_link fs::remove_file*5 lock.commit*2 lock.write_all*2
 commands/src/mv.rs fs::renameat_with*2

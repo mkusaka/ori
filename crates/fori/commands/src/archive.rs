@@ -151,20 +151,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     // Unrelated tar filters do not change a built-in archive format.
     for (_, key, value) in ctx.repo.config.entries() {
         let Some(key) = key.strip_prefix(b"tar.") else { continue };
-        if key.ends_with(b".remote") {
-            continue;
+        if key == b"umask" {
+            return Err(Error::unsupported("tar.umask"));
         }
-        let Some(name) = key.strip_suffix(b".command") else { return Err(Error::unsupported("archive settings")) };
+        let Some(name) = key.strip_suffix(b".command") else { continue };
         if fmt.map_or_else(|| out.strip_suffix(name).is_some_and(|stem| stem.ends_with(b".")), |format| name == format)
         {
             opts.filter =
                 Some(value.filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("empty tar filter"))?.to_vec());
         }
-    }
-    if !ctx.repo.layout.prefix.is_empty()
-        || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
-    {
-        return Err(Error::unsupported("archive settings"));
     }
     opts.kind = match fmt {
         _ if opts.filter.is_some() => Kind::Tar,
@@ -344,10 +339,11 @@ fn collect<H: HashKind>(
     let mut out = Vec::new();
     let mut todo = vec![Some((Vec::new(), Item { mode: 0o040000, id: root }))];
     let config = &ctx.repo.config;
-    let paths = fori_repo::Pathspec::parse(b"", &opts.paths)?;
-    if paths.needs_attributes() {
-        return Err(Error::unsupported("archive attribute pathspec"));
-    }
+    let prefix = ctx.repo.layout.prefix.as_slice();
+    let cwd = prefix.strip_suffix(b"/").unwrap_or(prefix);
+    let paths = fori_repo::Pathspec::parse(prefix, &opts.paths)?;
+    let conversion = &ctx.repo.policies()?.conversion;
+    let mut scratch = Vec::new();
     let mut found = paths.exclusions();
     let mut attrs = Attributes::open(&ctx.repo)?;
     let index = (opts.worktree && ctx.repo.layout.worktree.is_some())
@@ -381,13 +377,38 @@ fn collect<H: HashKind>(
             continue;
         };
         let dir = matches!(item.mode, 0o040000 | 0o160000);
+        let relative = if cwd.is_empty() {
+            Some(path.as_slice())
+        } else if path == cwd {
+            Some(b"".as_slice())
+        } else {
+            path.strip_prefix(cwd).and_then(|tail| tail.strip_prefix(b"/"))
+        };
+        let ancestor = item.mode == 0o040000
+            && (path.is_empty() || cwd.strip_prefix(path.as_slice()).is_some_and(|s| s.starts_with(b"/")));
+        if relative.is_none() && !ancestor && opts.paths.is_empty() {
+            continue;
+        }
+        let mut recipe = None;
         let mut substitute = false;
         let mut binary = None;
         if !path.is_empty() {
             RepoPath::new(&path)?;
-            paths.mark_matches(&path, None, &mut found)?;
-            if item.mode != 0o040000 && !paths.matches(&path, None)? {
-                continue;
+            let a = match &mut cleaner {
+                Some(cleaner) => cleaner.attributes(&path, dir)?,
+                None => attrs.query(&path, dir),
+            };
+            paths.mark_matches(&path, Some(&a), &mut found)?;
+            if item.mode != 0o040000 {
+                if !paths.matches(&path, Some(&a))? {
+                    continue;
+                }
+                if relative.is_none() {
+                    if paths.only_negative() {
+                        continue;
+                    }
+                    return Err(Error::invalid("pathspec matches files outside the current directory"));
+                }
             }
             // Git flushes queued directories before checking export-ignore on a leaf.
             if item.mode != 0o040000
@@ -395,10 +416,6 @@ fn collect<H: HashKind>(
             {
                 *parent = true;
             }
-            let a = match &mut cleaner {
-                Some(cleaner) => cleaner.attributes(&path, dir)?,
-                None => attrs.query(&path, dir),
-            };
             if matches!(a.get(b"export-ignore"), Attribute::Set) {
                 continue;
             }
@@ -427,11 +444,8 @@ fn collect<H: HashKind>(
                 }
                 filtered.push((out.len(), driver.to_vec()));
             }
-            if [b"eol".as_slice(), b"text", b"ident", b"working-tree-encoding", b"crlf"]
-                .iter()
-                .any(|key| !matches!(a.get(key), Attribute::Unspecified))
-            {
-                return Err(Error::unsupported("archive conversion"));
+            if item.mode & 0o170000 == 0o100000 {
+                recipe = fori_work::checkout::Smudge::select(&a, conversion)?;
             }
         }
         let mut data = Vec::new();
@@ -439,7 +453,7 @@ fn collect<H: HashKind>(
             if directories.len() > limit {
                 return Err(Error::invalid("exceeded maximum allowed tree depth"));
             }
-            directories.push(false);
+            directories.push(relative.is_none_or(<[u8]>::is_empty));
             if reader.read(&item.id, &mut tree)? != ObjectKind::Tree {
                 return Err(Error::corrupt("expected archive tree"));
             }
@@ -469,6 +483,10 @@ fn collect<H: HashKind>(
             if reader.read(&item.id, &mut data)? != ObjectKind::Blob {
                 return Err(Error::corrupt("expected archive blob"));
             }
+            if let Some((recipe, eol)) = recipe {
+                let crlf = eol.convert(&data);
+                recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
+            }
             if substitute
                 && item.mode != 0o120000
                 && let Some(entry) = origin
@@ -476,11 +494,12 @@ fn collect<H: HashKind>(
                 data = expand(ctx, &data, entry, &mut described)?;
             }
         }
+        let Some(path) = relative else { continue };
         if path.is_empty() && !opts.prefix.ends_with(b"/") {
             continue;
         }
         let mut name = opts.prefix.to_vec();
-        name.extend_from_slice(&path);
+        name.extend_from_slice(path);
         // A prefix need not end in a slash. Its last component and the
         // first tree component can form a reserved name together.
         if !opts.prefix.is_empty() && !opts.prefix.ends_with(b"/") {

@@ -8,7 +8,7 @@ skip_commit () {
 	while test "$#" -ge 2; do map "$2"; shift 2; done
 }
 if test -n "$tree_filter$index_filter"; then
-	"$FORI" read-tree "$GIT_COMMIT" || exit 1
+	GIT_ALLOW_NULL_SHA1=1 "$FORI" read-tree "$GIT_COMMIT" || exit 1
 fi
 eval "$env_filter" </dev/null >&2 || exit 1
 if test -n "$tree_filter"; then

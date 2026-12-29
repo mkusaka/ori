@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod directory;
+
 enum Start<'a> {
     Rotate(&'a [u8]),
     Skip(&'a [u8]),
@@ -20,6 +22,8 @@ enum Start<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut start = None;
+    let mut directory = false;
+    let mut links = true;
     let mut gui = None;
     let mut name = None;
     let mut extcmd = None;
@@ -40,6 +44,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--tool-help" => return crate::mergetool::help(ctx, "difftool"),
+            b"-d" | b"--dir-diff" => directory = true,
+            b"--no-dir-diff" => directory = false,
+            b"--symlinks" => links = true,
+            b"--no-symlinks" => links = false,
             key @ (b"--rotate-to" | b"--skip-to") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 start = Some(if key == b"--rotate-to" {
@@ -91,9 +99,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(status);
     }
     let tool = Tool::prepare(&ctx.repo.config, name, extcmd, gui, prompt, trust)?;
+    let directory = directory.then_some(links);
     match ctx.repo.layout.format {
-        Format::Sha1 => launch::<Sha1>(ctx, &raw, &tool, start),
-        Format::Sha256 => launch::<Sha256>(ctx, &raw, &tool, start),
+        Format::Sha1 => launch::<Sha1>(ctx, &raw, &tool, start, directory),
+        Format::Sha256 => launch::<Sha256>(ctx, &raw, &tool, start, directory),
     }
 }
 
@@ -173,7 +182,13 @@ fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) ->
     Ok(Side::Blob(base, id))
 }
 
-fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool, start: Option<Start<'_>>) -> Result<ExitStatus> {
+fn launch<H: HashKind>(
+    ctx: &mut Context<'_>,
+    raw: &[u8],
+    tool: &Tool,
+    start: Option<Start<'_>>,
+    directory: Option<bool>,
+) -> Result<ExitStatus> {
     let root = ctx.root()?;
     let objects = ctx.objects::<H>()?;
     let mut fields = raw.split(|&b| b == 0);
@@ -189,14 +204,15 @@ fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool, start: Op
         let new = f.next().ok_or_else(invalid)?;
         let a = Id::<H>::parse(f.next().ok_or_else(invalid)?)?;
         let b = Id::<H>::parse(f.next().ok_or_else(invalid)?)?;
-        let status = f.next().and_then(|v| v.first()).ok_or_else(invalid)?;
+        let &status = f.next().and_then(|v| v.first()).ok_or_else(invalid)?;
         let first = fields.next().ok_or_else(invalid)?;
         let second = match status {
+            b'U' | b'T' if directory.is_some() => first,
             b'A' | b'M' | b'D' => first,
             b'R' | b'C' => fields.next().ok_or_else(invalid)?,
             _ => return Err(Error::refused("difftool: unmerged input or file type change")),
         };
-        pairs.push((OsStr::from_bytes(first), side(root, first, old, a)?, side(root, second, new, b)?));
+        pairs.push((OsStr::from_bytes(first), (old, a, status), (second, new, b)));
     }
     if let Some(start) = start {
         let value = match start {
@@ -214,6 +230,26 @@ fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool, start: Op
             }
         }
     }
+    if let Some(links) = directory {
+        let mut image = directory::Images::new()?;
+        for (first, (old, a, status), (second, new, b)) in pairs {
+            if status == b'U' {
+                continue;
+            }
+            let gitlink = old == b"160000" || new == b"160000";
+            if status != b'C' {
+                image.add(&objects, root, first.as_bytes(), (old, a), None, gitlink.then_some(false))?;
+            }
+            image.add(&objects, root, second, (new, b), Some(links), gitlink.then_some(a == b))?;
+        }
+        return image.run(ctx, tool);
+    }
+    let pairs = pairs
+        .into_iter()
+        .map(|(first, (old, a, _), (second, new, b))| {
+            Ok((first, side(root, first.as_bytes(), old, a)?, side(root, second, new, b)?))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let count = OsString::from(pairs.len().to_string());
     for (number, (path, old, new)) in (1usize..).zip(pairs) {
         let mut left = None;
