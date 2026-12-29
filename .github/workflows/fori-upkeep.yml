@@ -12,8 +12,11 @@ env:
   RUSTUP_TOOLCHAIN: 1.100.1
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
   SUITE: crates/fori/tests/compat
+  UPKEEP_SYSTEM: ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'Darwin' || 'Linux' }}
 jobs:
+  # The companion Mac push must not run the Linux release and stress suite twice.
   release:
+    if: &ordinary ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') }}
     runs-on: &linux ${{ vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 25
     steps: &release-build
@@ -35,23 +38,38 @@ jobs:
           if-no-files-found: error
   # Stress always runs on x64. The primary release is ARM when x64 is unset.
   hosted-release:
-    if: ${{ !vars.FORI_LINUX_X64 }}
+    if: ${{ !startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && !vars.FORI_LINUX_X64 }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     steps: *release-build
   interpose:
-    runs-on: *linux
-    timeout-minutes: 25
+    runs-on: &recovery-runner >-
+      ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && (vars.FORI_MACOS || 'macos-26') ||
+          vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 35
     steps:
       - *checkout
+      - name: Verify the selected recovery platform
+        run: |
+          uname -sm
+          test "$(uname -s)" = "$UPKEEP_SYSTEM"
       - uses: ./crates/fori/ci
         with:
-          mode: interpose
-      - shell: bash
+          mode: ${{ runner.os == 'macOS' && 'release' || 'interpose' }}
+      - name: Check both clients before distributing interruption trials
+        shell: bash
         run: |
-          cp "$FORI" linked-fori
-          printf '%s' "$HOME" | git hash-object --stdin >git-prefix
-          tar -czf linked-tools.tgz git-prefix linked-fori -C "$HOME/fori-work" upstream-install
+          PYTHONPATH="$SUITE" python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          from overlap import FORI, GIT, build_trace, require_dynamic
+          with TemporaryDirectory() as tmp:
+              root = Path(tmp).resolve()
+              trace = build_trace(root, io_errors=True)
+              for tool in (GIT, FORI):
+                  require_dynamic(tool, trace, root)
+          PY
+          bash "$SUITE/upkeep_install.sh" --pack-linked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: linked-tools
@@ -89,6 +107,8 @@ jobs:
         id: oracle
         shell: bash
         run: |
+          uname -sm
+          test "$(uname -s)" = "$UPKEEP_SYSTEM"
           bash crates/fori/ci/upstream.sh --verify
           git_bin="$HOME/fori-work/upstream-install/bin/git"
           probe=$(mktemp -d "$RUNNER_TEMP/probe.XXXXXXXX")
@@ -111,9 +131,10 @@ jobs:
           name: random-${{ matrix.os }}-${{ matrix.start }}
           path: run.log
   random-macos:
+    if: *ordinary
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
     timeout-minutes: 45
-    strategy:
+    strategy: &mac-random
       fail-fast: false
       matrix:
         os: [macos-26]
@@ -162,7 +183,7 @@ jobs:
             run.json
   linked:
     needs: interpose
-    runs-on: *linux
+    runs-on: *recovery-runner
     timeout-minutes: 10
     strategy: &interpose-matrix
       max-parallel: 2
@@ -194,7 +215,7 @@ jobs:
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
   recovery:
     needs: interpose
-    runs-on: *linux
+    runs-on: *recovery-runner
     timeout-minutes: 65
     strategy: *interpose-matrix
     steps:
@@ -260,6 +281,20 @@ jobs:
     timeout-minutes: 40
     strategy: *stress-matrix
     steps: *stress-steps
+  random-macos-shared:
+    if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
+    needs: interpose
+    runs-on: *recovery-runner
+    timeout-minutes: 45
+    strategy: *mac-random
+    steps:
+      - *checkout
+      - *download-tools
+      - *install-tools
+      - *local-git
+      - *verify-tools
+      - *random-trial
+      - *random-log
   scale:
     if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
     runs-on: macos-26

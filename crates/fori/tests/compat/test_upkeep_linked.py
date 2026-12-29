@@ -2,6 +2,7 @@
 import hashlib
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import unittest
@@ -11,6 +12,64 @@ from upkeep_linked import verify
 
 
 class ToolPrefix(unittest.TestCase):
+    def test_linked_round_trip_uses_consumer_git_on_darwin_even_with_matching_home(self):
+        script = Path(__file__).resolve().with_name('upkeep_install.sh')
+        for system in ('Darwin', 'Linux'):
+            with self.subTest(system=system), TemporaryDirectory(prefix='linked tools ') as tmp:
+                root = Path(tmp).resolve()
+                home = root / 'home'
+                marker = home / 'fori-work/upstream-install/marker'
+                marker.parent.mkdir(parents=True)
+                marker.write_text('producer')
+                binary = root / 'native'
+                binary.write_text('release')
+                binary.chmod(0o755)
+                cli = root / 'fori'
+                cli.symlink_to(binary)
+                output, exports = root / 'output', root / 'env'
+                output.touch()
+                env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(root), FORI=str(cli),
+                           UPKEEP_SYSTEM=system, GITHUB_OUTPUT=str(output), GITHUB_ENV=str(exports))
+                subprocess.run(['bash', script, '--pack-linked'], cwd=root, env=env, check=True)
+                members = subprocess.check_output(['tar', '-tzf', 'linked-tools.tgz'], cwd=root,
+                                                  text=True).splitlines()
+                if system == 'Darwin':
+                    self.assertEqual(members, ['linked-fori'])
+                else:
+                    self.assertIn('upstream-install/marker', members)
+                    self.assertIn('git-prefix', members)
+                marker.unlink()
+                marker.parent.rmdir()
+                cli.unlink()
+                binary.unlink()
+                subprocess.run(['bash', script], cwd=root, env=env, check=True)
+                installed = Path(exports.read_text().strip().removeprefix('FORI='))
+                self.assertFalse(installed.is_symlink())
+                self.assertTrue(os.access(installed, os.X_OK))
+                self.assertEqual(installed.read_text(), 'release')
+                if system == 'Darwin':
+                    self.assertEqual(output.read_text(), 'local_git=true\n')
+                    self.assertFalse(marker.parent.exists())
+                else:
+                    self.assertEqual(output.read_text(), '')
+                    self.assertEqual(marker.read_text(), 'producer')
+
+    def test_darwin_rejects_an_archived_symlink_before_exporting_the_client(self):
+        script = Path(__file__).resolve().with_name('upkeep_install.sh')
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            home = root / 'home'
+            home.mkdir()
+            binary = root / 'linked-fori'
+            binary.symlink_to(script)
+            env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(root), UPKEEP_SYSTEM='Darwin',
+                       GITHUB_OUTPUT=str(root / 'output'), GITHUB_ENV=str(root / 'env'))
+            subprocess.run(['tar', '-czf', 'linked-tools.tgz', 'linked-fori'], cwd=root, check=True)
+            result = subprocess.run(['bash', script], cwd=root, env=env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((root / 'env').exists())
+            self.assertFalse((root / 'output').exists())
+
     def test_release_requires_its_own_executable_before_installing_git(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
@@ -67,7 +126,7 @@ class ToolPrefix(unittest.TestCase):
                 env_file, output = base / 'env', base / 'output'
                 env_file.write_text('')
                 output.write_text('')
-                env = dict(os.environ, HOME=str(target), RUNNER_TEMP=str(base),
+                env = dict(os.environ, HOME=str(target), RUNNER_TEMP=str(base), UPKEEP_SYSTEM='Linux',
                            GITHUB_ENV=str(env_file), GITHUB_OUTPUT=str(output))
                 subprocess.run(['bash', script], cwd=base, env=env, check=True)
                 self.assertEqual(output.read_text(), 'local_git=true\n' if local else '')
@@ -79,6 +138,39 @@ class ToolPrefix(unittest.TestCase):
                 else:
                     self.assertEqual(installed.read_bytes(), b'artifact')
                     installed.write_bytes(b'peer')
+
+
+class RecoveryPlatform(unittest.TestCase):
+    def test_mac_push_skips_both_linux_producers_and_their_dependents(self):
+        root = Path(__file__).resolve().parents[4]
+        workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
+        ordinary = "!startsWith(github.ref_name, 'fori-ci/upkeep-mac-')"
+        self.assertIn('release:\n    if: &ordinary ${{ ' + ordinary + ' }}', workflow)
+        self.assertIn('hosted-release:\n    if: ${{ ' + ordinary + ' && !vars.FORI_LINUX_X64 }}', workflow)
+        for name in ('random', 'storage', 'stress', 'hosted-stress'):
+            producer = 'hosted-release' if name == 'hosted-stress' else 'release'
+            self.assertIn(f'\n  {name}:\n    needs: {producer}\n', workflow)
+
+    def test_build_and_trials_route_together_and_verify_the_kernel(self):
+        root = Path(__file__).resolve().parents[4]
+        workflow = (root / '.github/workflows/fori-upkeep.yml').read_text()
+        self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'Darwin' || 'Linux'", workflow)
+        producer = workflow.split('\n  interpose:', 1)[1].split('\n  random:', 1)[0]
+        self.assertIn('runs-on: &recovery-runner', producer)
+        self.assertIn("startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && (vars.FORI_MACOS || 'macos-26')", producer)
+        self.assertIn("runner.os == 'macOS' && 'release' || 'interpose'", producer)
+        self.assertLess(producer.index('require_dynamic(tool, trace, root)'), producer.index('--pack-linked'))
+        guard = 'test "$(uname -s)" = "$UPKEEP_SYSTEM"'
+        self.assertIn(guard, producer)
+        oracle = workflow.split('- &verify-tools', 1)[1].split('- &random-trial', 1)[0]
+        self.assertIn(guard, oracle)
+        for name in ('linked', 'recovery', 'random-macos-shared'):
+            start = workflow.split(f'\n  {name}:', 1)[1]
+            job = re.split(r'\n  \S', start, maxsplit=1)[0]
+            self.assertIn('- *verify-tools', job)
+            self.assertIn('needs: interpose', job)
+            self.assertIn('runs-on: *recovery-runner', job)
+            self.assertIn('- *local-git', job)
 
 
 class Receipts(unittest.TestCase):

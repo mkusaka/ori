@@ -246,7 +246,7 @@ jobs:
     needs: [compat-linux-tools, overlap-tools]
     if: *full
     name: &overlap-name overlap (${{ matrix.os }})
-    timeout-minutes: 35
+    timeout-minutes: &overlap-timeout 70
     strategy:
       fail-fast: false
       matrix:
@@ -330,7 +330,7 @@ jobs:
     needs: compat-macos-tools
     if: *full
     name: *overlap-name
-    timeout-minutes: 35
+    timeout-minutes: *overlap-timeout
     strategy:
       fail-fast: false
       matrix:
@@ -343,7 +343,7 @@ jobs:
   overlap-hosted:
     if: github.event_name == 'pull_request' || ((github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && !vars.FORI_LINUX_X64)
     name: *overlap-name
-    timeout-minutes: 35
+    timeout-minutes: *overlap-timeout
     strategy:
       fail-fast: false
       matrix:

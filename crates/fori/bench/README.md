@@ -202,7 +202,16 @@ small synthetic repositories for both hashes and both reference backends.
 Leave `select.txt` absent. The harness checks the actual storage format and
 keeps the four sets of results separate. Public packs remain SHA-1.
 `fori-ci/upkeep-mac-*` selects macOS instead of Linux for the upkeep timing
-jobs, including a case-sensitive volume for the kernel.
+jobs, including a case-sensitive volume for the kernel. The timing jobs stay
+on hosted machines. Linked-worktree and recovery trials on this branch also
+run on macOS, using the configured functional runner or the hosted fallback.
+The producer and consumers print and verify the kernel name. Check the logs
+rather than inferring the platform from an old branch name.
+
+Use a regular `fori-ci/upkeep-*` branch for Linux recovery, storage, stress
+and all Linux random seeds. The Mac branch does not repeat that Linux work.
+Both runs retain the macOS random sample. Compare the four formats and each
+recovery command separately; a skipped or failed setup supplies no evidence.
 
 `cherry-pick-packed` and `revert` use isolated, packed-only one-step histories
 on the small panel. Restore the tracked file as well as the repository before

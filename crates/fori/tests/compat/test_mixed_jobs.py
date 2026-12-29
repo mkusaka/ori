@@ -146,6 +146,9 @@ class MixedJobs(unittest.TestCase):
         self.assertNotIn('needs:', hosted)
         self.assertIn('local: [true]', hosted)
         self.assertEqual(jobs.count('steps: *overlap-steps'), 2)
+        self.assertIn('timeout-minutes: &overlap-timeout 70', linux)
+        for consumer in (mac, hosted):
+            self.assertIn('timeout-minutes: *overlap-timeout', consumer)
         self.assertLess(linux.index('compat_clients.sh restore-dynamic'), linux.index('refs/tests/stopped.py'))
         self.assertIn('fetch_interrupted.py "$FORI"', linux)
         self.assertIn('metrics.sh "$PWD/crates/fori/target/release/fori"', linux)
