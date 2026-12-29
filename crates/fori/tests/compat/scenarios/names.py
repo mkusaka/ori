@@ -219,6 +219,27 @@ def alternating(r):
         r.setup('tag', 'checkpoint-' + str(index), 'HEAD')
 
 
+def maintenance_lock(r):
+    seed(r)
+    lock = r.write('.git/objects/maintenance.lock', b'held')
+    yield step('maintenance', 'run', '--task=pack-refs')
+    assert lock.read_bytes() == b'held'
+    lock.unlink()
+    yield step('maintenance', 'run', '--task=pack-refs')
+    yield step('show-ref')
+
+
+def worktree_config_lock(r):
+    seed(r)
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    lock = r.write('.git/config.worktree.lock', b'held')
+    yield step('config', 'set', '--worktree', 'demo.key', 'saved')
+    assert lock.read_bytes() == b'held'
+    lock.unlink()
+    yield step('config', 'set', '--worktree', 'demo.key', 'saved')
+    yield step('config', 'get', '--worktree', 'demo.key')
+
+
 def held_locks(r):
     seed(r)
     r.setup('config', 'core.filesRefLockTimeout', '0')
@@ -1331,6 +1352,8 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-writers': ref_uri_writers,
          'names.ref-uri-readers': ref_uri_readers,
          'names.ref-uri-verify': ref_uri_verify,
+         'names.maintenance-lock': maintenance_lock,
+         'names.worktree-config-lock': worktree_config_lock,
          'names.ref-uri-add': ref_uri_add,
          'names.config-origins': config_origins,
          'names.ref-spelling': ref_spelling,

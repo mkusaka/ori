@@ -1,4 +1,5 @@
 """Stopped names writers vs commit, fetch and maintenance, in both client orders."""
+import os
 import shutil
 from itertools import product
 from pathlib import Path
@@ -31,6 +32,19 @@ def receipt(r, writer):
         check(not (r.dot / 'worktrees/linked').exists() and not (r.base / 'linked').exists(), 'stale worktree')
     else:
         check(r.git('config get demo.key') == b'value', 'lost config')
+
+
+def incomplete(base, trace):
+    r = Repo(base, FORI, trace, True)
+    oid = r.git('hash-object -w --stdin', b'pending').decode()
+    blob = r.dot / 'objects' / oid[:2] / oid[2:]
+    os.utime(blob, (1, 1))
+    admin = r.dot / 'worktrees/partial'
+    admin.mkdir(parents=True)
+    for reason, diagnostic in ((b'initializing\n', b'retry'), (b'saved\n', b'is broken')):
+        (admin / 'locked').write_bytes(reason)
+        result = r.run('gc --prune=now --quiet', exe=FORI)
+        check(result.returncode == 128 and diagnostic in result.stderr and blob.is_file(), result)
 
 
 def matrix(base, trace, table):
@@ -67,6 +81,9 @@ def matrix(base, trace, table):
                 maintenance, result = r.overlap(peer, gate, writer, pause_candidate=not candidate, other_input=data)
             else:
                 result, maintenance = r.overlap(writer, gate, peer, pause_candidate=candidate, stdin=data)
+            if table and writer.startswith('worktree add') and not candidate and not reverse and peer == 'gc --quiet':
+                check(maintenance == 128 and not result, 'collector did not stop for initializing worktree')
+                r.run('gc --quiet', exe=FORI).check_returncode()
             if not result:
                 receipt(r, writer)
             if not maintenance and peer.startswith('commit'):
@@ -82,7 +99,7 @@ def matrix(base, trace, table):
                 check(table and not result and len(r.errors) == 1 and (
                     (peer == 'pack-refs --all' and maintenance == 255 and 'data concurrently modified' in r.errors[0])
                     or (peer == 'gc --quiet' and maintenance == 128 and writer.startswith('worktree add')
-                        and 'reftable stack for worktree' in r.errors[0])), r.errors)
+                        and 'is initializing; retry after worktree add finishes' in r.errors[0])), r.errors)
     print('reftable' if table else 'files', number, 'cases: all acknowledged updates retained', flush=True)
 
 
@@ -92,5 +109,6 @@ if __name__ == '__main__':
         trace = build_trace(root)
         for tool in (GIT, FORI):
             require_dynamic(tool, trace, root)
+        incomplete(root / 'incomplete', trace)
         for tables in (False, True):
             matrix(root / str(tables), trace, tables)

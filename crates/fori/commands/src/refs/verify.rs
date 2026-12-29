@@ -140,6 +140,18 @@ fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity
                         && matches!(e.reason(), fori_core::Reason::Io { .. })
                         && let Some(id) = dir.file_name()
                     {
+                        let admin = worktrees.join(id);
+                        let lock = admin.join("locked");
+                        if !dir.join("reftable/tables.list").exists()
+                            && lock.symlink_metadata().is_ok_and(|m| m.is_file())
+                            && let Ok(Some(reason)) = crate::worktree::read(&lock)
+                            && (reason == b"initializing" || (reason.is_empty() && !admin.join("gitdir").exists()))
+                        {
+                            return Error::invalid(format!(
+                                "worktree '{}' is initializing; retry after worktree add finishes",
+                                id.to_string_lossy()
+                            ));
+                        }
                         return Error::invalid(format!(
                             "reftable stack for worktree '{}' is broken",
                             id.to_string_lossy()
