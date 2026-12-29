@@ -84,7 +84,7 @@ use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use fori_repo::Attribute;
 use fori_work::Cleaner;
 use image::{Image, Rules, Whitespace};
-use index::{Source, Target};
+use index::{Preimage, Source, Target};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
@@ -412,9 +412,8 @@ fn process(
                 return Ok((status, report));
             }
             let styles = std::iter::repeat_n((opts.rules.style, opts.favor, Driver::Auto, 7), patches.len());
-            let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated, _| {
-                Source::local(cwd, patch, vacated)
-            })?;
+            let plan =
+                prepare::<Sha1>(cwd, None, None, &mut opts, &patches, styles, |patch, _, _| Source::local(cwd, patch))?;
             plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
         };
     }
@@ -445,11 +444,16 @@ struct Plan {
 }
 impl Plan {
     fn reject(&mut self, name: &[u8], opts: &Options) {
+        self.problem(name, b"patch does not apply", opts);
+    }
+    fn problem(&mut self, name: &[u8], message: &[u8], opts: &Options) {
         self.failed = true;
         if !opts.quiet {
             self.notes.extend_from_slice(b"error: ");
             self.notes.extend_from_slice(name);
-            self.notes.extend_from_slice(b": patch does not apply\n");
+            self.notes.extend_from_slice(b": ");
+            self.notes.extend_from_slice(message);
+            self.notes.push(b'\n');
         }
     }
     fn record(
@@ -488,6 +492,7 @@ impl Plan {
         p: &parse::Patch<'_>,
         opts: &Options,
         source: Source,
+        obstruction: Option<&[u8]>,
     ) -> Result<()> {
         let name = p.name()?;
         let Source { identity: before, mode: prior, bytes: data } = source;
@@ -511,27 +516,24 @@ impl Plan {
             }
             self.missing.push((old.clone(), data.clone(), mode));
         }
+        if let Some(reason) = obstruction {
+            self.problem(name, reason, opts);
+            return Ok(());
+        }
         let deleted = opts.mail_subject.is_some() && prior.is_none() && p.old.is_some();
         let add_add = opts.three && p.old.is_none() && prior.is_some();
         if add_add && opts.mail_subject.is_none() && p.after.is_some() && p.after != prior {
             return Err(Error::unsupported("three-way addition with different modes"));
         }
         let verbose = (opts.reject || opts.verbose) && !opts.quiet;
-        let mut quoted = Vec::new();
-        if verbose {
-            fori_diff::quote_path(&mut quoted, name, opts.quote);
-        }
-        let path = String::from_utf8_lossy(if verbose { &quoted } else { name });
-        if verbose {
-            writeln!(self.notes, "Checking patch {path}...").map_err(crate::output_error)?;
-        }
+        let path = p.old.as_deref().unwrap_or(name);
         let mode = p.after.or(prior).unwrap_or(0o100644);
         if let Some(store) = store
             && (p.old.is_some() || add_add && (opts.mail_subject.is_none() || before.is_some()))
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), prior, opts, self)?
         {
             if verbose && !opts.check {
-                writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
+                p.progress(&mut self.results, b"Applied patch ", b" cleanly.\n", opts.quote);
             }
             self.errors = self.errors.saturating_add(merged.errors);
             let mode = merged.sides.modes.result();
@@ -596,10 +598,12 @@ impl Plan {
                 self.notes.push(b'\n');
             }
             if !opts.quiet {
-                writeln!(self.notes, "error: patch failed: {path}:{}", hunk.old).map_err(crate::output_error)?;
+                self.notes.extend_from_slice(b"error: patch failed: ");
+                self.notes.extend_from_slice(path);
+                writeln!(self.notes, ":{}", hunk.old).map_err(crate::output_error)?;
             }
             if !opts.reject {
-                self.reject(name, opts);
+                self.reject(path, opts);
                 return Ok(());
             }
             self.failed = true;
@@ -615,12 +619,12 @@ impl Plan {
         }
         if verbose && !opts.check {
             if failed.is_empty() {
-                writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
+                p.progress(&mut self.results, b"Applied patch ", b" cleanly.\n", opts.quote);
             } else {
                 let count = failed.len();
                 let plural = if count == 1 { "" } else { "s" };
-                writeln!(self.results, "Applying patch {path} with {count} reject{plural}...")
-                    .map_err(crate::output_error)?;
+                let suffix = format!(" with {count} reject{plural}...\n");
+                p.progress(&mut self.results, b"Applying patch ", suffix.as_bytes(), opts.quote);
                 for n in failed {
                     writeln!(self.results, "Rejected hunk #{n}.").map_err(crate::output_error)?;
                 }
@@ -642,7 +646,8 @@ impl Plan {
                 self.whitespace.push(b'\n');
             }
             if image.blank_eof {
-                writeln!(self.whitespace, "{path}: new blank line at EOF.").map_err(crate::output_error)?;
+                self.whitespace.extend_from_slice(path);
+                self.whitespace.extend_from_slice(b": new blank line at EOF.\n");
             }
         }
         self.errors = self.errors.saturating_add(image.errors);
@@ -966,18 +971,19 @@ fn execute<H: HashKind>(
     let mut cleaner = (target != Target::Cached)
         .then(|| Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ())))
         .transpose()?;
-    let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated, opts| {
-        Source::load(ctx, &index, &store, patch, opts, vacated, |name, source| {
-            if source.identity.is_some()
-                && source.mode != Some(0o120000)
-                && let Some(cleaner) = &mut cleaner
-            {
-                check_filter(&cleaner.attributes(name, false)?)?;
-                cleaner.convert_input(name, &mut source.bytes)?;
-            }
-            Ok(())
-        })
-    })?;
+    let mut plan =
+        prepare(root, Some(&store), Some(&index), &mut options, patches, attrs.styles, |patch, vacated, opts| {
+            Source::load(ctx, &index, &store, patch, opts, vacated, |name, source| {
+                if source.identity.is_some()
+                    && source.mode != Some(0o120000)
+                    && let Some(cleaner) = &mut cleaner
+                {
+                    check_filter(&cleaner.attributes(name, false)?)?;
+                    cleaner.convert_input(name, &mut source.bytes)?;
+                }
+                Ok(())
+            })
+        })?;
     drop(cleaner);
     let mut scratch = Vec::new();
     let mut checkout = |name: &[u8], bytes: &mut Vec<u8>| -> Result<()> {
@@ -1132,10 +1138,11 @@ fn check_links(
 fn prepare<H: HashKind>(
     root: &Path,
     store: Option<&fori_odb::ObjectStore<H>>,
+    index: Option<&Snapshot<H>>,
     options: &mut Options,
     patches: &[parse::Patch<'_>],
     styles: impl IntoIterator<Item = (space::Style, Favor, Driver, u16)>,
-    mut load: impl FnMut(&parse::Patch<'_>, bool, &Options) -> Result<Option<Source>>,
+    mut load: impl FnMut(&parse::Patch<'_>, bool, &Options) -> Result<Preimage>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
     // Separate diffs in a concatenated patch see earlier results. Keep a
@@ -1214,33 +1221,47 @@ fn prepare<H: HashKind>(
         {
             return Err(Error::unsupported("overlapping three-way, reject or copy patch"));
         }
+        if (opts.reject || opts.verbose) && !opts.quiet {
+            patch.progress(&mut plan.notes, b"Checking patch ", b"...\n", opts.quote);
+        }
         if patch.new != patch.old && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_some()) {
             plan.reject(patch.name()?, opts);
             continue;
         }
+        let vacated = cycle || target.is_some() || patch.new.as_deref().is_some_and(|name| removals.clears(name));
         let source = if let Some(i) = prior {
             let earlier = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
-            earlier.result.take().map(|(bytes, mode)| Source { identity: earlier.expected, mode: Some(mode), bytes })
-        } else {
-            let vacated = cycle || target.is_some() || patch.new.as_deref().is_some_and(|name| removals.clears(name));
-            load(patch, vacated, opts)?
-        };
-        let Some(source) = source else {
-            if opts.target == Target::Worktree && prior.is_none() && patch.old == patch.new {
-                plan.failed = true;
-                if !opts.quiet {
-                    plan.notes.extend_from_slice(b"error: ");
-                    plan.notes.extend_from_slice(patch.name()?);
-                    plan.notes.extend_from_slice(b": No such file or directory\n");
-                }
+            let Some((bytes, mode)) = earlier.result.take() else {
+                plan.reject(patch.name()?, opts);
                 continue;
+            };
+            Source { identity: earlier.expected, mode: Some(mode), bytes }
+        } else {
+            match load(patch, vacated, opts)? {
+                Preimage::Ready(source) => source,
+                failure => {
+                    let reason: &[u8] = match failure {
+                        Preimage::Mismatch => b"does not match index",
+                        _ if opts.target == Target::Worktree => b"No such file or directory",
+                        _ => b"does not exist in index",
+                    };
+                    plan.problem(patch.old.as_deref().unwrap_or(patch.name()?), reason, opts);
+                    continue;
+                }
             }
-            plan.reject(patch.name()?, opts);
-            continue;
+        };
+        let obstruction = if !vacated
+            && patch.old != patch.new
+            && (patch.old.is_some() || source.mode.is_none())
+            && let Some(new) = &patch.new
+        {
+            index::obstruction(root, index, new, opts.target)?
+        } else {
+            None
         };
         let start = plan.changes.len();
         let checkouts = plan.missing.len();
-        plan.prepare(root, store, patch, opts, source)?;
+        plan.prepare(root, store, patch, opts, source, obstruction)?;
         if prior.is_some() {
             plan.missing.truncate(checkouts);
         }
