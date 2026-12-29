@@ -17,6 +17,7 @@ on:
   push:
     branches: [main]
     paths:
+      - 'crates/fori/commands/src/repack/cruft/selection.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
