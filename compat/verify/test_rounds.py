@@ -2,6 +2,7 @@
 
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -138,6 +139,23 @@ class VerusReuse(unittest.TestCase):
             unrelated = ('root', 'crates/gitcore/src/lib.rs', 'x', 'y', 'postcondition not satisfied')
             with self.assertRaisesRegex(SystemExit, 'not an input'):
                 run.verus_control(path, unrelated, log, args)
+
+
+class ProofTotals(unittest.TestCase):
+    def test_absent_and_partial_uploads_both_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'items').write_text('F09\nF09-control1\n')
+            command = [sys.executable, str(Path(__file__).resolve().with_name('count.py')), '--total', 'items', 'results']
+            missing = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn('Missing proof results: results', missing.stderr)
+            self.assertNotIn('Traceback', missing.stderr)
+            (root / 'results').mkdir()
+            (root / 'results/one.tsv').write_text('item\tstatus\tmessage\nF09\tok proved\tproved\n')
+            partial = subprocess.run(command, cwd=root, capture_output=True, text=True)
+            self.assertEqual(partial.returncode, 1)
+            self.assertIn('F09-control1: 0 results', partial.stdout)
 
 
 class ControlRounds(unittest.TestCase):

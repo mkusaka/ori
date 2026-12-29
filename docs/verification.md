@@ -353,6 +353,37 @@ and the distinction between explicit and temporary keeps. Lock coordination,
 path stability, adoption, marker and keep ownership, durability and visibility
 to other processes are outside the proof.
 
+### F09 — delta instruction bytes and output bounds
+
+`compat/verify/fori_delta.rs` imports the production functions in
+`crates/fori/odb/src/delta/segment.rs`. `delta::apply` uses them when reading
+packed objects, resolving received deltas and applying binary patches.
+
+* `literal` accepts exactly opcodes 1 through 127 with enough input. The two
+  returned slices are the indicated prefix and the remaining instructions.
+  Together they reproduce the input, and the remainder is strictly shorter.
+* `masks` separates the four offset flags and three count flags. A bit-vector
+  assertion connects the shifts and masks to division and remainder. For every
+  copy opcode, the two masks and the high bit reconstruct the original byte.
+* `copy` treats a decoded count of zero as 65,536 bytes. It succeeds exactly
+  when the mathematical end is within the base, and returns that exact range.
+  Splitting at the offset and then at the count avoids forming a machine-sized
+  sum that could wrap.
+* `fits` accepts exactly when the mathematical sum of bytes already produced
+  and the next segment length is at most the declared target. This includes
+  equality and excludes machine overflow, even at the largest target. The
+  harness composes two accepted lengths and checks their exact cumulative end.
+
+Fourteen controls change literal boundaries or consumption, corrupt copy masks,
+select the wrong source bytes, lose the zero-count convention, or mischeck the
+output limit. Rust tests also exercise truncated instructions, a full 64 KiB
+copy ending at the source boundary, and rejection before an oversized append.
+
+The proof covers one decoded instruction, not the complete interpreter. It
+assumes the caller supplies the correct input, base, decoded offset and count,
+current output length and target. Header and field parsing, dispatch, buffer
+allocation, append, final length validation and object identity are not proved.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
