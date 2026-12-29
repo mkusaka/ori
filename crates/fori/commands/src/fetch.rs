@@ -10,7 +10,7 @@ use crate::{
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
-use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_refs::{Change, Edit, Follow, RefName};
 use std::{
     ffi::{OsStr, OsString},
     io::{self, Read, Write},
@@ -583,6 +583,7 @@ fn execute_for<H: HashKind>(
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
+    let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
     let Some(mut peer) = transfer::contact(config, &ctx.cwd, &remote.url, upload, None, None, opts.verbose)? else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return failed_transfer::<H>(ctx, &opts, error);
@@ -595,7 +596,7 @@ fn execute_for<H: HashKind>(
         opts.filter = Some(transfer::promisor::automatic(offered)?);
     }
     let peer = server.apply(peer)?;
-    let request = Request { action, opts, remote: &remote, specs, configured };
+    let request = Request { action, opts, remote: &remote, specs, configured, observed };
     let mut output = Vec::new();
     let status = fetch::<H>(ctx, request, peer, &mut output, deferred)?;
     if deferred.is_some() {
@@ -783,7 +784,8 @@ fn prefetch(specs: &[Spec<'_>]) -> Vec<Vec<u8>> {
         .collect()
 }
 
-struct Request<'a> {
+struct Request<'a, H: HashKind> {
+    observed: std::collections::HashMap<Vec<u8>, Id<H>>,
     action: &'a [u8],
     opts: Options,
     remote: &'a Remote<'a>,
@@ -819,7 +821,7 @@ fn refused_ids<H: HashKind>(
 
 fn fetch<H: HashKind>(
     ctx: &Context<'_>,
-    request: Request<'_>,
+    request: Request<'_, H>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
     deferred: &mut Option<submodules::Pending<H>>,
@@ -830,7 +832,7 @@ fn fetch<H: HashKind>(
         }
         return submodules::fetch::<H>(ctx, request, peer, out, deferred);
     }
-    let Request { action, opts, remote, specs, configured } = request;
+    let Request { action, opts, remote, specs, configured, observed } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
     let ids = (!opts.restrict.is_empty())
@@ -919,7 +921,7 @@ fn fetch<H: HashKind>(
             return Err(err);
         }
     };
-    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
     let connectivity = if opts.depth.is_none() && opts.filter.is_none() && !opts.existing_promises && !rows.is_empty() {
         crate::rev_list::FetchCheck::prepare(ctx, &*refs)?
     } else {
@@ -945,8 +947,7 @@ fn fetch<H: HashKind>(
         deletions.push(Edit {
             name,
             change: Change::Delete,
-            // An explicit custom mapping must not delete a concurrent replacement.
-            expected: if opts.refmap && configured.is_empty() { Expected::Id(*id) } else { Expected::Any },
+            expected: updates::expected(&observed, name.as_bytes()),
             follow: Follow::NoDeref,
             message: b"fetch: prune",
         });
@@ -1005,7 +1006,7 @@ fn fetch<H: HashKind>(
         if write_head && !opts.append {
             fetch_head::<H>(ctx, &[], &remote.url, false)?;
         }
-        effects::refs::publish(ctx, &*refs, &deletions, false)?;
+        updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
         deletions.clear();
     }
     // Legacy servers must explicitly allow requests by object ID. Only
@@ -1070,7 +1071,7 @@ fn fetch<H: HashKind>(
     if plan.follow_tags {
         let active = if specs.is_empty() { &configured } else { &specs };
         backfill = plan.backfill(&list, active, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             let mut present = Vec::new();

@@ -1,0 +1,21 @@
+-l --list|list tags matching patterns
+-n[<n>]|show annotation lines
+-a --annotate|create a tag object
+-f --force|replace an existing tag
+-d --delete|remove named tags
+--create-reflog|enable reflog recording
+-m --message <text> -F --file <file>|supply annotation text
+-e --edit|edit the annotation
+--cleanup=<mode>|choose cleanup rules
+--trailer <text> --no-trailer|append or clear trailers
+-s --sign --no-sign -u --local-user <key>|control tag signing
+-v --verify|verify signatures
+--contains --with --no-contains --without|filter by ancestor
+--merged [<commit>] --no-merged [<commit>]|filter by reachability
+--points-at <object>|match a specific target
+-i --ignore-case --no-ignore-case|control case folding
+--format=<format>|format each tag
+--sort=<key> --no-sort|set or reset ordering
+--omit-empty --no-omit-empty|control empty output lines
+--column[=<style>] --no-column|arrange names in columns
+--color[=<when>] --no-color|control colors

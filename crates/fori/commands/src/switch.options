@@ -1,0 +1,13 @@
+-c --create <branch>|create and switch to a branch
+-C --force-create <branch>|create or reset a branch
+--orphan <branch>|start an unborn branch
+-d --detach|check out a commit without a branch
+-t --track[=<mode>] --no-track|configure upstream tracking
+--guess --no-guess|infer a branch from remote matches
+-f --force --discard-changes|discard local changes
+-m --merge --no-merge|try to carry local changes across
+--conflict=<style> --no-conflict|choose conflict marker style
+--overwrite-ignore --no-overwrite-ignore|control replacement of ignored files
+--ignore-other-worktrees --no-ignore-other-worktrees|control the branch occupancy check
+--recurse-submodules --no-recurse-submodules|update populated submodules
+-q --quiet|suppress checkout messages

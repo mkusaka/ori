@@ -1,0 +1,22 @@
+-u --set-upstream --no-set-upstream|record tracking for successful branches
+--all --branches|push all local branches
+--mirror|mirror all refs, including deletions
+-d --delete|remove destination refs
+--prune --no-prune|remove unmatched destinations
+--tags|send all tags
+--follow-tags --no-follow-tags|include reachable annotated tags
+-f --force --no-force|allow non-fast-forward updates
+--force-with-lease[=<ref>[:<expect>]]|require the expected remote tip
+--no-force-with-lease|clear lease requirements
+--force-if-includes --no-force-if-includes|check integration of tracking updates
+--atomic --no-atomic|request an all-or-nothing remote update
+--recurse-submodules=<mode> --no-recurse-submodules|check or push child commits
+--thin --no-thin|allow deltas against remote objects
+--receive-pack=<program> --exec=<program>|select the receiving service
+-o --push-option=<value> --no-push-option|send or reset server options
+--no-verify|skip the pre-push hook
+--no-signed --signed=false|disable push certificates; signing is unsupported
+-n --dry-run|preview without updating refs
+--porcelain|print machine-readable results
+--progress --no-progress|control pack progress
+-q --quiet -v --verbose|adjust reporting detail

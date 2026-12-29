@@ -15,7 +15,7 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_net::session::push::{Rewrite, Status, Update};
 use fori_odb::{ObjectStore, PackOptions};
-use fori_refs::{Change, Edit, Expected, Follow, RefName};
+use fori_refs::{Change, Edit, Follow, RefName};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -617,6 +617,12 @@ fn push_url<H: HashKind>(
     } else {
         None
     };
+    let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
+    let observed = if opts.dry || opts.plumbing || tracking.is_empty() {
+        HashMap::new()
+    } else {
+        transfer::updates::tracking(&*refs, &[], tracking)?
+    };
     let peer = transfer::open_push(config, &ctx.cwd, url, receive, opts.verbosity)?;
     let mut bases = Vec::new();
     let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
@@ -1008,7 +1014,6 @@ fn push_url<H: HashKind>(
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
-        let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
         for row in &rows {
             if let Some(name) = tracking_name(tracking, row.change.name, &mut scratch)?
                 && row.refusal.is_none()
@@ -1018,11 +1023,11 @@ fn push_url<H: HashKind>(
                 let edit = Edit {
                     name,
                     change,
-                    expected: Expected::Any,
+                    expected: transfer::updates::expected(&observed, name.as_bytes()),
                     follow: Follow::Dereference,
                     message: b"update by push",
                 };
-                refs::publish(ctx, &*refs, &[edit], false)?;
+                transfer::updates::publish_tracking(ctx, &*refs, &[edit], &[])?;
                 if opts.verbosity > 0 {
                     tracked.push(name.as_bytes().to_vec());
                 }

@@ -1,0 +1,50 @@
+--cached --staged|compare the index with a tree
+--no-index|compare two paths directly
+--merge-base|compare against a shared ancestor
+-R|reverse the comparison
+--relative[=<path>] --no-relative|limit paths to a directory
+--max-depth=<n>|limit directory traversal
+-p -u --patch -s --no-patch|control patch output
+--raw --patch-with-raw --patch-with-stat|include raw records or statistics
+--name-only --name-status|list changed paths
+-z|terminate path records with NUL
+--summary --compact-summary|summarize file and mode changes
+--stat --shortstat --numstat|show change counts
+--stat-width=<n> --stat-count=<n>|limit diffstat width and rows
+--stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns
+-X --dirstat[=<params>] --dirstat-by-file --cumulative|show directory contributions
+--check|report whitespace problems
+--ws-error-highlight=<kind>|select whitespace highlighting
+-U --unified=<n> --inter-hunk-context=<n>|adjust context and hunk separation
+-W --function-context --no-function-context|include whole functions
+--indent-heuristic --no-indent-heuristic|align changes with indentation
+--diff-algorithm=<name> --minimal|select a comparison algorithm
+--patience --histogram --anchored=<text>|choose matching rules
+-w --ignore-all-space -b --ignore-space-change|ignore whitespace differences
+--ignore-space-at-eol --ignore-cr-at-eol|ignore line-ending differences
+--ignore-blank-lines|skip blank-only changes
+-I --ignore-matching-lines=<regex>|skip changes matching a pattern
+-a --text --binary --no-binary|control binary file handling
+--textconv --no-textconv --ext-diff --no-ext-diff|control external conversions
+--word-diff[=<mode>] --word-diff-regex=<regex>|highlight word changes
+--color-words[=<regex>] --color[=<when>] --no-color|control output colors
+--color-moved[=<mode>] --no-color-moved|highlight moved lines
+--color-moved-ws=<mode> --no-color-moved-ws|set whitespace rules for moved lines
+--src-prefix=<text> --dst-prefix=<text> --line-prefix=<text>|set path and line prefixes
+--default-prefix --no-prefix|reset or remove prefixes
+--output-indicator-new=<c> --output-indicator-old=<c>|choose added and deleted line markers
+--output-indicator-context=<c>|choose the context marker
+--abbrev[=<n>] --no-abbrev --full-index|control object name length
+-M --find-renames[=<score>] --no-renames|control rename detection
+-C --find-copies[=<score>] -l<n>|find copies or limit detection work
+--find-copies-harder --no-find-copies-harder|consider unchanged copy sources
+-B --break-rewrites -D --irreversible-delete|split rewrites or omit deleted text
+--ignore-submodules[=<when>] --submodule[=<format>]|control nested diffs
+--diff-filter=<letters>|select change types
+-S<string> -G<regex> --find-object=<id>|search for changed occurrences
+--pickaxe-all --pickaxe-regex|configure change searches
+-O<file> --rotate-to=<path> --skip-to=<path>|control path order
+-r --root --no-commit-id|control traversal and root display
+-c --cc|show combined changes
+--output=<file>|write results to a file
+--quiet --exit-code|control output and difference status

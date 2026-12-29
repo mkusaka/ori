@@ -1,0 +1,21 @@
+--abort --continue --quit|manage an interrupted merge
+--ff --no-ff --ff-only|choose fast-forward policy
+--commit --no-commit|commit a clean merge automatically
+--squash --no-squash|combine changes without a merge commit
+--autostash --no-autostash|save and reapply local changes
+--allow-unrelated-histories|allow histories without a common base
+-s --strategy <name>|select a merge strategy
+-X --strategy-option <value>|configure the strategy
+--rerere-autoupdate --no-rerere-autoupdate|stage reused conflict resolutions
+--overwrite-ignore --no-overwrite-ignore|control replacement of ignored paths
+-m --message <text> -F --file <file>|supply the merge message
+--into-name <branch>|name the target in the message
+--log[=<n>] --no-log|include a short commit list
+-e --edit --no-edit|edit the merge message
+--cleanup=<mode>|choose message cleanup rules
+--signoff --no-signoff|control the sign-off trailer
+--verify --no-verify|control merge hooks
+--verify-signatures --no-verify-signatures|control tip signature checks
+-n --stat --no-stat --summary --no-summary|control the change summary
+--compact-summary --no-compact-summary|show mode changes in the summary
+-q --quiet -v --verbose|adjust reporting detail

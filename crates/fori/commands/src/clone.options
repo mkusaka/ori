@@ -1,0 +1,31 @@
+-b --branch <name>|check out a specific branch or tag
+-o --origin <name>|name the new remote
+-n --no-checkout|skip the initial checkout
+--bare --mirror|omit the worktree or mirror all refs
+-l --local --no-local|control local object copying
+--no-hardlinks|copy objects instead of linking them
+-s --shared --no-shared|borrow objects from the source
+--reference <repo> --reference-if-able <repo>|borrow objects from another repository
+--dissociate --no-dissociate|copy borrowed objects after cloning
+--single-branch --no-single-branch|limit history to one branch
+--no-tags|disable automatic tag following
+--depth <n>|limit history depth
+--shallow-since <date> --shallow-exclude <ref>|select shallow history boundaries
+--reject-shallow --no-reject-shallow|control shallow source acceptance
+--filter=<spec>|request a partial clone
+--sparse --no-sparse|start with a sparse worktree
+--recurse-submodules --recursive|initialize child repositories
+--no-recurse-submodules --no-recursive|skip child repositories
+--also-filter-submodules --no-also-filter-submodules|apply the filter to children
+--remote-submodules --no-remote-submodules|select child remote tips
+-j --jobs <n>|limit parallel child transfers
+--bundle-uri=<uri>|seed the clone from a bundle
+--separate-git-dir <dir>|place repository metadata elsewhere
+--ref-format=<type> --ref-storage-format=<type>|select the ref backend
+--object-storage-format=<type>|select object storage format
+--template=<dir>|copy repository templates
+-c --config <key=value>|set local configuration
+-u --upload-pack <program>|select the upload service
+--server-option=<value>|pass a protocol option
+-4 --ipv4 -6 --ipv6|select an address family
+-q --quiet -v --verbose|adjust output detail

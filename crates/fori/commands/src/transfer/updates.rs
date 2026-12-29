@@ -45,10 +45,51 @@ pub(crate) struct Update<'a, H: HashKind, State> {
     pub action: State,
 }
 
+// Take the observation before contacting the peer, not after a delayed advertisement.
+pub(crate) fn tracking<H: HashKind>(
+    refs: &dyn RefStore<H>,
+    specs: &[super::refspec::Spec<'_>],
+    configured: &[super::refspec::Spec<'_>],
+) -> Result<HashMap<Vec<u8>, Id<H>>> {
+    let mut observed = HashMap::new();
+    // The usual mapping needs only refs/remotes/<remote>/, not every remote.
+    let mut prefixes =
+        specs.iter().chain(configured).filter_map(|s| s.destination).filter_map(|dst| dst.split(|&c| c == b'*').next());
+    let Some(mut prefix) = prefixes.next() else { return Ok(observed) };
+    for next in prefixes {
+        let common = prefix.iter().zip(next).take_while(|(a, b)| a == b).count();
+        prefix = prefix.split_at(common).0;
+    }
+    // Spec::expand qualifies short destinations before publication.
+    if !prefix.starts_with(b"refs/") {
+        prefix = b"refs/";
+    }
+    ranges::ref_pages(refs, prefix, |page| {
+        observed.extend(page.rows().map(|r| (r.name.to_vec(), r.id)));
+        Ok(())
+    })?;
+    Ok(observed)
+}
+
+pub(crate) fn expected<H: HashKind>(observed: &HashMap<Vec<u8>, Id<H>>, name: &[u8]) -> Expected<'static, H> {
+    observed.get(name).copied().map_or(Expected::Missing, Expected::Id)
+}
+
+#[test]
+fn tracking_edits_require_the_original_tip_or_absence() -> Result<()> {
+    let old = Id::<fori_core::Sha1>::parse(b"1111111111111111111111111111111111111111")?;
+    let name = b"refs/remotes/origin/main";
+    let observed = HashMap::from([(name.to_vec(), old)]);
+    assert_eq!(expected(&observed, name), Expected::Id(old));
+    assert_eq!(expected(&observed, b"refs/remotes/origin/new"), Expected::Missing);
+    Ok(())
+}
+
 pub(crate) fn prepare<'a, H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     plan: &'a Plan<'_, H>,
+    observed: &HashMap<Vec<u8>, Id<H>>,
     force: bool,
     update_head: bool,
 ) -> Result<Vec<Mapped<'a, H>>> {
@@ -117,6 +158,19 @@ pub(crate) fn prepare<'a, H: HashKind>(
     });
     if explicit_symref {
         return Err(Error::unsupported("symbolic fetch destination"));
+    }
+    for row in &rows {
+        if let Some(name) = row.dest.map(RefName::as_bytes)
+            // Tags can be selected implicitly, outside the requested mappings.
+            && !name.starts_with(b"refs/tags/")
+            && row.old != Some(row.new)
+            && expected(observed, name) != row.old.map_or(Expected::Missing, Expected::Id)
+        {
+            return Err(Error::invalid(format!(
+                "tracking reference '{}' changed during fetch",
+                String::from_utf8_lossy(name)
+            )));
+        }
     }
     Ok(rows)
 }
@@ -195,6 +249,37 @@ pub(crate) enum Publication {
     DryRun,
 }
 
+// Push and prune report a null old ID to reference-transaction. Keep the
+// observation separate from that hook input and check it under the same locks.
+pub(crate) fn publish_tracking<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    tracking: &[Edit<'_, H>],
+    updates: &[Edit<'_, H>],
+) -> Result<()> {
+    if tracking.is_empty() {
+        return effects::refs::publish(ctx, refs, updates, false);
+    }
+    let mut edits: Vec<_> = tracking.iter().map(|edit| Edit { expected: Expected::Any, ..*edit }).collect();
+    edits.extend_from_slice(updates);
+    effects::refs::publish_with(ctx, refs, &edits, false, || {
+        for edit in tracking {
+            let current = match refs.read(edit.name)? {
+                Some(fori_refs::Target::Direct(id, _)) => Expected::Id(id),
+                None => Expected::Missing,
+                Some(fori_refs::Target::Symbolic(_)) => return Err(Error::invalid("symbolic tracking reference")),
+            };
+            if current != edit.expected {
+                return Err(Error::invalid(format!(
+                    "tracking reference '{}' changed during transfer",
+                    String::from_utf8_lossy(edit.name.as_bytes())
+                )));
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -212,7 +297,6 @@ pub(crate) fn publish<H: HashKind>(
     let replace_tag = message(b"updating tag");
     let mut edits = Vec::new();
     if mode != Publication::DryRun {
-        edits.extend_from_slice(deletions);
         for row in rows {
             let Some(name) = row.dest else { continue };
             let message = match row.action {
@@ -235,7 +319,7 @@ pub(crate) fn publish<H: HashKind>(
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
     match mode {
-        Publication::Atomic => effects::refs::publish(ctx, refs, &edits, false).map(|()| Vec::new()),
+        Publication::Atomic => publish_tracking(ctx, refs, deletions, &edits).map(|()| Vec::new()),
         Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
         Publication::Each => effects::refs::publish_partial(ctx, refs, &edits),
     }

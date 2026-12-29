@@ -1,0 +1,19 @@
+-m --message <text>|name the saved changes
+-k --keep-index --no-keep-index|preserve staged changes in the worktree
+-S --staged|save only staged changes
+-p --patch|select hunks to save or show
+-U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
+--pathspec-from-file=<file>|read pathspecs from file or stdin
+--pathspec-file-nul --no-pathspec-file-nul|control NUL-separated pathspecs
+--label-base=<name> --label-ours=<name> --label-theirs=<name>|choose conflict labels for apply
+-u --include-untracked --no-include-untracked|control inclusion of untracked files
+-a --all|include ignored files too
+--only-untracked|show only untracked files
+--index --no-index|restore staged changes when applying
+--format=%gd --max-count=<n>|show selectors or limit the stash list
+--cc|show a combined diff
+--print --to-ref <ref>|select the export destination
+-q --quiet|suppress progress messages
+-i --regexp-ignore-case|ignore case in stash show searches
+-S<string> -G<regex>|search for changes in stash show
+--src-prefix=<text> --dst-prefix=<text>|set stash show path prefixes

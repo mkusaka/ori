@@ -1,0 +1,18 @@
+-r --rebase[=<mode>] --no-rebase|replay local changes instead of merging
+--ff --ff-only --no-ff|choose fast-forward policy
+--autostash --no-autostash|save and reapply local edits
+--commit --no-commit|control automatic merge commits
+--squash --no-squash|combine changes without a merge commit
+--edit --no-edit|edit the merge message
+--log[=<n>] --no-log|include commit subjects
+--cleanup=<mode>|choose message cleanup rules
+--signoff --no-signoff|control the sign-off trailer
+--verify --no-verify|control verification hooks
+--verify-signatures --no-verify-signatures|control tip signature checks
+--allow-unrelated-histories|merge without a shared ancestor
+-s --strategy <name>|select a merge strategy
+-X --strategy-option <value>|configure the strategy
+-n --stat --no-stat|control the change summary
+--recurse-submodules[=<mode>] --no-recurse-submodules|update child repositories
+-t --tags --no-tags|select tag fetching policy
+--write-fetch-head|record fetched heads

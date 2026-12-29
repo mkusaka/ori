@@ -1,5 +1,6 @@
 //! Command discovery and short usage never require a repository.
 mod catalog;
+mod options;
 mod synopsis;
 use crate::{COMMANDS, Context, ExitStatus, Standalone, output_error};
 use catalog::{BUILTINS, DEVELOPER, GUIDES, INTERFACES, SECTIONS};
@@ -64,6 +65,7 @@ pub(super) fn repository_diff_usage() -> ExitStatus {
     eprintln!(
         "usage: git diff [<options>] [<commit>] [--] [<path>...]\n   or: git diff [<options>] --cached [--merge-base] [<commit>] [--] [<path>...]\n   or: git diff [<options>] [--merge-base] <commit> [<commit>...] <commit> [--] [<path>...]\n   or: git diff [<options>] <commit>...<commit> [--] [<path>...]\n   or: git diff [<options>] <blob> <blob>\n   or: git diff [<options>] --no-index [--] <path> <path> [<pathspec>...]"
     );
+    let _ = options::write(&mut std::io::stderr().lock(), b"diff");
     ExitStatus::Usage
 }
 
@@ -75,6 +77,7 @@ pub(super) fn usage_error(name: &[u8]) -> Result<ExitStatus> {
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     if let Some(text) = reserved_usage(name) {
         writeln!(out, "{text}").map_err(output_error)?;
+        options::write(out, name).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }
     let args = match name {

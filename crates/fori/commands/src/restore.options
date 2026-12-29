@@ -1,0 +1,11 @@
+-s --source=<tree>|select the tree to restore from
+-S --staged|restore index entries
+-W --worktree|restore working files
+-p --patch|select individual hunks
+-2 --ours -3 --theirs|choose a side of an unmerged entry
+-U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
+-m --merge|recreate conflicts from the index
+--conflict=<style>|choose conflict marker style
+--overlay --no-overlay|control deletion of absent paths
+--recurse-submodules --no-recurse-submodules|restore populated submodules
+-q --quiet|reduce output

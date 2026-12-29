@@ -106,13 +106,13 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
 
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
-    request: Request<'_>,
+    request: Request<'_, H>,
     peer: transfer::source::Peer,
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
 ) -> Result<Option<Pending<H>>> {
-    let Request { action, opts, remote, specs, configured } = request;
+    let Request { action, opts, remote, specs, configured, observed } = request;
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
         || opts.filter.is_some()
@@ -139,7 +139,7 @@ pub(super) fn prepare<H: HashKind>(
         return Err(Error::unsupported("shallow source"));
     }
     let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
-    let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
     let mut options = receive::options::<H>(ctx, true)?;
     if opts.update_shallow {
         options.stage_shallow(scratch.path());
@@ -159,7 +159,7 @@ pub(super) fn prepare<H: HashKind>(
     let backfill;
     if plan.follow_tags {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
-        let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;
+        let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
             let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;

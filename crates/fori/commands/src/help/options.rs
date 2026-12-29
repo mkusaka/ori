@@ -1,0 +1,53 @@
+//! Option spellings and related switches are grouped beside each parser.
+use std::io::{self, Write};
+
+fn table(name: &[u8]) -> Option<&'static str> {
+    Some(match name {
+        b"status" => include_str!("../status.options"),
+        b"add" => include_str!("../add.options"),
+        b"commit" => include_str!("../commit/message.options"),
+        b"switch" => include_str!("../switch.options"),
+        b"restore" => include_str!("../restore.options"),
+        b"log" => include_str!("../log.options"),
+        b"diff" => include_str!("../diff_tree/diff.options"),
+        b"push" => include_str!("../push.options"),
+        b"pull" => include_str!("../pull.options"),
+        b"fetch" => include_str!("../fetch.options"),
+        b"merge" => include_str!("../merge/merge.options"),
+        b"rebase" => include_str!("../sequence/rebase.options"),
+        b"stash" => include_str!("../stash.options"),
+        b"branch" => include_str!("../branch.options"),
+        b"tag" => include_str!("../tag.options"),
+        b"clone" => include_str!("../clone.options"),
+        _ => return None,
+    })
+}
+
+pub(super) fn write(out: &mut dyn Write, name: &[u8]) -> io::Result<()> {
+    let Some(rows) = table(name) else { return Ok(()) };
+    writeln!(out, "\n    -h                              show command options")?;
+    // Pull and stash show delegate to existing parsers with a few mode-specific exceptions.
+    let (shared, skip): (&str, &[&str]) = match name {
+        b"pull" => (
+            include_str!("../fetch.options"),
+            &["-t", "--recurse-submodules", "--write-fetch-head", "--prefetch", "--porcelain", "--stdin"],
+        ),
+        b"stash" => (
+            include_str!("../diff_tree/diff.options"),
+            &["--cached", "--no-index", "--merge-base", "-p", "-U", "--src-prefix", "-S", "-c"],
+        ),
+        _ => ("", &[]),
+    };
+    for row in rows
+        .lines()
+        .chain(shared.lines().filter(|line| !skip.contains(&line.split([' ', '|', '[']).next().unwrap_or_default())))
+    {
+        let (flags, description) = row.split_once('|').ok_or(io::ErrorKind::InvalidData)?;
+        if flags.len() > 30 {
+            writeln!(out, "    {flags}\n                                    {description}")?;
+        } else {
+            writeln!(out, "    {flags:32}{description}")?;
+        }
+    }
+    Ok(())
+}

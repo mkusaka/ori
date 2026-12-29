@@ -1,0 +1,35 @@
+--all --no-all -m --multiple --no-multiple|select one or more remotes
+--stdin|read refspecs from standard input
+--refmap=<refspec>|override tracking mappings
+--set-upstream|record the fetched branch as upstream
+-a --append --no-append|append to FETCH_HEAD
+--write-fetch-head --no-write-fetch-head|control FETCH_HEAD updates
+-f --force|permit otherwise rejected updates
+--atomic|publish all ref changes together
+-k --keep|retain the downloaded pack
+-t --tags -n --no-tags|select tag fetching policy
+-p --prune --no-prune|remove stale tracking refs
+-P --prune-tags --no-prune-tags|include tags in pruning
+-u --update-head-ok --no-update-head-ok|allow updates to the current branch
+--depth=<n> --deepen=<n> --unshallow|adjust shallow history depth
+--shallow-since=<date> --shallow-exclude=<ref>|select history boundaries
+--update-shallow --no-update-shallow|allow changes to shallow boundaries
+--filter=<spec> --no-filter|select a partial object transfer
+--refetch|fetch without negotiating existing objects
+--negotiate-only|report common ancestors without fetching
+--negotiation-tip=<ref> --negotiation-restrict=<ref>|limit local negotiation tips
+--negotiation-include=<ref>|add tips to advertise
+--recurse-submodules[=<mode>] --no-recurse-submodules|fetch child repositories
+--recurse-submodules-default=<mode>|set the fallback recursion policy
+--submodule-prefix=<path>|prefix submodule progress paths
+-j --jobs=<n>|limit concurrent fetches
+-o --server-option=<value>|pass a protocol option
+--upload-pack=<program>|select the upload service
+--prefetch|store refs in the prefetch namespace
+--write-commit-graph --no-write-commit-graph|control commit graph updates
+--auto-maintenance --no-auto-maintenance|control automatic maintenance
+--auto-gc --no-auto-gc|aliases for automatic maintenance
+--dry-run|preview updates
+--porcelain|print machine-readable results
+-q --quiet -v --verbose|adjust output detail
+--end-of-options|treat remaining arguments as operands

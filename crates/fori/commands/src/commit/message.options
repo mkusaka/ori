@@ -1,0 +1,32 @@
+-a --all|include tracked changes
+-i --include|stage named paths before committing
+-o --only|commit only named paths
+-p --patch --interactive|select changes interactively
+-U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
+--pathspec-from-file=<file>|read pathspecs from file or stdin
+--pathspec-file-nul|read NUL-separated pathspecs
+-m --message <text>|append a message paragraph
+-F --file <file>|read the commit message
+-C --reuse-message <commit>|reuse message and authorship
+-c --reedit-message <commit>|reuse and edit a message
+-t --template <file>|start with a message template
+-e --edit --no-edit|control the message editor
+--amend|replace the current tip
+--fixup=<commit> --squash=<commit>|prepare an autosquash commit
+--author=<identity> --date=<date>|override author or author date
+--reset-author|use the current author identity
+--cleanup=<mode>|choose message cleanup rules
+--trailer <text>|append a commit trailer
+-s --signoff --no-signoff|control the sign-off trailer
+-S --gpg-sign[=<key>] --no-gpg-sign|control commit signing
+--allow-empty --allow-empty-message|permit an unchanged tree or empty message
+-n --no-verify --verify|control commit checks
+--post-rewrite --no-post-rewrite|control the rewrite hook
+--dry-run|preview the commit
+--short --long --porcelain|choose preview format
+-z --null|terminate preview paths with NUL
+-b --branch|include branch details
+-u --untracked-files[=<mode>]|select untracked paths
+--status --no-status|include status in the editor
+-q --quiet|suppress the commit summary
+-v --verbose --no-verbose|show changes in the editor

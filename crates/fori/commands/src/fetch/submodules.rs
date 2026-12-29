@@ -202,9 +202,11 @@ impl<H: HashKind> Task<H> {
         if !config::names(config).contains(remote.name) {
             return Err(Error::invalid("missing configured submodule remote"));
         }
-        let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
+        let configured =
+            remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
+        let observed = updates::tracking(&*effects::refs::store::<H>(&ctx)?, &[], &configured)?;
         let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
-        let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured };
+        let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured, observed };
         let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?
             .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
         Ok(Child { repo: ctx.repo, overrides: std::mem::take(&mut ctx.overrides), label: self.label, pending })
@@ -385,7 +387,8 @@ pub(super) fn multiple<H: HashKind>(
     let results = super::parallel::remotes(ctx, names, jobs, |ctx, name| {
         let config = &ctx.repo.config;
         let remote = config::fetch_remote(config, Some(&ctx.repo.layout), Some(name.as_bytes()))?;
-        let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
+        let configured =
+            remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<Vec<_>>>()?;
         let child = opts.clone();
         let mut args = vec!["--append".into(), "--no-auto-gc".into(), "--no-write-commit-graph".into()];
         if jobs > 1 {
@@ -394,6 +397,7 @@ pub(super) fn multiple<H: HashKind>(
         args.push(name.clone());
         let action = super::action(b"fetch", &args);
         let request = Request {
+            observed: updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?,
             action: inherited.unwrap_or(&action),
             opts: child,
             remote: &remote,
@@ -436,7 +440,7 @@ pub(super) fn multiple<H: HashKind>(
 
 pub(super) fn fetch<H: HashKind>(
     ctx: &Context<'_>,
-    request: Request<'_>,
+    request: Request<'_, H>,
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
     deferred: &mut Option<Pending<H>>,

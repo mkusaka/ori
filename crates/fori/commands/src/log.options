@@ -1,0 +1,83 @@
+-n --max-count=<n> --skip=<n>|limit or skip commits
+--max-count-oldest=<n>|select the oldest commits
+--since=<date> --after=<date> --since-as-filter=<date>|set a lower date bound
+--until=<date> --before=<date>|set an upper date bound
+--min-age=<time> --max-age=<time>|filter by timestamp
+--author=<pattern> --committer=<pattern>|match commit identities
+--grep=<pattern> --grep-reflog=<pattern>|search messages or reflog entries
+--all-match --no-all-match --invert-grep|combine or invert searches
+-i --regexp-ignore-case -F --fixed-strings|ignore case or match literal text
+--basic-regexp -E --extended-regexp -P --perl-regexp|choose pattern syntax
+--all --branches --tags --remotes --glob=<pattern>|select starting refs
+--exclude=<pattern> --exclude-hidden=<kind>|exclude matching refs
+--alternate-refs --reflog --indexed-objects|add alternate, logged or indexed tips
+--not --default=<rev> --ignore-missing|control revision selection
+--stdin --end-of-options|read revisions or end option parsing
+--bisect --merge|select bisection or merge history
+--first-parent --exclude-first-parent-only|limit parent traversal
+--min-parents=<n> --max-parents=<n>|limit parent count
+--no-min-parents --no-max-parents|reset parent limits
+--merges --no-merges|select or omit merge commits
+--ancestry-path[=<commit>] --boundary|show ancestry or boundary commits
+--left-right --left-only --right-only|mark or select a side of a range
+--cherry --cherry-mark --cherry-pick|compare equivalent patches
+--maximal-only|select maximal commits
+--object-names --no-object-names|control names for object output
+--full-history --dense --sparse|control history simplification
+--simplify-merges --simplify-by-decoration --show-pulls|select meaningful merges and tips
+--follow --no-follow|follow a path across renames
+-L<range>:<file>|trace a line range
+--topo-order --date-order --author-date-order|order commits for display
+--reverse --no-walk --do-walk|reverse output or control traversal
+-g --walk-reflogs|show reflog history
+--pretty[=<format>] --format=<format> --oneline|format commit records
+--date=<format> --encoding=<name>|format dates and message text
+--expand-tabs[=<n>] --no-expand-tabs|control tab expansion
+--abbrev[=<n>] --no-abbrev|set object name length
+--abbrev-commit --no-abbrev-commit|abbreviate commit IDs
+--use-mailmap --no-use-mailmap --mailmap --no-mailmap|map identities to canonical names
+--show-signature --no-show-signature|control signature display
+--notes[=<ref>] --show-notes --no-notes|show attached notes
+--standard-notes --no-standard-notes --show-notes-by-default|select default note refs
+--decorate[=<style>] --no-decorate|show refs pointing to each commit
+--decorate-refs=<pattern> --decorate-refs-exclude=<pattern>|filter decorations
+--clear-decorations|reset decoration filters
+--parents --children --source --no-source|include relatives and source refs
+--graph --no-graph --graph-lane-limit=<n>|draw the commit graph
+--graph-indent --no-graph-indent --show-linear-break|control graph layout
+-p --patch -s --no-patch --full-diff|select patch output
+--raw --patch-with-raw --patch-with-stat|add raw records or statistics
+--root --no-root|control initial commit diffs
+-m -c --cc --dd --remerge-diff|choose a merge diff style
+--diff-merges=<style> --no-diff-merges|configure merge diffs
+--name-only --name-status --summary|list changed paths
+--stat --numstat --shortstat|show change counts
+--stat-width=<n> --stat-count=<n>|limit diffstat width and rows
+--stat-name-width=<n> --stat-graph-width=<n>|size diffstat columns
+-X --dirstat --dirstat-by-file --cumulative|summarize directories
+-U<n> --inter-hunk-context=<n> -W --function-context --no-function-context|control patch context
+--diff-algorithm=<name> --minimal --patience --histogram|select a comparison algorithm
+--anchored=<text>|align changes at matching lines
+-w --ignore-all-space -b --ignore-space-change|ignore whitespace differences
+--ignore-space-at-eol --ignore-cr-at-eol --ignore-blank-lines|ignore line-ending or blank changes
+-I --ignore-matching-lines=<regex>|skip matching changes
+-a --text --binary --no-binary --full-index|control binary patches and object IDs
+--textconv --no-textconv|control text conversion
+--word-diff[=<mode>] --word-diff-regex=<regex> --color-words|highlight word changes
+--color[=<when>] --no-color --ws-error-highlight=<kind>|configure output colors
+--color-moved --no-color-moved|highlight moved lines
+--src-prefix=<text> --dst-prefix=<text> --line-prefix=<text>|set path and line prefixes
+--default-prefix --no-prefix|reset or remove prefixes
+--output-indicator-new=<c> --output-indicator-old=<c>|choose added and deleted line markers
+--output-indicator-context=<c>|choose the context marker
+-M --find-renames -C --find-copies --no-renames|control rename and copy detection
+--find-copies-harder --no-find-copies-harder|consider unchanged copy sources
+-B --break-rewrites|split rewrites
+--submodule[=<format>] --ignore-submodules|control nested diffs
+--diff-filter=<letters>|select change types
+-S<string> -G<regex> --find-object=<id>|search for changed occurrences
+--pickaxe-all --pickaxe-regex|configure change searches
+-O<file> --rotate-to=<path> --skip-to=<path>|control path order
+-R -t -z|reverse diffs, show trees or use NUL records
+--exclude-promisor-objects|omit promised objects
+--quiet --output=<file>|suppress or redirect output

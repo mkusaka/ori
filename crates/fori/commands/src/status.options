@@ -1,0 +1,13 @@
+-s --short --no-short --long|choose the status layout
+--porcelain[=<version>]|print machine-readable records
+-z|terminate paths with NUL
+-b --branch --no-branch|show the current branch
+--ahead-behind --no-ahead-behind|count commits relative to upstream
+--show-stash --no-show-stash|include the stash count
+-u --untracked-files[=<mode>]|choose how to list untracked files
+--ignored[=<mode>] --no-ignored|show ignored files
+--ignore-submodules[=<when>]|control submodule inspection
+--column[=<style>] --no-column|arrange untracked files in columns
+-M --find-renames[=<score>]|set rename similarity threshold
+--renames --no-renames|toggle rename detection
+-v --verbose --no-verbose|include patches; repeat for unstaged changes

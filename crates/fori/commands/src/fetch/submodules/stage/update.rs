@@ -55,9 +55,10 @@ pub(crate) fn prepare_update<H: HashKind>(child: &Context<'_>, target: UpdateTar
     if !config::names(cfg).contains(remote.name) {
         return Err(Error::invalid("missing configured submodule remote"));
     }
-    let configured = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<_>>()?;
+    let configured = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let opts = Options { default_mode: Some(super::super::configured(child, None)?), ..Default::default() };
-    let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured };
+    let observed = transfer::updates::tracking(&*effects::refs::store::<H>(child)?, &[], &configured)?;
+    let request = Request { action: b"fetch", opts, remote: &remote, specs: Vec::new(), configured, observed };
     let endpoint = fori_net::endpoint::Endpoint::parse(&remote.url).map_err(|e| Error::invalid(e.to_string()))?;
     if !transfer::allowed(cfg, endpoint.protocol(), false)? {
         return Err(Error::invalid("transport not allowed for submodule update"));

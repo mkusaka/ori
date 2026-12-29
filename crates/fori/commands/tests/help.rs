@@ -1,0 +1,96 @@
+#![forbid(unsafe_code)]
+//! Check parser spellings against rendered help, including shared option parsers.
+#[path = "../src/help/options.rs"]
+mod options;
+
+use regex::Regex;
+use std::collections::BTreeSet;
+
+#[test]
+fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
+    // Ignore command-specific rejections and flags for other modes of shared parsers.
+    let parsers = [
+        ("status", "status", ""),
+        ("add", "add add/patch", ""),
+        ("commit", "commit/message add/patch", ""),
+        ("switch", "switch", "--no-overlay --no-progress --ours --patch --theirs -2 -3 -B -b -l -p"),
+        ("restore", "restore restore/patch add/patch", "--no-progress --no-conflict --no-merge"),
+        ("log", "log log/search ranges rev_list", "--objects --count --no-pickaxe-regex"),
+        (
+            "diff",
+            "diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/no_index diff_tree/colour/moved",
+            "--graph --no-graph --no-rename --combined-all-paths --remerge-diff --regexp-ignore-case --no-pickaxe-regex -m -t -i",
+        ),
+        ("push", "push", "--helper-status --stdin --no-ipv4 --no-ipv6"),
+        ("pull", "pull fetch", "--no-write-fetch-head --prefetch --porcelain --stdin --no-ipv4 --no-ipv6"),
+        ("fetch", "fetch", "--no-ipv4 --no-ipv6"),
+        ("merge", "merge/options merge/forward", ""),
+        ("rebase", "sequence/rebase", ""),
+        (
+            "stash",
+            "stash stash/apply stash/exchange add/path_file add/patch diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/colour/moved",
+            "--no-auto-advance --no-rename --graph --no-graph --combined-all-paths --remerge-diff --no-pickaxe-regex --line-prefix --find-object --merge-base --cached --staged --no-patch -c -s -t",
+        ),
+        ("branch", "branch branch/change", "--html --man --info --no-all --no-remotes --set-upstream"),
+        ("tag", "tag", "--no-with --no-without"),
+        ("clone", "clone", ""),
+    ];
+    let literal = Regex::new(r#"(?:b|== )"(--[a-zA-Z0-9-]*[a-zA-Z0-9]|-[a-zA-Z0-9])(?:=|")"#)?;
+    let short = Regex::new(r"b'([A-Za-z])'")?;
+    let spelling = Regex::new(r"^--?[a-zA-Z0-9-]+")?;
+    let mut missing = BTreeSet::new();
+    for (name, sources, excluded) in parsers {
+        let mut output = Vec::new();
+        options::write(&mut output, name.as_bytes())?;
+        let help = std::str::from_utf8(&output)?;
+        let listed: BTreeSet<_> =
+            help.split_ascii_whitespace().filter_map(|s| spelling.find(s).map(|m| m.as_str())).collect();
+        assert!(!listed.is_empty(), "no help for {name}");
+        let mut check = |flag: &str| {
+            if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {
+                missing.insert(format!("{name} {flag}"));
+            }
+        };
+        for path in sources.split_ascii_whitespace() {
+            let source = std::fs::read_to_string(format!("src/{path}.rs"))?;
+            // Stop before internal argv construction, unrelated commands and test fixtures.
+            let end = match path {
+                "pull" => "if interactive {",
+                "fetch" => "let maintenance =",
+                "add/patch" => "pub(crate) fn check(self,",
+                "sequence/rebase" => "mod apply;",
+                "rev_list" => "pub(crate) fn bind_anchors",
+                "stash/apply" => "crate::read_tree::run",
+                _ => "#[cfg(test)]",
+            };
+            let mut diagnostic = false;
+            for line in source.split(end).next().unwrap_or_default().lines() {
+                if path == "diff_tree/options" && line.contains("let unknown =") {
+                    diagnostic = true;
+                }
+                if diagnostic {
+                    diagnostic = !line.contains("};");
+                    continue;
+                }
+                for pair in literal.captures_iter(line) {
+                    check(&pair[1]);
+                }
+                // Short option bundles and slice patterns such as [b'-', b'M', ..].
+                let line = line.trim_start();
+                if line.starts_with("[b'-',")
+                    || line.starts_with("| [b'-',")
+                    || (matches!(path, "branch" | "branch/change" | "commit/message")
+                        && line.starts_with("b'")
+                        && line.contains("=>"))
+                    || (path == "tag" && (line.contains("flag @") || line.contains("[b'")))
+                {
+                    for pair in short.captures_iter(line.split("=>").next().unwrap_or_default()) {
+                        check(&format!("-{}", &pair[1]));
+                    }
+                }
+            }
+        }
+    }
+    assert!(missing.is_empty(), "unlisted parser options: {missing:?}");
+    Ok(())
+}

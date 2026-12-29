@@ -1,0 +1,21 @@
+-n --dry-run|show what would be staged
+-v --verbose|report staged paths
+-f --force|allow ignored files
+-i --interactive|select changes interactively
+-p --patch|choose individual hunks
+-U --unified=<n> --inter-hunk-context=<n>|control patch context and hunk separation
+-e --edit|edit a patch before staging
+--auto-advance --no-auto-advance|control interactive hunk navigation
+-u --update|update tracked paths only
+-A --all --no-all|include additions and deletions
+--ignore-removal --no-ignore-removal|control staging of deleted paths
+-N --intent-to-add|record paths without their contents
+--refresh|refresh index stat information
+--renormalize|reapply clean filters to tracked files
+--chmod=<mode>|set or clear the executable bit
+--sparse --no-sparse|allow paths outside the sparse checkout
+--ignore-errors --no-ignore-errors|continue after indexing errors
+--ignore-missing|check missing paths during a dry run
+--warn-embedded-repo --no-warn-embedded-repo|control nested repository warnings
+--pathspec-from-file=<file>|read pathspecs from a file or stdin
+--pathspec-file-nul|separate input pathspecs with NUL
