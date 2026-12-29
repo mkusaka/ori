@@ -38,40 +38,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return patch::run(ctx, patch::Target::Restore, rest);
     }
     crate::add::patch::check_standalone(args)?;
-    let mut opts = Options { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Options::default() };
-    let mut args = args.iter();
-    while let Some(arg) = args.next() {
-        match arg.as_bytes() {
-            b"--" => {
-                opts.paths.extend(args.cloned());
-                break;
-            }
-            b"--worktree" | b"-W" => opts.work = true,
-            b"--overlay" => opts.overlay = true,
-            b"--no-overlay" => opts.overlay = false,
-            b"--staged" | b"-S" => opts.staged = true,
-            b"--no-recurse-submodules" => opts.recurse = false,
-            b"--recurse-submodules" => opts.recurse = true,
-            b"-SW" | b"-WS" => {
-                opts.staged = true;
-                opts.work = true;
-            }
-            b"--ours" | b"-2" if opts.stage == 0 => opts.stage = 2,
-            b"--theirs" | b"-3" if opts.stage == 0 => opts.stage = 3,
-            b"--quiet" | b"-q" => (),
-            b"--source" | b"-s" => {
-                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
-                opts.source = Some(name.as_bytes());
-            }
-            name if name.starts_with(b"--source=") => opts.source = name.strip_prefix(b"--source="),
-            name if name.starts_with(b"-") => return Err(Error::unsupported("restore option")),
-            _ => opts.paths.push(arg.clone()),
-        }
-    }
-    if opts.overlay && (opts.source.is_none() || !opts.staged) {
-        return Err(Error::unsupported("overlay restore without staged source"));
-    }
-    dispatch(ctx, opts)
+    parse(ctx, args, None, false)
 }
 
 pub(super) fn reverse_stash(ctx: &Context<'_>, paths: Vec<OsString>) -> Result<ExitStatus> {
@@ -91,48 +58,72 @@ pub(super) fn checkout_selected(
     paths: &[OsString],
     count: bool,
 ) -> Result<ExitStatus> {
+    parse(ctx, before, Some(paths), count)
+}
+
+fn parse(ctx: &Context<'_>, args: &[OsString], paths: Option<&[OsString]>, count: bool) -> Result<ExitStatus> {
+    let checkout = paths.is_some();
     let mut opts = Options {
-        work: true,
-        overlay: true,
+        work: checkout,
+        overlay: checkout,
         count,
-        paths: paths.to_vec(),
+        paths: paths.unwrap_or_default().to_vec(),
         recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
         ..Options::default()
     };
-    let mut before = before.iter();
-    while let Some(arg) = before.next() {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--ours" | b"-2" => opts.stage = 2,
-            b"--theirs" | b"-3" => opts.stage = 3,
+            b"--" if !checkout => {
+                opts.paths.extend(args.cloned());
+                break;
+            }
+            b"--worktree" | b"-W" if !checkout => opts.work = true,
+            b"--overlay" if !checkout => opts.overlay = true,
+            b"--staged" | b"-S" if !checkout => opts.staged = true,
+            b"-SW" | b"-WS" if !checkout => (opts.work, opts.staged) = (true, true),
+            b"--source" | b"-s" if !checkout => {
+                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.source = Some(name.as_bytes());
+            }
+            name if !checkout && name.starts_with(b"--source=") => opts.source = name.strip_prefix(b"--source="),
+            b"--ours" | b"-2" if checkout || opts.stage == 0 => opts.stage = 2,
+            b"--theirs" | b"-3" if checkout || opts.stage == 0 => opts.stage = 3,
             b"--quiet" | b"-q" => opts.count = false,
-            // No progress meter; this does not suppress the final path count.
-            b"--no-progress" => (),
+            b"--no-progress" if checkout => (),
             b"--no-overlay" => opts.overlay = false,
             b"--merge" | b"-m" => opts.merge = true,
-            b"--no-merge" => {
+            b"--no-merge" if checkout => {
                 opts.merge = false;
                 opts.style = None;
             }
-            b"--no-conflict" => opts.style = None,
+            b"--no-conflict" if checkout => opts.style = None,
             value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
-                let Some(style) = conflict::option(value, &mut before) else {
+                let Some(style) = conflict::option(value, &mut args) else {
                     return Ok(ExitStatus::Usage);
                 };
                 opts.style = Some(style);
             }
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
+            name if !name.starts_with(b"-") && !checkout => opts.paths.push(arg.clone()),
             name if !name.starts_with(b"-") && opts.source.is_none() => {
                 opts.source = Some(name);
                 opts.staged = true;
             }
-            _ => return Err(Error::unsupported("path checkout option")),
+            _ => return Err(Error::unsupported(if checkout { "path checkout option" } else { "restore option" })),
         }
     }
     opts.merge |= opts.style.is_some();
+    if (opts.stage != 0 || opts.merge) && (opts.staged || opts.source.is_some()) || opts.merge && opts.stage != 0 {
+        return Err(Error::invalid("merge options cannot be used with a stage or tree source"));
+    }
+    if !checkout && opts.overlay && (opts.source.is_none() || !opts.staged) {
+        return Err(Error::unsupported("overlay restore without staged source"));
+    }
     if opts.merge {
-        if opts.source.is_some() || opts.stage != 0 {
-            return Err(Error::invalid("--merge cannot be used with stage selection or a tree"));
+        if !checkout {
+            return Err(Error::unsupported("restore conflict recreation"));
         }
         opts.stage = 2;
     }
@@ -142,9 +133,6 @@ pub(super) fn checkout_selected(
 fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
     fori_core::trace::mode("path");
     opts.work |= !opts.staged;
-    if opts.stage != 0 && (opts.staged || opts.source.is_some()) {
-        return Err(Error::invalid("cannot combine stage selection and a tree source"));
-    }
     if opts.paths.is_empty() {
         return Err(Error::invalid("you must specify path(s) to restore"));
     }
@@ -304,18 +292,12 @@ fn select<'a, H: HashKind>(
             if probe(RepoPath::new(name)?)?.is_some() {
                 return Err(Error::unsupported("materialized sparse restore"));
             }
-            // An incoming file displaces its skipped descendants (and vice versa)
-            // only in the checked logical worktree overlay, never by a row splice.
-            if target.is_none() {
-                if !opts.overlay
-                    || !opts.staged
-                    || !opts.work
-                    || index.extension(b"sdir").is_some()
-                    || !source.conflicts_with_selection(path, &spec)?
-                {
-                    continue;
-                }
-            } else if target == Some(value(entry)) || !spec.matches(path, None)? {
+            // Only a worktree overlay can displace skipped descendants.
+            // Check the D/F selection below, together with ordinary entries.
+            if target == Some(value(entry))
+                || target.is_none() && !(opts.overlay && opts.staged && opts.work && rules.is_none())
+                || target.is_some() && !spec.matches(path, None)?
+            {
                 continue;
             }
             // Replacing a skipped leaf from a tree clears its skip bit. A
@@ -338,7 +320,7 @@ fn select<'a, H: HashKind>(
         if let Some(rules) = &rules
             && cached.is_none()
         {
-            if !rules.includes(path) {
+            if !(rules.includes(path) || opts.work && opts.staged && opts.overlay && !conflict) {
                 return Err(Error::unsupported("restore excluded sparse addition or conflict"));
             }
             if !conflict {
@@ -405,6 +387,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut pending = crate::apply::SparseTrees::new(&objects);
     let mut budget = 256usize * 1024 * 1024;
     let trees = Store(&objects).materialize(ctx)?;
+    let whole = ctx.repo.layout.prefix.is_empty() && matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/");
+    let rules = base.sparse_rules(ctx, opts.work && opts.overlay && opts.staged)?;
+    let mut project = false;
     let source = if base.index.extension(b"sdir").is_some() {
         if !sparse || base.index.conflicts().len() != 0 && !(opts.work && opts.staged && opts.source.is_some()) {
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
@@ -416,6 +401,16 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             &trees,
             root,
             |path, item| {
+                // A new excluded sibling needs no expansion. Only project a
+                // colliding ancestor, descendant or skipped leaf.
+                if whole
+                    && !project
+                    && let Some(rules) = &rules
+                {
+                    project = !base.index.directory(path).is_empty()
+                        || !rules.includes(path)
+                            && matches!(base.index.check_sparse_addition(path), Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)));
+                }
                 leaves.push(path, item);
                 Ok(())
             },
@@ -428,9 +423,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 }
                 let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
                 if entry.id != id {
-                    let root = ctx.repo.layout.prefix.is_empty()
-                        && matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/");
-                    if !root {
+                    if !whole {
                         if !opts.paths.iter().all(|p| {
                             !p.as_bytes().starts_with(b":") && !p.as_bytes().iter().any(|c| b"*?[\\".contains(c))
                         }) {
@@ -470,13 +463,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     // Worktree overlays must expose changed leaves. The logical splice keeps
     // destination-only files skipped, while a staged-only union can stay collapsed.
-    let project = opts.work && opts.overlay && !directories.is_empty();
-    let (snapshot, source, recollapse) = if project {
+    let (snapshot, source, recollapse) = if let Some(rules) = &rules
+        && (project || !directories.is_empty())
+    {
         crate::merge::preflight::index(ctx, &base.index)?;
-        if select(ctx, &opts, &base.index, &source)?.is_none() {
+        if !whole && select(ctx, &opts, &base.index, &source)?.is_none() {
             return Ok(ExitStatus::Failure);
         }
-        let rules = base.sparse_rules(ctx, true)?.ok_or_else(|| Error::unsupported("inactive sparse overlay"))?;
         let (expanded, _) = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?;
         directories.clear();
         (expanded, Leaves::read(&trees, root)?, Some(rules))
@@ -593,6 +586,12 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 } else {
                     tree.stat(state.path)?
                 };
+                if file.is_some()
+                    && entry.is_none()
+                    && rules.as_ref().is_some_and(|r| !r.includes(state.path.as_bytes()))
+                {
+                    return Err(Error::unsupported("obstructed excluded overlay"));
+                }
                 let gitlink = state.target.is_some_and(|item| item.mode == 0o160000);
                 let old_link = entry.is_some_and(|e| e.mode == 0o160000);
                 if let Some(batch) = &mut nested
@@ -753,7 +752,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             None
         };
         let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
-        if let Some(rules) = &recollapse {
+        if let Some(rules) = recollapse {
             checked.recollapse(ctx, rules)?;
             checked.publish(ctx)?;
         } else if let Some(payload) = payload {

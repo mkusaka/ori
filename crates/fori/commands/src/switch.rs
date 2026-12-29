@@ -414,11 +414,14 @@ fn resolve<H: HashKind>(
         }
         name => name.unwrap_or(b"HEAD").to_vec(),
     };
-    let label = opts.create.unwrap_or(&start).to_vec();
-    if label.is_empty() || label.starts_with(b"-") || (label == b"HEAD" && opts.create.is_some()) {
+    let full = match opts.create {
+        Some(name) => crate::refs::branch_name(ctx, name)?,
+        None => [b"refs/heads/".as_slice(), &start].concat(),
+    };
+    let label = full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("invalid branch name"))?.to_vec();
+    if label.is_empty() || label.starts_with(b"-") {
         return Err(Error::invalid("invalid branch name"));
     }
-    let full = [b"refs/heads/".as_slice(), &label].concat();
     let existing = if opts.detach {
         None
     } else if let Ok(name) = RefName::new(&full) {
@@ -427,16 +430,25 @@ fn resolve<H: HashKind>(
         None
     };
     let branch = if opts.create.is_some() {
-        RefName::new(&full)?;
         if existing.is_some() && !opts.replace {
             return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(&label))));
         }
         Some(full)
     } else if existing.is_some() {
+        if ctx.repo.config.boolean("core.warnambiguousrefs", true)?
+            && store.read(RefName::new(&[b"refs/tags/".as_slice(), &label].concat())?)?.is_some()
+        {
+            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(&label));
+        }
         Some(full)
     } else if opts.detach || opts.checkout {
         None
     } else {
+        if ctx.repo.config.boolean("advice.suggestdetachinghead", true)?
+            && revision::strict_in(ctx, &start, objects).is_ok()
+        {
+            eprintln!("hint: If you want to detach HEAD at the commit, try again with the --detach option.");
+        }
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
     // Bisect reset returns to the original branch with --ignore-other-worktrees.
@@ -448,7 +460,19 @@ fn resolve<H: HashKind>(
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
         _ if start.windows(3).any(|w| w == b"...") => checkout_base::<H>(ctx, &start)?,
-        _ => revision::strict_in(ctx, &start, objects)?.id,
+        _ => match revision::strict_in(ctx, &start, objects) {
+            Err(e)
+                if opts.create.is_some()
+                    && matches!(e.reason(), fori_core::Reason::Invalid(m) if m == "Needed a single revision") =>
+            {
+                return Err(Error::invalid(format!(
+                    "'{}' is not a commit and a branch '{}' cannot be created from it",
+                    String::from_utf8_lossy(&start),
+                    String::from_utf8_lossy(&label)
+                )));
+            }
+            result => result?.id,
+        },
     };
     Ok(Destination { id, branch, label, start, existing })
 }
@@ -480,7 +504,7 @@ fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options
     {
         return Ok(None);
     }
-    remote_for(ctx, store, short)
+    remote_candidate(ctx, store, short, Some(if opts.checkout { "checkout" } else { "switch" }))
 }
 
 pub(super) fn remote_for<H: HashKind>(
@@ -488,8 +512,18 @@ pub(super) fn remote_for<H: HashKind>(
     store: &dyn RefStore<H>,
     short: &[u8],
 ) -> Result<Option<Vec<u8>>> {
+    remote_candidate(ctx, store, short, None)
+}
+
+fn remote_candidate<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    short: &[u8],
+    command: Option<&str>,
+) -> Result<Option<Vec<u8>>> {
     let full = [b"refs/heads/".as_slice(), short].concat();
-    if RefName::new(&full).is_err() || store.resolve(RefName::new(&full)?)?.id.is_some() {
+    let Ok(name) = RefName::new(&full) else { return Ok(None) };
+    if store.resolve(name)?.id.is_some() {
         return Ok(None);
     }
     let mut found = None;
@@ -510,6 +544,11 @@ pub(super) fn remote_for<H: HashKind>(
         found = Some(dest);
     }
     if matches > 1 {
+        if let Some(cmd) = command
+            && ctx.repo.config.boolean("advice.checkoutambiguousremotebranchname", true)?
+        {
+            eprintln!("hint: git {cmd} --track <remote>/{}", String::from_utf8_lossy(short));
+        }
         return Err(Error::invalid(format!(
             "'{}' matched multiple ({matches}) remote tracking branches",
             String::from_utf8_lossy(short)
@@ -895,15 +934,7 @@ pub(crate) fn check_pull<H: HashKind>(
     to: Id<H>,
     downloads: &nested::Downloads,
 ) -> Result<()> {
-    let extras = Extras {
-        recursion: Some(nested::Phase::Check(0, Some(downloads))),
-        overlay: None,
-        changes: None,
-        destination: None,
-        retry: None,
-        preserve_ignored: false,
-        observed: None,
-    };
+    let extras = Extras { recursion: Some(nested::Phase::Check(0, Some(downloads))), ..Extras::EMPTY };
     if !install(ctx, objects, Some(from), to, Operation::Integrate, false, extras)? {
         return Err(Error::invalid("recursive pull would overwrite local changes"));
     }
@@ -940,15 +971,7 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     let mut buf = Vec::new();
     let base = revision::tree(objects, from, &mut buf)?;
     let tree = revision::tree(objects, to, &mut buf)?;
-    let extras = Extras {
-        recursion: Some(nested::Phase::CheckLocal),
-        overlay: None,
-        changes: None,
-        destination: Some((to, None)),
-        retry: None,
-        preserve_ignored: false,
-        observed: None,
-    };
+    let extras = Extras { recursion: Some(nested::Phase::CheckLocal), destination: Some((to, None)), ..Extras::EMPTY };
     let operation = if force { Operation::Discard } else { Operation::Switch };
     install(ctx, objects, Some(base), tree, operation, true, extras)
 }
@@ -960,23 +983,7 @@ pub(super) fn recursive_transition<H: HashKind>(
     to: Id<H>,
     operation: Operation,
 ) -> Result<bool> {
-    install(
-        ctx,
-        objects,
-        from,
-        to,
-        operation,
-        true,
-        Extras {
-            recursion: Some(nested::Phase::Root),
-            overlay: None,
-            changes: None,
-            destination: None,
-            retry: None,
-            preserve_ignored: false,
-            observed: None,
-        },
-    )
+    install(ctx, objects, from, to, operation, true, Extras { recursion: Some(nested::Phase::Root), ..Extras::EMPTY })
 }
 
 /// Filters need the target commit and optional symbolic name, not its
@@ -990,15 +997,8 @@ pub(super) fn transition_to_commit<H: HashKind>(
     commit: Id<H>,
     branch: Option<&[u8]>,
 ) -> Result<bool> {
-    let extras = Extras {
-        recursion: None,
-        overlay: None,
-        changes: None,
-        destination: Some((commit, branch)),
-        retry: None,
-        preserve_ignored: ignored == Ignored::Preserve,
-        observed: None,
-    };
+    let extras =
+        Extras { destination: Some((commit, branch)), preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY };
     install(ctx, objects, from, tree, operation, true, extras)
 }
 
@@ -1018,15 +1018,7 @@ pub(super) fn transition_with<H: HashKind>(
         to,
         operation,
         force_write,
-        Extras {
-            recursion: None,
-            overlay,
-            changes: None,
-            destination: None,
-            retry: None,
-            preserve_ignored: ignored == Ignored::Preserve,
-            observed: None,
-        },
+        Extras { overlay, preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY },
     )
 }
 
@@ -1041,23 +1033,7 @@ pub(super) fn discard_scanned<H: HashKind>(
     tree: Id<H>,
     observed: Scanned<H>,
 ) -> Result<bool> {
-    install(
-        ctx,
-        objects,
-        None,
-        tree,
-        Operation::Discard,
-        true,
-        Extras {
-            recursion: None,
-            overlay: None,
-            changes: None,
-            destination: None,
-            retry: None,
-            preserve_ignored: false,
-            observed: Some(observed),
-        },
-    )
+    install(ctx, objects, None, tree, Operation::Discard, true, Extras { observed: Some(observed), ..Extras::EMPTY })
 }
 
 struct Extras<'a, H: HashKind> {
@@ -1068,6 +1044,18 @@ struct Extras<'a, H: HashKind> {
     destination: Option<(Id<H>, Option<&'a [u8]>)>,
     retry: Option<&'a mut bool>,
     preserve_ignored: bool,
+}
+
+impl<H: HashKind> Extras<'_, H> {
+    const EMPTY: Self = Self {
+        recursion: None,
+        observed: None,
+        overlay: None,
+        changes: None,
+        destination: None,
+        retry: None,
+        preserve_ignored: false,
+    };
 }
 
 fn install<H: HashKind>(
@@ -1098,15 +1086,8 @@ pub(super) fn sparse_forward<H: HashKind>(
     index: &fori_index::Image<H>,
     original: &dyn Fn() -> Result<()>,
 ) -> Result<bool> {
-    let extra = Extras {
-        recursion: None,
-        overlay: None,
-        changes: None,
-        destination: Some((commit, None)),
-        retry: None,
-        preserve_ignored: ignored == Ignored::Preserve,
-        observed: None,
-    };
+    let extra =
+        Extras { destination: Some((commit, None)), preserve_ignored: ignored == Ignored::Preserve, ..Extras::EMPTY };
     let [old, target] = trees;
     let forward = Forward { index: index.original_bytes(), original };
     install_checked(ctx, objects, Some(old), target, (Operation::Integrate, true), extra, Some(forward))
@@ -1330,6 +1311,7 @@ fn install_checked<H: HashKind>(
     let mut keep_expanded = Vec::new();
     let mut warn_removed = Vec::new();
     let mut already_present = Vec::new();
+    let mut dirty_outside = Vec::new();
     let mut retained_gitlinks = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
@@ -1541,19 +1523,18 @@ fn install_checked<H: HashKind>(
                     }
                     result => result?,
                 };
-                if let Some(e) = entry
-                    && !e.flags.skip_worktree
-                    && actual.is_none()
-                    && index == next
-                    && e.stage == 0
-                    && !gitlink
-                {
-                    let flags = fori_index::Flags { skip_worktree: true, ..e.flags };
-                    updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
-                    updates.updated_skipworktree = true;
-                    continue;
+                let change = state.decide(Mode::IndexOnly);
+                if matches!(change, Ok(Change::Keep)) {
+                    prime &= index == next;
+                    if let Some(out) = changes.as_deref_mut() {
+                        report_change(out, path, next, index);
+                    }
                 }
-                if let Some(file) = actual {
+                // A directory at an excluded file name belongs to its children.
+                // Never schedule a recursive removal for the parent.
+                if let Some(file) = actual.filter(|f| {
+                    entry.is_some() || f.mode & 0o170000 != 0o040000 || base.index.directory(path).is_empty()
+                }) {
                     let Some(e) = entry else { return Err(Error::unsupported("materialized sparse path")) };
                     // As with ordinary checkout, only --hard may discard
                     // local changes. Never recurse into excluded directories.
@@ -1563,32 +1544,36 @@ fn install_checked<H: HashKind>(
                         || !matches!(file.mode & 0o170000, 0o100000 | 0o120000)
                         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
                         || !force
-                            && ((!reapply && (operation != Operation::Switch || index != prior || index == next))
-                                || (reapply && (index != next || e.flags.skip_worktree))
-                                || crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
-                                || content_id(path, &file, false)? != Some(e.id))
+                            && operation != Operation::Switch
+                            && !(reapply && index == next && !e.flags.skip_worktree)
                     {
                         return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
+                    }
+                    if (!force || e.flags.skip_worktree)
+                        && (crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
+                            || content_id(path, &file, true)? != Some(e.id))
+                    {
+                        if operation != Operation::Switch
+                            || e.flags.skip_worktree
+                            || !matches!(change, Ok(Change::Keep))
+                        {
+                            return Err(Error::unsupported("dirty excluded checkout path"));
+                        }
+                        dirty_outside.push(path.to_vec());
+                        continue;
                     }
                     if force && next.is_none() && !e.flags.skip_worktree {
                         warn_removed.push(path.to_vec());
                     }
                     displaced.push(path.to_vec());
                     expanded_on_disk |= collapsed && e.flags.skip_worktree;
-                    if index == next {
-                        if !e.flags.skip_worktree {
-                            let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+                }
+                match change {
+                    Ok(Change::Keep) => {
+                        if let Some(e) = entry.filter(|e| e.stage == 0 && !gitlink && !e.flags.skip_worktree) {
+                            let flags = fori_index::Flags { skip_worktree: true, ..e.flags };
                             updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
                             updates.updated_skipworktree = true;
-                        }
-                        continue;
-                    }
-                }
-                match state.decide(Mode::IndexOnly) {
-                    Ok(Change::Keep) => {
-                        prime &= index == next;
-                        if let Some(out) = changes.as_deref_mut() {
-                            report_change(out, path, next, index);
                         }
                     }
                     Ok(Change::Replace(None)) => updates.push(path, Action::Remove),
@@ -1967,6 +1952,9 @@ fn install_checked<H: HashKind>(
         && matches!(operation, Operation::Switch | Operation::Integrate);
     let payload = if prime && (incremental || repair) {
         Some(checkout_cache(&Store(objects), &base.index, &plan, incremental.then_some(to))?)
+    } else if !prime && sparse_checkout && !collapsed && operation == Operation::Switch {
+        // Repair retained staging against stored trees; checkout must not write new objects.
+        Some(checkout_cache(&Store(objects), &updates.project(ctx, base)?, &plan, None)?)
     } else {
         None
     };
@@ -2031,14 +2019,20 @@ fn install_checked<H: HashKind>(
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     // A hard reset still removes these paths after the sparse check warns.
     let warn_removed = || {
-        if !already_present.is_empty() {
-            eprintln!(
-                "warning: The following paths were already present and thus not updated despite sparse patterns:"
-            );
-            for path in &already_present {
-                eprintln!("\t{}", String::from_utf8_lossy(path));
+        for (paths, reason) in [
+            (&dirty_outside, "are not up to date and were left"),
+            (&already_present, "were already present and thus not updated"),
+        ] {
+            if !paths.is_empty() {
+                eprintln!("warning: The following paths {reason} despite sparse patterns:");
+                for path in paths {
+                    eprintln!("\t{}", String::from_utf8_lossy(path));
+                }
+                eprintln!();
             }
-            eprintln!("\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.");
+        }
+        if !already_present.is_empty() || !dirty_outside.is_empty() {
+            eprintln!("After fixing the above paths, you may want to run `git sparse-checkout reapply`.");
         }
         for path in &warn_removed {
             eprintln!(
@@ -2140,12 +2134,10 @@ fn install_checked<H: HashKind>(
     let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
     if physical && prime {
         checked.tree(ctx, objects)?;
-    } else if prime {
-        checked.prime(ctx, payload.as_deref().unwrap_or(&target.cache))?;
-    } else if let Some(cache) = conflict_cache {
+    } else if let Some(cache) = payload.or(conflict_cache) {
         checked.prime(ctx, &cache)?;
-    } else if sparse_checkout && operation == Operation::Switch {
-        checked.tree(ctx, objects)?;
+    } else if prime {
+        checked.prime(ctx, &target.cache)?;
     }
     checked.publish(ctx)?;
     Ok(true)

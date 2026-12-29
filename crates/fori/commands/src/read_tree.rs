@@ -66,12 +66,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("passing trees as arguments contradicts --empty"));
     }
     opts.recurse = recurse;
+    let sparse = opts.update && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if opts.prefix.is_some() {
-        if !opts.update
+        if !sparse
             || opts.merge
             || opts.reset
             || !opts.earlier.is_empty()
-            || !ctx.repo.config.boolean("core.sparsecheckout", false)?
             || !ctx.repo.config.boolean("index.sparse", false)?
         {
             return Err(Error::unsupported("read-tree prefix outside sparse checkout"));
@@ -85,12 +85,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
-        && (opts.dry_run
-            || if ctx.repo.config.boolean("core.sparsecheckout", false)? {
-                opts.reset || opts.recurse || opts.aggressive
-            } else {
-                opts.earlier.len() > 1
-            })
+        && (opts.dry_run || if sparse { opts.reset || opts.recurse || opts.aggressive } else { opts.earlier.len() > 1 })
     {
         return Err(Error::unsupported("read-tree worktree options"));
     }
@@ -124,22 +119,11 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         return Err(Error::unsupported("read-tree relaxed filesystem protection"));
     }
     let objects = ctx.objects::<H>()?;
-    let root = opts
-        .tree
-        .map(|name| {
-            let id = revision::resolve::<H>(ctx, name)?.id;
-            revision::tree(&objects, id, &mut Vec::new())
-        })
-        .transpose()?;
+    let tree = |name: &[u8]| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new());
+    let root = opts.tree.map(tree).transpose()?;
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-    let mut earlier = opts
-        .earlier
-        .iter()
-        .map(|name| {
-            let id = revision::resolve::<H>(ctx, name)?.id;
-            revision::tree(&objects, id, &mut Vec::new()).map(|id| (id != empty).then_some(id))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let mut earlier =
+        opts.earlier.iter().map(|name| tree(name).map(|id| (id != empty).then_some(id))).collect::<Result<Vec<_>>>()?;
     if opts.update {
         use crate::switch::{Operation, transition};
         let op = if opts.reset {

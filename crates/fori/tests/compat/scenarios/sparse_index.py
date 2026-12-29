@@ -1099,6 +1099,61 @@ def outside_patch(r):
     assert r.setup('show', ':out/b') == b'changed\n'
 
 
+def overlay_new_directory(r):
+    r.write('in/a', b'base\n')
+    r.write('other/x', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'topic')
+    r.write('out/b', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'target')
+    r.setup('checkout', '-q', 'main')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('checkout', 'topic', '--', '.')
+    assert (r.root / 'out/b').read_bytes() == b'new\n'
+    assert not (r.root / 'other').exists()
+    yield step('ls-files', '-t', '--sparse')
+
+
+def reset_populated_parent(r):
+    r.write('in/a', b'base\n')
+    r.write('out/name', b'target\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'file')
+    r.setup('sparse-checkout', 'set', '--no-sparse-index', 'in')
+    r.setup('rm', '--sparse', 'out/name')
+    r.write('out/name/child', b'staged\n')
+    r.setup('add', '--sparse', 'out/name/child')
+    r.write('out/name/local', b'keep\n')
+    yield step('reset', '--hard')
+    assert (r.root / 'out/name/local').read_bytes() == b'keep\n'
+    assert not (r.root / 'out/name/child').exists()
+    assert r.setup('show', ':out/name') == b'target\n'
+
+
+def sparse_populated(r):
+    r.write('in/a', b'base\n')
+    r.write('out/b', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'same')
+    r.setup('sparse-checkout', 'set', '--no-sparse-index', 'in')
+    r.write('out/b', b'staged\n')
+    r.setup('add', '--sparse', 'out/b')
+    yield step('switch', 'same')
+    assert not (r.root / 'out/b').exists()
+    assert r.setup('show', ':out/b') == b'staged\n'
+    yield step('ls-files', '-t')
+    r.write('out/b', b'next\n')
+    r.setup('add', '--sparse', 'out/b')
+    r.write('out/b', b'local\n')
+    yield step('switch', 'main')
+    assert (r.root / 'out/b').read_bytes() == b'local\n'
+    assert r.setup('show', ':out/b') == b'next\n'
+    yield step('ls-files', '-t')
+
+
 def sparse_present(r):
     r.write('root', b'base\n')
     r.setup('add', '.')
@@ -1345,6 +1400,9 @@ cases['sparse.pull-rebase'] = sparse_pull_paths(True, '--rebase')
 cases['sparse.patch-source'] = sparse_patch_source
 cases['sparse.patch-excluded'] = outside_patch
 cases['sparse.already-present'] = sparse_present
+cases['sparse.populated-switch'] = sparse_populated
+cases['sparse.reset-populated-parent'] = reset_populated_parent
+cases['sparse.overlay-new-directory'] = overlay_new_directory
 cases['sparse.pull-divergent'] = divergent_pull
 cases['sparse.resolve-path'] = resolve_path
 cases['sparse.delta'] = sparse_delta

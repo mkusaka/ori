@@ -779,6 +779,36 @@ def checkout_locked_tracking(r):
     yield step('config', 'branch.local.remote')
 
 
+def checkout_names(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'other')
+    r.setup('tag', 'main')
+    yield step('checkout', '-b', '@{-1}')
+    yield step('checkout', '-b', 'bad', 'a')
+    yield step('checkout', 'main')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def checkout_advice(r):
+    seed(r)
+    for remote in ('one', 'two'):
+        r.setup('remote', 'add', remote, 'nowhere')
+        r.setup('update-ref', f'refs/remotes/{remote}/topic', 'HEAD')
+    yield step('checkout', 'topic')
+    yield step('-c', 'advice.checkoutAmbiguousRemoteBranchName=false', 'switch', 'topic')
+    yield step('switch', 'main^{commit}')
+    yield step('symbolic-ref', 'HEAD')
+
+
+def restore_incompatible(r):
+    seed(r)
+    r.write('a', b'local\n')
+    yield step('restore', '--staged', '--ours', '.')
+    yield step('restore', '--source=HEAD', '--merge', '.')
+    yield step('restore', '--staged', '--worktree', '--conflict=diff3', '.')
+    assert (r.root / 'a').read_bytes() == b'local\n'
+
+
 def checkout_base(r):
     seed(r)
     yield step('checkout', '-b', 'topic', 'main...')
@@ -2624,6 +2654,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.head': checkout_head, 'checkout.unborn': unborn,
          'checkout.orphan': orphan, 'switch.remote': remote,
          'checkout.locked-tracking': checkout_locked_tracking, 'checkout.base': checkout_base,
+         'checkout.names': checkout_names,
+         'checkout.advice': checkout_advice,
+         'restore.incompatible': restore_incompatible,
          'restore.empty-intent': restore_empty_intent, 'ls-files.invocation-prefix': ls_invocation_prefix,
          'add.parent-worktree': add_parent_worktree, 'checkout.ignored-directory': checkout_ignored_directory,
          'read-tree.empty-file': read_empty_file, 'index.path-limit': index_path_limit,
