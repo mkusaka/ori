@@ -1,5 +1,5 @@
 //! Retire loose duplicates only against verified, local, still installed packs.
-use crate::{Context, ExitStatus, count_objects};
+use crate::{Context, ExitStatus, count_objects, prune};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{Inspection, ObjectStore, PackIndex};
 use std::ffi::OsString;
@@ -291,21 +291,13 @@ impl Touched {
 }
 
 pub(super) fn duplicates<H: HashKind>(ctx: &mut Context<'_>, dry: bool) -> Result<ExitStatus> {
-    duplicates_with(ctx, dry, Vec::<Pack<H>>::new(), Default::default())
-}
-
-// Only these loose stamps contributed to the published per-object maxima.
-// Without that proof a cruft copy alone cannot authorize duplicate removal.
-pub(super) struct PublishedAges<H: HashKind> {
-    pub(super) stamp: Stamp,
-    pub(super) loose: std::collections::HashMap<Id<H>, Stamp>,
+    duplicates_with(ctx, dry, Vec::<Pack<H>>::new())
 }
 
 pub(super) fn duplicates_with<H: HashKind>(
     ctx: &mut Context<'_>,
     dry: bool,
     replacements: Vec<Pack<H>>,
-    ages: std::collections::HashMap<Id<H>, PublishedAges<H>>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
@@ -323,11 +315,10 @@ pub(super) fn duplicates_with<H: HashKind>(
                 continue;
             }
             let Some(stamp) = Stamp::get(path)? else { break };
-            let published = ages.get(&pack.catalog.checksum());
-            if published.is_some_and(|a| a.loose.get(&id) != Some(&stamp))
-                || Stamp::get(&pack.path.with_extension("mtimes"))? != published.map(|a| a.stamp)
-            {
-                break;
+            // A writer may freshen the loose copy even after the last stat.
+            // A cruft row cannot record that later use.
+            if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
+                continue;
             }
             if pack.verification != Verification::RepackOutput
                 && let Err(err) = pack.verify()
@@ -345,6 +336,17 @@ pub(super) fn duplicates_with<H: HashKind>(
         }
         Ok(())
     })?;
+    // A concurrent full repack may drop a pack containing a writer's
+    // not-yet-referenced object. Keep its fresh loose copy through publication.
+    let expiry = prune::expiry(ctx.repo.config.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago")).unwrap_or(0);
+    if candidates.iter().any(|(_, stamp, _)| !stamp.older_than_or_equal(expiry)) {
+        let mut live = std::collections::HashSet::new();
+        if prune::mark_for_pack(&store, ctx, false, &mut live, None).is_err() {
+            // An incomplete walk cannot prove any young copy redundant.
+            live.clear();
+        }
+        candidates.retain(|(id, stamp, _)| stamp.older_than_or_equal(expiry) || live.contains(id));
+    }
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
     let mut path = PathBuf::new();
     let mut marker = PathBuf::new();
@@ -372,7 +374,7 @@ pub(super) fn duplicates_with<H: HashKind>(
         if directory(&pack_dir)
             && path.parent().is_some_and(directory)
             && Stamp::get(&marker).is_ok_and(|m| m.is_none())
-            && Stamp::get(&pack.path.with_extension("mtimes"))? == ages.get(&pack.catalog.checksum()).map(|a| a.stamp)
+            && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
             && stamp.matches(&path)
             && pack.verified_unchanged()
             && let Err(err) = touched.unlink(&path)

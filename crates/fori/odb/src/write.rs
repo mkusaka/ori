@@ -227,6 +227,11 @@ impl<H: HashKind> Transaction<'_, H> {
                 if previous == bucket { loose_path(&self.store.root, id) } else { self.store.destination(id)? };
             previous = bucket;
             self.store.publish_pending(id, source, &dest)?;
+            // A collector can retire the destination while the private link
+            // is still live. Reuse the already synced file before releasing it.
+            if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
+                self.store.publish_pending(id, source, &dest)?;
+            }
         }
         Ok(())
     }
@@ -309,7 +314,13 @@ impl<H: HashKind> ObjectStore<H> {
             return Ok(id);
         }
         let path = self.destination(&id)?;
-        self.encode(kind, data.len() as u64, data, Some((id, path)), None, None)
+        self.encode(kind, data.len() as u64, data, Some((id, path.clone())), None, None)?;
+        // A concurrent pack and retirement can consume the new loose name
+        // before link returns. Restore it while the caller still owns the bytes.
+        if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            self.write_loose_copy(id, kind, data, None)?;
+        }
+        Ok(id)
     }
     /// Materialize a packed object before retiring its pack. Normal writes
     /// only freshen an existing pack, which would not leave a loose copy.

@@ -229,7 +229,10 @@ def check_strategy(repo, tool):
 
 def check_loose(repo, tool):
     seed(repo)
-    repo.setup('hash-object', '-w', '--stdin', data=b'unreachable')
+    oid = repo.setup('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
+    loose = repo.root / '.git/objects' / oid[:2] / oid[2:]
+    # Exercise both batches of eligible duplicates, including an expired orphan.
+    os.utime(loose, (1000000000, 1000000000))
     before = objects(repo)
     task = ('maintenance', 'run', '--task=loose-objects', '--no-detach')
     directory = repo.root / '.git/objects/pack'
@@ -301,8 +304,8 @@ def check_cruft(repo, tool):
         if attempt == 2:
             # Same pack contents, but a loose copy advances one age.
             oid = next(iter(ages))
-            blob = repo.setup('cat-file', 'blob', oid)
-            copy = repo.write(f'.git/objects/{oid[:2]}/{oid[2:]}', zlib.compress(f'blob {len(blob)}\0'.encode() + blob))
+            copy = repo.root / '.git/objects' / oid[:2] / oid[2:]
+            assert copy.is_file()
             ages[oid] += 10000
             os.utime(copy, (ages[oid], ages[oid]))
         candidate(repo, tool, 'repack', '--cruft', '-dn')
@@ -314,6 +317,14 @@ def check_cruft(repo, tool):
         payload = b'MTME' + (1).to_bytes(4, 'big') + (1 if repo.algo == 'sha1' else 2).to_bytes(4, 'big')
         payload += b''.join(ages[oid].to_bytes(4, 'big') for oid in sorted(ages)) + checksum
         assert sidecar.read_bytes() == payload + hashlib.new(repo.algo, payload).digest()
+
+    # Confirm retention, then set up the pack-only incremental fixture.
+    for oid, age in ages.items():
+        copy = repo.root / '.git/objects' / oid[:2] / oid[2:]
+        assert copy.stat().st_mtime == age
+        copy.unlink()
+    repo.setup('fsck', '--full')
+    assert objects(repo) == before
 
     # Incremental packing must preserve the existing cruft pack and its
     # ages verbatim. A corrupt age trailer fails before adding a new pack.
@@ -476,6 +487,9 @@ def check_retention(repo, tool):
         repo.setup('hash-object', '-w', '--stdin', data=payload)
         if name == 'packed':
             repo.setup('pack-objects', '.git/objects/pack/pack', data=oid.encode() + b'\n')
+            candidate(repo, tool, *args)
+            assert loose.is_file() and dest.stat().st_ino == prior.st_ino
+            os.utime(loose, (1000000000, 1000000000))
         candidate(repo, tool, *args, '-n')
         assert loose.exists() and dest.stat().st_ino == prior.st_ino
         candidate(repo, tool, *args)

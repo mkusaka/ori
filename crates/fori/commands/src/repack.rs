@@ -978,7 +978,7 @@ fn apply<H: HashKind>(
     let filtered_pack =
         plan.filtered.as_ref().map(|ids| store.install_repack_from(ids, &opts.pack, &options, &sources)).transpose()?;
     let mut copies = Vec::new();
-    let mut published_ages = HashMap::new();
+    let mut published_cruft = HashSet::new();
     let mut cruft_packs = Vec::new();
     let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
     while let Some(mut cruft) = pending.pop() {
@@ -1000,7 +1000,7 @@ fn apply<H: HashKind>(
         let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
         let path = dir.join(format!("pack-{}.mtimes", result.checksum));
         let stamp = cruft.publish(&path, result.checksum, sync)?;
-        published_ages.insert(result.checksum, prune_packed::PublishedAges { stamp, loose: cruft.loose });
+        published_cruft.insert(result.checksum);
         copies.push((path, stamp));
         cruft_packs.push((result, cruft.ids));
     }
@@ -1029,7 +1029,7 @@ fn apply<H: HashKind>(
             let id = p.catalog.checksum();
             !removed.contains(&id)
                 || installed.as_ref().is_some_and(|new| new.checksum == id)
-                || published_ages.contains_key(&id)
+                || published_cruft.contains(&id)
         });
         if packs.is_empty() { None } else { Some(writer.publish(&packs, None)?) }
     } else {
@@ -1094,7 +1094,7 @@ fn apply<H: HashKind>(
     }
     if opts.delete {
         let _phase = fori_core::trace::region("fori-repack", "prune-packed");
-        prune_packed::duplicates_with(ctx, false, replacements, published_ages)?;
+        prune_packed::duplicates_with(ctx, false, replacements)?;
     }
     if opts.server {
         server_info::<H>(ctx).map_err(|err| match err.reason() {

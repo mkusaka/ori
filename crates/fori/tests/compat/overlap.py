@@ -77,6 +77,16 @@ static void gate(const char *kind, const char *path) {
         errno = saved;
         return;
     }
+    // Only the late-age probe has an optional unlink. If absent, stop at
+    // server info publication, which always follows duplicate cleanup.
+    if (op && !strcmp(op,"unlink-or-info")) {
+        if (!strcmp(kind,"rename")) {
+            op = "rename";
+            tail = "objects/info/packs";
+        } else {
+            op = "unlink";
+        }
+    }
     const char *next = getenv("OV_NEXT_PATH");
     int again = next && !access(getenv("OV_GO"),F_OK);
     if (again) tail = next;
@@ -632,6 +642,92 @@ def sidecar(r):
         r.git('rev-list --test-bitmap HEAD')
 
 
+@case('restore-linked-blob')
+@case('restore-linked-commit')
+def restore_link(r):
+    blob = r.name.endswith('blob')
+    (r.root / 'one').write_bytes(b'pending\n')
+    if blob:
+        oid = r.git('hash-object one').decode()
+        cmd = 'add one'
+    else:
+        r.git('add one')
+        who = r.git('var GIT_AUTHOR_IDENT')
+        body = b'tree ' + r.git('write-tree') + b'\nparent ' + r.b.encode()
+        body += b'\nauthor ' + who + b'\ncommitter ' + who + b'\n\npending\n'
+        oid = r.git('hash-object -t commit --stdin', body).decode()
+        cmd = 'commit -m pending'
+    path = r.dot / 'objects' / oid[:2] / oid[2:]
+
+    def pack():
+        check(path.is_file(), 'missing loose source')
+        r.git('pack-objects .git/objects/pack/pack', (oid + '\n').encode())
+        r.git('prune-packed')
+        check(not path.exists(), 'peer did not consume loose name')
+
+    point = 'rename /index' if blob and r.exe == GIT else 'after-link ' + oid[2:]
+    r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=pack)
+    check(r.oid(':one' if blob else 'HEAD') == oid, 'unexpected published ID')
+    if r.exe != GIT:
+        check(path.is_file(), 'writer did not restore loose name')
+
+
+@case('pending-stash', True)
+@case('pending-commit')
+@case('pending-add')
+@case('pending-merge')
+@case('pending-rebase')
+def pending_object(r):
+    action = r.name.removeprefix('pending-')
+    who = r.git('var GIT_AUTHOR_IDENT')
+    parents = [r.b]
+    message = b'pending\n'
+    if action in ('merge', 'rebase'):
+        r.git('switch -qc side HEAD~')
+        side = r.commit('other')
+        r.git('switch -q main')
+        tree = r.git('merge-tree --write-tree main side')
+        if action == 'merge':
+            parents.append(side)
+            cmd = 'merge -m pending side'
+        else:
+            parents = [side]
+            message = b'two\n'
+            cmd = 'rebase side'
+    else:
+        (r.root / 'one').write_bytes(b'pending\n')
+        if action != 'add':
+            r.git('add one')
+            tree = r.git('write-tree')
+        cmd = {'add': 'add one', 'commit': 'commit -m pending', 'stash': 'stash push -m pending'}[action]
+        if action == 'stash':
+            message = b'index on main: ' + r.git('rev-parse --short HEAD') + b' two\n'
+    if action == 'add':
+        oid = r.git('hash-object one').decode()
+    else:
+        body = b'tree ' + tree + b'\n' + b''.join(b'parent ' + p.encode() + b'\n' for p in parents)
+        body += b'author ' + who + b'\ncommitter ' + who + b'\n\n' + message
+        oid = r.git('hash-object -t commit --stdin', body).decode()
+    path = r.dot / 'objects' / oid[:2] / oid[2:]
+    check(not path.exists(), 'fixture already published object')
+
+    def collect():
+        check(path.is_file(), 'missing loose object at publication gate')
+        for task in ('maintenance run --no-detach --task=loose-objects', 'prune-packed'):
+            r.run(task, exe=FORI).check_returncode()
+        pack, = r.packs.glob('loose-*.pack')
+        check(oid.encode() in r.git(['verify-pack', '-v', pack]), 'maintenance missed pending object')
+        check(path.is_file(), 'collector consumed pending loose copy')
+        r.git('repack -ad')
+        check(not pack.exists(), 'repack did not retire loose-object pack')
+
+    point = 'rename /index' if action == 'add' else 'after-link ' + oid[2:]
+    r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=collect)
+    name = {'stash': 'refs/stash^2', 'add': ':one'}.get(action, 'HEAD')
+    check(r.oid(name) == oid, 'writer published unexpected ID')
+    r.git('cat-file -e ' + oid)
+
+
 @case('cruft-size')
 def cruft_size(r):
     # Two incompressible objects cross the minimum by just the encoding overhead.
@@ -709,6 +805,39 @@ def filtered_repack(r):
     check(r.git('cat-file blob refs/tags/late') == b'one', 'lost late blob reference')
     check(r.git('cat-file --batch-all-objects --batch-check') == before, 'filtered repack lost objects')
     check(len(list(r.packs.glob('*.pack'))) == 2, 'expected two pack outputs')
+
+
+@case('cruft-late-new')
+@case('cruft-late-reused')
+def late_cruft_age(r):
+    data = b'single'
+    oid = r.git('hash-object -w --stdin', data).decode()
+    path = r.dot / 'objects' / oid[:2] / oid[2:]
+    old = int(time.time()) - 25 * 86400
+    os.utime(path, (old, old))
+    if r.name.endswith('reused'):
+        raw = path.read_bytes()
+        r.git('repack --cruft -dn')
+        path.parent.mkdir(exist_ok=True)
+        path.write_bytes(raw)
+        os.utime(path, (old, old))
+    start = int(time.time())
+
+    def fresh():
+        check(path.stat().st_mtime >= start, 'peer did not freshen the loose copy')
+        if r.exe != GIT:
+            table, = r.packs.glob('*.mtimes')
+            check(int.from_bytes(table.read_bytes()[12:16], 'big') == old, 'expected old published row')
+
+    if r.exe == GIT:
+        cmd, point = 'gc --no-detach --prune=never', 'after-create gc.pid.lock'
+    else:
+        cmd, point = 'repack --cruft -d', 'unlink-or-info ' + path.relative_to(r.dot).as_posix()
+    r.overlap(cmd, point, 'hash-object -w --stdin', pause_candidate=True, other_input=data, receipt=fresh)
+    if r.exe != GIT:
+        check(path.exists() and path.stat().st_mtime >= start, 'lost late freshening')
+    r.git('gc --no-detach')
+    check(r.git('cat-file blob ' + oid) == data, 'lost blob after default GC')
 
 
 @case('cruft-peer')
@@ -819,6 +948,8 @@ def prune(r):
     path = 'objects/' + blob[:2] + '/' + blob[2:]
     if r.name == 'prune-packed':
         r.git('pack-objects .git/objects/pack/pack', (blob + '\n').encode())
+        # The duplicate must be old enough for both collectors to unlink.
+        os.utime(r.dot / path, (1000000000, 1000000000))
         r.overlap('prune-packed', 'unlink ' + path, 'repack -ad --keep-unreachable', pause_candidate=True)
     else:
         r.overlap('prune --expire=now', 'after-unlink ' + path, 'hash-object -w --stdin',

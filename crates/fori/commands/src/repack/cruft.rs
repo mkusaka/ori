@@ -32,7 +32,6 @@ fn seconds(value: i64) -> Result<u32> {
 #[derive(Default)]
 pub(crate) struct Ages<H: HashKind> {
     times: HashMap<Id<H>, u32>,
-    loose: HashMap<Id<H>, Stamp>,
     advanced: bool,
 }
 impl<H: HashKind> Ages<H> {
@@ -96,7 +95,6 @@ impl<H: HashKind> Ages<H> {
             {
                 let time = seconds(stamp.seconds())?;
                 self.advanced |= self.age(&id).is_some_and(|prior| prior < time);
-                self.loose.insert(id, stamp);
                 self.record(id, time);
             }
             Ok(())
@@ -125,7 +123,7 @@ impl<H: HashKind> Ages<H> {
         for id in &ids {
             data.extend_from_slice(&self.times.get(id).ok_or_else(invalid)?.to_be_bytes());
         }
-        Ok(Cruft { ids, data, loose: std::mem::take(&mut self.loose), advanced: self.advanced })
+        Ok(Cruft { ids, data, advanced: self.advanced })
     }
     pub(crate) fn age(&self, id: &Id<H>) -> Option<u32> {
         self.times.get(id).copied()
@@ -135,7 +133,6 @@ impl<H: HashKind> Ages<H> {
 pub(super) struct Cruft<H: HashKind> {
     pub(super) ids: Vec<Id<H>>,
     data: Vec<u8>,
-    pub(super) loose: HashMap<Id<H>, Stamp>,
     pub(super) advanced: bool,
 }
 impl<H: HashKind> Cruft<H> {
@@ -149,8 +146,7 @@ impl<H: HashKind> Cruft<H> {
         let mut data = header::<H>().to_vec();
         data.extend_from_slice(self.data.get(12 + 4 * mid..).ok_or_else(invalid)?);
         self.data.truncate(12 + 4 * mid);
-        let loose = ids.iter().filter_map(|id| self.loose.remove(id).map(|stamp| (*id, stamp))).collect();
-        Ok(Self { ids, data, loose, advanced: self.advanced })
+        Ok(Self { ids, data, advanced: self.advanced })
     }
 
     pub(super) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
