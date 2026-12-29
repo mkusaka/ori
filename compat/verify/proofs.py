@@ -106,7 +106,37 @@ def wrapper_proofs():
 
 
 PROOFS = [
+    ("U05", "kani", "sigchain::proofs::u05_dispositions", {"push_raw", "pop", "pop_and_raise"}, [
+        ("pop", SRC + "sigchain.rs", "stack.old[n - 1].load", "stack.old[n].load", "restore exact disposition"),
+    ]),
+    ("U05", "kani", "sigchain::proofs::u05_full_stack", {"push_raw", "push_ignore"}, [
+        ("push_raw", SRC + "sigchain.rs", 'BUG!("too many handlers for signal {}", sig);', "return -1;", "full stack must report BUG"),
+    ]),
     *wrapper_proofs(),
+    ("U08", "kani", "strbuf::proofs::u08_link_growth", {"readlink", "cstr"}, [
+        ("readlink", SRC + "strbuf.rs", "if (n as usize) < size {", "if (n as usize) <= size {", "retry full link"),
+    ]),
+    ("U09", "kani", "wrapper::environment_proofs::u09_environment", {"setenv", "unsetenv", "cstr"}, [
+        ("setenv", WRAPPER, "libc::setenv(n.as_ptr(), v.as_ptr()", "libc::setenv(n.as_ptr(), n.as_ptr()", "live environment prefix"),
+    ]),
+    ("U09", "kani", "wrapper::environment_proofs::u09_set_failure", {"setenv", "cstr"}, [
+        ("setenv", WRAPPER, "v.as_ptr(), 1) } != 0", "v.as_ptr(), 1) } == 0", "setenv failure must be reported"),
+    ]),
+    ("U10", "kani", "date::proofs::u10_display", {"display_calendar", "time_to_tm", "gmtime", "localtime"}, [
+        ("display_calendar", SRC + "date.rs", "time_to_tm(0, 0, tm);", "let _ = tm;", "display uses filled calendar"),
+    ]),
+    ("U10", "kani", "date::proofs::u10_calendar", {"gmtime", "localtime"}, [
+        ("gmtime", SRC + "date.rs", "!unsafe { libc::gmtime_r", "unsafe { libc::gmtime_r", "conversion succeeds iff filled"),
+    ]),
+    ("U11", "kani", "run_command::proofs::u11_pipe_failure", {"pipe", "close_pair", "start_command"}, [
+        ("close_pair", SRC + "run_command.rs", "close(fd[1]);", "close(fd[0]);", "close each owned end in order"),
+    ]),
+    ("U13", "kani", "run_command::proofs::child::u13_child", {"run_child", "child_die", "xwrite", "handle_nonblock"}, [
+        ("run_child", SRC + "run_command.rs", "if errno() == libc::ENOEXEC {", "if errno() != libc::ENOEXEC {", "fallback only after ENOEXEC"),
+    ]),
+    ("U15", "kani", "terminal::proofs::u15_saved_term", {"save_term", "restore_term", "set_term", "close_term_fd"}, [
+        ("save_term", SRC + "terminal.rs", "close_term_fd();\n        set_errno(e);", "set_errno(e);", "restore after capture only"),
+    ]),
     ("U11", "kani", "wrapper::proofs::u11_fd_drop", {"open_once", "cstr", "close", "Fd::drop"}, [
         ("Fd::drop", WRAPPER, "if self.0 >= 0 {", "if self.0 > 0 {", "released descriptor"),
     ]),
@@ -247,6 +277,9 @@ PROOFS = [
        if name == 'orders' else []) for name in ('orders', 'commit', 'tree', 'blob', 'tag', 'unknown')),
     ("S01", "kani", "tempfile::proofs::s01_lock_step", {"hold", "create_tempfile_mode", "close", "reopen", "commit", "rename", "rollback", "delete", "drop"}, [
         ("rename", TEMP, "if rename(&self.filename, path) != 0", "if rename(path, &self.filename) != 0", "single rename to target"),
+    ]),
+    ("S02", "kani", "tempfile::proofs::s02_handover", {"hold", "resolve_symlink", "create_tempfile_mode", "close", "rollback", "delete"}, [
+        ("close", SRC + "lockfile.rs", "self.tempfile.as_mut().is_none_or(Tempfile::close)", "self.rollback()", "closed lock excludes competitor"),
     ]),
     ("S02", "kani", "tempfile::proofs::s02_exclusive_hold", {"hold", "create_tempfile_mode"}, [
         ("create_tempfile_mode", TEMP, "let flags = libc::O_RDWR | libc::O_CREAT | libc::O_EXCL;",

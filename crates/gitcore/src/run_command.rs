@@ -380,6 +380,11 @@ pub fn set_cloexec(fd: i32) {
     }
 }
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+use proofs::libc;
+
 pub fn pipe() -> Option<[i32; 2]> {
     let mut fds = [0; 2];
     // SAFETY: `fds` has room for two descriptors.

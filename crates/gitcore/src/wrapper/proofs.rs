@@ -3,7 +3,7 @@
 
 use super::*;
 
-pub(super) mod libc {
+pub(crate) mod libc {
     pub use ::libc::*;
 
     // Single-threaded harnesses. Allow one retry before requiring a terminal outcome.
@@ -114,6 +114,42 @@ pub(super) mod libc {
 
     fn status() -> i32 {
         if kani::any() { 0 } else { -1 }
+    }
+
+    pub static mut NAME: [u8; 3] = [0; 3];
+    pub static mut VALUE: [u8; 5] = [0; 5];
+    pub static mut STAGE: u8 = 0;
+    pub static mut FAIL_SET: bool = false;
+
+    fn prefix(p: *const c_char, expected: &[u8]) {
+        for (i, &byte) in expected.iter().enumerate() {
+            assert!(unsafe { *p.add(i) } as u8 == byte, "live environment prefix");
+            if byte == 0 {
+                return;
+            }
+        }
+        panic!("missing terminator");
+    }
+
+    pub unsafe fn setenv(n: *const c_char, v: *const c_char, overwrite: i32) -> i32 {
+        called();
+        unsafe {
+            assert!(STAGE == 0 && overwrite == 1);
+            prefix(n, &{ NAME });
+            prefix(v, &{ VALUE });
+            STAGE = 1;
+            if FAIL_SET { -1 } else { 0 }
+        }
+    }
+
+    pub unsafe fn unsetenv(n: *const c_char) -> i32 {
+        called();
+        unsafe {
+            assert!(STAGE == 1);
+            prefix(n, &{ NAME });
+            STAGE = 2;
+        }
+        if kani::any() { -1 } else { 0 }
     }
 
     fn path(p: *const c_char) {

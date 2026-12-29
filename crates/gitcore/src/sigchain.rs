@@ -5,6 +5,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+use proofs::libc;
+
 const MAX_SIGNALS: usize = 32;
 /// Upstream grows without bound; exceeding this depth is reported as a bug.
 const MAX_DEPTH: usize = 64;

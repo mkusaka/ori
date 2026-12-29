@@ -171,6 +171,76 @@ macro_rules! lock_proof {
 lock_proof!(s01_lock_step, lock_step);
 lock_proof!(s02_exclusive_hold, exclusive_hold);
 
+fn link_target(path: &[u8]) -> Option<Vec<u8>> {
+    if path == b"/a" {
+        Some(vec![b'x'])
+    } else {
+        assert!(path == b"/x");
+        None
+    }
+}
+
+fn grant(_: &'static Repository, path: &[u8]) -> i32 {
+    assert!(path == NAME);
+    0
+}
+
+// The two holders never have live descriptors together. A single fd slot
+// suffices, with a different number for each successful acquisition.
+fn compete(path: &[u8], flags: i32, mode: u32) -> i32 {
+    assert!(path == NAME && flags & libc::O_EXCL != 0 && mode == 0o666);
+    let attempt = CALLS.fetch_add(1, SeqCst);
+    if PRESENT.swap(true, SeqCst) {
+        put_error(libc::EEXIST);
+        return -1;
+    }
+    let fd = 3 + attempt;
+    assert!(LIVE.swap(fd, SeqCst) == -1);
+    fd
+}
+
+fn release_name(path: &[u8]) -> i32 {
+    assert!(path == NAME && LIVE.load(SeqCst) == -1 && PRESENT.swap(false, SeqCst));
+    0
+}
+
+reporting! {
+    #[kani::stub(std::hash::RandomState::new, map_seeds)]
+    #[kani::stub(crate::lockfile::unable_to_lock_message, no_message)]
+    #[kani::stub(crate::lockfile::create_lock_pid_file, no_pid)]
+    #[kani::stub(Stream::close_shared, no_stream)]
+    #[kani::stub(Stream::error, no_buffer)]
+    #[kani::stub(rmdir_or_warn, no_directory)]
+    #[kani::stub(crate::strbuf::readlink, link_target)]
+    #[kani::stub(crate::lockfile::jitter, no_delay)]
+    #[kani::unwind(12)]
+    #[kani::stub(absolute_path, absolute)]
+    #[kani::stub(adjust_shared_perm, grant)]
+    #[kani::stub(activate, register)]
+    #[kani::stub(Tempfile::deactivate, unregister)]
+    #[kani::stub(open, compete)]
+    #[kani::stub(close, consume)]
+    #[kani::stub(unlink_or_warn, release_name)]
+    #[kani::stub(errno, get_error)]
+    #[kani::stub(set_errno, put_error)]
+    fn s02_handover() {
+        let repo = Box::leak(Box::default());
+        let mut first = LockFile::new();
+        let mut second = LockFile::new();
+        assert!(first.hold(repo, b"/a", 0) == 3);
+        let closed = first.close();
+        assert!(second.hold(repo, b"/x", 0) == -1, "closed lock excludes competitor");
+        assert!(first.is_locked() && !second.is_locked());
+        assert!(first.rollback() && !first.is_locked());
+        assert!(second.hold(repo, b"/x", 0) == 5 && second.is_locked());
+        second.rollback();
+        assert!(!PRESENT.load(SeqCst) && LIVE.load(SeqCst) == -1);
+        kani::cover!(closed);
+        kani::cover!(!closed);
+        kani::cover!(true, "the end is reached");
+    }
+}
+
 fn exclusive_hold() {
     // M01 abstracts the existing holder by the directory entry, regardless
     // of its descriptor state. T3 denies creation even on the EINVAL retry.

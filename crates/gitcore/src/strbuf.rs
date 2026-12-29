@@ -295,6 +295,11 @@ pub fn read_file(sb: &mut Vec<u8>, path: &[u8]) -> isize {
     len
 }
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+use proofs::libc;
+
 pub fn readlink(path: &[u8]) -> Option<Vec<u8>> {
     const MAXLINK: usize = 32767;
     let p = cstr(path);

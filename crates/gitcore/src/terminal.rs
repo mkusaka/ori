@@ -14,6 +14,11 @@ use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering::SeqCst};
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+use proofs::libc;
+
 /// Save input and output settings
 pub const SAVE_TERM_DUPLEX: u32 = 1 << 0;
 /// Save stdin rather than /dev/tty (fails if stdin is not a terminal)

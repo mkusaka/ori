@@ -15,6 +15,14 @@ use crate::usage::b;
 use crate::wrapper::getenv;
 use libc::tm;
 
+#[cfg(kani)]
+mod proofs;
+#[cfg(kani)]
+mod libc {
+    pub use super::proofs::{convert as gmtime_r, convert as localtime_r};
+    pub use ::libc::{isatty, mktime, tm};
+}
+
 /// `timestamp_t`: seconds since the epoch.
 pub type Timestamp = u64;
 
@@ -339,6 +347,16 @@ fn full_year(tm: &tm) -> i32 {
     tm.tm_year.wrapping_add(1900)
 }
 
+/// Convert before reading the calendar fields, falling back to the UTC epoch.
+fn display_calendar(time: Timestamp, mut tz: i32, local: bool, tm: &mut tm) -> (i32, i32, i32, i32) {
+    let ok = if local { localtime(time as i64, tm) } else { time_to_tm(time, tz, tm) };
+    if !ok {
+        time_to_tm(0, 0, tm);
+        tz = 0;
+    }
+    (tz, full_year(tm), tm.tm_mon + 1, tm.tm_mday)
+}
+
 /// Format <'time', 'timezone'> according to 'mode' and return it.
 pub fn show_date(time: Timestamp, mut tz: i32, mode: &DateMode) -> Vec<u8> {
     let mut tm = zero_tm();
@@ -370,13 +388,7 @@ pub fn show_date(time: Timestamp, mut tz: i32, mode: &DateMode) -> Vec<u8> {
         return timebuf;
     }
 
-    let ok = if mode.local { localtime(time as i64, &mut tm) } else { time_to_tm(time, tz, &mut tm) };
-    if !ok {
-        time_to_tm(0, 0, &mut tm);
-        tz = 0;
-    }
-
-    let (year, month, day) = (full_year(&tm), tm.tm_mon + 1, tm.tm_mday);
+    let (tz, year, month, day) = display_calendar(time, tz, mode.local, &mut tm);
     let (hour, min, sec) = (tm.tm_hour, tm.tm_min, tm.tm_sec);
     match mode.mode_type {
         DateModeType::Short => addf!(timebuf, "{year:04}-{month:02}-{day:02}"),
