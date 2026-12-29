@@ -191,6 +191,84 @@ def edited_gitfile(base, trace):
     print('PASS nested move retained in-place gitfile edit', flush=True)
 
 
+def skipped_move(base, trace):
+    for change in ('source', 'destination', 'parent', 'index'):
+        r = Repo(base/change, FORI, trace, False)
+        source = r.root/'outside/nest'
+        target = r.root/'inside/nest'
+        source.mkdir(parents=True)
+        target.parent.mkdir()
+        (target.parent/'keep').write_bytes(b'keep\n')
+        (source/'a').write_bytes(b'staged\n')
+        (source/'b').write_bytes(b'second\n')
+        r.git('add .')
+        r.git('commit -qm sparse')
+        r.git('sparse-checkout set --cone --sparse-index inside')
+        check(not source.parent.exists(), 'source not collapsed')
+        index = r.dot/'index'
+        prior = index.read_bytes()
+        peer = r.base/'peer'
+        peer.mkdir()
+        marker = {'source': source/'a', 'destination': target/'b',
+                  'parent': peer/'b', 'index': r.root/'two'}[change]
+        command = 'mv --sparse outside/nest inside'
+
+        def edit():
+            if change == 'parent':
+                target.parent.rename(r.root/'saved')
+                target.parent.symlink_to(peer, target_is_directory=True)
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.write_bytes(b'peer\n')
+
+        if change == 'index':
+            edit()
+        before_lock = change == 'index'
+        status, _ = r.overlap(command, 'create index.lock' if before_lock else 'after-create index.lock',
+                              'add two' if before_lock else 'rev-parse HEAD', pause_candidate=True,
+                              receipt=None if before_lock else edit, success=(False, True))
+        check(not r.errors and status == 128, (change, status, r.errors))
+        check(marker.read_bytes() == b'peer\n', ('lost peer edit', change))
+        check(not (target/'a').exists() and not (peer/'nest').exists(), ('partial checkout', change))
+        check(not (r.dot/'index.lock').exists(), ('leaked index lock', change))
+        if before_lock:
+            check(r.git('show :two') == b'peer', 'lost staged peer edit')
+        else:
+            check(index.read_bytes() == prior, ('changed index', change))
+            if change == 'parent':
+                target.parent.unlink()
+                (r.root/'saved').rename(target.parent)
+            else:
+                marker.unlink()
+                marker.parent.rmdir()
+        retry = r.run(command, exe=FORI)
+        check(not retry.returncode and (target/'a').read_bytes() == b'staged\n'
+              and (target/'b').read_bytes() == b'second\n', (change, retry.stderr))
+        check(r.git('show :two') == (b'peer' if before_lock else b'two'), 'retry changed unrelated entry')
+        r.git('fsck --full --strict')
+    print('PASS skipped move retained peer paths and index, retry succeeded', flush=True)
+
+
+def dirty_move_advice(base):
+    for exe, label in ((GIT, 'git'), (FORI, 'fori')):
+        for source, leaf in (('file', 'file'), ('dir', 'dir/child')):
+            r = Repo(base/label/source, exe, {}, False)
+            for name in ('inside/file', 'inside/dir/child', 'outside/keep'):
+                path = r.root/name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(b'base\n')
+            r.git('add .')
+            r.git('commit -qm sparse')
+            r.git('sparse-checkout set --cone --no-sparse-index inside')
+            r.env['GIT_ADVICE'] = 'false'
+            (r.root/'inside'/leaf).write_bytes(b'local change\n')
+            result = r.run(f'mv --sparse inside/{source} outside', exe=exe)
+            check(not result.returncode and f'outside/{leaf}\n'.encode() in result.stderr
+                  and b'hint:' not in result.stderr, (label, source, result.stderr))
+            check((r.root/'outside'/leaf).read_bytes() == b'local change\n', 'lost local change')
+            check(r.git(f'show :outside/{leaf}') == b'base', 'staged local change')
+    print('PASS dirty move preserved edits and path notice without hints', flush=True)
+
+
 def failed_difftool(base):
     r = Repo(base, FORI, {}, False)
     r.env['TMPDIR'] = str(base)
@@ -240,6 +318,8 @@ def main():
         nested_move(base/'nested')
         trace = build_trace(base)
         if FORI != GIT:
+            skipped_move(base/'skipped', trace)
+            dirty_move_advice(base/'advice')
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
         seed = Repo(base/'seed', GIT, {}, False)

@@ -15,6 +15,55 @@ def init_branch(r):
     yield step('init', '-qb')
 
 
+def status_advice(r):
+    r.env['GIT_ADVICE'] = 'false'
+    yield step('status')
+    r.write('untracked', b'new\n')
+    yield step('status')
+    seed(r)
+    yield step('status', '-uno')
+    yield step('-c', 'advice.statusHints=true', 'status')
+    r.env['GIT_ADVICE'] = 'true'
+    yield step('-c', 'advice.statusHints=false', 'status')
+    yield step('status')
+
+
+def split_status(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    tip = r.setup('rev-parse', 'HEAD').strip()
+    parent = r.setup('rev-parse', 'HEAD^').strip()
+    r.setup('checkout', '-q', '--detach')
+    r.setup('reset', '--mixed', 'HEAD^')
+    r.write('.git/rebase-merge/interactive', b'')
+    r.write('.git/rebase-merge/git-rebase-todo', b'')
+    r.write('.git/rebase-merge/done', b'edit ' + tip + b' second\n')
+    for key, value in [('head-name', b'refs/heads/main'), ('onto', parent), ('orig-head', tip), ('amend', tip)]:
+        r.write('.git/rebase-merge/' + key, value + b'\n')
+    yield step('status')
+    r.write('.git/rebase-merge/amend', parent + b'\n')
+    yield step('status')
+    r.setup('update-ref', 'ORIG_HEAD', parent.decode())
+    yield step('status')
+    r.setup('symbolic-ref', 'ORIG_HEAD', 'refs/heads/main')
+    yield step('status')
+
+
+def directory_patterns(r):
+    r.write('.gitattributes', b'leaf selected\n')
+    r.write('leaf', b'example\n')
+    yield step('ls-files', '-o', '--directory', '--no-empty-directory', '--', ':(attr:selected)*')
+    for directory in ('untracked_*', 'untracked_dir', 'untracked_other'):
+        r.write(directory + '/file', b'example\n')
+    (r.root / 'untracked_empty').mkdir()
+    for pattern in ('untracked_*/', 'untracked_d?r/', 'untracked_dir/*', 'untracked_*/file', 'untracked_dir/'):
+        yield step('ls-files', '-o', '--directory', '--', pattern)
+    for pattern in ('untracked_*/', 'untracked_*/*', 'untracked_dir/'):
+        yield step('ls-files', '-o', '--directory', '--no-empty-directory', '--', pattern)
+    yield step('ls-files', '-o', '--directory', '--', 'untracked_*/', ':(exclude)untracked_other/')
+
+
 def worktree_config(r):
     seed(r)
     yield step('config', '--worktree', 'demo.key', 'shared')
@@ -139,6 +188,55 @@ def conflict_tools(r):
     r.setup('config', 'mergetool.probe.cmd', 'false')
     r.setup('config', 'mergetool.probe.trustExitCode', 'true')
     yield step('mergetool', '--no-prompt', '--', 'file')
+
+
+def collapsed_move(r):
+    for name in ('inside/f', 'outside/nest/a', 'outside/nest/sub/b', 'outside/sibling', 'other/keep'):
+        r.write(name, name.encode() + b'\n')
+    (r.root / 'outside/nest/a').chmod(0o755)
+    (r.root / 'outside/nest/link').symlink_to('sub/b')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    yield step('mv', 'outside/nest', 'inside')
+    assert not (r.root / 'inside/nest').exists()
+    yield step('mv', '--sparse', 'outside/nest', 'inside')
+    assert (r.root / 'inside/nest/a').read_bytes() == b'outside/nest/a\n'
+    assert os.access(r.root / 'inside/nest/a', os.X_OK)
+    assert os.readlink(r.root / 'inside/nest/link') == 'sub/b'
+    assert (r.root / 'inside/nest/sub/b').read_bytes() == b'outside/nest/sub/b\n'
+    assert not (r.root / 'outside').exists()
+    yield step('ls-files', '--sparse', '-ts')
+    r.env['GIT_ADVICE'] = 'false'
+    yield step('mv', '--sparse', 'outside/sibling', 'inside/renamed')
+    del r.env['GIT_ADVICE']
+    assert (r.root / 'inside/renamed').read_bytes() == b'outside/sibling\n'
+    assert not (r.root / 'other').exists()
+    yield step('ls-files', '--sparse', '-ts')
+    yield step('write-tree')
+    yield step('status', '--porcelain')
+
+
+def collapsed_root_move(r):
+    for name in ('inside/f', 'outside/nest/a', 'outside/nest/b', 'other/keep'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('update-index', '--index-version=4')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+    r.setup('config', 'advice.sparseIndexExpanded', 'false')
+    yield step('mv', '--sparse', 'outside/nest', 'inside/new')
+    assert not (r.root / 'inside/new').exists()
+    yield step('mv', '--sparse', 'outside', 'inside')
+    assert (r.root / 'inside/outside/nest/b').read_bytes() == b'outside/nest/b\n'
+    yield step('ls-files', '--sparse', '-ts')
+    yield step('mv', '--sparse', 'other/keep', 'inside/f')
+    assert (r.root / 'inside/f').read_bytes() == b'inside/f\n'
+    yield step('mv', '--sparse', 'other/keep', 'inside')
+    assert (r.root / 'inside/keep').read_bytes() == b'other/keep\n'
+    yield step('ls-files', '--sparse', '-ts')
+    yield step('commit', '-qm', 'move')
+    yield step('status', '--porcelain')
 
 
 def sparse_ignored(r):
@@ -743,9 +841,14 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
          'ordinary.update-untracked': update_untracked,
+         'ordinary.status-advice': status_advice,
+         'ordinary.split-status': split_status,
+         'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,
          'ordinary.update-attributes': update_attributes,
          'ordinary.interactive-path-file': interactive_path_file,
+         'ordinary.collapsed-move': collapsed_move,
+         'ordinary.collapsed-root-move': collapsed_root_move,
          'ordinary.absolute-move': absolute_move,
          'ordinary.batch-move': batch_move,
          'ordinary.batch-options': batch_options,

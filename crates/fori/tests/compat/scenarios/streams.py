@@ -114,6 +114,30 @@ def check_edges(r, args, data):
 import_edges.observe = check_edges
 
 
+def invalid_tag_signatures(r):
+    target = r.setup('hash-object', '-w', '--stdin', data=b'target').strip()
+    r.write('sign', b'''#!/bin/sh
+cat >/dev/null
+case "$1" in
+--keyid-format=long) exit 1;;
+--status-fd=2)
+    echo '[GNUPG:] SIG_CREATED D 1 10 00 1700000000 ABC' >&2
+    echo '-----BEGIN PGP SIGNATURE-----'
+    echo 'replacement'
+    echo '-----END PGP SIGNATURE-----';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.program', './sign')
+    r.setup('config', 'user.signingKey', 'selected')
+    for mode in ('strip-if-invalid', 'sign-if-invalid'):
+        data = (b'tag ' + mode.encode() + b'\nfrom ' + target +
+                b'\ntagger A <a@example.invalid> 1700000000 +0000\ndata <<END\nchanged\n'
+                b'-----BEGIN PGP SIGNATURE-----\ninvalid\n-----END PGP SIGNATURE-----\nEND\ndone\n')
+        yield step('fast-import', '--quiet', '--signed-tags=' + mode, data=data)
+        yield step('cat-file', 'tag', 'refs/tags/' + mode)
+
+
 def import_policy(r):
     yield step('fast-import', '--quiet', '--stats', data=b'blob\ndata 4\ntip\n\ndone\n')
     yield step('fast-import', '--quiet', '--allow-unsafe-features', data=(
@@ -547,6 +571,7 @@ def pairs(r):
 
 
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
+         'streams.invalid-tag-signatures': invalid_tag_signatures,
          'streams.export-replacement': export_replacement,
          'streams.export-moves': export_moves,
          'streams.replacement-objects': replacement_objects,

@@ -168,7 +168,14 @@ fn values(c: &Config, key: &str, list: bool) -> Result<Vec<Vec<u8>>> {
         "GIT_HOSTNAME" => fori_repo::hostname().map(OsStringExt::into_vec),
         "GIT_CONFIG_GLOBAL" | "GIT_CONFIG_SYSTEM" | "GIT_ATTR_SYSTEM" | "GIT_ATTR_GLOBAL" => return paths(c, key),
         _ => {
-            let id = if key.starts_with("GIT_AUTHOR_") { c.author() } else { c.committer() };
+            let author = key.starts_with("GIT_AUTHOR_");
+            let id = if list {
+                c.listed_ident(author)
+            } else if author {
+                c.author()
+            } else {
+                c.committer()
+            };
             if list && id.is_err() {
                 return Ok(Vec::new());
             }

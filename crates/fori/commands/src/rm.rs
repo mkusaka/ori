@@ -100,7 +100,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if opts.specs.is_empty() {
-        return Ok(ExitStatus::Usage);
+        return Err(Error::invalid("No pathspec was given. Which files should I remove?"));
     }
     match ctx.repo.layout.format {
         Format::Sha1 => remove::<Sha1>(ctx, &opts, &words),

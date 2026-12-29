@@ -191,10 +191,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             value if value.starts_with(b"--exec-path=") => {
                 exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
             }
-            b"--trace" => {
-                // Git git.c:git_usage. There is no global trace switch.
+            b"--trace" | b"--shallow-file" if name == b"--trace" || args.as_slice().is_empty() => {
+                let reason = if name == b"--trace" {
+                    "unknown option: --trace"
+                } else {
+                    "no file given for '--shallow-file' option"
+                };
                 eprintln!(
-                    "unknown option: --trace\nusage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]\n           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]\n           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]\n           <command> [<args>]"
+                    "{reason}\nusage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]\n           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]\n           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]\n           <command> [<args>]"
                 );
                 return Ok(ExitStatus::Usage);
             }

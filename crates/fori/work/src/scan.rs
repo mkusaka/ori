@@ -371,6 +371,14 @@ impl<H: HashKind> Walk<'_, '_, H> {
                         } else {
                             false
                         }
+                    } else if self.listing.directory
+                        && !self.listing.include_empty
+                        && let Some(paths) = self.listing.paths
+                        && !paths.needs_attributes()
+                        && !paths.matches(&self.prefix, None)?
+                    {
+                        // A nonmatching leaf cannot make a --no-empty-directory result visible.
+                        false
                     } else {
                         self.paths.push(&self.prefix, false);
                         true
@@ -507,7 +515,13 @@ impl<H: HashKind> Walk<'_, '_, H> {
         let before = self.paths.len();
         let directory = self.listing.directory
             && match self.listing.paths {
-                Some(paths) => paths.matches_directory(&self.prefix, false)?,
+                Some(paths) => {
+                    // ls-files --directory matches the emitted name, including the slash.
+                    self.prefix.push(b'/');
+                    let selected = paths.matches_directory(&self.prefix, false);
+                    self.prefix.pop();
+                    selected?
+                }
                 None => self.prefix.starts_with(&self.layout.prefix),
             };
         let show = directory && self.listing.include_empty && ignored == self.listing.ignored;

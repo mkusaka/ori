@@ -183,18 +183,21 @@ impl<H: HashKind> State<'_, '_, H> {
         if !self.dirty || self.head.name != b"HEAD" {
             return Ok(false);
         }
-        let (Some(amend), Some(orig), Some(before), Some(id)) = (
-            file(&dir.join("amend"))?,
-            file(&dir.join("orig-head"))?,
-            file(&self.ctx.repo.layout.git_dir.join("ORIG_HEAD"))?,
-            self.head.id,
-        ) else {
+        let (Some(amend), Some(orig), Some(id)) =
+            (file(&dir.join("amend"))?, file(&dir.join("orig-head"))?, self.head.id)
+        else {
+            return Ok(false);
+        };
+        // ORIG_HEAD is a worktree ref, not necessarily a file. Do not follow a symref.
+        let Some(fori_refs::Target::Direct(before, _)) =
+            crate::effects::refs::store::<H>(self.ctx)?.read(RefName::new(b"ORIG_HEAD")?)?
+        else {
             return Ok(false);
         };
         Ok(if amend.trim_ascii() == orig.trim_ascii() {
             amend.trim_ascii() != id.hex().as_bytes()
         } else {
-            before.trim_ascii() != orig.trim_ascii()
+            before.hex().as_bytes() != orig.trim_ascii()
         })
     }
     fn rebase(&self, out: &mut Vec<u8>) -> Result<()> {
