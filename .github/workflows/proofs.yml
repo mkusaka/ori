@@ -31,6 +31,7 @@ on:
       - 'crates/fori/history/src/reach/paint.rs'
       - 'crates/fori/diff/src/text/merge/region.rs'
       - 'crates/fori/odb/src/delta/operand.rs'
+      - 'crates/fori/odb/src/delta/header.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
