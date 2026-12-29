@@ -11,6 +11,40 @@ from upkeep_linked import verify
 
 
 class ToolPrefix(unittest.TestCase):
+    def test_release_requires_its_own_executable_before_installing_git(self):
+        with TemporaryDirectory() as tmp:
+            base = Path(tmp).resolve()
+            home = base / 'home'
+            home.mkdir()
+            prefix = subprocess.check_output(['git', 'hash-object', '--stdin'], input=os.fsencode(home), cwd=base)
+            (base / 'git-prefix').write_bytes(prefix)
+            (base / 'upstream-install').mkdir()
+            (base / 'linked-fori').touch(mode=0o755)
+            binary = base / 'fori'
+            installed = home / 'fori-work/upstream-install'
+            env_file = base / 'env'
+            env = dict(os.environ, HOME=str(home), RUNNER_TEMP=str(base),
+                       GITHUB_ENV=str(env_file), GITHUB_OUTPUT=str(base / 'output'))
+            script = Path(__file__).resolve().with_name('upkeep_install.sh')
+            for client in ('symlink', 'non-executable', 'release'):
+                with self.subTest(client=client):
+                    if client == 'symlink':
+                        binary.symlink_to(base / 'linked-fori')
+                    else:
+                        binary.write_bytes(b'release')
+                        binary.chmod(0o755 if client == 'release' else 0o644)
+                    subprocess.run(['tar', '-czf', 'release-tools.tgz', 'git-prefix', 'fori', 'linked-fori',
+                                    'upstream-install'], cwd=base, check=True)
+                    result = subprocess.run(['bash', script, '--release'], cwd=base, env=env)
+                    self.assertEqual(result.returncode == 0, client == 'release')
+                    self.assertEqual(installed.exists(), client == 'release')
+                    if client == 'release':
+                        path = Path(env_file.read_text().strip().removeprefix('FORI='))
+                        self.assertEqual(path.read_bytes(), b'release')
+                    else:
+                        self.assertFalse(env_file.exists())
+                    binary.unlink()
+
     def test_only_matching_empty_prefix_receives_git(self):
         with TemporaryDirectory() as tmp:
             base = Path(tmp).resolve()
