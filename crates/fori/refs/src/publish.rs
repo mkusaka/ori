@@ -62,6 +62,7 @@ struct Update {
     log: PathBuf,
     log_depth: usize,
     lock: Option<ClosedLock>,
+    owner: Option<fs::Metadata>,
     action: Action,
     record: Option<(bool, Vec<u8>)>,
 }
@@ -69,6 +70,7 @@ enum Action {
     Publish,
     Symlink(PathBuf, fn(bool)),
     Delete(usize),
+    Alias,
     Hold,
 }
 // Keep a hidden reflog recoverable until the replacement has been published.
@@ -514,14 +516,97 @@ pub(crate) fn prune(path: &Path, depth: usize) {
         }
     }
 }
-fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> Result<()> {
+
+fn lock_stamp(lock: &Lock) -> Result<fs::Metadata> {
+    lock.file().metadata().map_err(|e| Error::io("inspect reference lock", lock.path(), e))
+}
+
+// Only the symbolic chain leading to the current unpublished ref is reversible.
+struct Appended<'a> {
+    path: &'a Path,
+    depth: usize,
+    guard: PathBuf,
+    owner: &'a fs::Metadata,
+    after: fs::Metadata,
+    start: u64,
+    created: bool,
+    separator: bool,
+    bytes: &'a [u8],
+}
+
+fn check_generation(path: &Path, stamp: &fs::Metadata) -> Result<()> {
+    let current = path.symlink_metadata().map_err(|e| Error::io("inspect reflog update", path, e))?;
+    if !crate::files::same_generation(&current, stamp) {
+        return Err(Error::invalid(format!("{} changed during reflog update", path.display())));
+    }
+    Ok(())
+}
+
+impl Appended<'_> {
+    fn check(&self) -> Result<()> {
+        check_components(self.path, self.depth, true)?;
+        check_generation(&self.guard, self.owner)?;
+        check_generation(self.path, &self.after)
+    }
+
+    fn undo(&self) -> Result<()> {
+        self.check()?;
+        let changed = || Error::invalid(format!("cannot verify appended tail of {}", self.path.display()));
+        let size = self.bytes.len() + usize::from(self.separator);
+        if self.created && self.start != 0
+            || self.after.nlink() != 1
+            || self.after.len().checked_sub(self.start) != Some(size as u64)
+        {
+            return Err(changed());
+        }
+        let err = |e| Error::io("restore reflog", self.path, e);
+        let file = fs::OpenOptions::new().read(true).write(true).open(self.path).map_err(err)?;
+        let mut tail = vec![0; size];
+        file.read_exact_at(&mut tail, self.start).map_err(err)?;
+        let bytes = if self.separator { tail.strip_prefix(b"\n").ok_or_else(changed)? } else { &tail };
+        if bytes != self.bytes || !crate::files::same_generation(&file.metadata().map_err(err)?, &self.after) {
+            return Err(changed());
+        }
+        // Never shorten a pathname or a log with a peer's suffix. The reference lock is still held.
+        self.check()?;
+        if self.created {
+            unlink(self.path)?;
+        } else {
+            file.set_len(self.start).map_err(err)?;
+        }
+        fori_core::close(file).map_err(err)
+    }
+}
+
+fn rollback_appends(pending: &mut Vec<Appended<'_>>) {
+    for append in pending.drain(..).rev() {
+        if let Err(error) = append.undo() {
+            eprintln!("warning: reflog rollback failed: {error}");
+        }
+    }
+}
+
+fn append<'a>(
+    path: &'a Path,
+    depth: usize,
+    record: &'a (bool, Vec<u8>),
+    guard: Option<(&Path, &'a fs::Metadata)>,
+    shared: i32,
+    pending: &mut Vec<Appended<'a>>,
+) -> Result<()> {
+    let (create, line) = record;
+    if let Some((path, stamp)) = guard {
+        check_generation(path, stamp)?;
+    }
     check_components(path, depth, true)?;
+    let mut created = false;
     let mut file = match fs::OpenOptions::new().read(true).append(true).open(path) {
         Ok(file) => file,
         Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => {
             if !create {
                 return Ok(());
             }
+            created = true;
             // Reserve the parent before creating a visible log. A failed path
             // recheck then drops only our lock, not an empty log at a peer's path.
             let _guard = create_in(path, depth, true, shared, || Lock::take(path, FileMode::Normal))?.close()?;
@@ -540,15 +625,38 @@ fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> 
     check_components(path, depth, true)?;
     adjust(&file, path, shared)?;
     let err = |e| Error::io("check reflog tail", path, e);
-    if let Some(last) = file.metadata().map_err(err)?.len().checked_sub(1) {
+    let start = file.metadata().map_err(err)?.len();
+    let mut separator = false;
+    if let Some(last) = start.checked_sub(1) {
         let mut byte = [0];
         file.read_exact_at(&mut byte, last).map_err(err)?;
         if byte != *b"\n" {
             file.write_all(b"\n").map_err(|e| Error::io("terminate reflog line", path, e))?;
+            separator = true;
         }
     }
-    file.write_all(line).map_err(|e| Error::io("append reflog", path, e))?;
-    fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
+    // A short write followed by ENOSPC owns only the prefix actually written.
+    let mut written = 0;
+    let write = loop {
+        if written == line.len() {
+            break Ok(());
+        }
+        match file.write(&line[written..]) {
+            Ok(0) => break Err(Error::io("append reflog", path, io::ErrorKind::WriteZero.into())),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => break Err(Error::io("append reflog", path, e)),
+        }
+    };
+    if let Some((guard, owner)) = guard
+        && (written != 0 || separator || created)
+    {
+        let after = file.metadata().map_err(err)?;
+        let bytes = &line[..written];
+        pending.push(Appended { path, depth, guard: guard.to_owned(), owner, after, start, created, separator, bytes });
+    }
+    let close = fori_core::close(file).map_err(|e| Error::io("close reflog", path, e));
+    write.and(close)
 }
 
 // Keep the original ref and its lock in place until rename succeeds.
@@ -594,23 +702,34 @@ impl Prepared<'_> {
             log.commit()?;
             crate::published();
         }
+        let mut pending = Vec::new();
         for item in &mut self.updates {
-            if let Some((create, line)) = &item.record {
-                append(&item.log, item.log_depth, *create, line, self.shared)?;
+            if let Some(record) = &item.record {
+                let guard = item.lock.as_ref().map(ClosedLock::path).zip(item.owner.as_ref());
+                append(&item.log, item.log_depth, record, guard, self.shared, &mut pending)
+                    .inspect_err(|_| rollback_appends(&mut pending))?;
                 crate::published();
             }
             if matches!(item.action, Action::Publish | Action::Symlink(..)) {
+                pending.iter().try_for_each(Appended::check).inspect_err(|_| rollback_appends(&mut pending))?;
                 let lock = item.lock.take().ok_or_else(|| Error::invalid("missing reference lock"))?;
-                if let Action::Symlink(target, notice) = &item.action {
+                let linked = if let Action::Symlink(target, notice) = &item.action {
                     let linked = publish_link(&lock, &item.path, target);
                     notice(linked);
-                    if !linked {
-                        lock.commit()?;
-                    }
+                    linked
                 } else {
-                    lock.commit()?;
+                    false
+                };
+                if !linked {
+                    lock.commit_or_rollback(|| {
+                        rollback_appends(&mut pending);
+                        Ok(())
+                    })?;
                 }
                 crate::published();
+            }
+            if !matches!(item.action, Action::Alias) {
+                pending.clear();
             }
         }
         // Keep deletion logs recoverable until the packed rewrite closes and renames.
@@ -1044,6 +1163,7 @@ impl<H: HashKind> Files<H> {
             log,
             log_depth: depth(name, true),
             lock: Some(lock),
+            owner: None,
             action: Action::Hold,
             record: Some((true, log_record(old, new, tx.committer, message))),
         });
@@ -1173,7 +1293,7 @@ impl<H: HashKind> Files<H> {
                 if edit.follow == Follow::Dereference
                     && let Some(Target::Symbolic(next)) = raw
                 {
-                    chain.push((current, lock.close()?));
+                    chain.push((current, lock_stamp(&lock)?, lock.close()?));
                     current = next;
                     continue;
                 }
@@ -1280,25 +1400,28 @@ impl<H: HashKind> Files<H> {
             if slot < hook_count {
                 hook_line(if chain.is_empty() { &mut prepared.lines } else { &mut redirected }, edit, &current);
             }
-            let via_head = chain.iter().any(|(n, _)| n == b"HEAD");
-            for (n, held) in chain {
+            let via_head = chain.iter().any(|(n, ..)| n == b"HEAD");
+            for (n, owner, held) in chain {
                 let alias = RefName::for_deletion(&n)?;
                 prepared.updates.push(Update {
                     path: self.path(alias, false)?,
                     log: self.path(alias, true)?,
                     log_depth: depth(alias, true),
                     lock: Some(held),
-                    action: Action::Hold,
+                    owner: Some(owner),
+                    action: Action::Alias,
                     record: record(&n),
                 });
             }
             let index = prepared.updates.len();
+            let publish = matches!(action, Action::Publish | Action::Symlink(..));
             prepared.updates.push(Update {
                 path,
                 log: self.path(name, true)?,
                 log_depth: depth(name, true),
+                owner: publish.then(|| lock_stamp(&lock)).transpose()?,
                 lock: Some(lock.close()?),
-                record: if matches!(action, Action::Publish | Action::Symlink(..)) { record(&current) } else { None },
+                record: if publish { record(&current) } else { None },
                 action,
             });
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
@@ -1314,6 +1437,7 @@ impl<H: HashKind> Files<H> {
                     log: self.path(head, true)?,
                     log_depth: depth(head, true),
                     lock: Some(held),
+                    owner: None,
                     action: Action::Hold,
                     record: record(b"HEAD"),
                 });
