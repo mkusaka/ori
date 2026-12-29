@@ -207,14 +207,6 @@ pub(crate) fn show<H: HashKind>(
         if !targets.is_empty() || (all && ctx.repo.layout.common_dir.join("worktrees").is_dir()) {
             return Err(Error::unsupported("combined or linked reflog walk"));
         }
-        let mut add = |full: &[u8]| -> Result<()> {
-            let reference = RefName::new(full)?;
-            if refs.reflog_exists(reference)? {
-                let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
-                logs.push((label.to_vec(), refs.reflog(reference)?, 0, date.is_empty()));
-            }
-            Ok(())
-        };
         crate::ranges::ref_pages(refs, b"refs/", |page| {
             for row in page.rows() {
                 if all
@@ -393,17 +385,16 @@ pub(crate) fn show<H: HashKind>(
                 Field::Log(b'e') => line.extend_from_slice(who.email),
                 Field::Log(key) => {
                     let name = if *key == b'd' {
-                        label
-                            .strip_prefix(b"refs/heads/")
-                            .or_else(|| label.strip_prefix(b"refs/remotes/"))
-                            .or_else(|| label.strip_prefix(b"refs/tags/"))
+                        full.strip_prefix(b"refs/heads/")
+                            .or_else(|| full.strip_prefix(b"refs/remotes/"))
+                            .or_else(|| full.strip_prefix(b"refs/tags/"))
                             .unwrap_or(label)
                     } else {
                         label
                     };
                     line.extend_from_slice(name);
                     line.extend_from_slice(b"@{");
-                    if *numbered {
+                    if start.is_some() || (cutoff.is_none() && date.is_empty()) {
                         write!(line, "{index}").map_err(crate::output_error)?;
                     } else {
                         stamp.clear();
