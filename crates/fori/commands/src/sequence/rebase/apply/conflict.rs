@@ -33,10 +33,10 @@ pub(super) fn check<H: HashKind>(machine: &Replay<'_, H>, step: &plan::Prepared<
     })
 }
 
-fn fallback<'a>(ctx: &mut Context<'_>, modified: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+fn fallback<'a>(ctx: &mut Context<'_>, changes: impl Iterator<Item = (u8, &'a [u8])>) -> Result<()> {
     ctx.line(b"Using index info to reconstruct a base tree...")?;
-    for path in modified {
-        let mut line = b"M\t".to_vec();
+    for (status, path) in changes {
+        let mut line = vec![status, b'\t'];
         fori_diff::quote_path(&mut line, path, ctx.repo.config.boolean("core.quotepath", true)?);
         ctx.line(&line)?;
     }
@@ -54,7 +54,8 @@ pub(super) fn clean<H: HashKind>(
     }
     crate::effects::sequence::auto_merge(ctx, machine.objects, step.merged.root, None)?;
     if !quiet {
-        fallback(ctx, step.merged.plan.messages.iter().filter_map(|m| m.paths.first().map(Vec::as_slice)))?;
+        let paths = step.merged.plan.messages.iter().filter_map(|m| m.paths.first());
+        fallback(ctx, paths.map(|path| (b'M', path.as_slice())))?;
         ctx.out.write_all(&step.output).map_err(crate::output_error)?;
     }
     Ok(())
@@ -97,7 +98,33 @@ fn reconstruct<H: HashKind>(
         Apply::save(ctx, "patch-merge-index", &encoded)?;
     }
     if !quiet {
-        fallback(ctx, paths.iter().filter(|(_, items)| items[0].is_some()).map(|(path, _)| path.as_slice()))?;
+        // Git compares HEAD to the fake ancestor: a deletion already applied looks like an addition.
+        let changed = paths.iter().filter(|(_, items)| items[0].is_some());
+        fallback(ctx, changed.map(|(path, items)| (if items[1].is_none() { b'A' } else { b'M' }, path.as_slice())))?;
+    }
+    Ok(())
+}
+
+pub(super) fn already_applied<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    step: &plan::Prepared<H>,
+    id: Id<H>,
+    quiet: bool,
+) -> Result<()> {
+    reconstruct(ctx, machine, step, id, quiet)?;
+    // Even a tree-identical fallback publishes AUTO_MERGE and clears the preceding resolution's REUC.
+    if !merge::checkout::installed(
+        ctx,
+        machine.objects,
+        step.merged.root,
+        &step.merged,
+        [&step.ancestor, b"HEAD", &step.label],
+    )? {
+        return Err(Error::invalid("could not install already applied patch"));
+    }
+    if !quiet {
+        ctx.line(b"No changes -- Patch already applied.")?;
     }
     Ok(())
 }

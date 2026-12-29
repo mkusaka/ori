@@ -1677,6 +1677,72 @@ def rebase_graph(r, edit=False, tail=False):
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
 
 
+def apply_saved_author(r):
+    divergence(r, True)
+    interrupted(r, 'rebase', '--apply', 'topic')
+    r.write('.git/rebase-apply/author-script', b"GIT_AUTHOR_NAME='New Name'\nGIT_AUTHOR_EMAIL='new@example.org'\n"
+            b"GIT_AUTHOR_DATE='@1672531200 +0000'\n")
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    assert r.setup('log', '-1', '--format=%an %ae %at') == b'New Name new@example.org 1672531200\n'
+
+
+def apply_redundant(mode):
+    def run(r):
+        r.write('file', b'base\n')
+        r.write('before', b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'topic')
+        r.write('file', b'other\n')
+        r.write('upstream', b'unrelated\n')
+        if mode in ('start', 'skip'):
+            r.write('added', b'already\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'upstream')
+        r.setup('switch', '-q', 'main')
+        if mode != 'start':
+            r.write('file', b'local\n')
+            r.setup('commit', '-qam', 'local')
+
+        def same_change():
+            if mode == 'delete':
+                r.setup('rm', '-q', 'before')
+            else:
+                r.write('before' if mode == 'modify' else 'added', b'already\n')
+            r.setup('add', '.')
+
+        same_change()
+        r.setup('commit', '-qm', 'redundant')
+        redundant = r.setup('rev-parse', 'HEAD').strip()
+        r.write('after', b'last\n')
+        r.setup('add', 'after')
+        r.setup('commit', '-qm', 'last')
+        r.write('.git/hooks/post-rewrite', b'#!/bin/sh\ncat >.git/mapping\ncp -R .git/rebase-apply .git/seen\n').chmod(0o755)
+        if mode == 'start':
+            yield step('rebase', '--apply', 'topic')
+        else:
+            interrupted(r, 'rebase', '--apply', 'topic')
+            if mode == 'quiet':
+                r.write('.git/rebase-apply/quiet', b't\n')
+            if mode != 'skip':
+                r.write('file', b'resolved\n')
+                same_change()
+            yield step('rebase', '--skip' if mode == 'skip' else '--continue')
+        seen = r.root/'.git/seen'
+        mapping = (r.root/'.git/mapping').read_bytes().splitlines()
+        assert len(mapping) == (1 if mode == 'start' else 2)
+        assert all(not line.startswith(redundant + b' ') for line in mapping)
+        assert (seen/'next').read_bytes() == (b'3\n' if mode == 'start' else b'4\n')
+        assert (seen/'abort-safety').read_bytes() == r.setup('rev-parse', 'main')
+        assert not any((seen/key).exists() for key in ('author-script', 'final-commit', 'original-commit'))
+        assert r.setup('log', '--format=%s', 'topic..main') == (
+            b'last\n' if mode in ('start', 'skip') else b'last\nlocal\n')
+        assert (r.root/'after').read_bytes() == b'last\n' and not r.setup('status', '--porcelain')
+    return run
+
+
 def apply_series(mode):
     def run(r):
         divergence(r, False)
@@ -3723,6 +3789,13 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-editor-failure': rebase_editor_failure,
          **{'sequence.reflog-' + b + '-' + c: rebase_custom_reflog(b, c)
             for b in ('merge', 'apply') for c in ('continue', 'skip', 'abort')},
+         'sequence.apply-saved-author': apply_saved_author,
+         'sequence.apply-redundant-quiet': apply_redundant('quiet'),
+         'sequence.apply-redundant-start': apply_redundant('start'),
+         'sequence.apply-redundant-skip': apply_redundant('skip'),
+         'sequence.apply-redundant-add': apply_redundant('add'),
+         'sequence.apply-redundant-modify': apply_redundant('modify'),
+         'sequence.apply-redundant-delete': apply_redundant('delete'),
          'sequence.apply-add-conflict': apply_add_conflict,
          **{'sequence.apply-next-' + c: apply_second_conflict('--' + c) for c in ('skip', 'continue')},
          **{'sequence.apply-stop-' + c: rebase_apply_recover('--' + c, True)

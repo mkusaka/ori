@@ -1,4 +1,4 @@
-//! Recover the final am resolution and an independently applicable tail.
+//! Recover the current am resolution and preflight the remaining mail.
 //! Rebase mail identifies the original commit in its envelope, unlike am.
 use super::{Action, Hook, Options, Ready, Replay, message, plan, rewrite, update};
 use crate::{Context, ExitStatus, effects::sequence as state, merge, revision, sequence::resume::read, switch};
@@ -6,6 +6,7 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Expected, RefName, RefStore};
+use state::Apply;
 use std::path::Path;
 
 mod conflict;
@@ -19,6 +20,37 @@ pub(super) struct Session<'a, H: HashKind> {
     pub onto: Id<H>,
     pub before: Ready<H>,
 }
+
+fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
+    let name = mail
+        .strip_prefix(b"From ")
+        .and_then(|s| s.split(|b| *b == b' ').next())
+        .ok_or_else(|| Error::corrupt("invalid rebase envelope"))?;
+    Id::parse(name)
+}
+
+// Like am_next, retire the old draft and publish the safety tip before advancing the counter.
+fn advance<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    number: usize,
+    tip: Id<H>,
+    active: Option<Id<H>>,
+    mapping: Option<(Id<H>, &mut Vec<u8>)>,
+) -> Result<()> {
+    if let Some((source, rewritten)) = mapping {
+        rewrite(rewritten, source, tip);
+        Apply::save(ctx, "rewritten", rewritten)?;
+    }
+    for name in ["author-script", "final-commit", "original-commit"] {
+        state::discard(ctx, &format!("rebase-apply/{name}"))?;
+    }
+    let expected = active.map_or(Expected::Missing, Expected::Id);
+    update(ctx, machine.refs, b"REBASE_HEAD", expected, Change::Delete, b"")?;
+    Apply::save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
+    Apply::save(ctx, "next", format!("{}\n", number.saturating_add(1)).as_bytes())
+}
+
 impl<H: HashKind> Session<'_, H> {
     pub(super) fn resume(
         self,
@@ -30,10 +62,15 @@ impl<H: HashKind> Session<'_, H> {
     ) -> Result<ExitStatus> {
         let Self { dir, branch, original, onto, before } = self;
         let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
-        let next = revision::number(required("next")?.trim_ascii())?;
-        let last = revision::number(required("last")?.trim_ascii())?;
+        let (Some(next), Some(last)) = (read(dir, "next")?, read(dir, "last")?) else {
+            eprintln!("error: incomplete rebase-apply counters; check 'git status' before restarting");
+            return Ok(ExitStatus::Failure);
+        };
+        let next = revision::number(next.trim_ascii()).unwrap_or_default();
+        let last = revision::number(last.trim_ascii()).unwrap_or_default();
         if next == 0 || next > last || last > 9999 {
-            return Err(Error::unsupported("apply mail numbering"));
+            eprintln!("error: no valid current patch in rebase-apply; verify HEAD and the original branch");
+            return Ok(ExitStatus::Failure);
         }
         let saved = saved::<H>(ctx, dir)?;
         let patch = crate::am::decode_options(&required("apply-opt")?)?;
@@ -47,12 +84,19 @@ impl<H: HashKind> Session<'_, H> {
                 return Err(Error::unsupported("apply rebase hooks"));
             }
         }
-        let source = Id::<H>::parse(required("original-commit")?.trim_ascii())?;
-        if refs.resolve(RefName::new(b"REBASE_HEAD")?)?.id != Some(source)
+        let Some(source) = read(dir, "original-commit")?.and_then(|s| Id::<H>::from_hex(s.trim_ascii())) else {
+            eprintln!("error: cannot identify the current rebase-apply patch");
+            return Ok(ExitStatus::Failure);
+        };
+        let active = refs.resolve(RefName::new(b"REBASE_HEAD")?)?.id;
+        // am records original-commit before setting REBASE_HEAD. Only skip can use that partial draft.
+        if active != Some(source) && (!skip || active.is_some())
             || Id::<H>::parse(required("abort-safety")?.trim_ascii())? != before.tip
+            || envelope(&required(&format!("{next:04}"))?)? != source
         {
             return Err(Error::invalid("apply rebase head changed"));
         }
+        crate::sequence::check_locks([ctx.repo.layout.git_dir.join("REBASE_HEAD.lock")])?;
         let quiet = required("quiet")?.trim_ascii() == b"t";
         let rerere_auto = read(dir, "rerere-autoupdate")?.map(|v| v.trim_ascii() == b"t");
         if rerere_auto == Some(true) {
@@ -66,7 +110,14 @@ impl<H: HashKind> Session<'_, H> {
         let commit = Commit::<H>::parse(&raw)?;
         let author =
             commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing rebase author"))?;
-        let text = required("final-commit")?;
+        let script = read(dir, "author-script")?;
+        let parsed = script.as_deref().and_then(super::continue_pick::script_author);
+        if parsed.is_none() && (!skip || script.is_some()) {
+            eprintln!("error: missing or invalid rebase-apply author-script");
+            return Ok(ExitStatus::Failure);
+        }
+        let author = parsed.as_deref().unwrap_or(author);
+        let text = if skip { Vec::new() } else { required("final-commit")? };
         let (base, mut pending) =
             if skip { (before.tree, Default::default()) } else { plan::preview_index(ctx, objects, index)? };
         if !skip && base == before.tree {
@@ -95,17 +146,17 @@ impl<H: HashKind> Session<'_, H> {
         let mut tree = base;
         for number in next.saturating_add(1)..=last {
             let mail = required(&format!("{number:04}"))?;
-            let name = mail
-                .strip_prefix(b"From ")
-                .and_then(|s| s.split(|b| *b == b' ').next())
-                .ok_or_else(|| Error::corrupt("invalid rebase envelope"))?;
-            let id = Id::<H>::parse(name)?;
+            let id = envelope(&mail)?;
             let step = plan::prepare(ctx, &machine, tree, id, &mut pending, &mut integrate)?;
             // Even a clean tree merge can stop on a local checkout obstruction.
             let active = start::Mail::prepare(ctx, &machine, id, &step, quiet, &mut buf, &mut budget)?;
             let clean = step.merged.plan.clean();
             if clean && step.merged.root == tree {
-                return Err(Error::unsupported("apply tail requires three-way resolution"));
+                // An interrupted abort may have restored the entire original index, including later mail.
+                if !skip && base == revision::tree(objects, original, &mut Vec::new())? {
+                    return Err(Error::invalid("index matches the original branch; check for an interrupted abort"));
+                }
+                active.check_redundant(&machine, &step)?;
             }
             tree = step.merged.root;
             tail.push((number, id, step, active));
@@ -144,14 +195,9 @@ impl<H: HashKind> Session<'_, H> {
             }
             tip = publish(ctx, &machine, &action, tip, base, author, &text)?;
         }
-        rewrite(&mut rewritten, source, tip);
-        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+        advance(ctx, &machine, next, tip, active, Some((source, &mut rewritten)))?;
         let mut visible = base;
         for (number, id, step, active) in tail {
-            for (file, value) in [("next", number.to_string()), ("abort-safety", tip.to_string())] {
-                state::state(ctx, &format!("rebase-apply/{file}"), format!("{value}\n").as_bytes())?;
-            }
-            state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
             active.stage(ctx, &machine, id, &step.text)?;
             if !quiet {
                 ctx.line(&[b"Applying: ".as_slice(), message::subject(&step.text)].concat())?;
@@ -159,6 +205,11 @@ impl<H: HashKind> Session<'_, H> {
             step.install(objects, &pending)?;
             if !step.merged.plan.clean() {
                 return conflict::stop(ctx, &machine, visible, &step, id, number);
+            }
+            if step.merged.root == visible {
+                conflict::already_applied(ctx, &machine, &step, id, quiet)?;
+                advance(ctx, &machine, number, tip, Some(id), None)?;
+                continue;
             }
             if !switch::transition(
                 ctx,
@@ -173,13 +224,11 @@ impl<H: HashKind> Session<'_, H> {
             conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
             tip = publish(ctx, &machine, &action, tip, visible, &active.author, &step.text)?;
-            rewrite(&mut rewritten, id, tip);
-            state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+            advance(ctx, &machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
-        state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
         let _ = ctx.hook(Hook::Rebased(&rewritten));
         super::finish_branch(ctx, refs, &action, branch, original, onto, tip)?;
-        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+        update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
         restore(ctx, saved)?;
