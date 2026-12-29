@@ -305,6 +305,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     plan.displace(&displaced)?;
     let mut prepared = prepare(ctx, &store, base, None, &plan)?;
     prepared.delay = false;
+    if opts.update {
+        crate::effects::index::preflight_racy(base, &mut cleaner)?;
+    }
     let lock = opts.update.then(|| LockedIndex::reserve(ctx, base)).transpose()?;
     let cleanup = opts.update.then(|| prepared.cleanup(base, &plan));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
@@ -321,10 +324,28 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             updates.push(path.as_bytes(), Action::Refresh(stat));
         }
         if let (Some(held), Some(cleanup)) = (lock, cleanup) {
-            held.bind(snapshot)?.check(ctx, updates)?.publish(ctx).inspect_err(|_| cleanup(ctx, &tree, &stats))?;
+            held.bind(snapshot)
+                .and_then(|lock| lock.check(ctx, updates))
+                .and_then(|checked| checked.publish(ctx))
+                .inspect_err(|_| cleanup(ctx, &tree, &stats))?;
         }
     }
     Ok(status)
+}
+
+// The final index check can read unchanged racy files outside the checkout selection.
+// Reject unsupported encodings before removing or creating any worktree paths.
+pub(super) fn preflight_index<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    plan: &Plan<'_, H>,
+) -> Result<()> {
+    if base.index.racy().is_empty() || plan.files.is_empty() && plan.removals.is_empty() {
+        return Ok(());
+    }
+    let mut cleaner = fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, blobs(store, "expected attribute blob"))?;
+    crate::effects::index::preflight_racy(base, &mut cleaner)
 }
 
 pub(super) fn blobs<H: HashKind>(
