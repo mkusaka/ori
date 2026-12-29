@@ -287,6 +287,7 @@ def bisect(r):
         r.setup('commit', '-qm', f'subject {n}')
         r.setup('tag', f'c{n}')
     yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
+    yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
     yield step('bisect', 'terms')
     yield step('bisect', 'visualize', '--format=%H')
     yield step('bisect', 'view', 'log', '--oneline')

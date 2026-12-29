@@ -225,6 +225,22 @@ def check_publication(r, writer):
         raise RuntimeError('missing config update')
 
 
+def check_rebase_restart(r, original, receipts):
+    # The detach may be visible even when the following compaction failed.
+    if r.oid() != r.published or r.oid('main') != original:
+        return
+    journal = r.dot/'rebase-merge'
+    for name, expected in [('head-name', 'refs/heads/main'), ('orig-head', original), ('onto', r.published)]:
+        if (journal/name).read_text().strip() != expected:
+            raise RuntimeError(('lost rebase restart state', name))
+    p = r.run('rebase --continue', exe=r.exe)
+    if (p.returncode or journal.exists() or r.git('symbolic-ref HEAD') != b'refs/heads/main'
+            or r.oid('main') != r.published or r.oid('keep-tip') != original):
+        raise RuntimeError(('failed to resume original branch', p.returncode, p.stderr[:160]))
+    check_acknowledged(r, receipts, 'rebase-ff')
+    r.git('fsck --full --strict')
+
+
 def check_locks(r):
     stale = sorted(str(p.relative_to(r.base)) for pattern in ('*.lock', 'gc.pid') for p in r.base.rglob(pattern))
     if stale:

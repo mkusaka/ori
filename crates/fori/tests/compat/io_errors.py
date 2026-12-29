@@ -45,7 +45,7 @@ def sites(log, root):
         path = re.sub(r'^(two_(?:BASE|LOCAL|REMOTE|BACKUP)_)\d+(?= \(deleted\)$|$)', r'\1#', path)
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
-        path = re.sub(r'(ref_migration\.|\.fori-stage-)\d+-\d+', r'\1#', path)
+        path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
         counts[op] += 1
         if table_unlink(op, path):
             counts[op, path] += 1
@@ -135,6 +135,9 @@ def controls(trace, base):
     keys = list(purposes([('write', 1, index), ('write', 2, index), ('rename', 1, '.git/index'),
                           ('close', 1, index), ('write', 3, index)]))
     assert keys[0] == keys[1] != keys[4] and keys[3][2] != keys[4][2]
+    apply = [('write', 1, 'two'), ('rename', 1, '.git/index'), ('rename', 2, '.git/index')]
+    refresh = [('rename', 1, '.git/index'), *apply]
+    assert list(purposes(refresh, 'am-apply'))[1:] == list(purposes(apply, 'am-apply'))
     counts = Counter()
     compare(128, ('retry', 1), None, (1, ('retry', 128)), counts)
     assert counts == {'both refused': 1}
@@ -148,19 +151,33 @@ def controls(trace, base):
     return exe
 
 
-def purposes(events):
+def purposes(events, writer=None):
     # One index image can take several writes; a discarded lock is not a
     # publication. For reftable, identify the transaction by its update range.
     table = None
     index = 0
     counts = Counter()
+    before_patch = writer == 'am-apply'
     for op, _, path in events:
+        if before_patch and op == 'write' and path == 'two':
+            before_patch = False
+        if before_patch and path in ('.git/index.lock', '.git/index'):
+            # Git refreshes before applying. Do not compare that to staging the patch.
+            counts['pre', op] += 1
+            yield op, path, ('pre', counts['pre', op])
+            continue
+        if writer == 'linked-remove' and op == 'unlink' and path in ('one', 'two', '.git'):
+            # unlinkat uses bare names under the pinned checkout directory.
+            path = '../linked/' + path
         if op in ('link', 'rename') and path.startswith('.git/reftable/0x') and path.endswith('.ref'):
             table = path
         if path in ('.git/reftable/tables.list.lock', '.git/reftable/tables.list') and table:
             yield op, path, table
             if op == 'rename':
                 table = None
+        elif writer == 'remote' and path == '.git/config.lock' and op == 'write':
+            # One config replacement can be split over several writes in Git.
+            yield op, path, counts['rename', path[:-5]] + 1
         elif path == '.git/index.lock' and op in ('write', 'close'):
             if op == 'write':
                 index = counts['index'] + 1
@@ -228,7 +245,7 @@ def effects(opts, trial):
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
             upstream = None
             retries = Counter()
-            for (op, nth, path), purpose in zip(candidate, purposes(candidate), strict=True):
+            for (op, nth, path), purpose in zip(candidate, purposes(candidate, writer), strict=True):
                 for error in ERRORS:
                     planned += 1
                     site = (op, nth, path, error)
@@ -237,12 +254,17 @@ def effects(opts, trial):
                         if retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:
-                                upstream = trial(opts, writer, oracle=True)
-                            match = next((s for s, key in zip(upstream, purposes(upstream)) if key == purpose), None)
-                            if (not match and code and writer == 'merge-pending' and op in ('write', 'close')
-                                    and path in ('.git/MERGE_HEAD.lock', '.git/MERGE_MODE.lock', '.git/MERGE_MSG.lock')):
-                                # Git writes these journals directly. Only compare retries, never excuse success.
-                                match = next((s for s in upstream if s[0] == op and s[2] == path[:-5]), None)
+                                events = trial(opts, writer, oracle=True)
+                                upstream = list(zip(events, purposes(events, writer), strict=True))
+                            match = next((s for s, key in upstream if key == purpose), None)
+                            if not match and code and op in ('write', 'close') and path.endswith('.lock'):
+                                # Git writes these journals directly. Compare the same revision, not just the name.
+                                if ((writer == 'merge-pending' and path in (
+                                        '.git/MERGE_HEAD.lock', '.git/MERGE_MODE.lock', '.git/MERGE_MSG.lock'))
+                                        or (writer == 'am-apply' and path.startswith('.git/rebase-apply/'))
+                                        or (writer == 'bisect-start' and path.startswith('.git/BISECT_'))):
+                                    key = (op, path[:-5], purpose[2])
+                                    match = next((s for s, k in upstream if k == key), None)
                             if match:
                                 peer = (*match, error)
                             else:
@@ -252,7 +274,7 @@ def effects(opts, trial):
                                     passed += 1
                                     continue
                                 action, target, reason = equivalent
-                                match, = [s for s in upstream if s[0] == action and s[2] == target]
+                                match, = [s for s, _ in upstream if s[0] == action and s[2] == target]
                                 peer = (*match, error)
                                 print('same purpose', writer, site, peer, reason, flush=True)
                             git = trial(opts, writer, io_site=peer, oracle=True)

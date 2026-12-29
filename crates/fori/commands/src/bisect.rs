@@ -285,7 +285,7 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     let head = refs.resolve(RefName::new(b"BISECT_HEAD")?)?.id;
     let original = file(ctx, "BISECT_START")?;
     let restart = start && !original.is_empty();
-    if start && head.is_some() || !start && command != b"reset" && original.is_empty() {
+    if !start && command != b"reset" && original.is_empty() {
         return Err(unsupported());
     }
     let mut old = BTreeMap::new();
@@ -348,7 +348,8 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
             || first_parent
             || !saved_reset.is_empty()
             || !previous_names.trim_ascii().is_empty())
-        || restart && (!checkout || replaying)
+        || start && head.is_some() && (!restart || checkout)
+        || restart && replaying
     {
         return Err(unsupported());
     }
@@ -576,9 +577,18 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_
     }
     // A malformed revision leaves the existing session intact.
     if restart {
-        let status = switch::bisect(ctx, original.trim_ascii_end(), switch::Bisect::Reset)?;
-        if status != ExitStatus::Success {
-            return Ok(status);
+        if checkout {
+            let status = switch::bisect(ctx, original.trim_ascii_end(), switch::Bisect::Reset)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        } else {
+            // A partial --no-checkout start can have BISECT_START but no BISECT_HEAD.
+            let current = revision::head::<H>(&ctx.repo.layout)?;
+            let id = current.id.ok_or_else(unsupported)?.hex();
+            if original.trim_ascii_end() != current.name.strip_prefix(b"refs/heads/").unwrap_or(id.as_bytes()) {
+                return Err(unsupported());
+            }
         }
         reset(ctx, &*refs, &old)?;
         old.clear();

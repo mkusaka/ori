@@ -239,8 +239,8 @@ impl State {
     /// Serialize cooperating am invocations across hooks, index edits and
     /// HEAD publication. A resumed session may have advanced while its
     /// input was being checked; never apply that stale plan.
-    pub(super) fn lock(ctx: &Context<'_>, prior: Option<&Self>) -> Result<fori_core::Lock> {
-        let guard = Apply::lock(ctx)?;
+    pub(super) fn lock(ctx: &Context<'_>, prior: Option<&Self>) -> Result<fori_core::ClosedLock> {
+        let guard = Apply::lock(ctx)?.close()?;
         if let Some(state) = prior {
             state.journal.check()?;
             if load(state.journal.path(), "next")?.trim_ascii() != state.next.to_string().as_bytes() {

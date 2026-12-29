@@ -60,6 +60,10 @@ TRACE = r'''
 #define event(op,path) 0
 #endif
 __attribute__((constructor)) static void loaded(void) {
+#ifdef __APPLE__
+    // Keep this image interposed without injecting into the submodule script's tools.
+    if (getenv("OV_PARENT_ONLY") && unsetenv("DYLD_INSERT_LIBRARIES")) _exit(125);
+#endif
     const char *probe = getenv("OV_PROBE");
     if (probe && mkdir(probe,0700)) _exit(125);
 }
@@ -1519,6 +1523,9 @@ def run_effect(r, cmd, data):
             published.append(dest.stat())
 
         private = name == 'clone-claimed' and r.exe != GIT
+        if name == 'clone-claimed' and r.exe == GIT and sys.platform == 'darwin':
+            # The parent links the pack before starting git-submodule.
+            r.trace = dict(r.trace, OV_PARENT_ONLY='1')
         r.overlap(cmd, 'after-link .pack', cmd, pause_candidate=True,
                   receipt=receipt, success=(not private, private))
         if published:

@@ -167,6 +167,7 @@ pub(super) fn write(
         );
         file.write_all(bytes).map_err(|e| Error::io("write patch target", p.leaf, e))?;
         let stat = fs::fstat(&file).map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?;
+        fori_core::close(file).map_err(|e| Error::io("close patch target", p.leaf, e))?;
         return Ok(Some(fori_work::FileStat::from(stat).stat));
     }
     Ok(None)

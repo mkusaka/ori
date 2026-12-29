@@ -464,6 +464,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
         if io:
+            if oracle and writer in ('module-deinit', 'quiltimport') and sys.platform == 'darwin':
+                # System sh drops DYLD variables. Keep Git's script, reinject only its Git children.
+                helpers = r.git('--exec-path').decode()
+                shim = base / 'git'
+                invoke = shlex.join(['env', '-u', 'GIT_EXEC_PATH', *(f'{k}={v}' for k, v in opts.trace_env.items()),
+                                     str(opts.upstream)])
+                shim.write_text('#!/bin/sh\nexec ' + invoke + ' "$@"\n')
+                shim.chmod(0o755)
+                env.update(GIT_EXEC_PATH=str(base), PATH=helpers + os.pathsep + env['PATH'], OV_PARENT_ONLY='1')
             if oracle and writer == 'push' and sys.platform == 'darwin':
                 # Git starts receive-pack via a system shell that drops DYLD variables.
                 receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
@@ -483,6 +492,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if oracle and not io_site:
                 if p.returncode:
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
+                if writer in ('module-deinit', 'quiltimport') and not events:
+                    raise RuntimeError('no interposed Git helper sites')
                 return events
         elif mac and fault:
             p = mac_migration_error(r, args, fault[1])
@@ -568,6 +579,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             raise RuntimeError('failed continuation')
         writers.check_peer(r, writer, tip, site or (interrupted and retry_error))
         if io:
+            if writer == 'rebase-ff' and retry_error and interrupted and not oracle:
+                # Verify explicit recovery separately; keep the identical retry's result.
+                writers.check_rebase_restart(r, tip, receipts)
             writers.check_locks(r)
             return (p.returncode, retry_error) if io_site else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
