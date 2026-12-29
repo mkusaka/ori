@@ -1,15 +1,42 @@
-"""A branch decision must survive a competing checkout or tip change."""
+"""Reference lock failures and branch decisions under contention."""
 import errno
 import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from overlap import FORI, Repo, build_trace, check, require_dynamic
 
 
-def cleanup_error(base):
-    base.mkdir()
-    trace = build_trace(base, io_errors=True)
+def deletion_close(base, trace, command):
+    r = Repo(base, FORI, trace, False)
+    (r.root / 'two').write_bytes(b'saved\n')
+    r.git('stash push -qm saved')
+    tip = r.oid('refs/stash')
+    r.git('pack-refs --all')
+    log = r.dot / 'logs/refs/stash'
+    packed = r.dot / 'packed-refs'
+    before = log.read_bytes(), packed.read_bytes()
+    locks = ('refs/stash.lock', 'logs/refs/stash.lock')
+    for i, lock in enumerate(locks):
+        events, hit = base / f'events{i}', base / f'hit{i}'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='close', OV_IO_LEAF=str(r.dot / lock),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=FORI)
+        check(hit.is_dir() and result.returncode and b'close' in result.stderr, result)
+        check(not result.stdout and not list(r.dot.rglob('*.lock')), result)
+        check((log.read_bytes(), packed.read_bytes()) == before and r.oid('refs/stash') == tip, lock)
+    r.overlap(command, 'unlink logs/refs/stash', 'update-ref refs/stash HEAD',
+              pause_candidate=True, held=locks, success=(True, False))
+    check(not r.errors and not log.exists() and not list(r.dot.rglob('*.lock')), (command, r.errors))
+    if command == 'stash drop':
+        check(r.run('show-ref --verify --quiet refs/stash').returncode == 1, command)
+    else:
+        check(r.oid('refs/stash') == tip, command)
+
+
+def cleanup_error(base, trace):
     r = Repo(base, FORI, trace, False)
     lock = r.dot / 'refs/heads/main.lock'
     log, hit = base / 'log', base / 'hit'
@@ -53,7 +80,12 @@ def branch_races(base, trace, table, algorithm):
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
-        cleanup_error(root / 'cleanup')
+        faults = root / 'faults'
+        faults.mkdir()
+        injection = build_trace(faults, io_errors=True)
+        cleanup_error(root / 'cleanup', injection)
+        deletion_close(root / 'stash', injection, 'stash drop')
+        deletion_close(root / 'log', injection, 'reflog drop refs/stash')
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):

@@ -201,7 +201,8 @@ impl<H: HashKind> Files<H> {
             if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {
                 return Ok(());
             }
-            let guard = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?;
+            let _reference = hold.close()?;
+            let guard = fori_core::Lock::take(&path, fori_core::FileMode::Normal)?.close()?;
             match fs::remove_file(&path) {
                 Ok(()) => crate::published(),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -257,6 +258,8 @@ impl<H: HashKind> Files<H> {
             previous = entry.new;
         }
         if cleanup {
+            let _reference = hold.close()?;
+            let _log = output.close()?;
             return self.remove_last_stash(&reference, &path);
         }
         crate::publish::adjust(output.file(), &path, self.shared)?;
