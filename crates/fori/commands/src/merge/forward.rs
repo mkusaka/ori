@@ -741,6 +741,10 @@ fn execute<H: HashKind>(
             if autostash {
                 ctx.line(b"When finished, apply stashed changes with `git stash pop`")?;
             }
+            // An ordinary stop is not a failure to recover from.
+            if let Some(saved) = saved {
+                saved.restored();
+            }
             return Ok(ExitStatus::Success);
         }
         if rerere {
@@ -750,6 +754,9 @@ fn execute<H: HashKind>(
         ctx.line(b"Automatic merge failed; fix conflicts and then commit the result.")?;
         if autostash {
             ctx.line(b"When finished, apply stashed changes with `git stash pop`")?;
+        }
+        if let Some(saved) = saved {
+            saved.restored();
         }
         return Ok(ExitStatus::Failure);
     }
