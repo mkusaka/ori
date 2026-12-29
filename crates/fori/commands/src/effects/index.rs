@@ -55,6 +55,7 @@ pub(crate) struct Updates<H: HashKind> {
     names: Vec<u8>,
     items: Vec<(Range<usize>, Action<H>)>,
     compared: Vec<fori_index::Slot>,
+    pub(crate) filter_inputs: std::collections::BTreeMap<fori_index::Slot, (FileStat, Id<H>)>,
     pub(crate) filter_ran: bool,
     pub(crate) force_write: bool,
     pub(crate) discard_undo: bool,
@@ -116,16 +117,17 @@ impl<H: HashKind> Updates<H> {
             }
             let compared = self.has_compared(slot);
             if self.filter_ran && compared {
-                // A filter can rewrite an earlier path without changing stat data.
-                // Do not run it twice; force a content check on the next observation.
-                if !self.items.iter().any(|(r, _)| self.names.get(r.clone()) == Some(entry.path)) {
+                // A later filter can rewrite an earlier path without changing stat data.
+                if !self.filter_inputs.contains_key(&slot)
+                    && !self.items.iter().any(|(r, _)| self.names.get(r.clone()) == Some(entry.path))
+                {
                     self.push(entry.path, Action::Racy);
                 }
             } else if !compared {
                 pending.push(slot);
             }
         }
-        if pending.is_empty() {
+        if pending.is_empty() && self.filter_inputs.is_empty() {
             return Ok(());
         }
         if !self.filter_ran
@@ -159,6 +161,16 @@ impl<H: HashKind> Updates<H> {
             reopen |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
             if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
                 self.push(entry.path, Action::Racy);
+            }
+        }
+        // Check after all conversions, without invoking a filter a second time.
+        for (slot, (stat, raw)) in std::mem::take(&mut self.filter_inputs) {
+            let path = base.index.entry(slot)?.path;
+            if cleaner.stat(path)? != Some(stat)
+                || cleaner.read_raw_stat(path, &mut data)? != Some(stat)
+                || fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != raw
+            {
+                self.push(path, Action::Racy);
             }
         }
         Ok(())

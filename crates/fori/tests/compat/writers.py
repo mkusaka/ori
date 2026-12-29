@@ -1006,14 +1006,32 @@ def check_rebase_restart(r, original, receipts):
 
 
 def check_listed_tables(r, admin=''):
+    from state import TABLE
     tables = r.dot/admin/'reftable'
+    manifest = tables/'tables.list'
+    if tables.is_symlink() or manifest.is_symlink():
+        raise RuntimeError('redirected reftable inventory')
     if admin == 'modules/sub' and r.git('-C sub rev-parse --show-ref-format') == b'files':
+        if manifest.exists():
+            raise RuntimeError('unexpected table list in files child')
+        if not tables.exists():
+            return
         listed = []
     else:
-        listed = (tables/'tables.list').read_text().splitlines()
+        if not manifest.is_file():
+            raise RuntimeError('missing or non-regular table list')
+        listed = manifest.read_text().splitlines()
+    ranges = set()
+    for name in listed:
+        match = TABLE.fullmatch(os.fsencode(name))
+        if not match or match[1] in ranges:
+            raise RuntimeError('invalid or duplicate table range')
+        ranges.add(match[1])
     # Snapshot normalization can hide two different salts for the same update range.
     present = set()
-    for path in tables.glob('*.ref'):
+    for path in tables.iterdir():
+        if not path.name.endswith('.ref'):
+            continue
         if path.is_symlink() or not path.is_file():
             raise RuntimeError('non-regular reftable')
         present.add(path.name)

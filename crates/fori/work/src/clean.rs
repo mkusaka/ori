@@ -246,8 +246,20 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(ran)
     }
     pub fn read(&mut self, name: &[u8], expected: &FileStat, out: &mut Vec<u8>) -> Result<Cleaned> {
+        self.read_for_refresh(name, expected, out, false).map(|(read, _)| read)
+    }
+
+    /// Retain a digest of the exact filter input, not a second read after conversion.
+    pub fn read_for_refresh(
+        &mut self,
+        name: &[u8],
+        expected: &FileStat,
+        out: &mut Vec<u8>,
+        prove: bool,
+    ) -> Result<(Cleaned, Option<Id<H>>)> {
         let leaf = self.parent(name)?;
         let mut stat = stable_read(self.fd()?, leaf, name, expected, out, self.writing)?;
+        let raw = prove.then(|| fori_core::hash_object(fori_core::ObjectKind::Blob, out)).transpose()?;
         let filter_ran = stat.mode & 0o170000 == 0o100000 && self.convert(name, out)?;
         // A filter can rewrite its own input and restore its mtime. Compare
         // the full timestamps, even if index matching ignores nanoseconds.
@@ -255,7 +267,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         if filter_ran && self.stat(name)? != Some(stat) {
             stat.stat.size = 0;
         }
-        Ok(Cleaned { filter_ran, stat })
+        Ok((Cleaned { filter_ran, stat }, raw))
     }
 }
 fn changed() -> Error {

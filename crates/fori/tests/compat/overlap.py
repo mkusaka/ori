@@ -1397,6 +1397,29 @@ def partial_bitmap_peer(r):
               'retired or published against changed MIDX membership')
 
 
+@case('commit-racy-filter')
+def commit_racy_filter(r):
+    (r.dot/'info').mkdir(exist_ok=True)
+    (r.dot/'info/attributes').write_text('*.r filter=lower\n')
+    r.git('config filter.lower.required true')
+    r.git(['config', 'filter.lower.clean', 'tr A-Z a-z'])
+    future = int(time.time()) + 7200
+    for name in ('a.r', 'b.r', 'c.r'):
+        path = r.root/name
+        path.write_bytes(b'ABC\n')
+        os.utime(path, (future, future))
+    r.git('add a.r b.r c.r')
+    r.git(['config', 'filter.lower.clean', 'echo %f >>.git/calls; '
+           'if test %f = c.r; then printf "XYZ\\n" >b.r; touch -r a.r b.r; fi; tr A-Z a-z'])
+    result = r.run('commit -qm filtered', exe=r.exe)
+    check(not result.returncode, result.stderr)
+    check(b'size: 4\t' in r.git('ls-files --debug a.r'), 'unchanged filtered file smudged')
+    check(r.git('show HEAD:b.r') == b'abc' and (r.root/'b.r').read_bytes() == b'XYZ\n', 'lost filter edit')
+    if r.exe != GIT:
+        check((r.dot/'calls').read_text().splitlines() == ['a.r', 'b.r', 'c.r'], 'filter replay')
+        check(b'size: 0\t' in r.git('ls-files --debug b.r'), 'certified rewritten filter input')
+
+
 @case('filter-peer')
 def filter_peer(r):
     r.git('read-tree --empty')

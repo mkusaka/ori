@@ -121,8 +121,8 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         env['GIT_EDITOR'] = shlex.join(['env', *(f'{k}={v}' for k, v in trace.items())]) + ' ' + env['GIT_EDITOR']
     if writer in writers.UNLINK_ONLY:
         env['OV_IO_UNLINK'] = '1'
-    if writer == 'linked-remove':
-        # Distinguish HEAD from logs/HEAD and private retirement from live removal.
+    if writer in ('linked-remove', 'module-rm-populated', 'module-rm-embedded'):
+        # Keep pinned private-directory unlinks distinct from live names.
         env['OV_IO_UNLINK_AT'] = '1'
     if writer == 'send-pack':
         env['OV_IO_SEND'] = '1'
@@ -225,16 +225,102 @@ def check_table_inventory(base):
     first = '0x000000000001-0x000000000005-11111111.ref'
     other = first.replace('11111111.ref', '22222222.ref')
     (tables/first).touch()
-    for entries in ([first], [first, first], [first, other], [other]):
+    missing = other.replace('000005-', '000006-')
+    for entries in ([first], [first, first], [first, missing], [other], [first, other], [first]):
+        if entries == [first, other]:
+            (tables/other).touch()
         (tables/'tables.list').write_text(''.join(name + '\n' for name in entries))
+        valid = entries == [first] and not (tables/other).exists()
         try:
             writers.check_listed_tables(r)
         except RuntimeError:
-            if entries == [first]:
+            if valid:
                 raise
         else:
-            if entries != [first]:
+            if not valid:
                 raise RuntimeError(('accepted inconsistent table inventory', entries))
+    (tables/other).unlink()
+    (tables/'tables.list').write_text(first + '\n')
+    for name in (first, 'tables.list'):
+        path = tables/name
+        saved = path.with_suffix('.saved')
+        path.rename(saved)
+        path.symlink_to(saved)
+        try:
+            writers.check_listed_tables(r)
+        except RuntimeError:
+            pass
+        else:
+            raise RuntimeError(('accepted redirected table inventory', name))
+        saved.replace(path)
+
+
+def check_retry_tables():
+    import retry_tables as rt
+    from copy import deepcopy
+    from types import SimpleNamespace
+
+    header = {'version': 1, 'width': 20}
+    zero, tip, start, midpoint = (c * 40 for c in '0123')
+    good = b'refs/bisect/good-' + start.encode()
+    bad, head, target = b'refs/bisect/bad', b'BISECT_HEAD', b'BISECT_EXPECTED_REV'
+    main = ('ref', b'refs/heads/main')
+    base = header | {'range': (1, 5), main: (3, 1, (tip,))}
+    seed = {rt.LIST: (0o100644, b'base\n'), rt.ROOT + 'base': (0o100644, base)}
+    refs = {b'HEAD': tip, bad: tip, good: start, head: midpoint, target: midpoint}
+    clean = base | {'range': (1, 10)}
+    for offset, key in enumerate((bad, good, target, head), 6):
+        clean['ref', key] = offset, 1, (refs[key],)
+    original = rt.assemble(seed, [clean])
+    original['references'] = {key: (b'', oid.encode(), b'') for key, oid in refs.items()}
+    first = header | {'range': (6, 6), ('ref', head): (0, 1, (tip,))}
+    before = rt.assemble(seed, [base, first])
+    after = clean | {'range': (1, 12)}
+    for key in (bad, good, target, head):
+        offset, tag, value = clean['ref', key]
+        after['ref', key] = offset + 2, tag, value
+    peer = rt.assemble(seed, [after])
+    if rt.expected(original, before, 'bisect-start', peer) != peer:
+        raise RuntimeError('missed verified bisect restart')
+
+    candidate = peer | {'references': original['references']}
+    split = rt.assemble(seed, [base, first]) | {'references': original['references']}
+    for damaged, logs in ((split, b''), (candidate, b'changed'), (candidate | {'repo/.git/index': b'extra'}, b'')):
+        try:
+            rt.verify(SimpleNamespace(git=lambda _: logs), 'bisect-start', original, damaged, (peer, b''))
+        except RuntimeError:
+            continue
+        raise RuntimeError('accepted a different restart stack, visible log or unrelated file')
+
+    def reject(writer, clean, initial, member, key, value):
+        damaged = deepcopy(initial)
+        rt.parts(damaged)[member][key] = value
+        try:
+            rt.expected(clean, damaged, writer, peer)
+        except RuntimeError:
+            return
+        raise RuntimeError(('accepted damaged interrupted stack', writer, key))
+
+    reject('bisect-start', original, before, 0, main, (3, 0, ()))
+    reject('bisect-start', original, before, 1, ('ref', head), (0, 1, (midpoint,)))
+    reject('bisect-start', original, before, 1, ('log', b'HEAD', 6), None)
+    live = {('log', name, i): (zero, tip, b'user', b'', 1, 0, b'create\n') for i, name in enumerate(rt.LOGS, 2)}
+    old = header | {'range': (1, 4)} | live
+    marker = (zero, zero, b'', b'', 0, 0, b'\n')
+    expired = header | {'range': (5, 7)} | dict.fromkeys(live)
+    for i, name in enumerate(rt.LOGS, 5):
+        expired['log', name, i] = marker
+    gc = rt.assemble(seed, [old, expired])
+    once = header | {'range': (5, 5), ('log', b'HEAD', 2): None, ('log', b'HEAD', 5): (*marker[:-1], b'')}
+    interrupted = rt.assemble(seed, [old, once])
+    bottom, top = rt.parts(rt.expected(gc, interrupted, 'gc-full', peer))
+    if (bottom['log', b'HEAD', 5] != marker or top['log', b'HEAD', 6] != marker
+            or ('log', b'HEAD', 2) in bottom or top['log', rt.LOGS[1], 3] is not None):
+        raise RuntimeError('incorrect expiry restart')
+    reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 5), None)
+    reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 2), marker)
+    reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 5), (*marker[:-1], b'changed'))
+    print('PASS interrupted table controls: ref, log, expiry marker and tombstone damage rejected')
 
 
 def check_fetch_compaction():
@@ -319,12 +405,22 @@ def controls(trace, base):
     for writer in ('am-apply', 'pop-untracked', 'stash-pop'):
         assert list(purposes(refresh, writer))[1:] == list(purposes(apply, writer))
     assert list(purposes([('write', 1, FULL_DISK['linked-add'])], 'linked-add')) == [('write', '../linked/two', 1)]
+    stage = '.git/.fori-stage-#/'
+    adds = [('write', 1, 'sub/one'), ('write', 2, 'sub/one'), ('close', 1, '.git/modules/sub/config.lock'),
+            ('rename', 1, 'sub/.git'), ('rename', 2, '.git/modules/sub/config')]
+    staged = [(op, n, stage + path) for op, n, path in adds]
+    final = [('rename', 3, '.git/modules/sub'), ('rename', 4, 'sub')]
+    assert list(purposes(staged + final, 'module-add')) == list(purposes(adds + final, 'module-add'))
+    assert list(purposes(staged, 'module-rm-embedded')) != list(purposes(adds, 'module-rm-embedded'))
+    for path in ('submarine/one', '.git/modules/other/config', 'sub'):
+        assert next(purposes([('rename', 1, stage + path)], 'module-add'))[1] == stage + path
     guard = ('close', 1, '.git/reftable/tables.list.lock')
     held = ('close', 1, '.git/reftable/0x00000000000a-0x00000000000a-#.ref.lock')
     early, _, late = purposes([guard, held, guard])
     assert early != late == list(purposes([held, guard]))[-1]
     check_pop_compaction()
     check_fetch_compaction()
+    check_retry_tables()
     with tempfile.TemporaryDirectory(dir=base) as td:
         check_table_inventory(Path(td))
     assert list(replays('add-path', [('write', 1, index)])) == [
@@ -390,6 +486,11 @@ def purposes(events, writer=None):
                 and re.fullmatch(r'\.git/objects/(?:tmp_objdir|[0-9a-f]{2})/tmp', path)):
             # Both remove the private copy after linking the sole new blob (.gitmodules).
             path = '.git/objects/tmp_objdir/tmp'
+        if writer == 'module-add' and op in ('write', 'close', 'rename') and path.startswith('.git/.fori-stage-#/'):
+            # Pair only child files. The two final directory moves are separate publication sites.
+            child = path.removeprefix('.git/.fori-stage-#/')
+            if child.startswith(('sub/', '.git/modules/sub/')):
+                path = child
         if writer == 'linked-add' and path.startswith('../.fori-stage-#/.fori-stage-#/'):
             path = '../linked/' + path.rsplit('/', 1)[-1]
         if writer == 'linked-remove' and op == 'unlink' and path in ('one', 'two', '.git'):
