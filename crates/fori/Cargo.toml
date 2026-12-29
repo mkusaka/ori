@@ -46,6 +46,7 @@ smol-hyper = "0.1.1"
 zlib-rs = { version = "0.6.10", default-features = false, features = ["std", "rust-allocator"] }
 
 [workspace.lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(verus_only)"] }
 unsafe_code = "forbid"
 unreachable_pub = "warn"
 
