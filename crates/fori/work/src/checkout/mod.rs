@@ -2,6 +2,7 @@
 mod delay;
 mod execute;
 mod plan;
+mod preimages;
 mod smudge;
 pub use delay::Delayed;
 pub use execute::{BatchWriter, Worktree, Written};

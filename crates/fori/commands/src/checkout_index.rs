@@ -573,6 +573,7 @@ fn discard<H: HashKind>(
             recipe.apply(item.id, &mut data, &mut Vec::new(), crlf)?;
         }
         let name = RepoPath::new(path)?;
+        let restore = restore.filter(|_| !work.has_merge_input(name));
         let mut old = Vec::new();
         if let Some(prior) = restore
             && (objects.read(&prior.id, &mut old)? != ObjectKind::Blob

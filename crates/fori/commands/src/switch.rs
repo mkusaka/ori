@@ -2300,7 +2300,7 @@ fn install_checked<H: HashKind>(
             return Ok(true);
         }
     }
-    let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
+    let mut work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     let before_checkout = || -> Result<()> {
         crate::sparse_checkout::verify_patterns(ctx, patterns.as_deref(), "read-tree")?;
         if let Some(verify) = verify {
@@ -2333,7 +2333,7 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    let cleanup = prepared.cleanup_for_switch(base, &plan, retain_restored, preimages);
+    let cleanup = prepared.cleanup_for_switch(base, &plan, retain_restored, preimages.clone());
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2394,62 +2394,85 @@ fn install_checked<H: HashKind>(
     if !plan.removals.is_empty() {
         work.verify_absent(&missing)?;
     }
-    if let Some(batch) = &mut nested {
-        batch.apply(ctx, false)?;
+    if let Some(proven) = preimages.filter(|v| v.iter().any(|&b| b)) {
+        let dir = crate::effects::claim::Claimed::create(&ctx.repo.layout.git_dir)?;
+        let pin = dir.directory_handle()?.try_clone().map_err(|e| Error::io("pin merge inputs", dir.path(), e))?;
+        work.save_merge_inputs(pin, dir.path(), &plan, &proven);
+        // Never recursively clean up a disputed input, even during unwind.
+        dir.retain();
     }
-    let mut stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
-    for path in retained_gitlinks {
-        eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
-    }
-    if let Some(batch) = &mut nested {
-        // Reconnecting populates the directory after the parent measured it.
-        for ((path, item), stat) in plan.files.iter().zip(&mut stats) {
-            if item.mode == 0o160000 && batch.reconnects(path.as_bytes()) {
-                *stat = Default::default();
+    let result = (|| {
+        if let Some(batch) = &mut nested {
+            batch.apply(ctx, false)?;
+        }
+        let mut stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+        for path in retained_gitlinks {
+            eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
+        }
+        if let Some(batch) = &mut nested {
+            // Reconnecting populates the directory after the parent measured it.
+            for ((path, item), stat) in plan.files.iter().zip(&mut stats) {
+                if item.mode == 0o160000 && batch.reconnects(path.as_bytes()) {
+                    *stat = Default::default();
+                }
+            }
+            batch.apply(ctx, true)?;
+        }
+        // Switching to an existing branch writes even an unchanged index. A
+        // branch created from HEAD can instead keep the old image untouched.
+        updates.force_write = force_write;
+        updates.updated_workdir = true;
+        updates.discard_undo = unmerged || (!preserve_undo && base.index.extension(b"REUC").is_some());
+        let mut written = stats.iter().copied();
+        for (path, change) in plan.edits {
+            let action = match change {
+                Change::Replace(None) => Action::Remove,
+                Change::Replace(Some(item)) => Action::Stage(
+                    0,
+                    item.id,
+                    item.mode,
+                    written.next().ok_or_else(|| Error::invalid("missing written stat"))?,
+                    fori_index::Flags {
+                        skip_worktree: manual_skip.binary_search(&path.as_bytes()).is_ok(),
+                        ..Default::default()
+                    },
+                ),
+                _ => return Err(Error::invalid("unexpected switch conflict")),
+            };
+            if !overlay.as_ref().is_some_and(|o| o.replaces(path.as_bytes())) {
+                updates.push(path.as_bytes(), action);
             }
         }
-        batch.apply(ctx, true)?;
+        Ok(stats)
+    })();
+    if result.is_err() {
+        work.restore_unopened();
     }
-    // Switching to an existing branch writes even an unchanged index. A
-    // branch created from HEAD can instead keep the old image untouched.
-    updates.force_write = force_write;
-    updates.updated_workdir = true;
-    updates.discard_undo = unmerged || (!preserve_undo && base.index.extension(b"REUC").is_some());
-    let mut written = stats.iter().copied();
-    for (path, change) in plan.edits {
-        let action = match change {
-            Change::Replace(None) => Action::Remove,
-            Change::Replace(Some(item)) => Action::Stage(
-                0,
-                item.id,
-                item.mode,
-                written.next().ok_or_else(|| Error::invalid("missing written stat"))?,
-                fori_index::Flags {
-                    skip_worktree: manual_skip.binary_search(&path.as_bytes()).is_ok(),
-                    ..Default::default()
-                },
-            ),
-            _ => return Err(Error::invalid("unexpected switch conflict")),
-        };
-        if !overlay.as_ref().is_some_and(|o| o.replaces(path.as_bytes())) {
-            updates.push(path.as_bytes(), action);
-        }
+    let result = result.and_then(|stats| {
+        (|| {
+            if let Some(overlay) = overlay {
+                prime &= overlay.stage(ctx, &mut updates)?;
+            }
+            let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
+            if physical && prime {
+                checked.tree(ctx, objects)?;
+            } else if let Some(cache) = payload.or(conflict_cache) {
+                checked.prime(ctx, &cache)?;
+            } else if prime {
+                checked.prime(ctx, &target.cache)?;
+            }
+            checked.publish(ctx)
+        })()
+        .inspect_err(|_| cleanup(ctx, &work, &stats))
+    });
+    let released = work.release_merge_inputs();
+    if result.is_err()
+        && let Err(e) = &released
+    {
+        eprintln!("error: {e}");
     }
-    (|| {
-        if let Some(overlay) = overlay {
-            prime &= overlay.stage(ctx, &mut updates)?;
-        }
-        let mut checked = lock.bind(snapshot)?.check(ctx, updates)?;
-        if physical && prime {
-            checked.tree(ctx, objects)?;
-        } else if let Some(cache) = payload.or(conflict_cache) {
-            checked.prime(ctx, &cache)?;
-        } else if prime {
-            checked.prime(ctx, &target.cache)?;
-        }
-        checked.publish(ctx)
-    })()
-    .inspect_err(|_| cleanup(ctx, &work, &stats))?;
+    result?;
+    released.inspect_err(|_| eprintln!("warning: merge index was installed; inspect the worktree before retrying"))?;
     Ok(true)
 }
 
