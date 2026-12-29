@@ -146,7 +146,46 @@ def stopped_stash(opts, base, log, shared):
     print('PASS stopped stash: live duplicate pruned, pending parent survived retirement, both trees and fsck verified')
 
 
+def shallow_race(opts, base, log):
+    source = Repo(base/'depth-source', opts.upstream, opts.kind)
+    client = Repo(base/'depth-client', opts.upstream, opts.kind)
+    seed(client)
+    for i in range(3):
+        source.write('file', f'{i}\n'.encode())
+        source.setup('add', 'file')
+        source.setup('commit', '-qm', str(i))
+    tip = oid(source, 'HEAD')
+    ref = 'refs/remotes/depth/main'
+    with ThreadPoolExecutor(2) as pool:
+        for option, count in (('--depth=1', 1), ('--deepen=1', 2), ('--unshallow', 3)):
+            parent = oid(client, 'HEAD')
+            client.write('a', option.encode()+b'\n')
+            client.setup('add', 'a')
+            tree = oid(client, ':a')
+            gate = threading.Barrier(2, timeout=30)
+
+            def race(tool, *args):
+                gate.wait()
+                start = time.monotonic_ns()
+                code, _, err = client.call(tool, args)
+                return dict(command=args[0], start=start, end=time.monotonic_ns(), code=code, err=err.decode(errors='replace'))
+
+            writer = pool.submit(race, opts.upstream, 'commit', '-qm', option)
+            fetch = race(opts.fori, 'fetch', option, str(source.root), 'main:'+ref)
+            commit = writer.result()
+            print(json.dumps(dict(shallow=option, tip=tip.decode(), fetch=fetch, commit=commit)), file=log, flush=True)
+            if fetch['code'] or commit['code'] or oid(client, ref) != tip:
+                raise Loss((option, fetch, commit))
+            if oid(client, 'HEAD^') != parent or oid(client, 'HEAD:a') != tree:
+                raise Loss(('concurrent commit', option))
+            if int(client.setup('rev-list', '--count', ref)) != count or (client.root/'.git/shallow').exists() != (count < 3):
+                raise Loss(('shallow boundary', option))
+            client.setup('--no-lazy-fetch', 'fsck', '--full', '--strict')
+    print('PASS depth, deepen, unshallow with concurrent commits and strict fsck', flush=True)
+
+
 def exercise(opts, base, log, shared, peer):
+    shallow_race(opts, base, log)
     rng = random.Random(opts.seed)
     for r in (shared, peer):
         seed(r)

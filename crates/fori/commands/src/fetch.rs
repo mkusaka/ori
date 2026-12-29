@@ -713,6 +713,32 @@ struct Request<'a> {
     configured: Vec<Spec<'a>>,
 }
 
+// Legacy fetch-pack diagnoses sought names in sorted order, not refspec order.
+fn refused_ids<H: HashKind>(
+    list: &Listing<H>,
+    store: &fori_odb::ObjectStore<H>,
+    ids: impl Iterator<Item = Id<H>>,
+    depth: bool,
+) -> Result<bool> {
+    let mut raw: Vec<_> = ids.collect();
+    if raw.is_empty() {
+        return Ok(false);
+    }
+    let advertised: std::collections::HashSet<_> = list.advertised().map(|(_, id)| id).collect();
+    raw.retain(|id| !advertised.contains(id));
+    raw.sort_unstable();
+    let mut present = Vec::new();
+    store.probe(&raw, &mut present)?;
+    let mut refused = false;
+    for (id, found) in raw.into_iter().zip(present) {
+        if !found || depth {
+            eprintln!("error: {}", receive::unadvertised(id));
+            refused = true;
+        }
+    }
+    Ok(refused)
+}
+
 fn fetch<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_>,
@@ -900,25 +926,11 @@ fn fetch<H: HashKind>(
     // Legacy servers must explicitly allow requests by object ID. Only
     // advertised tips count; a peeled tag line is not a ref in its own right.
     if matches!(&session, transfer::source::Download::Wire(peer) if !peer.allows_unadvertised()) {
-        let mut raw: Vec<_> = rows
+        let raw = rows
             .iter()
             .filter(|row| Id::<H>::from_hex(row.source) == Some(row.new) && !row.virtual_tree(empty_tree))
-            .map(|row| row.new)
-            .collect();
-        if !raw.is_empty() {
-            let advertised: std::collections::HashSet<_> = list.advertised().map(|(_, id)| id).collect();
-            raw.retain(|id| !advertised.contains(id));
-        }
-        let mut present = Vec::new();
-        store.probe(&raw, &mut present)?;
-        let mut refused = false;
-        for (id, found) in raw.into_iter().zip(present) {
-            if !found || opts.depth.is_some() {
-                eprintln!("error: {}", receive::unadvertised(id));
-                refused = true;
-            }
-        }
-        if refused {
+            .map(|row| row.new);
+        if refused_ids(&list, &store, raw, opts.depth.is_some())? {
             session.finish().map_err(transfer::transport_error)?;
             if write_head && !opts.append {
                 fetch_head::<H>(ctx, &[], &remote.url, false)?;
@@ -926,8 +938,7 @@ fn fetch<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
-    if opts.tags == Tags::Auto
-        && !plan.destinations.is_empty()
+    if plan.follow_tags
         && let transfer::source::Download::Wire(wire) = &mut session
     {
         wire.request_tags();
@@ -971,7 +982,7 @@ fn fetch<H: HashKind>(
         };
     let backfill;
     let mut tag_pack = None;
-    if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
+    if plan.follow_tags {
         let active = if specs.is_empty() { &configured } else { &specs };
         backfill = plan.backfill(&list, active, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;

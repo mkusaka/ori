@@ -97,6 +97,12 @@ impl<H: HashKind> Boundary<H> {
         let current = original.iter().copied().collect();
         Ok(Self { path, original, current })
     }
+    // Recursive fetch starts from a complete repository. Keep that original
+    // snapshot for the lock-time comparison, even after staging several packs.
+    pub(crate) fn staged(path: PathBuf, scratch: &Path) -> Result<Self> {
+        let current = read(&scratch.join("shallow"))?.into_iter().collect();
+        Ok(Self { path, original: Vec::new(), current })
+    }
     pub(super) fn change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
         if add {
             self.current.insert(id);

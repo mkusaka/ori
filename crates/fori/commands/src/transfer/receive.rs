@@ -51,7 +51,12 @@ impl Keep {
     }
 }
 
-impl Options<'_, '_> {
+impl<'a> Options<'a, '_> {
+    pub(crate) fn stage_shallow(&mut self, dir: &'a std::path::Path) {
+        self.dir = dir;
+        self.update_shallow();
+    }
+
     // Only an explicit -k/--keep may create a marker on a reused pack.
     // Clones and the unpack threshold protect newly installed packs only.
     pub(crate) fn explicit_keep(&mut self, requested: bool) {

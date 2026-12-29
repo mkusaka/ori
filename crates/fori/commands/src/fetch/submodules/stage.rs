@@ -3,7 +3,7 @@ use super::{
     receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
-    map::{Entry, Listing, Plan, Tags},
+    map::{Entry, Listing, Plan},
     updates::{Action, Decided, FollowHead, Publication},
 };
 use effects::claim::Claimed;
@@ -48,6 +48,7 @@ impl<H: HashKind> Row<H> {
 pub(super) struct Pending<H: HashKind> {
     pub(super) opts: Options,
     scratch: Claimed,
+    shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
     action: Vec<u8>,
@@ -114,7 +115,7 @@ pub(super) fn prepare<H: HashKind>(
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
         || opts.filter.is_some()
-        || opts.update_shallow
+        || opts.update_shallow && (opts.integrate != crate::fetch::Integration::None || opts.dry_run)
         || opts.prune == Some(true)
         || opts.prefetch
         || opts.set_upstream
@@ -135,35 +136,29 @@ pub(super) fn prepare<H: HashKind>(
     alternates.insert(0, layout.objects_dir.clone());
     let store = ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })?;
     let (list, session) = Listing::<H>::read(peer)?;
-    if session.shallow() {
+    if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
     }
     let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
-    let options = receive::options::<H>(ctx, true)?;
+    let mut options = receive::options::<H>(ctx, true)?;
+    if opts.update_shallow {
+        options.stage_shallow(scratch.path());
+    }
     let mut packs = Vec::new();
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised()) {
-        let mut refused = false;
-        for r in &rows {
-            if Id::<H>::from_hex(r.source) == Some(r.new)
-                && !r.virtual_tree(empty)
-                && !list.advertised().any(|(_, id)| id == r.new)
-                && !store.contains(&r.new)?
-            {
-                eprintln!("error: {}", receive::unadvertised(r.new));
-                refused = true;
-            }
-        }
-        if refused {
+        let raw =
+            rows.iter().filter(|r| Id::<H>::from_hex(r.source) == Some(r.new) && !r.virtual_tree(empty)).map(|r| r.new);
+        if crate::fetch::refused_ids(&list, &store, raw, false)? {
             session.finish().map_err(transfer::transport_error)?;
             return Ok(None);
         }
     }
     packs.extend(receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied())?);
     let backfill;
-    if opts.tags == Tags::Auto && !plan.destinations.is_empty() {
+    if plan.follow_tags {
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, false, opts.update_head)?;
         if !extra.is_empty() {
@@ -193,9 +188,10 @@ pub(super) fn prepare<H: HashKind>(
         let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
         let (extra, session) = Listing::<H>::read(peer)?;
         if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
-            && let Some(&want) = required.iter().find(|&&want| !extra.advertised().any(|(_, id)| id == want))
+            && crate::fetch::refused_ids(&extra, &store, required.iter().copied(), false)?
         {
-            return Err(receive::unadvertised(want));
+            session.finish().map_err(transfer::transport_error)?;
+            return Ok(None);
         }
         packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
         tips.extend(required);
@@ -226,7 +222,9 @@ pub(super) fn prepare<H: HashKind>(
             _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
         }
     };
-    let mut children = children(ctx, &store, tips, &opts, depth)?;
+    let shallow =
+        opts.update_shallow.then(|| transfer::shallow::Boundary::staged(shallow, scratch.path())).transpose()?;
+    let mut children = children(ctx, &store, tips, shallow.as_ref(), &opts, depth)?;
     // Pull exports its reflog action to fetch and every recursively fetched
     // descendant. A standalone fetch instead uses each child's own argv.
     if opts.integrate != crate::fetch::Integration::None {
@@ -315,6 +313,7 @@ pub(super) fn prepare<H: HashKind>(
     Ok(Some(Pending {
         opts,
         scratch,
+        shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
         action: action.to_vec(),
@@ -402,9 +401,18 @@ impl<H: HashKind> Pending<H> {
         }
         let mut options = receive::options::<H>(ctx, self.opts.keep)?;
         options.explicit_keep(self.opts.keep);
+        let prepared = if let Some(boundary) = &self.shallow {
+            options.stage_shallow(self.scratch.path());
+            Some(effects::shallow::prepare(boundary)?)
+        } else {
+            None
+        };
         for pack in &self.packs {
             let path = self.scratch.path().join("pack").join(format!("pack-{}.pack", pack.checksum));
             receive::install_staged(&options, &store, pack, &path)?;
+        }
+        if let Some(prepared) = prepared {
+            prepared.commit(&store)?;
         }
         if !self.opts.dry_run && !self.opts.no_head {
             fetch_head(ctx, &rows, &self.url, self.opts.append)?;

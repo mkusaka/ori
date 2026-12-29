@@ -280,6 +280,16 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
         self.prepare(tx).map(crate::PreparedUpdate::Table).inspect(crate::store::prepared)
     }
+    fn prepare_partial<'a>(
+        &self,
+        tx: crate::Transaction<'a, H>,
+    ) -> Result<(crate::PreparedUpdate<'a>, Vec<crate::Rejection>)> {
+        let mut rejected = Vec::new();
+        let prepared = self.prepare_inner(tx, Some(&mut rejected))?;
+        let update = crate::PreparedUpdate::Table(prepared);
+        crate::store::prepared(&update);
+        Ok((update, rejected))
+    }
     fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         self.reflog(name)
     }

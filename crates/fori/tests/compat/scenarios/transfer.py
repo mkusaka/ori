@@ -562,6 +562,26 @@ def unadvertised(r):
     assert not (r.root/'.git/FETCH_HEAD').read_bytes()
 
 
+def populated_shallow(r, by_id=False):
+    seed(r)
+    r.setup('commit', '-qm', 'boundary', '--allow-empty')
+    r.setup('commit', '-qm', 'tip', '--allow-empty')
+    r.setup('clone', '-q', '--depth=2', '--no-local', '.', '../short')
+    root = r.setup('rev-parse', 'HEAD^').strip().decode()
+    r.setup('clone', '-q', '--no-local', '.', '../child')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+refs, '../client')
+    client = ('-C', '../client')
+    r.setup(*client, '-c', 'protocol.file.allow=always', 'submodule', 'add', '-q', '../child', 'child')
+    r.setup(*client, 'commit', '-qm', 'populated child')
+    spec = root+':refs/heads/boundary' if by_id else 'refs/heads/*:refs/remotes/short/*'
+    yield step(*client, 'fetch', '--update-shallow', '../short/.git', spec)
+    assert (r.base/'client/.git/shallow').read_text().strip() == root
+    assert r.setup(*client, 'rev-list', '--count', 'boundary' if by_id else 'short/main').strip() == (b'1' if by_id else b'2')
+    r.setup(*client, 'fsck', '--full', '--strict')
+    r.setup(*client, '-C', 'child', 'fsck', '--full', '--strict')
+
+
 def depth(r, ssh=False):
     seed(r)
     for i in range(3):
@@ -1673,10 +1693,32 @@ def auto_tags(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
-def fetch_directory_conflict(r):
+def fetch_policy(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('update-ref', 'refs/remotes/origin/stale', 'HEAD')
+    r.setup('tag', 'stale')
+    r.setup('-C', '../source', 'commit', '-qm', 'new', '--allow-empty')
+    r.setup('-C', '../source', 'tag', '-am', 'follow', 'follow')
+    args = ('-c', 'fetch.hideRefs=refs/remotes/origin', 'fetch', '--negotiation-tip=HEAD', '--atomic')
+    yield step(*args, '--prune', '--prune-tags', 'origin')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'follow^{}')
+    assert not r.setup('for-each-ref', 'refs/remotes/origin/stale', 'refs/tags/stale')
+    r.setup('-C', '../source', 'commit', '-qm', 'again', '--allow-empty')
+    r.setup('-C', '../source', 'tag', '-am', 'follow', 'second')
+    yield step(*args, '--refmap=refs/heads/*:refs/remotes/mapped/*', 'origin', 'main')
+    assert r.setup('rev-parse', 'mapped/main') == r.setup('-C', '../source', 'rev-parse', 'main')
+    assert not r.setup('for-each-ref', 'refs/tags/second')
+    yield step(*args, 'origin', 'main:refs/remotes/origin/main')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'second^{}')
+    r.setup('fsck', '--full', '--strict')
+
+
+def fetch_directory_conflict(r, backend='files'):
     seed(r)
     dest = '../df'
-    r.setup('clone', '-q', '--ref-format=files', '.', dest)
+    r.setup('clone', '-q', '--ref-format='+backend, '.', dest)
     r.setup('branch', 'blocked')
     r.setup('branch', 'other')
     r.setup('-C', dest, 'update-ref', 'refs/remotes/origin/blocked/file', 'HEAD')
@@ -2604,6 +2646,9 @@ def legacy_unadvertised(r):
     modules = r.base/'client/.git/modules'
     modules.mkdir()
     yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '../repo', old)
+    yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '../repo', old, '1'*len(old))
+    assert not (modules.parent/'FETCH_HEAD').read_bytes()
+    assert not r.setup('-C', '../client', 'for-each-ref')
     modules.rmdir()
     r.setup('config', 'uploadpack.allowReachableSHA1InWant', 'true')
     yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '-q', '../repo', old)
@@ -2692,6 +2737,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
          'push.recursive-partial': lambda r: push_partial(r, True),
          'fetch.legacy-unadvertised': legacy_unadvertised,
+         'fetch.populated-shallow': populated_shallow,
+         'fetch.populated-boundary': lambda r: populated_shallow(r, by_id=True),
+         'fetch.reftable-conflict': lambda r: fetch_directory_conflict(r, 'reftable'),
+         'fetch.policy': fetch_policy,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),

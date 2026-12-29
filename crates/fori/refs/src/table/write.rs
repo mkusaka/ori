@@ -163,6 +163,7 @@ impl<H: HashKind> View<'_, H> {
         index: u64,
         settings: Settings,
         moving: Option<&[u8]>,
+        mut rejected: Option<&mut Vec<crate::Rejection>>,
     ) -> Result<(Delta<H>, Vec<u8>)> {
         let mut delta = Delta::default();
         let mut lines = Vec::new();
@@ -226,6 +227,13 @@ impl<H: HashKind> View<'_, H> {
                     )
                     .find(|n| Some(*n) != moving);
                 if let Some(other) = other {
+                    if let Some(rows) = rejected.as_deref_mut()
+                        && edit.follow == Follow::NoDeref
+                        && matches!(edit.change, Change::Set(_))
+                    {
+                        rows.push(crate::Rejection::NameConflict(name.to_vec()));
+                        continue;
+                    }
                     let error = Error::invalid(format!(
                         "'{}' exists; cannot create '{}'",
                         String::from_utf8_lossy(other),
@@ -462,7 +470,7 @@ impl<H: HashKind> Reftable<H> {
             }
             _ => None,
         };
-        let (mut delta, lines) = view.plan(&mut tx, min, self.settings, moving)?;
+        let (mut delta, lines) = view.plan(&mut tx, min, self.settings, moving, None)?;
         let mut max = min;
         let mut next = min;
         for [source, dest] in pairs {
@@ -564,7 +572,15 @@ impl<H: HashKind> Reftable<H> {
         Ok(prepared)
     }
 
-    pub fn prepare<'a>(&self, mut tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
+    pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<TablePrepared<'a>> {
+        self.prepare_inner(tx, None)
+    }
+
+    pub(super) fn prepare_inner<'a>(
+        &self,
+        mut tx: Transaction<'a, H>,
+        rejected: Option<&mut Vec<crate::Rejection>>,
+    ) -> Result<TablePrepared<'a>> {
         tx.validate_table()?;
         let mut input = Vec::new();
         for edit in tx.edits {
@@ -608,7 +624,7 @@ impl<H: HashKind> Reftable<H> {
         }
         let overflow = || Error::corrupt("update index overflow");
         let index = if need_shared { snapshot.max } else { current.max }.checked_add(1).ok_or_else(overflow)?;
-        let (mut delta, lines) = view.plan(&mut tx, index, self.settings, None)?;
+        let (mut delta, lines) = view.plan(&mut tx, index, self.settings, None, rejected)?;
         let mut publications = Vec::new();
         if let Some(lock) = current_lock {
             let local_index = current.max.checked_add(1).ok_or_else(overflow)?;

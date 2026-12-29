@@ -205,6 +205,7 @@ impl<H: HashKind> Mapping<'_, H> {
 pub(crate) struct Plan<'a, H: HashKind> {
     pub destinations: Vec<u8>,
     pub rows: Vec<Mapping<'a, H>>,
+    pub follow_tags: bool,
     scratch: Vec<u8>,
 }
 
@@ -372,7 +373,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
         }
         let primary = plan.rows.len();
-        if tags == Tags::All || tags == Tags::Auto && !plan.destinations.is_empty() {
+        // Opportunistic tracking destinations added below do not enable tag following.
+        plan.follow_tags = tags == Tags::Auto && !plan.destinations.is_empty();
+        if tags == Tags::All || plan.follow_tags {
             let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
             let mut wanted: HashSet<_> = plan.rows.iter().map(|row| row.id).collect();
             // Git builtin/fetch.c:find_non_local_tags includes targets

@@ -88,6 +88,7 @@ fn changes<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     mut tips: Vec<Id<H>>,
+    shallow: Option<&transfer::shallow::Boundary<H>>,
 ) -> Result<BTreeMap<Vec<u8>, Changed<H>>> {
     let existing = ctx.objects::<H>()?;
     let mut changed = BTreeMap::new();
@@ -104,7 +105,11 @@ fn changes<H: HashKind>(
         store.read(&id, &mut buf)?;
         let commit = fori_history::Commit::<H>::parse(&buf)?;
         let tree = commit.tree;
-        let parents = commit.parents().collect::<Vec<_>>();
+        let parents = if shallow.is_some_and(|b| b.current().contains(&id)) {
+            Vec::new()
+        } else {
+            commit.parents().collect::<Vec<_>>()
+        };
         tips.extend_from_slice(&parents);
         let before = parents.first().map(|p| revision::tree(store, *p, &mut buf)).transpose()?;
         let mut cfg = None;
@@ -228,6 +233,7 @@ fn children<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     tips: Vec<Id<H>>,
+    shallow: Option<&transfer::shallow::Boundary<H>>,
     opts: &Options,
     depth: usize,
 ) -> Result<Vec<Child<H>>> {
@@ -239,7 +245,7 @@ fn children<H: HashKind>(
     }
     let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let cfg = children::fetch_manifest(ctx, &image)?;
-    let mut changed = changes(ctx, store, tips)?;
+    let mut changed = changes(ctx, store, tips, shallow)?;
     let mut links = Vec::new();
     let mut seen = HashSet::new();
     // An absorbed repository may still have an index after its worktree
