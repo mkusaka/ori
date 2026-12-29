@@ -145,6 +145,34 @@ fn alternate<H: HashKind>(format: &str, mode: Untracked) {
         check::<H>(mode, "true", "replace");
     }
     check::<H>(mode, "false", "remove");
+    // A missing skip-worktree ignore file is still authoritative without sparse config.
+    run(&["add", "a/b/.gitignore"]);
+    run(&["update-index", "--skip-worktree", "a/b/.gitignore"]);
+    fs::remove_file("a/b/.gitignore").expect("sparse rule");
+    fs::write("a/b/otherx", []).expect("ignored");
+    let repo = Repository::discover(Path::new("."), &[]).expect("repo");
+    let image = Image::<H>::open_for_diff(fs::read(".git/index").expect("read")).expect("index");
+    let id = image.cursor().get(b"a/b/.gitignore", 0).expect("lookup").expect("tracked rule").id;
+    let (scan, update) = CacheUpdate::scan(&repo, &image, mode, Timestamp::default(), &|blob, data| {
+        assert_eq!(blob, id);
+        data.extend_from_slice(b"otherx\n");
+        Ok(())
+    })
+    .expect("sparse scan");
+    assert!(!scan.untracked.iter().any(|path| path == b"a/b/otherx"));
+    let CacheUpdate::Replace(payload) = update else { panic!("missing cache") };
+    let mut bytes = Vec::new();
+    image
+        .splice(&[], &Default::default())
+        .expect("plan")
+        .with_untracked(Some(&payload))
+        .expect("payload")
+        .write(None, &mut bytes)
+        .expect("encode");
+    let updated = Image::<H>::open_for_diff(bytes).expect("updated index");
+    let cache = updated.untracked().expect("valid").expect("cache");
+    let leaf = cache.child(cache.child(0, b"a").expect("a"), b"b").expect("b");
+    assert_eq!(cache.directories[leaf].ignore, Some(id));
 }
 #[test]
 fn cache() {

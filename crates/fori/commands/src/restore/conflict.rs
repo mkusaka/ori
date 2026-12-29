@@ -1,0 +1,209 @@
+//! Recreate selected conflicts without publishing the intermediate unresolve.
+use super::*;
+use crate::stage::Snapshot;
+use fori_diff::text::merge::{Merger, Settings, Style};
+use fori_odb::ObjectStore;
+use fori_repo::Attribute;
+
+pub(super) fn style(value: &[u8]) -> Option<Style> {
+    match value {
+        b"merge" => Some(Style::Merge),
+        b"diff3" => Some(Style::Diff3),
+        b"zdiff3" => Some(Style::ZDiff3),
+        _ => None,
+    }
+}
+
+pub(super) fn recreate<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options<'_>,
+    base: Snapshot<H>,
+    objects: &ObjectStore<H>,
+    head: Option<Id<H>>,
+) -> Result<ExitStatus> {
+    let config = &ctx.repo.config;
+    if opts.recurse
+        || !opts.overlay
+        || config.boolean("merge.renormalize", false)?
+        || config.boolean("core.sparsecheckout", false)?
+        || base.index.extension(b"sdir").is_some()
+    {
+        return Err(Error::unsupported("recursive, sparse or renormalized conflict checkout"));
+    }
+    let spec = Pathspec::parse(&ctx.repo.layout.prefix, &opts.paths)?;
+    let mut updates = Updates::for_image(&base);
+    let mut cursor = base.index.cursor();
+    for row in base.index.resolve_undo() {
+        let row = row?;
+        if !spec.matches(row.path, None)?
+            || cursor.get(row.path, 1)?.is_some()
+            || cursor.get(row.path, 2)?.is_some()
+            || cursor.get(row.path, 3)?.is_some()
+        {
+            continue;
+        }
+        if !base.index.directory(row.path).is_empty() {
+            return Err(Error::unsupported("resolve-undo directory conflict"));
+        }
+        if cursor.get(row.path, 0)?.is_some_and(|e| e.flags.skip_worktree) {
+            return Err(Error::unsupported("skipped conflict"));
+        }
+        for (stage, side) in (1..=3).zip(row.stages) {
+            if let Some((mode, id)) = side {
+                updates.push(row.path, Action::Stage(stage, id, mode, Default::default(), Default::default()));
+            }
+        }
+        updates.consume_undo = true;
+    }
+    let image = updates.project(ctx, &base)?;
+    let source = Leaves::default();
+    let Some(mut paths) = select(ctx, opts, &image, &source)? else { return Ok(ExitStatus::Failure) };
+    let labels = crate::worktree::read(&ctx.repo.layout.git_dir.join("MERGE_LABELS"))?.unwrap_or_default();
+    let mut lines = labels.split(|&c| c == b'\n');
+    let (ancestor, ours, theirs) = match (lines.next(), lines.next(), lines.next()) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => (b"base".as_slice(), b"ours".as_slice(), b"theirs".as_slice()),
+    };
+    let style = opts
+        .style
+        .or_else(|| style(config.get("merge.conflictstyle").unwrap_or(b"merge")))
+        .ok_or_else(|| Error::invalid("invalid merge conflict style"))?;
+    let tree = Worktree::open(ctx.root()?, config)?;
+    let mut cleaner =
+        fori_work::Cleaner::with_blobs(&ctx.repo, &image, checkout_index::blobs(objects, "expected attribute blob"))?;
+    let mut cursor = image.cursor();
+    let mut merged = Vec::new();
+    let mut drivers = Vec::new();
+    let mut regular = Vec::new();
+    let mut merger = Merger::default();
+    let policy = ctx.repo.policies()?.stat;
+    let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
+    let mut scratch = Vec::new();
+    for state in &mut paths {
+        let name = state.path.as_bytes();
+        let file = tree.stat(state.path)?;
+        state.disk = match file {
+            None => Disk::Missing,
+            Some(file) if matches!(file.mode & 0o170000, 0o100000 | 0o120000) => Disk::Modified,
+            Some(_) => return Err(Error::unsupported("conflict checkout obstruction")),
+        };
+        if let Some(entry) = cursor.get(name, 0)? {
+            if !matches!(entry.mode, 0o100644 | 0o100755) {
+                return Err(Error::unsupported("non-file conflict checkout"));
+            }
+            if let Some(file) = file
+                && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty, false)
+                    == Comparison::Clean
+                && !entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
+            {
+                state.disk = Disk::Clean;
+                continue;
+            }
+            crate::merge::read_blob(objects, entry.id, &mut scratch)?;
+            updates.push(name, Action::Stage(0, entry.id, entry.mode, entry.stat, entry.flags));
+            regular.push(true);
+            continue;
+        }
+        regular.push(false);
+        let mut data = [Vec::new(), Vec::new(), Vec::new()];
+        for (stage, bytes) in (1..=3).zip(&mut data) {
+            let Some(entry) = cursor.get(name, stage)? else {
+                if stage == 1 {
+                    continue;
+                }
+                eprintln!("error: path '{}' does not have necessary versions", String::from_utf8_lossy(name));
+                return Ok(ExitStatus::Failure);
+            };
+            if !matches!(entry.mode, 0o100644 | 0o100755) {
+                return Err(Error::unsupported("non-file conflict stages"));
+            }
+            crate::merge::read_blob(objects, entry.id, bytes)?;
+        }
+        let attrs = cleaner.checkout_attributes(name)?;
+        let mut settings = Settings { base: ancestor, ours, theirs, style, ..Settings::low_level() };
+        if let Attribute::Value(v) = attrs.get(b"conflict-marker-size") {
+            match revision::number(v).ok().and_then(|n| u16::try_from(n).ok()) {
+                Some(n) if n > 0 => settings.marker_size = n,
+                Some(_) => (),
+                None => {
+                    eprintln!("warning: invalid marker-size '{}', expecting an integer", String::from_utf8_lossy(v))
+                }
+            }
+        }
+        let driver = match attrs.get(b"merge") {
+            Attribute::Set => Some(b"text".as_slice()),
+            Attribute::Unset => Some(b"binary".as_slice()),
+            Attribute::Unspecified => config.get("merge.default"),
+            Attribute::Value(v) => Some(v),
+        };
+        match driver {
+            None | Some(b"text") => (),
+            Some(b"binary") => settings.driver = fori_diff::text::merge::Driver::Binary,
+            Some(b"union") => settings.favor = fori_diff::text::merge::Favor::Union,
+            Some(driver) => {
+                let driver = std::str::from_utf8(driver).map_err(|_| Error::unsupported("merge driver name"))?;
+                let command = config
+                    .get(&format!("merge.{driver}.driver"))
+                    .ok_or_else(|| Error::unsupported("unknown merge driver"))?;
+                drivers.push((regular.len() - 1, command, data, settings.marker_size));
+                continue;
+            }
+        }
+        let [old, left, right] = data;
+        let result = merger.merge_file(&old, &left, &right, settings)?;
+        let target = state.target.as_mut().ok_or_else(|| Error::invalid("missing merge target"))?;
+        target.id = hash_object::<H>(ObjectKind::Blob, &result.data)?;
+        merged.push(result.data);
+    }
+    paths.retain(|state| state.disk != Disk::Clean);
+    let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
+        return Err(Error::invalid("conflict checkout refused"));
+    };
+    crate::effects::index::check_checkout(ctx, &plan)?;
+    let prepared = checkout_index::prepare_paths(ctx, objects, &base, None, &plan, true)?;
+    if prepared.has_filters() {
+        return Err(Error::unsupported("filtered conflict checkout"));
+    }
+    let conflicts = regular.iter().filter(|&&file| !file).count();
+    let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+    checked.publish_paths(ctx, || {
+        // Run configured drivers only after every path and the index have passed preflight.
+        for (slot, command, data, marker_size) in drivers {
+            let (path, item) = plan.files.get_mut(slot).ok_or_else(|| Error::invalid("missing merge path"))?;
+            let request = fori_diff::merge::DriverInput {
+                path: path.as_bytes(),
+                labels: [ancestor, ours, theirs],
+                data: data.each_ref().map(Vec::as_slice),
+                marker_size,
+                virtual_base: false,
+            };
+            let result = crate::effects::driver::run(ctx.root()?, command, request)?;
+            item.id = hash_object::<H>(ObjectKind::Blob, &result.data)?;
+            merged.push(result.data);
+        }
+        let mut transaction = objects.transaction();
+        for bytes in merged {
+            transaction.write(ObjectKind::Blob, &bytes)?;
+        }
+        transaction.commit()?;
+        let stats = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)?;
+        Ok(plan
+            .files
+            .iter()
+            .zip(stats)
+            .zip(regular)
+            .filter(|(_, refresh)| *refresh)
+            .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
+            .collect())
+    })?;
+    if opts.count {
+        if conflicts != 0 {
+            eprintln!("Recreated {conflicts} merge conflict{}", if conflicts == 1 { "" } else { "s" });
+        }
+        let updated = plan.files.len().saturating_sub(conflicts);
+        if conflicts == 0 || updated != 0 {
+            eprintln!("Updated {updated} path{} from the index", if updated == 1 { "" } else { "s" });
+        }
+    }
+    crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)
+}

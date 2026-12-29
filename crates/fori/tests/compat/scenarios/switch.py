@@ -1120,12 +1120,60 @@ def switch_operation_refs(r):
         r.setup('update-ref', '-d', name)
 
 
-def checkout_autostash(r):
+def checkout_autostash(r, interrupt=False):
     staged_resolution(r)
     stash = r.setup('stash', 'create').strip().decode()
     r.setup('update-ref', 'MERGE_AUTOSTASH', stash)
     r.write('.git/MERGE_HEAD', r.setup('rev-parse', 'HEAD'))
+    if interrupt:
+        hook = r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if test "$1" = prepared && grep -q ' MERGE_AUTOSTASH$'; then exit 1; fi
+exit 0
+''')
+        hook.chmod(0o755)
     yield step('checkout', '-f', 'topic')
+    assert r.setup('rev-parse', '--verify', 'refs/stash').strip().decode() == stash
+    if interrupt:
+        assert r.setup('rev-parse', '--verify', 'MERGE_AUTOSTASH').strip().decode() == stash
+    else:
+        assert r.call(r.git, ['rev-parse', '--verify', 'MERGE_AUTOSTASH'])[0] != 0
+
+
+def checkout_recreate(r):
+    conflict(r)
+    r.write('.git/MERGE_LABELS', b'ancestor\nleft\nright\n')
+    r.write('.gitattributes', b'a conflict-marker-size=12\n')
+    r.write('other', b'tracked')
+    r.setup('add', 'other')
+    r.write('other', b'dirty')
+    yield step('checkout', '--conflict', 'diff3', '--', 'a', 'other')
+    assert (r.root / 'other').read_bytes() == b'tracked'
+    assert b'|||||||||||| ancestor' in (r.root / 'a').read_bytes()
+    r.write('a', b'mistake')
+    r.setup('add', 'a')
+    yield step('checkout', '-m', 'a')
+    yield step('ls-files', '--stage', '--resolve-undo')
+    r.setup('rm', '-f', 'a')
+    yield step('checkout', '--merge', '--', 'a')
+    yield step('ls-files', '-u')
+
+
+def checkout_incomplete(r):
+    conflict(r)
+    oid = r.setup('rev-parse', ':2:a').strip()
+    r.setup('update-index', '--index-info', data=b'100644 ' + oid + b' 2\tz\n')
+    r.write('a', b'valuable')
+    before = (r.root / '.git/index').read_bytes()
+    yield step('checkout', '-m', '--', 'a', 'z')
+    assert (r.root / 'a').read_bytes() == b'valuable' and (r.root / '.git/index').read_bytes() == before
+
+
+def checkout_other_worktree(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    yield step('checkout', '--ignore-other-worktrees', 'linked', '--')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('-C', '../linked', 'symbolic-ref', 'HEAD')
 
 
 def checkout_pick_lock(r):
@@ -1418,6 +1466,25 @@ def fallback_rules(r):
         yield step('read-tree', '--reset', '-u', 'HEAD')
 
 
+def checkout_partial(r):
+    r.setup('config', 'checkout.workers', '2')
+    r.setup('config', 'checkout.thresholdForParallelism', '0')
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    for name in ('missing', 'good', 'omit.delayed', 'good.delayed'):
+        r.write(name, name.encode())
+    r.setup('add', '.')
+    oid = r.setup('rev-parse', ':missing').strip().decode()
+    (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+    for name in ('missing', 'good', 'omit.delayed', 'good.delayed'):
+        (r.root / name).unlink()
+    delay_driver(r)
+    yield step('checkout', '.')
+    assert not (r.root / 'missing').exists() and not (r.root / 'omit.delayed').exists()
+    for name in ('good', 'good.delayed'):
+        assert (r.root / name).read_bytes() == name.encode()
+    yield step('diff-files', '--name-only')
+
+
 def delayed(r):
     seed(r)
     r.write('.gitattributes', b'*.delayed filter=test\n')
@@ -1488,7 +1555,8 @@ while True:
         with open('protocol', 'ab') as out:
             out.writelines(header)
         if b'can-delay' in fields and path != b'three.delayed':
-            pending[path] = body
+            if path != b'omit.delayed':
+                pending[path] = body
             send(b'status=delayed\n')
             continue
         if path in pending:
@@ -1660,6 +1728,16 @@ def checkout_symlink_submodule(r):
     r.setup('commit', '-qm', 'link')
     yield step('checkout', '--recurse-submodules', 'main')
     assert sentinel.read_bytes() == b'valuable' and (r.root / 'sub/file').read_bytes() == b'child'
+
+
+def worktree_expire(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    (r.base / 'linked').rename(r.base / 'gone')
+    yield step('worktree', 'prune', '--verbose', '--expire=2.days.ago')
+    assert (r.root / '.git/worktrees/linked/index').exists()
+    yield step('worktree', 'prune', '-v', '--expire', 'now')
+    assert not (r.root / '.git/worktrees/linked').exists()
 
 
 def worktree_prune(r):
@@ -2074,6 +2152,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'read-tree.empty-file': read_empty_file, 'index.path-limit': index_path_limit,
          'checkout.null-head': checkout_null_head, 'switch.operation-refs': switch_operation_refs,
          'checkout.autostash': checkout_autostash, 'checkout.pick-lock': checkout_pick_lock,
+         'checkout.autostash-interrupt': lambda r: checkout_autostash(r, True),
+         'checkout.recreate': checkout_recreate, 'checkout.incomplete': checkout_incomplete,
+         'checkout.other-worktree': checkout_other_worktree, 'worktree.expire': worktree_expire,
+         'checkout.partial': checkout_partial,
          'restore.missing-side': restore_missing_side, 'restore.replaced-blob': restore_replaced_blob,
          'add.missing-conflict': add_missing_conflict, 'reset.missing-literal': reset_missing_literal,
          'reset.inside-git': reset_inside_git, 'checkout.cancel-pick': checkout_cancel_pick,

@@ -51,104 +51,120 @@ pub fn status_scan<H: HashKind>(
     mode: Untracked,
     time: Timestamp,
 ) -> Result<(Scan, CacheUpdate)> {
-    let listing = mode != Untracked::No;
-    let _status = listing.then(|| fori_core::trace::region("status", "untracked"));
-    let _dir = listing.then(|| fori_core::trace::region("dir", "read_directory"));
-    if listing {
-        // This routine always lists from the worktree root.
-        fori_core::trace::data("read_directory", "path", "");
-    }
-    // UNTR only records paths that survived ignore processing.
-    if mode == Untracked::Unfiltered {
-        return Ok((scan(repo, image, mode)?, CacheUpdate::Keep));
-    }
-    let policy = repo.untracked_policy()?;
-    // Even without UNTR, the image already has the names needed to build
-    // the directory tree. Don't decode stat data and object IDs a second time.
-    let plain = |update| {
-        let result = if mode == Untracked::No {
-            scan(repo, image, mode)?
-        } else {
-            scan::image_listing(repo, image, mode, Ignore::open(repo)?, None)?
+    CacheUpdate::scan(repo, image, mode, time, &|_, _| Err(Error::unsupported("sparse ignore blob")))
+}
+
+type ReadBlob<'a, H> = &'a (dyn Fn(Id<H>, &mut Vec<u8>) -> Result<()> + Sync);
+
+impl CacheUpdate {
+    pub fn scan<H: HashKind>(
+        repo: &Repository,
+        image: &Image<H>,
+        mode: Untracked,
+        time: Timestamp,
+        read: ReadBlob<'_, H>,
+    ) -> Result<(Scan, Self)> {
+        let listing = mode != Untracked::No;
+        let _status = listing.then(|| fori_core::trace::region("status", "untracked"));
+        let _dir = listing.then(|| fori_core::trace::region("dir", "read_directory"));
+        if listing {
+            // This routine always lists from the worktree root.
+            fori_core::trace::data("read_directory", "path", "");
+        }
+        // UNTR only records paths that survived ignore processing.
+        if mode == Untracked::Unfiltered {
+            return Ok((scan(repo, image, mode)?, CacheUpdate::Keep));
+        }
+        let policy = repo.untracked_policy()?;
+        // Even without UNTR, the image already has the names needed to build
+        // the directory tree. Don't decode stat data and object IDs a second time.
+        let plain = |update| {
+            let result = if mode == Untracked::No {
+                scan(repo, image, mode)?
+            } else {
+                scan::image_listing(repo, image, mode, Ignore::open(repo)?, None)?
+            };
+            Ok((result, update))
         };
-        Ok((result, update))
-    };
-    let present = image.extension(b"UNTR").is_some();
-    if policy.setting == UntrackedPolicy::Remove {
-        return plain(if present { CacheUpdate::Remove } else { CacheUpdate::Keep });
-    }
-    if !present && policy.setting == UntrackedPolicy::Keep {
-        return plain(CacheUpdate::Keep);
-    }
-    let ident = ident(repo)?;
-    let mut stored = image.untracked()?;
-    let write = policy.setting == UntrackedPolicy::Write;
-    if stored.as_ref().is_some_and(|c| {
-        c.header.ident.split(|&b| b == 0).next() != Some(&ident[..ident.len() - 1])
-            || c.header.exclude_per_dir != b".gitignore"
-    }) {
-        if !write {
+        let present = image.extension(b"UNTR").is_some();
+        if policy.setting == UntrackedPolicy::Remove {
+            return plain(if present { CacheUpdate::Remove } else { CacheUpdate::Keep });
+        }
+        if !present && policy.setting == UntrackedPolicy::Keep {
             return plain(CacheUpdate::Keep);
         }
-        stored = None;
-    }
-    let configured = if policy.all { 0 } else { 6 };
-    let previous = stored.as_ref().map_or(configured, |c| c.header.dir_flags);
-    let mut header = UntrackedHeader {
-        ident: &ident,
-        dir_flags: configured,
-        exclude_per_dir: b".gitignore",
-        info_exclude: (StatData::default(), Id::<H>::null()),
-        excludes_file: (StatData::default(), Id::null()),
-    };
-    if policy.disabled || mode == Untracked::No || previous != flags(mode) && previous == configured {
-        return plain(if stored.is_none() {
-            CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?)
-        } else {
-            CacheUpdate::Keep
-        });
-    }
-    header.dir_flags = flags(mode);
-    let rules = Ignore::open_with(repo, |scope, stat, bytes| {
-        let pair = (StatData::from(stat), ignore_id(bytes)?);
-        if scope == Scope::Global {
-            header.excludes_file = pair
-        } else {
-            header.info_exclude = pair
+        let ident = ident(repo)?;
+        let mut stored = image.untracked()?;
+        let write = policy.setting == UntrackedPolicy::Write;
+        if stored.as_ref().is_some_and(|c| {
+            c.header.ident.split(|&b| b == 0).next() != Some(&ident[..ident.len() - 1])
+                || c.header.exclude_per_dir != b".gitignore"
+        }) {
+            if !write {
+                eprintln!("warning: untracked cache is disabled on this system or location");
+                return plain(CacheUpdate::Keep);
+            }
+            stored = None;
         }
-        Ok(())
-    })?;
-    let old = stored.as_ref().filter(|c| {
-        c.header.dir_flags == header.dir_flags
-            && c.header.info_exclude.1 == header.info_exclude.1
-            && c.header.excludes_file.1 == header.excludes_file.1
-    });
-    let initialize = stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
-    let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds);
-    if let Some(saved) = &stored {
-        cache.stats.ignores = usize::from(saved.header.info_exclude.1 != header.info_exclude.1)
-            + usize::from(saved.header.excludes_file.1 != header.excludes_file.1);
+        let configured = if policy.all { 0 } else { 6 };
+        let previous = stored.as_ref().map_or(configured, |c| c.header.dir_flags);
+        let mut header = UntrackedHeader {
+            ident: &ident,
+            dir_flags: configured,
+            exclude_per_dir: b".gitignore",
+            info_exclude: (StatData::default(), Id::<H>::null()),
+            excludes_file: (StatData::default(), Id::null()),
+        };
+        if policy.disabled || mode == Untracked::No || previous != flags(mode) && previous == configured {
+            return plain(if stored.is_none() {
+                CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?)
+            } else {
+                CacheUpdate::Keep
+            });
+        }
+        header.dir_flags = flags(mode);
+        let rules = Ignore::open_with(repo, |scope, stat, bytes| {
+            let pair = (StatData::from(stat), ignore_id(bytes)?);
+            if scope == Scope::Global {
+                header.excludes_file = pair
+            } else {
+                header.info_exclude = pair
+            }
+            Ok(())
+        })?;
+        let old = stored.as_ref().filter(|c| c.header.dir_flags == header.dir_flags);
+        let initialize =
+            stored.as_ref().is_none_or(|c| c.directories.is_empty() || c.header.dir_flags != header.dir_flags);
+        // Skip-worktree bits survive disabling sparse checkout. Only v2 excludes them.
+        let sparse = image.version() >= 3;
+        let mut cache = Recorder::new(old, time, repo.policies()?.stat.nanoseconds, image, read, sparse);
+        cache.stats.ignores = usize::from(old.map_or(Id::null(), |c| c.header.info_exclude.1) != header.info_exclude.1)
+            + usize::from(old.map_or(Id::null(), |c| c.header.excludes_file.1) != header.excludes_file.1);
+        cache.invalid = cache.stats.ignores != 0;
+        let mut result = scan::image_listing(repo, image, mode, rules.clone(), Some(&mut cache))?;
+        if cache.lost_witness {
+            // A normal-mode directory may have stopped after one child supplied
+            // proof of non-emptiness. If that proof disappeared, siblings that
+            // were never visited may still contain files. Rebuild before output.
+            let stats = cache.stats;
+            cache = Recorder::new(None, time, repo.policies()?.stat.nanoseconds, image, read, sparse);
+            cache.stats = stats;
+            result = scan::image_listing(repo, image, mode, rules, Some(&mut cache))?;
+        }
+        cache.stats.report();
+        if !cache.changed && !initialize {
+            return Ok((result, CacheUpdate::Keep));
+        }
+        let mut builder = UntrackedBuilder::new(header)?;
+        for row in cache.rows {
+            row.write(&mut builder)?
+        }
+        let bytes = builder.finish()?;
+        Ok((
+            result,
+            if initialize || policy.force { CacheUpdate::Replace(bytes) } else { CacheUpdate::IfWriting(bytes) },
+        ))
     }
-    let mut result = scan::image_listing(repo, image, mode, rules.clone(), Some(&mut cache))?;
-    if cache.lost_witness {
-        // A normal-mode directory may have stopped after one child supplied
-        // proof of non-emptiness. If that proof disappeared, siblings that
-        // were never visited may still contain files. Rebuild before output.
-        let stats = cache.stats;
-        cache = Recorder::new(None, time, repo.policies()?.stat.nanoseconds);
-        cache.stats = stats;
-        result = scan::image_listing(repo, image, mode, rules, Some(&mut cache))?;
-    }
-    cache.stats.report();
-    if !cache.changed && !initialize {
-        return Ok((result, CacheUpdate::Keep));
-    }
-    let mut builder = UntrackedBuilder::new(header)?;
-    for row in cache.rows {
-        row.write(&mut builder)?
-    }
-    let bytes = builder.finish()?;
-    Ok((result, if initialize || policy.force { CacheUpdate::Replace(bytes) } else { CacheUpdate::IfWriting(bytes) }))
 }
 
 struct Row<H: HashKind> {
@@ -199,6 +215,10 @@ impl Stats {
 
 pub(crate) struct Recorder<'a, H: HashKind> {
     stats: Stats,
+    image: &'a Image<H>,
+    read: ReadBlob<'a, H>,
+    sparse: bool,
+    invalid: bool,
     old: Option<&'a UntrackedCache<'a, H>>,
     parent: Option<usize>,
     time: Timestamp,
@@ -208,6 +228,9 @@ pub(crate) struct Recorder<'a, H: HashKind> {
     lost_witness: bool,
 }
 pub(crate) struct Visit<H: HashKind> {
+    invalid: bool,
+    tracked: bool,
+    previous: Option<Id<H>>,
     parent: Option<usize>,
     siblings: Vec<Row<H>>,
     row: Row<H>,
@@ -224,8 +247,19 @@ impl<H: HashKind> Visit<H> {
     }
 }
 impl<'a, H: HashKind> Recorder<'a, H> {
-    fn new(old: Option<&'a UntrackedCache<'a, H>>, time: Timestamp, nanos: bool) -> Self {
+    fn new(
+        old: Option<&'a UntrackedCache<'a, H>>,
+        time: Timestamp,
+        nanos: bool,
+        image: &'a Image<H>,
+        read: ReadBlob<'a, H>,
+        sparse: bool,
+    ) -> Self {
         Self {
+            image,
+            read,
+            sparse,
+            invalid: false,
             old,
             time,
             nanos,
@@ -237,7 +271,11 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         }
     }
     pub(crate) fn fork(&self) -> Self {
-        Self { parent: self.parent, ..Self::new(self.old, self.time, self.nanos) }
+        Self {
+            parent: self.parent,
+            invalid: self.invalid,
+            ..Self::new(self.old, self.time, self.nanos, self.image, self.read, self.sparse)
+        }
     }
     pub(crate) fn join(&mut self, other: Self) {
         self.stats.nodes = self.stats.nodes.saturating_add(other.stats.nodes);
@@ -260,7 +298,9 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         let Some((cache, parent)) = self.old.zip(self.parent) else { return false };
         let Some(saved) = cache.child(parent, dir.name).and_then(|i| cache.directories.get(i)) else { return false };
         let Some(stat) = saved.stat else { return false };
-        if saved.check_only
+        if self.invalid
+            || self.sparse && dir.lookup()(b".gitignore").is_some()
+            || saved.check_only
             || saved.ignore.is_some()
             || saved.children != 0
             || !saved.untracked.is_empty()
@@ -297,24 +337,34 @@ impl<'a, H: HashKind> Recorder<'a, H> {
         let valid = saved.is_some_and(|d| {
             d.stat == Some(stat) && d.check_only == check_only && !stat.is_racy(0o040000, self.time, self.nanos)
         });
-        let rules =
-            if valid && saved.is_some_and(|d| d.ignore.is_none()) { None } else { scan::read_ignore(fd.as_fd())? };
-        let ignore = rules
-            .as_ref()
-            .map(|b| {
-                // Git may reuse the index blob ID for a tracked .gitignore.
-                if let Some(id) = saved.and_then(|d| d.ignore)
-                    && hash_object(ObjectKind::Blob, b)? == id
-                {
-                    return Ok(id);
-                }
-                ignore_id(b)
-            })
-            .transpose()?;
-        // An edited ignore file changes all descendants even when its parent
-        // directory mtime is unchanged. Never reuse their old observations.
-        self.parent = pos.filter(|_| saved.is_some_and(|d| d.ignore == ignore));
-        let hit = valid && self.parent.is_some();
+        let invalid = self.invalid;
+        let previous = saved.and_then(|d| d.ignore);
+        let mut rules =
+            if valid && !invalid && previous.is_none() && !self.sparse { None } else { scan::read_ignore(fd.as_fd())? };
+        let entry = if rules.is_some() || self.sparse {
+            let file = if path.is_empty() { b".gitignore".to_vec() } else { [path, b"/.gitignore"].concat() };
+            self.image
+                .cursor()
+                .get(&file, 0)?
+                .filter(|e| matches!(e.mode, 0o100644 | 0o100755) && !e.flags.intent_to_add)
+        } else {
+            None
+        };
+        let ignore = if let Some(bytes) = &rules {
+            let id = hash_object(ObjectKind::Blob, bytes)?;
+            Some(if entry.is_some_and(|e| e.id == id) { id } else { ignore_id(bytes)? })
+        } else if let Some(e) = entry.filter(|e| e.flags.skip_worktree) {
+            let mut bytes = Vec::new();
+            (self.read)(e.id, &mut bytes)?;
+            rules = Some(bytes);
+            Some(e.id)
+        } else {
+            None
+        };
+        // Keep directory identities for accounting, but invalidate all descendant listings.
+        self.parent = pos;
+        self.invalid |= previous != ignore;
+        let hit = valid && !self.invalid;
         // Every miss in a successful listing opens the directory stream;
         // a hit replays the saved names instead. The root is not a child node.
         if !hit {
@@ -322,15 +372,15 @@ impl<'a, H: HashKind> Recorder<'a, H> {
             if saved.is_none() && !path.is_empty() {
                 self.stats.nodes = self.stats.nodes.saturating_add(1);
             }
-            if !valid && saved.is_some_and(|row| row.stat.is_some()) {
+            if !invalid && !valid && saved.is_some_and(|row| row.stat.is_some()) {
                 self.stats.directories = self.stats.directories.saturating_add(1);
-            }
-            if saved.and_then(|row| row.ignore) != ignore {
-                self.stats.ignores = self.stats.ignores.saturating_add(1);
             }
         }
         self.changed |= !hit;
         Ok(Visit {
+            invalid,
+            previous,
+            tracked: entry.is_some(),
             parent,
             siblings: std::mem::take(&mut self.rows),
             row: Row { name: name.into(), stat, ignore, check_only, files: Vec::new(), children: Vec::new() },
@@ -338,7 +388,7 @@ impl<'a, H: HashKind> Recorder<'a, H> {
             rules,
         })
     }
-    pub(crate) fn leave(&mut self, mut visit: Visit<H>) {
+    pub(crate) fn leave(&mut self, mut visit: Visit<H>, had_candidates: bool) {
         if visit.hit
             && visit.row.check_only
             && visit.row.files.is_empty()
@@ -350,7 +400,15 @@ impl<'a, H: HashKind> Recorder<'a, H> {
             self.lost_witness = true;
         }
         self.parent = visit.parent;
+        self.invalid = visit.invalid;
         visit.row.children = std::mem::replace(&mut self.rows, visit.siblings);
+        // Git does not record an unused tracked rule in a fully tracked leaf.
+        if visit.tracked && !visit.hit && !had_candidates && visit.row.children.is_empty() {
+            visit.row.ignore = None;
+        }
+        if visit.previous != visit.row.ignore {
+            self.stats.ignores = self.stats.ignores.saturating_add(1);
+        }
         self.rows.push(visit.row)
     }
     pub(crate) fn replay(&self, mut emit: impl FnMut(&[u8], bool) -> Result<()>) -> Result<()> {

@@ -359,7 +359,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             }
         }
         if let (Some(cache), Some(v)) = (&mut self.cache, visit) {
-            cache.leave(v)
+            cache.leave(v, mark < self.candidates.len())
         }
         self.candidates.truncate(mark);
         self.pending.truncate(offset);

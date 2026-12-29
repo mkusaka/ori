@@ -46,6 +46,7 @@ struct Options<'a> {
     plain_create: bool,
     recurse: bool,
     bisect: Option<Bisect>,
+    ignore_other_worktrees: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -70,6 +71,7 @@ pub(super) fn bisect(ctx: &mut Context<'_>, name: &[u8], phase: Bisect) -> Resul
         checkout: true,
         guess: Some(false),
         bisect: Some(phase),
+        ignore_other_worktrees: matches!(phase, Bisect::Reset | Bisect::QuietReset),
         ..Options::default()
     };
     checked_switch(ctx, opts)
@@ -103,24 +105,33 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         }
     }
     if !args.iter().any(|arg| arg == "--") {
+        let mut style_value = false;
         let n = args
             .iter()
             .take_while(|arg| {
-                matches!(
-                    arg.as_bytes(),
-                    b"-q"
-                        | b"--quiet"
-                        | b"--no-progress"
-                        | b"--ours"
-                        | b"--theirs"
-                        | b"-2"
-                        | b"-3"
-                        | b"--no-overlay"
-                        | b"--recurse-submodules"
-                        | b"--no-recurse-submodules"
-                        | b"-m"
-                        | b"--merge"
-                )
+                if std::mem::take(&mut style_value) {
+                    return true;
+                }
+                style_value = *arg == "--conflict";
+                style_value
+                    || matches!(
+                        arg.as_bytes(),
+                        b"-q"
+                            | b"--quiet"
+                            | b"--no-progress"
+                            | b"--ours"
+                            | b"--theirs"
+                            | b"-2"
+                            | b"-3"
+                            | b"--no-overlay"
+                            | b"--recurse-submodules"
+                            | b"--no-recurse-submodules"
+                            | b"-m"
+                            | b"--merge"
+                            | b"--no-merge"
+                            | b"--no-conflict"
+                    )
+                    || arg.as_bytes().starts_with(b"--conflict=")
             })
             .count();
         let (before, paths) = args.split_at(n);
@@ -200,6 +211,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             // No progress meter. Branch messages are controlled separately.
             b"--no-progress" if checkout => (),
             b"-l" if checkout => opts.create_log = true,
+            b"--ignore-other-worktrees" => opts.ignore_other_worktrees = true,
+            b"--no-ignore-other-worktrees" => opts.ignore_other_worktrees = false,
             b"--guess" => opts.guess = Some(true),
             b"--no-guess" => opts.guess = Some(false),
             b"--no-recurse-submodules" => recurse = false,
@@ -278,10 +291,17 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     checked_switch(ctx, opts)
 }
 
-fn check_operation<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, checkout: bool) -> Result<()> {
-    if store.read(RefName::new(b"MERGE_AUTOSTASH")?)?.is_some() {
-        return Err(Error::unsupported("checkout during another operation"));
-    }
+fn check_operation<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    checkout: bool,
+    resetting: bool,
+) -> Result<Option<crate::pull::autostash::Saved<H>>> {
+    let saved = match store.read(RefName::new(b"MERGE_AUTOSTASH")?)? {
+        None => None,
+        Some(fori_refs::Target::Direct(id, _)) if checkout => Some(crate::pull::autostash::Saved::resume(ctx, id)?),
+        Some(_) => return Err(Error::unsupported("checkout during another operation")),
+    };
     if !checkout {
         for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
             if store.read(RefName::new(name)?)?.is_some() {
@@ -289,17 +309,16 @@ fn check_operation<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, chec
             }
         }
     }
-    // Checkout clears merge state and leaves rebase journals alone. A
-    // sequencer or merge autostash needs additional recovery handling.
+    // Checkout and bisect reset leave rebase journals alone, but not a sequencer.
     for file in ["MERGE_HEAD", "rebase-apply", "rebase-merge", "sequencer", "MERGE_MSG", "SQUASH_MSG"] {
-        if checkout && file != "sequencer" {
+        if checkout && file != "sequencer" || resetting && matches!(file, "rebase-apply" | "rebase-merge") {
             continue;
         }
         if ctx.repo.layout.git_dir.join(file).try_exists().map_err(|e| Error::io("inspect operation", file, e))? {
             return Err(Error::unsupported("checkout during another operation"));
         }
     }
-    Ok(())
+    Ok(saved)
 }
 
 fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
@@ -385,7 +404,7 @@ fn resolve<H: HashKind>(
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
     // Bisect reset returns to the original branch with --ignore-other-worktrees.
-    if !matches!(opts.bisect, Some(Bisect::Reset | Bisect::QuietReset))
+    if !opts.ignore_other_worktrees
         && let Some(name) = branch.as_deref().filter(|name| *name != old.name)
     {
         crate::worktree::check_branch(ctx, store, name, false)?;
@@ -465,7 +484,12 @@ pub(super) fn remote_for<H: HashKind>(
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
-    check_operation(ctx, &*store, opts.checkout && opts.bisect.is_none())?;
+    let saved = check_operation(
+        ctx,
+        &*store,
+        opts.checkout && opts.bisect.is_none(),
+        matches!(opts.bisect, Some(Bisect::Reset | Bisect::QuietReset)),
+    )?;
     let mut old = store.resolve(RefName::new(b"HEAD")?)?;
     if old.name == b"HEAD" && opts.name.is_some() {
         old.id = old.id.filter(|id| !id.is_null());
@@ -495,7 +519,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         if store.resolve(branch)?.id.is_some() {
             return Err(Error::invalid("branch already exists"));
         }
-        crate::worktree::check_branch(ctx, &*store, &full, false)?;
+        if !opts.ignore_other_worktrees {
+            crate::worktree::check_branch(ctx, &*store, &full, false)?;
+        }
         let reason = refs::Replace::SwitchHead(fori_refs::Change::Symbolic(branch));
         let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, b"");
         refs::publish(ctx, &*store, &[edit], false)?;
@@ -609,7 +635,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         ctx.out.write_all(&changes).map_err(crate::output_error)?;
     }
-    let cancel_pick = |ctx: &Context<'_>| -> Result<()> {
+    let finish_operation = |ctx: &Context<'_>, conflict| -> Result<()> {
         if !cancel.is_empty()
             && let Err(error) = refs::publish_as(ctx, &*store, &cancel, &committer)
         {
@@ -622,11 +648,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             }
             eprintln!("error: {error}");
         }
+        clear_after_switch(ctx, &*store, &committer, conflict)?;
+        if let Some(saved) = saved {
+            saved.save(ctx)?;
+        }
         Ok(())
     };
     if stay {
-        cancel_pick(ctx)?;
-        clear_state(ctx, &*store, &committer)?;
+        finish_operation(ctx, false)?;
         ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
         return post_checkout(ctx, old.id, target.id, true);
     }
@@ -669,8 +698,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let reason = refs::Replace::SwitchHead(change);
     let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
     refs::publish_as(ctx, &*store, &[edit], &committer)?;
-    cancel_pick(ctx)?;
-    clear_after_switch(ctx, &*store, &committer, conflict)?;
+    finish_operation(ctx, conflict)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);
         if target.branch.is_none() {
@@ -857,7 +885,7 @@ pub(crate) fn probe_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<bool> {
-    check_operation(ctx, &*refs::store::<H>(ctx)?, false)?;
+    check_operation(ctx, &*refs::store::<H>(ctx)?, false, false)?;
     ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();

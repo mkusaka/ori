@@ -354,6 +354,11 @@ fn collect<H: HashKind>(
     let timed =
         opts.long && opts.untracked != Untracked::No && ctx.repo.config.boolean("advice.statusuoption", true)?;
     let started = timed.then(std::time::Instant::now);
+    let status_scan = || {
+        fori_work::CacheUpdate::scan(&ctx.repo, &base.index, requested, base.timestamp(), &|id, data| {
+            crate::merge::read_blob(&store, id, data)
+        })
+    };
     let monitored = watch.active;
     let mut elapsed = 0;
     let mut dirty = Vec::new();
@@ -363,7 +368,7 @@ fn collect<H: HashKind>(
         let (observed, cache) = if watch.active {
             (watch.scan(&ctx.repo, &base, requested)?, fori_work::CacheUpdate::Keep)
         } else {
-            fori_work::status_scan(&ctx.repo, &base.index, requested, base.timestamp())?
+            status_scan()?
         };
         if let Some(start) = started {
             elapsed = start.elapsed().as_millis();
@@ -510,7 +515,7 @@ fn collect<H: HashKind>(
     // Refresh filters can create files or stage paths. Collect untracked paths against
     // the original index after these effects, without replaying any conversion.
     if updates.filter_ran && opts.untracked != Untracked::No {
-        let (fresh, cache) = fori_work::status_scan(&ctx.repo, &base.index, requested, base.timestamp())?;
+        let (fresh, cache) = status_scan()?;
         observed.untracked = fresh.untracked;
         updates.cache = cache;
     }

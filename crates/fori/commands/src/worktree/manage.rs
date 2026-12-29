@@ -223,23 +223,45 @@ fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
 }
 pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString]) -> Result<ExitStatus> {
     if cmd == b"prune" {
-        let dry = match args {
-            [] => false,
-            [arg] if arg == "-n" || arg == "--dry-run" => true,
-            _ => return Err(Error::unsupported("worktree prune option")),
-        };
+        let (mut dry, mut verbose, mut expiry) = (false, false, u64::MAX);
+        let mut args = args.iter();
+        while let Some(arg) = args.next() {
+            match arg.as_bytes() {
+                b"-n" | b"--dry-run" => dry = true,
+                b"-v" | b"--verbose" => verbose = true,
+                b"--expire" => {
+                    let Some(date) = args.next() else { return Ok(ExitStatus::Usage) };
+                    expiry = crate::prune::expiry(date.as_bytes())?;
+                }
+                value if let Some(date) = value.strip_prefix(b"--expire=") => expiry = crate::prune::expiry(date)?,
+                _ => return Err(Error::unsupported("worktree prune option")),
+            }
+        }
         for wt in super::enumerate(ctx, true)?.iter().filter(|wt| !wt.main) {
             let file = wt.root.join(".git");
             if let Err(err) = file.symlink_metadata() {
                 if !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {
                     return Err(Error::io("inspect worktree", &file, err));
                 }
-                if dry {
+                let index = wt.dir.join("index");
+                match index.symlink_metadata() {
+                    Ok(meta) if !meta.is_file() => continue,
+                    Ok(meta) => {
+                        use std::os::unix::fs::MetadataExt;
+                        if meta.mtime().max(0) as u64 > expiry {
+                            continue;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) => return Err(Error::io("inspect worktree index", index, e)),
+                }
+                if dry || verbose {
                     eprintln!(
                         "Removing worktrees/{}: gitdir file points to non-existent location",
                         wt.dir.file_name().unwrap_or_default().to_string_lossy()
                     );
-                } else {
+                }
+                if !dry {
                     OwnedRegistration::take(wt, pin(&wt.dir)?, 0)?.erase()?;
                 }
             }

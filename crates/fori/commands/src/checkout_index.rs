@@ -456,8 +456,11 @@ pub(super) fn materialize<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
 ) -> Result<Vec<StatData>> {
-    materialize_paths(ctx, store, prepared, tree, plan, None, &mut Default::default())?
-        .ok_or_else(|| Error::invalid("filter did not return all delayed blobs"))
+    let (stats, status) = materialize_paths(ctx, store, prepared, tree, plan, None, None)?;
+    if status != ExitStatus::Success {
+        return Err(Error::invalid("filter did not return all delayed blobs"));
+    }
+    Ok(stats)
 }
 
 // A worker keeps one reader across pages so packed deltas can reuse its
@@ -506,21 +509,22 @@ pub(super) fn materialize_paths<H: HashKind>(
     tree: &Worktree,
     plan: &Plan<'_, H>,
     summary: Option<&str>,
-    session: &mut fori_work::SmudgeFilters,
-) -> Result<Option<Vec<StatData>>> {
+    mut session: Option<&mut fori_work::SmudgeFilters>,
+) -> Result<(Vec<StatData>, ExitStatus)> {
     let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay } = prepared;
-    if summary.is_none()
+    if session.is_none()
         && plan.files.len() >= 512
         && recipes.iter().all(|(recipe, driver)| recipe.is_none() && driver.is_none())
         && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755))
         && let Some(result) = tree.populate_plain(plan, |files, writer| populate_range(store, files, writer))
     {
-        return result.map(Some);
+        return result.map(|stats| (stats, ExitStatus::Success));
     }
     let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
-    let mut pending = fori_work::checkout::Delayed::with_filters(std::mem::take(session));
+    let mut pending =
+        fori_work::checkout::Delayed::with_filters(session.as_deref_mut().map(std::mem::take).unwrap_or_default());
     let mut slot = 0;
     let treeish = source.map(|id| id.hex());
     let mut page = Batch::new(8 * 1024 * 1024);
@@ -551,7 +555,7 @@ pub(super) fn materialize_paths<H: HashKind>(
                     });
                 match body {
                     Ok(data) => data,
-                    Err(err) if summary.is_some() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
+                    Err(err) if session.is_some() && matches!(err.reason(), fori_core::Reason::Missing(_)) => {
                         let name = String::from_utf8_lossy(path.as_bytes());
                         eprintln!(
                             "error: unable to read sha1 file of {name} ({})",
@@ -616,11 +620,20 @@ pub(super) fn materialize_paths<H: HashKind>(
         *stats.get_mut(slot).ok_or_else(invalid)? = tree.write_delayed(plan, slot, &stats, &data)?;
         Ok(())
     })?;
-    *session = resumed;
+    if let Some(session) = session {
+        *session = resumed;
+    }
     let failures = failed.saturating_add(omitted);
     if let Some(source) = summary {
         let n = plan.files.len().saturating_sub(failures);
         eprintln!("Updated {n} path{} from {source}", if n == 1 { "" } else { "s" });
     }
-    Ok((failures == 0).then_some(stats))
+    let status = if failed != 0 {
+        ExitStatus::Negative
+    } else if omitted != 0 {
+        ExitStatus::Code(omitted as u8)
+    } else {
+        ExitStatus::Success
+    };
+    Ok((stats, status))
 }

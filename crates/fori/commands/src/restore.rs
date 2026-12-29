@@ -1,4 +1,5 @@
 //! Project paths from the index or a tree onto the index, worktree, or both.
+mod conflict;
 pub(crate) mod patch;
 use crate::{
     Context, ExitStatus, checkout_index,
@@ -22,6 +23,8 @@ struct Options<'a> {
     stage: u8,
     overlay: bool,
     count: bool,
+    merge: bool,
+    style: Option<fori_diff::text::merge::Style>,
     paths: Vec<OsString>,
 }
 
@@ -81,7 +84,8 @@ pub(super) fn checkout_selected(
         recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
         ..Options::default()
     };
-    for arg in before {
+    let mut before = before.iter();
+    while let Some(arg) = before.next() {
         match arg.as_bytes() {
             b"--ours" | b"-2" => opts.stage = 2,
             b"--theirs" | b"-3" => opts.stage = 3,
@@ -89,6 +93,23 @@ pub(super) fn checkout_selected(
             // No progress meter; this does not suppress the final path count.
             b"--no-progress" => (),
             b"--no-overlay" => opts.overlay = false,
+            b"--merge" | b"-m" => opts.merge = true,
+            b"--no-merge" => {
+                opts.merge = false;
+                opts.style = None;
+            }
+            b"--no-conflict" => opts.style = None,
+            value if value == b"--conflict" || value.starts_with(b"--conflict=") => {
+                let Some(style) = value.strip_prefix(b"--conflict=").or_else(|| before.next().map(|s| s.as_bytes()))
+                else {
+                    return Ok(ExitStatus::Usage);
+                };
+                let Some(style) = conflict::style(style) else {
+                    eprintln!("error: unknown conflict style '{}'", String::from_utf8_lossy(style));
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.style = Some(style);
+            }
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
             name if !name.starts_with(b"-") && opts.source.is_none() => {
@@ -97,6 +118,13 @@ pub(super) fn checkout_selected(
             }
             _ => return Err(Error::unsupported("path checkout option")),
         }
+    }
+    opts.merge |= opts.style.is_some();
+    if opts.merge {
+        if opts.source.is_some() || opts.stage != 0 {
+            return Err(Error::invalid("--merge cannot be used with stage selection or a tree"));
+        }
+        opts.stage = 2;
     }
     dispatch(ctx, opts)
 }
@@ -312,6 +340,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
         .transpose()?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if opts.merge {
+        return conflict::recreate(ctx, &opts, snapshot, &objects, head);
+    }
     let base = &snapshot;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let source = if base.index.extension(b"sdir").is_some() {
@@ -508,7 +539,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         None
     };
-    let (lock, stats) = if let Some(tree) = tree {
+    let (lock, stats, status) = if let Some(tree) = tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
         if nested.is_some() {
             if prepared.has_filters() {
@@ -524,17 +555,24 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
-        let Some(stats) =
-            checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref(), &mut filters)?
-        else {
-            return Ok(ExitStatus::Failure);
-        };
+        let (stats, status) = checkout_index::materialize_paths(
+            ctx,
+            &objects,
+            prepared,
+            &tree,
+            &plan,
+            summary.as_deref(),
+            Some(&mut filters),
+        )?;
+        if status != ExitStatus::Success && (opts.staged || opts.stage != 0 || nested.is_some()) {
+            return Ok(status);
+        }
         if let Some(batch) = &mut nested {
             batch.apply(ctx, true)?;
         }
-        (lock, stats)
+        (lock, stats, status)
     } else {
-        (LockedIndex::reserve(ctx, base)?, Vec::new())
+        (LockedIndex::reserve(ctx, base)?, Vec::new(), ExitStatus::Success)
     };
     if opts.staged || root.is_none() {
         let mut updates = Updates::for_image(base);
@@ -551,6 +589,10 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     } else {
                         StatData::default()
                     };
+                    // Missing blobs and omitted filter responses leave their slots unwritten.
+                    if status != ExitStatus::Success && stat == StatData::default() {
+                        continue;
+                    }
                     // Checking out the same source entry onto a dirty file
                     // changes only its stat, not TREE or resolve-undo.
                     if opts.staged
@@ -578,5 +620,6 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         drop(lock);
     }
-    crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)
+    let hook = crate::switch::post_checkout(ctx, head, head.unwrap_or_else(Id::null), false)?;
+    Ok(if status == ExitStatus::Success { hook } else { status })
 }
