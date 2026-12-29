@@ -252,7 +252,9 @@ impl<H: HashKind> OpenPack<'_, H> {
         let Some(size) = size else {
             let mut spool = TempFile::new(&self.store.root.join("pack"), FileMode::Private)?;
             let n = io::copy(&mut input, &mut spool).map_err(failure)?;
-            return self.append_reader(kind, Some(n), Region { file: spool.file(), pos: 0, end: n });
+            let id = self.ingest(kind, Some(n), Region { file: spool.file(), pos: 0, end: n })?;
+            spool.discard()?;
+            return Ok(id);
         };
         if size > self.threshold {
             return self.stream(kind, size, input);
@@ -386,22 +388,35 @@ impl<H: HashKind> OpenPack<'_, H> {
         self.out.sink.flush().map_err(failure)?;
         let file = self.out.sink.file.get_ref().file();
         let mut data = Vec::new();
+        let mut loose = self.store.transaction();
+        let mut staged = 0;
         self.entries.visit(|id, pos| {
+            // A user-supplied unpack limit can exceed the in-memory catalog.
+            if staged == 1024 {
+                std::mem::replace(&mut loose, self.store.transaction()).commit()?;
+                staged = 0;
+            }
             let mut region = Region { file, pos, end: self.out.pos };
             let (entry, size) = pack::header::<H>(&mut region, pos)?;
-            let written = if let Entry::Whole(kind) = entry {
-                self.store.write_stream(kind, size, Decoder::new(BufReader::new(region)))?
+            if let Entry::Whole(kind) = entry {
+                let mut decoder = Decoder::new(BufReader::new(region));
+                loose.write_stream(kind, size, &mut decoder, Some(id))?;
+                // Reading exactly the advertised size need not consume the zlib trailer.
+                if decoder.read(&mut [0]).map_err(failure)? != 0 {
+                    return Err(invalid());
+                }
             } else {
                 region.pos = pos;
                 let kind = Self::decode(region, &id, &mut data)?;
-                self.store.write(kind, &data)?
-            };
-            if written != id {
-                return Err(invalid());
+                if loose.write(kind, &data)? != id {
+                    return Err(invalid());
+                }
             }
+            staged += 1;
             Ok(())
         })?;
         self.out.sink.file.into_inner().map_err(|e| failure(e.into_error()))?.discard()?;
+        loose.commit()?;
         Ok(None)
     }
 

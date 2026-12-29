@@ -339,6 +339,7 @@ impl<H: HashKind> Transaction<'_, H> {
             let barrier = TempFile::new(&self.store.root, FileMode::Private)?;
             fsync_with(barrier.file(), FsyncMethod::Fsync)
                 .map_err(|e| Error::io("flush object batch", barrier.path(), e))?;
+            barrier.discard()?;
         }
         let mut previous = None;
         let mut fanout = None;
@@ -556,11 +557,23 @@ impl<H: HashKind> ObjectStore<H> {
         }
         Ok(())
     }
-    pub fn write_stream(&self, kind: ObjectKind, size: u64, mut input: impl Read) -> Result<Id<H>> {
-        // Prune can remove both empty fanouts and tmp_* files directly under objects/.
+    pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
         let mut staging = self.transaction();
-        let mut temp = TempFile::new(staging.private_dir()?, FileMode::ReadOnly)?;
-        let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
+        let id = staging.write_stream(kind, size, input, None)?;
+        staging.commit()?;
+        Ok(id)
+    }
+}
+impl<H: HashKind> Transaction<'_, H> {
+    pub(crate) fn write_stream(
+        &mut self,
+        kind: ObjectKind,
+        size: u64,
+        mut input: impl Read,
+        expected: Option<Id<H>>,
+    ) -> Result<Id<H>> {
+        let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
+        let mut z = Deflate::new(self.store.options.compression.unwrap_or(1), true, 15);
         let mut out = io::BufWriter::new(&mut temp);
         header(&mut z, kind, size, &mut out)?;
         let mut hash = ObjectHasher::<H>::new(kind, size);
@@ -578,13 +591,19 @@ impl<H: HashKind> ObjectStore<H> {
         out.flush().map_err(|e| Error::io("write object", out.get_ref().path(), e))?;
         drop(out);
         let id = hash.finish()?;
-        if !self.freshen(&id)? {
-            let path = self.destination(&id)?;
-            self.finish(&temp, self.options.fsync_method)?;
-            self.publish_pending(&id, staging.stage(id, temp)?, &path, true)?;
+        if expected.is_some_and(|expected| expected != id) {
+            return Err(Error::corrupt("object ID mismatch"));
+        }
+        if self.pending.contains_key(&id) || self.existing(&id)? {
+            temp.discard()?;
+        } else {
+            self.store.finish_pending(&temp)?;
+            self.stage(id, temp)?;
         }
         Ok(id)
     }
+}
+impl<H: HashKind> ObjectStore<H> {
     fn encode(
         &self,
         kind: ObjectKind,

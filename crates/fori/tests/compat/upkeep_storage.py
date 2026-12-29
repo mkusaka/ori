@@ -1800,6 +1800,37 @@ def check_import_rollup(repo, tool):
     git('fsck', '--full')
 
 
+def check_import_loose(repo, tool):
+    # Mix delimited, empty, similar window candidates and streamed bodies.
+    shared = hashlib.shake_256(b'base').digest(512)
+    bodies = [b'first\n', b'', shared + b'a', shared + b'b', shared * 8, b'first\n']
+    ids = [repo.setup('hash-object', '--stdin', data=body).strip() for body in bodies]
+    stream = bytearray()
+    expected = bytearray()
+    for mark, (body, oid) in enumerate(zip(bodies, ids), 1):
+        stream.extend(f'blob\nmark :{mark}\n'.encode())
+        if body.endswith(b'\n'):
+            stream.extend(b'data <<END\n' + body + b'END\n')
+        else:
+            stream.extend(f'data {len(body)}\n'.encode() + body + b'\n')
+        stream.extend(f'cat-blob :{mark}\n'.encode())
+        expected.extend(oid + f' blob {len(body)}\n'.encode() + body + b'\n')
+    stream.extend(b'checkpoint\ncommit refs/heads/imported\ncommitter A <a@b> 1500000000 +0000\ndata 3\nmsg\n')
+    for mark in range(1, len(bodies) + 1):
+        stream.extend(f'M 100644 :{mark} file{mark}\n'.encode())
+    stream.extend(b'\ndone\n')
+    args = ['-c', 'fastimport.unpacklimit=20', '-c', 'core.bigFileThreshold=1k',
+            '-c', 'core.fsync=loose-object', '-c', 'core.fsyncMethod=batch', 'fast-import', '--quiet']
+    code, out, err = repo.call(tool, args, bytes(stream))
+    assert code == 0 and out == expected, (code, err)
+    for mark, body in enumerate(bodies, 1):
+        assert repo.setup('cat-file', 'blob', f'imported:file{mark}') == body
+    root = repo.root / '.git/objects'
+    assert not list(root.glob('tmp*')) and not list((root / 'pack').iterdir())
+    assert len(objects(repo)) == len(set(ids)) + 2
+    repo.setup('fsck', '--strict', '--full')
+
+
 def check_import_sources(repo, tool):
     seed(repo)
     git = repo.setup
@@ -3703,6 +3734,7 @@ def main():
                   'pack-worker',
                   'import-rollup',
                   'import-sources',
+                  'import-loose',
                   'gc-filter',
                   'kept-layer',
                   'cruft-layer',
@@ -3871,6 +3903,8 @@ def main():
                 check_pack_worker(repo, args.fori.resolve())
             elif case == 'small-repack':
                 check_small_repack(repo, args.fori.resolve())
+            elif case == 'import-loose':
+                check_import_loose(repo, args.fori.resolve())
             elif case == 'import-sources':
                 check_import_sources(repo, args.fori.resolve())
             elif case == 'import-rollup':
