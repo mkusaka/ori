@@ -33,11 +33,17 @@ jobs:
     runs-on: &linux ${{ vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 29
     outputs:
-      races: ${{ steps.plan.outputs.races }}
-      kills: ${{ steps.plan.outputs.kills }}
+      races_x64: ${{ steps.plan.outputs.races_x64 }}
+      races_arm: ${{ steps.plan.outputs.races_arm }}
+      races_macos: ${{ steps.plan.outputs.races_macos }}
+      kills_x64: ${{ steps.plan.outputs.kills_x64 }}
+      kills_arm: ${{ steps.plan.outputs.kills_arm }}
+      kills_macos: ${{ steps.plan.outputs.kills_macos }}
       sequence: ${{ steps.plan.outputs.sequence }}
       effects: ${{ steps.plan.outputs.effects }}
-      io: ${{ steps.plan.outputs.io }}
+      io_linux: ${{ steps.plan.outputs.io_linux }}
+      io_macos: ${{ steps.plan.outputs.io_macos }}
+      io_volume: ${{ steps.plan.outputs.io_volume }}
       series: ${{ steps.plan.outputs.series }}
       series_x64: ${{ steps.plan.outputs.series_x64 }}
       series_arm: ${{ steps.plan.outputs.series_arm }}
@@ -46,6 +52,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check shard coverage and runner selection before fan-out
+        run: python3 -B -m unittest discover -s "$SUITE" -p test_mixed_jobs.py -v
       - id: plan
         timeout-minutes: 5
         env:
@@ -70,32 +78,89 @@ jobs:
           name: effects-tools
           path: release.tar
           if-no-files-found: error
-  races:
+  writer-x64-tools:
     needs: plan
-    if: needs.plan.outputs.races != ''
-    name: concurrent ${{ matrix.os }} ${{ matrix.kind }} seeds 2002 2001
-    # A cold macOS build can take 26 minutes before the two ten-minute seeds.
+    if: needs.plan.outputs.races_x64 != '' || needs.plan.outputs.kills_x64 != ''
+    runs-on: &x64 ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
+    timeout-minutes: 45
+    env:
+      RACES: ${{ needs.plan.outputs.races_x64 }}
+    steps: &writer-build
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          dynamic: ${{ runner.os == 'Linux' && contains(env.RACES, 'sha256-reftable') }}
+      - name: Keep the interposable client separate from the regular release
+        shell: bash
+        run: |
+          work="$HOME/fori-work"
+          cp -L crates/fori/target/release/fori "$work/fori"
+          files=(fori upstream-install)
+          if [[ $RUNNER_OS == Linux && $RACES == *sha256-reftable* ]]; then
+            test ! "$FORI" -ef crates/fori/target/release/fori
+            mkdir -p "$work/stopped"
+            cp -L "$FORI" "$work/stopped/fori"
+            files+=(stopped/fori)
+          fi
+          tar -C "$work" -cf "$GITHUB_WORKSPACE/writers.tar" "${files[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: writer-tools-${{ runner.os }}-${{ runner.arch }}
+          path: writers.tar
+          if-no-files-found: error
+  writer-arm-tools:
+    needs: plan
+    if: needs.plan.outputs.races_arm != '' || needs.plan.outputs.kills_arm != ''
+    runs-on: &arm ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+    env:
+      RACES: ${{ needs.plan.outputs.races_arm }}
+    steps: *writer-build
+  writer-macos-tools:
+    needs: plan
+    if: needs.plan.outputs.races_macos != '' || needs.plan.outputs.kills_macos != ''
+    runs-on: &macos ${{ vars.FORI_MACOS || 'macos-26' }}
+    timeout-minutes: 45
+    steps: *writer-build
+  races:
+    needs: [plan, writer-x64-tools]
+    if: needs.plan.outputs.races_x64 != ''
+    name: &race-name concurrent ${{ matrix.os }} ${{ matrix.kind }} seeds 2002 2001
     timeout-minutes: 60
     strategy:
-      max-parallel: 6
+      # Only a full three-platform dispatch needs to reserve three of twelve slots for kills.
+      max-parallel: &race-slots ${{ inputs.part == 'all' && needs.plan.outputs.races_x64 != '' && needs.plan.outputs.races_arm != '' && needs.plan.outputs.races_macos != '' && 3 || 4 }}
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.races) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.races_x64) }}
     runs-on: &platform >-
       ${{ matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM ||
           matrix.os == 'ubuntu-24.04' && vars.FORI_LINUX_X64 ||
           matrix.os == 'macos-26' && vars.FORI_MACOS || matrix.os }}
-    steps:
+    steps: &race-steps
       - *checkout
-      - uses: ./crates/fori/ci
+      - &download-writers
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          dynamic: ${{ matrix.kind == 'sha256-reftable' && runner.os == 'Linux' }}
+          name: writer-tools-${{ runner.os }}-${{ runner.arch }}
+      - &restore-writers
+        name: Restore the release client and install runtime dependencies
+        shell: bash
+        run: |
+          work="$HOME/fori-work"
+          mkdir -p "$work"
+          tar -C "$work" -xf writers.tar
+          test -x "$work/fori"
+          test -x "$work/upstream-install/bin/git"
+          if [[ $RUNNER_OS == Linux ]]; then bash crates/fori/ci/static.sh "$work/fori"; fi
+          bash crates/fori/ci/upstream.sh
+          echo "FORI=$work/fori" >> "$GITHUB_ENV"
       - if: matrix.kind == 'sha256-reftable'
         shell: bash
         run: |
           mkdir -p 2002
-          python3 "$SUITE/concurrent_mixed.py" --stopped-stash --kind sha256-reftable --upstream "$FORI_GIT" --fori "$FORI" --log 2002/stopped.jsonl
-          # Only the interposed schedule needs the dynamic Linux build.
-          echo "FORI=$GITHUB_WORKSPACE/crates/fori/target/release/fori" >> "$GITHUB_ENV"
+          stopped="$FORI"
+          if [[ $RUNNER_OS == Linux ]]; then stopped="$HOME/fori-work/stopped/fori"; fi
+          python3 "$SUITE/concurrent_mixed.py" --stopped-stash --kind sha256-reftable --upstream "$FORI_GIT" --fori "$stopped" --log 2002/stopped.jsonl
       - &trace
         if: runner.os == 'Linux'
         run: command -v strace || sudo apt-get install -y strace
@@ -119,6 +184,28 @@ jobs:
         with:
           name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2001
           path: 2001/
+  races-arm:
+    needs: [plan, writer-arm-tools]
+    if: needs.plan.outputs.races_arm != ''
+    name: *race-name
+    timeout-minutes: 60
+    strategy:
+      max-parallel: *race-slots
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.races_arm) }}
+    runs-on: *platform
+    steps: *race-steps
+  races-macos:
+    needs: [plan, writer-macos-tools]
+    if: needs.plan.outputs.races_macos != ''
+    name: *race-name
+    timeout-minutes: 60
+    strategy:
+      max-parallel: *race-slots
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.races_macos) }}
+    runs-on: *platform
+    steps: *race-steps
   sequence-tools:
     needs: plan
     if: needs.plan.outputs.sequence != ''
@@ -168,18 +255,19 @@ jobs:
           name: sequence-${{ matrix.kind }}-${{ matrix.case }}-${{ matrix.producer }}
           path: sequence.jsonl
   kills:
-    needs: plan
-    if: needs.plan.outputs.kills != ''
-    name: interrupted ${{ matrix.os }} ${{ matrix.kind }} seed 3001
+    needs: [plan, writer-x64-tools]
+    if: needs.plan.outputs.kills_x64 != ''
+    name: &kill-name interrupted ${{ matrix.os }} ${{ matrix.kind }} seed 3001
     timeout-minutes: 29
     strategy:
-      max-parallel: 6
+      max-parallel: &kill-slots ${{ inputs.part == 'kills' && 2 || 1 }}
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.kills) }}
+      matrix: ${{ fromJSON(needs.plan.outputs.kills_x64) }}
     runs-on: *platform
-    steps:
+    steps: &kill-steps
       - *checkout
-      - uses: ./crates/fori/ci
+      - *download-writers
+      - *restore-writers
       - *trace
       - shell: bash
         run: |
@@ -191,6 +279,28 @@ jobs:
         with:
           name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
           path: run.log
+  kills-arm:
+    needs: [plan, writer-arm-tools]
+    if: needs.plan.outputs.kills_arm != ''
+    name: *kill-name
+    timeout-minutes: 29
+    strategy:
+      max-parallel: *kill-slots
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.kills_arm) }}
+    runs-on: *platform
+    steps: *kill-steps
+  kills-macos:
+    needs: [plan, writer-macos-tools]
+    if: needs.plan.outputs.kills_macos != ''
+    name: *kill-name
+    timeout-minutes: 29
+    strategy:
+      max-parallel: *kill-slots
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.kills_macos) }}
+    runs-on: *platform
+    steps: *kill-steps
   effects:
     needs: plan
     if: needs.plan.outputs.effects != ''
@@ -228,23 +338,19 @@ jobs:
         with:
           name: writer-sites-${{ matrix.shard }}
           path: run.log
-  io:
+  io-linux-tools:
     needs: plan
-    if: needs.plan.outputs.io != ''
-    name: writer errors ${{ matrix.os }} ${{ matrix.shard }}
-    # Every write gets a persistent failure and a clean-run state comparison.
-    timeout-minutes: 90
-    strategy:
-      max-parallel: 4
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.io) }}
-    runs-on: *platform
-    steps:
+    if: &has-linux-io needs.plan.outputs.io_linux != ''
+    runs-on: *linux
+    timeout-minutes: 45
+    steps: &io-tools
       - *checkout
-      - uses: ./crates/fori/ci
+      - &io-setup
+        uses: ./crates/fori/ci
         with:
           mode: tests
-      - shell: bash
+      - &io-build
+        shell: bash
         working-directory: crates/fori
         run: |
           # Direct Linux syscalls and static binaries bypass LD_PRELOAD.
@@ -252,7 +358,61 @@ jobs:
           cargo build --locked --release -p fori -p fori-net --bins --features fori-net/plain-http
           host=$(rustc -vV | awk '/^host:/ {print $2}')
           echo "FORI=$PWD/target/$host/release/fori" >> "$GITHUB_ENV"
-      - if: matrix.shard == 'volume'
+      - name: Check both loaders before publishing the I/O clients
+        run: |
+          PYTHONPATH="$SUITE" python3 -B - <<'PY'
+          from pathlib import Path
+          from tempfile import TemporaryDirectory
+          import overlap
+
+          with TemporaryDirectory() as tmp:
+              base = Path(tmp)
+              trace = overlap.build_trace(base, io_errors=True)
+              for exe in (overlap.GIT, overlap.FORI):
+                  overlap.require_dynamic(exe, trace, base)
+              print(f'{next(iter(trace))} interposition passed for both clients')
+          PY
+      - name: Pack the interposable client and its HTTP sibling
+        run: |
+          tar -cf io.tar -C "${FORI%/*}" fori fori-http -C "$HOME/fori-work" upstream-install
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: io-tools-${{ runner.os }}-${{ runner.arch }}
+          path: io.tar
+          if-no-files-found: error
+  io-macos-tools:
+    needs: plan
+    if: &has-macos-io needs.plan.outputs.io_macos != ''
+    runs-on: *macos
+    timeout-minutes: 45
+    steps: *io-tools
+  io:
+    needs: [plan, io-linux-tools]
+    if: *has-linux-io
+    name: &io-name writer errors ${{ matrix.os }} ${{ matrix.shard }}
+    # Every write gets a persistent failure and a clean-run state comparison.
+    timeout-minutes: 90
+    strategy:
+      max-parallel: 1
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.io_linux) }}
+    runs-on: *platform
+    steps: &io-shard
+      - *checkout
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: io-tools-${{ runner.os }}-${{ runner.arch }}
+      - name: Restore interposable clients and install runtime dependencies
+        run: |
+          mkdir -p "$HOME/fori-work"
+          tar -C "$HOME/fori-work" -xf io.tar
+          for exe in fori fori-http upstream-install/bin/git; do
+            test -x "$HOME/fori-work/$exe"
+          done
+          bash crates/fori/ci/upstream.sh
+          echo "FORI=$HOME/fori-work/fori" >> "$GITHUB_ENV"
+      - &volume
+        if: matrix.shard == 'volume'
         shell: bash
         run: |
           command -v strace || sudo apt-get install -y strace
@@ -281,15 +441,43 @@ jobs:
               --io-errors --effects "${names[@]}" </dev/null 2>&1 | tee "$kind.log" || result=1
           done <<< "$WRITERS"
           exit "$result"
-      - if: ${{ !cancelled() }}
+      - &io-results
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: writer-errors-${{ matrix.os }}-${{ matrix.shard }}
           path: '*.log'
+  io-macos:
+    needs: [plan, io-macos-tools]
+    if: *has-macos-io
+    name: *io-name
+    timeout-minutes: 90
+    strategy:
+      # Reserve one slot for Linux and another for a standalone x64 volume if needed.
+      max-parallel: ${{ vars.FORI_LINUX_X64 && 3 || 2 }}
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.io_macos) }}
+    runs-on: *platform
+    steps: *io-shard
+  io-volume:
+    needs: plan
+    if: needs.plan.outputs.io_volume != ''
+    name: *io-name
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.io_volume) }}
+    runs-on: *platform
+    steps:
+      - *checkout
+      - *io-setup
+      - *io-build
+      - *volume
+      - *io-results
   series-x64-tools:
     needs: plan
     if: &has-x64-series needs.plan.outputs.series_x64 != ''
-    runs-on: ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
+    runs-on: *x64
     timeout-minutes: 29
     steps: &series-build
       - *checkout
@@ -306,7 +494,7 @@ jobs:
   series-arm-tools:
     needs: plan
     if: &has-arm-series needs.plan.outputs.series_arm != ''
-    runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
+    runs-on: *arm
     timeout-minutes: 29
     steps: *series-build
   sequences:

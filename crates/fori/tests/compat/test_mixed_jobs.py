@@ -1,7 +1,26 @@
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
-from mixed_jobs import plan
+from mixed_jobs import KINDS, native_shards, plan
+
+
+def workflow_outputs(event, part, ref, x64, *, kinds='', systems=''):
+    with tempfile.TemporaryDirectory() as tmp:
+        output = Path(tmp) / 'outputs'
+        env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref,
+                   FORI_LINUX_X64='configured' if x64 else '', PART=part, KINDS=kinds, SYSTEMS=systems, SEEDS='170')
+        subprocess.run([sys.executable, '-B', Path(__file__).with_name('mixed_jobs.py')],
+                       env=env, check=True, stdout=subprocess.DEVNULL)
+        matrices = {}
+        for line in output.read_text().splitlines():
+            name, matrix = line.split('=', 1)
+            matrices[name] = json.loads(matrix)
+        return matrices
 
 
 class MixedJobs(unittest.TestCase):
@@ -11,6 +30,34 @@ class MixedJobs(unittest.TestCase):
             with self.subTest(workflow=name):
                 selector = (workflows / name).read_text().split('runs-on: &platform', 1)[1].split('steps:', 1)[0]
                 self.assertIn("matrix.os == 'ubuntu-24.04-arm' && vars.FORI_LINUX_ARM", ' '.join(selector.split()))
+
+    def test_writer_outputs_share_only_matching_platforms(self):
+        systems = {'x64': 'ubuntu-24.04', 'arm': 'ubuntu-24.04-arm', 'macos': 'macos-26'}
+        for x64 in (False, True):
+            with self.subTest(x64=x64):
+                outputs = workflow_outputs('push', '', 'fori-ci/mixed-21', x64)
+                for platform, system in systems.items():
+                    kinds = ('sha256-reftable',) if x64 and platform == 'arm' else KINDS
+                    expected = [dict(os=system, kind=kind) for kind in kinds]
+                    for part in ('races', 'kills'):
+                        key = f'{part}_{platform}'
+                        if platform == 'x64' and not x64:
+                            self.assertNotIn(key, outputs)
+                        else:
+                            self.assertEqual(outputs.pop(key)['include'], expected)
+                self.assertFalse(outputs)
+
+    def test_manual_writer_filters_do_not_add_another_platform_or_suite(self):
+        for part in ('races', 'kills', 'all'):
+            with self.subTest(part=part):
+                outputs = workflow_outputs('workflow_dispatch', part, 'main', True,
+                                           kinds='sha1-files', systems='ubuntu-24.04-arm')
+                if part == 'all':
+                    series = outputs.pop('series')['include']
+                    self.assertEqual([row['seed'] for row in series], [0, 60, 120])
+                parts = ('races', 'kills') if part == 'all' else (part,)
+                row = dict(os='ubuntu-24.04-arm', kind='sha1-files')
+                self.assertEqual(outputs, {f'{name}_arm': {'include': [row]} for name in parts})
 
     def test_sequence_verifies_download_before_running_trials(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
@@ -34,8 +81,8 @@ class MixedJobs(unittest.TestCase):
         from writers import WRITERS
 
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
-        producer = workflow.split('\n  races:', 1)[0]
-        consumers = workflow.split('\n  effects:', 1)[1].split('\n  io:', 1)[0]
+        producer = workflow.split('\n  writer-x64-tools:', 1)[0]
+        consumers = workflow.split('\n  effects:', 1)[1].split('\n  io-linux-tools:', 1)[0]
         self.assertIn('name: effects-tools', producer)
         self.assertIn('name: effects-tools', consumers)
         self.assertNotIn('uses: ./crates/fori/ci', consumers)
@@ -48,26 +95,50 @@ class MixedJobs(unittest.TestCase):
         self.assertCountEqual([name for row in rows for name in row['writers'].split()], WRITERS)
         self.assertNotIn('effects', plan('push', '', '', '', 170, 'fori-ci/mixed-1'))
 
-    def test_series_outputs_partition_pushes_but_not_manual_runs(self):
-        import json
-        import os
-        import subprocess
-        import sys
-        import tempfile
+    def test_io_native_builds_keep_the_volume_on_x64(self):
+        for x64 in (False, True):
+            with self.subTest(x64=x64):
+                ref = 'fori-ci/mixed-io-7'
+                pushed = plan('push', '', '', '', 170, ref, x64=x64)
+                groups = workflow_outputs('push', '', ref, x64)
+                expected = {'io_linux', 'io_macos'} if x64 else {'io_linux', 'io_macos', 'io_volume'}
+                self.assertEqual(set(groups), expected)
+                all_rows = [row for matrix in groups.values() for row in matrix['include']]
+                self.assertCountEqual(all_rows, pushed['io']['include'])
+                self.assertEqual({row['os'] for row in groups['io_linux']['include']},
+                                 {'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'})
+                self.assertEqual({row['os'] for row in groups['io_macos']['include']}, {'macos-26'})
+                volume = [row for row in all_rows if row['shard'] == 'volume']
+                self.assertEqual(volume, [dict(os='ubuntu-24.04', shard='volume', writers='')])
+                if not x64:
+                    self.assertEqual(groups['io_volume']['include'], volume)
 
+    def test_io_writer_and_durability_coverage_after_rebalancing(self):
+        from writers import IO_WRITERS
+
+        pushed = plan('push', '', '', '', 170, 'fori-ci/mixed-io-7', x64=True)
+        for group, count in [('io_linux', 6), ('io_macos', 24)]:
+            rows = [row for row in native_shards(pushed)[group]['include'] if row['shard'] != 'volume']
+            self.assertEqual([row['shard'] for row in rows], list(range(count)))
+            # Shards 0 through 5 also run one durability policy partition each.
+            self.assertEqual([row['shard'] for row in rows if row['shard'] < 6], list(range(6)))
+            trials = []
+            for row in rows:
+                self.assertTrue(row['writers'])
+                for line in row['writers'].splitlines():
+                    kind, *writers = line.split()
+                    self.assertTrue(writers)
+                    trials.extend((kind, name) for name in writers)
+            self.assertCountEqual(trials, [(kind, name) for kind in KINDS for name in IO_WRITERS])
+
+    def test_series_outputs_partition_pushes_but_not_manual_runs(self):
         ref = 'fori-ci/mixed-series-4'
         for event, x64 in [('push', True), ('push', False), ('workflow_dispatch', True)]:
-            with self.subTest(event=event, x64=x64), tempfile.TemporaryDirectory() as tmp:
-                output = Path(tmp) / 'outputs'
-                env = dict(os.environ, GITHUB_OUTPUT=str(output), GITHUB_EVENT_NAME=event, GITHUB_REF_NAME=ref,
-                           FORI_LINUX_X64='configured' if x64 else '', PART='series', KINDS='', SYSTEMS='', SEEDS='170')
-                subprocess.run([sys.executable, '-B', Path(__file__).with_name('mixed_jobs.py')],
-                               env=env, check=True, stdout=subprocess.DEVNULL)
+            with self.subTest(event=event, x64=x64):
                 expected = plan(event, 'series', '', '', 170, ref, x64=x64)['series']['include']
                 rows = []
-                for line in output.read_text().splitlines():
-                    name, matrix = line.split('=', 1)
-                    for row in json.loads(matrix)['include']:
+                for name, matrix in workflow_outputs(event, 'series', ref, x64).items():
+                    for row in matrix['include']:
                         group = 'series_arm' if row['os'] == 'ubuntu-24.04-arm' else 'series_x64'
                         self.assertEqual(name, group if event == 'push' else 'series')
                         rows.append(row)
