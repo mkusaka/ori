@@ -68,25 +68,28 @@ pub(super) fn split(value: &[u8]) -> Result<Vec<OsString>> {
     Ok(args)
 }
 
-fn inherit_config(cmd: &mut Command, overrides: &[OsString]) -> Result<()> {
-    if overrides.is_empty() {
-        return Ok(());
+fn inherit_config(cmd: &mut Command, overrides: &[OsString]) {
+    // Command parameters follow both the numbered environment entries and
+    // inherited parameters. Moving them to GIT_CONFIG_COUNT reverses precedence.
+    if let Some(parameters) = fori_repo::child_parameters(overrides) {
+        cmd.env("GIT_CONFIG_PARAMETERS", parameters);
     }
-    let mut n = std::env::var("GIT_CONFIG_COUNT")
-        .unwrap_or_else(|_| "0".into())
-        .parse::<usize>()
-        .map_err(|_| Error::invalid("invalid GIT_CONFIG_COUNT"))?;
-    for arg in overrides {
-        let separator = if arg.as_bytes().contains(&0) { 0 } else { b'=' };
-        let mut split = arg.as_bytes().splitn(2, |&b| b == separator);
-        let key = split.next().unwrap_or_default();
-        let value = split.next().unwrap_or(b"true");
-        cmd.env(format!("GIT_CONFIG_KEY_{n}"), OsStr::from_bytes(key));
-        cmd.env(format!("GIT_CONFIG_VALUE_{n}"), OsStr::from_bytes(value));
-        n = n.checked_add(1).ok_or_else(|| Error::invalid("too many config parameters"))?;
-    }
-    cmd.env("GIT_CONFIG_COUNT", n.to_string());
-    Ok(())
+}
+
+/// Resolver traces precede child execution. Keep writers and commands
+/// that can still refuse unsupported options in the original process.
+pub(super) fn query(name: &[u8], args: &[OsString]) -> bool {
+    name == b"version" || matches!((name, args), (b"check-ref-format", [arg]) if !arg.as_bytes().starts_with(b"-"))
+}
+
+pub(super) fn run_query(name: &[u8], args: &[OsString], cwd: &Path, overrides: &[OsString]) -> Result<ExitStatus> {
+    let exe = std::env::current_exe().map_err(|e| Error::io("resolve executable", "fori", e))?;
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(cwd).arg(OsStr::from_bytes(name)).args(args);
+    inherit_config(&mut cmd, overrides);
+    crate::trace::alias_query();
+    let status = child::status(&mut cmd, "git_alias").map_err(|e| Error::io("run", cmd.get_program(), e))?;
+    Ok(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))
 }
 
 // The human GIT_TRACE stream quotes empty arguments and shell punctuation.
@@ -171,11 +174,13 @@ pub(super) fn resolve(
         return Err(Error::refused(key.escape_ascii()));
     }
     if !key.contains(&b'/') && !key.is_empty() {
+        // A dashed helper can run before repository discovery validates command config.
+        fori_repo::command_config(options.overrides)?;
         let mut dashed = OsString::from("git-");
         dashed.push(name);
         let mut cmd = Command::new(dashed);
         helper_path(&mut cmd, exec);
-        inherit_config(&mut cmd, options.overrides)?;
+        inherit_config(&mut cmd, options.overrides);
         if let Some(dir) = options.git_dir {
             cmd.env("GIT_DIR", dir);
         }
@@ -191,7 +196,16 @@ pub(super) fn resolve(
     if let Some(alias) = resolve_config(name, args, cwd, options, seen, exec, true)? {
         return Ok(alias);
     }
-    let _ = writeln!(io::stderr(), "git: '{}' is not a git command. See 'git --help'.", name.to_string_lossy());
+    if let Some(first) = seen.first() {
+        let _ = writeln!(
+            io::stderr(),
+            "expansion of alias '{}' failed; '{}' is not a git command",
+            first.to_string_lossy(),
+            name.to_string_lossy()
+        );
+    } else {
+        let _ = writeln!(io::stderr(), "git: '{}' is not a git command. See 'git --help'.", name.to_string_lossy());
+    }
     Ok(Resolution::Done(ExitStatus::Code(1)))
 }
 
@@ -256,22 +270,29 @@ fn resolve_config(
             }
         }
         if repo.is_none() {
-            inherit_config(&mut cmd, options.overrides)?;
+            inherit_config(&mut cmd, options.overrides);
         }
         helper_path(&mut cmd, exec);
         crate::trace::alias(name, cmd.get_args().skip(2), true);
         return run(&mut cmd, "shell_alias")?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
-    let mut expanded = split(value)?;
+    let mut expanded =
+        split(value).map_err(|err| Error::invalid(format!("bad alias.{} string: {err}", name.to_string_lossy())))?;
     let mut words = expanded.iter();
     loop {
         match words.next().map(|arg| arg.as_bytes()) {
-            Some(b"-p" | b"-P" | b"--paginate" | b"--no-pager") => (),
-            Some(b"-c") => {
+            Some(b"-p" | b"--paginate") => (),
+            Some(b"-c" | b"--config-env") => {
                 words.next();
             }
-            None | Some(b"") => return Err(Error::invalid("empty alias")),
-            Some(word) if word.starts_with(b"-") => return Err(Error::invalid("alias changes environment variables")),
+            Some(word) if word.starts_with(b"--config-env=") => (),
+            None | Some(b"") => return Err(Error::invalid(format!("empty alias for {}", name.to_string_lossy()))),
+            Some(word) if word.starts_with(b"-") => {
+                return Err(Error::invalid(format!(
+                    "alias '{}' changes environment variables.\nYou can use '!git' in the alias to do this",
+                    name.to_string_lossy()
+                )));
+            }
             Some(word) => {
                 if word == key {
                     return Err(Error::invalid(format!("recursive alias: {}", name.to_string_lossy())));
@@ -295,13 +316,21 @@ fn resolve_config(
             }
         }
     }
-    expanded.extend_from_slice(args);
     crate::trace::alias(name, expanded.iter().map(OsString::as_os_str), false);
+    expanded.extend_from_slice(args);
     Ok(Some(Resolution::Expand(expanded)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_simple_queries_reenter_the_cli() {
+        assert!(super::query(b"version", &[]));
+        assert!(super::query(b"check-ref-format", &["refs/heads/main".into()]));
+        assert!(!super::query(b"show-ref", &["--unknown".into()]));
+        assert!(!super::query(b"add", &[".".into()]));
+    }
+
     #[test]
     fn quoted_alias() -> fori_core::Result<()> {
         assert_eq!(super::split(br#"cmd 'one two' a\ b """#)?, ["cmd", "one two", "a b", ""]);

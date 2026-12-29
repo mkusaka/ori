@@ -113,7 +113,12 @@ fn command_args<'a>(
     fori_repo::precompose_args(config, words)
 }
 
+#[cfg(test)]
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
+    dispatch_with(args, out, false)
+}
+
+pub(super) fn dispatch_with(args: &[OsString], out: &mut dyn Write, cli: bool) -> Result<ExitStatus> {
     if let Some(value) = env::var_os("GIT_TRACE_FSMONITOR")
         && !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
     {
@@ -350,6 +355,21 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    if cli
+        && !seen.is_empty()
+        && !bare
+        && git_dir.is_none()
+        && worktree.is_none()
+        && exec_path.is_none()
+        && pagination.is_none()
+        && shallow_file.is_none()
+        && attr_source.is_none()
+        && !no_replace_objects
+        && matches!(optional_locks, Ok(true))
+        && crate::alias::query(name, args.as_slice())
+    {
+        return crate::alias::run_query(name, args.as_slice(), &cwd, &overrides);
+    }
     let bare_transfer = bare
         && matches!(name, b"fetch" | b"update-server-info")
         && git_dir.is_none()

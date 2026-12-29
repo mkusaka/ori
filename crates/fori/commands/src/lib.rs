@@ -486,9 +486,18 @@ fn lock_holder(path: &std::path::Path) -> Option<String> {
 }
 
 pub fn run(args: &[OsString]) -> ExitStatus {
+    execute(args, false)
+}
+
+/// Only the standalone driver accepts its own command line on re-exec.
+pub fn run_cli(args: &[OsString]) -> ExitStatus {
+    execute(args, true)
+}
+
+fn execute(args: &[OsString], cli: bool) -> ExitStatus {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
-    let result = options::dispatch(args, &mut out);
+    let result = options::dispatch_with(args, &mut out, cli);
     let flushed = out.flush().map_err(output_error);
     let refused = matches!(&result, Err(e) if matches!(e.reason(), Reason::Unsupported(_)));
     let status = match flushed.and(result) {

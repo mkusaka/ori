@@ -422,6 +422,122 @@ def bloom(r):
         del r.env['GIT_TRACE2_PERF']
 
 
+def alias_process(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.env['GIT_CONFIG_GLOBAL'] = str(r.base/'global')
+    for key, value in [('sample.prop', 'red'), ('alias.describeclient', 'version'),
+                       ('alias.nestedclient', 'describeclient'), ('alias.validname', 'check-ref-format')]:
+        r.setup('config', '--global', key, value)
+    r.env.update(GIT_TRACE2_CONFIG_PARAMS='sample.*', GIT_TRACE2_ENV_VARS='SAMPLE_COLOR', SAMPLE_COLOR='blue')
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve()/'events'
+        perf = trace.with_name('perf')
+        for name, depth, command, argument, code in [
+                ('describeclient', 1, 'version', 'extra', 0),
+                ('nestedclient', 2, 'version', 'extra', 0),
+                ('validname', 1, 'check-ref-format', 'refs/heads/bad..ref', 1)]:
+            r.env.update(GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_PERF=str(perf))
+            try:
+                yield step(name, argument)
+            finally:
+                del r.env['GIT_TRACE2_EVENT'], r.env['GIT_TRACE2_PERF']
+            events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+            trace.unlink()
+            aliases = [e['argv'] for e in events if e['event'] == 'alias']
+            assert aliases == [['describeclient']] * (depth - 1) + [[command]], aliases
+            [start] = [e for e in events if e.get('child_class') == 'git_alias']
+            assert start['argv'][1:] == [command, argument] and not start['use_shell']
+            parent = start['sid']
+            [child] = [e for e in events if e['event'] == 'start' and e['sid'].startswith(parent + '/')]
+            [end] = [e for e in events if e['event'] == 'child_exit' and e['sid'] == parent
+                     and e['child_id'] == start['child_id']]
+            assert events.index(start) < events.index(child) < events.index(end)
+            assert end['pid'] > 0 and end['code'] == code
+            if Path('/proc/self/stat').is_file():
+                ancestry = [e for e in events if e['event'] == 'cmd_ancestry']
+                assert [e['sid'] for e in ancestry] == [parent, child['sid']], ancestry
+                assert ancestry[1]['ancestry'][1] == ancestry[0]['ancestry'][0]
+            hierarchy = '_run_dashed_/' * depth + '_run_git_alias_'
+            for sid, expected in [(parent, hierarchy), (child['sid'], hierarchy + '/' + command)]:
+                group = [e for e in events if e['sid'] == sid]
+                assert [e['hierarchy'] for e in group if e['event'] == 'cmd_name'][-1] == expected
+                params = [(e['param'], e['value']) for e in group if e['event'] == 'def_param']
+                assert sorted(params) == [('SAMPLE_COLOR', 'blue'), ('sample.prop', 'red')], params
+            text = perf.read_text()
+            assert hierarchy + '/' + command in text and text.count('sample.prop:red') == 2
+            perf.unlink()
+
+
+def alias_destinations(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp).resolve()
+        r.env['GIT_TRACE2_EVENT'] = str(directory)
+        try:
+            yield step('-c', 'alias.clientinfo=version', 'clientinfo')
+        finally:
+            del r.env['GIT_TRACE2_EVENT']
+        files = list(directory.iterdir())
+        assert len(files) == 2
+        for path in files:
+            records = [json.loads(line) for line in path.read_bytes().splitlines()]
+            assert len({e['sid'] for e in records}) == 1
+            assert records[0]['event'] == 'version' and records[-1]['event'] == 'atexit'
+        log = directory/'normal'
+        r.env.update(GIT_TRACE2=str(log), GIT_TRACE2_BRIEF='1')
+        try:
+            yield step('-c', 'alias.marker=!echo child-marker >>"$GIT_TRACE2"', 'marker')
+        finally:
+            del r.env['GIT_TRACE2'], r.env['GIT_TRACE2_BRIEF']
+        lines = log.read_text().splitlines()
+        [start] = [i for i, line in enumerate(lines) if line.startswith('child_start') and 'child-marker' in line]
+        assert start < lines.index('child-marker') < max(i for i, line in enumerate(lines) if line.startswith('child_exit'))
+
+
+def alias_parameters(r):
+    seed(r)
+    r.setup('config', 'alias.readsetting', 'config --get')
+    r.setup('config', 'alias.printparams', '!printf "%s\\n" "$GIT_CONFIG_PARAMETERS"')
+    r.env.update(GIT_CONFIG_PARAMETERS="'sample.key'='inherited'", SAMPLE_VALUE="quoted'!a=b")
+    yield step('-c', 'sample.key=override', 'readsetting', 'sample.key')
+    for separator in ('=', ' '):
+        alias = 'alias.fromenv=--config-env' + separator + 'sample.key=SAMPLE_VALUE readsetting'
+        yield step('-c', alias, 'fromenv', 'sample.key')
+    yield step('--config-env=remote.A=B.url=SAMPLE_VALUE', 'readsetting', 'remote.A=B.url')
+    yield step('-c', 'sample.bare', '-c', 'sample.empty=', '--config-env=remote.A=B.url=SAMPLE_VALUE', 'printparams')
+    r.write('../bin/git-printsettings', b'#!/bin/sh\nprintf "%s\\n" "$GIT_CONFIG_PARAMETERS"\n').chmod(0o755)
+    r.env['PATH'] = str(r.base/'bin') + ':' + r.env['PATH']
+    yield step('-c', 'sample.key=override', '-c', 'sample.bare', 'printsettings')
+    r.write('../bin/git-markstarted', b'#!/bin/sh\ntouch started\n').chmod(0o755)
+    r.env['GIT_CONFIG_COUNT'] = 'bogus'
+    try:
+        yield step('-c', 'sample.key=override', 'markstarted')
+    finally:
+        del r.env['GIT_CONFIG_COUNT']
+    assert not (r.root/'started').exists()
+    (r.root/'sub').mkdir()
+    yield step('-C', 'sub', '-c', 'alias.location=rev-parse --show-prefix', 'location')
+
+
+def alias_rejection(r):
+    seed(r)
+    index = r.root/'.git/index'
+    before = index.read_bytes()
+    r.write('a', b'not staged\n')
+    for option in ('-P', '--no-pager', '--no-optional-locks', '--literal-pathspecs'):
+        yield step('-c', 'alias.stagealias=' + option + ' add a', 'stagealias')
+        assert index.read_bytes() == before
+    yield step('-c', 'alias.outeralias=inneralias', '-c', 'alias.inneralias=missingalias', 'outeralias')
+    for value in ("add 'a", 'add a\\', '-c sample.prop=x', 'badalias', '--config-env=sample.key=MISSING add a'):
+        yield step('-c', 'alias.badalias=' + value, 'badalias')
+        assert index.read_bytes() == before
+
+
 def ignored_link(r):
     import os
     seed(r)
@@ -536,6 +652,10 @@ def services(r):
 
 
 cases = {
+    'trace.alias-process': alias_process,
+    'trace.alias-destinations': alias_destinations,
+    'trace.alias-parameters': alias_parameters,
+    'trace.alias-rejection': alias_rejection,
     'trace.ignored-link': ignored_link,
     'trace.pack': pack,
     'trace.clone-filter': clone_filter,
