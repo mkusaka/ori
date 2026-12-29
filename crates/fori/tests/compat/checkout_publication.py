@@ -96,7 +96,7 @@ def exercise(base, trace, table):
 
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
-        root = Path(tmp)
+        root = Path(tmp).resolve()
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
