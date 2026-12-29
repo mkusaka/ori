@@ -387,8 +387,9 @@ copy ending at the source boundary, and rejection before an oversized append.
 
 The proof covers one decoded instruction, not the complete interpreter. It
 assumes the caller supplies the correct input, base, decoded offset and count,
-current output length and target. Header and field parsing, dispatch, buffer
-allocation, append, final length validation and object identity are not proved.
+current output length and target. F15 below connects the offset and count to
+the encoded operands. Header parsing, dispatch, buffer allocation, append,
+final length validation and object identity are not proved.
 
 ### F10 — shared pack and multi-pack index lower bound
 
@@ -531,6 +532,31 @@ exactly the right edits, or that rendering selects the right bytes. Controls alt
 boundary inclusion, growth, cursor and tail arithmetic, and refinement offsets.
 The `touching_edits_bridge_a_conflict_after_an_insertion` test checks the full diff3
 output, including the following independent edit, against a Git 2.98.0 example.
+
+### F15 — sparse delta copy operands
+
+`compat/verify/fori_operand.rs` imports the production `operand.rs` and `segment.rs`
+from `crates/fori/odb/src/delta/`. `delta::apply` calls `operand::decode` with the
+masks from F09, advances to the returned suffix and passes the two values to `copy`.
+
+* `selected` consumes one byte for a set flag and fails if that byte is missing.
+  A clear flag contributes zero without reading or advancing, even at end of input.
+* `field` assigns the supplied bytes to their selected little-endian positions.
+  The specification indexes the original input by the number of lower flags set,
+  independently of the successive slice splits in the implementation.
+* `decode` reads the offset before the count. It succeeds exactly when both fields
+  fit and leaves the entire remaining input unchanged. For every copy opcode the
+  harness proves a total width of at most seven bytes, a 32-bit offset and a 24-bit
+  count. For example, `0xa5` reads offset bytes 0 and 2, then count byte 1.
+* Composing decoding with F09 proves that a decoded copy selects precisely the
+  indicated source range if it fits, interpreting a zero count as 65,536. This
+  includes the case where neither field consumes any bytes.
+
+The caller must already have read a copy opcode and supplied the following bytes
+and correct base. This is not a proof of the interpreter loop or output writes.
+Controls alter flag handling, truncation, byte weights, field order and remainders.
+The Rust regression checks all 128 copy opcodes, every shorter operand prefix and
+the next literal instruction against independently assembled little-endian words.
 
 ## Properties
 

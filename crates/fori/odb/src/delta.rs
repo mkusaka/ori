@@ -1,3 +1,4 @@
+mod operand;
 mod segment;
 use fori_core::{Error, Result};
 
@@ -30,17 +31,6 @@ pub(super) fn sizes(input: &mut &[u8]) -> Result<(u64, u64)> {
     Ok((size(input)?, size(input)?))
 }
 
-// A copy opcode selects which little-endian bytes of the offset and count follow.
-fn field(input: &mut &[u8], mask: u8) -> Result<usize> {
-    let mut value = 0;
-    for i in 0..4 {
-        if mask & (1 << i) != 0 {
-            value |= usize::from(byte(input)?) << (8 * i);
-        }
-    }
-    Ok(value)
-}
-
 pub(super) fn apply(base: &[u8], mut input: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let (source, target) = sizes(&mut input)?;
     if source != base.len() as u64 {
@@ -57,9 +47,8 @@ pub(super) fn apply(base: &[u8], mut input: &[u8], out: &mut Vec<u8>) -> Result<
                 literal
             }
             _ => {
-                let (offset_mask, count_mask) = segment::masks(op);
-                let offset = field(&mut input, offset_mask)?;
-                let count = field(&mut input, count_mask)?;
+                let (offset, count, rest) = operand::decode(input, segment::masks(op)).ok_or_else(invalid)?;
+                input = rest;
                 segment::copy(base, offset, count).ok_or_else(invalid)?
             }
         };
@@ -90,6 +79,30 @@ mod tests {
             assert!(apply(b"hello", &delta[..n], &mut out).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn sparse_copy_fields_consume_exactly_the_selected_bytes() {
+        for op in 0x80u8..=0xff {
+            // Distinct high-bit bytes catch reordering and accidental sign extension.
+            let mut input = Vec::new();
+            let mut expected = [0; 7];
+            for (bit, slot) in expected.iter_mut().enumerate() {
+                if op & (1 << bit) != 0 {
+                    *slot = 0xf0 + bit as u8;
+                    input.push(*slot);
+                }
+            }
+            let masks = segment::masks(op);
+            for n in 0..input.len() {
+                assert_eq!(operand::decode(&input[..n], masks), None, "opcode {op:#x}, length {n}");
+            }
+            input.extend_from_slice(&[1, b'!']);
+            let [a, b, c, d, e, f, g] = expected;
+            let offset = u32::from_le_bytes([a, b, c, d]) as usize;
+            let count = u32::from_le_bytes([e, f, g, 0]) as usize;
+            assert_eq!(operand::decode(&input, masks), Some((offset, count, &[1, b'!'][..])), "opcode {op:#x}");
+        }
     }
 
     #[test]

@@ -81,6 +81,7 @@ SEEK_BLOCK = "crates/fori/refs/src/table/decode/seek/block.rs"
 CACHE_DECISION = "crates/fori/index/src/cache/decision.rs"
 PAINT = "crates/fori/history/src/reach/paint.rs"
 MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
+DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -433,6 +434,28 @@ PROOFS = [
         ("absolute", MERGE_REGION, "block.start + part.start..", "part.start..", "postcondition not satisfied"),
         ("absolute", MERGE_REGION, "..block.start + part.end", "..block.start + part.start", "postcondition not satisfied"),
         ("absolute", MERGE_REGION, "..block.start + part.end", "..block.end", "postcondition not satisfied"),
+    ]),
+    ("F15", "verus", "compat/verify/fori_operand.rs", set(), [
+        ("selected", DELTA_OPERAND, "if !present {", "if present {", "postcondition not satisfied"),
+        ("selected", DELTA_OPERAND, "return Some((0, input));", "return Some((1, input));", "postcondition not satisfied"),
+        ("selected", DELTA_OPERAND, "if !present {", "if !present || input.is_empty() {",
+         "postcondition not satisfied"),
+        ("selected", DELTA_OPERAND, "Some((byte, rest))", "Some((byte, input))", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "selected(input, mask & 1 != 0)", "selected(input, true)", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "selected(input, mask & 2 != 0)", "selected(input, mask & 4 != 0)",
+         "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "selected(input, mask & 4 != 0)", "selected(input, mask & 2 != 0)",
+         "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "selected(input, mask & 8 != 0)", "selected(input, false)", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "u32::from(b) * 0x100 +", "u32::from(b) +", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "u32::from(c) * 0x10000", "u32::from(c) * 0x100", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "u32::from(d) * 0x1000000", "u32::from(d) * 0x10000", "postcondition not satisfied"),
+        ("field", DELTA_OPERAND, "Some((value as usize, rest))", "Some((value as usize, input))",
+         "postcondition not satisfied"),
+        ("decode", DELTA_OPERAND, "field(input, masks.0)?", "field(input, masks.1)?", "postcondition not satisfied"),
+        ("decode", DELTA_OPERAND, "field(input, masks.1)?", "field(input, masks.0)?", "postcondition not satisfied"),
+        ("decode", DELTA_OPERAND, "Some((offset, count, rest))", "Some((count, offset, rest))", "postcondition not satisfied"),
+        ("decode", DELTA_OPERAND, "Some((offset, count, rest))", "Some((offset, count, input))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
