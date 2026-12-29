@@ -1,8 +1,7 @@
 # The proofs of docs/verification.md with their negative controls.
 #
-# Started by hand, all of them or those named. A push runs only what its changes can affect, as compat/verify/run.py --changed tells:
-# proofs that are new or changed, and those with a function in a changed file. No run ends another one, since each looks at the changes
-# of its own push.
+# A pending push can replace another one. Its immediate parent is not a proven
+# baseline, so every surviving push checks all items, including controls.
 #
 # Each machine has 16 GB for one harness at a time. What does not fit is listed in docs/verification.md.
 name: Proofs
@@ -36,11 +35,15 @@ on:
       - 'Cargo.*'
       - 'compat/verify/**'
       - '.github/workflows/proofs.yml'
+concurrency:
+  # Only main pushes share a queue. Never supersede manual or scheduled evidence.
+  group: proofs-${{ github.event_name == 'push' && github.ref || github.run_id }}
+  cancel-in-progress: false
 permissions:
   contents: read
 env:
   IDS: ${{ inputs.ids }}
-  BEFORE: ${{ github.event.before }}
+  BEFORE: ''
   ORI_WORK: ${{ github.workspace }}/.work
 jobs:
   headers:
@@ -69,7 +72,7 @@ jobs:
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with: {persist-credentials: false, fetch-depth: 2} # ci.sh gets the commit before the push
+        with: {persist-credentials: false}
       - name: Check for newer proof tools
         continue-on-error: true
         run: compat/verify/tools.sh --check-releases

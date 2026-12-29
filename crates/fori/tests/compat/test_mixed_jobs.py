@@ -13,6 +13,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from mixed_jobs import KINDS, SEQUENCE_COST, native_shards, plan, series, series_order
+from replay_effects import replay as replay_effects, trials as effect_trials
 from replay_series import replay, timings
 
 
@@ -28,6 +29,66 @@ def workflow_outputs(event, part, ref, x64, *, kinds='', systems=''):
             name, matrix = line.split('=', 1)
             matrices[name] = json.loads(matrix)
         return matrices
+
+
+class EffectsReplay(unittest.TestCase):
+    @staticmethod
+    def log(names):
+        lines = ['  WRITERS: ' + ' '.join(names)]
+        total = 0
+        for name in names:
+            labels = [name + ' ' + kind for kind in KINDS] if name == 'refs-migrate' else [name]
+            for label in labels:
+                lines.extend([f'{label} baseline ok 2 sites', f'{label}: 2/2 recovered in 0.1s'])
+                total += 2
+        lines.append(f'writers {len(names)} planned {total} recovered {total} failures 0')
+        return ''.join(f'2026-01-01T00:00:00Z {line}\n' for line in lines)
+
+    def test_migration_requires_all_formats_baselines_and_matching_totals(self):
+        names = ['refs-migrate']
+        log = self.log(names)
+        self.assertEqual(set(effect_trials(log, names)), {'refs-migrate ' + kind for kind in KINDS})
+        for old, new in [('sha1-files', 'sha256-files'), ('baseline ok 2', 'baseline ok 0'),
+                         ('2/2', '2/3'), ('2/2', '3/2'), ('2/2', '1/2'), ('planned 8', 'planned 7'),
+                         ('WRITERS:', 'WRITERS: extra'), ('recovered in', 'fixture only in')]:
+            with self.subTest(old=old, new=new), self.assertRaises(ValueError):
+                effect_trials(log.replace(old, new, 1), names)
+        with self.assertRaises(ValueError):
+            effect_trials(log + log, names)
+
+    def test_replay_both_layouts_and_keep_misses_red(self):
+        from writers import WRITERS
+
+        with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()) as output:
+            root = Path(tmp)
+            for count in (8, 2):
+                jobs = []
+                for i in range(count):
+                    job = dict(id=i, run_id=1, run_attempt=1, runner_id=10+i, name=f'writer sites {i}',
+                               conclusion='success', started_at='2026-01-01T01:00:00Z',
+                               completed_at='2026-01-01T01:01:00Z')
+                    jobs.append(job)
+                    names = WRITERS[i::8]
+                    if count == 2:
+                        names = ['refs-migrate'] if i else [w for w in WRITERS if w != 'refs-migrate']
+                    (root / f'{i}.log').write_text(self.log(names))
+                snapshot = root / 'jobs.json'
+                snapshot.write_text(json.dumps(dict(total_count=count, jobs=jobs)))
+                self.assertEqual(replay_effects(root), 0)
+                self.assertIn(f'observed consumers: {count} jobs', output.getvalue())
+                self.assertIn('modeled consumers: 2 jobs', output.getvalue())
+            for change, error in [({'id': 0}, 'duplicate'), ({'completed_at': None}, 'incomplete'),
+                                  ({'started_at': '2026-01-01T01:02:00Z'}, 'durations'),
+                                  ({'run_attempt': 2}, 'one attempt')]:
+                snapshot.write_text(json.dumps(dict(total_count=2, jobs=[jobs[0], dict(jobs[1], **change)])))
+                with self.assertRaisesRegex(ValueError, error):
+                    replay_effects(root)
+            snapshot.write_text(json.dumps(dict(total_count=2, jobs=jobs)))
+            log = root / '1.log'
+            miss = log.read_text().replace('2/2', '1/2', 1)
+            log.write_text(miss.replace('recovered 8 failures 0', 'recovered 7 failures 1'))
+            self.assertEqual(replay_effects(root), 1)
+            self.assertIn('review: refs-migrate', output.getvalue())
 
 
 class SeriesScheduling(unittest.TestCase):
@@ -265,7 +326,7 @@ class MixedJobs(unittest.TestCase):
         self.assertIn('if: ${{ !matrix.static }}\n        uses: ./crates/fori/ci', setup)
         self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN"', setup)
 
-    def test_effects_build_serves_only_the_eight_writer_shards(self):
+    def test_effects_build_serves_only_the_two_writer_shards(self):
         from writers import WRITERS
 
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori-mixed.yml').read_text()
@@ -279,8 +340,15 @@ class MixedJobs(unittest.TestCase):
         self.assertEqual(pushed, plan('workflow_dispatch', 'effects', '', '', 170))
         self.assertEqual(set(pushed), {'effects'})
         rows = pushed['effects']['include']
-        self.assertEqual([row['shard'] for row in rows], list(range(8)))
+        self.assertEqual([row['shard'] for row in rows], [0, 1])
+        self.assertEqual(rows[1]['writers'], 'refs-migrate')
         self.assertCountEqual([name for row in rows for name in row['writers'].split()], WRITERS)
+        self.assertIn('fail-fast: false', consumers)
+        self.assertIn('name: writer-sites-${{ matrix.shard }}', consumers)
+        for x64 in (False, True):
+            for event in ('push', 'workflow_dispatch'):
+                matrix = workflow_outputs(event, 'effects', 'fori-ci/mixed-effects-1', x64)
+                self.assertEqual(matrix, pushed)
         self.assertNotIn('effects', plan('push', '', '', '', 170, 'fori-ci/mixed-1'))
 
     def test_io_native_builds_keep_the_volume_on_x64(self):
