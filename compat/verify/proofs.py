@@ -70,6 +70,7 @@ PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
 DECISION = SRC + "prune_packed/decision.rs"
 CRUFT_SELECTION = "crates/fori/commands/src/repack/cruft/selection.rs"
 PRUNE_DECISION = "crates/fori/commands/src/prune_packed/decision.rs"
+RETIREMENT = "crates/fori/commands/src/repack/retirement.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -177,6 +178,22 @@ PROOFS = [
         ("verified", PRUNE_DECISION, " && unchanged()", "", "postcondition not satisfied"),
         ("source", PRUNE_DECISION, " && checked()", "", "postcondition not satisfied"),
         ("source", PRUNE_DECISION, "Self::RepackSource) || matches!", "Self::RepackOutput) || matches!",
+         "postcondition not satisfied"),
+    ]),
+    ("F03", "verus", "compat/verify/fori_retirement.rs", set(), [
+        ("borrowed", RETIREMENT, "    slot >= local\n", "    slot > local\n", "postcondition not satisfied"),
+        ("protected", RETIREMENT, "    marked || borrowed\n", "    borrowed\n", "postcondition not satisfied"),
+        ("protected", RETIREMENT, "    marked || borrowed\n", "    marked\n", "postcondition not satisfied"),
+        ("geometric", RETIREMENT, "let selected = rank < cut", "let selected = rank <= cut", "postcondition not satisfied"),
+        ("geometric", RETIREMENT, "delete && selected &&", "selected &&", "postcondition not satisfied"),
+        ("geometric", RETIREMENT, "delete && selected &&", "delete &&", "postcondition not satisfied"),
+        ("geometric", RETIREMENT, "selected && !protected", "selected", "postcondition not satisfied"),
+        ("replacement", RETIREMENT, "!same_path && verified()", "verified()", "postcondition not satisfied"),
+        ("replacement", RETIREMENT, " && verified()", "", "postcondition not satisfied"),
+        ("unpublished", RETIREMENT, "Ok(current && index_absent()", "Ok(index_absent()", "postcondition not satisfied"),
+        ("unpublished", RETIREMENT, " && index_absent()?", "", "postcondition not satisfied"),
+        ("unpublished", RETIREMENT, " && bitmap_absent()?", "", "postcondition not satisfied"),
+        ("unpublished", RETIREMENT, "bitmap_absent()?", "match bitmap_absent() { Ok(v) => v, Err(_) => false }",
          "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
