@@ -11,6 +11,7 @@ fn table(name: &[u8]) -> Option<&'static str> {
         b"log" => include_str!("../log.options"),
         b"diff" => include_str!("../diff_tree/diff.options"),
         b"push" => include_str!("../push.options"),
+        b"send-pack" => include_str!("../push/plumbing.options"),
         b"pull" => include_str!("../pull.options"),
         b"fetch" => include_str!("../fetch.options"),
         b"merge" => include_str!("../merge/merge.options"),

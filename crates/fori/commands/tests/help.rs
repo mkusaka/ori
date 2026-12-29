@@ -21,7 +21,8 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             "diff_tree/options diff_tree/words diff_tree/dirstat diff_tree/no_index diff_tree/colour/moved",
             "--graph --no-graph --no-rename --combined-all-paths --remerge-diff --regexp-ignore-case --no-pickaxe-regex -m -t -i",
         ),
-        ("push", "push", "--helper-status --stdin --no-ipv4 --no-ipv6"),
+        ("push", "push", "--no-ipv4 --no-ipv6"),
+        ("send-pack", "push/plumbing", ""),
         ("pull", "pull fetch", "--no-write-fetch-head --prefetch --porcelain --stdin --no-ipv4 --no-ipv6"),
         ("fetch", "fetch", "--no-ipv4 --no-ipv6"),
         ("merge", "merge/options merge/forward", ""),
@@ -47,8 +48,11 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             help.split_ascii_whitespace().filter_map(|s| spelling.find(s).map(|m| m.as_str())).collect();
         assert!(!listed.is_empty(), "no help for {name}");
         let mut check = |flag: &str| {
-            // These spellings are parsed solely to return an unknown-option error.
-            if matches!((name, flag), ("fetch" | "pull", "--noshallow") | ("pull", "--no-porcelain")) {
+            // These spellings are parsed solely to reject the request.
+            if matches!(
+                (name, flag),
+                ("fetch" | "pull", "--noshallow") | ("pull", "--no-porcelain") | ("send-pack", "--stateless-rpc")
+            ) {
                 assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");
             } else if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {
                 missing.insert(format!("{name} {flag}"));

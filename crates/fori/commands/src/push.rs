@@ -25,6 +25,7 @@ use std::{
 
 mod certificate;
 mod children;
+mod plumbing;
 mod upstream;
 use certificate::Signing;
 use children::{Recursion, parse as push_recursion};
@@ -46,6 +47,8 @@ struct Options<'a> {
     depth: usize,
     receive: Option<&'a OsStr>,
     plumbing: bool,
+    tracking_remote: Option<&'a [u8]>,
+    stdin: bool,
     helper_status: bool,
     thin: bool,
     atomic: bool,
@@ -83,10 +86,13 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
     opts.transport = send::colour(ctx, "transport")?;
     opts.errors = send::colour(ctx, "push")?;
-    if !plumbing && let Some(value) = ctx.repo.config.raw("push.gpgsign") {
-        opts.signed = signing(value)?;
+    for value in ctx.repo.config.all("push.gpgsign") {
+        let policy = signing(value)?;
+        if !plumbing {
+            opts.signed = policy;
+        }
     }
-    let mut stdin = false;
+    let mut repo = None;
     let mut positional = Vec::new();
     let mut options = true;
     let mut args = args.iter().map(|a| a.as_bytes());
@@ -97,10 +103,17 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         }
         match arg {
             b"--" => options = false,
-            b"--all" | b"--branches" => opts.all = true,
+            b"--repo" if !plumbing => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                repo = Some(value);
+            }
+            _ if !plumbing && let Some(value) = arg.strip_prefix(b"--repo=") => repo = Some(value),
+            b"--no-repo" if !plumbing => repo = None,
+            b"--all" | b"--no-all" => opts.all = arg == b"--all",
+            b"--branches" | b"--no-branches" if !plumbing => opts.all = arg == b"--branches",
             b"-u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
             b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
-            b"--mirror" => opts.mirror = true,
+            b"--mirror" | b"--no-mirror" => opts.mirror = arg == b"--mirror",
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.receive = Some(OsStr::from_bytes(value));
@@ -118,8 +131,6 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             }
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
-            b"--helper-status" if plumbing => opts.helper_status = true,
-            b"--stdin" if plumbing => stdin = true,
             b"--force" | b"-f" => opts.force = true,
             b"--no-force" => opts.force = false,
             b"--force-with-lease" => opts.lease_all = true,
@@ -130,12 +141,13 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--force-if-includes" => opts.includes = Some(true),
             b"--no-force-if-includes" => opts.includes = Some(false),
             b"--dry-run" | b"-n" => opts.dry = true,
-            b"--tags" => opts.tags = true,
+            b"--no-dry-run" => opts.dry = false,
+            b"--tags" | b"--no-tags" if !plumbing => opts.tags = arg == b"--tags",
             b"--follow-tags" | b"--no-follow-tags" if !plumbing => opts.follow_tags = Some(arg == b"--follow-tags"),
             b"--prune" | b"--no-prune" if !plumbing => opts.prune = arg == b"--prune",
             b"--progress" | b"--no-progress" => opts.progress = Some(arg == b"--progress"),
-            b"--delete" | b"-d" => opts.delete = true,
-            b"--porcelain" => opts.porcelain = true,
+            b"--delete" | b"-d" | b"--no-delete" if !plumbing => opts.delete = arg != b"--no-delete",
+            b"--porcelain" | b"--no-porcelain" if !plumbing => opts.porcelain = arg == b"--porcelain",
             b"--quiet" | b"-q" => {
                 opts.quiet = true;
                 opts.verbosity = 0;
@@ -144,21 +156,28 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
                 opts.quiet = false;
                 opts.verbosity = opts.verbosity.saturating_add(if arg == b"-vv" { 2 } else { 1 });
             }
-            b"--no-verify" => opts.no_verify = true,
+            b"--no-verify" | b"--verify" if !plumbing => opts.no_verify = arg == b"--no-verify",
             b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
             b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.next())?,
             _ if !plumbing && let Some(value) = arg.strip_prefix(b"--recurse-submodules=") => {
                 recurse = push_recursion(Some(value))?;
             }
-            b"--no-push-option" => opts.push_options = Some(Vec::new()),
-            b"--push-option" | b"-o" => {
+            b"--no-push-option" => opts.push_options = None,
+            b"--push-option" | b"-o" if !plumbing || arg == b"--push-option" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 opts.push_options.get_or_insert_default().push(value);
             }
-            _ if let Some(value) = arg.strip_prefix(b"--push-option=").or_else(|| arg.strip_prefix(b"-o")) => {
+            _ if let Some(value) =
+                arg.strip_prefix(b"--push-option=").or_else(|| arg.strip_prefix(b"-o").filter(|_| !plumbing)) =>
+            {
                 opts.push_options.get_or_insert_default().push(value);
             }
             _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
+            _ if plumbing => {
+                if !plumbing::option(&mut opts, arg, &mut args)? {
+                    return crate::help::usage_error(b"send-pack");
+                }
+            }
             _ => return Err(Error::unsupported("push option")),
         }
     }
@@ -167,13 +186,19 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     opts.recursion = recurse;
     let mut rest = positional.into_iter();
-    let requested = rest.next();
+    // A positional repository takes precedence over push --repo.
+    let requested = rest.next().or(repo);
     let mut specs = rest.collect::<Vec<_>>();
     let mut lines = Vec::new();
     if plumbing && requested.is_none() {
         return crate::help::usage_error(b"send-pack");
     }
-    if stdin {
+    if plumbing {
+        for spec in &specs {
+            plumbing::validate(spec)?;
+        }
+    }
+    if opts.stdin {
         use std::io::Read;
         const MAX: u64 = 64 << 20;
         let size =
@@ -181,7 +206,11 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         if size as u64 > MAX {
             return Err(Error::invalid("send-pack input too large"));
         }
-        specs.extend(lines.split(|&b| b == b'\n').filter(|s| !s.is_empty()));
+        for line in lines.split_inclusive(|&b| b == b'\n') {
+            let spec = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+            plumbing::validate(spec)?;
+            specs.push(spec);
+        }
     }
     if plumbing && (opts.mirror && opts.all || (opts.all || opts.mirror) && !specs.is_empty()) {
         return crate::help::usage_error(b"send-pack");
@@ -211,9 +240,6 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     if opts.mirror && (opts.all || opts.delete || opts.tags || !specs.is_empty() || opts.recursion != Recursion::No) {
         return Err(Error::unsupported("mirror push with other selections or recursion"));
-    }
-    if plumbing && (opts.delete && (opts.tags || specs.is_empty()) || opts.all && opts.tags) {
-        return crate::help::usage_error(b"send-pack");
     }
     let mut receipts = Receipts::default();
     let status = match ctx.repo.layout.format {
@@ -444,13 +470,18 @@ fn push<'a, H: HashKind>(
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
+    let head = revision::head::<H>(layout)?;
+    if opts.plumbing {
+        let dest = requested.ok_or_else(|| Error::invalid("missing destination"))?;
+        let remote = plumbing::destination(config, layout, dest, opts.tracking_remote)?;
+        return push_url(ctx, opts, (&remote, dest), &head, specs, out, required);
+    }
     // Git reads every branch's remote settings, not just the selected source.
     for (_, key, value) in config.entries() {
         if key.starts_with(b"branch..") {
             return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
         }
-        if !opts.plumbing
-            && value.is_none()
+        if value.is_none()
             && (key == b"remote.pushdefault"
                 || key.strip_prefix(b"branch.").is_some_and(|field| {
                     field.ends_with(b".remote") || field.ends_with(b".pushremote") || field.ends_with(b".merge")
@@ -459,7 +490,6 @@ fn push<'a, H: HashKind>(
             return Err(Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(key))));
         }
     }
-    let head = revision::head::<H>(layout)?;
     let branch = head.name.strip_prefix(b"refs/heads/");
     let push_key = [b"branch.", branch.unwrap_or_default(), b".pushremote"].concat();
     let override_name = config
@@ -474,8 +504,8 @@ fn push<'a, H: HashKind>(
     if let [url] = urls.as_slice() {
         return push_url(ctx, opts, (&remote, url), &head, specs, out, required);
     }
-    if urls.is_empty() || opts.plumbing || opts.receive.is_some() {
-        return Err(Error::unsupported("multiple push URLs with plumbing or custom receiver"));
+    if urls.is_empty() || opts.receive.is_some() {
+        return Err(Error::unsupported("multiple push URLs with custom receiver"));
     }
     // Keep the named remote's refspecs and tracking rules for every URL.
     push_many(opts, urls.iter().map(Vec::as_slice), out, false, |url, opts, out| {
@@ -506,9 +536,8 @@ fn push_url<H: HashKind>(
     let refs = refs::store::<H>(ctx)?;
     let head = selected.name.as_slice();
     let branch = head.strip_prefix(b"refs/heads/");
-    let mirror = remote.field(config, b".mirror")?;
     if !opts.plumbing
-        && let Some(value) = mirror.last()
+        && let Some(value) = remote.field(config, b".mirror")?.last()
         && fori_repo::config_boolean(Some(value))?
     {
         if !specs.is_empty() {
@@ -529,14 +558,12 @@ fn push_url<H: HashKind>(
         return Err(Error::unsupported("custom receiver during push preflight"));
     }
     let mut configured_options = Vec::new();
-    if opts.push_options.is_none() && !opts.plumbing {
-        for (_, key, value) in config.entries() {
-            if key == b"push.pushoption" {
-                match value {
-                    Some(b"") => configured_options.clear(),
-                    Some(value) => configured_options.push(value),
-                    None => return Err(Error::invalid("missing value for 'push.pushoption'")),
-                }
+    if !opts.plumbing {
+        for value in config.all("push.pushoption") {
+            match value {
+                Some(b"") => configured_options.clear(),
+                Some(value) => configured_options.push(value),
+                None => return Err(Error::invalid("missing value for 'push.pushoption'")),
             }
         }
     }
@@ -547,12 +574,17 @@ fn push_url<H: HashKind>(
     if opts.all {
         specs.push(b"refs/heads/*:refs/heads/*");
     }
-    let configured = remote.field(config, b".push")?;
+    let configured = if opts.plumbing { Vec::new() } else { remote.field(config, b".push")? };
     let explicit = !specs.is_empty() && !opts.plumbing;
     let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
     let rebase = upstream::rebase(config)?;
     let mut setup = opts.set_upstream;
-    let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let track = !opts.plumbing || opts.tracking_remote.is_some();
+    let fetch = if track {
+        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    } else {
+        Vec::new()
+    };
     let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
         remote.alias_fetch(config)?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
     } else {
@@ -711,7 +743,7 @@ fn push_url<H: HashKind>(
         None
     };
     let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
-    let observed = if tracking.is_empty() || (opts.dry || opts.plumbing) && !leases.uses_tracking() {
+    let observed = if tracking.is_empty() || opts.dry && !leases.uses_tracking() {
         HashMap::new()
     } else {
         transfer::updates::tracking(&*refs, &[], tracking)?
@@ -723,7 +755,8 @@ fn push_url<H: HashKind>(
         atomic: opts.atomic,
         depth: None,
     };
-    let peer = transfer::open_push(config, push_dir(ctx), (remote.name, url), receive, controls, &layout.objects_dir)?;
+    let alias = (!opts.plumbing).then_some(remote.name);
+    let peer = transfer::open_push(config, push_dir(ctx), (alias, url), receive, controls, &layout.objects_dir)?;
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, mut session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
@@ -1131,17 +1164,18 @@ fn push_url<H: HashKind>(
         rows = rewritten(rows, rewrites)?;
     }
     let out = &mut receipts.output;
-    if opts.helper_status {
-        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
-        return Ok(if exit_failed { ExitStatus::Failure } else { status });
-    }
     // A local lock failure cannot undo a remote receipt. Keep the status
     // rows, but withhold Done until local bookkeeping succeeds.
-    let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed);
+    let result = if opts.helper_status {
+        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
+        Ok(if exit_failed { ExitStatus::Failure } else { status })
+    } else {
+        report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)
+    };
     if let Some(branches) = branches {
         upstream::install(ctx, &opts, remote.name, &branches, rebase, receipts)?;
     }
-    if !opts.dry && !opts.plumbing {
+    if !opts.dry && track {
         // --atomic applies to receive-pack. Each local tracking update has
         // its own reference transaction, including hook and reflog effects.
         for row in &rows {

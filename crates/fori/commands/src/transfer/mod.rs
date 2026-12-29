@@ -149,13 +149,20 @@ pub(crate) fn version(config: &Config) -> Result<Version> {
 pub(crate) fn open_push(
     config: &Config,
     cwd: &Path,
-    (alias, url): (&[u8], &[u8]),
+    (alias, url): (Option<&[u8]>, &[u8]),
     receive: Option<&OsStr>,
     controls: Controls<'_>,
     objects: &Path,
 ) -> Result<Peer> {
-    let vcs = config::vcs_url(config, alias, url)?;
+    // send-pack uses git_connect directly, never a configured or URL-selected helper.
+    let vcs = match alias {
+        Some(name) => config::vcs_url(config, name, url)?,
+        None => None,
+    };
     let (endpoint, ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
+    if alias.is_none() && matches!(endpoint, Endpoint::Http | Endpoint::Https | Endpoint::External { .. }) {
+        return Err(Error::unsupported("send-pack requires a direct connection"));
+    }
     // receive-pack has no v2 service. Only an explicit v1 asks for a greeting.
     let version = if matches!(version(config)?, Version::V1) { Version::V1 } else { Version::V0 };
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
@@ -168,6 +175,7 @@ pub(crate) fn open_push(
         if receive.is_some() {
             return Err(Error::unsupported("custom service with remote helper"));
         }
+        let alias = alias.ok_or_else(|| Error::unsupported("send-pack via helper"))?;
         let helper = helper::start(cwd, &name, &address, alias, Some(objects))?;
         if helper.batch(helper::Operation::Push) {
             return helper.list(helper::Operation::Push, controls).map(Peer::Helper);

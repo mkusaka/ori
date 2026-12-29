@@ -3671,6 +3671,156 @@ def transfer_usage(r):
     yield step('send-pack')
 
 
+def send_literal(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, 'origin')
+    r.setup('config', 'remote.origin.pushurl', '../peer')
+    r.setup('config', 'remote.origin.receivepack', 'false')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    yield step('send-pack', 'origin', 'main:refs/heads/direct')
+    assert r.setup('-C', 'origin', 'rev-parse', 'direct') == r.setup('rev-parse', 'main')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    assert not r.setup('for-each-ref', 'refs/remotes')
+    r.setup('-C', 'origin', 'fsck', '--strict')
+
+
+def send_literal_alias(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../literal')
+    for key in ('insteadOf', 'pushInsteadOf'):
+        r.setup('config', 'url.../peer.'+key, '../literal')
+        yield step('send-pack', '--helper-status', '../literal', 'main:refs/heads/'+key)
+        assert r.setup('-C', '../literal', 'rev-parse', key) == r.setup('rev-parse', 'HEAD')
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        r.setup('config', '--unset', 'url.../peer.'+key)
+    r.setup('-C', '../literal', 'fsck', '--strict')
+
+
+def send_remote(r):
+    upstream_peer(r)
+    tip = r.setup('rev-parse', 'HEAD')
+    ref = 'refs/remotes/origin/topic'
+    yield step('send-pack', '--remote=origin', '--dry-run', '../peer', 'main:refs/heads/topic')
+    assert not r.setup('for-each-ref', ref)
+    yield step('send-pack', '--remote', 'origin', '--helper-status', '../peer', 'main:refs/heads/topic')
+    assert r.setup('rev-parse', ref) == tip
+    r.setup('update-ref', '-d', ref)
+    yield step('send-pack', '--remote=origin', '../peer', 'main:refs/heads/topic')
+    assert r.setup('rev-parse', ref) == tip
+    yield step('send-pack', '--remote=origin', '--force-with-lease', '../peer', ':refs/heads/topic')
+    assert not r.setup('for-each-ref', ref)
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def send_remote_partial(r):
+    upstream_peer(r)
+    r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/deny\n').chmod(0o755)
+    yield step('send-pack', '--remote=origin', '--helper-status', '../peer',
+               'main:refs/heads/deny', 'main:refs/heads/allow')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/allow\n'
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes') == b'refs/remotes/origin/allow\n'
+    assert r.setup('rev-parse', 'origin/allow') == r.setup('rev-parse', 'HEAD')
+
+
+def send_remote_urls(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../second')
+    r.setup('config', 'remote.origin.pushurl', '../second')
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 1\n').chmod(0o755)
+    yield step('send-pack', '--remote=origin', '--exec=./receiver', '../second', 'main')
+    assert not (r.root / 'contacted').exists()
+    yield step('send-pack', '--remote=origin', '../peer', 'main')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'main')
+    r.setup('config', '--add', 'remote.origin.url', 'alias')
+    r.setup('config', 'url.../second.insteadOf', 'alias')
+    yield step('send-pack', '--remote=origin', '../second', 'main:refs/heads/other')
+    assert r.setup('rev-parse', 'origin/other') == r.setup('-C', '../second', 'rev-parse', 'other')
+    yield step('send-pack', '--remote=origin', '--no-remote', '../second', 'main:refs/heads/untracked')
+    assert not r.setup('for-each-ref', 'refs/remotes/origin/untracked')
+    r.setup('-C', '../second', 'fsck', '--strict')
+
+
+def send_invalid_options(r):
+    upstream_peer(r)
+    r.setup('push', '-q', 'origin', 'main:keep')
+    r.setup('tag', 'example')
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    before = r.setup('-C', '../peer', 'for-each-ref')
+    for arg in ('--delete', '-d', '--tags', '--branches', '--porcelain', '--no-verify', '-oserver'):
+        specs = () if arg == '--branches' else ('refs/heads/keep',) if arg in ('--delete', '-d') else ('main',)
+        yield step('send-pack', arg, '../peer', *specs)
+        assert r.setup('-C', '../peer', 'for-each-ref') == before
+
+
+def send_stdin_lines(r):
+    upstream_peer(r)
+    r.write('receiver', b'#!/bin/sh\ntouch contacted\nexit 1\n').chmod(0o755)
+    for suffix in (b'\n', b'\r\n', b'invalid..ref\n', b'main:refs/heads/tail\r'):
+        yield step('send-pack', '--stdin', '--exec=./receiver', '../peer', data=b'main:refs/heads/bad\n'+suffix)
+        assert not (r.root / 'contacted').exists()
+    yield step('send-pack', '--stdin', '--helper-status', '../peer',
+               data=b'main:refs/heads/one\r\nmain:refs/heads/two')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/one\nrefs/heads/two\n'
+
+
+def send_remote_literal(r):
+    upstream_peer(r)
+    yield step('send-pack', '--remote=../peer', '--no-stdin', '--helper-status', '--no-helper-status',
+               '../peer', 'main:refs/heads/plain', data=b'main:refs/heads/skipped\n')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/plain\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def push_invalid_server_config(r):
+    upstream_peer(r)
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    yield step('-c', 'push.pushOption', 'push', '-ooverride', 'origin', 'main')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    for command in ('send-pack', 'push'):
+        yield step('-c', 'push.gpgSign=invalid', '-c', 'push.gpgSign=false', command, '../peer', 'main')
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+
+
+def push_reset_selections(r):
+    upstream_peer(r)
+    r.setup('tag', 'skip')
+    r.setup('branch', 'other')
+    yield step('push', '--branches', '--no-all', '--all', '--no-branches', '--mirror', '--no-mirror',
+               '--tags', '--no-tags', '--delete', '--no-delete', '--dry-run', '--no-dry-run',
+               '--porcelain', '--no-porcelain', 'origin', 'main:topic')
+    assert r.setup('-C', '../peer', 'for-each-ref', '--format=%(refname)') == b'refs/heads/topic\n'
+
+
+def push_repo_option(r):
+    upstream_peer(r)
+    r.setup('config', 'push.default', 'current')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../other')
+    r.setup('remote', 'add', 'other', '../other')
+    yield step('push', '--repo', 'other', '--porcelain')
+    assert r.setup('rev-parse', 'other/main') == r.setup('rev-parse', 'main')
+    assert not r.setup('-C', '../peer', 'for-each-ref')
+    yield step('push', '--repo=other', '--porcelain', 'origin', 'main:topic')
+    assert r.setup('rev-parse', 'origin/topic') == r.setup('rev-parse', 'main')
+    assert not r.setup('-C', '../other', 'for-each-ref', 'refs/heads/topic')
+
+
+def push_option_reset(r):
+    upstream_peer(r)
+    r.setup('config', 'push.pushOption', 'default')
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    r.write('../peer/hooks/pre-receive', b'''#!/bin/sh
+cat >/dev/null
+echo "$GIT_PUSH_OPTION_COUNT:$GIT_PUSH_OPTION_0" >>options
+''').chmod(0o755)
+    yield step('push', '-oold', '--no-push-option', 'origin', 'main')
+    yield step('push', '-oold', '--no-push-option', '-onew', 'origin', 'main:next')
+    assert (r.base/'peer/options').read_bytes() == b'1:default\n1:new\n'
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\nexit 1\n').chmod(0o755)
+    yield step('push', '--no-verify', '--verify', 'origin', 'main:blocked')
+    assert (r.root / 'ran').exists()
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/blocked')
+
+
 def send_options(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
@@ -4909,6 +5059,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.config-mirror': push_config_mirror,
          'push.receiver': push_receiver,
          'push.send-options': send_options,
+         'push.send-literal': send_literal,
+         'push.send-literal-alias': send_literal_alias,
+         'push.send-remote': send_remote,
+         'push.send-remote-urls': send_remote_urls,
+         'push.send-remote-partial': send_remote_partial,
+         'push.send-invalid-options': send_invalid_options,
+         'push.send-stdin-lines': send_stdin_lines,
+         'push.send-remote-literal': send_remote_literal,
+         'push.invalid-server-config': push_invalid_server_config,
+         'push.reset-selections': push_reset_selections,
+         'push.repo-option': push_repo_option,
+         'push.option-reset': push_option_reset,
          'transfer.usage': transfer_usage,
          'pull.apply-forward': pull_apply_forward,
          'pull.apply-replay': pull_apply_replay,
