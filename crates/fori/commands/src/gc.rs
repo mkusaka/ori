@@ -103,26 +103,44 @@ pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> 
         return Ok(None);
     }
     let limit = usize::try_from(cfg.integer("gc.autopacklimit", 50)?).unwrap_or(0);
-    if limit > 0
-        && catalogs::<H>(&root.join("pack"))?
-            .iter()
-            .filter(|p| !p.path.with_extension("keep").exists())
-            .nth(limit)
-            .is_some()
-    {
+    let loose = too_many_loose::<H>(root, threshold);
+    if limit == 0 && !loose {
+        return Ok(None);
+    }
+    let mut packs = catalogs::<H>(&root.join("pack"))?;
+    if limit > 0 && packs.iter().filter(|p| !p.path.with_extension("keep").exists()).nth(limit).is_some() {
         return Ok(Some(true));
     }
-    Ok(too_many_loose::<H>(root, threshold).then_some(false))
+    if !loose {
+        return Ok(None);
+    }
+    // Incremental GC cannot remove loose copies protected by cruft ages.
+    packs.retain(|p| p.path.with_extension("mtimes").exists());
+    Ok((packs.is_empty() || sampled::<H>(root, threshold, &packs)).then_some(false))
 }
 
 pub(super) fn too_many_loose<H: HashKind>(root: &Path, threshold: usize) -> bool {
+    sampled::<H>(root, threshold, &[])
+}
+
+fn sampled<H: HashKind>(root: &Path, threshold: usize, cruft: &[crate::prune_packed::Pack<H>]) -> bool {
+    let mut hex = [0; 64];
+    hex[..2].copy_from_slice(b"17");
     fs::read_dir(root.join("17")).is_ok_and(|entries| {
         entries
             .flatten()
             .filter(|e| {
                 let name = e.file_name();
                 let raw = name.as_bytes();
-                raw.len() + 2 == 2 * H::LEN && raw.iter().all(u8::is_ascii_hexdigit)
+                if raw.len() + 2 != 2 * H::LEN || !raw.iter().all(u8::is_ascii_hexdigit) {
+                    return false;
+                }
+                if cruft.is_empty() {
+                    return true;
+                }
+                hex[2..2 * H::LEN].copy_from_slice(raw);
+                !fori_core::Id::from_hex(&hex[..2 * H::LEN])
+                    .is_some_and(|id| cruft.iter().any(|p| p.catalog.find(&id).is_ok_and(|row| row.is_some())))
             })
             .nth(threshold.div_ceil(256))
             .is_some()
@@ -349,6 +367,9 @@ fn finish_collection<H: HashKind>(
                     }
                 }
             }
+        }
+        if opts.auto && matches!(automatic::<H>(ctx), Ok(Some(false))) {
+            eprintln!("warning: There are too many unreachable loose objects; run 'git prune' to remove them.");
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {

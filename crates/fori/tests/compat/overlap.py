@@ -174,10 +174,13 @@ def stderr_excerpt(msg, limit):
 
 
 class Repo:
-    def __init__(self, base, exe, trace, table, seed=None):
+    def __init__(self, base, exe, trace, table, seed=None, *, existing=None):
         self.base, self.exe, self.trace = base, exe, trace
-        self.root = base / 'repo'
-        self.root.mkdir(parents=True)
+        self.upstream = existing.git if existing else GIT
+        self.root = existing.root if existing else base / 'repo'
+        base.mkdir(parents=True, exist_ok=True)
+        if not existing:
+            self.root.mkdir()
         self.dot = self.root / '.git'
         self.packs = self.dot / 'objects/pack'
         self.env = dict(HOME=str(base), PATH=str(GIT.parent) + os.pathsep + os.defpath,
@@ -189,7 +192,9 @@ class Repo:
                         GIT_AUTHOR_DATE='1750000000 +0000', GIT_COMMITTER_DATE='1750000000 +0000',
                         GIT_EDITOR=':', GIT_SEQUENCE_EDITOR=':', GIT_TERMINAL_PROMPT='0',
                         GIT_NO_LAZY_FETCH='1', LC_ALL='C', TZ='UTC')
-        if seed:
+        if existing:
+            self.env = existing.env
+        elif seed:
             shutil.copytree(seed.root, self.root, dirs_exist_ok=True)
             self.a, self.b = seed.a, seed.b
         else:
@@ -229,7 +234,7 @@ class Repo:
         """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
         op, path = point.split(' ', 1)
         hit, go = self.base / 'hit', self.base / 'go'
-        left, right = (self.exe, GIT) if pause_candidate else (GIT, self.exe)
+        left, right = (self.exe, self.upstream) if pause_candidate else (self.upstream, self.exe)
         env = dict(self.env, **self.trace, OV_OP=op, OV_PATH=path, OV_HIT=str(hit), OV_GO=str(go))
         hit2, go2 = self.base / 'hit2', self.base / 'go2'
         if next_gate:

@@ -88,6 +88,7 @@ struct Options {
     cruft_limit: u64,
     expiry: u64,
     expire_logs: bool,
+    incremental_gc: bool,
 }
 
 impl Options {
@@ -99,6 +100,7 @@ impl Options {
             blob_limit: None,
             cruft_limit: 0,
             expire_logs: false,
+            incremental_gc: false,
             selection: Selection::Incremental,
             bases: BasePacks::None,
             delete: false,
@@ -394,6 +396,7 @@ pub(super) fn gc<H: HashKind>(
     opts.local = true;
     opts.expiry = expiry;
     opts.expire_logs = expire_logs;
+    opts.incremental_gc = !full;
     if full {
         opts.bases = bases;
         opts.selection = if cruft && expiry != u64::MAX { Selection::Cruft } else { Selection::Loosen };
@@ -619,7 +622,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             // Don't discard a newer loose age on the strength of that pack.
             cruft::Ages::check(&pack, stamp)?;
             pack.verify_source()?;
-            if opts.delete {
+            // Auto GC keeps these loose copies in duplicate cleanup and
+            // expires only objects in its pre-repack pruning horizon.
+            if opts.delete && !opts.incremental_gc {
                 count_objects::loose_files::<H>(root, |_, id| {
                     if let Some(id) = id
                         && pack.catalog.find(&id)?.is_some()

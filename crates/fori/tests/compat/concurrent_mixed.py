@@ -42,6 +42,72 @@ def stash_tip(repo, tree, head, ident, token):
     return repo.setup('hash-object', '-t', 'commit', '--stdin', data=work).strip(), parent
 
 
+def stopped_stash(opts, base, log, shared):
+    """Replay the epoch-three pack contents and require both publication gates."""
+    import overlap
+
+    trace = overlap.build_trace(base)
+    overlap.require_dynamic(opts.fori, trace, base)
+    seed(shared)
+    shelf = worktree(shared, 'shelf')
+    git = shared.setup
+    head = oid(shared, 'HEAD')
+    for epoch in (1, 2, 3):
+        shared.write('a', f'{epoch}\n'.encode())
+        git('add', 'a')
+        tree = git('write-tree').strip()
+        if epoch == 3:
+            git('pack-objects', '.git/objects/pack/pack', data=oid(shared, ':a') + b'\n')
+        git('commit', '-qm', str(epoch))
+        if epoch < 3:
+            git('repack', '-ad')
+    shelf.write('a', b'3\n')
+    shelf.setup('add', 'a')
+    git('hash-object', '-w', '--stdin', data=b'cruft 3\n')
+    shared.write('entry-3-1', b'entry-3-1\n')
+    git('add', 'entry-3-1')
+    tip, parent = stash_tip(shelf, tree, head, git('var', 'GIT_AUTHOR_IDENT').strip(), '3')
+    objects = shared.root / '.git/objects'
+    loose = objects / parent[:2].decode() / parent[2:].decode()
+    record = oid(shared, 'HEAD')
+    live = objects / record[:2].decode() / record[2:].decode()
+    writer = overlap.Repo(base/'writer', opts.fori, trace, None, existing=shared)
+    collector = overlap.Repo(base/'collector', opts.fori, trace, None, existing=shared)
+
+    def receipt(stage, **fields):
+        print(json.dumps(dict(stage=stage, parent=parent.decode(), tip=tip.decode(), **fields)), file=log, flush=True)
+
+    def collect():
+        overlap.check(loose.is_file(), 'missing loose index parent at link')
+        receipt('parent-linked')
+        writer.run('maintenance run --no-detach --task=loose-objects', exe=opts.fori).check_returncode()
+        pack, = (objects/'pack').glob('loose-*.pack')
+        rows = git('verify-pack', '-v', str(pack)).splitlines()
+        ids = {row.split()[0] for row in rows if row}
+        overlap.check({record, parent} <= ids and tip not in ids and live.is_file(), 'wrong maintenance batch')
+
+        def pruned():
+            overlap.check(pack.exists() and loose.is_file(), 'prune consumed the pending parent')
+            overlap.check(not live.exists(), 'prune did not remove the live duplicate')
+            receipt('pruned-before-retirement', pack=pack.name, size=pack.stat().st_size)
+
+        collector.overlap('repack -ad', 'rename .idx', 'prune-packed', receipt=pruned)
+        overlap.check(not collector.errors, collector.errors)
+        overlap.check(not pack.exists() and loose.is_file(), 'retirement did not leave the loose parent')
+        git('cat-file', '-e', parent)
+        receipt('retired')
+
+    writer.overlap('-C ../shelf stash push -m 3', 'after-link ' + parent[2:].decode(),
+                   'rev-parse HEAD', pause_candidate=True, receipt=collect)
+    overlap.check(not writer.errors, writer.errors)
+    overlap.check(oid(shared, 'refs/stash') == tip and oid(shared, 'refs/stash^2') == parent, 'wrong stash')
+    for rev in ('refs/stash^{tree}', 'refs/stash^2^{tree}'):
+        overlap.check(oid(shared, rev) == tree, rev)
+    git('fsck', '--full')
+    receipt('verified')
+    print('PASS stopped stash: live duplicate pruned, pending parent survived retirement, both trees and fsck verified')
+
+
 def exercise(opts, base, log, shared, peer):
     rng = random.Random(opts.seed)
     for r in (shared, peer):
@@ -227,8 +293,12 @@ if __name__ == '__main__':
     p.add_argument('--seconds', type=int, default=30)
     p.add_argument('--log', type=Path, required=True)
     p.add_argument('--controls', action='store_true')
-    p.add_argument('--pack-race', action='store_true', help='overlap both collectors with writers and packed sources')
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument('--stopped-stash', action='store_true', help='force stash publication across pack retirement')
+    mode.add_argument('--pack-race', action='store_true', help='overlap both collectors with writers and packed sources')
     opts = p.parse_args()
+    if opts.controls and opts.stopped_stash:
+        p.error('--stopped-stash requires a live run without --controls')
     if opts.controls:
         mixed_cuts.controls()
         controls(opts, check)
@@ -237,7 +307,10 @@ if __name__ == '__main__':
             base = Path(tmp).resolve()
             repos = [Repo(base/side, opts.upstream, opts.kind) for side in ('shared', 'peer')]
             try:
-                exercise(opts, base, log, *repos)
+                if opts.stopped_stash:
+                    stopped_stash(opts, base, log, repos[0])
+                else:
+                    exercise(opts, base, log, *repos)
             except Exception:
                 try:
                     pack_race.failure_evidence(opts.log.with_suffix('.failure'), repos)

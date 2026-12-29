@@ -253,6 +253,50 @@ def check_loose(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_auto_retention(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('config', 'gc.auto', '6700')
+    git('repack', '-ad')
+    root = repo.root / '.git'
+    log = root / 'gc.log'
+    hook = repo.write('.git/hooks/pre-auto-gc', b'#!/bin/sh\necho ran >>runs\n')
+    hook.chmod(0o755)
+    runs = repo.root / 'runs'
+    # With the default threshold only the 28th name in fanout 17 triggers GC.
+    def sample():
+        for i in range(100000):
+            data = f'pending-{i}'.encode()
+            raw = f'blob {len(data)}\0'.encode() + data
+            if hashlib.new(repo.algo, raw).digest()[0] == 0x17:
+                yield data
+
+    blobs = sample()
+    for _ in range(28):
+        git('hash-object', '-w', '--stdin', data=next(blobs))
+    candidate(repo, tool, 'gc', '--no-detach')
+    assert len(list((root / 'objects/17').iterdir())) == 28
+    for _ in range(2):
+        candidate(repo, tool, 'gc', '--auto', '--no-detach')
+    assert not runs.exists() and not log.exists()
+    for _ in range(27):
+        git('hash-object', '-w', '--stdin', data=next(blobs))
+    candidate(repo, tool, 'gc', '--auto', '--no-detach')
+    assert not runs.exists()
+    git('hash-object', '-w', '--stdin', data=next(blobs))
+    before = objects(repo)
+    candidate(repo, tool, 'gc', '--auto')
+    end = monotonic() + 30
+    while not log.exists() or (root / 'gc.pid').exists():
+        assert monotonic() < end, 'detached GC did not finish with a warning'
+        sleep(.05)
+    assert log.read_bytes() == b"warning: There are too many unreachable loose objects; run 'git prune' to remove them.\n"
+    code, _, err = repo.call(tool, ['gc', '--auto'])
+    assert code == 0 and b'The last gc run reported' in err and runs.read_bytes() == b'ran\n'
+    assert objects(repo) == before
+    git('fsck', '--full')
+
+
 def check_detach(repo, tool):
     seed(repo)
     gitdir = repo.root / '.git'
@@ -1414,7 +1458,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'auto-retention', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters'])
     parser.add_argument('--case', choices=cases, action='append')
@@ -1496,6 +1540,8 @@ def main():
                 check_source_pin(repo, args.fori.resolve())
             elif case == 'strategy':
                 check_strategy(repo, args.fori.resolve())
+            elif case == 'auto-retention':
+                check_auto_retention(repo, args.fori.resolve())
             elif case == 'loose':
                 check_loose(repo, args.fori.resolve())
             elif case == 'detach':
