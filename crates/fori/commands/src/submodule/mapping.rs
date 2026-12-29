@@ -113,6 +113,9 @@ pub(super) fn validate(raw: &[u8]) -> Result<()> {
     RepoPath::checked(raw, true, true)?;
     if raw.starts_with(b"-")
         || raw.contains(&b'\\')
+            && raw.split(|&b| b == b'\\').any(|part| {
+                part.is_empty() || !part.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
         || raw.contains(&b':') && !literal_colon(raw)
         || raw.iter().any(u8::is_ascii_control)
     {
@@ -247,8 +250,11 @@ mod tests {
     #[test]
     fn untrusted_manifest() {
         assert!(validate(b"su:b").is_ok());
+        assert!(validate(br"sub\with\backslash").is_ok());
         for raw in [
             b"C:dir".as_slice(),
+            br"sub\..\escape",
+            br"\server\share",
             b":(glob)unsafe",
             b"ssh://host",
             b"user@host:repo",

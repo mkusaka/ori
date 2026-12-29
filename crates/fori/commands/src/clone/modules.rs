@@ -71,6 +71,37 @@ pub(crate) fn missing_reference(repo: &Repository, name: &[u8]) -> Result<Option
     Ok(None)
 }
 
+#[derive(Default)]
+pub(crate) struct References {
+    pub(crate) paths: Vec<PathBuf>,
+    pub(crate) dissociate: bool,
+}
+
+impl References {
+    // Check every requested store before registering any child. Clone rechecks at use.
+    pub(crate) fn check(&self, ctx: &Context<'_>, policy: Policy) -> Result<()> {
+        if self.paths.is_empty() {
+            return Ok(());
+        }
+        let config = Config::standalone(&ctx.cwd, &ctx.overrides)?;
+        if policy.depth.is_some()
+            || policy.filter.is_some()
+            || config.raw("core.alternaterefscommand").is_some()
+            || config.raw("core.alternaterefsprefixes").is_some()
+        {
+            return Err(Error::unsupported("submodule reference with partial history or custom enumeration"));
+        }
+        let args = super::reference::protected(&ctx.cwd, &config, &ctx.overrides);
+        for path in &self.paths {
+            if path.as_os_str().is_empty() {
+                return Err(Error::invalid("empty submodule reference"));
+            }
+            super::reference::resolve(&ctx.cwd, &args, path, false, ctx.repo.layout.format)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Policy {
     pub(crate) jobs: Option<usize>,
@@ -399,21 +430,21 @@ impl<H: HashKind> Job<'_, H> {
 pub(crate) fn checkout<'a, H: HashKind>(
     standalone: Standalone<'a>,
     url: &[u8],
-    dest: PathBuf,
-    admin: PathBuf,
+    (dest, admin): (PathBuf, PathBuf),
     quiet: bool,
     target: Option<fori_core::Id<H>>,
     policy: Policy,
+    references: &References,
 ) -> Result<Context<'a>> {
-    install(
-        standalone,
-        url,
-        (dest, admin, None),
-        quiet,
-        target.map_or(Target::None, Target::Pinned),
-        policy,
-        Vec::new(),
-    )
+    let mut args = Vec::new();
+    for path in &references.paths {
+        args.push("--reference".into());
+        args.push(path.as_os_str().to_owned());
+    }
+    if references.dissociate {
+        args.push("--dissociate".into());
+    }
+    install(standalone, url, (dest, admin, None), quiet, target.map_or(Target::None, Target::Pinned), policy, args)
 }
 
 enum Target<H: HashKind> {

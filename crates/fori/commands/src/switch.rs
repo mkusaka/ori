@@ -1015,7 +1015,7 @@ pub(crate) fn check_pull<H: HashKind>(
     to: Id<H>,
     downloads: &nested::Downloads,
 ) -> Result<()> {
-    let extras = Extras { recursion: Some(nested::Phase::Check(0, Some(downloads))), ..Extras::EMPTY };
+    let extras = Extras { recursion: Some(nested::Phase::Check(0, Some(downloads), b"")), ..Extras::EMPTY };
     if !install(ctx, objects, Some(from), to, Operation::Integrate, false, extras)? {
         return Err(Error::invalid("recursive pull would overwrite local changes"));
     }
@@ -1724,7 +1724,15 @@ fn install_checked<H: HashKind>(
         if let Some(batch) = &mut nested
             && (discard || operation == Operation::Merge || index == prior || index == next)
         {
-            batch.record(ctx, path, index, next)?;
+            if operation != Operation::Switch {
+                batch.record(ctx, path, index, next)?;
+            } else if !batch.try_record(ctx, path, index, next)? {
+                let label = String::from_utf8_lossy(path);
+                eprintln!(
+                    "error: Submodule '{label}' could not be updated.\nerror: Cannot update submodule:\n\t{label}\n\nAborting"
+                );
+                return Ok(false);
+            }
         }
         if !discard && matches!(state.decide(Mode::IndexOnly), Ok(Change::Keep)) {
             // A staged deletion can leave an untracked file behind, even
@@ -2114,7 +2122,16 @@ fn install_checked<H: HashKind>(
                     String::from_utf8_lossy(path.as_bytes())
                 );
             } else if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
-                eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path.as_bytes()));
+                let prefix = match recursion {
+                    Some(nested::Phase::Check(_, _, name)) if !name.is_empty() => {
+                        format!("{}/", String::from_utf8_lossy(name))
+                    }
+                    _ => String::new(),
+                };
+                eprintln!(
+                    "error: Entry '{prefix}{}' not uptodate. Cannot merge.",
+                    String::from_utf8_lossy(path.as_bytes())
+                );
             } else if let Some(retry) = retry
                 && (!reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
                     || changes.as_ref().is_some_and(|out| !out.is_empty()))

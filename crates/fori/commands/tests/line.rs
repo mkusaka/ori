@@ -28,6 +28,7 @@ fn main() -> Test {
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
+        Fixture::new(hash)?.missing_module_reference()?;
         Fixture::new(hash)?.module_template()?;
         Fixture::new(hash)?.remove_busy_checkout()?;
         Fixture::new(hash)?.manual_resolution()?;
@@ -730,15 +731,61 @@ echo post >>.git/seen"#,
         Ok(())
     }
 
+    fn missing_module_reference(&self) -> Test {
+        self.setup(&["-c", "protocol.file.allow=always", "submodule", "add", "./", "child"])?;
+        self.setup(&["commit", "-qm", "child"])?;
+        self.setup(&["clone", "-q", ".", "copy"])?;
+        let copy = self.dir.join("copy");
+        let config = fs::read(copy.join(".git/config"))?;
+        let result = self
+            .command(true)?
+            .args([
+                "-C",
+                "copy",
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--reference",
+                "..",
+                "--reference",
+                "missing",
+            ])
+            .output()?;
+        assert_eq!(result.status.code(), Some(128));
+        assert!(String::from_utf8_lossy(&result.stderr).contains("reference repository 'missing'"));
+        assert_eq!(fs::read(copy.join(".git/config"))?, config);
+        assert!(!copy.join(".git/modules").exists());
+        assert!(fs::read_dir(copy.join("child"))?.next().is_none());
+        Ok(())
+    }
+
     fn add_shallow(&self) -> Test {
         self.setup(&["commit", "--allow-empty", "-qm", "tip"])?;
         let url = format!("file://{}", self.dir.canonicalize()?.display());
-        self.driver(&["-c", "protocol.file.allow=always", "submodule", "add", "--depth=1", &url, "child"])?;
+        let add = self
+            .command(true)?
+            .args(["-c", "protocol.file.allow=always", "submodule", "add", "--progress", "--depth=1", &url, "child"])
+            .output()?;
+        assert!(add.status.success());
+        assert!(add.stderr.contains(&b'%'));
         assert_eq!(self.setup(&["-C", "child", "rev-list", "--count", "HEAD"])?.stdout, b"1\n");
         assert_eq!(self.setup(&["rev-parse", ":child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
         // Simulate an interrupted first add after both configuration files were published.
         self.setup(&["reset", "-q", "HEAD", "--", "child", ".gitmodules"])?;
-        self.driver(&["-c", "protocol.file.allow=always", "submodule", "add", "--depth=1", &url, "child"])?;
+        let retry = ["-c", "protocol.file.allow=always", "submodule", "add", "--depth=1", &url, "child"];
+        let index = self.dir.join(".git/modules/child/index");
+        let saved = fs::read(&index)?;
+        fs::remove_file(&index)?;
+        self.write("child/a", b"partial")?;
+        let failed = self.command(true)?.args(retry).output()?;
+        assert_eq!(failed.status.code(), Some(128));
+        assert_eq!(fs::read(self.dir.join("child/a"))?, b"partial");
+        assert!(self.setup(&["ls-files", "child", ".gitmodules"])?.stdout.is_empty());
+        self.write("child/a", b"one\n")?;
+        fs::write(index, saved)?;
+        self.driver(&retry)?;
         assert_eq!(self.setup(&["rev-parse", ":child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
         self.write(".git/modules/child/index.lock", b"peer")?;
         let result = self.command(true)?.args(["submodule", "deinit", "child"]).output()?;

@@ -302,7 +302,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let linked = layout.git_dir != layout.common_dir && common.is_none();
                 let absolute_common =
                     common.as_ref().is_some_and(|dir| Path::new(dir).is_absolute()) && shared_path(path.as_bytes());
-                if absolute.unwrap_or(linked || absolute_common) {
+                let resolved = if path == "index" {
+                    ctx.repo.local_env("GIT_INDEX_FILE").map_or_else(
+                        || {
+                            layout.worktree.as_ref().is_some_and(|root| root.join(".git").is_file())
+                                || ctx.git_dir.as_ref().is_some_and(|dir| Path::new(dir).is_absolute())
+                        },
+                        |index| Path::new(&index).is_absolute(),
+                    )
+                } else {
+                    linked || absolute_common
+                };
+                if absolute.unwrap_or(resolved) {
                     line(target.as_os_str().as_bytes());
                 } else {
                     let mut result = relative(&ctx.cwd, &target);

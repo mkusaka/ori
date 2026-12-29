@@ -115,7 +115,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
-            let (action, repo, image) = Removal::check(&dir, repo, entry.id, force, &display, ctx.optional_locks)?;
+            let (action, repo, image) = Removal::check(&dir, repo, entry.id, force, &display, ctx)?;
             if staged.contains(entry.path) {
                 // An embedded repository must survive even when the staged gitlink vetoes removal.
                 if let Some(plan) = migration {
@@ -250,9 +250,14 @@ impl Removal {
         target: Id<H>,
         force: bool,
         display: &[u8],
-        optional_locks: bool,
+        parent: &Context<'_>,
     ) -> Result<(Self, Repository, stage::Snapshot<H>)> {
+        let hints = parent.repo.config.boolean("advice.rmhints", true)?;
         let modified = || {
+            eprintln!("error: the following file has local modifications:\n    {}", String::from_utf8_lossy(display));
+            if hints {
+                eprintln!("(use --cached to keep the file, or -f to force removal)");
+            }
             Error::invalid(format!(
                 "Submodule work tree '{}' contains local modifications; use '-f' to discard them",
                 String::from_utf8_lossy(display)
@@ -310,7 +315,7 @@ impl Removal {
                     return Err(modified());
                 }
                 let stat = fori_index::StatData::from(&meta);
-                if stat != entry.stat {
+                if !entry.stat.matches(&stat, repo.policies()?.stat) {
                     updates.push(name, Action::Refresh(stat));
                 }
             }
@@ -324,7 +329,7 @@ impl Removal {
         if !force {
             if untracked {
                 // The dirtiness check refreshes clean tracked paths even when loose files veto removal.
-                child.optional_locks = optional_locks;
+                child.optional_locks = parent.optional_locks;
                 if !updates.is_empty()
                     && let Some(index) = LockedIndex::optional(&child, image)
                 {

@@ -19,6 +19,7 @@ pub(crate) struct Removal {
     directory: Directory,
     original: Original,
     replacement: Option<Vec<u8>>,
+    remove_manifest: Option<FileStat>,
 }
 
 #[derive(Default)]
@@ -252,6 +253,7 @@ impl Removal {
         base: &Snapshot<H>,
         target: fori_index::Entry<'_, H>,
         force: bool,
+        remove_manifest: Option<FileStat>,
         edits: &mut Updates<H>,
     ) -> Result<Option<Self>> {
         let name = target.path;
@@ -276,7 +278,9 @@ impl Removal {
             if hash_object(ObjectKind::Blob, bytes)? != entry.id {
                 return Err(Error::invalid("please stage your changes to .gitmodules or stash them to proceed"));
             }
-            if let Some(section) = section.as_deref() {
+            if remove_manifest.is_none()
+                && let Some(section) = section.as_deref()
+            {
                 let mut after = Vec::new();
                 let request = config::Request::Section { old: section, new: None };
                 if !matches!(config::edit::rewrite(bytes, request, &mut after)?, config::Outcome::Changed) {
@@ -288,7 +292,7 @@ impl Removal {
             }
         }
         let directory = directory(ctx, target, force, section.as_deref(), &ctx.repo.layout, 0)?;
-        Ok(directory.map(|directory| Self { name: name.to_vec(), directory, original, replacement }))
+        Ok(directory.map(|directory| Self { name: name.to_vec(), directory, original, replacement, remove_manifest }))
     }
 
     pub(crate) fn publish<H: HashKind>(
@@ -328,7 +332,7 @@ impl Removal {
                         admin.display()
                     ))
                 })?;
-                if self.original.is_some() && self.replacement.is_none() {
+                if self.original.is_some() && self.replacement.is_none() && self.remove_manifest.is_none() {
                     eprintln!(
                         "warning: Could not find section in .gitmodules where path={}",
                         String::from_utf8_lossy(&self.name)
@@ -338,6 +342,9 @@ impl Removal {
             if now.is_some() {
                 fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR)
                     .map_err(|e| Error::io("remove directory", p.leaf, e.into()))?;
+            }
+            if let Some(stat) = self.remove_manifest {
+                work_path::remove(root, MANIFEST, stat, &ctx.repo.layout.prefix)?;
             }
             let Some(lock) = lock else { return Ok(Vec::new()) };
             lock.commit()?;

@@ -24,13 +24,17 @@ struct Add<'a> {
     branch: Option<&'a [u8]>,
     force: bool,
     quiet: bool,
+    progress: bool,
     clone: crate::clone::modules::Policy,
+    references: crate::clone::modules::References,
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
     let mut clone = crate::clone::modules::Policy::default();
+    let mut progress = false;
+    let mut references = crate::clone::modules::References::default();
     while let Some(&arg) = iter.peek() {
         match arg {
             b"--" => {
@@ -39,10 +43,17 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
             }
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
-            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" | b"--depth" => {
+            b"--progress" | b"--no-progress" => progress = arg == b"--progress",
+            b"--dissociate" | b"--no-dissociate" => references.dissociate = arg == b"--dissociate",
+            a if let Some(value) = a.strip_prefix(b"--reference=") => {
+                references.paths = vec![OsStr::from_bytes(value).into()];
+            }
+            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" | b"--depth" | b"--reference" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == b"--depth" {
+                if arg == b"--reference" {
+                    references.paths = vec![OsStr::from_bytes(value).into()];
+                } else if arg == b"--depth" {
                     clone.depth = Some(crate::transfer::shallow::number(value)?);
                 } else if arg == b"--ref-storage-format" {
                     clone.refs = Some(crate::init::storage(value)?);
@@ -87,11 +98,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     }
     let normalized = revision::prefix_path(prefix, path)?;
     let path = normalized.as_slice();
-    if path.contains(&b'\\')
-        || path.contains(&b':')
-            && (explicit.is_none()
-                || !mapping::literal_colon(path)
-                || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
+    if path.contains(&b':')
+        && (explicit.is_none()
+            || !mapping::literal_colon(path)
+            || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../")))
         || name.is_some_and(|n| n.contains(&b':') && n != path)
     {
         return Err(Error::unsupported("submodule add path normalization"));
@@ -99,7 +109,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;
-    let opts = Add { path, name, url, branch, force, quiet, clone };
+    let opts = Add { path, name, url, branch, force, quiet, progress, clone, references };
     match ctx.repo.layout.format {
         Format::Sha1 => opts.execute::<Sha1>(ctx),
         Format::Sha256 => opts.execute::<Sha256>(ctx),
@@ -398,8 +408,13 @@ impl Add<'_> {
             )));
         }
         let resolved = url::resolve(ctx, self.url)?;
+        // Add tests raw wildmatch patterns, unlike init's pathspec selection.
+        let mut covered = false;
+        for value in ctx.repo.config.all("submodule.active") {
+            let pattern = value.ok_or_else(|| Error::invalid("missing submodule.active pathspec"))?;
+            covered |= fori_repo::Pattern::new(pattern, false, false).matches(self.path);
+        }
         // A failed final index write can leave a complete first registration on disk.
-        // Reconstruct it below rather than staging unrelated untracked manifest edits.
         let retry = !tracked && modules.contains_key(self.path);
         if !tracked && !retry && original.is_some() {
             // Preserve existing mappings and ignore settings, but do not stage arbitrary local config.
@@ -413,7 +428,7 @@ impl Add<'_> {
         }
         if retry {
             if ctx.repo.config.get(&format!("submodule.{name}.url")) != Some(resolved.as_ref())
-                || !ctx.repo.config.boolean(&format!("submodule.{name}.active"), false)?
+                || !ctx.repo.config.boolean(&format!("submodule.{name}.active"), covered)?
             {
                 return Err(Error::unsupported("untracked .gitmodules"));
             }
@@ -431,6 +446,10 @@ impl Add<'_> {
                 || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&child.layout.git_dir)
             {
                 return Err(Error::unsupported("submodule add layout"));
+            }
+            // A failed initial checkout can leave HEAD and partial files but no index.
+            if child.layout.git_dir != dir.join(".git") && !child.layout.index_file.is_file() {
+                return Err(Error::invalid("incomplete submodule checkout; inspect the child index before adding"));
             }
             let head = revision::head::<H>(&child.layout)?.id.ok_or_else(|| {
                 Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
@@ -469,12 +488,14 @@ impl Add<'_> {
                 self.branch,
                 self.force && self.clone.refs.is_none() && self.clone.depth.is_none(),
             )?;
+            if !plan.retained() {
+                self.references.check(ctx, self.clone)?;
+            }
             (None, Some(plan), head)
         };
         let cfg = &ctx.repo.config;
         let hooks = Hooks::new(&ctx.repo)?;
         if cfg.boolean("core.sparsecheckout", false)?
-            || cfg.raw("submodule.active").is_some()
             || hooks.find("post-index-change").is_some()
             || hooks.configured("post-index-change")?.next().is_some()
         {
@@ -531,7 +552,9 @@ impl Add<'_> {
         let saved = sync::read(&config)?;
         let mut local = saved.0.clone();
         pair(&mut local, name, "url", &resolved)?;
-        pair(&mut local, name, "active", b"true")?;
+        if !covered {
+            pair(&mut local, name, "active", b"true")?;
+        }
         let store = ctx.objects::<H>()?;
         let blob = hash_object::<H>(ObjectKind::Blob, &manifest)?;
         let tree = Worktree::open(root, cfg)?;
@@ -555,7 +578,7 @@ impl Add<'_> {
         checked.publish_paths(ctx, || {
             let mut stats = Vec::with_capacity(2);
             if let Some(plan) = fresh {
-                plan.attach(ctx, self.quiet, self.branch, self.clone)?;
+                plan.attach(ctx, self.quiet, self.branch, self.clone, self.progress, &self.references)?;
                 let dir =
                     tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing fresh submodule"))?;
                 stats.push((self.path.to_vec(), dir.stat));
