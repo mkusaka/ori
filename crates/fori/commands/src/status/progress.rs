@@ -1,9 +1,10 @@
 //! Read-only operation summaries, following Git wt-status.c. Resolve state
 //! from the worktree git directory, never the shared common directory.
 use super::{Context, Options, Record, long, output_error, revision};
-use fori_core::{Error, HashKind, Id, Result};
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
-use fori_refs::Resolved;
+use fori_refs::{RefName, Resolved};
+use fori_repo::RefStorage;
 use std::{
     io::{Read, Write},
     path::Path,
@@ -24,6 +25,8 @@ enum Operation {
 pub(super) struct Progress {
     op: Operation,
     bisect: bool,
+    /// Contents of CHERRY_PICK_HEAD or REVERT_HEAD.
+    replayed: Vec<u8>,
 }
 
 fn file(path: &Path) -> Result<Option<Vec<u8>>> {
@@ -42,8 +45,23 @@ fn file(path: &Path) -> Result<Option<Vec<u8>>> {
     }
     Ok(Some(data))
 }
+// These two are references: reftable keeps them outside plain files.
+fn marker(ctx: &Context<'_>, name: &str) -> Result<Option<Vec<u8>>> {
+    fn table<H: HashKind>(ctx: &Context<'_>, name: &str) -> Result<Option<Vec<u8>>> {
+        let head = crate::effects::refs::store::<H>(ctx)?.resolve(RefName::new(name.as_bytes())?)?;
+        Ok(head.id.map(|id| id.hex().as_bytes().to_vec()))
+    }
+    match (ctx.repo.layout.ref_storage, ctx.repo.layout.format) {
+        (RefStorage::Files, _) => file(&ctx.repo.layout.git_dir.join(name)),
+        (RefStorage::Reftable, Format::Sha1) => table::<Sha1>(ctx, name),
+        (RefStorage::Reftable, Format::Sha256) => table::<Sha256>(ctx, name),
+    }
+}
+
 impl Progress {
-    pub(super) fn detect(git: &Path) -> Result<Self> {
+    pub(super) fn detect(ctx: &Context<'_>) -> Result<Self> {
+        let git = &ctx.repo.layout.git_dir;
+        let mut replayed = Vec::new();
         let exists = |name: &str| {
             let p = git.join(name);
             p.try_exists().map_err(|e| Error::io("inspect status state", p, e))
@@ -54,9 +72,11 @@ impl Progress {
             if exists("rebase-apply/applying")? { Operation::Am } else { Operation::Apply }
         } else if exists("rebase-merge")? {
             Operation::Rebase
-        } else if exists("CHERRY_PICK_HEAD")? {
+        } else if let Some(id) = marker(ctx, "CHERRY_PICK_HEAD")? {
+            replayed = id;
             Operation::Cherry
-        } else if exists("REVERT_HEAD")? {
+        } else if let Some(id) = marker(ctx, "REVERT_HEAD")? {
+            replayed = id;
             Operation::Revert
         } else if git.join("sequencer").is_dir() {
             match file(&git.join("sequencer/todo"))?
@@ -72,7 +92,7 @@ impl Progress {
         } else {
             Operation::Idle
         };
-        Ok(Self { op, bisect: exists("BISECT_LOG")? })
+        Ok(Self { op, bisect: exists("BISECT_LOG")?, replayed })
     }
     pub(super) fn suppress_unstage(&self) -> bool {
         matches!(self.op, Operation::Merge | Operation::Cherry)
@@ -230,15 +250,15 @@ impl<H: HashKind> State<'_, '_, H> {
         Ok(())
     }
     fn replay(&self, out: &mut Vec<u8>) -> Result<()> {
-        let (name, verb, title, marker) = if self.opts.progress.op == Operation::Cherry {
-            ("cherry-pick", "cherry-picking", "Cherry-pick", "CHERRY_PICK_HEAD")
+        let (name, verb, title) = if self.opts.progress.op == Operation::Cherry {
+            ("cherry-pick", "cherry-picking", "Cherry-pick")
         } else {
-            ("revert", "reverting", "Revert", "REVERT_HEAD")
+            ("revert", "reverting", "Revert")
         };
-        let bytes = file(&self.ctx.repo.layout.git_dir.join(marker))?.unwrap_or_default();
+        let bytes = &self.opts.progress.replayed;
         let oid = Id::<H>::from_hex(bytes.trim_ascii());
         if oid.is_some() {
-            writeln!(out, "You are currently {verb} commit {}.", String::from_utf8_lossy(&self.short(&bytes)?))
+            writeln!(out, "You are currently {verb} commit {}.", String::from_utf8_lossy(&self.short(bytes)?))
         } else {
             writeln!(out, "{title} currently in progress.")
         }

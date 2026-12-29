@@ -251,7 +251,7 @@ fn report(
     opts.short_submodules = short && !porcelain && !opts.nul;
     if opts.long {
         opts.hints = hints && ctx.repo.config.boolean("advice.statushints", true)?;
-        opts.progress = progress::Progress::detect(&ctx.repo.layout.git_dir)?;
+        opts.progress = progress::Progress::detect(ctx)?;
     }
     if draft.is_none() && !porcelain && !opts.nul {
         opts.colours = ctx.colour("status")?;
