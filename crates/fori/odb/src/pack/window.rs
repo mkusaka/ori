@@ -20,7 +20,7 @@ pub(super) struct Scratch<H: HashKind> {
     pub(super) delta: Vec<u8>,
     pub(super) result: Vec<u8>,
     pub(super) chain: Vec<(u64, u64, u64)>,
-    pub(super) seen: std::collections::HashSet<u64>,
+    pub(super) seen: super::offsets::Offsets,
 }
 impl<H: HashKind> Window<H> {
     pub(super) fn cursor<'a>(&'a mut self, pack: Id<H>, region: Region<'a>) -> Cursor<'a, H> {

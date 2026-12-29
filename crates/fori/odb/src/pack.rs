@@ -1,4 +1,5 @@
 mod headers;
+mod offsets;
 mod window;
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};

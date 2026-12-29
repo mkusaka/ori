@@ -434,6 +434,64 @@ fn intermediate_delta_links_never_supply_target_headers() -> Test {
 }
 
 #[test]
+fn forward_ref_can_return_to_an_earlier_delta() -> Test {
+    fn check<H: HashKind>() -> Test {
+        use fori_core::{FileDigest, hash_object};
+        let source = Repo::new::<H>("turn-source")?;
+        let repo = Repo::new::<H>("turn-target")?;
+        let blob = |data| hash_object::<H>(ObjectKind::Blob, data);
+        let append = |n, byte| payload(&source, H::LEN, &[n, n + 1, 0x90, n, 1, byte]);
+        // Physical order C D A B E. E -> D -> C is descending, C -> B
+        // jumps forward, and B -> A goes backward across the turn.
+        let mut pack = b"PACK\0\0\0\x02\0\0\0\x05\x76".to_vec();
+        pack.extend_from_slice(blob(b"ab")?.as_bytes());
+        pack.extend(append(2, b'c')?);
+        let d = pack.len();
+        pack.extend([0x66, u8::try_from(d - 12)?]);
+        pack.extend(append(3, b'd')?);
+        let a = pack.len();
+        pack.push(0x31);
+        pack.extend(payload(&source, H::LEN, b"a")?);
+        let b = pack.len();
+        pack.extend([0x66, u8::try_from(b - a)?]);
+        pack.extend(append(1, b'b')?);
+        pack.push(0x76);
+        pack.extend_from_slice(blob(b"abcd")?.as_bytes());
+        pack.extend(append(4, b'e')?);
+        let mut digest = H::File::default();
+        digest.update(&pack);
+        let checksum = digest.finish();
+        pack.extend_from_slice(checksum.as_bytes());
+        repo.git(&["index-pack", "--strict", "--stdin"], &pack);
+        let tip = blob(b"abcde")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut data = Vec::new();
+        assert_eq!(store.read(&tip, &mut data)?, ObjectKind::Blob);
+        assert_eq!(data, b"abcde");
+        drop(store);
+
+        // Redirect B to D. Reopen so no verified body survives the change.
+        let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        *pack.get_mut(b + 1).ok_or("missing distance")? = u8::try_from(b - d)?;
+        fs::remove_file(&path)?;
+        fs::write(&path, &pack)?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.reader();
+        for _ in 0..20 {
+            assert!(reader.stored_header(&tip).is_err());
+        }
+        data.clear();
+        assert!(reader.read(&tip, &mut data).is_err());
+        assert!(data.is_empty());
+        assert_eq!(reader.read(&blob(b"a")?, &mut data)?, ObjectKind::Blob);
+        assert_eq!(data, b"a");
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn repeated_base_breaks_ref_delta_cycle() -> Test {
     cycle::<Sha1>()?;
     cycle::<Sha256>()

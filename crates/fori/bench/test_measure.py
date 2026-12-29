@@ -699,6 +699,35 @@ class Measurement(unittest.TestCase):
             listing = bench.git('verify-pack', '-v', index).splitlines()
             self.assertEqual(sum(len(row.split()) == 7 and row.split()[5] == b'7' for row in listing), 24)
 
+    def test_ref_delta_directions(self):
+        import delta_headers
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                delta_headers.check_directions(root, None, bench.A, True)
+            self.assertEqual(out.getvalue().count('12 ref-'), 6)
+            targets = []
+            for order, forward in [('backward', 0), ('forward', 9), ('turn', 3)]:
+                index, = (root / ('ref-' + order) / '.git/objects/pack').glob('*.idx')
+                entries = [line.split() for line in bench.git('verify-pack', '-v', index).splitlines()
+                           if b' blob ' in line]
+                offsets = {row[0]: int(row[4]) for row in entries}
+                bases = {row[0]: row[6] for row in entries if len(row) == 7}
+                tips = {row[0] for row in entries if len(row) == 7 and row[5] == b'9'}
+                self.assertEqual(len(tips), 12)
+                targets.append(tips)
+                for tip in tips:
+                    chain = [tip]
+                    for _ in range(9):
+                        chain.append(bases[chain[-1]])
+                    self.assertNotIn(chain[-1], bases)
+                    self.assertEqual(sum(offsets[a] < offsets[b] for a, b in zip(chain, chain[1:])), forward)
+            self.assertEqual(targets[0], targets[1])
+            self.assertEqual(targets[0], targets[2])
+
     def test_pack_stream_controls(self):
         import delta_headers
 
