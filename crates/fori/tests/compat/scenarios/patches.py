@@ -139,6 +139,110 @@ def columns(r):
     yield step('column', '--raw-mode=17', '--padding=2', '--width=24', '--nl=!', data=data)
 
 
+def apply_destination(r):
+    r.write('base', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('new', b'incoming\n')
+    r.setup('add', 'new')
+    patch = r.setup('diff', '--cached')
+    r.setup('reset', '-q', '--hard')
+    r.write('new', b'local\n')
+    yield step('apply', '--index', '-v', data=patch)
+    yield step('apply', '--quiet', data=patch)
+    r.setup('add', '-N', 'new')
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--cached', '--check', data=patch)
+    r.setup('add', 'new')
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--cached', data=patch)
+    assert (r.root / 'new').read_bytes() == r.setup('show', ':new') == b'local\n'
+
+
+def apply_rename_preimage(r):
+    old, new = 'before\tname', 'after\tname'
+    r.write(old, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', old, new)
+    patch = r.setup('diff', '-M', '--cached')
+    r.setup('reset', '-q', '--hard')
+    r.write(new, b'occupied\n')
+    yield step('apply', '-v', data=patch)
+    r.write(old, b'unsaved edit\n')
+    yield step('apply', '--index', '-v', data=patch)
+    r.setup('rm', '-q', '--cached', old)
+    yield step('apply', '--cached', '-v', data=patch)
+    (r.root / old).unlink()
+    yield step('apply', '-v', data=patch)
+    assert (r.root / new).read_bytes() == b'occupied\n'
+    r.setup('reset', '-q', '--hard')
+    (r.root / old).unlink()
+    yield step('apply', '--index', '-v', data=patch)
+    assert (r.root / old).read_bytes() == b'base\n'
+    assert (r.root / new).read_bytes() == b'occupied\n'
+    (r.root / new).unlink()
+    yield step('apply', '-v', data=patch)
+    assert (r.root / new).read_bytes() == b'base\n'
+
+
+def apply_rename_reject(r):
+    old, new = 'before\tname', 'after\nname'
+    r.write(old, b'a\nb\nc\nd\ne\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', old, new)
+    r.write(new, b'a\nb\nc\nd\nf\n')
+    r.setup('add', '.')
+    patch = r.setup('diff', '--cached', '-M')
+    r.setup('reset', '-q', '--hard')
+    r.write(old, b'local\n')
+    yield step('apply', '-v', data=patch)
+    assert (r.root / old).read_bytes() == b'local\n'
+    yield step('apply', '--reject', data=patch)
+    assert (r.root / new).read_bytes() == b'local\n'
+    assert (r.root / (new + '.rej')).read_bytes().endswith(b'-e\n+f\n')
+
+
+def apply_sparse_obstruction(r):
+    sparse_patch_base(r)
+    r.setup('rm', '-q', 'out/b')
+    r.write('out/n', b'incoming\n')
+    patch = sparse_patch_input(r)
+    r.write('out/b', b'unsaved\n')
+    r.write('out/n', b'untracked\n')
+    yield step('apply', '--index', data=patch)
+    assert (r.root / 'out/b').read_bytes() == b'unsaved\n'
+    assert (r.root / 'out/n').read_bytes() == b'untracked\n'
+    assert r.setup('show', ':out/b') == b'out/b\n'
+
+
+def am_stat_preimage(r):
+    r.write('p', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('p', b'next\n')
+    r.setup('commit', '-qam', 'next')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '-q', '--hard', 'HEAD^')
+    os.utime(r.root / 'p', (1700000000,) * 2)
+    yield step('apply', '--index', '--check', data=mail)
+    yield step('am', data=mail)
+    assert r.setup('show', 'HEAD:p') == b'next\n'
+
+
+def am_sparse_occupied(r):
+    sparse_patch_base(r)
+    r.write('out/n', b'incoming\n')
+    mail = sparse_patch_input(r, mail=True)
+    r.write('out/n', b'untracked\n')
+    yield step('am', data=mail)
+    assert (r.root / 'out/n').read_bytes() == b'untracked\n'
+    (r.root / 'out/n').unlink()
+    yield step('am', '--retry')
+    assert r.setup('show', 'HEAD:out/n') == b'incoming\n'
+
+
 def apply_missing(r):
     r.write('a', b'a\n')
     r.setup('add', 'a')
@@ -2071,6 +2175,12 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
+         'patches.apply-destination': apply_destination,
+         'patches.apply-rename-preimage': apply_rename_preimage,
+         'patches.apply-rename-reject': apply_rename_reject,
+         'patches.apply-sparse-obstruction': apply_sparse_obstruction,
+         'patches.am-stat-preimage': am_stat_preimage,
+         'patches.am-sparse-occupied': am_sparse_occupied,
          'patches.apply-missing': apply_missing, 'patches.apply-multiple': apply_multiple,
          'patches.apply-series': apply_series, 'patches.column': columns,
          'patches.am': series, 'patches.am-conflict': am_conflict,

@@ -101,19 +101,44 @@ pub(super) struct Source {
     pub mode: Option<u32>,
     pub bytes: Vec<u8>,
 }
-impl Source {
-    pub(super) fn local(root: &Path, patch: &Patch<'_>, vacated: bool) -> Result<Option<Self>> {
-        if !vacated
-            && patch.old != patch.new
-            && let Some(new) = &patch.new
-            && files::stat(root, new)?.is_some()
-        {
-            return Ok(None);
+pub(super) enum Preimage {
+    Ready(Source),
+    Missing,
+    Mismatch,
+}
+
+// Check the source first, then the index before the worktree at the destination.
+pub(super) fn obstruction<H: HashKind>(
+    root: &Path,
+    index: Option<&Snapshot<H>>,
+    name: &[u8],
+    target: Target,
+) -> Result<Option<&'static [u8]>> {
+    if target != Target::Worktree
+        && let Some(index) = index
+        && let Some(entry) = index.index.cursor().get(name, 0)?
+    {
+        if !entry.flags.intent_to_add {
+            return Ok(Some(b"already exists in index"));
         }
-        let empty = Self { identity: None, mode: None, bytes: Vec::new() };
-        let Some(old) = &patch.old else { return Ok(Some(empty)) };
-        let Some(id) = preimage(root, old, patch)? else { return Ok(patch.may_create.then_some(empty)) };
-        Ok(Some(Self { identity: Some(id), mode: Some(id.mode()), bytes: files::read(root, old, id)? }))
+        if target != Target::Cached {
+            return Ok(Some(b"does not match index"));
+        }
+    }
+    if target != Target::Cached && files::stat(root, name)?.is_some() {
+        return Ok(Some(b"already exists in working directory"));
+    }
+    Ok(None)
+}
+
+impl Source {
+    pub(super) fn local(root: &Path, patch: &Patch<'_>) -> Result<Preimage> {
+        let empty = Preimage::Ready(Self { identity: None, mode: None, bytes: Vec::new() });
+        let Some(old) = &patch.old else { return Ok(empty) };
+        let Some(id) = preimage(root, old, patch)? else {
+            return Ok(if patch.may_create { empty } else { Preimage::Missing });
+        };
+        Ok(Preimage::Ready(Self { identity: Some(id), mode: Some(id.mode()), bytes: files::read(root, old, id)? }))
     }
     pub(super) fn load<H: HashKind>(
         ctx: &Context<'_>,
@@ -123,14 +148,14 @@ impl Source {
         opts: &Options,
         vacated: bool,
         mut clean: impl FnMut(&[u8], &mut Self) -> Result<()>,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Preimage> {
         let target = opts.target;
         let three = opts.mail_subject.is_some() || (opts.three && patch.old.is_none());
         let root = if target == Target::Cached { &ctx.cwd } else { ctx.root()? };
         if target == Target::Worktree {
-            let mut source = Self::local(root, patch, vacated)?;
+            let mut source = Self::local(root, patch)?;
             // A patch with CRLF context describes the raw worktree preimage.
-            if let (Some(name), Some(data)) = (&patch.old, &mut source)
+            if let (Some(name), Preimage::Ready(data)) = (&patch.old, &mut source)
                 && !patch
                     .hunks
                     .iter()
@@ -153,17 +178,8 @@ impl Source {
         } else {
             false
         };
-        if !vacated
-            && !addition
-            && patch.old != patch.new
-            && let Some(new) = &patch.new
-            && (target != Target::Cached && files::stat(root, new)?.is_some()
-                || cursor.get(new, 0)?.is_some_and(|entry| target != Target::Cached || !entry.flags.intent_to_add))
-        {
-            return Ok(None);
-        }
         let mut source = Self { identity: None, mode: None, bytes: Vec::new() };
-        let Some(name) = (if addition { &patch.new } else { &patch.old }) else { return Ok(Some(source)) };
+        let Some(name) = (if addition { &patch.new } else { &patch.old }) else { return Ok(Preimage::Ready(source)) };
         if target != Target::Cached
             && let Some(id) = preimage(root, name, patch)?
         {
@@ -173,17 +189,30 @@ impl Source {
         }
         let Some(entry) = cursor.get(name, 0)? else {
             let deleted = three && patch.old == patch.new && patch.index.is_some();
-            return Ok(((patch.may_create || deleted) && source.identity.is_none()).then_some(source));
+            return Ok(if (patch.may_create || deleted) && source.identity.is_none() {
+                Preimage::Ready(source)
+            } else {
+                Preimage::Missing
+            });
         };
         if entry.flags.intent_to_add && target == Target::Both {
-            return Ok(None);
+            return Ok(Preimage::Mismatch);
         }
         let link = entry.mode == 0o120000 && patch.before == Some(0o120000);
-        if entry.flags.skip_worktree
-            && (three || source.identity.is_some() || !ctx.repo.config.boolean("core.sparsecheckout", false)?)
-            || !link && !matches!(entry.mode, 0o100644 | 0o100755)
-        {
+        if !link && !matches!(entry.mode, 0o100644 | 0o100755) {
             return Err(Error::unsupported("nonregular patch index entry"));
+        }
+        if entry.flags.skip_worktree {
+            if three || !ctx.repo.config.boolean("core.sparsecheckout", false)? {
+                return Err(Error::unsupported("nonregular patch index entry"));
+            }
+            if source.identity.is_some() {
+                // A present excluded file must not be replaced using the indexed blob.
+                if opts.am || opts.reject || opts.multiple {
+                    return Err(Error::unsupported("materialized sparse patch preimage"));
+                }
+                return Ok(Preimage::Mismatch);
+            }
         }
         if source.identity.is_none() {
             if store.read(&entry.id, &mut source.bytes)? != ObjectKind::Blob {
@@ -192,16 +221,17 @@ impl Source {
         } else {
             clean(name, &mut source)?;
             let policy = working::policy(ctx)?;
-            let Some(id) = source.identity else { return Ok(None) };
-            if !entry.stat.matches(&id.stat, policy)
+            let Some(id) = source.identity else { return Ok(Preimage::Mismatch) };
+            // am refreshes clean stat-only changes before applying a letter.
+            if !opts.am && !entry.stat.matches(&id.stat, policy)
                 || policy.file_mode && source.mode != Some(entry.mode)
                 || hash_object::<H>(ObjectKind::Blob, &source.bytes)? != entry.id
             {
-                return Ok(None);
+                return Ok(Preimage::Mismatch);
             }
         }
         source.mode = Some(entry.mode);
-        Ok(Some(source))
+        Ok(Preimage::Ready(source))
     }
 }
 fn preimage(root: &Path, name: &[u8], patch: &Patch<'_>) -> Result<Option<files::Identity>> {

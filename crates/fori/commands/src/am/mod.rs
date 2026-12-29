@@ -379,6 +379,7 @@ fn execute<'a, H: HashKind>(
         Ok(Vec::new())
     };
     let mut dirty = Vec::new();
+    let initial_index;
     if let Some(state) = &current {
         if state.interrupted() {
             let safety = state.safe(head)?;
@@ -463,6 +464,7 @@ fn execute<'a, H: HashKind>(
         if opts.action == Action::Retry && !staged(&snapshot)?.is_empty() {
             return Err(Error::invalid("Dirty index: cannot retry patches"));
         }
+        initial_index = snapshot;
         // Git reloads persisted options after the current letter. Date and
         // empty policies are invocation-only, including a resume invocation.
         saved.committer_date = opts.committer_date;
@@ -485,7 +487,8 @@ fn execute<'a, H: HashKind>(
         // Refuse known hook, configuration and index limitations before
         // consuming a piped mbox. Resumes may have staged resolutions.
         config(ctx)?;
-        dirty = staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?;
+        initial_index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        dirty = staged(&initial_index)?;
         let Some(input) = input(ctx, &opts)? else {
             eprintln!("Patch format detection failed.");
             return Ok(ExitStatus::Fatal);
@@ -558,13 +561,19 @@ fn execute<'a, H: HashKind>(
     if current_head.id != head || current_head.name != resolved.name {
         return Err(Error::invalid("HEAD changed while preparing am"));
     }
+    // Reading a piped series can block while another client stages unrelated files.
+    if !initial_index.unchanged(&ctx.repo.layout.index_file) {
+        return Err(Error::invalid("index changed while preparing am"));
+    }
+    let collapsed = initial_index.index.has_sparse_directories();
+    drop(initial_index);
     if let Some(state) = current.as_ref().filter(|state| state.interrupted())
         && (!state.safe(head)? || !staged(&Snapshot::<H>::read(&ctx.repo.layout.index_file)?)?.is_empty())
     {
         return Err(Error::invalid("state changed while preparing interrupted am"));
     }
-    if current.is_some() && opts.action != Action::Skip {
-        // The next mail may touch an unchanged path with stale stat data.
+    if current.is_some() && opts.action != Action::Skip && !collapsed {
+        // Sparse mail validates content after expansion; a full scan rejects materialized directories.
         refresh(ctx, &objects)?;
     }
     if record_resolution {

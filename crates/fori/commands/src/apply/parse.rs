@@ -25,6 +25,16 @@ impl Patch<'_> {
     pub(super) fn paths(&self) -> impl Iterator<Item = &Vec<u8>> {
         self.old.iter().chain(self.new.iter().filter(|_| self.old != self.new))
     }
+    pub(super) fn progress(&self, out: &mut Vec<u8>, prefix: &[u8], suffix: &[u8], quote: bool) {
+        out.extend_from_slice(prefix);
+        for (i, name) in self.paths().enumerate() {
+            if i != 0 {
+                out.extend_from_slice(b" => ");
+            }
+            fori_diff::quote_path(out, name, quote);
+        }
+        out.extend_from_slice(suffix);
+    }
     pub(super) fn gitlink(&self) -> bool {
         self.before == Some(0o160000) || self.after == Some(0o160000)
     }
