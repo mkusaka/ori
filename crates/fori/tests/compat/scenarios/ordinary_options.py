@@ -153,6 +153,82 @@ def status_monitor_query(r):
             'region_enter', 'region_leave']
 
 
+def streaming_tar(r):
+    r.write('.gitattributes', b'subst export-subst\nignored export-ignore\n')
+    r.write('first', bytes(range(256)) * 5 + b'!')
+    r.write('ignored', b'not in archive\n')
+    r.write('middle/small', b'x')
+    r.write('middle/stream', b'y' * 8192)
+    r.write('subst', b'$Format:%H$\n')
+    (r.root / 'link').symlink_to('middle/small')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    args = ('-c', 'core.bigFileThreshold=1', 'archive', '--format=tar')
+    yield step(*args, '--prefix=tree/', 'HEAD')
+    yield step(*args, '--add-virtual-file=last:done', 'HEAD', 'middle')
+    yield step(*args, 'HEAD', 'first', 'missing')
+    r.setup('repack', '-ad')
+    yield step(*args, 'HEAD')
+
+
+def sparse_status_base(r):
+    for name in ('in/a', 'out/a', 'out/deep/b', 'outside/c', 'extra/d'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'in')
+
+
+def sparse_status_present(r):
+    sparse_status_base(r)
+    index = r.root / '.git/index'
+    before = index.read_bytes()
+    r.write('out/new', b'untracked\n')
+    yield step('status', '--porcelain=v2')
+    assert index.read_bytes() == before
+    r.write('out/a', b'modified\n')
+    yield step('-c', 'sparse.expectFilesOutsideOfPatterns=true', 'status')
+    assert index.read_bytes() == before
+    yield step('--no-optional-locks', 'status', '--porcelain=v2', '-z', '--', 'out')
+    assert index.read_bytes() == before
+    yield step('status')
+    assert b'sdir' in index.read_bytes()
+    yield step('ls-files', '--sparse', '-t')
+    r.write('out/deep/b', b'out/deep/b\n')
+    yield step('-c', 'advice.sparseIndexExpanded=false', 'status', '--short', '-uno')
+    yield step('ls-files', '--sparse', '-t')
+    assert not (r.root / 'extra').exists()
+
+
+def sparse_status_monitor(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    sparse_status_base(r)
+    r.setup('config', 'core.fsmonitor', '.git/watch')
+    r.setup('config', 'core.fsmonitorHookVersion', '2')
+    index = r.root / '.git/index'
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve() / 'trace'
+        for path, expand in (('in/a', False), ('out/', False), ('outside/c', True), ('out/missing', True)):
+            r.write('.git/watch', b'#!/bin/sh\nprintf "token\\0' + path.encode() + b'\\0"\n').chmod(0o755)
+            if not expand:
+                r.setup('status', '--short')
+                assert b'FSMN' in index.read_bytes()
+            r.env['GIT_TRACE2_EVENT'] = str(trace)
+            try:
+                yield step('status', '--porcelain=v2')
+            finally:
+                del r.env['GIT_TRACE2_EVENT']
+            events = [json.loads(line) for line in trace.read_bytes().splitlines()]
+            trace.unlink()
+            for category, label, expected in [('fsm_hook', 'query', True), ('index', 'ensure_full_index', expand)]:
+                regions = [e['event'] for e in events if e.get('category') == category and e.get('label') == label]
+                assert bool(regions) == expected and regions.count('region_enter') == regions.count('region_leave')
+            assert (b'FSMN' in index.read_bytes()) == (not expand)
+            assert b'sdir' in index.read_bytes()
+
+
 def split_status(r):
     seed(r)
     r.write('a', b'second\n')
@@ -972,6 +1048,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.status-rename-score': status_rename_score,
          'ordinary.status-conflict-child': status_conflict_child,
          'ordinary.status-monitor-query': status_monitor_query,
+         'ordinary.streaming-tar': streaming_tar,
+         'ordinary.sparse-status-present': sparse_status_present,
+         'ordinary.sparse-status-monitor': sparse_status_monitor,
          'ordinary.split-status': split_status,
          'ordinary.directory-patterns': directory_patterns,
          'ordinary.worktree-config': worktree_config,

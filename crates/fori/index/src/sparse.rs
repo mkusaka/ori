@@ -21,8 +21,14 @@ impl<H: HashKind> Index<H> {
         self.layout.sparse
     }
 
+    pub(super) fn sparse_extensions(&self, discard_monitor: bool) -> bool {
+        self.extensions.iter().all(|e| {
+            matches!(&e.tag, b"TREE" | b"sdir" | b"IEOT" | b"EOIE" | b"REUC") || (discard_monitor && &e.tag == b"FSMN")
+        })
+    }
+
     pub fn sparse_writer(&self, sparse: bool) -> Result<SparseWriter<H>> {
-        if self.extensions.iter().any(|e| !matches!(&e.tag, b"TREE" | b"sdir" | b"IEOT" | b"EOIE" | b"REUC")) {
+        if !self.sparse_extensions(false) {
             return Err(Error::unsupported("index extension during sparse conversion"));
         }
         Ok(SparseWriter {
@@ -259,6 +265,20 @@ mod tests {
                 .splice(&[crate::Edit::Put(Entry { stage: 2, flags: Flags::default(), ..file })], &Default::default())
                 .is_err()
         );
+        let update = image.monitor_update(Some(b"old"))?;
+        let mut monitored = Vec::new();
+        image.splice(&[], &Default::default())?.with_monitor(&update)?.write(None, &mut monitored)?;
+        let mut scan = crate::Image::<H>::open(monitored.clone(), Default::default(), false)?;
+        assert!(scan.monitor().is_some());
+        assert!(scan.sparse_writer(false).is_err());
+        assert!(scan.prepare_sparse_scan());
+        let scan = scan.expand_sparse(Default::default(), false, |_, out| out.push(file))?;
+        assert_eq!(scan.original_bytes(), monitored);
+        assert!(scan.monitor().is_none());
+        assert!(scan.extension(b"FSMN").is_none());
+        assert!(!scan.has_sparse_directories());
+        scan.verify_checksum()?;
+
         let expanded = image.expand_sparse(Default::default(), false, |entry, out| {
             assert_eq!(entry, dir);
             out.push(file)?;

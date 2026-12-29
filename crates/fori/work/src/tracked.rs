@@ -56,8 +56,10 @@ pub(crate) fn split<L: Send, R: Send>(
         Ok((first?, second?))
     })
 }
-/// A collapsed tree is not a file and cannot be listed as an untracked
-/// subtree. Until expansion is available, only accept absent collapsed trees.
+/// A driver can expand and restart the listing before comparing any files.
+pub const MATERIALIZED_SPARSE_DIRECTORY: &str = "materialized sparse directory";
+
+/// A collapsed tree is not a file and cannot be listed as an untracked subtree.
 pub(crate) fn sparse<H: HashKind>(index: &Index<H>, root: &OwnedFd) -> Result<bool> {
     if index.extension(b"sdir").is_none() {
         return Ok(false);
@@ -73,7 +75,7 @@ pub(crate) fn sparse<H: HashKind>(index: &Index<H>, root: &OwnedFd) -> Result<bo
         }
         let dir = entry.path.strip_suffix(b"/").ok_or_else(bad)?;
         if stack.stat(root, dir)?.is_some() {
-            return Err(Error::unsupported("materialized sparse directory"));
+            return Err(Error::unsupported(MATERIALIZED_SPARSE_DIRECTORY));
         }
     }
     Ok(true)

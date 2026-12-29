@@ -96,6 +96,17 @@ impl<H: HashKind> Image<H> {
             Ok(Self { index, delta: None, shared: None })
         }
     }
+    /// Opt into a full scan after querying the physical monitor. Its slot
+    /// numbers cannot survive expansion. Keep the original bytes for CAS.
+    pub fn prepare_sparse_scan(&mut self) -> bool {
+        if !self.has_sparse_directories() || self.delta.is_some() || !self.sparse_extensions(true) {
+            return false;
+        }
+        self.index.extensions.retain(|e| &e.tag != b"FSMN");
+        self.index.monitor = None;
+        true
+    }
+
     /// Expand sparse directories before issuing slots. The lock still has to
     /// compare against the unexpanded file read from disk.
     pub fn expand_sparse(
