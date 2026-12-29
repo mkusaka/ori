@@ -3,7 +3,7 @@ use crate::{
     TransactionHook,
     transaction::{hook_line, log_record, notify},
 };
-use fori_core::{ClosedLock, Error, FileMode, HashKind, Id, Lock, Result, TempFile};
+use fori_core::{ClosedLock, ClosedTemp, Error, FileMode, HashKind, Id, Lock, Result, TempFile};
 use std::{
     collections::BTreeSet,
     fs,
@@ -72,9 +72,13 @@ struct Destination {
 // Stage outside refs, then acquire the final locks after the deletion hook.
 struct Nested {
     name: Vec<u8>,
-    reference: (PathBuf, TempFile),
+    reference: (PathBuf, NestedRef),
     log: Option<(PathBuf, TempFile)>,
-    collapse: Option<Collapse>,
+}
+
+enum NestedRef {
+    Expand(TempFile),
+    Collapse(ClosedTemp, Collapse),
 }
 
 // For n/n -> n the two destination locks are siblings of directories,
@@ -82,8 +86,8 @@ struct Nested {
 struct Collapse {
     source: PathBuf,
     depth: usize,
-    _reference: Lock,
-    _log: Lock,
+    _reference: ClosedLock,
+    _log: ClosedLock,
 }
 
 fn only_child(root: &Path, source: &Path) -> Result<()> {
@@ -112,29 +116,42 @@ impl Nested {
     fn publish(self, shared: i32) -> Result<()> {
         let name = RefName::new(&self.name)?;
         let (path, reference) = self.reference;
-        if let Some(guard) = self.collapse {
-            // A sibling might have appeared during the hook. Never overwrite
-            // it, or a replacement of the original source, on rollback.
-            let publish = || -> Result<()> {
-                remove_empty_tree(&path)?;
-                if let Some((log, file)) = self.log {
-                    remove_empty_tree(&log)?;
-                    file.persist_new(&log)?;
+        let reference = match reference {
+            NestedRef::Expand(file) => file,
+            NestedRef::Collapse(reference, guard) => {
+                // A sibling might have appeared during the hook. Never overwrite
+                // it, or a replacement of the original source, on rollback.
+                let mut installed = None;
+                let publish = || -> Result<()> {
+                    remove_empty_tree(&path)?;
+                    if let Some((log, file)) = self.log {
+                        remove_empty_tree(&log)?;
+                        let expected =
+                            file.file().metadata().map_err(|e| Error::io("inspect reflog", file.path(), e))?;
+                        file.persist_new(&log)?;
+                        installed = Some((log, expected));
+                        crate::published();
+                    }
+                    fs::hard_link(reference.path(), &path).map_err(|e| Error::io("link reference", &path, e))?;
                     crate::published();
+                    Ok(())
+                };
+                if let Err(error) = publish() {
+                    if let Err(e) = create_in(&guard.source, guard.depth, false, shared, || {
+                        fs::hard_link(reference.path(), &guard.source)
+                            .map_err(|e| Error::io("restore reference", &guard.source, e))
+                    }) {
+                        eprintln!("warning: rollback failed: {e}");
+                    } else if let Some((log, expected)) = installed
+                        && let Err(e) = check_draft(&log, &expected).and_then(|()| unlink(&log))
+                    {
+                        eprintln!("warning: rollback failed: {e}");
+                    }
+                    return Err(error);
                 }
-                fs::hard_link(reference.path(), &path).map_err(|e| Error::io("link reference", &path, e))?;
-                crate::published();
-                Ok(())
-            };
-            if let Err(error) = publish() {
-                let _ = create_in(&guard.source, guard.depth, false, shared, || {
-                    fs::hard_link(reference.path(), &guard.source)
-                        .map_err(|e| Error::io("restore reference", &guard.source, e))
-                });
-                return Err(error);
+                return Ok(());
             }
-            return Ok(());
-        }
+        };
         let _guard = create_in(&path, depth(name, false), false, shared, || Lock::take(&path, FileMode::Normal))?;
         if let Some((log, file)) = self.log {
             let _log_guard = create_in(&log, depth(name, true), true, shared, || Lock::take(&log, FileMode::Normal))?;
@@ -311,6 +328,15 @@ fn parents(path: &Path, shared: i32) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn check_draft(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    let current = path.symlink_metadata().map_err(|e| Error::io("inspect draft", path, e))?;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if stamp(&current) != stamp(expected) {
+        return Err(Error::invalid(format!("{} changed during reference publication", path.display())));
+    }
+    Ok(())
+}
+
 fn unlink(path: &Path) -> Result<()> {
     // A directory can coexist with a packed ref of the same name. It is
     // not a loose ref and its children must survive deletion of the ref.
@@ -667,8 +693,8 @@ impl<H: HashKind> Files<H> {
             let guard = Collapse {
                 source: original,
                 depth: depth(source.name, false),
-                _reference: self.loose_timeout.take_loose(&reference, dest.name, false, self.shared)?,
-                _log: self.loose_timeout.take_loose(&log, dest.name, true, self.shared)?,
+                _reference: self.loose_timeout.take_loose(&reference, dest.name, false, self.shared)?.close()?,
+                _log: self.loose_timeout.take_loose(&log, dest.name, true, self.shared)?.close()?,
             };
             let prefix = [dest.name.as_bytes(), b"/"].concat();
             let mut children = std::collections::BTreeMap::new();
@@ -704,6 +730,11 @@ impl<H: HashKind> Files<H> {
             fori_core::fsync_with(reference.file(), method)
                 .map_err(|e| Error::io("sync reference", reference.path(), e))?;
         }
+        // Collapse uses a hard link rather than persist_new so rollback can still use the draft.
+        let reference = match collapse {
+            Some(guard) => NestedRef::Collapse(reference.close()?, guard),
+            None => NestedRef::Expand(reference),
+        };
         let log = if saved.is_some() || create {
             let mut file = TempFile::new(&self.common, FileMode::Normal)?;
             adjust(file.file(), file.path(), self.shared)?;
@@ -716,12 +747,8 @@ impl<H: HashKind> Files<H> {
         } else {
             None
         };
-        let nested = Nested {
-            name: dest.name.as_bytes().to_vec(),
-            reference: (self.path(dest.name, false)?, reference),
-            log,
-            collapse,
-        };
+        let nested =
+            Nested { name: dest.name.as_bytes().to_vec(), reference: (self.path(dest.name, false)?, reference), log };
         prepared.destination = Some(Box::new(Destination { saved, log: None, reference: None, nested: Some(nested) }));
         Ok(prepared)
     }

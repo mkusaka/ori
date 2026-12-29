@@ -11,7 +11,6 @@ use std::{
     collections::BTreeSet,
     fs,
     io::Write,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -32,16 +31,7 @@ pub(super) struct Publication {
     path: PathBuf,
     name: String,
 }
-use crate::publish::adjust;
-
-fn check_draft(path: &Path, expected: &fs::Metadata) -> Result<()> {
-    let current = path.symlink_metadata().map_err(|e| Error::io("inspect draft", path, e))?;
-    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
-    if stamp(&current) != stamp(expected) {
-        return Err(Error::invalid(format!("{} changed during reftable publication", path.display())));
-    }
-    Ok(())
-}
+use crate::publish::{adjust, check_draft};
 
 impl Publication {
     fn install(self) -> Result<(PathBuf, fs::Metadata)> {
