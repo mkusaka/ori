@@ -11,7 +11,8 @@ if [[ ${1:-} == --verify ]]; then
   exit
 fi
 if [[ $OSTYPE == darwin* ]]; then
-  for dep in gettext pcre2 openssl@3; do
+  # Git prefers this libiconv to the transliterating one of the system.
+  for dep in gettext libiconv pcre2 openssl@3; do
     brew list --versions "$dep" || brew install "$dep"
   done
 else
