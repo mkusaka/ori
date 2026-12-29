@@ -115,6 +115,14 @@ FOPEN(fopen)
 OPEN(open)
 #ifndef __APPLE__
 OPEN(open64)
+#ifdef __GLIBC__
+// Git's git_open_cloexec uses runtime flags and 64-bit file offsets.
+// Keep glibc's fortified two-argument check when forwarding the call.
+WRAP(__open64_2)(const char *p, int flags) {
+    gate("open",p);
+    return REAL(__open64_2)(p,flags);
+}
+#endif
 FOPEN(fopen64)
 #endif
 '''
