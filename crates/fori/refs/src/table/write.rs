@@ -9,7 +9,9 @@ use fori_core::{Error, FileMode, HashKind, Id, Lock, Result, TempFile};
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
+    fs,
     io::Write,
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -31,7 +33,24 @@ pub(super) struct Publication {
     name: String,
 }
 use crate::publish::adjust;
+
+fn check_draft(path: &Path, expected: &fs::Metadata) -> Result<()> {
+    let current = path.symlink_metadata().map_err(|e| Error::io("inspect draft", path, e))?;
+    let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+    if stamp(&current) != stamp(expected) {
+        return Err(Error::invalid(format!("{} changed during reftable publication", path.display())));
+    }
+    Ok(())
+}
+
 impl Publication {
+    fn install(self) -> Result<(PathBuf, fs::Metadata)> {
+        let expected = self.table.file().metadata().map_err(|e| Error::io("inspect table", self.table.path(), e))?;
+        self.table.persist_new(&self.path)?;
+        crate::published();
+        Ok((self.path, expected))
+    }
+
     pub(super) fn publish(
         self,
         mut list: Lock,
@@ -53,14 +72,38 @@ impl Publication {
             fori_core::fsync_with(list.file(), method).map_err(|e| Error::io("sync tables.list", list.path(), e))?;
         }
         // A failed list write or close must not strand an unlisted immutable table.
+        let owner = list.file().metadata().map_err(|e| Error::io("inspect list lock", list.path(), e))?;
+        let lock_path = list.path().to_owned();
         let list = list.close()?;
-        self.table.persist_new(&self.path)?;
-        crate::published();
-        if let Some(delete) = deletion {
-            delete.table.persist_new(&delete.path)?;
-            crate::published();
-        }
-        list.commit()?;
+        let mut installed = Vec::new();
+        // Only undo our successful links, while the same list lock still excludes other writers.
+        let rollback = |installed: &[(PathBuf, fs::Metadata)]| {
+            for (path, expected) in installed {
+                check_draft(&lock_path, &owner)?;
+                if let Err(error) = check_draft(path, expected) {
+                    eprintln!("warning: leaving unpublished table in place: {error}");
+                    continue;
+                }
+                fs::remove_file(path).map_err(|e| Error::io("remove unpublished table", path, e))?;
+            }
+            Ok(())
+        };
+        let install = || {
+            for draft in std::iter::once(self).chain(deletion) {
+                installed.push(draft.install()?);
+            }
+            // A replaced table or list lock must never become the new visible stack.
+            for (path, expected) in &installed {
+                check_draft(path, expected)?;
+            }
+            check_draft(&lock_path, &owner)
+        };
+        install().inspect_err(|_| {
+            if let Err(error) = rollback(&installed) {
+                eprintln!("warning: rollback failed: {error}");
+            }
+        })?;
+        list.commit_or_rollback(|| rollback(&installed))?;
         crate::published();
         Ok(())
     }
