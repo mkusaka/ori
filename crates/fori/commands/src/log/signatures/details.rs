@@ -32,18 +32,18 @@ impl Details {
         out.extend_from_slice(value);
         Ok(())
     }
-    fn status(&mut self, line: &[u8]) {
-        let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { return };
+    fn status(&mut self, line: &[u8]) -> Option<()> {
+        let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { return Some(()) };
         let mut parts = status.splitn(3, |&b| b == b' ');
-        let Some(code) = parts.next() else { return };
+        let code = parts.next()?;
         if let Some(level) = code.strip_prefix(b"TRUST_") {
             self.trust = level.to_ascii_lowercase();
-            return;
+            return Some(());
         }
         if code == b"VALIDSIG" {
             self.fingerprint = parts.next().unwrap_or_default().to_vec();
             self.primary = parts.next().unwrap_or_default().split(|&b| b == b' ').nth(8).unwrap_or_default().to_vec();
-            return;
+            return Some(());
         }
         let result = match code {
             b"GOODSIG" => b'G',
@@ -52,27 +52,39 @@ impl Details {
             b"EXPKEYSIG" => b'Y',
             b"REVKEYSIG" => b'R',
             b"ERRSIG" => b'E',
-            _ => return,
+            _ => return Some(()),
         };
-        self.result = Some(result);
+        // Exclusive statuses from multiple signatures cannot identify one signer.
+        if self.result.replace(result).is_some() {
+            return None;
+        }
         self.key = parts.next().unwrap_or_default().to_vec();
         if result != b'E' {
             self.signer = parts.next().unwrap_or_default().to_vec();
         }
+        Some(())
     }
-    fn ssh(&mut self, good: bool) {
+    fn ssh(&mut self) {
+        self.result = Some(b'B');
+        self.trust = b"never".to_vec();
         let line = self.message.split(|&b| b == b'\n').next().unwrap_or_default();
         let Some(rest) = line.strip_prefix(b"Good \"git\" signature ") else { return };
-        self.result = Some(if good { b'G' } else { b'U' });
-        if good {
-            self.trust = b"fully".to_vec();
-        }
-        if let Some(principal) = rest.strip_prefix(b"for ")
-            && let Some(n) = principal.windows(6).position(|pair| pair == b" with ")
+        // The principal itself may contain " with ".
+        let key = if let Some(principal) = rest.strip_prefix(b"for ")
+            && let Some(n) = principal.windows(6).rposition(|part| part == b" with ")
         {
+            self.trust = b"fully".to_vec();
             self.signer = principal[..n].to_vec();
-        }
-        self.fingerprint = rest.rsplit(|&b| b == b' ').next().unwrap_or_default().to_vec();
+            &principal[n..]
+        } else if let Some(key) = rest.strip_prefix(b"with ") {
+            self.trust.clear();
+            key
+        } else {
+            return;
+        };
+        let Some(n) = key.windows(4).position(|part| part == b"key ") else { return };
+        self.result = Some(if self.trust.is_empty() { b'U' } else { b'G' });
+        self.fingerprint = key[n + 4..].to_vec();
         self.key.clone_from(&self.fingerprint);
     }
     pub(crate) fn read<H: HashKind>(ctx: &Context<'_>, raw: &[u8], message: bool) -> Result<Self> {
@@ -84,16 +96,16 @@ impl Details {
         if armor.is_empty() {
             return Ok(details);
         }
-        details.result = Some(b'E');
         let mut status = Vec::new();
-        let good = signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status)?;
+        signature::verify_status(ctx, &payload, &armor, commit.time, true, &mut status)?;
         if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
             details.message = status;
-            details.ssh(good);
+            details.ssh();
         } else {
-            for line in status.split(|&b| b == b'\n') {
-                details.status(line);
+            if status.split(|&b| b == b'\n').try_for_each(|line| details.status(line)).is_none() {
+                details = Self { trust: details.trust, ..Self::default() };
             }
+            details.result.get_or_insert(b'E');
             if details.result == Some(b'G') && matches!(details.trust.as_slice(), b"undefined" | b"never") {
                 details.result = Some(b'U');
             }

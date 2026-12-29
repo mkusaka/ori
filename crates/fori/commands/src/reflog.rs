@@ -119,33 +119,31 @@ pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Resu
     Err(Error::invalid(format!("no reflog for '{}'", String::from_utf8_lossy(input))))
 }
 
-pub(crate) fn selector(input: &[u8]) -> Result<(&[u8], Option<usize>)> {
+pub(crate) fn selector(
+    input: &[u8],
+    date: impl FnOnce(&[u8]) -> Result<u64>,
+) -> Result<(&[u8], Option<usize>, Option<u64>)> {
     if let Some(pos) = input.windows(2).position(|part| part == b"@{") {
         let (name, tail) = input.split_at(pos);
         let index = tail
             .strip_prefix(b"@{")
             .and_then(|v| v.strip_suffix(b"}"))
             .ok_or_else(|| Error::invalid("invalid reflog selector"))?;
-        return Ok((name, Some(revision::number(index)?)));
+        if index.iter().all(u8::is_ascii_digit) {
+            return Ok((name, Some(revision::number(index)?), None));
+        }
+        return Ok((name, None, Some(date(index)?)));
     }
-    Ok((input, None))
+    Ok((input, None, None))
 }
 
 fn delete_selector(input: &[u8]) -> Result<(&[u8], Option<usize>, Option<u64>)> {
-    if let Some(pos) = input.windows(2).position(|part| part == b"@{") {
-        let (name, suffix) = input.split_at(pos);
-        if let Some(date) = suffix.strip_prefix(b"@{").and_then(|s| s.strip_suffix(b"}"))
-            && !date.iter().all(u8::is_ascii_digit)
-        {
-            let invalid = || Error::unsupported("relative reflog deletion date");
-            let date = std::str::from_utf8(date).map_err(|_| invalid())?;
-            let parsed = fori_repo::parse_date(date).map_err(|_| invalid())?;
-            let time = parsed.split_ascii_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
-            return Ok((name, None, Some(time)));
-        }
-    }
-    let (name, index) = selector(input)?;
-    Ok((name, index, None))
+    selector(input, |date| {
+        let invalid = || Error::unsupported("relative reflog deletion date");
+        let date = std::str::from_utf8(date).map_err(|_| invalid())?;
+        let parsed = fori_repo::parse_date(date).map_err(|_| invalid())?;
+        parsed.split_ascii_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(invalid)
+    })
 }
 
 #[derive(Clone, Copy, PartialEq)]

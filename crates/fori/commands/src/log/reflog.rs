@@ -78,7 +78,7 @@ pub(crate) fn show<H: HashKind>(
     let mut branches = Vec::new();
     let mut limit = usize::MAX;
     let mut template: Option<&[u8]> = None;
-    let mut medium = false;
+    let mut multiline = None;
     let mut abbreviate = true;
     let mut date = b"".as_slice();
     let separator = args
@@ -92,19 +92,19 @@ pub(crate) fn show<H: HashKind>(
         match value {
             b"--no-color" => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep=") => grep.push(pattern),
-            b"--oneline" | b"--pretty=oneline" => {
-                medium = false;
+            b"--oneline" | b"--pretty=oneline" | b"--format=oneline" => {
+                multiline = None;
                 template = None;
                 if value == b"--oneline" {
                     abbreviate = true;
                 }
             }
-            b"--pretty=medium" => {
-                medium = true;
+            b"--pretty=medium" | b"--format=medium" | b"--pretty=short" | b"--format=short" => {
+                multiline = value.split(|&b| b == b'=').nth(1);
                 template = Some(b"Reflog: %gD (%gn <%ge>)%nReflog message: %gs%n");
             }
-            b"--pretty=reference" => {
-                medium = false;
+            b"--pretty=reference" | b"--format=reference" => {
+                multiline = None;
                 template = Some(b"%h (%s, %as)");
             }
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
@@ -123,7 +123,7 @@ pub(crate) fn show<H: HashKind>(
                 limit = revision::number(digits)?
             }
             _ if let Some(spec) = value.strip_prefix(b"--pretty=format:") => {
-                medium = false;
+                multiline = None;
                 template = Some(spec);
             }
             _ if let Some(spec) =
@@ -131,7 +131,7 @@ pub(crate) fn show<H: HashKind>(
                     || value.strip_prefix(b"--pretty=").filter(|s| s.contains(&b'%') && !s.starts_with(b"format:")),
                 ) =>
             {
-                medium = false;
+                multiline = None;
                 template = Some(spec);
             }
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
@@ -149,14 +149,25 @@ pub(crate) fn show<H: HashKind>(
     let filter = super::MessageFilter::messages(ctx, &grep)?;
     let fields = compile(template, date)?;
     let mut standard = pretty::Format { abbrev: abbreviate, date: date.to_vec(), ..Default::default() };
-    if medium && ctx.repo.config.boolean("log.mailmap", true)? {
+    if let Some(style) = multiline {
+        standard.style = style.to_vec();
+    }
+    if multiline.is_some() && ctx.repo.config.boolean("log.mailmap", true)? {
         standard.use_map = true;
         standard.map.load(ctx)?;
     }
     let mut body = Vec::new();
     let mut parent_bytes = Vec::new();
     let mut first = true;
-    let (label, start) = crate::reflog::selector(arg.unwrap_or(b"HEAD"))?;
+    let input = arg.unwrap_or(b"HEAD");
+    let previous;
+    let input = if input.starts_with(b"@{-") {
+        previous = crate::refs::branch_name(ctx, input)?;
+        previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
+    } else {
+        input
+    };
+    let (label, start, cutoff) = crate::reflog::selector(input, crate::rev_list::time)?;
     let current;
     let label = if label.is_empty() {
         current = refs.resolve(RefName::new(b"HEAD")?)?.name;
@@ -214,8 +225,14 @@ pub(crate) fn show<H: HashKind>(
     let mut stamp = Vec::new();
     // Merge the next visible entry of each log, not all its entries sorted
     // by date. Clocks can run backwards. Ties retain ref iteration order.
-    let mut cursors: Vec<_> =
-        logs.iter().map(|(_, log)| log.entries().rev().enumerate().skip(start.unwrap_or(0)).peekable()).collect();
+    let mut cursors: Vec<_> = logs
+        .iter()
+        .map(|(_, log)| {
+            let skip = cutoff
+                .map_or(start.unwrap_or(0), |time| log.entries().rev().take_while(|e| e.timestamp > time).count());
+            log.entries().rev().enumerate().skip(skip).peekable()
+        })
+        .collect();
     let mut pending = std::collections::BinaryHeap::new();
     for (pos, cursor) in cursors.iter_mut().enumerate() {
         if let Some((_, record)) = cursor.peek() {
@@ -318,7 +335,7 @@ pub(crate) fn show<H: HashKind>(
                     };
                     line.extend_from_slice(name);
                     line.extend_from_slice(b"@{");
-                    if date.is_empty() {
+                    if start.is_some() || (cutoff.is_none() && date.is_empty()) {
                         write!(line, "{index}").map_err(crate::output_error)?;
                     } else {
                         stamp.clear();
@@ -330,7 +347,7 @@ pub(crate) fn show<H: HashKind>(
                 }
             }
         }
-        if medium {
+        if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
             let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));

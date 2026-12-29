@@ -398,6 +398,47 @@ def verified_tags(r):
     yield step('tag', '--contains', '--no-contains')
 
 
+def log_signature_fields(r):
+    seed(r)
+    raw = r.setup('cat-file', 'commit', 'HEAD')
+
+    def signed(kind):
+        armor = b'-----BEGIN ' + kind + b' SIGNATURE-----\n fixture\n -----END ' + kind + b' SIGNATURE-----'
+        data = raw.replace(b'\n\n', b'\ngpgsig ' + armor + b'\n\n', 1)
+        return r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=data).strip().decode()
+
+    fmt = '--format=%G?%n%GK%n%GS%n%GF%n%GP'
+    r.write('verify', b'''#!/bin/sh
+cat >/dev/null
+echo '[GNUPG:] NEWSIG'
+echo '[GNUPG:] GOODSIG ABC First'
+echo '[GNUPG:] VALIDSIG ABC 2023-11-14 1700000000 0 4 0 1 10 00 ABC'
+echo '[GNUPG:] NEWSIG'
+echo '[GNUPG:] GOODSIG DEF Second'
+echo '[GNUPG:] VALIDSIG DEF 2023-11-14 1700000000 0 4 0 1 10 00 DEF'
+''').chmod(0o755)
+    r.setup('config', 'gpg.program', './verify')
+    yield step('log', '-1', fmt, signed(b'PGP'))
+    r.write('allowed', b'')
+    r.write('verify', b'''#!/bin/sh
+case "$2" in
+find-principals) echo 'principal with spaces';;
+verify)
+    cat >/dev/null
+    test ! -f bad || exit 1
+    echo 'Good "git" signature for principal with spaces with ED25519 key SHA256:fixture';;
+*) exit 1;;
+esac
+''').chmod(0o755)
+    r.setup('config', 'gpg.ssh.program', './verify')
+    r.setup('config', 'gpg.ssh.allowedSignersFile', 'allowed')
+    ssh = signed(b'SSH')
+    yield step('log', '-1', fmt, ssh)
+    yield step('-c', 'gpg.minTrustLevel=ultimate', 'log', '-1', '--format=%G?%n%GT%n%GS', ssh)
+    r.write('bad', b'')
+    yield step('log', '-1', fmt, ssh)
+
+
 def ssh_signatures(r):
     seed(r)
     r.write('allowed', b'test@example.org ssh-ed25519 fixture\n')
@@ -566,6 +607,16 @@ def log_only(r):
     yield step('reflog', 'drop', '--all')
     yield step('reflog', 'list')
     yield step('show-ref', '--head')
+
+
+def reflog_display(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'other')
+    yield step('log', '-g', '--format=%gd %gD', '@{-1}')
+    yield step('reflog', '--format=short', '-1')
+    yield step('log', '-g', '--format=%gd', '--date=raw', 'HEAD@{0}')
+    yield step('log', '-g', '--format=%gd', 'HEAD@{now}')
+    yield step('log', '-g', '--oneline', 'HEAD@{now}')
 
 
 def reflogs(r):
@@ -861,7 +912,8 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,
+         'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,

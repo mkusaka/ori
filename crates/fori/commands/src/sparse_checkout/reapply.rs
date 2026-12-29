@@ -149,6 +149,9 @@ pub(super) fn apply<H: HashKind>(
     updates.force_write = conversion.is_some();
     if conversion.is_none() && updates.is_empty() && cleanup.names.is_empty() {
         let _held = LockedIndex::reserve(ctx, &base)?;
+        if let Some(trees) = pending {
+            trees.objects.commit()?;
+        }
         metadata.start()?.publish()?;
         warn_dirty(&cleanup.warnings, &dirty, &unmerged);
         return Ok(ExitStatus::Success);

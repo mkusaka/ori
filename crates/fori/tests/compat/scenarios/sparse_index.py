@@ -773,6 +773,21 @@ cases.update({
     f'sparse.restore.v{v}.{form}': restore_inside(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')
 })
+
+
+def reapply_staged(r):
+    r.write('one/a', b'one\n')
+    r.write('two/b', b'two\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--cone', '--no-sparse-index', 'one')
+    r.write('one/a', b'changed\n')
+    r.setup('add', 'one/a')
+    # No skip bits change, but Git still writes the staged trees.
+    yield step('sparse-checkout', 'reapply')
+
+
+cases['sparse.reapply-staged'] = reapply_staged
 cases.update({f'sparse.add-inside.v{v}': add_inside(v) for v in (2, 4)})
 cases.update({f'sparse.status-conversion.v{v}': status_conversion(v) for v in (2, 4)})
 cases.update({f'sparse.populated-gitlink.v{v}': populated_gitlink(v) for v in (2, 4)})
