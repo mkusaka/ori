@@ -142,16 +142,28 @@ def harness_controls(git):
             else:
                 raise AssertionError(f'accepted untraced {writer}')
 
+    module = [('write', 1, '.gitmodules.lock'), ('write', 2, 'sub/two'),
+              ('write', 3, '.git/modules/sub/index.lock'), ('write', 4, '.git/index.lock')]
+    io_errors.check_module_add(module)
+    for i in range(len(module)):
+        try:
+            io_errors.check_module_add(module[:i] + module[i+1:] + [('close', 1, module[i][2])])
+        except RuntimeError as exc:
+            assert exc.args[0][1] == [module[i][2]]
+        else:
+            raise AssertionError('accepted a partially traced submodule add')
+
     os.environ['FORI_GIT'] = str(git)
     opts = argparse.Namespace(upstream=git, fori=git, io_errors=False, probe=False)
-    for writer in ('sparse-set', 'multi-pick', 'rebase-ff', 'merge-driver', 'quiltimport',
-                   *getattr(faults.writers, 'STASH_POP', ())):
+    replay = ('sparse-set', 'multi-pick', 'rebase-ff', 'merge-driver', 'merge-pending', 'quiltimport', 'am-apply')
+    for writer in (*replay, *getattr(faults.writers, 'STASH_POP', ())):
         with patch('os.utime', wraps=os.utime) as touch:
             faults.effect_trial(opts, writer, probe=True)
         aged = {Path(call.args[0]).name for call in touch.call_args_list
                 if call.args[1:] == ((1000000000, 1000000000),)}
-        assert {'one', 'two'} <= aged and (writer != 'sparse-set' or 'file' in aged), writer
-    for writer in ('sparse-set', 'multi-pick', 'merge-driver', 'quiltimport', 'rebase-ff'):
+        expected = {'one'} if writer == 'am-apply' else {'one', 'two'}
+        assert expected <= aged and (writer != 'sparse-set' or 'file' in aged), writer
+    for writer in replay:
         opts.effects = [writer]
         missed = RuntimeError(('missed kill', ('openat', 138)))
         for fresh, result, status in [('openat', None, 0), ('openat', missed, 1), ('rename', None, 1)]:

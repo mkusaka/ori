@@ -284,7 +284,8 @@ EFFECT_TRACE = TRACE + ',pwritev2,copy_file_range,sendfile,fallocate,fchown'
 
 
 # An index refresh can add read-only opens before the next lock.
-RACY_OPENS = ('merge-one-file', 'merge-driver', 'sparse-set', 'multi-pick', 'quiltimport', 'rebase-ff')
+RACY_OPENS = ('merge-one-file', 'merge-driver', 'merge-pending', 'sparse-set', 'multi-pick',
+              'quiltimport', 'rebase-ff', 'am-apply')
 
 
 def write_sites(trace, *, transport=False):
@@ -505,7 +506,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         cmd, data = stack.enter_context(writers.fixture(r, writer))
         if writer == 'sparse-set':
             refresh('one', 'two', 'outside/file')
-        elif writer in ('pop-untracked', 'pop-quiet', 'rebase-ff', 'multi-pick', 'merge-driver', 'quiltimport'):
+        elif writer == 'am-apply':
+            refresh('one')  # The fixture reset to the parent; the patch adds two.
+        elif writer in ('pop-untracked', 'pop-quiet', 'rebase-ff', 'multi-pick', 'merge-driver', 'merge-pending',
+                        'quiltimport'):
             refresh('one', 'two')
         tip = r.oid()
         if writer in writers.CHECKOUT_HEAD:
@@ -560,22 +564,25 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
         if io:
-            script = writer in ('module-deinit', 'module-absorb', 'quiltimport', 'filter-branch', 'mergetool')
-            if oracle and script and sys.platform == 'darwin':
+            script = writer in ('module-add', 'module-deinit', 'module-absorb', 'quiltimport', 'filter-branch', 'mergetool')
+            git_writer = r.exe == opts.upstream
+            if git_writer and script and sys.platform == 'darwin':
                 # System sh drops DYLD variables. Keep Git's script, reinject only its Git children.
                 helpers = r.git('--exec-path').decode()
                 shim = base / 'git'
-                invoke = shlex.join(['env', '-u', 'GIT_EXEC_PATH', *(f'{k}={v}' for k, v in opts.trace_env.items()),
-                                     str(opts.upstream)])
+                # submodule--helper delegates clone, checkout and parent index publication.
+                children = ['-u', 'OV_PARENT_ONLY'] if writer == 'module-add' else []
+                invoke = shlex.join(['env', '-u', 'GIT_EXEC_PATH', *children,
+                                     *(f'{k}={v}' for k, v in opts.trace_env.items()), str(opts.upstream)])
                 shim.write_text('#!/bin/sh\nexec ' + invoke + ' "$@"\n')
                 shim.chmod(0o755)
                 env.update(GIT_EXEC_PATH=str(base), PATH=helpers + os.pathsep + env['PATH'], OV_PARENT_ONLY='1')
             shell = writer in ('difftool', 'difftool-writeback', 'merge-driver', 'smudge', 'mergetool')
             if sys.platform == 'darwin' and (editor or writer == 'external-diff' or (shell and not oracle)
-                                              or (writer in ('clone-claimed', 'push') and oracle)):
+                                              or (writer in ('clone-claimed', 'push') and git_writer)):
                 # Keep system shell tools uninstrumented. io_errors.run reinjects the editor.
                 env['OV_PARENT_ONLY'] = '1'
-            if oracle and writer == 'push' and sys.platform == 'darwin':
+            if git_writer and writer == 'push' and sys.platform == 'darwin':
                 # Skip the system shell, then trace both receive-pack and its object writers.
                 receiver = shlex.join(['env', '-u', 'OV_PARENT_ONLY', *(f'{k}={v}' for k, v in opts.trace_env.items()),
                                        'git-receive-pack'])
@@ -651,6 +658,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 writers.check_driver_failure(r, p, tip, full, events)
             if io_site and io_site[0] in ('close', 'unlink', 'rmdir') and not p.returncode:
                 print('successful fault', 'Git' if oracle else 'fori', writer, io_site, flush=True)
+            if writer == 'module-add' and git_writer and not io_site and not p.returncode:
+                io_errors.check_module_add(events)
             if io_site and writer == 'fetch' and not p.returncode and (
                     (writer, io_site[0], io_site[2]) in io_errors.EQUIVALENT
                     or io_site[2] == '.git/refs/remotes/origin/HEAD'):

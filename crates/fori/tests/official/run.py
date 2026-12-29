@@ -253,6 +253,20 @@ def table(results):
     return summary, totals
 
 
+def tap_issues(row):
+    for side, other in (('candidate', 'baseline'), ('baseline', 'candidate')):
+        result = row[side]
+        cases = result['cases'].keys()
+        if result['timeout']:
+            yield side, 'timeout'
+        elif result['plan'] != len(cases) or any(str(n) not in cases for n in range(1, len(cases) + 1)):
+            yield side, 'incomplete TAP'
+        # Even a complete zero plan can silently omit the other side's skipped cases.
+        absent = row[other]['cases'].keys() - cases
+        if absent:
+            yield side, 'missing cases ' + ','.join(sorted(absent, key=int))
+
+
 def exit_status(results):
     _, totals = table(results)
     status, native, clients = coverage(totals)
@@ -261,7 +275,7 @@ def exit_status(results):
         print(f'ERROR: fori handled less than 25% of {status} client calls ({native}/{clients})', file=sys.stderr)
         return 2
     return int(any(r['alerts'] or any(f['category'] != 'wording' for f in r['findings']) or
-                   any(r[s]['timeout'] or r[s]['plan'] != len(r[s]['cases']) for s in ('baseline','candidate'))
+                   any(tap_issues(r))
                    for r in results))
 
 

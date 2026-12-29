@@ -149,10 +149,15 @@ def import_policy(r):
     # A fatal import creates a PID-named crash report, so compare abort on unsigned input here.
     yield step('fast-import', '--quiet', '--signed-commits=abort', data=(
         b'commit refs/heads/unsigned\ncommitter A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\ndone\n'))
+    # An absent keyring makes GnuPG create a keybox stamped with the current second.
+    home = r.base / '.gnupg'
+    home.mkdir(mode=0o700)
+    (home / 'pubring.gpg').touch()
     yield step('fast-import', '--quiet', '--signed-commits=strip-if-invalid', data=(
         b'commit refs/heads/conditional\ncommitter A <a@example.invalid> 1234567800 +0000\n'
         b'gpgsig sha1 openpgp\ndata <<END\n-----BEGIN PGP SIGNATURE-----\ninvalid\n'
         b'-----END PGP SIGNATURE-----\nEND\ndata 4\ntip\n\ndone\n'))
+    assert b'\ngpgsig ' not in r.setup('cat-file', 'commit', 'refs/heads/conditional')
     for mode in ['strip', 'warn-strip', 'verbatim', 'warn-verbatim']:
         yield step('fast-import', '--quiet', '--signed-commits=' + mode, data=(
             b'commit refs/heads/' + mode.encode() + b'\ncommitter A <a@example.invalid> 1234567800 +0000\n'
