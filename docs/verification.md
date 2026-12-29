@@ -384,6 +384,37 @@ assumes the caller supplies the correct input, base, decoded offset and count,
 current output length and target. Header and field parsing, dispatch, buffer
 allocation, append, final length validation and object identity are not proved.
 
+### F10 — shared pack and multi-pack index lower bound
+
+`compat/verify/fori_search.rs` imports `lower_bound` from
+`crates/fori/odb/src/table/search.rs`. Both the scalar and cached paths of
+`Fanout::search` call this loop. `Index::lower_bound` and the multi-pack index
+layer lookup use the same fanout search.
+
+The caller supplies a half-open bucket `[start, end)` with `start <= end` and a
+comparison callback callable on every row in that bucket. The loop terminates,
+uses only in-range probes and computes the midpoint without overflow. A returned
+error must be an error the callback permits for an in-range row. If every
+comparison fails with the same error, a nonempty bucket returns that error.
+
+For a successful lookup, assume there is a cut such that every successful
+comparison before it is less than the key and none at or after it is less.
+At the cut, successful comparisons must agree on equality. The answer is the
+absolute cut row and its equality bit, or `(end, false)` if all rows are smaller.
+The harness checks arbitrary runs of equal IDs, including empty runs and empty
+buckets. The loop remembers the comparison that set the upper bound; the Rust
+test checks that it does not fetch the same row twice.
+
+Twelve controls break the initial bounds, overflow the midpoint, probe the
+exclusive end, swallow a read error, skip equal rows, fail to shrink the search
+interval, lose or retain a stale match, or return a wrong row or flag. Rust tests
+also cover a failed read after a match, bounds ending at `usize::MAX` and
+nonzero buckets in contiguous and strided layouts.
+
+The callback contract is an assumption about the answers for one snapshot.
+This does not verify the fanout parser, file stability, row-to-byte arithmetic,
+comparison implementation, object offsets or multi-pack layer selection.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
