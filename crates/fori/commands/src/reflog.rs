@@ -248,7 +248,15 @@ fn prune<H: HashKind>(
             Err(e) => return Err(e),
         };
         let cut = match (pos, before, &policy) {
-            (Some(index), None, None) => refs.reflog(RefName::new(&full)?)?.delete_cut(index)?,
+            (Some(index), None, None) => {
+                let key = RefName::new(&full)?;
+                if !refs.reflog_exists(key)? {
+                    eprintln!("error: no reflog for '{}'", String::from_utf8_lossy(input));
+                    status = ExitStatus::Negative;
+                    continue;
+                }
+                refs.reflog(key)?.delete_cut(index)?
+            }
             (None, Some(time), None) => {
                 let log = refs.reflog(RefName::new(&full)?)?;
                 // Git counts older entries, even for non-monotonic timestamps.

@@ -425,15 +425,21 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
-    // Opt in only for operations whose reference reads AND writes use ref_dirs.
+    // Alternate roots can be outside the repository. Only opt in to read-only forms.
+    let reads_refs = || match (name, args.as_slice()) {
+        (b"for-each-ref" | b"show-ref" | b"rev-parse", _) => true,
+        (b"refs", [op, ..]) => op == "list" || op == "exists",
+        (b"symbolic-ref", [arg]) => !arg.as_bytes().starts_with(b"-"),
+        (b"branch" | b"tag", []) => true,
+        (b"branch", [arg]) => arg == "--show-current",
+        (b"config", [op]) => op == "list" || op == "--list",
+        (b"config", [op, key]) => (op == "get" || op == "--get") && !key.as_bytes().starts_with(b"-"),
+        _ => false,
+    };
     let discover = || match discover() {
         Err(e)
             if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "reference storage URI or backend")
-                && (matches!(name, b"config" | b"for-each-ref" | b"show-ref")
-                    || (name == b"refs" && args.as_slice().first().is_some_and(|v| v == "list"))
-                    || (name == b"tag" && args.as_slice().first().is_some_and(|v| v == "-d" || v == "--delete"))
-                    || (name == b"rev-parse"
-                        && matches!(args.as_slice(), [arg] if !arg.as_bytes().starts_with(b"-")))) =>
+                && reads_refs() =>
         {
             Repository::discover_with_ref_dirs(&cwd, &options)
         }

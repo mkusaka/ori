@@ -197,7 +197,7 @@ impl<H: HashKind> Reftable<H> {
     }
 
     /// Decode the full stack, including log blocks normally skipped by reference pages.
-    pub fn verify(&self, mut member: impl FnMut(&[u8])) -> Result<()> {
+    pub fn verify(&self, relative: &std::path::Path, mut member: impl FnMut(&[u8])) -> Result<()> {
         let snapshot = self.load_snapshot(true)?;
         for table in snapshot.list.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
             member(table);
@@ -215,7 +215,11 @@ impl<H: HashKind> Reftable<H> {
                         )));
                     }
                     if name == b"HEAD" && !dest.starts_with(b"refs/heads/") {
-                        return Err(Error::corrupt("HEAD points to non-branch"));
+                        return Err(Error::invalid(format!(
+                            "{}: badHeadTarget: HEAD points to non-branch '{}'",
+                            relative.join("HEAD").display(),
+                            String::from_utf8_lossy(dest)
+                        )));
                     }
                 }
                 _ => (),

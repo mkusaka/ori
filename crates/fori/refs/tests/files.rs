@@ -193,7 +193,7 @@ fn failed_stack_open_is_empty_only_for_display() -> Test {
         let display = backend().for_display()?;
         assert!(display.resolve(head)?.id.is_none());
         assert!(display.prepare(transaction()).is_err());
-        assert!(backend().verify(|_| {}).is_err());
+        assert!(backend().verify(std::path::Path::new(""), |_| {}).is_err());
         assert!(backend().prepare(transaction()).is_err());
         assert_eq!(fs::read(&list)?, damaged);
         assert!(!list.with_extension("list.lock").exists());

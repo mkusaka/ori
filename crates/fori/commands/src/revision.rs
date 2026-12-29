@@ -189,7 +189,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
             }
             let prior = base::<H>(ctx, branch, Hint::Any, false, display)?;
             let full = prior.name.ok_or_else(missing)?;
-            let id = selector.select(&store.reflog(RefName::new(&full)?)?, prior.id, branch, &full)?;
+            let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?)?;
             return Ok(Revision { id, name: None, mode: None });
         }
         (branch, Some(selector))
@@ -234,7 +234,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
         };
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            id = selector.select(&store.reflog(log_ref)?, id, name, &resolved.name)?;
+            id = selector.select(&*store, id, name, log_ref)?;
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }

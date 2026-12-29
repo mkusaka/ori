@@ -1,6 +1,6 @@
 use super::{missing, number};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_refs::{LogEntry, Reflog};
+use fori_refs::{LogEntry, RefName, RefStore};
 use std::io::Write;
 
 #[derive(Clone, Copy)]
@@ -47,7 +47,18 @@ impl Selector {
         let (seconds, _) = stamp.split_once(' ').ok_or_else(missing)?;
         Ok(Self::Time(seconds.parse().map_err(|_| missing())?))
     }
-    pub(super) fn select<H: HashKind>(self, log: &Reflog<H>, tip: Id<H>, name: &[u8], full: &[u8]) -> Result<Id<H>> {
+    pub(super) fn select<H: HashKind>(
+        self,
+        refs: &dyn RefStore<H>,
+        tip: Id<H>,
+        name: &[u8],
+        reference: RefName<'_>,
+    ) -> Result<Id<H>> {
+        if !refs.reflog_exists(reference)? {
+            return Err(missing());
+        }
+        let log = refs.reflog(reference)?;
+        let full = reference.as_bytes();
         let seconds = match self {
             Self::Time(seconds) => seconds,
             Self::Index(0) if log.entries().next().is_none() => return Ok(tip),

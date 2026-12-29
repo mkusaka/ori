@@ -126,7 +126,7 @@ fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity
         }
         match ctx.repo.layout.ref_storage {
             RefStorage::Reftable => Reftable::<H>::new(dir)
-                .verify(|name| {
+                .verify(dir.strip_prefix(root).unwrap_or(dir), |name| {
                     if verbose {
                         eprintln!("Checking table: {}", text(name));
                     }

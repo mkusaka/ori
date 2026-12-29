@@ -405,10 +405,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 });
                 line(format.filter(|v| *v != b"files://").unwrap_or(b"files"));
             }
-            b"--show-ref-format" | b"--show-ref-storage-format" => line(match layout.ref_storage {
-                fori_repo::RefStorage::Files => b"files",
-                fori_repo::RefStorage::Reftable => b"reftable",
-            }),
+            b"--show-ref-format" | b"--show-ref-storage-format" => {
+                let scheme: &[u8] = match layout.ref_storage {
+                    fori_repo::RefStorage::Files => b"files",
+                    fori_repo::RefStorage::Reftable => b"reftable",
+                };
+                if let Some(path) = &layout.ref_payload {
+                    line(&[scheme, b"://", path.as_os_str().as_bytes()].concat());
+                } else {
+                    line(scheme);
+                }
+            }
             b"--is-inside-work-tree" => {
                 let inside = layout.worktree.as_ref().is_some_and(|p| ctx.cwd.starts_with(p));
                 line(if inside { b"true" } else { b"false" });
@@ -508,7 +515,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         // Prompt clients need the preceding repository facts even
                         // when HEAD is unborn. Never flush on an unsupported query.
                         ctx.out.write_all(&output).map_err(crate::output_error)?;
-                        return if quiet { Ok(ExitStatus::Failure) } else { Err(e) };
+                        if !quiet {
+                            return Err(e);
+                        }
+                        // A missing name is a failed lookup; an out-of-range log index is fatal even with -q.
+                        return Ok(
+                            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("log for '")) {
+                                ExitStatus::Fatal
+                            } else {
+                                ExitStatus::Failure
+                            },
+                        );
                     }
                     Err(e)
                         if !verify

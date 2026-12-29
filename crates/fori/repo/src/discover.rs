@@ -24,6 +24,8 @@ pub struct Layout {
     pub prefix: Vec<u8>,
     pub format: Format,
     pub ref_storage: RefStorage,
+    /// Original URI payload, before resolution against the common directory.
+    pub ref_payload: Option<PathBuf>,
     ref_dirs: Option<(PathBuf, PathBuf)>,
     pub precious_objects: bool,
     pub partial_clone: Option<Vec<u8>>,
@@ -452,18 +454,16 @@ fn reference_backend(value: &[u8]) -> Result<(RefStorage, Option<&Path>)> {
             )));
         }
     };
-    Ok((storage, payload.filter(|p| !p.as_os_str().is_empty())))
+    Ok((storage, payload))
 }
 
 fn alternate_dirs(git: &Path, common: &Path, payload: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = real(&common.join(payload))?;
-    // Do not let untrusted local configuration redirect writes to an unrelated
-    // repository or another administrative namespace (including via symlinks).
-    let base = real(common)?;
-    let child = root.strip_prefix(&base).map_err(|_| Error::unsupported("external reference directory"))?;
-    if child.components().count() != 1
-        || matches!(
-            child.as_os_str().as_bytes(),
+    // Only read-only discovery reaches here. Keep administrative subtrees off limits.
+    if let Ok(child) = root.strip_prefix(real(common)?)
+        && let Some(first) = child.iter().next()
+        && matches!(
+            first.as_bytes(),
             b"objects" | b"hooks" | b"refs" | b"logs" | b"worktrees" | b"info" | b"modules" | b"reftable"
         )
     {
@@ -599,7 +599,7 @@ impl Repository {
     pub fn discover_compat_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::CompatReader)
     }
-    /// Only for commands which route all reference accesses through Layout::ref_dirs.
+    /// Only for read-only commands which route all reference accesses through Layout::ref_dirs.
     pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::RefDirs)
     }
@@ -757,8 +757,8 @@ impl Repository {
             ref_storage = storage;
             ref_payload = dir.map(Path::to_owned);
         }
-        let ref_dirs = match ref_payload {
-            Some(dir) if extensions == Extensions::RefDirs => Some(alternate_dirs(&f.git, &f.common, &dir)?),
+        let ref_dirs = match ref_payload.as_deref() {
+            Some(dir) if extensions == Extensions::RefDirs => Some(alternate_dirs(&f.git, &f.common, dir)?),
             Some(_) => return Err(Error::unsupported("reference storage URI or backend")),
             None => None,
         };
@@ -876,6 +876,7 @@ impl Repository {
                 prefix,
                 format,
                 ref_storage,
+                ref_payload,
                 ref_dirs,
                 precious_objects,
                 partial_clone,

@@ -737,6 +737,16 @@ def log_only(r):
     yield step('show-ref', '--head')
 
 
+def reflog_bounds(r):
+    seed(r)
+    r.setup('tag', 'unlogged')
+    r.setup('update-ref', '--create-reflog', '-m', 'only', 'refs/test', 'HEAD')
+    yield step('reflog', 'delete', '--updateref', '--rewrite', 'refs/test@{1}')
+    yield step('reflog', 'show', '--format=%gs', 'refs/test')
+    for selector in ('refs/test@{1}', 'HEAD@{999}', 'unlogged@{1}', 'missing@{1}'):
+        yield step('rev-parse', '-q', '--verify', selector)
+
+
 def reflog_patch(r):
     seed(r)
     r.write('a', b'second\n')
@@ -746,6 +756,7 @@ def reflog_patch(r):
         r.setup('update-ref', '-m', 'flip', 'refs/heads/flip', target)
     yield step('log', '-g', '-p', 'flip')
     yield step('log', '-g', '-p', 'main', 'flip')
+    yield step('log', '-g', '--format=%gD %gd %s', '--date=raw', 'flip@{1}', 'refs/heads/main@{now}')
 
 
 def pickaxe_locale(r):
@@ -906,6 +917,40 @@ def notes(r):
     yield step('notes', '--ref=other', 'show', 'HEAD~')
     yield step('notes', 'add', '-f', '-m', '\n', '-m', 'first', '-m', '\n\n', '-m', 'second', '-m', '\n')
     yield step('notes', 'show')
+
+
+def head_target(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../other')
+    r.setup('-C', '../other', 'symbolic-ref', 'HEAD', 'refs/funny/place')
+    yield step('fsck')
+    r.setup('-C', '../other', 'symbolic-ref', 'HEAD', 'refs/heads/other')
+    r.setup('symbolic-ref', 'HEAD', 'refs/funny/place')
+    yield step('refs', 'verify')
+    yield step('fsck')
+
+
+def ref_uri(r):
+    seed(r)
+    target = 'files' if (r.root / '.git/reftable').is_dir() else 'reftable'
+    r.setup('refs', 'migrate', '--dry-run', '--ref-storage-format=' + target)
+    alternate = r.base / 'alternate' / '.git'
+    alternate.parent.mkdir()
+    next((r.root / '.git').glob('ref_migration.*')).rename(alternate)
+    r.env['GIT_REF_STORAGE_FORMAT'] = target + '://' + str(alternate)
+    r.setup('branch', 'alternate')
+    yield step('refs', 'list', '--format=%(refname)')
+    yield step('rev-parse', '--show-ref-storage-format')
+    yield step('rev-parse', '--verify', 'alternate')
+    r.setup('worktree', 'add', '-q', '-b', 'linked', '../linked')
+    yield step('-C', '../linked', 'symbolic-ref', 'HEAD')
+    yield step('-C', '../linked', 'refs', 'list', '--include-root-refs', '--format=%(refname) %(symref)')
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://../../alternate/.git')
+    yield step('rev-parse', '--show-ref-format')
+    yield step('for-each-ref', '--include-root-refs', '--format=%(refname) %(symref)')
+    yield step('show-ref', '--head')
 
 
 def migration(r):
@@ -1098,7 +1143,10 @@ def tags(r):
 
 
 cases = {'names.pickaxe-locale': pickaxe_locale,
+         'names.head-target': head_target,
+         'names.ref-uri': ref_uri,
          'names.ref-fields': ref_fields,
+         'names.reflog-bounds': reflog_bounds,
          'names.reflog-patch': reflog_patch,
          'names.refuse-metadata': refuse_metadata,
          'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,

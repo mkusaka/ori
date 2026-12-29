@@ -153,6 +153,11 @@ impl<H: HashKind> Reflog<H> {
             entry?;
             count.checked_add(1).ok_or_else(|| Error::corrupt("invalid reflog count"))
         })?;
+        // An out-of-range reflog delete still rewrites the log but selects no entry.
+        // Stash removal always requires a concrete entry to revalidate under lock.
+        if !stash && n >= count {
+            return Ok(LogCut::Before(0));
+        }
         let ordinal = count.checked_sub(n).and_then(|v| v.checked_sub(1)).ok_or_else(missing)?;
         let line = self.0.split_inclusive(|&b| b == b'\n').nth(ordinal).ok_or_else(missing)?;
         Ok(LogCut::Entry(SelectedEntry { ordinal, line: line.to_vec(), stash }))
