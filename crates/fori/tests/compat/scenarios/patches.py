@@ -463,6 +463,15 @@ def remerge(r):
     right = commit(b'right\n', '-p', 'HEAD')
     result = commit(b'resolved\n', '-p', left, '-p', right)
     yield step('diff', result + '^!', '--')
+    for suffix in ('^-', '^-2', '^@'):
+        yield step('diff', '--stat', result + suffix, '--')
+    for target in ('HEAD', left, result):
+        for command in (('diff',), ('diff-tree', '-p'), ('log', '-p'), ('show',), ('rev-list',)):
+            yield step(*command, target + '^!', '--')
+    yield step('diff', '--exit-code', '-R', '--name-status', left + '^!', '--', 'dir')
+    yield step('diff', '-Sleft', '--output=pair', left + '^!')
+    yield step('diff', '--find-object=HEAD:dir/file', left + '^!')
+    yield step('diff', '--name-only', '--max-depth=1', left + '^!')
     yield step('diff-tree', '-r', '-t', '--name-status', left, result)
     yield step('diff-tree', '-t', '-c', '--name-status', result)
     yield step('show', '--patience', '--anchored=left', left)
@@ -499,6 +508,12 @@ def combined_paths(r):
     other = record('result', text + b'other\n', '-p', b, '-p', a)
     yield step('diff', merge + '...' + other)
     yield step('diff', '--cc', '--raw', merge, a, b, other)
+    r.env['GIT_COMMITTER_DATE'] = '1900000000 +0000'
+    third = record('result', text + b'third\n')
+    octopus = record('result', text + b'merged\n', '-p', merge, '-p', other, '-p', third)
+    yield step('show', '-s', '--format=%H', octopus + '^@')
+    yield step('show', '--cc', octopus)
+    yield step('diff-tree', '-c', '-p', octopus)
 
 
 def clipped_log(r):
@@ -928,6 +943,57 @@ def identities(r):
     yield step('shortlog', '-nse', data=r.setup('log'))
 
 
+def everyday(r):
+    r.write('a', b'first\r\n')
+    r.write('old', b'content\n' * 10)
+    r.write('bin', b'\0base')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', 'old', 'new')
+    r.write('a', b'first\r\nsecond\r\n')
+    r.write('bin', b'\0changed')
+    r.setup('add', '.')
+    yield step('commit', '-m', 'changes')
+    yield step('diff', '--binary', 'HEAD^!')
+    yield step('log', '-p', '--name-status', '-1')
+    yield step('show', '--color-words', 'HEAD^!')
+    yield step('format-patch', '--stdout', '--stat', '-C', '-1')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('am', '-b', '--keep-cr', data=mail)
+
+
+def staged_rename(r):
+    r.write('in/old', b'content\n' * 10)
+    r.write('out/hidden', b'hidden\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('mv', 'in/old', 'in/new')
+    r.setup('commit', '-qm', 'move')
+    side = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('reset', '-q', '--hard', 'HEAD^')
+    r.write('in/local', b'local\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    r.setup('merge', '--no-commit', side)
+    yield step('merge', '--continue')
+    yield step('ls-files', '-st', '--sparse')
+    assert not (r.root / 'out/hidden').exists()
+
+
+def missing_blobs(r):
+    for name in ('a', 'b', 'other'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--bare', '--no-local', '--filter=blob:none', '.', '../filtered')
+    r.setup('-C', '../filtered', 'remote', 'set-url', 'origin', '../repo')
+    yield step('-C', '../filtered', 'show', 'HEAD', '--', 'a', 'b')
+    yield step('-C', '../filtered', 'log', '-p', '-1', '--', 'other')
+
+
 def commit_trailers(r):
     r.write('sub/file', b'base\n')
     r.setup('add', '.')
@@ -1054,6 +1120,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.am-sparse-structural': am_sparse_structural,
          'patches.combined-paths': combined_paths,
          'patches.commit-trailers': commit_trailers,
+         'patches.everyday': everyday,
+         'patches.staged-rename': staged_rename,
+         'patches.missing-blobs': missing_blobs,
          'patches.diff-sources': diff_sources,
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,

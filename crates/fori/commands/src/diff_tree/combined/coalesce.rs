@@ -47,13 +47,17 @@ impl Alignment {
         let shared =
             a.iter().rev().zip(b.iter().rev()).take_while(|((_, x), (_, y))| ws.equivalent(x.text, y.text)).count();
         let (a, suffix) = a.split_at(a.len() - shared);
-        let (b, _) = b.split_at(b.len() - shared);
+        let (b, matched) = b.split_at(b.len() - shared);
         match a {
             [] => out.extend(b.iter().map(|(_, r)| *r)),
             _ if b.is_empty() => out.extend(a.iter().map(|(_, r)| *r)),
             [(_, x)] => {
                 if let Some(j) = b.iter().rposition(|(_, y)| ws.equivalent(x.text, y.text)) {
-                    out.extend(b.iter().enumerate().map(|(k, (_, r))| if j == k { Row { mask: 3, ..*x } } else { *r }));
+                    out.extend(
+                        b.iter()
+                            .enumerate()
+                            .map(|(k, (_, r))| if j == k { Row { mask: x.mask | r.mask, ..*x } } else { *r }),
+                    );
                 } else {
                     out.push(*x);
                     out.extend(b.iter().map(|(_, r)| *r));
@@ -67,6 +71,6 @@ impl Alignment {
                 self.append(right, after, ws, out);
             }
         }
-        out.extend(suffix.iter().map(|(_, r)| Row { mask: 3, ..*r }));
+        out.extend(suffix.iter().zip(matched).map(|((_, x), (_, y))| Row { mask: x.mask | y.mask, ..*x }));
     }
 }

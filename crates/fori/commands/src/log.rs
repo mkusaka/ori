@@ -575,6 +575,9 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 diff.push(a.clone())
             }
             _ if arg.starts_with(b"--word-diff") || arg.starts_with(b"--color-words") => {
+                if arg.starts_with(b"--color-words") || arg == b"--word-diff=color" {
+                    fmt.colour = fmt.colour.force(true);
+                }
                 output = true;
                 diff.push(a.clone());
             }
@@ -795,15 +798,17 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
     }
     // `show` defaults to no walk, but an explicit count or a range
     // asks for ordinary history traversal with show's patch defaults.
-    let show_tips = show && list.walk.max_count.is_none() && list.revs.contains(&b"--all".as_slice());
+    let parents_only = matches!(list.revs.as_slice(), [arg] if !arg.contains(&b':') && arg.ends_with(b"^@"));
+    let show_tips = show && list.walk.max_count.is_none() && (list.revs.contains(&b"--all".as_slice()) || parents_only);
     if show_tips {
-        list.no_walk = Some(true);
+        list.no_walk = Some(!parents_only);
     }
     let objects_only = show
         && !show_tips
         && list.walk.max_count.is_none()
         && !list.revs.iter().any(|rev| {
             rev.starts_with(b"^")
+                || !rev.contains(&b':') && (rev.ends_with(b"^!") || rev.windows(2).any(|p| p == b"^-"))
                 || rev.split(|&b| b == b':').next().is_some_and(|name| name.windows(2).any(|p| p == b".."))
         });
     if objects_only && graph.enabled {

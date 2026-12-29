@@ -285,10 +285,15 @@ impl Output<'_> {
             self.out.push(b' ');
         }
         let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let cr = text.ends_with(b"\r");
+        let text = text.strip_suffix(b"\r").unwrap_or(text);
         if !text.is_empty() {
             self.out.extend_from_slice(self.palette.slot("context", b""));
             self.out.extend_from_slice(text);
             self.out.extend_from_slice(self.palette.reset());
+        }
+        if cr {
+            self.out.push(b'\r');
         }
         self.out.push(b'\n');
         if self.mode == Mode::Porcelain {

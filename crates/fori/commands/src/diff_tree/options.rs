@@ -451,7 +451,7 @@ impl Options {
                     options.show_trees = true;
                     options.recursive = true;
                 }
-                _ if command == Command::Tree
+                _ if matches!(command, Command::Tree | Command::Diff)
                     && let Some(value) = arg.strip_prefix(b"--find-object=") =>
                 {
                     let ctx = ctx.ok_or_else(|| Error::unsupported("object search without repository"))?;
@@ -604,10 +604,7 @@ impl Options {
                 b"--abbrev" => options.abbrev = Some(0),
                 b"--no-abbrev" => options.abbrev = Some(usize::MAX),
                 b"--full-index" => options.full_index = true,
-                b"--binary" => {
-                    options.binary_level = Some(binary_level(config)?);
-                    options.full_index = true;
-                }
+                b"--binary" => options.binary_level = Some(binary_level(config)?),
                 b"--no-binary" => options.binary_level = None,
                 b"-a" | b"--text" => options.unified.force_text = true,
                 b"-w" | b"--ignore-all-space" => options.unified.diff.whitespace = Whitespace::IgnoreAll,
@@ -874,8 +871,13 @@ impl Options {
             return Err(Error::invalid("incompatible diff options"));
         }
         options.recursive |= options.patch || options.summary();
-        if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {
-            return Err(Error::invalid("incompatible diff output options"));
+        if matches!(options.names, Names::Only | Names::Status) {
+            options.patch = false;
+            options.stat = false;
+            options.numstat = false;
+            options.shortstat = false;
+            options.merge_summary = None;
+            options.dirstat = None;
         }
         options.relative.extend_from_slice(relative);
         let paths = Pathspec::parse(cwd_prefix, implicit.unwrap_or(iter.as_slice()))?;
@@ -892,7 +894,9 @@ impl Options {
                 || revs.len() > 2
                 || (command == Command::Diff
                     && revs.len() == 1
-                    && !revs.iter().any(|v| v.windows(2).any(|p| p == b"..")))
+                    && !revs.iter().any(|v| {
+                        v.ends_with(b"^!") || v.ends_with(b"^@") || v.windows(2).any(|p| matches!(p, b".." | b"^-"))
+                    }))
             {
                 return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
             }

@@ -1,7 +1,6 @@
 use crate::{output_error, show::Trees};
 use fori_core::{HashKind, Id, Result};
 use fori_diff::{
-    quote_path,
     text::{Options, ShortStat, Stat, Workspace, is_binary},
     tree_to_tree,
 };
@@ -84,14 +83,19 @@ pub(crate) fn print_cached<H: HashKind>(
     let mut stat = ShortStat::default();
     let mut before = Vec::new();
     let mut after = Vec::new();
-    let mut modes = Vec::new();
+    let mut queue = crate::diff_tree::queue::Queue::default();
     tree_to_tree(&Trees::new(objects), old, Some(tree), |change| {
+        queue.add(change, false);
+        Ok(())
+    })?;
+    queue.detect(objects, crate::diff_tree::options::Detection::Renames, 0, 1000)?;
+    for pair in &queue.pairs {
         before.clear();
         after.clear();
-        if let Some(a) = change.before {
-            content(&mut reader, a, &mut before)?;
+        if pair.old.mode != 0 {
+            content(&mut reader, pair.old, &mut before)?;
         }
-        let after = match change.after {
+        let after = match (pair.new.mode != 0).then_some(pair.new) {
             Some(b)
                 if b.mode != 0o160000
                     && let Some(bytes) = blobs.get(b.id) =>
@@ -122,17 +126,7 @@ pub(crate) fn print_cached<H: HashKind>(
             }
             stat.record(Stat::Text { added, deleted });
         }
-        match (change.before, change.after) {
-            (None, Some(b)) => write!(modes, " create mode {:06o} ", b.mode),
-            (Some(a), None) => write!(modes, " delete mode {:06o} ", a.mode),
-            (Some(a), Some(b)) if a.mode != b.mode => write!(modes, " mode change {:06o} => {:06o} ", a.mode, b.mode),
-            _ => return Ok(()),
-        }
-        .map_err(output_error)?;
-        quote_path(&mut modes, change.path, true);
-        modes.push(b'\n');
-        Ok(())
-    })?;
+    }
     if stat.files != 0 {
         let plural = |n| if n == 1 { "" } else { "s" };
         write!(line, " {} file{} changed", stat.files, plural(stat.files)).map_err(output_error)?;
@@ -143,7 +137,7 @@ pub(crate) fn print_cached<H: HashKind>(
             write!(line, ", {} deletion{}(-)", stat.deleted, plural(stat.deleted)).map_err(output_error)?;
         }
         line.push(b'\n');
-        line.extend_from_slice(&modes);
+        crate::merge::stat::summary(&queue, &mut line, true)?;
     }
     out.write_all(&line).map_err(output_error)
 }

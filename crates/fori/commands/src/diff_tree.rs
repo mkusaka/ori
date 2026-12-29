@@ -261,6 +261,20 @@ pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut 
     }
 }
 
+fn parent_revisions<H: HashKind>(ctx: &Context<'_>, command: Command, arg: &[u8]) -> Result<Vec<String>> {
+    let store = ctx.objects::<H>()?;
+    let mut range = crate::ranges::Range::default();
+    range.add(ctx, &store, &mut crate::ranges::history(ctx, &store)?, arg)?;
+    match range.negative.as_slice() {
+        [] => (),
+        [parent] => range.tips.insert(0, *parent),
+        // diff-tree treats a merge exclusion as the single merge commit.
+        parents if command == Command::Diff => range.tips.extend_from_slice(parents),
+        _ => (),
+    }
+    Ok(range.tips.iter().map(ToString::to_string).collect())
+}
+
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
     let mut dest = None;
     let mut filtered;
@@ -288,6 +302,24 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         args
     };
     let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
+    let expanded;
+    if matches!(command, Command::Diff | Command::Tree)
+        && let [arg] = revs.as_slice()
+        && !arg.contains(&b':')
+        && (arg.ends_with(b"^!") || arg.ends_with(b"^@") || crate::ranges::parent_range(arg)?.is_some())
+    {
+        expanded = match ctx.repo.layout.format {
+            Format::Sha1 => parent_revisions::<Sha1>(ctx, command, arg)?,
+            Format::Sha256 => parent_revisions::<Sha256>(ctx, command, arg)?,
+        };
+        revs = expanded.iter().map(String::as_bytes).collect();
+        if opts.tree_levels.is_some() && command == Command::Diff && revs.len() != 2 {
+            return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
+        }
+        if opts.prefixes == Some((b"c/", b"w/")) && revs.len() != 1 {
+            opts.prefixes = revs.is_empty().then_some((b"i/", b"w/"));
+        }
+    }
     if opts.merge_base {
         if revs.iter().any(|rev| rev.windows(2).any(|p| p == b"..")) {
             return Err(Error::invalid("--merge-base does not work with ranges"));
@@ -331,9 +363,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name, None),
         };
     }
-    if command == Command::Diff
-        && (revs.len() >= 3 || matches!(revs.as_slice(), [arg] if !arg.contains(&b':') && arg.ends_with(b"^!")))
-    {
+    if command == Command::Diff && revs.len() >= 3 {
         if dest.is_some()
             || opts.cached
             || opts.reverse
@@ -471,12 +501,74 @@ impl<H: HashKind> Output<'_, H> {
             && !self.opts.pickaxe_all
             && !self.opts.statuses.all_or_none()
             && !(self.opts.patch && self.opts.names != Names::None)
+            && !self.batches.defer
             && self.queue.pairs.len() >= 64
         {
             self.flush()?;
         }
         Ok(())
     }
+    // Batch after path selection, before similarity scoring reads any blobs.
+    fn finish(mut self, ctx: Option<&Context<'_>>) -> Result<(bool, bool)> {
+        if let Some(ctx) = ctx {
+            let opts = self.opts;
+            let mut ids = Vec::new();
+            let mut moves = std::collections::BTreeMap::new();
+            for pair in &self.queue.pairs {
+                if !queue::name(&self.queue.paths, pair.path.clone())?.starts_with(&opts.relative) {
+                    continue;
+                }
+                if pair.old.id == pair.new.id {
+                    if batch::unchanged_blob_stat(opts, pair) {
+                        ids.push(pair.old.id);
+                    }
+                    continue;
+                }
+                for (item, delta) in [(pair.old, -1i64), (pair.new, 1)] {
+                    if matches!(item.mode, 0 | 0o160000 | 0o040000) || item.id.is_null() {
+                        continue;
+                    }
+                    if opts.detection != Detection::Off && matches!(pair.status, b'A' | b'D') {
+                        *moves.entry(item.id).or_insert(0) += delta;
+                    } else if opts.bodies() {
+                        ids.push(item.id);
+                    }
+                }
+            }
+            // Exact moves need no content except for binary-aware statistics.
+            let similarity = moves.values().any(|n| *n < 0) && moves.values().any(|n| *n > 0);
+            ids.extend(moves.into_iter().filter_map(|(id, n)| {
+                (opts.stat || opts.numstat || n != 0 && (opts.bodies() || similarity)).then_some(id)
+            }));
+            ids.retain(|id| self.queue.content(*id).is_none());
+            if crate::transfer::promisor::ensure(ctx, self.store, ids)? {
+                let store = ctx.objects::<H>()?;
+                let mut batches =
+                    Batches::new(&store, self.batches.minimum()?, self.batches.full_raw, self.batches.high);
+                batches.display_only = self.batches.display_only;
+                let mut output = Output {
+                    store: &store,
+                    batches,
+                    opts,
+                    paths: self.paths,
+                    links: self.links,
+                    queue: self.queue,
+                    render: self.render,
+                    out: self.out,
+                    header: self.header,
+                    changed: self.changed,
+                };
+                output.flush().map_err(|e| match e.reason() {
+                    fori_core::Reason::Unsupported(_) => Error::invalid(e.to_string()),
+                    _ => e,
+                })?;
+                return Ok((output.changed, output.render.check_failed));
+            }
+        }
+        self.flush()?;
+        Ok((self.changed, self.render.check_failed))
+    }
+
     fn flush(&mut self) -> Result<()> {
         if self.queue.pairs.is_empty() && self.render.conflicts.is_empty() {
             return Ok(());
@@ -787,52 +879,8 @@ fn compare<H: HashKind>(
         return Err(Error::unsupported("unchanged copies require a recursive tree or staged comparison"));
     }
     let standalone = destination.is_none();
-    // A standalone two-tree patch needs only the selected changed blobs.
-    // Finish pathspec validation before asking a promisor for the batch;
-    // status previews and inline submodule diffs must stay read-only.
-    let mut fetched = false;
-    if standalone
-        && command == Command::Diff
-        && (opts.patch || opts.break_rewrites || opts.detection != Detection::Off)
-        && opts.recursive
-        && before.is_some()
-        && after.is_some()
-        && crate::submodule::children::partial(&ctx.repo)
-    {
-        let mut ids = Vec::new();
-        let mut moves = std::collections::BTreeMap::new();
-        tree_to_tree_with_limit(&stage::Store(&store), before, after, opts.max_depth, |change| {
-            if paths.matches(change.path, None)? && change.before.map(|i| i.id) != change.after.map(|i| i.id) {
-                for (item, side) in [(change.before, -1i64), (change.after, 1)] {
-                    let Some(item) = item else { continue };
-                    // A gitlink names a commit in another object store.
-                    if item.mode == 0o160000 {
-                        continue;
-                    }
-                    if opts.patch || opts.break_rewrites {
-                        ids.push(item.id);
-                    } else if change.before.is_none() || change.after.is_none() {
-                        *moves.entry(item.id).or_insert(0) += side;
-                    }
-                }
-            }
-            Ok(())
-        })?;
-        // Raw exact renames are resolved entirely by ID. Only unmatched
-        // additions and deletions need similarity signatures.
-        if moves.values().any(|n| *n < 0) && moves.values().any(|n| *n > 0) {
-            ids.extend(moves.into_iter().filter_map(|(id, n)| (n != 0).then_some(id)));
-        }
-        fetched = crate::transfer::promisor::ensure(ctx, &store, ids)?;
-    }
-    let after_fetch = |err: Error| {
-        if fetched && matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
-            Error::invalid(err.to_string())
-        } else {
-            err
-        }
-    };
-    let store = if fetched { ctx.objects::<H>().map_err(after_fetch)? } else { store };
+    // Status previews and inline submodule diffs must stay read-only.
+    let partial = standalone && command == Command::Diff && crate::submodule::children::partial(&ctx.repo);
     let index = if policy.is_some() || opts.cached {
         let base = crate::ls_files::snapshot(&ctx.repo)?;
         // Staged comparisons already walk changed directory IDs. Only a populated
@@ -856,6 +904,12 @@ fn compare<H: HashKind>(
     };
     let refresh = command == Command::Diff && standalone;
     let mut pending = worktree::Plans { parent: None, children: Vec::new() };
+    let mut buffered = Vec::new();
+    let (promisor, out): (_, &mut dyn Write) = match destination {
+        Some(buf) => (None, buf),
+        None if partial => (Some(&*ctx), &mut buffered),
+        None => (None, ctx.out),
+    };
     let mut output = Output {
         store: &store,
         opts,
@@ -864,13 +918,11 @@ fn compare<H: HashKind>(
         links: Some(gitlinks::Links::new(&ctx.repo, &ctx.overrides, command)),
         queue: Queue::default(),
         render: Render::default(),
-        out: match destination {
-            Some(buf) => buf,
-            None => ctx.out,
-        },
+        out,
         header,
         changed: false,
     };
+    output.batches.defer = partial;
     if let Some((left, right)) = blobs {
         let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
         output.queue.blobs(from, old, to, new);
@@ -908,15 +960,15 @@ fn compare<H: HashKind>(
             |change| output.push(change),
         )?;
     } else if opts.recursive {
-        opts.walk(&DisplayTrees(&store), before, after, |c| output.push(c)).map_err(after_fetch)?;
+        opts.walk(&DisplayTrees(&store), before, after, |c| output.push(c))?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
-    output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts).map_err(after_fetch)?;
-    output.flush().map_err(after_fetch)?;
-    let changed = output.changed;
-    let checked = output.render.check_failed;
-    drop(output);
+    output.queue.unchanged(&store, if opts.reverse { after } else { before }, paths, opts)?;
+    let (changed, checked) = output.finish(promisor)?;
+    if partial {
+        ctx.out.write_all(&buffered).map_err(output_error)?;
+    }
     // A status preview uses the same renderer but must not refresh. Only
     // publish a validated stat plan after all diff drivers have succeeded.
     if standalone || opts.refresh_children {
@@ -1113,20 +1165,10 @@ impl LogDiff {
             Some(n) if n != 0 => n,
             _ => revision::minimum(&ctx.repo.config, &store)?,
         };
-        let (result, parents) = if let [arg] = revs {
-            let mut range = crate::ranges::Range::default();
-            let mut history = crate::ranges::history(ctx, &store)?;
-            range.add(ctx, &store, &mut history, arg)?;
-            let [tip] = range.tips.as_slice() else { return Err(Error::invalid("expected a commit")) };
-            if range.negative.len() < 2 {
-                return Err(Error::unsupported("non-merge parent exclusion"));
-            }
-            (*tip, range.negative)
-        } else {
-            let (result, rest) = revs.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
-            let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
-            (resolve(result)?, rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?)
-        };
+        let (result, rest) = revs.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
+        let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
+        let result = resolve(result)?;
+        let parents = rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?;
         let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
         self.combined(&store, minimum, tree, || parents.iter().copied(), &mut patch)?;
@@ -1299,6 +1341,8 @@ impl LogDiff {
             changed: false,
         };
         output.batches.display_only = trees.display_only;
+        let promisor = ctx.filter(|ctx| trees.display_only && crate::submodule::children::partial(&ctx.repo));
+        output.batches.defer = promisor.is_some();
         if let Some(path) = follow {
             tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| {
                 if c.path == path || c.after.is_none() {
@@ -1333,8 +1377,7 @@ impl LogDiff {
             &self.paths,
             &self.opts,
         )?;
-        output.flush()?;
-        Ok(output.changed)
+        Ok(output.finish(promisor)?.0)
     }
 }
 

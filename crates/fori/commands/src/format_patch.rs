@@ -40,6 +40,7 @@ struct Mail<'a> {
     signoff: bool,
     limit: Option<usize>,
     stat: bool,
+    summary: bool,
     graph: bool,
     no_binary: bool,
     per_parent: bool,
@@ -127,6 +128,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         signoff: ctx.repo.config.boolean("format.signoff", false)?,
         limit: None,
         stat: true,
+        summary: true,
         graph: false,
         no_binary: false,
         per_parent: false,
@@ -295,15 +297,17 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
             b"-m" => opts.per_parent = true,
             b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
-            b"--stat" => opts.stat = true,
+            b"--stat" => {
+                opts.stat = true;
+                opts.summary = false;
+            }
             b"--graph" | b"--no-graph" => opts.graph = arg == "--graph",
             v if v.starts_with(b"--stat=") || v.starts_with(b"--stat-") => {
                 opts.widths.push(arg.clone());
                 opts.stat = true;
             }
-            b"--no-renames" | b"--full-index" | b"-M" | b"--no-color" | b"--no-prefix" | b"--default-prefix" => {
-                opts.diff.push(arg.clone())
-            }
+            b"--no-renames" | b"--full-index" | b"-M" | b"-C" | b"--no-color" | b"--no-prefix"
+            | b"--default-prefix" => opts.diff.push(arg.clone()),
             [b'-', b'O', path @ ..] => {
                 opts.diff.push(arg.clone());
                 if path.is_empty() {
@@ -466,7 +470,7 @@ fn series<H: HashKind>(
     }
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let diff = LogDiff::mail(ctx, &opts.diff, !opts.no_binary)?;
-    let diff = if opts.stat { diff.with_merge_summary() } else { diff };
+    let diff = if opts.stat && opts.summary { diff.with_merge_summary() } else { diff };
     let mut upstream = if opts.ignore_upstream || opts.cherry_pick {
         let ([head], [base]) = (range.tips.as_slice(), range.negative.as_slice()) else {
             return Err(Error::unsupported("ignore-if-in-upstream without a two-endpoint range"));

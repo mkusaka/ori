@@ -142,21 +142,44 @@ fn append_changes<H: HashKind>(
     if tip.is_none() {
         text.extend_from_slice(b"#\n# Initial commit\n#\n");
     }
-    stage::changes(objects, tip, &image.index, true, |change| {
+    use crate::diff_tree::options::Detection;
+    let config = &ctx.repo.config;
+    let key = if config.raw("status.renames").is_some() { "status.renames" } else { "diff.renames" };
+    let detection = if config.get(key).is_some_and(|v| v.eq_ignore_ascii_case(b"copies")) {
+        Detection::Copies
+    } else if config.boolean(key, true)? {
+        Detection::Renames
+    } else {
+        Detection::Off
+    };
+    let limit = config.integer("status.renamelimit", config.integer("diff.renamelimit", 1000)?)?;
+    let mut queue = crate::diff_tree::queue::Queue::default();
+    stage::changes(objects, tip, &image.index, false, |change| {
+        queue.add(change, false);
+        Ok(())
+    })?;
+    queue.detect(objects, detection, 0, usize::try_from(limit).map_err(|_| Error::invalid("rename limit"))?)?;
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    for pair in &queue.pairs {
         if first {
             text.extend_from_slice(b"# Changes to be committed:\n");
             first = false;
         }
-        text.extend_from_slice(match stage::letter(change) {
+        text.extend_from_slice(match pair.status {
+            b'R' => b"#\trenamed:    ",
+            b'C' => b"#\tcopied:     ",
             b'A' => b"#\tnew file:   ",
             b'D' => b"#\tdeleted:    ",
             b'T' => b"#\ttypechange: ",
             _ => b"#\tmodified:   ",
         });
-        fori_diff::quote_path(text, change.path, true);
+        if let Some(from) = &pair.from {
+            fori_diff::quote_path(text, crate::diff_tree::queue::name(&queue.paths, from.clone())?, quote);
+            text.extend_from_slice(b" -> ");
+        }
+        fori_diff::quote_path(text, crate::diff_tree::queue::name(&queue.paths, pair.path.clone())?, quote);
         text.push(b'\n');
-        Ok(())
-    })?;
+    }
     if !first {
         text.extend_from_slice(b"#\n");
     }

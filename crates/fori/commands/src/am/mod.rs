@@ -140,6 +140,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.mail.quoted_cr = mail::QuotedCr::parse(value)?;
                 continue;
             }
+            b"-b" | b"--binary" => {
+                eprintln!(
+                    "The -b/--binary option has been a no-op for long time, and\nit will be removed. Please do not use it anymore."
+                );
+                continue;
+            }
             b"--keep-cr" | b"--no-keep-cr" => {
                 opts.keep_cr = arg == "--keep-cr";
                 continue;
@@ -689,8 +695,8 @@ impl<H: HashKind> Session<'_, H> {
                                 let entry = image.index.entry(slot)?;
                                 *paths.entry(entry.path).or_insert(0u8) |= 1u8 << entry.stage;
                             }
+                            ctx.line(b"Using index info to reconstruct a base tree...")?;
                             if !paths.is_empty() {
-                                ctx.line(b"Using index info to reconstruct a base tree...")?;
                                 for (&path, mask) in &paths {
                                     if mask & 2 != 0 {
                                         let mut line = b"M\t".to_vec();

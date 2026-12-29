@@ -31,7 +31,7 @@ pub(crate) struct Queue<H: HashKind> {
     spans: std::collections::HashMap<Id<H>, Range<usize>>,
 }
 
-pub(super) fn name(bytes: &[u8], span: Range<usize>) -> Result<&[u8]> {
+pub(crate) fn name(bytes: &[u8], span: Range<usize>) -> Result<&[u8]> {
     bytes.get(span).ok_or_else(|| Error::corrupt("missing diff path"))
 }
 

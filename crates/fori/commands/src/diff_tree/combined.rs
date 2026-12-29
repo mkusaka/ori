@@ -88,25 +88,44 @@ impl<H: HashKind> Combined<'_, H> {
         if !opts.patch {
             return Ok(());
         }
-        let &[a, b] = self.parents else { return Err(Error::unsupported("octopus combined patch")) };
+        let Some(first) = self.parents.first() else { return Err(Error::corrupt("missing combined parent")) };
+        if self.parents.len() >= u64::BITS as usize {
+            return Err(Error::unsupported("too many combined patch parents"));
+        }
         out.extend_from_slice(if opts.non_dense { b"diff --combined " } else { b"diff --cc " });
         quote_path(out, self.path, high);
         out.extend_from_slice(b"\nindex ");
-        oid(a.id, out)?;
-        out.push(b',');
-        oid(b.id, out)?;
+        for (i, parent) in self.parents.iter().enumerate() {
+            if i != 0 {
+                out.push(b',');
+            }
+            oid(parent.id, out)?;
+        }
         out.extend_from_slice(b"..");
         oid(c.id, out)?;
         out.push(b'\n');
-        if c.mode == 0 {
-            writeln!(out, "deleted file mode {:06o},{:06o}", a.mode, b.mode).map_err(output_error)?;
-        } else if a.mode == 0 && b.mode == 0 {
+        let created = self.parents.iter().all(|p| p.mode == 0);
+        if created {
             writeln!(out, "new file mode {:06o}", c.mode).map_err(output_error)?;
-        } else if a.mode != c.mode || b.mode != c.mode {
-            writeln!(out, "mode {:06o},{:06o}..{:06o}", a.mode, b.mode, c.mode).map_err(output_error)?;
+        } else if self.parents.iter().any(|p| p.mode != c.mode) {
+            if c.mode == 0 {
+                out.extend_from_slice(b"deleted file ");
+            }
+            out.extend_from_slice(b"mode ");
+            for (i, p) in self.parents.iter().enumerate() {
+                if i != 0 {
+                    out.push(b',');
+                }
+                write!(out, "{:06o}", p.mode).map_err(output_error)?;
+            }
+            if c.mode != 0 {
+                write!(out, "..{:06o}", c.mode).map_err(output_error)?;
+            }
+            out.push(b'\n');
         }
-        let ids: Vec<_> = [a, b, c]
-            .into_iter()
+        let items = self.parents.iter().copied().chain([c]);
+        let ids: Vec<_> = items
+            .clone()
             .filter(|item| item.mode != 0 && !item.id.is_null() && item.mode != 0o160000)
             .map(|item| item.id)
             .collect();
@@ -135,12 +154,12 @@ impl<H: HashKind> Combined<'_, H> {
                 _ => Err(Error::corrupt("expected blob")),
             }
         };
-        let (mut left, mut right, mut result) = (load(a)?, load(b)?, load(c)?);
+        let mut contents = items.clone().map(&mut load).collect::<Result<Vec<_>>>()?;
         let mut binary = None;
         if let Some(drivers) = &opts.drivers {
-            let choice = drivers.choose(self.path, if c.mode == 0 { a.mode } else { c.mode });
+            let choice = drivers.choose(self.path, if c.mode == 0 { first.mode } else { c.mode });
             binary = choice.binary;
-            for (item, bytes) in [(a, &mut left), (b, &mut right), (c, &mut result)] {
+            for (item, bytes) in items.zip(&mut contents) {
                 if let std::borrow::Cow::Owned(converted) = choice.convert_blob(
                     self.path,
                     bytes,
@@ -154,11 +173,8 @@ impl<H: HashKind> Combined<'_, H> {
             }
         }
         if !opts.unified.force_text
-            && binary.unwrap_or_else(|| {
-                [&*left, &*right, &*result]
-                    .into_iter()
-                    .any(|data| data.len() > opts.big_file_threshold || is_binary(data))
-            })
+            && binary
+                .unwrap_or_else(|| contents.iter().any(|data| data.len() > opts.big_file_threshold || is_binary(data)))
         {
             out.extend_from_slice(b"Binary files differ\n");
             return Ok(());
@@ -173,15 +189,17 @@ impl<H: HashKind> Combined<'_, H> {
             out.push(b'\n');
         };
         if !opts.combined_paths {
-            header(b"--- ", b"a/", self.path, a.mode == 0 && b.mode == 0);
+            header(b"--- ", b"a/", self.path, created);
         } else {
             for (source, parent) in self.sources.iter().zip(self.parents) {
                 header(b"--- ", b"a/", source, parent.mode == 0);
             }
         }
         header(b"+++ ", b"b/", self.path, c.mode == 0);
-        if c.mode != 0 || self.work.is_none() {
-            hunks([&left, &right], &result, opts, out)?;
+        if (c.mode != 0 || self.work.is_none())
+            && let Some((result, parents)) = contents.split_last()
+        {
+            hunks(parents, result, opts, out)?;
         }
         Ok(())
     }
@@ -192,7 +210,7 @@ mod coalesce;
 #[derive(Clone, Copy)]
 struct Row<'a> {
     text: &'a [u8],
-    mask: u8,
+    mask: u64,
     removed: bool,
 }
 
@@ -200,12 +218,13 @@ fn lines(data: &[u8]) -> Vec<&[u8]> {
     data.split_inclusive(|&c| c == b'\n').collect()
 }
 
-fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> Result<()> {
+fn hunks(old: &[std::borrow::Cow<'_, [u8]>], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> Result<()> {
     let mut workspace = Workspace::default();
     let new = lines(result);
-    let mut added = vec![0u8; new.len()];
+    let mut added = vec![0u64; new.len()];
     let mut deleted = Vec::new();
-    for (base, bit) in old.into_iter().zip([1, 2]) {
+    for (i, base) in old.iter().enumerate() {
+        let bit = 1u64 << i;
         let original = lines(base);
         for edit in workspace.diff(base, result, opts.unified.diff) {
             if edit.ignorable {
@@ -222,6 +241,7 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
     deleted.sort_by_key(|(at, _)| *at);
     let mut deleted = deleted.as_slice();
     let mut alignment = coalesce::Alignment::default();
+    let mut previous = Vec::new();
     let mut rows: Vec<Row<'_>> = Vec::new();
     let mut changes = Vec::new();
     for i in 0..=new.len() {
@@ -229,14 +249,15 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
         if deleted.first().is_some_and(|(at, _)| *at == i) {
             let (lost, rest) = deleted.split_at(deleted.partition_point(|(at, _)| *at == i));
             deleted = rest;
-            let (a, b) = lost.split_at(lost.partition_point(|(_, row)| row.mask == 1));
-            if !a.is_empty() {
-                mask |= 1;
+            let start = rows.len();
+            for group in lost.chunk_by(|(_, a), (_, b)| a.mask == b.mask) {
+                if let Some((_, row)) = group.first() {
+                    mask |= row.mask;
+                }
+                previous.clear();
+                previous.extend(rows.drain(start..).map(|r| (i, r)));
+                alignment.append(&previous, group, opts.unified.diff.whitespace, &mut rows);
             }
-            if !b.is_empty() {
-                mask |= 2;
-            }
-            alignment.append(a, b, opts.unified.diff.whitespace, &mut rows);
         }
         if let Some((&text, &mask)) = new.get(i).zip(added.get(i)) {
             rows.push(Row { text, mask, removed: false });
@@ -246,7 +267,7 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
         }
     }
     let ctx = opts.unified.context;
-    let mut ranges: Vec<(usize, usize, u8)> = Vec::new();
+    let mut ranges: Vec<(usize, usize, u64)> = Vec::new();
     for (i, mask) in changes {
         let start = i.saturating_sub(ctx);
         let end = i.saturating_add(ctx).saturating_add(1).min(new.len());
@@ -259,30 +280,30 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
             ranges.push((start, end, mask));
         }
     }
-    let mut coords = [0usize; 3];
+    let mut coords = vec![0usize; old.len() + 1];
     let mut rows = rows.into_iter().peekable();
     let mut body = Vec::new();
     for (start, end, mask) in ranges {
-        if mask != 3 && !opts.non_dense {
+        if mask != (1u64 << old.len()) - 1 && !opts.non_dense {
             continue;
         }
         body.clear();
         let mut comment = None;
         let mut from = None;
         while let Some(row) = rows.peek() {
-            let [_, _, at] = coords;
+            let at = coords.last().copied().unwrap_or_default();
             if at >= end && !(row.removed && at == new.len()) {
                 break;
             }
             if at >= start {
-                from.get_or_insert(coords);
+                from.get_or_insert_with(|| coords.clone());
             } else if !row.removed
                 && row.text.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
             {
                 comment = Some(row.text);
             }
-            for (bit, n) in [1, 2].into_iter().zip(coords.iter_mut()) {
-                let marked = row.mask & bit != 0;
+            for (i, n) in coords.iter_mut().take(old.len()).enumerate() {
+                let marked = row.mask & (1u64 << i) != 0;
                 if marked == row.removed {
                     *n = n.saturating_add(1);
                 }
@@ -310,11 +331,13 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
             rows.next();
         }
         if let Some(from) = from {
-            out.extend_from_slice(b"@@@");
-            for ((a, b), sign) in from.into_iter().zip(coords).zip(['-', '-', '+']) {
+            out.extend(std::iter::repeat_n(b'@', coords.len()));
+            for (i, (a, b)) in from.into_iter().zip(&coords).enumerate() {
+                let sign = if i == old.len() { '+' } else { '-' };
                 write!(out, " {sign}{},{}", a.saturating_add(1), b.saturating_sub(a)).map_err(output_error)?;
             }
-            out.extend_from_slice(b" @@@");
+            out.push(b' ');
+            out.extend(std::iter::repeat_n(b'@', coords.len()));
             // combine-diff.c uses the final non-space offset as the byte count.
             if let Some(line) = comment
                 && let Some(end) = line[..line.len().min(40)].iter().rposition(|b| !b.is_ascii_whitespace())
