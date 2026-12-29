@@ -12,6 +12,14 @@ pub(super) mod libc {
     pub static mut RETRIED: bool = false;
     pub static mut SUCCESS: bool = false;
 
+    /// Set by the harnesses of this file. Any other one that gets to a system call fails there, as with a foreign function,
+    /// and the solver does not follow what comes behind it.
+    pub static mut USED: bool = false;
+
+    fn called() {
+        assert!(unsafe { USED }, "system call that the harness does not replace");
+    }
+
     pub fn error() -> i32 {
         unsafe { ERROR }
     }
@@ -31,6 +39,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn poll(p: *mut pollfd, n: nfds_t, _: i32) -> i32 {
+        called();
         assert!(n <= 1, "one poll slot");
         if n == 1 {
             unsafe {
@@ -42,6 +51,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn read(_: i32, p: *mut c_void, n: usize) -> isize {
+        called();
         assert!(n <= unsafe { CAPACITY }, "within borrowed slice");
         let result = count(n);
         // Every byte can be the last one written. A full successful read
@@ -58,6 +68,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn write(_: i32, p: *const c_void, n: usize) -> isize {
+        called();
         assert!(n <= unsafe { CAPACITY }, "within borrowed slice");
         if n != 0 {
             let i: usize = kani::any_where(|&i| i < n);
@@ -67,6 +78,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn writev(_: i32, vec: *const iovec, n: i32) -> isize {
+        called();
         assert!(n >= 0 && n <= 2, "vector count");
         let mut total = 0;
         for i in 0..n {
@@ -81,6 +93,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn gethostname(p: *mut c_char, n: usize) -> i32 {
+        called();
         assert!(n == 256, "hostname capacity");
         let bytes: [u8; 256] = kani::any();
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), n) };
@@ -88,6 +101,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn getentropy(p: *mut c_void, n: usize) -> i32 {
+        called();
         assert!(n <= 256, "entropy chunk limit");
         let bytes: [u8; 256] = kani::any();
         unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast(), n) };
@@ -103,6 +117,7 @@ pub(super) mod libc {
     }
 
     fn path(p: *const c_char) {
+        called();
         assert!(!p.is_null(), "live path");
         for i in 0..=4 {
             if unsafe { *p.add(i) } == 0 {
@@ -115,6 +130,7 @@ pub(super) mod libc {
     pub static mut OWNED: Option<i32> = None;
 
     pub unsafe fn close(fd: i32) -> i32 {
+        called();
         unsafe {
             assert!(OWNED == Some(fd), "owned descriptor");
             OWNED = None;
@@ -166,6 +182,7 @@ pub(super) mod libc {
     }
 
     pub unsafe fn fstat(_: i32, out: *mut ::libc::stat) -> i32 {
+        called();
         let result = status();
         unsafe {
             SUCCESS = result == 0;
@@ -190,6 +207,7 @@ macro_rules! io {
         #[kani::unwind(7)]
         #[kani::stub(errno, libc::error)]
         fn $name() {
+            unsafe { libc::USED = true };
             let mut bytes: [u8; 4] = kani::any();
             let len: usize = kani::any_where(|&n| n <= 4);
             unsafe { libc::CAPACITY = len };
@@ -208,6 +226,7 @@ io!(u08_xpread, xpread, kani::any());
 #[kani::unwind(8)]
 #[kani::stub(errno, libc::error)]
 fn u08_xwritev() {
+    unsafe { libc::USED = true };
     let data: [u8; 4] = kani::any();
     let i: usize = kani::any_where(|&n| n <= 4);
     let n = xwritev(kani::any(), &[&data[..i], &data[i..]]);
@@ -218,6 +237,7 @@ fn u08_xwritev() {
 #[kani::proof]
 #[kani::unwind(5)]
 fn u08_csprng_bytes() {
+    unsafe { libc::USED = true };
     let mut bytes = [0; 257];
     let result = csprng_bytes(&mut bytes);
     kani::cover!(result, "both chunks filled");
@@ -226,6 +246,7 @@ fn u08_csprng_bytes() {
 
 #[kani::proof]
 fn u08_sleep_millisec() {
+    unsafe { libc::USED = true };
     sleep_millisec(kani::any());
     kani::cover!(true, "the end is reached");
 }
@@ -233,6 +254,7 @@ fn u08_sleep_millisec() {
 #[kani::proof]
 #[kani::unwind(258)]
 fn u08_gethostname() {
+    unsafe { libc::USED = true };
     let result = gethostname();
     kani::cover!(result.as_ref().is_some_and(|name| name.len() == 255), "truncation");
     kani::cover!(true, "the end is reached");
@@ -242,6 +264,7 @@ fn u08_gethostname() {
 #[kani::proof]
 #[kani::unwind(8)]
 fn u11_fd_drop() {
+    unsafe { libc::USED = true };
     let fd = Fd(open_once(b"f", ::libc::O_RDONLY, 0));
     if fd.0 >= 0 {
         unsafe { libc::OWNED = Some(fd.0) };
@@ -261,6 +284,7 @@ macro_rules! paths {
         #[kani::unwind(8)]
         #[kani::stub(crate::symlinks::invalidate_lstat_cache, no_cache)]
         fn $name() {
+            unsafe { libc::USED = true };
             let input: [u8; 4] = kani::any();
             let len: usize = kani::any_where(|&n| n <= 4);
             let _ = $call(&input[..len] $(, $arg)*);
@@ -285,6 +309,7 @@ macro_rules! stats {
         #[kani::proof]
         #[kani::unwind(8)]
         fn $name() {
+            unsafe { libc::USED = true };
             let st = $call;
             assert!(st.is_some() == unsafe { libc::SUCCESS }, "stat success only");
             kani::cover!(st.is_some(), "initialized");
