@@ -130,8 +130,17 @@ pub(crate) mod proofs {
         /// No address space has room for more.
         const MOST: usize = 1 << 47;
 
+        /// Set by the harnesses that mean this. Any other one that gets here fails, as with a foreign function.
+        pub static mut USED: bool = false;
+
+        fn called() {
+            // SAFETY: a harness has one thread.
+            assert!(unsafe { USED }, "library call that the harness does not replace");
+        }
+
         /// Memory of the length asked for with any contents, or a failure.
         pub unsafe fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void {
+            called();
             assert!(addr.is_null() && flags & MAP_FIXED == 0, "no memory that exists is replaced");
             assert!(prot == PROT_READ && flags == MAP_PRIVATE, "a private mapping for reading");
             assert!(len > 0, "a mapping has a length");
@@ -150,6 +159,7 @@ pub(crate) mod proofs {
 
         /// The memory is gone.
         pub unsafe fn munmap(addr: *mut c_void, len: usize) -> i32 {
+            called();
             assert!(mapped() == Some((addr, len)), "exactly what was mapped");
             // SAFETY: allocated in `mmap` with this layout, and a harness has one thread.
             unsafe {
@@ -166,6 +176,8 @@ pub(crate) mod proofs {
     #[kani::proof]
     #[kani::stub(mmap_limit_check, limit_check)]
     fn u04_mapping() {
+        // SAFETY: the harness has one thread.
+        unsafe { libc::USED = true };
         let len: usize = kani::any();
         let (fd, offset) = (kani::any(), kani::any());
         let map = Mmap::map(fd, offset, len);

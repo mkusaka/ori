@@ -149,6 +149,14 @@ mod proofs {
             place: *const regex_t,
         }
 
+        /// Set by the harnesses that mean this. Any other one that gets here fails, as with a foreign function.
+        pub static mut USED: bool = false;
+
+        fn called() {
+            // SAFETY: a harness has one thread.
+            assert!(unsafe { USED }, "library call that the harness does not replace");
+        }
+
         static mut OPEN: usize = 0;
 
         pub fn open() -> usize {
@@ -167,6 +175,7 @@ mod proofs {
 
         /// Reads the pattern up to its NUL.
         pub unsafe fn regcomp(preg: *mut regex_t, pattern: *const c_char, _cflags: i32) -> i32 {
+            called();
             // SAFETY: Kani checks that the pointers are valid.
             unsafe {
                 let mut i = 0;
@@ -186,6 +195,7 @@ mod proofs {
 
         /// The expression may be one that was not compiled.
         pub unsafe fn regerror(_error: i32, preg: *const regex_t, buffer: *mut c_char, length: usize) -> usize {
+            called();
             // SAFETY: Kani checks that the pointers are valid.
             unsafe {
                 preg.cast::<u8>().read();
@@ -204,6 +214,7 @@ mod proofs {
             found: *mut regmatch_t,
             eflags: i32,
         ) -> i32 {
+            called();
             // SAFETY: Kani checks that the pointers are valid.
             unsafe {
                 state_of(preg);
@@ -227,6 +238,7 @@ mod proofs {
         }
 
         pub unsafe fn regfree(preg: *mut regex_t) {
+            called();
             // SAFETY: Kani checks that the pointers are valid and that this is the first time.
             unsafe {
                 drop(Box::from_raw(state_of(preg)));
@@ -244,6 +256,8 @@ mod proofs {
     #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     #[kani::stub(error_text, no_text)]
     fn u07_regex_pattern() {
+        // SAFETY: the harness has one thread.
+        unsafe { libc::USED = true };
         let pattern: [u8; 4] = kani::any();
         let len: usize = kani::any_where(|&len| len <= 4);
         let re = Regex::new(&pattern[..len], kani::any());
@@ -278,6 +292,8 @@ mod proofs {
     #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     #[kani::stub(error_text, no_text)]
     fn u07_regex_match() {
+        // SAFETY: the harness has one thread.
+        unsafe { libc::USED = true };
         matches::<1>();
         matches::<32>();
         kani::cover!(true, "the end is reached");
@@ -297,6 +313,8 @@ mod proofs {
     #[kani::stub(crate::xdiff::xutils::memchr, crate::proofs::memchr)]
     #[kani::stub(std::string::String::from_utf8_lossy, conversion)]
     fn u07_regex_message() {
+        // SAFETY: the harness has one thread.
+        unsafe { libc::USED = true };
         // Of an expression that was refused, and of one that was not.
         let text = match Regex::new(b"x", kani::any()) {
             Ok(re) => re.error_text(kani::any()),

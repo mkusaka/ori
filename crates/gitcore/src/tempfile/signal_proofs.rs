@@ -57,17 +57,24 @@ fn withdrawn(p: *const c_char) {
         ACTIVE.fetch_and(!id(p), SeqCst);
     }
 }
+/// Any other harness that gets here fails, as with a foreign function.
+fn traced() {
+    assert!(ENABLED.load(SeqCst), "system call that the harness does not replace");
+}
 pub(super) unsafe fn close(fd: i32) -> i32 {
+    traced();
     assert!(fd == 11 || fd == 12 || fd == 14);
     0
 }
 pub(super) unsafe fn unlink(p: *const c_char) -> i32 {
+    traced();
     let file = id(p);
     assert!(matches!(file, 1 | 2 | 4), "only own temporary names");
     assert_eq!(SEEN.fetch_or(file, SeqCst) & file, 0);
     0
 }
 pub(super) unsafe fn rmdir(p: *const c_char) -> i32 {
+    traced();
     assert_eq!(id(p), 16);
     assert!(!DIR.swap(true, SeqCst));
     0

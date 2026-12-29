@@ -214,7 +214,8 @@ impl CacheEntry {
 /// `CHUNK` bytes of its chunk, so that an entry leads to its chunk.
 ///
 /// The solver of Kani follows each byte of memory, so that the proofs use smaller ones.
-const CHUNK: usize = if cfg!(kani) { 1 << 9 } else { 1 << 16 };
+const CHUNK: usize = if cfg!(kani) { 1 << 9 } else { FULL_CHUNK };
+const FULL_CHUNK: usize = 1 << 16;
 
 // Concrete Kani allocation harnesses substitute a smaller power of two.
 fn chunk_bytes() -> usize {

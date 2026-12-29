@@ -29,7 +29,12 @@ fn shut(fd: i32) -> i32 {
     }
     0
 }
+/// Any other harness that gets here fails, as with a foreign function.
+fn traced() {
+    assert!(unsafe { CASE } < 4, "system call that the harness does not replace");
+}
 pub unsafe fn dup2(fd: i32, to: i32) -> i32 {
+    traced();
     assert!(fd == 3 && to == 0);
     unsafe {
         if CASE == 0 {
@@ -43,10 +48,12 @@ pub unsafe fn chdir(_: *const c_char) -> i32 {
     unreachable!()
 }
 pub unsafe fn signal(_: i32, handler: sighandler_t) -> sighandler_t {
+    traced();
     assert!(handler == libc::SIG_DFL);
     libc::SIG_DFL
 }
 pub unsafe fn sigprocmask(how: i32, _: *const sigset_t, _: *mut sigset_t) -> i32 {
+    traced();
     assert!(how == libc::SIG_SETMASK);
     0
 }

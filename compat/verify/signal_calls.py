@@ -200,6 +200,8 @@ def main():
     # A file that installs a handler, or has such a function, has to be in that list.
     for crate in ('gitcore', 'githttp', 'ori'):
         for path in sorted((ROOT / 'crates' / crate / 'src').rglob('*.rs')):
+            if path.name == 'proofs.rs' or 'proofs' in path.parts:
+                continue  # only compiled for Kani
             text = path.read_text().split('#[cfg(test)]\nmod tests')[0]
             name = os.path.relpath(path, SRC)
             if name not in files and re.search(

@@ -2548,18 +2548,36 @@ mod proofs {
             assert!(!Open.abort_backend() && Prepared.abort_backend(), "abort only prepared backend");
             kani::cover!(true, "the end is reached");
         }
+    }
 
-        #[kani::should_panic]
-        fn s05_rejected() {
-            use RefTransactionState::{Closed, Prepared};
-            match kani::any::<u8>() {
-                0 => Prepared.check_prepare(),
-                1 => Closed.check_prepare(),
-                2 => { Closed.prepare_before_commit(); }
-                _ => { Closed.abort_backend(); }
-            }
-            kani::cover!(true, "UNREACHABLE");
+    static REJECTED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(u8::MAX);
+
+    /// The report is the end that is meant, not any other panic.
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn rejected(_: &str, _: u32, _: &str, _: std::fmt::Arguments<'_>) -> ! {
+        let case = REJECTED.load(std::sync::atomic::Ordering::Relaxed);
+        kani::cover!(case == 0, "prepared twice");
+        kani::cover!(case == 1, "prepared after the end");
+        kani::cover!(case == 2, "committed after the end");
+        kani::cover!(case == 3, "aborted after the end");
+        kani::cover!(true, "the end is reached");
+        kani::assume(false);
+        unreachable!()
+    }
+
+    #[kani::proof]
+    #[kani::stub(crate::usage::bug_fl, rejected)]
+    fn s05_rejected() {
+        use RefTransactionState::{Closed, Prepared};
+        let case: u8 = kani::any_where(|&case| case < 4);
+        REJECTED.store(case, std::sync::atomic::Ordering::Relaxed);
+        match case {
+            0 => Prepared.check_prepare(),
+            1 => Closed.check_prepare(),
+            2 => _ = Closed.prepare_before_commit(),
+            _ => _ = Closed.abort_backend(),
         }
+        panic!("it goes on");
     }
 
     /// The rules of git-check-ref-format(1), written down one by one. Names of C end before a NUL, so that they have none.

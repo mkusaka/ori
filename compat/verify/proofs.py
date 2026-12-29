@@ -296,7 +296,9 @@ PROOFS = [
     ("S05", "kani", REF_NAMES + "s05_permitted", TX_GUARDS, [
         ("prepare_before_commit", REFS, "Self::Open => true,", "Self::Open => false,", "prepare exactly once"),
     ]),
-    ("S05", "kani", REF_NAMES + "s05_rejected", TX_GUARDS, []),
+    ("S05", "kani", REF_NAMES + "s05_rejected", TX_GUARDS, [
+        ("abort_backend", REFS, 'Self::Closed => BUG!("abort called on a closed reference transaction"),', "Self::Closed => false,", "it goes on"),
+    ]),
     ("S05", "kani", PACKED_REFS + "s05_packed_prepare_abort", {"transaction_prepare", "transaction_abort", "cleanup"}, [
         ("transaction_prepare", PACKED, "Ok(()) => transaction.state = RefTransactionState::Prepared,", "Ok(()) => (),", "prepared on success"),
     ]),
@@ -811,7 +813,7 @@ PROOFS = [
         ("", PACKED_MERGE, "(!both || s.has_new_value(i))", "(!both || true)", "invariant not satisfied at end of loop body"),
         ("", PACKED_MERGE, "(Some(old), Some(new)) => old.cmp(new)", "(Some(old), Some(new)) => new.cmp(old)", "invariant not satisfied at end of loop body"),
         # The update behind a rejected one is left out.
-        ("", PACKED_MERGE, "            continue;", "            i += 1;\n            continue;", "loop invariant not satisfied|possible arithmetic underflow/overflow"),
+        ("", PACKED_MERGE, "            continue;", "            if s.update_name(i).is_some() {\n                i += 1;\n            }\n            continue;", "loop invariant not satisfied"),
     ]),
     ("O09", "kani", PACKED_REFS + "o09_sequence_error", PACKED_SEQUENCE, []),
     ("O09", "kani", PACKED_REFS + "o09_sequence_check", PACKED_SEQUENCE, []),

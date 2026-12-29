@@ -199,10 +199,6 @@ def judge(part, log):
     found = [f"panic in {place}" if m.startswith("This is a placeholder message") and place else m.strip('"')
              for m, place in re.findall(r"^Failed Checks: (.*)(?:\n File: .*, in (.*))?", part, re.M)]
     covered = re.search(r"\*\* (\d+) of (\d+) cover properties satisfied", part)
-    # Harnesses with "should_panic": the function has to die for each of the inputs, shown by a cover property that cannot be met.
-    if re.search(r"^VERIFICATION:- SUCCESSFUL \(encountered one or more panics as expected\)$", part, re.M):
-        alive = not covered or int(covered[1])
-        return ("no result: it goes on, or that is not checked" if alive else "proved"), []
     if re.search(r"^VERIFICATION:- SUCCESSFUL$", part, re.M) and re.search(r"^ \*\* 0 of \d+ failed", part, re.M):
         # The last one is that the end is reached.
         if not covered:

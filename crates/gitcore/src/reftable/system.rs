@@ -812,7 +812,10 @@ mod mapping {
         let size: Option<i64> = kani::any();
         kani::assume(size <= Some(1 << 47));
         // SAFETY: one thread.
-        unsafe { SIZE = size };
+        unsafe {
+            SIZE = size;
+            crate::mmap::proofs::libc::USED = true;
+        }
         let result = mmap_file(b"t");
         // SAFETY: one thread.
         assert!(unsafe { CLOSED }, "fd dropped before use");

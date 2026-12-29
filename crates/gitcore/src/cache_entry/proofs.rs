@@ -180,7 +180,13 @@ fn u01_rollover() {
     kani::cover!(true, "the end is reached");
 }
 
+/// The real size: the layout is only arithmetic.
+fn full_chunk() -> usize {
+    FULL_CHUNK
+}
+
 #[kani::proof]
+#[kani::stub(chunk_bytes, full_chunk)]
 fn u01_layout() {
     let n: usize = kani::any_where(|&n| n <= i32::MAX as usize);
     let size = entry_size(n);
@@ -191,9 +197,10 @@ fn u01_layout() {
     });
     let reuse = kani::any::<bool>() && fits(used, size);
     let start = if reuse { used } else { FIRST_ENTRY };
-    let layout = chunk_layout(if reuse { CHUNK } else { chunk_size(size) });
-    assert!(start < CHUNK && start >= size_of::<ChunkHead>() && start % ENTRY_ALIGN == 0);
-    assert!(layout.align() == CHUNK && start + size <= layout.size(), "inside chunk");
+    let layout = chunk_layout(if reuse { FULL_CHUNK } else { chunk_size(size) });
+    assert!(start < FULL_CHUNK && start >= size_of::<ChunkHead>() && start % ENTRY_ALIGN == 0);
+    assert!(layout.align() == FULL_CHUNK && start + size <= layout.size(), "inside chunk");
+    kani::cover!(reuse && start > 1 << 15, "far inside the chunk");
     kani::cover!(true, "the end is reached");
 }
 
