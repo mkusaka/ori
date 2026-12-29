@@ -423,18 +423,17 @@ pub(super) fn check_layout(ctx: &Context<'_>, use_recent: bool) -> Result<()> {
     if layout.precious_objects {
         return Err(Error::invalid("cannot prune in a precious-objects repo"));
     }
-    if (!use_recent && ctx.repo.config.raw("gc.recentobjectshook").is_some()) || retain_all(ctx)? {
+    if (!use_recent && ctx.repo.config.raw("gc.recentobjectshook").is_some())
+        || incomplete_history(ctx)?
+        || sequencing(ctx)?
+    {
         return Err(Error::unsupported("prune with special reachability"));
     }
     Ok(())
 }
 
-pub(super) fn retain_all(ctx: &Context<'_>) -> Result<bool> {
-    let layout = &ctx.repo.layout;
-    if fsck::has_promisor(ctx)? || Stamp::get(&layout.common_dir.join("shallow"))?.is_some() {
-        return Ok(true);
-    }
-    sequencing(ctx)
+pub(super) fn incomplete_history(ctx: &Context<'_>) -> Result<bool> {
+    Ok(fsck::has_promisor(ctx)? || Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?.is_some())
 }
 
 pub(super) fn check_promisor<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
@@ -456,7 +455,7 @@ pub(super) fn standalone_layout(ctx: &Context<'_>) -> Result<()> {
     Ok(())
 }
 
-fn sequencing(ctx: &Context<'_>) -> Result<bool> {
+pub(super) fn sequencing(ctx: &Context<'_>) -> Result<bool> {
     let layout = &ctx.repo.layout;
     // A sequencer todo may contain abbreviated IDs. Do not prune based on
     // an incomplete reconstruction of those operations.
