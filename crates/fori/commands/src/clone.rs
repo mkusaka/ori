@@ -4,7 +4,7 @@ use crate::transfer::source::Peer;
 use crate::{
     Context, ExitStatus, config,
     effects::refs,
-    init, pack_objects, switch,
+    init, switch,
     transfer::{
         self,
         config::Remote,
@@ -753,23 +753,56 @@ fn download<'a, H: HashKind>(
     } else {
         None
     };
-    // Walk only the checkout tree. A single request fills missing blobs
-    // before publishing refs or letting worktree code touch the destination.
-    let mut checkout_pack = None;
+    // Keep every checkout pack protected until the clone refs are visible.
+    let mut checkout_packs = Vec::new();
     if opts.filter.is_some()
         && !bare
         && !opts.no_checkout
         && let Some(id) = checkout
     {
         let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-        let mut history = fori_history::History::new(&store, Default::default());
-        let ids = pack_objects::closure(&store, &mut history, &[tree], &mut HashSet::new())?;
-        let ids = transfer::promisor::missing(&store, ids)?;
-        if !ids.is_empty() {
-            let session = reconnect()?;
-            options.missing_blobs();
-            checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
+        options.missing_blobs();
+        let mut fill = |ids| -> Result<()> {
+            let missing = transfer::promisor::missing(&store, ids)?;
+            if !missing.is_empty() {
+                checkout_packs.extend(receive::fetch(
+                    &options,
+                    reconnect()?,
+                    None,
+                    &*refs,
+                    &store,
+                    missing.into_iter(),
+                )?);
+            }
+            Ok(())
+        };
+        // A blob:none request for missing trees can also supply their descendants.
+        // Probe each frontier before reconnecting, then batch all checkout blobs.
+        let mut seen = HashSet::from([tree]);
+        let mut trees = vec![tree];
+        let mut blobs = Vec::new();
+        let mut data = Vec::new();
+        while !trees.is_empty() {
+            fill(trees.clone())?;
+            for id in std::mem::take(&mut trees) {
+                if store.read(&id, &mut data)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected checkout tree"));
+                }
+                for entry in fori_diff::TreeIter::<H>::new(&data) {
+                    let item = entry?.item;
+                    match item.mode {
+                        0o160000 => (),
+                        0o040000 => {
+                            if seen.insert(item.id) {
+                                trees.push(item.id);
+                            }
+                        }
+                        _ => blobs.push(item.id),
+                    }
+                }
+            }
         }
+        fill(blobs)?;
     }
     let publish = || -> Result<()> {
         let (initial, followed) =
@@ -854,7 +887,7 @@ fn download<'a, H: HashKind>(
     publish()?;
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.
-    drop((installed, extra_pack, checkout_pack));
+    drop((installed, extra_pack, checkout_packs));
     // A checkout failure must leave a usable repository for recovery.
     for directory in pending {
         directory.keep();

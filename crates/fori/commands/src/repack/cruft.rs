@@ -107,12 +107,38 @@ impl<H: HashKind> Ages<H> {
         skipped: &HashSet<Id<H>>,
         expiry: u64,
     ) -> Result<Cruft<H>> {
+        self.collect_inner(store, live, skipped, expiry, false)
+    }
+
+    pub(crate) fn for_pack(
+        &mut self,
+        store: &ObjectStore<H>,
+        fresh: &mut HashSet<Id<H>>,
+        expiry: u64,
+    ) -> Result<Cruft<H>> {
+        self.collect_inner(store, fresh, &HashSet::new(), expiry, true)
+    }
+
+    fn collect_inner(
+        &mut self,
+        store: &ObjectStore<H>,
+        live: &mut HashSet<Id<H>>,
+        skipped: &HashSet<Id<H>>,
+        expiry: u64,
+        standalone: bool,
+    ) -> Result<Cruft<H>> {
         self.times.retain(|id, _| !live.contains(id) && !skipped.contains(id));
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
         if expiry != 0 {
             let recent = self.times.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id)).collect();
-            prune::mark(store, recent, live)?;
+            let rescued = prune::mark(store, recent, live)?;
+            if standalone {
+                // pack-objects records the cutoff for older links, even in unlisted packs.
+                for id in rescued {
+                    self.record(id, u32::try_from(expiry).map_err(|_| invalid())?);
+                }
+            }
         }
         if u32::try_from(self.times.len()).is_err() {
             return Err(Error::unsupported("too many objects for a cruft pack"));
@@ -130,8 +156,8 @@ impl<H: HashKind> Ages<H> {
     }
 }
 
-pub(super) struct Cruft<H: HashKind> {
-    pub(super) ids: Vec<Id<H>>,
+pub(crate) struct Cruft<H: HashKind> {
+    pub(crate) ids: Vec<Id<H>>,
     data: Vec<u8>,
     pub(super) advanced: bool,
 }
@@ -149,7 +175,7 @@ impl<H: HashKind> Cruft<H> {
         Ok(Self { ids, data, advanced: self.advanced })
     }
 
-    pub(super) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
+    pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
         let dir = path.parent().ok_or_else(invalid)?;
         self.data.extend_from_slice(id.as_bytes());
         self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());

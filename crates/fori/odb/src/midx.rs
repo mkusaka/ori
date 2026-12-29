@@ -13,7 +13,7 @@ struct Unavailable {
 
 pub(super) struct MultiIndex {
     layers: Vec<Layer>,
-    incremental: bool,
+    pub(super) incremental: bool,
 }
 
 struct Layer {
@@ -97,12 +97,14 @@ pub(super) enum ReadPolicy {
 impl ReadPolicy {
     pub(super) fn load<H: HashKind>(&self, dir: &Path, indexes: &[Index<H>]) -> Result<Option<MultiIndex>> {
         match self {
-            Self::Strict => MultiIndex::load(dir, indexes),
+            Self::Strict => MultiIndex::read(dir, indexes, None, false),
             Self::Disabled => Ok(None),
-            Self::Display(report) => MultiIndex::read(dir, indexes, Some(*report)).map_err(|err| match err.reason() {
-                fori_core::Reason::Corrupt(message) => Error::invalid(message.to_string()),
-                _ => err,
-            }),
+            Self::Display(report) => {
+                MultiIndex::read(dir, indexes, Some(*report), false).map_err(|err| match err.reason() {
+                    fori_core::Reason::Corrupt(message) => Error::invalid(message.to_string()),
+                    _ => err,
+                })
+            }
         }
     }
 }
@@ -117,15 +119,32 @@ impl MultiIndex {
         self.layers.iter().map(|layer| layer.data.bytes_read()).sum()
     }
     pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Index<H>]) -> Result<Option<Self>> {
-        Self::read(dir, indexes, None)
+        Self::read(dir, indexes, None, true)
     }
 
-    fn read<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
+    fn read<H: HashKind>(
+        dir: &Path,
+        indexes: &[Index<H>],
+        report: Option<fn(&str)>,
+        verify: bool,
+    ) -> Result<Option<Self>> {
         let path = dir.join("multi-pack-index");
         if let Some(data) = Table::open(&path)? {
             return Ok(Layer::read(dir, &path, data, indexes, report)?
                 .map(|layer| Self { layers: vec![layer], incremental: false }));
         }
+        // A writer can retire a layer between reading the chain and opening it.
+        // Only an explicit verification needs the index itself to be usable.
+        match Self::chain(dir, indexes, report) {
+            Err(_) if !verify => Self::chain(dir, indexes, report).or_else(|err| {
+                eprintln!("warning: ignoring multi-pack-index chain: {err}");
+                Ok(None)
+            }),
+            result => result,
+        }
+    }
+
+    fn chain<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
         let directory = dir.join("multi-pack-index.d");
         let chain = directory.join("multi-pack-index-chain");
         let Some(table) = Table::open(&chain)? else { return Ok(None) };
@@ -155,8 +174,13 @@ impl MultiIndex {
 
     pub(super) fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         for layer in &self.layers {
-            if let Some(hit) = layer.find(id)? {
-                return Ok(Some(hit));
+            match layer.find(id) {
+                Ok(None) => (),
+                Err(err) if self.incremental => {
+                    eprintln!("warning: ignoring multi-pack-index layer: {err}");
+                    return Ok(None);
+                }
+                hit => return hit,
             }
         }
         Ok(None)

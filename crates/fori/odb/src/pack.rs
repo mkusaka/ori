@@ -186,8 +186,16 @@ impl<H: HashKind> Snapshot<H> {
     }
     pub(super) fn preferred(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         for m in &self.multi {
-            if let Some(hit) = m.find(id)? {
-                return Ok(Some(hit));
+            if let Some((slot, offset)) = m.find(id)? {
+                // A damaged OOFF may still point at a valid but unrelated object.
+                if m.incremental
+                    && self.indexes.get(slot).ok_or_else(|| Error::corrupt("invalid pack slot"))?.find(id)?
+                        != Some(offset)
+                {
+                    eprintln!("warning: ignoring inconsistent multi-pack-index offset for {id}");
+                    continue;
+                }
+                return Ok(Some((slot, offset)));
             }
         }
         Ok(None)

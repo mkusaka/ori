@@ -14,7 +14,7 @@ pub(super) fn prepare<H: HashKind>(
     packs: &[Pack<H>],
     base: &HashSet<Id<H>>,
     indexed: &HashSet<Id<H>>,
-    bitmap: bool,
+    bitmap_order: Option<&[Id<H>]>,
 ) -> Result<Option<Layer<H>>> {
     let version = u8::try_from(ctx.repo.config.integer("midx.version", 1)?)
         .map_err(|_| Error::invalid("unknown MIDX version"))?;
@@ -25,7 +25,7 @@ pub(super) fn prepare<H: HashKind>(
             let id = pack.catalog.id(row)?;
             if !base.contains(&id) {
                 ids.push(id);
-                if !bitmap {
+                if bitmap_order.is_none() {
                     break 'packs;
                 }
             }
@@ -34,23 +34,20 @@ pub(super) fn prepare<H: HashKind>(
     if ids.is_empty() {
         return Ok(None);
     }
-    let indexes = fresh.map(|p| &p.catalog);
-    let (bytes, sidecar) = if bitmap {
-        if !base.is_empty() || crate::fsck::has_promisor(ctx)? {
-            return Err(Error::unsupported("bitmap over base MIDX layers"));
+    let indexes = fresh.clone().map(|p| &p.catalog);
+    let (bytes, sidecar) = if let Some(order) = bitmap_order {
+        if order.len() != base.len() || crate::fsck::has_promisor(ctx)? {
+            return Err(Error::unsupported("incomplete MIDX bitmap base"));
         }
         ids.sort_unstable();
         ids.dedup();
-        let maps = Bitmaps::for_midx(ctx, store, &ids, packs)?
-            .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
-        let preferred = packs
-            .iter()
+        let preferred = fresh
             .filter(|p| p.catalog.count() != 0)
             .min_by_key(|p| p.seconds())
             .and_then(|p| p.path.file_stem())
             .ok_or_else(|| Error::invalid("missing preferred pack"))?;
-        let (bytes, order) = PackIndex::encode_bitmapped_multi_pack_index(indexes, version, preferred.as_bytes())?;
-        (bytes, Some((maps, order)))
+        let (bytes, rows) = PackIndex::encode_bitmapped_multi_pack_layer(indexes, version, preferred.as_bytes(), base)?;
+        (bytes, Some((order, rows)))
     } else {
         (PackIndex::encode_multi_pack_layer(indexes, version, None, |id| base.contains(&id))?, None)
     };
@@ -58,6 +55,59 @@ pub(super) fn prepare<H: HashKind>(
         .get(bytes.len().saturating_sub(H::LEN)..)
         .and_then(Id::<H>::from_bytes)
         .ok_or_else(|| Error::invalid("missing layer checksum"))?;
-    let bitmap = sidecar.map(|(maps, order)| maps.encode(sum, order.into_iter())).transpose()?;
+    let bitmap = match sidecar {
+        Some(([], rows)) => {
+            let maps = Bitmaps::for_midx(ctx, store, &ids, packs)?
+                .ok_or_else(|| Error::invalid("could not write multi-pack bitmap"))?;
+            Some(maps.encode(sum, rows.into_iter())?)
+        }
+        Some((order, rows)) => Some(extend(ctx, store, sum, order, &ids, &rows)?),
+        None => None,
+    };
     Ok(Some(Layer { sum, bytes, bitmap }))
+}
+
+fn extend<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    sum: Id<H>,
+    base: &[Id<H>],
+    ids: &[Id<H>],
+    rows: &[usize],
+) -> Result<Vec<u8>> {
+    let invalid = || Error::invalid("incomplete incremental bitmap closure");
+    let mut positions = std::collections::HashMap::new();
+    for (pos, &id) in base.iter().enumerate() {
+        positions.insert(id, pos);
+    }
+    let mut kinds = Vec::new();
+    let mut reader = store.reader();
+    let mut selected = None;
+    let head = crate::revision::resolve_in(ctx, b"HEAD", store).ok().map(|rev| rev.id);
+    for &row in rows {
+        let id = *ids.get(row).ok_or_else(invalid)?;
+        positions.insert(id, base.len() + kinds.len());
+        let kind = reader.header(&id)?.0;
+        if kind == fori_core::ObjectKind::Commit && (selected.is_none() || Some(id) == head) {
+            selected = Some(u32::try_from(base.len() + row).map_err(|_| invalid())?);
+        }
+        kinds.push(kind);
+    }
+    // Check closure even for unsampled entries, stopping at the verified base.
+    let mut seen = base.iter().copied().collect();
+    if crate::prune::mark(store, ids.to_vec(), &mut seen)?.len() != ids.len() {
+        return Err(invalid());
+    }
+    // Keep one full tip per layer; earlier layers retain their own samples.
+    let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
+    fori_odb::encode_bitmap_layer(sum, base.len(), &kinds, selected.as_slice(), lookup, None, |batch, masks| {
+        for &row in batch {
+            let id = *ids.get(row as usize - base.len()).ok_or_else(invalid)?;
+            for member in crate::prune::mark(store, vec![id], &mut HashSet::new())? {
+                let pos = *positions.get(&member).ok_or_else(invalid)?;
+                *masks.get_mut(pos).ok_or_else(invalid)? = 1;
+            }
+        }
+        Ok(())
+    })
 }

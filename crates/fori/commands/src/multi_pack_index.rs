@@ -45,6 +45,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-write-chain-file" | b"--write-chain-file" if action == Some(b"write") => {
                 detached = arg == "--no-write-chain-file"
             }
+            b"--base" if action == Some(b"write") => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                base = Some(value.as_bytes());
+            }
             value if action == Some(b"write") && value.starts_with(b"--base=") => base = value.strip_prefix(b"--base="),
             value if action == Some(b"repack") && (value == b"--batch-size" || value.starts_with(b"--batch-size=")) => {
                 let Some(raw) = value.strip_prefix(b"--batch-size=").or_else(|| args.next().map(|s| s.as_bytes()))
@@ -78,10 +82,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("cannot use --base without --no-write-chain-file"));
         }
         Some(b"write") if incremental => {
-            if stdin_packs || preferred.is_some() || base.is_some_and(|b| b != b"none") {
+            if stdin_packs || preferred.is_some() {
                 return Err(Error::unsupported("incremental MIDX selection"));
             }
-            Action::Layer { bitmap, detached, reset: base.is_some() }
+            Action::Layer { bitmap, detached, base }
         }
         Some(b"write") => Action::Write { preferred, bitmap, stdin_packs },
         Some(b"verify") => Action::Verify,
@@ -125,19 +129,19 @@ fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
 
 enum Action<'a> {
     Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool },
-    Layer { bitmap: bool, detached: bool, reset: bool },
+    Layer { bitmap: bool, detached: bool, base: Option<&'a [u8]> },
     Verify,
     Expire,
     Repack(u64),
 }
 
 fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
-    if let Action::Layer { bitmap, detached, reset } = action {
+    if let Action::Layer { bitmap, detached, base } = action {
         let store = ctx.objects::<H>()?;
         if !store.dirs().any(|root| root == dir) {
             return Err(Error::unsupported("unknown MIDX object directory"));
         }
-        return write_layer(ctx, &store, dir, bitmap, detached, reset);
+        return write_layer(ctx, &store, dir, bitmap, detached, base);
     }
     execute::<H>(ctx, dir, action, progress)
 }
@@ -148,7 +152,7 @@ fn write_layer<H: HashKind>(
     root: &Path,
     bitmap: bool,
     detached: bool,
-    reset: bool,
+    requested: Option<&[u8]>,
 ) -> Result<ExitStatus> {
     let storage = ctx.storage()?;
     let dir = root.join("pack");
@@ -156,8 +160,9 @@ fn write_layer<H: HashKind>(
     let layers = dir.join("multi-pack-index.d");
     let chain = layers.join("multi-pack-index-chain");
     let prior = Stamp::get(&chain)?;
-    if storage.shared_repository != 0 || Stamp::get(&flat)?.is_some() {
-        return Err(Error::unsupported("shared or monolithic MIDX conversion"));
+    let original = Stamp::get(&flat)?;
+    if storage.shared_repository != 0 || original.is_some() && (prior.is_some() || detached) {
+        return Err(Error::unsupported("shared or ambiguous MIDX conversion"));
     }
     let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
     let packs = catalogs::<H>(&dir)?;
@@ -168,13 +173,39 @@ fn write_layer<H: HashKind>(
     let mut base = HashSet::new();
     let mut names = Vec::new();
     let mut indexed = HashSet::new();
-    if prior.is_some() && !reset {
-        names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
-        indexed.extend(store.visit_multi_pack_index(root, |id, _| {
+    let mut order = bitmap.then(Vec::new);
+    let through = match requested {
+        None | Some(b"none" | b"") => None,
+        Some(raw) => Some(fori_core::Id::<H>::parse(raw)?),
+    };
+    let mut moved = Vec::new();
+    if (prior.is_some() || original.is_some()) && requested != Some(b"none") {
+        if let Some(stamp) = original {
+            let bytes = fs::read(&flat).map_err(|e| Error::io("read", &flat, e))?;
+            let sum = bytes
+                .get(bytes.len().saturating_sub(H::LEN)..)
+                .and_then(fori_core::Id::<H>::from_bytes)
+                .ok_or_else(|| Error::corrupt("missing MIDX checksum"))?;
+            names.extend_from_slice(sum.hex().as_bytes());
+            names.push(b'\n');
+            moved.push((flat.clone(), stamp, layers.join(format!("multi-pack-index-{sum}.midx"))));
+            for ext in ["bitmap", "rev"] {
+                let name = format!("multi-pack-index-{sum}.{ext}");
+                let path = dir.join(&name);
+                if let Some(stamp) = Stamp::get(&path)? {
+                    moved.push((path, stamp, layers.join(name)));
+                }
+            }
+        } else {
+            names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
+        }
+        indexed.extend(store.visit_multi_pack_base(root, through, order.as_mut(), |id, _| {
             base.insert(id);
         })?);
+    } else if through.is_some() {
+        return Err(Error::invalid("could not find base MIDX"));
     }
-    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, bitmap)?;
+    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, order.as_deref())?;
     match fs::create_dir(&layers) {
         Ok(()) => (),
         Err(e) if e.kind() == io::ErrorKind::AlreadyExists && layers.symlink_metadata().is_ok_and(|m| m.is_dir()) => (),
@@ -182,8 +213,26 @@ fn write_layer<H: HashKind>(
     }
     let Some(chain::Layer { sum, bytes, bitmap }) = layer else { return Ok(ExitStatus::Success) };
     let lock = if detached { None } else { Some(Lock::take(&chain, FileMode::Normal)?) };
+    let _flat_lock = original.map(|_| Lock::take(&flat, FileMode::Normal)).transpose()?;
+    let mut old = Vec::new();
+    for (src, stamp, dest) in moved {
+        let meta = src.symlink_metadata().map_err(|e| Error::io("stat", &src, e))?;
+        if Stamp::from_metadata(&meta) != stamp {
+            return Err(Error::invalid("MIDX changed before conversion"));
+        }
+        if let Err(e) = fs::hard_link(&src, &dest)
+            && e.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(Error::io("link", &dest, e));
+        }
+        let linked = Stamp::get(&dest)?
+            .filter(|s| s.published_from(&meta) && s.matches(&src))
+            .ok_or_else(|| Error::invalid("conflicting MIDX layer"))?;
+        old.push((src, linked));
+    }
     let check = || {
-        if Stamp::get(&chain)? != prior || Stamp::get(&flat)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
+        let expected = old.first().map(|(_, stamp)| *stamp);
+        if Stamp::get(&chain)? != prior || Stamp::get(&flat)? != expected || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("MIDX inputs changed during publication"));
         }
         Ok(())
@@ -213,11 +262,31 @@ fn write_layer<H: HashKind>(
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &chain, e))?;
         }
         check()?;
+        let written = lock.file().metadata().map_err(|e| Error::io("stat", &chain, e))?;
         lock.commit()?;
+        if !old.is_empty() {
+            let _guard = Lock::take(&chain, FileMode::Normal)?;
+            if !Stamp::get(&chain)?.is_some_and(|s| s.published_from(&written)) {
+                return Err(Error::invalid("MIDX chain changed after publication"));
+            }
+            retire_index(old)?;
+        }
     } else {
         ctx.line(sum.hex().as_bytes())?;
     }
     Ok(ExitStatus::Success)
+}
+
+// Both publication locks are held. Retire the old entry point first, then
+// only its captured sidecars. Never sweep detached layers or pack files.
+fn retire_index(files: Vec<(std::path::PathBuf, Stamp)>) -> Result<()> {
+    for (path, stamp) in files {
+        if !stamp.matches(&path) {
+            return Err(Error::invalid("MIDX changed during conversion"));
+        }
+        fs::remove_file(&path).map_err(|e| Error::io("retire", &path, e))?;
+    }
+    Ok(())
 }
 
 fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
@@ -244,7 +313,28 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     };
     // A standalone write can replace a bitmapped MIDX with a plain one.
     // Expiration and repack must not discard a bitmap implicitly.
-    let mut writer = Writer::prepare(ctx, dir, true)?;
+    let directory = dir.join("pack/multi-pack-index.d");
+    let chain = directory.join("multi-pack-index-chain");
+    let previous = Stamp::get(&chain)?;
+    let mut writer = Writer::prepare_for_chain(ctx, dir, true, previous)?;
+    let mut old = Vec::new();
+    if let Some(stamp) = previous {
+        if writer.prior.is_some() || stdin_packs || !directory.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Err(Error::unsupported("ambiguous MIDX conversion"));
+        }
+        store.verify_multi_pack_index(dir)?;
+        let names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
+        old.push((chain.clone(), stamp));
+        for line in names.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
+            let id = fori_core::Id::<H>::parse(line)?;
+            for ext in ["midx", "bitmap", "rev"] {
+                let file = directory.join(format!("multi-pack-index-{id}.{ext}"));
+                if let Some(identity) = Stamp::get(&file)? {
+                    old.push((file, identity));
+                }
+            }
+        }
+    }
     let mut packs = catalogs::<H>(&dir.join("pack"))?;
     if stdin_packs {
         select_packs(&mut packs)?;
@@ -252,7 +342,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
     if progress {
         eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
     }
-    if bitmap && writer.capture_bitmap(&store, dir, Some(&packs))? {
+    if bitmap && previous.is_none() && writer.capture_bitmap(&store, dir, Some(&packs))? {
         return Ok(ExitStatus::Success);
     }
     let preferred = preferred.and_then(|raw| {
@@ -312,7 +402,17 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         None
     };
     let obsolete = sidecars(&dir.join("pack"))?;
+    let guard = previous.map(|_| Lock::take(&chain, FileMode::Normal)).transpose()?;
     let installed = writer.publish_index(&packs, preferred, inherited.as_ref().map(|old| &old.members))?;
+    if guard.is_some() {
+        let path = dir.join("pack/multi-pack-index");
+        let _flat = Lock::take(&path, FileMode::Normal)?;
+        if !installed.matches(&path) {
+            return Err(Error::invalid("flat MIDX changed after publication"));
+        }
+        retire_index(old)?;
+    }
+    drop(guard);
     if prior != Some(installed) {
         cleanup_sidecars::<H>(&dir.join("pack"), installed, obsolete);
     }
@@ -542,6 +642,7 @@ fn same_index<H: HashKind>(path: &Path, prior: Stamp, bytes: &[u8]) -> Result<bo
 pub(super) struct Writer {
     path: std::path::PathBuf,
     chain: std::path::PathBuf,
+    chain_stamp: Option<Stamp>,
     prior: Option<Stamp>,
     pub(super) bitmap: Option<Bitmaps>,
     old_bitmap: Option<(std::path::PathBuf, Stamp)>,
@@ -585,6 +686,9 @@ impl Writer {
         Ok(false)
     }
     pub(super) fn prepare(ctx: &Context<'_>, dir: &Path, bitmap: bool) -> Result<Self> {
+        Self::prepare_for_chain(ctx, dir, bitmap, None)
+    }
+    fn prepare_for_chain(ctx: &Context<'_>, dir: &Path, bitmap: bool, chain_stamp: Option<Stamp>) -> Result<Self> {
         let storage = ctx.storage()?;
         if storage.shared_repository != 0 {
             return Err(Error::unsupported("shared MIDX permissions"));
@@ -594,7 +698,7 @@ impl Writer {
         let pack = dir.join("pack");
         let path = pack.join("multi-pack-index");
         let chain = pack.join("multi-pack-index.d/multi-pack-index-chain");
-        if Stamp::get(&chain)?.is_some() {
+        if Stamp::get(&chain)? != chain_stamp {
             return Err(Error::unsupported("incremental multi-pack-index"));
         }
         let prior = Stamp::get(&path)?;
@@ -621,6 +725,7 @@ impl Writer {
         Ok(Self {
             path,
             chain,
+            chain_stamp,
             prior,
             version,
             bitmap: None,
@@ -637,7 +742,7 @@ impl Writer {
         preferred: Option<&[u8]>,
         batch: Option<&HashSet<fori_core::Id<H>>>,
     ) -> Result<Stamp> {
-        let Self { path, chain, prior, version, sync, bitmap, mut old_bitmap } = self;
+        let Self { path, chain, chain_stamp, prior, version, sync, bitmap, mut old_bitmap } = self;
         let indexes = packs.iter().map(|p| &p.catalog);
         let (bytes, sidecar) = if let Some(bitmaps) = bitmap {
             let oldest = packs
@@ -694,7 +799,7 @@ impl Writer {
         if let Some(method) = sync {
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &path, e))?;
         }
-        if Stamp::get(&path)? != prior || Stamp::get(&chain)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
+        if Stamp::get(&path)? != prior || Stamp::get(&chain)? != chain_stamp || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
         }
         if let Some((file, data, reverse)) = sidecar {

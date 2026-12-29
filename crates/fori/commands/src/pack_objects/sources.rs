@@ -32,6 +32,58 @@ pub(super) fn roots<H: HashKind>(
     Ok(())
 }
 
+pub(super) fn cruft<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    expiry: u64,
+    input: &mut impl BufRead,
+) -> Result<crate::repack::cruft::Cruft<H>> {
+    if store.dirs().nth(1).is_some() || fsck::has_promisor(ctx)? {
+        return Err(Error::unsupported("cruft with alternates or promises"));
+    }
+    let mut fresh = BTreeSet::new();
+    let mut discard = BTreeSet::new();
+    for line in input.split(b'\n') {
+        let line = line.map_err(|e| Error::io("read pack list", "stdin", e))?;
+        let name = line.strip_suffix(b"\r").unwrap_or(&line);
+        if let Some(name) = name.strip_prefix(b"-") {
+            discard.insert(name.to_vec());
+        } else if !name.is_empty() {
+            fresh.insert(name.to_vec());
+        }
+    }
+    let root = &ctx.repo.layout.objects_dir;
+    let packs = prune_packed::midx_catalogs::<H>(&root.join("pack"))?;
+    let mut live = HashSet::new();
+    let mut unlisted = HashSet::new();
+    let mut ages = crate::repack::cruft::Ages::default();
+    for pack in &packs {
+        let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?.as_bytes();
+        let skip = if fresh.remove(name) {
+            &mut live
+        } else if discard.remove(name) {
+            let stamp = prune_packed::Stamp::get(&pack.path.with_extension("mtimes"))?;
+            ages.packed(pack, stamp, &live)?;
+            continue;
+        } else {
+            // Unknown packs do not seed expiry, but do not stop rescue either.
+            &mut unlisted
+        };
+        for row in 0..pack.catalog.count() {
+            skip.insert(pack.catalog.id(row)?);
+        }
+    }
+    if let Some(name) = fresh.union(&discard).next() {
+        return Err(Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name))));
+    }
+    ages.loose(root, &live, &unlisted)?;
+    let result = ages.for_pack(store, &mut live, expiry)?;
+    if !packs.iter().all(|p| p.unchanged()) {
+        return Err(Error::invalid("pack changed during cruft selection"));
+    }
+    Ok(result)
+}
+
 #[derive(Default)]
 pub(super) struct Sources<H: HashKind> {
     excluded: Vec<prune_packed::Pack<H>>,

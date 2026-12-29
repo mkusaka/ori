@@ -1064,8 +1064,43 @@ def check_incremental_midx(repo, tool):
     chain.write_bytes(first+layer)
     data = path.read_bytes()
     path.chmod(0o644)
+    tip = repo.setup('rev-parse', 'HEAD').strip().decode()
+    expected = repo.setup('cat-file', 'commit', tip)
+    start = int.from_bytes(data[data.index(b'OOFF')+4:][:8], 'big')
+    path.write_bytes(data[:start+4]+bytes(4)+data[start+8:])
+    status, body, err = repo.call(tool, ['cat-file', 'commit', tip])
+    assert not status and body == expected and b'warning:' in err, err
     path.write_bytes(data[:-1]+bytes([data[-1] ^ 1]))
     assert repo.call(tool, ['multi-pack-index', 'verify'])[0]
+    tip = repo.setup('rev-parse', 'HEAD^').strip().decode()
+    status, body, err = repo.call(tool, ['cat-file', 'commit', tip])
+    assert not status and body == repo.setup('cat-file', 'commit', tip) and b'warning:' in err, err
+
+
+def check_layer_bitmap(repo, tool):
+    seed(repo)
+    directory = repo.root/'.git/objects/pack/multi-pack-index.d'
+    chain = directory/'multi-pack-index-chain'
+    write = ['multi-pack-index', 'write', '--incremental', '--bitmap']
+    for i in range(3):
+        if i:
+            repo.write('changed', bytes([i]))
+            repo.setup('add', 'changed')
+            repo.setup('commit', '-qm', str(i))
+        repo.setup('repack', '-d')
+        if i == 2:
+            candidate(repo, tool, *write, '--no-write-chain-file', '--base=')
+        candidate(repo, tool, *write)
+        assert len(chain.read_bytes().splitlines()) == i+1
+        repo.setup('multi-pack-index', 'verify')
+        for depth in range(i+1):
+            repo.setup('rev-list', '--test-bitmap', f'HEAD~{depth}')
+    layers = chain.read_bytes().splitlines()
+    # Rebuild exactly the last layer by naming the previous checksum.
+    status, out, err = repo.call(tool, [*write, '--no-write-chain-file', '--base='+layers[1].decode()])
+    assert not status and out.strip() == layers[2] and chain.read_bytes().splitlines() == layers, (out, err)
+    assert repo.call(tool, [*write, '--no-write-chain-file', '--base='+'1'*len(layers[0])])[0]
+    assert chain.read_bytes().splitlines() == layers
 
 
 def check_named_bitmap(repo, tool):
@@ -1109,6 +1144,60 @@ def check_pack_sources(repo, tool):
     repo.setup('-C', '../alternate', 'prune-packed')
     repo.write('.git/objects/info/alternates', b'../../../alternate/objects\n')
     assert pack_members(repo, tool, '--local', '--honor-pack-keep', data=b''.join(ids)) == [ids[3].strip()]
+
+
+def check_tree_checkout(repo, tool):
+    seed(repo)
+    for path in ('left/sub/file', 'right/sub/file', 'other/file'):
+        repo.write(path, b'shared')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'shared subtree')
+    repo.setup('config', 'uploadpack.allowFilter', 'true')
+    repo.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    for i, binary in enumerate((repo.git, tool)):
+        dest = f'../checkout-{i}'
+        candidate(repo, binary, 'clone', '--no-local', '--filter=tree:0', '.', dest)
+        root = repo.root/dest
+        assert (root/'right/sub/file').read_bytes() == b'shared'
+        assert len(list((root/'.git/objects/pack').glob('*.pack'))) <= 3
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    assert objects_at(repo, '../checkout-0') == objects_at(repo, '../checkout-1')
+    assert not repo.setup('-C', '../checkout-1', 'status', '--porcelain')
+
+
+def check_cruft_input(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-ad')
+    directory = repo.root/'.git/objects/pack'
+    keep, = directory.glob('*.pack')
+    blob = repo.setup('hash-object', '-w', '--stdin', data=b'old child').strip()
+    tree = repo.setup('mktree', data=b'100644 blob '+blob+b'\tfile\n').strip()
+    orphan = repo.setup('hash-object', '-w', '--stdin', data=b'old orphan').strip()
+    for oid in (blob, orphan):
+        name = oid.decode()
+        os.utime(directory.parent/name[:2]/name[2:], (1200000000, 1200000000))
+    discard = repo.setup('pack-objects', '.git/objects/pack/pack', data=tree+b'\n').strip()
+    repo.setup('prune-packed')
+    data = keep.name.encode()+b'\n-pack-'+discard+b'.pack\n'
+    for expire in ('never', '@1500000000'):
+        results = []
+        for i, binary in enumerate((repo.git, tool)):
+            prefix = f'cruft-{i}-{expire}'
+            status, out, err = repo.call(binary, ['pack-objects', '--cruft', '--cruft-expiration='+expire, prefix], data)
+            assert not status, err
+            index = repo.root/(prefix+'-'+out.strip().decode()+'.idx')
+            repo.setup('verify-pack', index.name)
+            ids = [line.split()[1] for line in repo.setup('show-index', data=index.read_bytes()).splitlines()]
+            ages = index.with_suffix('.mtimes').read_bytes()
+            n = len(out.strip())//2
+            assert hashlib.new(repo.algo, ages[:-n]).digest() == ages[-n:]
+            assert ages[-2*n:-n].hex() == out.strip().decode()
+            results.append((ids, ages[:-2*n]))
+        assert results[0] == results[1], results
+        assert set(ids) == ({tree, blob, orphan} if expire == 'never' else {tree, blob})
+    (directory/('pack-'+discard.decode()+'.mtimes')).write_bytes(b'invalid')
+    assert repo.call(tool, ['pack-objects', '--cruft', 'broken'], data)[0]
+    assert not list(repo.root.glob('broken-*'))
 
 
 def check_wire_filters(repo, tool):
@@ -1460,7 +1549,10 @@ def main():
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'auto-retention', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
-                  'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters'])
+                  'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
+                  'layer-bitmap',
+                  'tree-checkout',
+                  'cruft-input'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1475,6 +1567,12 @@ def main():
                 check_local_tag(repo, args.fori.resolve())
             elif case == 'filter-options':
                 check_filter_options(repo, args.fori.resolve())
+            elif case == 'layer-bitmap':
+                check_layer_bitmap(repo, args.fori.resolve())
+            elif case == 'tree-checkout':
+                check_tree_checkout(repo, args.fori.resolve())
+            elif case == 'cruft-input':
+                check_cruft_input(repo, args.fori.resolve())
             elif case == 'wire-filters':
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':

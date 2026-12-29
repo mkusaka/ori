@@ -48,9 +48,24 @@ pub fn encode_bitmap<H: HashKind>(
     commits: &[u32],
     lookup: bool,
     hashes: Option<&[u32]>,
+    propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
+) -> Result<Vec<u8>> {
+    encode_bitmap_layer(checksum, 0, kinds, commits, lookup, hashes, propagate)
+}
+
+/// The new layer contributes type bits only for its suffix. Reachability
+/// and commit positions span the concatenation of all layers.
+pub fn encode_bitmap_layer<H: HashKind>(
+    checksum: Id<H>,
+    base: usize,
+    kinds: &[ObjectKind],
+    commits: &[u32],
+    lookup: bool,
+    hashes: Option<&[u32]>,
     mut propagate: impl FnMut(&[u32], &mut [u64]) -> Result<()>,
 ) -> Result<Vec<u8>> {
-    if commits.len() > kinds.len() || u32::try_from(kinds.len()).is_err() {
+    let total = base.checked_add(kinds.len()).ok_or_else(invalid)?;
+    if commits.len() > kinds.len() || u32::try_from(total).is_err() {
         return Err(invalid());
     }
     if hashes.is_some_and(|values| values.len() != kinds.len()) {
@@ -63,22 +78,25 @@ pub fn encode_bitmap<H: HashKind>(
     let mut prior = None;
     put(&mut out, commits.len())?;
     out.extend_from_slice(checksum.as_bytes());
-    let mut words = Vec::with_capacity(kinds.len().div_ceil(64));
+    let mut words = Vec::with_capacity(total.div_ceil(64));
     for kind in [ObjectKind::Commit, ObjectKind::Tree, ObjectKind::Blob, ObjectKind::Tag] {
         words.clear();
-        for block in kinds.chunks(64) {
-            words.push(block.iter().rev().fold(0u64, |bits, &k| bits << 1 | u64::from(k == kind)));
+        words.resize(total.div_ceil(64), 0u64);
+        for (i, &k) in kinds.iter().enumerate() {
+            if k == kind {
+                *words.get_mut((base + i) / 64).ok_or_else(invalid)? |= 1 << ((base + i) % 64);
+            }
         }
-        ewah(&mut out, kinds.len(), &words)?;
+        ewah(&mut out, total, &words)?;
     }
     // Keep just one uncompressed predecessor across propagation batches.
     // An XOR row refers to the decoded predecessor, never its encoded delta.
     let mut previous = Vec::new();
     let mut delta = Vec::new();
     let mut encoded = Vec::new();
-    let mut masks = vec![0u64; kinds.len()];
+    let mut masks = vec![0u64; total];
     for batch in commits.chunks(64) {
-        if batch.iter().any(|&row| row as usize >= kinds.len()) {
+        if batch.iter().any(|&row| !(base..total).contains(&(row as usize))) {
             return Err(invalid());
         }
         masks.fill(0);
@@ -93,13 +111,13 @@ pub fn encode_bitmap<H: HashKind>(
             for block in masks.chunks(64) {
                 words.push(block.iter().rev().fold(0u64, |bits, &mask| bits << 1 | ((mask >> i) & 1)));
             }
-            ewah(&mut out, kinds.len(), &words)?;
+            ewah(&mut out, total, &words)?;
             // Three 32-bit fields and one 64-bit header are the minimum.
             if !previous.is_empty() && out.len() - start > 20 {
                 delta.clear();
                 delta.extend(words.iter().zip(&previous).map(|(&a, &b)| a ^ b));
                 encoded.clear();
-                ewah(&mut encoded, kinds.len(), &delta)?;
+                ewah(&mut encoded, total, &delta)?;
                 if encoded.len() < out.len() - start {
                     *out.get_mut(flags).ok_or_else(invalid)? = 1;
                     out.truncate(start);

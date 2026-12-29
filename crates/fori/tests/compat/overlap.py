@@ -560,6 +560,31 @@ def midx(r):
         r.overlap(cmd, 'rename multi-pack-index', cmd, held=['objects/pack/multi-pack-index.lock'], success=(True, False))
 
 
+@case('midx-flatten')
+@case('midx-split')
+def midx_conversion(r):
+    r.git('repack -ad')
+    split = r.name == 'midx-split'
+    write = 'multi-pack-index write'
+    r.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    r.git(write + ' --bitmap' + ('' if split else ' --incremental'))
+    del r.env['GIT_TEST_MIDX_WRITE_REV']
+    r.commit('three')
+    r.git('repack -d')
+    flat = 'objects/pack/multi-pack-index'
+    chain = flat + '.d/multi-pack-index-chain'
+    source, dest = (flat, chain) if split else (chain, flat)
+    cmd = write + (' --incremental --bitmap' if split else '')
+    r.overlap(cmd, 'rename ' + dest, cmd, pause_candidate=True, held=[dest+'.lock'], success=(True, False))
+    r.expect(not (r.dot/source).exists() and (r.dot/dest).is_file(), 'incomplete MIDX conversion')
+    r.git('multi-pack-index verify')
+    if split:
+        r.git('rev-list --test-bitmap HEAD')
+        r.expect(not list(r.packs.glob('multi-pack-index-*')), 'old flat sidecar retained')
+    else:
+        r.expect(not list((r.packs/'multi-pack-index.d').iterdir()), 'old layer retained')
+
+
 @case('midx-expire')
 def midx_expire(r):
     blob = r.oid(':one')
@@ -597,6 +622,24 @@ def staged_pack(r):
         file.unlink()
     r.expect(r.oid(ref) == oid, 'writer published a different object')
     r.expect(not r.run('cat-file -e ' + oid).returncode, 'entry has no stored object')
+
+
+@case('read-midx-moved')
+def read_midx_moved(r):
+    oid = r.oid('HEAD:two')
+    r.git('repack -ad')
+    r.git('multi-pack-index write --incremental')
+    directory = r.packs / 'multi-pack-index.d'
+    layer, = directory.glob('*.midx')
+    r.commit('three')
+
+    def replace_chain():
+        r.expect(not layer.exists(), 'repack did not retire the layer')
+        r.git('multi-pack-index write --incremental')
+        r.expect(not layer.exists() and list(directory.glob('*.midx')), 'chain did not change')
+
+    r.overlap('cat-file blob ' + oid, 'open ' + layer.relative_to(r.dot).as_posix(),
+              'repack -ad', pause_candidate=True, expected_stdout=b'two\n', receipt=replace_chain)
 
 
 @case('read-moved-twice')

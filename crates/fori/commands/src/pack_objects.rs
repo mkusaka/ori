@@ -24,6 +24,7 @@ struct Plan {
     honor_keep: bool,
     keep: HashSet<OsString>,
     stdin_packs: bool,
+    cruft: Option<u64>,
     follow: bool,
     path_walk: bool,
     missing: Missing,
@@ -111,6 +112,13 @@ pub(super) fn run_with_boundary(
             b"--honor-pack-keep" => plan.honor_keep = true,
             bytes if let Some(name) = bytes.strip_prefix(b"--keep-pack=") => {
                 plan.keep.insert(std::ffi::OsStr::from_bytes(name).to_owned());
+            }
+            b"--cruft" | b"--cruft-expiration" => {
+                plan.cruft.get_or_insert(0);
+            }
+            b"--no-cruft" | b"--no-cruft-expiration" => plan.cruft = None,
+            bytes if let Some(value) = bytes.strip_prefix(b"--cruft-expiration=") => {
+                plan.cruft = Some(crate::prune::expiry(value)?);
             }
             b"--stdin-packs" => plan.stdin_packs = true,
             b"--stdin-packs=follow" => {
@@ -212,6 +220,23 @@ pub(super) fn run_with_boundary(
         plan.limit = u64::try_from(ctx.repo.config.integer("pack.packsizelimit", 0)?)
             .map_err(|_| Error::invalid("invalid pack.packSizeLimit"))?;
     }
+    if plan.cruft.is_some() {
+        if plan.revs {
+            return Err(Error::invalid("cannot use internal rev list with --cruft"));
+        }
+        if plan.stdin_packs {
+            return Err(Error::invalid("options '--stdin-packs' and '--cruft' cannot be used together"));
+        }
+        if plan.limit != 0
+            || plan.incremental
+            || plan.include_tag
+            || !plan.keep.is_empty()
+            || plan.honor_keep
+            || ctx.repo.config.get("gc.recentobjectshook").is_some()
+        {
+            return Err(Error::unsupported("split, kept or hook-driven cruft selection"));
+        }
+    }
     if plan.write_bitmap && (plan.limit != 0 || plan.filter.is_some() || crate::fsck::has_promisor(ctx)?) {
         return Err(Error::unsupported("split or partial pack bitmap"));
     }
@@ -231,6 +256,7 @@ struct Selection<H: HashKind> {
     bases: Vec<Id<H>>,
     hints: Hints<H>,
     no_delta: bool,
+    cruft: Option<crate::repack::cruft::Cruft<H>>,
 }
 
 #[derive(Default)]
@@ -347,6 +373,12 @@ fn select<H: HashKind>(
     mut input: impl BufRead,
 ) -> Result<Selection<H>> {
     let mut selection = Selection::default();
+    if let Some(expiry) = plan.cruft {
+        let mut cruft = sources::cruft(ctx, store, expiry, &mut input)?;
+        selection.ids = std::mem::take(&mut cruft.ids);
+        selection.cruft = Some(cruft);
+        return Ok(selection);
+    }
     if plan.path_walk {
         selection.hints.paths = Some(HashMap::new());
     }

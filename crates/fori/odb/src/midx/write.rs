@@ -17,7 +17,18 @@ impl<H: HashKind> ObjectStore<H> {
     /// Return pack checksums in MIDX order and report each selected object
     /// with the checksum of its pack. Callers must discard partial results
     /// on error; these rows do not authorize retiring any pack by themselves.
-    pub fn visit_multi_pack_index(&self, object_dir: &Path, mut visit: impl FnMut(Id<H>, Id<H>)) -> Result<Vec<Id<H>>> {
+    pub fn visit_multi_pack_index(&self, object_dir: &Path, visit: impl FnMut(Id<H>, Id<H>)) -> Result<Vec<Id<H>>> {
+        self.visit_multi_pack_base(object_dir, None, None, visit)
+    }
+
+    /// Verify a prefix and optionally recover its global pseudo-pack order.
+    pub fn visit_multi_pack_base(
+        &self,
+        object_dir: &Path,
+        through: Option<Id<H>>,
+        mut order: Option<&mut Vec<Id<H>>>,
+        mut visit: impl FnMut(Id<H>, Id<H>),
+    ) -> Result<Vec<Id<H>>> {
         // Catalog paths are canonical even if the caller opened the repository
         // via a symlink (for example a system temporary directory).
         let root = object_dir.canonicalize().map_err(|e| Error::io("open object directory", object_dir, e))?;
@@ -36,6 +47,27 @@ impl<H: HashKind> ObjectStore<H> {
         let mut packs = Vec::new();
         for layer in &midx.layers {
             packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?);
+            let data = layer.data.all()?;
+            if let Some(order) = order.as_deref_mut() {
+                let base = order.len();
+                let reverse = layer.chunk(b"RIDX", layer.count.checked_mul(4).ok_or_else(invalid)?)?;
+                let names = data.get(layer.names.clone()).ok_or_else(invalid)?;
+                let mut seen = vec![false; layer.count];
+                for row in reverse.as_chunks::<4>().0 {
+                    let local = (u32::from_be_bytes(*row) as usize).checked_sub(base).ok_or_else(invalid)?;
+                    if std::mem::replace(seen.get_mut(local).ok_or_else(invalid)?, true) {
+                        return Err(invalid());
+                    }
+                    let at = local * H::LEN;
+                    order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
+                }
+            }
+            if through.is_some_and(|id| data.ends_with(id.as_bytes())) {
+                return Ok(packs);
+            }
+        }
+        if through.is_some() {
+            return Err(Error::invalid("could not find base MIDX"));
         }
         Ok(packs)
     }
@@ -59,7 +91,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let offsets = body.get(midx.offsets.clone()).ok_or_else(invalid)?;
         let large = body.get(midx.large.clone()).ok_or_else(invalid)?;
-        let fan = midx.fanout()?;
+        let fan = midx.chunk(b"OIDF", 1024)?;
         let names = body.get(midx.names.clone()).ok_or_else(invalid)?;
         let mut last = None;
         let mut cursor = 0;
@@ -165,8 +197,24 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: &[u8],
     ) -> Result<(Vec<u8>, Vec<usize>)> {
+        Self::encode_bitmapped_multi_pack_layer(indexes, version, preferred, &std::collections::HashSet::new())
+    }
+
+    pub fn encode_bitmapped_multi_pack_layer<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: &[u8],
+        base: &std::collections::HashSet<Id<H>>,
+    ) -> Result<(Vec<u8>, Vec<usize>)> {
         let mut inverse = Vec::new();
-        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse), |_| false, |_| false)?;
+        let bytes = Self::encode_index(
+            indexes,
+            version,
+            Some(preferred),
+            Some((base.len(), &mut inverse)),
+            |_| false,
+            |id| base.contains(&id),
+        )?;
         Ok((bytes, inverse))
     }
 
@@ -174,7 +222,7 @@ impl<H: HashKind> PackIndex<H> {
         indexes: impl Iterator<Item = &'a Self>,
         version: u8,
         preferred: Option<&[u8]>,
-        inverse: Option<&mut Vec<usize>>,
+        inverse: Option<(usize, &mut Vec<usize>)>,
         inherited: impl Fn(Id<H>) -> bool,
         in_base: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
@@ -274,18 +322,18 @@ impl<H: HashKind> PackIndex<H> {
         if need_high {
             chunks.push((*b"LOFF", high));
         }
-        if let Some(inverse) = inverse {
+        if let Some((base, inverse)) = inverse {
             order.sort_unstable();
             let mut reverse = Vec::new();
             let mut ranges = vec![(0usize, 0usize); packs.len()];
             for (_, slot, _, row) in order {
                 let (first, count) = ranges.get_mut(slot).ok_or_else(invalid)?;
                 if *count == 0 {
-                    *first = inverse.len();
+                    *first = base.checked_add(inverse.len()).ok_or_else(invalid)?;
                 }
                 *count += 1;
                 inverse.push(row);
-                put(&mut reverse, row)?;
+                put(&mut reverse, base.checked_add(row).ok_or_else(invalid)?)?;
             }
             let mut bitmapped = Vec::new();
             for (first, count) in ranges {
@@ -319,16 +367,16 @@ impl<H: HashKind> PackIndex<H> {
 }
 
 impl Layer {
-    fn fanout(&self) -> Result<&[u8]> {
+    fn chunk(&self, name: &[u8; 4], len: usize) -> Result<&[u8]> {
         let mut fan = None;
         let data = self.data.all()?;
         let count = usize::from(*data.get(6).ok_or_else(invalid)?);
         for i in 0..count {
             let at = 12 + 12 * i;
-            if bytes::<4>(data, at)? == *b"OIDF" {
+            if bytes::<4>(data, at)? == *name {
                 let start = usize::try_from(wide(data, at + 4)?).map_err(|_| invalid())?;
                 let end = usize::try_from(wide(data, at + 16)?).map_err(|_| invalid())?;
-                if end.checked_sub(start) != Some(1024) || fan.is_some() {
+                if end.checked_sub(start) != Some(len) || fan.is_some() {
                     return Err(invalid());
                 }
                 fan = data.get(start..end);
