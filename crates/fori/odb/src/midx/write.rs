@@ -18,7 +18,7 @@ impl<H: HashKind> ObjectStore<H> {
     /// with the checksum of its pack. Callers must discard partial results
     /// on error; these rows do not authorize retiring any pack by themselves.
     pub fn visit_multi_pack_index(&self, object_dir: &Path, visit: impl FnMut(Id<H>, Id<H>)) -> Result<Vec<Id<H>>> {
-        self.visit_multi_pack_base(object_dir, None, None, visit)
+        self.visit_multi_pack_base(object_dir, None, None, visit, |_, _| {})
     }
 
     /// Verify a prefix and optionally recover its global pseudo-pack order.
@@ -28,6 +28,7 @@ impl<H: HashKind> ObjectStore<H> {
         through: Option<Id<H>>,
         mut order: Option<&mut Vec<Id<H>>>,
         mut visit: impl FnMut(Id<H>, Id<H>),
+        mut layer_end: impl FnMut(Id<H>, usize),
     ) -> Result<Vec<Id<H>>> {
         // Catalog paths are canonical even if the caller opened the repository
         // via a symlink (for example a system temporary directory).
@@ -62,7 +63,10 @@ impl<H: HashKind> ObjectStore<H> {
                     order.push(Id::from_bytes(names.get(at..at + H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?);
                 }
             }
-            if through.is_some_and(|id| data.ends_with(id.as_bytes())) {
+            let checksum = Id::from_bytes(data.get(data.len().saturating_sub(H::LEN)..).ok_or_else(invalid)?)
+                .ok_or_else(invalid)?;
+            layer_end(checksum, layer.count);
+            if through == Some(checksum) {
                 return Ok(packs);
             }
         }

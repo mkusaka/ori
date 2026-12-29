@@ -95,6 +95,19 @@ fn midx<H: HashKind>(store: &ObjectStore<H>, dir: &Path, checksum: Id<H>) -> Res
     Ok((names, order))
 }
 
+fn header<H: HashKind>(input: &mut &[u8]) -> Result<(usize, Id<H>)> {
+    if &take::<6>(input)? != b"BITM\0\x01" {
+        return Err(invalid());
+    }
+    let flags = u16::from_be_bytes(take(input)?);
+    if flags & !0x34 != 1 {
+        return Err(Error::unsupported("bitmap extensions"));
+    }
+    let entries = word(input)?;
+    let checksum = Id::from_bytes(input.split_off(..H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?;
+    Ok((entries, checksum))
+}
+
 pub struct Bitmap<H: HashKind> {
     positions: BTreeMap<Id<H>, (u8, usize)>,
     expected: Option<Vec<u64>>,
@@ -104,6 +117,56 @@ impl<H: HashKind> Bitmap<H> {
     pub fn open(store: &ObjectStore<H>, test: Option<Id<H>>, use_midx: bool) -> Result<Option<Self>> {
         for dir in store.dirs() {
             let pack = dir.join("pack");
+            let layers = pack.join("multi-pack-index.d");
+            let chain = layers.join("multi-pack-index-chain");
+            if use_midx
+                && !pack.join("multi-pack-index").is_file()
+                && chain.is_file()
+                && let Some(tip) = fs::read(&chain)
+                    .map_err(|e| Error::io("read", &chain, e))?
+                    .split(|&b| b == b'\n')
+                    .map_while(Id::<H>::from_hex)
+                    .take_while(|sum| layers.join(format!("multi-pack-index-{sum}.bitmap")).is_file())
+                    .last()
+            {
+                let mut names = Vec::new();
+                let mut order = Vec::new();
+                let mut sums = Vec::new();
+                store.visit_multi_pack_base(
+                    dir,
+                    Some(tip),
+                    Some(&mut order),
+                    |id, _| names.push(id),
+                    |sum, count| sums.push((sum, count)),
+                )?;
+                let mut bitmap = Self { positions: BTreeMap::new(), expected: None };
+                for (sum, count) in sums {
+                    let path = layers.join(format!("multi-pack-index-{sum}.bitmap"));
+                    if !path.is_file() {
+                        break;
+                    }
+                    let data = checked::<H>(&path)?;
+                    let mut input = data.as_slice();
+                    let (entries, checksum) = header::<H>(&mut input)?;
+                    if checksum != sum {
+                        return Err(invalid());
+                    }
+                    let end = bitmap.positions.len().checked_add(count).ok_or_else(invalid)?;
+                    bitmap.decode(
+                        input,
+                        entries,
+                        names.get(..end).ok_or_else(invalid)?,
+                        |pos| order.get(pos).copied(),
+                        test,
+                    )?;
+                    if bitmap.indexed() {
+                        break;
+                    }
+                }
+                if !bitmap.positions.is_empty() {
+                    return Ok(Some(bitmap));
+                }
+            }
             let entries = match fs::read_dir(&pack) {
                 Ok(entries) => entries,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -126,16 +189,7 @@ impl<H: HashKind> Bitmap<H> {
             for (single, path) in candidates {
                 let data = checked::<H>(&path)?;
                 let mut input = data.as_slice();
-                if &take::<6>(&mut input)? != b"BITM\0\x01" {
-                    return Err(invalid());
-                }
-                let flags = u16::from_be_bytes(take(&mut input)?);
-                if flags & !0x34 != 1 {
-                    return Err(Error::unsupported("bitmap extensions"));
-                }
-                let entries = word(&mut input)?;
-                let checksum =
-                    Id::<H>::from_bytes(input.split_off(..H::LEN).ok_or_else(invalid)?).ok_or_else(invalid)?;
+                let (entries, checksum) = header::<H>(&mut input)?;
                 let (names, order) = if single {
                     let idx = path.with_extension("idx");
                     let index = PackIndex::<H>::parse(
@@ -156,55 +210,75 @@ impl<H: HashKind> Bitmap<H> {
                     }
                     midx(store, dir, checksum)?
                 };
-                if entries > names.len() {
-                    return Err(invalid());
-                }
-                let mut positions = BTreeMap::new();
-                let mut words = vec![0u64; names.len().div_ceil(64)];
-                for kind in 0..4 {
-                    words.fill(0);
-                    xor(row(&mut input, words.len())?, &mut words)?;
-                    for (i, &bits) in words.iter().enumerate() {
-                        let mut rest = bits;
-                        while rest != 0 {
-                            let pos = 64 * i + rest.trailing_zeros() as usize;
-                            let index = *order.get(pos).ok_or_else(invalid)?;
-                            let id = *names.get(index).ok_or_else(invalid)?;
-                            if positions.insert(id, (kind, pos)).is_some() {
-                                return Err(invalid());
-                            }
-                            rest &= rest - 1;
-                        }
-                    }
-                }
-                if positions.len() != names.len() {
-                    return Err(invalid());
-                }
-                let Some(tip) = test else { return Ok(Some(Self { positions, expected: None })) };
-                let mut rows = Vec::new();
-                for i in 0..entries {
-                    let index = word(&mut input)?;
-                    let [delta, _] = take(&mut input)?;
-                    let base = i.checked_sub(usize::from(delta)).ok_or_else(invalid)?;
-                    rows.push((base, row(&mut input, words.len())?));
-                    if names.get(index).ok_or_else(invalid)? == &tip {
-                        words.fill(0);
-                        let mut cursor = i;
-                        loop {
-                            let &(prev, data) = rows.get(cursor).ok_or_else(invalid)?;
-                            xor(data, &mut words)?;
-                            if prev == cursor {
-                                break;
-                            }
-                            cursor = prev;
-                        }
-                        return Ok(Some(Self { positions, expected: Some(words) }));
-                    }
-                }
-                return Ok(Some(Self { positions, expected: None }));
+                let mut bitmap = Self { positions: BTreeMap::new(), expected: None };
+                bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test)?;
+                return Ok(Some(bitmap));
             }
         }
         Ok(None)
+    }
+
+    fn decode(
+        &mut self,
+        mut input: &[u8],
+        entries: usize,
+        names: &[Id<H>],
+        physical: impl Fn(usize) -> Option<Id<H>>,
+        test: Option<Id<H>>,
+    ) -> Result<()> {
+        let positions = &mut self.positions;
+        let start = positions.len();
+        if entries > names.len().checked_sub(start).ok_or_else(invalid)? {
+            return Err(invalid());
+        }
+        let mut words = vec![0u64; names.len().div_ceil(64)];
+        for kind in 0..4 {
+            words.fill(0);
+            xor(row(&mut input, words.len())?, &mut words)?;
+            for (i, &bits) in words.iter().enumerate() {
+                let mut rest = bits;
+                while rest != 0 {
+                    let pos = 64 * i + rest.trailing_zeros() as usize;
+                    if !(start..names.len()).contains(&pos) {
+                        return Err(invalid());
+                    }
+                    let id = physical(pos).ok_or_else(invalid)?;
+                    if positions.insert(id, (kind, pos)).is_some() {
+                        return Err(invalid());
+                    }
+                    rest &= rest - 1;
+                }
+            }
+        }
+        if positions.len() != names.len() {
+            return Err(invalid());
+        }
+        let Some(tip) = test else { return Ok(()) };
+        let mut rows = Vec::new();
+        for i in 0..entries {
+            let index = word(&mut input)?;
+            let [delta, _] = take(&mut input)?;
+            let base = i.checked_sub(usize::from(delta)).ok_or_else(invalid)?;
+            rows.push((base, row(&mut input, words.len())?));
+            if index < start {
+                return Err(invalid());
+            }
+            if names.get(index).ok_or_else(invalid)? == &tip {
+                words.fill(0);
+                let mut cursor = i;
+                loop {
+                    let &(prev, data) = rows.get(cursor).ok_or_else(invalid)?;
+                    xor(data, &mut words)?;
+                    if prev == cursor {
+                        break;
+                    }
+                    cursor = prev;
+                }
+                self.expected = Some(words);
+                return Ok(());
+            }
+        }
+        Ok(())
     }
 
     pub fn indexed(&self) -> bool {

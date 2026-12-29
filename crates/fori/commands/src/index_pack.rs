@@ -94,7 +94,24 @@ pub(super) fn run_with_boundary(
     args: &[OsString],
     shallow: Option<&std::path::Path>,
 ) -> Result<ExitStatus> {
-    let storage = ctx.storage()?;
+    dispatch(Location::Repository(ctx), args, shallow)
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    dispatch(Location::Standalone(ctx), args, None)
+}
+
+enum Location<'a, 'b> {
+    Repository(&'a mut Context<'b>),
+    Standalone(&'a mut crate::Standalone<'b>),
+}
+
+fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std::path::Path>) -> Result<ExitStatus> {
+    let (cwd, config, default_format) = match &location {
+        Location::Repository(ctx) => (&ctx.cwd, &ctx.repo.config, ctx.repo.layout.format),
+        Location::Standalone(ctx) => (&ctx.cwd, &ctx.config, Format::Sha1),
+    };
+    let storage = fori_repo::Storage::new(config)?;
     let mut opts = ReceiveOptions {
         fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
@@ -102,14 +119,14 @@ pub(super) fn run_with_boundary(
         compression: Some(storage.loose_compression),
         workers: storage.pack_threads,
         no_reverse_index: !storage.write_reverse_index,
-        index_v1: match ctx.repo.config.integer("pack.indexversion", 2)? {
+        index_v1: match config.integer("pack.indexversion", 2)? {
             0 | 1 => true,
             2 => false,
             _ => return Err(Error::invalid("invalid pack.indexVersion")),
         },
         ..Default::default()
     };
-    let mut mode = Mode { shallow: shallow.map(|file| ctx.cwd.join(file)), ..Default::default() };
+    let mut mode = Mode { shallow: shallow.map(|file| cwd.join(file)), ..Default::default() };
     let mut stdin = false;
     let mut format = None;
     let mut fsck = Vec::new();
@@ -157,7 +174,7 @@ pub(super) fn run_with_boundary(
                 mode.reverse = false;
                 opts.no_reverse_index = true;
             }
-            b"-o" => opts.output = Some(ctx.cwd.join(args.next().ok_or_else(|| Error::invalid("missing index path"))?)),
+            b"-o" => opts.output = Some(cwd.join(args.next().ok_or_else(|| Error::invalid("missing index path"))?)),
             _ if let Some(message) = bytes.strip_prefix(b"--keep=") => {
                 opts.keep = Some(message.to_vec());
                 opts.explicit_keep = true;
@@ -170,7 +187,7 @@ pub(super) fn run_with_boundary(
                 opts.workers = (n != 0).then_some(n);
             }
             _ if bytes.starts_with(b"-") => return Err(Error::unsupported("index-pack option")),
-            _ if opts.pack_path.is_none() => opts.pack_path = Some(ctx.cwd.join(OsStr::from_bytes(bytes))),
+            _ if opts.pack_path.is_none() => opts.pack_path = Some(cwd.join(OsStr::from_bytes(bytes))),
             _ => return Ok(ExitStatus::Usage),
         }
     }
@@ -189,23 +206,26 @@ pub(super) fn run_with_boundary(
     if !stdin && opts.pack_path.is_none() {
         return Ok(ExitStatus::Usage);
     }
+    if stdin && matches!(location, Location::Standalone(_)) {
+        return Err(Error::invalid("--stdin requires a git repository"));
+    }
     if stdin && format.is_some() {
         return Err(Error::invalid("--object-format cannot be used with --stdin"));
     }
     if opts.output.is_none() && opts.pack_path.as_ref().is_some_and(|p| p.extension().is_none_or(|e| e != "pack")) {
         return Err(Error::invalid("packfile name must end with .pack"));
     }
-    let format = format.unwrap_or(ctx.repo.layout.format);
+    let format = format.unwrap_or(default_format);
     opts.fsck.modules = Some(modules);
     for (key, value) in fsck {
         match format {
-            Format::Sha1 => opts.fsck.setting::<Sha1>(key, value, &ctx.cwd)?,
-            Format::Sha256 => opts.fsck.setting::<Sha256>(key, value, &ctx.cwd)?,
+            Format::Sha1 => opts.fsck.setting::<Sha1>(key, value, cwd)?,
+            Format::Sha256 => opts.fsck.setting::<Sha256>(key, value, cwd)?,
         }
     }
     match format {
-        Format::Sha1 => receive::<Sha1>(ctx, opts, stdin, mode),
-        Format::Sha256 => receive::<Sha256>(ctx, opts, stdin, mode),
+        Format::Sha1 => receive::<Sha1>(location, opts, stdin, mode),
+        Format::Sha256 => receive::<Sha256>(location, opts, stdin, mode),
     }
 }
 pub(crate) fn modules(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<()> {
@@ -320,12 +340,15 @@ fn valid_curl_url(url: &[u8]) -> bool {
     true
 }
 fn receive<H: HashKind>(
-    ctx: &mut Context<'_>,
+    location: Location<'_, '_>,
     mut opts: ReceiveOptions,
     stdin: bool,
     mode: Mode,
 ) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+    let (store, mut out) = match location {
+        Location::Repository(ctx) => (ctx.objects::<H>()?, &mut *ctx.out),
+        Location::Standalone(ctx) => (fori_odb::ObjectStore::<H>::standalone()?, &mut *ctx.out),
+    };
     let boundary = match mode.shallow {
         Some(path) if stdin && !mode.connected => Some(crate::transfer::shallow::Boundary::<H>::from_file(path, None)?),
         Some(_) => return Err(Error::unsupported("index-pack boundary outside streaming verification")),
@@ -374,7 +397,7 @@ fn receive<H: HashKind>(
         }
         let rows = verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
         if !matches!(verify, Verify::Quiet) {
-            crate::verify_pack::report(&mut ctx.out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
+            crate::verify_pack::report(&mut out, &rows, matches!(verify, Verify::Summary)).map_err(output_error)?;
         }
         return Ok(status);
     }
@@ -383,9 +406,9 @@ fn receive<H: HashKind>(
         guard.persist();
     }
     if stdin {
-        ctx.out.write_all(if result.kept { b"keep\t" } else { b"pack\t" }).map_err(output_error)?;
+        out.write_all(if result.kept { b"keep\t" } else { b"pack\t" }).map_err(output_error)?;
     }
-    ctx.line(result.checksum.hex().as_str().as_bytes())?;
-    ctx.out.write_all(&result.tail).map_err(output_error)?;
+    writeln!(out, "{}", result.checksum).map_err(output_error)?;
+    out.write_all(&result.tail).map_err(output_error)?;
     Ok(status)
 }

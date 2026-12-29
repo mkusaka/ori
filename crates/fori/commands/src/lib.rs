@@ -275,10 +275,6 @@ macro_rules! commands {
     };
 }
 
-fn unsupported_standalone(_: &mut Standalone<'_>, _: &[OsString]) -> Result<ExitStatus> {
-    Err(Error::unsupported("command outside repository"))
-}
-
 const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"init", init::run, Nothing),
     (b"init-db", init::run, Nothing),
@@ -403,7 +399,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"mailsplit", mail::mailsplit, RepositoryIfThere(mail::split_standalone)),
     (b"checkout-index", checkout_index::run),
     (b"http-fetch", transfer::receive::http_fetch),
-    (b"index-pack", index_pack::run, RepositoryIfThere(unsupported_standalone)),
+    (b"index-pack", index_pack::run, RepositoryIfThere(index_pack::standalone)),
     (b"unpack-file", unpack_file::run),
     (b"unpack-objects", unpack_objects::run),
     (b"maintenance", maintenance::run),

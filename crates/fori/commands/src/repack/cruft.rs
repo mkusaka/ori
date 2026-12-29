@@ -107,7 +107,7 @@ impl<H: HashKind> Ages<H> {
         skipped: &HashSet<Id<H>>,
         expiry: u64,
     ) -> Result<Cruft<H>> {
-        self.collect_inner(store, live, skipped, expiry, false)
+        self.collect_inner(store, live, skipped, expiry, None)
     }
 
     pub(crate) fn for_pack(
@@ -115,8 +115,9 @@ impl<H: HashKind> Ages<H> {
         store: &ObjectStore<H>,
         fresh: &mut HashSet<Id<H>>,
         expiry: u64,
+        tips: &HashSet<Id<H>>,
     ) -> Result<Cruft<H>> {
-        self.collect_inner(store, fresh, &HashSet::new(), expiry, true)
+        self.collect_inner(store, fresh, &HashSet::new(), expiry, Some(tips))
     }
 
     fn collect_inner(
@@ -125,19 +126,27 @@ impl<H: HashKind> Ages<H> {
         live: &mut HashSet<Id<H>>,
         skipped: &HashSet<Id<H>>,
         expiry: u64,
-        standalone: bool,
+        standalone: Option<&HashSet<Id<H>>>,
     ) -> Result<Cruft<H>> {
         self.times.retain(|id, _| !live.contains(id) && !skipped.contains(id));
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
         if expiry != 0 {
-            let recent = self.times.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id)).collect();
-            let rescued = prune::mark(store, recent, live)?;
-            if standalone {
+            let recent: Vec<_> = self
+                .times
+                .iter()
+                .filter_map(|(&id, &age)| {
+                    (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))).then_some(id)
+                })
+                .collect();
+            if standalone.is_some() {
+                let rescued = crate::pack_objects::cruft_closure(store, &recent, live)?;
                 // pack-objects records the cutoff for older links, even in unlisted packs.
                 for id in rescued {
                     self.record(id, u32::try_from(expiry).map_err(|_| invalid())?);
                 }
+            } else {
+                prune::mark(store, recent, live)?;
             }
         }
         if u32::try_from(self.times.len()).is_err() {
@@ -154,6 +163,20 @@ impl<H: HashKind> Ages<H> {
     pub(crate) fn age(&self, id: &Id<H>) -> Option<u32> {
         self.times.get(id).copied()
     }
+}
+
+#[test]
+fn split_output_ages_follow_index_rows() -> Result<()> {
+    use fori_core::Sha1;
+    let mut data = header::<Sha1>().to_vec();
+    for age in [10u32, 30, 20] {
+        data.extend_from_slice(&age.to_be_bytes());
+    }
+    let table = Cruft::<Sha1> { ids: Vec::new(), data, advanced: false };
+    assert_eq!(&table.part(0, 1)?.data[12..], &10u32.to_be_bytes());
+    assert_eq!(&table.part(1, 2)?.data[12..], &[0, 0, 0, 30, 0, 0, 0, 20]);
+    assert!(table.part(2, 2).is_err());
+    Ok(())
 }
 
 pub(crate) struct Cruft<H: HashKind> {
@@ -173,6 +196,14 @@ impl<H: HashKind> Cruft<H> {
         data.extend_from_slice(self.data.get(12 + 4 * mid..).ok_or_else(invalid)?);
         self.data.truncate(12 + 4 * mid);
         Ok(Self { ids, data, advanced: self.advanced })
+    }
+
+    // Named outputs consume consecutive ranges of the sorted object IDs.
+    pub(crate) fn part(&self, start: usize, count: usize) -> Result<Self> {
+        let mut data = header::<H>().to_vec();
+        let rows = self.data.get(12..).ok_or_else(invalid)?.as_chunks::<4>().0;
+        data.extend_from_slice(rows.get(start..).and_then(|r| r.get(..count)).ok_or_else(invalid)?.as_flattened());
+        Ok(Self { ids: Vec::new(), data, advanced: self.advanced })
     }
 
     pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {

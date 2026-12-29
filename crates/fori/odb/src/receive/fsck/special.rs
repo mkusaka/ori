@@ -63,6 +63,9 @@ impl<H: HashKind> Resolver<'_, H> {
                 }
                 special.check(policy, &self.reconstruct(items, key)?)?;
             } else {
+                if store.dirs().next().is_none() {
+                    return Err(Error::invalid("cannot perform queued object checks outside of a repository"));
+                }
                 match store.read(&id, &mut loose) {
                     Ok(ObjectKind::Blob) => special.check(policy, &loose)?,
                     Ok(_) => special.wrong_kind(policy)?,

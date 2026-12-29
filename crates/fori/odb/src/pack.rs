@@ -510,11 +510,11 @@ impl<H: HashKind> ObjectStore<H> {
                         return Ok((kind, target.unwrap_or(size)));
                     }
                     if stack.is_empty() {
+                        let start = input.region.pos;
                         let mut decoder = match scratch.state.take() {
                             Some(z) => Decoder::reuse(input, z),
                             None => Decoder::new(input),
                         };
-                        let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
                         let buf = &mut scratch.output;
                         // Small commits need not zero the whole streaming buffer.
                         // Still validate objects up to 128 KiB before writing.
@@ -537,6 +537,27 @@ impl<H: HashKind> ObjectStore<H> {
                             sink.write_all(bytes).map_err(|e| Error::io("write object", &idx.path, e))?;
                             return Ok((kind, size));
                         }
+                        // A streamed answer cannot be retracted on a late checksum
+                        // error. Validate first without trusting the size for allocation.
+                        if VERIFY {
+                            let mut hash = fori_core::ObjectHasher::<H>::new(kind, size);
+                            let mut left = size;
+                            loop {
+                                let n = decoder.read(buf).map_err(|_| invalid())?;
+                                if n == 0 {
+                                    break;
+                                }
+                                left = left.checked_sub(n as u64).ok_or_else(invalid)?;
+                                hash.update(&buf[..n]);
+                            }
+                            if left != 0 || hash.finish()? != *id {
+                                return Err(invalid());
+                            }
+                            let state = decoder.state();
+                            let input = scratch.window.cursor(idx.checksum, Region { file, pos: start, end });
+                            decoder = Decoder::reuse(input, state);
+                        }
+                        let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
                         prefix(sink, kind, size)?;
                         loop {
                             let n = decoder.read(buf).map_err(|_| invalid())?;

@@ -199,9 +199,15 @@ fn write_layer<H: HashKind>(
         } else {
             names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
         }
-        indexed.extend(store.visit_multi_pack_base(root, through, order.as_mut(), |id, _| {
-            base.insert(id);
-        })?);
+        indexed.extend(store.visit_multi_pack_base(
+            root,
+            through,
+            order.as_mut(),
+            |id, _| {
+                base.insert(id);
+            },
+            |_, _| {},
+        )?);
     } else if through.is_some() {
         return Err(Error::invalid("could not find base MIDX"));
     }

@@ -89,9 +89,10 @@ pub(super) fn write<H: HashKind>(
             let prior = if maps.is_some() { Stamp::get(&sidecar)? } else { None };
             options.pack_path = Some(path.clone());
             store.receive_pack(file.file(), &options)?;
-            if let Some(cruft) = &mut selection.cruft {
+            if let Some(cruft) = &selection.cruft {
                 let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
-                cruft.publish(&path.with_extension("mtimes"), checksum, sync)?;
+                let start = selection.ids.len() - remaining.len();
+                cruft.part(start, count)?.publish(&path.with_extension("mtimes"), checksum, sync)?;
             }
             if let Some(maps) = &maps {
                 let idx = path.with_extension("idx");

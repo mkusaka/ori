@@ -119,7 +119,16 @@ pub(super) fn run_with_boundary(
             }
             b"--no-cruft" | b"--no-cruft-expiration" => plan.cruft = None,
             bytes if let Some(value) = bytes.strip_prefix(b"--cruft-expiration=") => {
-                plan.cruft = Some(crate::prune::expiry(value)?);
+                // Unlike prune's unconditional sentinel, the cutoff is also
+                // written into the age table for rescued objects.
+                plan.cruft = Some(if value == b"now" {
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_err(|_| Error::invalid("system time"))?
+                        .as_secs()
+                } else {
+                    crate::prune::expiry(value)?
+                });
             }
             b"--stdin" => return Err(Error::invalid("disallowed abbreviated or ambiguous option 'stdin'")),
             b"--stdin-packs" => plan.stdin_packs = true,
@@ -154,7 +163,8 @@ pub(super) fn run_with_boundary(
                 plan.filter.get_or_insert_default().add(ctx, raw)?;
             }
             bytes if let Some(raw) = bytes.strip_prefix(b"--max-pack-size=") => {
-                plan.limit = u64::try_from(revision::number(raw)?).map_err(|_| Error::invalid("invalid pack size"))?;
+                plan.limit =
+                    u64::try_from(fori_repo::config_integer(raw)?).map_err(|_| Error::invalid("invalid pack size"))?;
             }
             bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
                 plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
@@ -246,14 +256,8 @@ pub(super) fn run_with_boundary(
         if plan.stdin_packs {
             return Err(Error::invalid("options '--stdin-packs' and '--cruft' cannot be used together"));
         }
-        if plan.limit != 0
-            || plan.incremental
-            || plan.include_tag
-            || !plan.keep.is_empty()
-            || plan.honor_keep
-            || ctx.repo.config.get("gc.recentobjectshook").is_some()
-        {
-            return Err(Error::unsupported("split, kept or hook-driven cruft selection"));
+        if plan.incremental || plan.include_tag {
+            return Err(Error::unsupported("incremental or tagged cruft selection"));
         }
     }
     if plan.write_bitmap && (plan.limit != 0 || plan.filter.is_some() || crate::fsck::has_promisor(ctx)?) {
@@ -427,7 +431,7 @@ fn select<H: HashKind>(
 ) -> Result<Selection<H>> {
     let mut selection = Selection::default();
     if let Some(expiry) = plan.cruft {
-        let mut cruft = sources::cruft(ctx, store, expiry, &mut input)?;
+        let mut cruft = sources::cruft(ctx, store, expiry, plan.honor_keep, &mut input)?;
         selection.ids = std::mem::take(&mut cruft.ids);
         selection.cruft = Some(cruft);
         return Ok(selection);
@@ -733,6 +737,17 @@ pub(crate) fn closure_with_hints<H: HashKind>(
     hints: Option<&mut Hints<H>>,
 ) -> Result<Vec<Id<H>>> {
     walk(store, history, roots, seen, hints, |_| Ok(true), Walk::Required)
+}
+
+// Standalone cruft may contain dangling links. Never use this traversal
+// as a replacement proof when repack retires source packs.
+pub(super) fn cruft_closure<H: HashKind>(
+    store: &ObjectStore<H>,
+    roots: &[Id<H>],
+    fresh: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    let mut history = History::new(store, Default::default());
+    walk(store, &mut history, roots, fresh, None, |id| store.contains(id), Walk::Have)
 }
 
 enum Walk<'a> {

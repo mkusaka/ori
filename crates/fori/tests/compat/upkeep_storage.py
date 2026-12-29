@@ -1151,12 +1151,84 @@ def check_layer_bitmap(repo, tool):
         repo.setup('multi-pack-index', 'verify')
         for depth in range(i+1):
             repo.setup('rev-list', '--test-bitmap', f'HEAD~{depth}')
+            candidate(repo, tool, 'rev-list', '--test-bitmap', f'HEAD~{depth}')
     layers = chain.read_bytes().splitlines()
     # Rebuild exactly the last layer by naming the previous checksum.
     status, out, err = repo.call(tool, [*write, '--no-write-chain-file', '--base='+layers[1].decode()])
     assert not status and out.strip() == layers[2] and chain.read_bytes().splitlines() == layers, (out, err)
     assert repo.call(tool, [*write, '--no-write-chain-file', '--base='+'1'*len(layers[0])])[0]
     assert chain.read_bytes().splitlines() == layers
+
+
+def check_standalone_index(repo, tool):
+    seed(repo)
+    data = repo.setup('pack-objects', '--all', '--stdout')
+    repo.env['GIT_CEILING_DIRECTORIES'] = str(repo.base)
+    results = []
+    fmt = '--object-format='+repo.algo
+    for n, binary in enumerate((repo.git, tool)):
+        repo.cwd = repo.base/f'outside-{n}'
+        repo.cwd.mkdir()
+        repo.write('input.pack', data)
+        answers = []
+        for args in ([fmt, '--stdin'], [fmt, 'input.pack'], ['--strict', fmt, 'input.pack'],
+                     ['--verify', 'input.pack'], ['--verify', fmt, 'input.pack']):
+            code, out, err = repo.call(binary, ['index-pack', *args], data)
+            answers.append((code, out, {p.name: p.read_bytes() for p in repo.cwd.iterdir()}))
+        assert answers[0][0] == 128 and len(answers[0][2]) == 1
+        assert answers[1][0] == answers[2][0] == answers[4][0] == 0
+        assert answers[3][0] == (0 if repo.algo == 'sha1' else 128)
+        results.append(answers)
+    assert results[0] == results[1]
+
+
+def check_pack_damage(repo, tool):
+    # Fix the physical chain explicitly: whole, REF_DELTA, REF_DELTA.
+    body = b'PACK'+(2).to_bytes(4, 'big')+(3).to_bytes(4, 'big')
+    ids = []
+    for data in (b'abc', b'abcd', b'abcde'):
+        if ids:
+            delta = bytes([len(data)-1, len(data), 0x90, len(data)-1, 1, data[-1]])
+            body += bytes([0x70+len(delta)])+bytes.fromhex(ids[-1])+zlib.compress(delta)
+        else:
+            body += b'\x33'+zlib.compress(data)
+        ids.append(repo.setup('hash-object', '--stdin', data=data).strip().decode())
+    trailer = hashlib.new(repo.algo, body).digest()
+    path = repo.root/'.git/objects/pack'/('pack-'+trailer.hex()+'.pack')
+    path.write_bytes(body+trailer)
+    repo.setup('index-pack', str(path))
+    loose = path.parent.parent/ids[1][:2]/ids[1][2:]
+    loose.parent.mkdir(exist_ok=True)
+    loose.write_bytes(zlib.compress(b'blob 4\0abcd'))
+    for offset in (12, 14):
+        path.write_bytes(body[:offset]+b'\0'+body[offset+1:]+trailer)
+        for binary in (repo.git, tool):
+            got = [repo.call(binary, ['cat-file', 'blob', oid])[:2] for oid in ids]
+            assert got == [(128, b''), (0, b'abcd'), (0, b'abcde')], got
+    # An intact zlib stream does not prove that this is the requested object.
+    path.write_bytes(body.replace(zlib.compress(b'abc'), zlib.compress(b'xyz'))+trailer)
+    got = [repo.call(tool, ['cat-file', 'blob', oid])[:2] for oid in ids]
+    assert got == [(128, b''), (0, b'abcd'), (0, b'abcde')], got
+    path.write_bytes(body[:8]+b'\xff\0\0\0'+body[12:]+trailer)
+    args = ['cat-file', '--batch-all-objects', '--batch-check']
+    assert repo.call(tool, args)[:2] == repo.call(repo.git, args)[:2]
+    path.write_bytes(body+trailer)
+    other = repo.setup('pack-objects', '--stdout', data=ids[1].encode()+b'\n')
+    repo.write('wrong.pack', other)
+    repo.write('wrong.idx', path.with_suffix('.idx').read_bytes())
+    for binary in (repo.git, tool):
+        assert repo.call(binary, ['verify-pack', 'wrong.idx'])[0] == 1
+    # A late stream error must not leak a prefix of a large packed blob.
+    payload = b'a' * 131073
+    oid = repo.setup('hash-object', '--stdin', data=payload).strip().decode()
+    body = b'PACK'+(2).to_bytes(4, 'big')+(1).to_bytes(4, 'big')+b'\xb1\x80\x40'+zlib.compress(payload)
+    trailer = hashlib.new(repo.algo, body).digest()
+    path = path.parent/('pack-'+trailer.hex()+'.pack')
+    path.write_bytes(body+trailer)
+    repo.setup('index-pack', str(path))
+    assert repo.call(tool, ['cat-file', 'blob', oid])[:2] == (0, payload)
+    path.write_bytes(body[:-1]+bytes([body[-1] ^ 1])+trailer)
+    assert repo.call(tool, ['cat-file', 'blob', oid])[:2] == (128, b'')
 
 
 def check_named_bitmap(repo, tool):
@@ -1254,6 +1326,62 @@ def check_cruft_input(repo, tool):
     (directory/('pack-'+discard.decode()+'.mtimes')).write_bytes(b'invalid')
     assert repo.call(tool, ['pack-objects', '--cruft', 'broken'], data)[0]
     assert not list(repo.root.glob('broken-*'))
+
+
+def check_cruft_options(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-ad')
+    pack, = (repo.root/'.git/objects/pack').glob('*.pack')
+    data = b'-'+pack.name.encode()+b'\n'
+    pack.with_suffix('.keep').touch()
+    for expire in ('never', '@1200000000'):
+        for extra in ([], ['--honor-pack-keep'], ['--keep-pack='+pack.name]):
+            args = ['pack-objects', '--stdout', '--cruft', '--cruft-expiration='+expire, *extra]
+            expected = repo.setup(*args, data=data)
+            code, actual, err = repo.call(tool, args, data)
+            assert code == 0 and actual[8:12] == expected[8:12], (args, err)
+    args = ['pack-objects', '--cruft', '--cruft-expiration=@1200000000']
+    for text in (b'one', b'two'):
+        oid = repo.setup('hash-object', '-w', '--stdin', data=text).strip().decode()
+        os.utime(pack.parent.parent/oid[:2]/oid[2:], (1100000000, 1100000000))
+        repo.setup('config', '--add', 'gc.recentObjectsHook', 'echo '+oid)
+    for n, binary in enumerate((repo.git, tool)):
+        candidate(repo, binary, *args, '--max-pack-size=1m', f'ages-{n}')
+        side, = repo.root.glob(f'ages-{n}-*.mtimes')
+        assert side.read_bytes()[12:-2*hashlib.new(repo.algo).digest_size] == (1200000000).to_bytes(4, 'big')*2
+    for script in ('echo invalid', 'exit 1'):
+        repo.setup('config', '--replace-all', 'gc.recentObjectsHook', script)
+        assert repo.call(tool, [*args, 'bad-hook'])[0]
+        assert not list(repo.root.glob('bad-hook-*'))
+
+
+    repo.setup('config', '--unset-all', 'gc.recentObjectsHook')
+    prefix = '.git/objects/pack/.tmp-123-pack'
+    digest = repo.setup('pack-objects', prefix, data=oid.encode()+b'\n').strip().decode()
+    fresh = f'.tmp-123-pack-{digest}.pack\n'.encode()
+    code, body, err = repo.call(tool, ['pack-objects', '--cruft', '--stdout'], fresh)
+    assert not code and int.from_bytes(body[8:12], 'big') == 1, err
+
+
+def check_cruft_split(repo, tool):
+    ages = {}
+    for i in range(3):
+        body = hashlib.shake_256(bytes([i])).digest(400000)
+        oid = repo.setup('hash-object', '-w', '--stdin', data=body).strip().decode()
+        ages[oid] = 1200000000+i
+        os.utime(repo.root/'.git/objects'/oid[:2]/oid[2:], (ages[oid], ages[oid]))
+    candidate(repo, tool, 'pack-objects', '--cruft', '--max-pack-size=1m', 'split')
+    indexes = list(repo.root.glob('split-*.idx'))
+    assert len(indexes) > 1
+    for index in indexes:
+        repo.setup('verify-pack', index.name)
+        assert index.with_suffix('.pack').stat().st_size <= 1 << 20
+        ids = [line.split()[1].decode() for line in repo.setup('show-index', data=index.read_bytes()).splitlines()]
+        data = index.with_suffix('.mtimes').read_bytes()
+        digest = bytes.fromhex(index.stem.removeprefix('split-'))
+        expected = b''.join(ages.pop(oid).to_bytes(4, 'big') for oid in ids)+digest
+        assert data[12:] == expected+hashlib.new(repo.algo, data[:12]+expected).digest()
+    assert not ages
 
 
 def check_wire_filters(repo, tool):
@@ -1609,7 +1737,11 @@ def main():
                   'layer-bitmap',
                   'tree-checkout',
                   'cruft-input',
-                  'repack-append'])
+                  'repack-append',
+                  'standalone-index',
+                  'pack-damage',
+                  'cruft-options',
+                  'cruft-split'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1628,6 +1760,14 @@ def main():
                 check_layer_bitmap(repo, args.fori.resolve())
             elif case == 'tree-checkout':
                 check_tree_checkout(repo, args.fori.resolve())
+            elif case == 'standalone-index':
+                check_standalone_index(repo, args.fori.resolve())
+            elif case == 'pack-damage':
+                check_pack_damage(repo, args.fori.resolve())
+            elif case == 'cruft-split':
+                check_cruft_split(repo, args.fori.resolve())
+            elif case == 'cruft-options':
+                check_cruft_options(repo, args.fori.resolve())
             elif case == 'cruft-input':
                 check_cruft_input(repo, args.fori.resolve())
             elif case == 'wire-filters':

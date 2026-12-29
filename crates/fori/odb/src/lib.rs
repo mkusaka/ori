@@ -165,8 +165,22 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(Self { root, alternates, options: options.clone(), packs: pack::Packs::default(), empty_tree })
     }
 
+    /// No object sources; only a caller-supplied pack path can be indexed.
+    pub fn standalone() -> Result<Self> {
+        Ok(Self {
+            // Never interpret a relative path in the working directory as an object store.
+            root: PathBuf::from("/dev/null"),
+            alternates: Vec::new(),
+            options: StoreOptions::default(),
+            packs: pack::Packs::default(),
+            empty_tree: fori_core::hash_object(ObjectKind::Tree, b"")?,
+        })
+    }
+
     pub fn dirs(&self) -> impl Iterator<Item = &Path> {
-        std::iter::once(self.root.as_path()).chain(self.alternates.iter().map(PathBuf::as_path))
+        std::iter::once(self.root.as_path())
+            .filter(|dir| *dir != Path::new("/dev/null"))
+            .chain(self.alternates.iter().map(PathBuf::as_path))
     }
 }
 impl<H: HashKind> Reader<'_, H> {
@@ -247,14 +261,14 @@ impl<H: HashKind> Reader<'_, H> {
     pub fn header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
         self.get::<false, _>(id, None::<&mut io::Sink>, |_, _, _| Ok(()))
     }
-    /// Installed pack contents for display, without a second hash pass.
+    /// Verify packed bodies before exposing a display answer, including deltas.
     pub fn display<W: Write>(
         &mut self,
         id: &Id<H>,
         out: &mut W,
         prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<()> {
-        self.get::<false, _>(id, Some(out), prefix).map(|_| ())
+        self.get::<true, _>(id, Some(out), prefix).map(|_| ())
     }
 }
 impl<H: HashKind> ObjectStore<H> {

@@ -32,10 +32,35 @@ pub(super) fn roots<H: HashKind>(
     Ok(())
 }
 
+fn recent_hooks<H: HashKind>(ctx: &Context<'_>) -> Result<HashSet<Id<H>>> {
+    use std::process::{Command, Stdio};
+    let mut tips = HashSet::new();
+    for script in ctx.repo.config.all("gc.recentobjectshook") {
+        let script = script.ok_or_else(|| Error::invalid("missing gc.recentObjectsHook command"))?;
+        let root = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
+        let mut cmd = Command::new("/bin/sh");
+        ctx.repo.child_env(&mut cmd);
+        cmd.current_dir(root).arg("-c").arg(std::ffi::OsStr::from_bytes(script)).stderr(Stdio::inherit());
+        let output = fori_core::child::output(&mut cmd).map_err(|e| Error::io("run gc.recentObjectsHook", root, e))?;
+        if !output.status.success() {
+            return Err(Error::invalid("unable to enumerate additional recent objects"));
+        }
+        for line in output.stdout.split_inclusive(|&b| b == b'\n') {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            tips.insert(
+                Id::from_hex(line.strip_suffix(b"\r").unwrap_or(line))
+                    .ok_or_else(|| Error::invalid("invalid extra cruft tip"))?,
+            );
+        }
+    }
+    Ok(tips)
+}
+
 pub(super) fn cruft<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     expiry: u64,
+    honor_keep: bool,
     input: &mut impl BufRead,
 ) -> Result<crate::repack::cruft::Cruft<H>> {
     if store.dirs().nth(1).is_some() || fsck::has_promisor(ctx)? {
@@ -62,9 +87,15 @@ pub(super) fn cruft<H: HashKind>(
         let skip = if fresh.remove(name) {
             &mut live
         } else if discard.remove(name) {
-            let stamp = prune_packed::Stamp::get(&pack.path.with_extension("mtimes"))?;
-            ages.packed(pack, stamp, &live)?;
-            continue;
+            // Explicit discard overrides --keep-pack's in-memory mark. On-disk
+            // keeps are unconditional without expiry, opt-in during traversal.
+            if (expiry == 0 || honor_keep) && prune_packed::Stamp::get(&pack.path.with_extension("keep"))?.is_some() {
+                &mut live
+            } else {
+                let stamp = prune_packed::Stamp::get(&pack.path.with_extension("mtimes"))?;
+                ages.packed(pack, stamp, &live)?;
+                continue;
+            }
         } else {
             // Unknown packs do not seed expiry, but do not stop rescue either.
             &mut unlisted
@@ -73,12 +104,46 @@ pub(super) fn cruft<H: HashKind>(
             skip.insert(pack.catalog.id(row)?);
         }
     }
-    if let Some(name) = fresh.union(&discard).next() {
-        return Err(Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name))));
+    // Git repack passes its completed, not-yet-renamed output on stdin.
+    // Only an explicit fresh name may exclude it here, never from pruning.
+    let unknown = |name: &[u8]| Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name)));
+    if let Some(name) = discard.first() {
+        return Err(unknown(name));
+    }
+    let mut staged = Vec::new();
+    for name in &fresh {
+        let rest = name.strip_prefix(b".tmp-").and_then(|n| n.strip_suffix(b".pack")).ok_or_else(|| unknown(name))?;
+        let mut parts = rest.splitn(2, |&c| c == b'-');
+        let (Some(pid), Some(hash)) = (parts.next(), parts.next().and_then(|n| n.strip_prefix(b"pack-"))) else {
+            return Err(unknown(name));
+        };
+        if pid.is_empty() || !pid.iter().all(u8::is_ascii_digit) || Id::<H>::from_hex(hash).is_none() {
+            return Err(unknown(name));
+        }
+        let path = root.join("pack").join(std::ffi::OsStr::from_bytes(name));
+        for file in [path.clone(), path.with_extension("idx")] {
+            let stamp = prune_packed::Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing staged pack"))?;
+            staged.push((file, stamp));
+        }
+        let catalog = crate::verify_pack::index::<H>(&path)?;
+        if catalog.checksum().hex().as_bytes() != hash {
+            return Err(Error::corrupt("staged pack name mismatch"));
+        }
+        catalog.verify_contents()?;
+        for row in 0..catalog.count() {
+            live.insert(catalog.id(row)?);
+        }
     }
     ages.loose(root, &live, &unlisted)?;
-    let result = ages.for_pack(store, &mut live, expiry)?;
-    if !packs.iter().all(|p| p.unchanged()) {
+    let tips = if expiry != 0
+        && ages.ids().any(|id| !live.contains(id) && ages.age(id).is_some_and(|age| u64::from(age) <= expiry))
+    {
+        recent_hooks(ctx)?
+    } else {
+        HashSet::new()
+    };
+    let result = ages.for_pack(store, &mut live, expiry, &tips)?;
+    if !packs.iter().all(|p| p.unchanged()) || !staged.iter().all(|(path, stamp)| stamp.matches(path)) {
         return Err(Error::invalid("pack changed during cruft selection"));
     }
     Ok(result)
