@@ -415,6 +415,35 @@ The callback contract is an assumption about the answers for one snapshot.
 This does not verify the fanout parser, file stability, row-to-byte arithmetic,
 comparison implementation, object offsets or multi-pack layer selection.
 
+### F11 — reftable block boundaries, keys and index descent
+
+`compat/verify/fori_seek.rs` imports the production functions in
+`crates/fori/refs/src/table/decode/seek/block.rs`. The cursor and the full
+snapshot decoder both use `records_end` and `rebuild`.
+
+* After excluding the two-byte count, the restart trailer occupies exactly
+  three bytes per entry. `records_end` rejects zero entries, multiplication
+  overflow and a trailer larger than the block body.
+* Given a records end within that body, `restart` converts a block-relative
+  offset to a body position. The first position must be zero, later positions
+  must increase strictly, and each must point before the trailer at a zero
+  prefix byte. The harness composes the boundary check with two restarts.
+* `rebuild` accepts exactly a prefix of the previous key and a suffix whose
+  combined length fits in 65,536 bytes. Success produces their concatenation;
+  rejection leaves the previous key unchanged. A zero prefix discards it all.
+* `descend` rejects a child at or beyond the current block before calling the
+  comparison. A smaller child replaces the cursor's block position if its last
+  key compares equal to or greater than the requested key. Otherwise the position
+  stays unchanged and the caller continues scanning. Every descent strictly
+  decreases the position, including a descent to block zero.
+
+Seventeen controls break key bounds or contents, trailer sizing, restart order
+or location, child validation, equality handling or position updates. The proof
+assumes decoded fields and a comparison for the correct keys. It does not prove
+that a restart is a record boundary, that index keys are sorted or describe the
+right children, or that the whole cursor returns the first matching reference.
+File reads, varints, block padding and target decoding are outside the proof.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

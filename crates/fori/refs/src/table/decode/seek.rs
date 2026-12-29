@@ -1,4 +1,5 @@
 //! A pinned table and a lending cursor. A lookup never inflates the log section.
+pub(super) mod block;
 use super::{Input, Peel, RefName, Target, bad};
 use fori_core::{Error, HashKind, Result};
 use std::{fs::File, os::unix::fs::FileExt, path::PathBuf};
@@ -92,18 +93,11 @@ impl<H: HashKind> Cursor<H> {
         t.read(pos.checked_add(base as u64).ok_or_else(bad)?, &mut self.buf)?;
         let (body, count) = self.buf.split_last_chunk::<2>().ok_or_else(bad)?;
         let n = usize::from(u16::from_be_bytes(*count));
-        self.end = body.len().checked_sub(n.checked_mul(3).ok_or_else(bad)?).ok_or_else(bad)?;
+        self.end = block::records_end(body.len(), n).ok_or_else(bad)?;
         let mut offsets = Input(body.get(self.end..).ok_or_else(bad)?);
         let mut prev = None;
         for _ in 0..n {
-            let p = offsets.u24()?.checked_sub(base).ok_or_else(bad)?;
-            if prev.map_or(p != 0, |old| p <= old) || p >= self.end || body.get(p) != Some(&0) {
-                return Err(bad());
-            }
-            prev = Some(p);
-        }
-        if n == 0 {
-            return Err(bad());
+            prev = Some(block::restart(body, self.end, prev, base, offsets.u24()?).ok_or_else(bad)?);
         }
         self.key.clear();
         self.at = 0;
@@ -114,11 +108,9 @@ impl<H: HashKind> Cursor<H> {
         let prefix = input.len()?;
         let value = input.len()?;
         let suffix = input.take(value >> 3)?;
-        if prefix > self.key.len() || prefix.saturating_add(suffix.len()) > 65536 {
+        if !block::rebuild(&mut self.key, prefix, suffix) {
             return Err(bad());
         }
-        self.key.truncate(prefix);
-        self.key.extend_from_slice(suffix);
         let tag = value & 7;
         let delta = input.var()?;
         if matches!(kind, Record::Index) {
@@ -161,11 +153,7 @@ impl<H: HashKind> Cursor<H> {
                     return Ok(false);
                 }
                 let child = self.record(t, Record::Index)?;
-                if child >= pos {
-                    return Err(bad());
-                }
-                if self.key.as_slice() >= key {
-                    pos = child;
+                if block::descend(&mut pos, child, || self.key.as_slice().cmp(key)).ok_or_else(bad)? {
                     break;
                 }
             }

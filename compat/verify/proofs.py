@@ -77,6 +77,7 @@ TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
 PACK_ORDER = "crates/fori/odb/src/receive/publish/order.rs"
 DELTA_SEGMENT = "crates/fori/odb/src/delta/segment.rs"
 TABLE_SEARCH = "crates/fori/odb/src/table/search.rs"
+SEEK_BLOCK = "crates/fori/refs/src/table/decode/seek/block.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -342,6 +343,27 @@ PROOFS = [
          "matched = matched || matches!(order, Ordering::Equal);", "invariant not satisfied at end of loop body"),
         ("lower_bound", TABLE_SEARCH, "Ok((hi, matched))", "Ok((hi - start, matched))", "postcondition not satisfied"),
         ("lower_bound", TABLE_SEARCH, "Ok((hi, matched))", "Ok((hi, !matched))", "postcondition not satisfied"),
+    ]),
+    ("F11", "verus", "compat/verify/fori_seek.rs", set(), [
+        ("rebuild", SEEK_BLOCK, "prefix > key.len()", "prefix >= key.len()", "postcondition not satisfied"),
+        ("rebuild", SEEK_BLOCK, "suffix.len()) > 65536", "suffix.len()) >= 65536", "postcondition not satisfied"),
+        ("rebuild", SEEK_BLOCK, "key.truncate(prefix);", "key.truncate(0);", "postcondition not satisfied"),
+        ("rebuild", SEEK_BLOCK, "key.extend_from_slice(suffix);", "let _ = suffix;", "postcondition not satisfied"),
+        ("rebuild", SEEK_BLOCK, "        return false;", "        key.clear(); return false;", "postcondition not satisfied"),
+        ("records_end", SEEK_BLOCK, "if count == 0", "if count == 1", "postcondition not satisfied"),
+        ("records_end", SEEK_BLOCK, "count.checked_mul(3)?", "count.checked_mul(2)?", "postcondition not satisfied"),
+        ("restart", SEEK_BLOCK, "offset.checked_sub(base)?", "offset", "postcondition not satisfied"),
+        ("restart", SEEK_BLOCK, "None => pos == 0", "None => true", "postcondition not satisfied"),
+        ("restart", SEEK_BLOCK, "Some(old) => old < pos", "Some(old) => old <= pos", "postcondition not satisfied"),
+        ("restart", SEEK_BLOCK, "ordered && pos < end", "ordered && pos <= end", "postcondition not satisfied"),
+        ("restart", SEEK_BLOCK, "body.get(pos) == Some(&0)", "true", "postcondition not satisfied"),
+        ("descend", SEEK_BLOCK, "if child >= *pos", "if child > *pos",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("descend", SEEK_BLOCK, "if child >= *pos", "if child >= *pos || child == 0", "postcondition not satisfied"),
+        ("descend", SEEK_BLOCK, "!matches!(compare(), Ordering::Less)", "matches!(compare(), Ordering::Greater)",
+         "postcondition not satisfied"),
+        ("descend", SEEK_BLOCK, "if selected {", "if !selected {", "postcondition not satisfied"),
+        ("descend", SEEK_BLOCK, "*pos = child;", "*pos = 0;", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
