@@ -367,7 +367,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }?;
     if let Some(bytes) = buffered {
         if let Some(path) = dest {
-            opts.write_output(&mut output_file(&path)?, &bytes)?;
+            let mut file = output_file(&path)?;
+            opts.write_output(&mut file, &bytes)?;
+            fori_core::close(file).map_err(output_error)?;
         } else {
             opts.write_output(ctx.out, &bytes)?;
         }

@@ -24,6 +24,11 @@ impl Download {
         self.0.file()
     }
 
+    /// Report a delayed write error once the contents were read.
+    pub(crate) fn finish(self) -> Result<()> {
+        self.0.discard()
+    }
+
     pub(crate) fn path(&self) -> &Path {
         self.0.path()
     }

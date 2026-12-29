@@ -1859,6 +1859,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         use std::io::Write;
         let mut file = crate::diff_tree::output_file(path)?;
         file.write_all(&out).map_err(output_error)?;
+        fori_core::close(file).map_err(output_error)?;
     } else if defer {
         ctx.out.write_all(&out).map_err(output_error)?;
     }

@@ -618,7 +618,9 @@ impl Options<'_, '_> {
         // The receiver recomputes the checksum before installation. URI packs are never thin.
         let mut options = self.receive.clone();
         options.fix_thin = false;
-        store.receive(file, &options).map_err(fetch_diagnostic::<H>)
+        let incoming = store.receive(file, &options).map_err(fetch_diagnostic::<H>)?;
+        download.finish()?;
+        Ok(incoming)
     }
 }
 
