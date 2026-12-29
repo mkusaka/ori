@@ -13,7 +13,7 @@ that its end is reached.
 
 Each proof and each control is an item of its own. --share takes a part of them,
 --changed those that a change since a commit can affect: their row in the table,
-or one of the files that costs.tsv has for them. --results keeps status, time,
+a current Verus input, or one of the files that costs.tsv has for them. --results keeps status, time,
 memory and files of each item; count.py puts such files together and compares
 them.
 
@@ -79,10 +79,26 @@ def git(*argv):
     return subprocess.run(["git", *argv], cwd=ROOT, check=True, stdout=subprocess.PIPE).stdout.decode()
 
 
+def verus_files(tree, path):
+    """Verus roots use direct #[path] imports and sibling modules, not nested imports."""
+    source = (tree / path).read_text()
+    direct = re.compile(r'^(?:#\[path = "((?:\.\./)+crates/[\w/.-]+)"\]\n)?mod (\w+);$', re.M)
+    files = {path}
+    for target, module in direct.findall(source):
+        name = os.path.normpath(Path(path).parent / (target or module + '.rs'))
+        if name.startswith('../'):
+            return files, False
+        files.add(name)
+    # If the harness outgrows this layout, keep running it on every push.
+    imports = r'\b(?:mod|include|include_str|include_bytes)\b|#\s*\[\s*path\b|cfg_attr\(.*\bpath\s*='
+    complete = not re.search(imports, direct.sub('', source)) and all(
+        (tree / name).is_file() and not re.search(imports, (tree / name).read_text()) for name in files - {path})
+    return files, complete
+
+
 def affected(items, commit):
-    """The items that the changes since a commit can affect. A file counts for an item if one of its functions is in the proof. What
-    only has constants or types may be missed, for which there are the runs of everything. Where no earlier run tells the files, the
-    item counts as affected."""
+    """Use current Verus imports as well as earlier results. Kani's file lists may miss constants or types;
+    where no earlier run tells its files, the item counts as affected."""
     changed = {name for name in git("diff", "--name-only", "-z", "--no-renames", commit).split("\0") if name}
     if changed & {"Cargo.lock", "Cargo.toml", "crates/gitcore/Cargo.toml", HERE + "tools.sh"}:
         return items
@@ -94,17 +110,24 @@ def affected(items, commit):
             pass  # It was not there.
     else:
         before = items
-    result = {}
+    result, imports = {}, {}
     for name, item in items.items():
         ident, tool, harness, _, control = item
         files = set(known.get(name, (0, []))[1]) | set(known.get(f"{ident} {harness}", (0, []))[1])
-        if name not in known and f"{ident} {harness}" not in known:
+        if tool == "verus":
+            if harness not in imports:
+                imports[harness] = verus_files(ROOT, harness)
+            current, complete = imports[harness]
+            if not complete:
+                result[name] = item
+                continue
+            files |= current
+        elif name not in known and f"{ident} {harness}" not in known:
             result[name] = item
             continue
-        files |= {harness} if tool == "verus" else set()
         files |= {control[1]} if control else set()
-        # The runner itself is tried on the smallest proof.
-        if before.get(name) != item or files & changed or HERE + "run.py" in changed and ident == "E01":
+        # Exercise Verus input discovery and the smallest Kani proof when the runner changes.
+        if before.get(name) != item or files & changed or HERE + "run.py" in changed and (tool == 'verus' or ident == 'E01'):
             result[name] = item
     return result
 
@@ -244,10 +267,7 @@ def verus(tree, path, log, args):
     argv = [str(VERUS), "--crate-type=lib", "--edition", "2024", "--num-threads", JOBS, str(tree / path)]
     start = time.monotonic()
     code, text = finish(argv, {"RUSTUP_TOOLCHAIN": VERUS_TOOLCHAIN}, log, args.timeout)
-    source = (tree / path).read_text()
-    # What it includes: functions of gitcore, and files beside it.
-    files = {path, *re.findall(r'#\[path = "(?:\.\./)*(crates/[^"]+)"\]', source)}
-    files |= {f"{Path(path).parent}/{name}.rs" for name in re.findall(r"(?<!\]\n)^mod (\w+);$", source, re.M)}
+    files, _ = verus_files(tree, path)
     rest = time.monotonic() - start, 0, files
     m = re.search(r"verification results:: (\d+) verified, (\d+) errors", text)
     if m and code == 0 and int(m[1]) and not int(m[2]):
