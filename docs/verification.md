@@ -388,8 +388,8 @@ copy ending at the source boundary, and rejection before an oversized append.
 The proof covers one decoded instruction, not the complete interpreter. It
 assumes the caller supplies the correct input, base, decoded offset and count,
 current output length and target. F15 below connects the offset and count to
-the encoded operands. Header parsing, dispatch, buffer allocation, append,
-final length validation and object identity are not proved.
+the encoded operands, and F16 checks the size headers. Dispatch, buffer
+allocation, append, final length validation and object identity are not proved.
 
 ### F10 — shared pack and multi-pack index lower bound
 
@@ -557,6 +557,33 @@ and correct base. This is not a proof of the interpreter loop or output writes.
 Controls alter flag handling, truncation, byte weights, field order and remainders.
 The Rust regression checks all 128 copy opcodes, every shorter operand prefix and
 the next literal instruction against independently assembled little-endian words.
+
+### F16 — delta size headers
+
+`compat/verify/fori_header.rs` imports the production decoder in
+`crates/fori/odb/src/delta/header.rs`. `delta::sizes` translates its `None` to the
+existing corruption error. The same decoder serves delta application, pack size
+queries, receive work estimates and binary patches.
+
+* `size` consumes through the first byte with the high bit clear. Earlier bytes
+  contribute seven payload bits each, least significant first. The loop invariant
+  relates the shift, accumulated value and unread suffix to the original input.
+  The harness proves that taking the value modulo 128 recovers the first payload
+  and dividing by 128 gives the value of the remaining digits.
+* A tenth byte can only be zero or one. Larger values, including another
+  continuation, fail after exactly ten bytes. A shorter unterminated prefix fails
+  at exhaustion. The proof permits non-minimal encodings, including zero extended
+  to ten bytes, and shows that no shift reaches 64.
+* `sizes` reads source before target. Success consumes two to twenty bytes and
+  leaves the complete instruction suffix. Failure consumes exactly the failed
+  first size or a complete first size followed by the failed second one.
+
+The input can be any byte slice; the proof does not require a valid pack. It does
+not check that the header starts at the right offset, that the declared sizes match
+real objects, or how callers handle estimates and allocation. Controls change
+continuation tests, shifts, cursor advancement, the overflow guard, accumulation
+and pairing. A Rust test checks a maximal source, extended zero target, all shorter
+prefixes and invalid tenth bytes in either field.
 
 ## Properties
 

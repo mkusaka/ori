@@ -82,6 +82,7 @@ CACHE_DECISION = "crates/fori/index/src/cache/decision.rs"
 PAINT = "crates/fori/history/src/reach/paint.rs"
 MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
+DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -456,6 +457,26 @@ PROOFS = [
         ("decode", DELTA_OPERAND, "field(input, masks.1)?", "field(input, masks.0)?", "postcondition not satisfied"),
         ("decode", DELTA_OPERAND, "Some((offset, count, rest))", "Some((count, offset, rest))", "postcondition not satisfied"),
         ("decode", DELTA_OPERAND, "Some((offset, count, rest))", "Some((offset, count, input))", "postcondition not satisfied"),
+    ]),
+    ("F16", "verus", "compat/verify/fori_header.rs", set(), [
+        ("size", DELTA_HEADER, "let mut shift = 7u32;", "let mut shift = 8u32;", "invariant not satisfied before loop"),
+        ("size", DELTA_HEADER, "*input = tail;", "let _ = tail;", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "u64::from(first & 127)", "u64::from(first & 63)", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if first < 128 {", "if first <= 128 {", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "*input = rest;", "let _ = rest;", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if shift == 63 && part > 1", "if shift == 63 && part > 0", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if shift == 63 && part > 1", "if shift == 63 && part > 2", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if shift == 63 && part > 1", "if shift >= 56 && part > 1", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "return None;", "return Some(value);", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "value |= u64::from", "value = u64::from", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "u64::from(part & 127)", "u64::from(part & 63)", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "u64::from(part & 127) << shift", "u64::from(part & 127)", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if part < 128 {", "if part <= 128 {", "postcondition not satisfied"),
+        ("size", DELTA_HEADER, "if part < 128 {", "if part < 127 {", "invariant not satisfied at end of loop body"),
+        ("size", DELTA_HEADER, "shift += 7;", "shift += 6;", "invariant not satisfied at end of loop body"),
+        ("sizes", DELTA_HEADER, "let target = size(input)?;", "let target = source;", "postcondition not satisfied"),
+        ("sizes", DELTA_HEADER, "Some((source, target))", "Some((target, source))", "postcondition not satisfied"),
+        ("sizes", DELTA_HEADER, "Some((source, target))", "None", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

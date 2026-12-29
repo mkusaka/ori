@@ -1,3 +1,4 @@
+mod header;
 mod operand;
 mod segment;
 use fori_core::{Error, Result};
@@ -12,23 +13,8 @@ fn byte(input: &mut &[u8]) -> Result<u8> {
     Ok(value)
 }
 
-fn size(input: &mut &[u8]) -> Result<u64> {
-    let mut value = 0;
-    for shift in (0..64).step_by(7) {
-        let part = byte(input)?;
-        if shift == 63 && part > 1 {
-            return Err(invalid());
-        }
-        value |= u64::from(part & 127) << shift;
-        if part < 128 {
-            return Ok(value);
-        }
-    }
-    Err(invalid())
-}
-
 pub(super) fn sizes(input: &mut &[u8]) -> Result<(u64, u64)> {
-    Ok((size(input)?, size(input)?))
+    header::sizes(input).ok_or_else(invalid)
 }
 
 pub(super) fn apply(base: &[u8], mut input: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -144,6 +130,33 @@ mod tests {
         assert!(!segment::fits(usize::MAX, 1, usize::MAX));
         assert!(segment::fits(usize::MAX - 1, 1, usize::MAX));
         assert_eq!(segment::copy(b"abc", usize::MAX, 1), None);
+    }
+
+    #[test]
+    fn size_headers_stop_at_the_tenth_byte_even_on_overflow() -> Result<()> {
+        // A maximal source and a non-minimal zero target leave the opcode untouched.
+        let mut data = [0xff; 21];
+        data[9] = 1;
+        data[10..19].fill(0x80);
+        data[19] = 0;
+        let mut input = data.as_slice();
+        assert_eq!(sizes(&mut input)?, (u64::MAX, 0));
+        assert_eq!(input, &[0xff]);
+        for n in 0..20 {
+            let mut prefix = &data[..n];
+            assert!(sizes(&mut prefix).is_err());
+            assert!(prefix.is_empty());
+        }
+        for last in [2, 127, 128, 255] {
+            data[19] = last;
+            let mut input = data.as_slice();
+            assert!(sizes(&mut input).is_err());
+            assert_eq!(input, &[0xff]);
+            let mut input = &data[10..];
+            assert!(sizes(&mut input).is_err());
+            assert_eq!(input, &[0xff]);
+        }
+        Ok(())
     }
 
     #[test]
