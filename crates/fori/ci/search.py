@@ -34,7 +34,24 @@ def verify(base, row, expected):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("panel", choices=[*RANDOM, "all"])
+    parser.add_argument("--json", type=Path, help="fresh result path for an independent panel")
     args = parser.parse_args()
+    with tempfile.TemporaryDirectory() as tmp:
+        if args.json is None:
+            check(args.panel, tmp, Path("run.json"))
+            return
+        # Keep the raw result on comparison failure without ever replacing a peer's report.
+        report = Path(tmp) / "panel.json"
+        try:
+            check(args.panel, tmp, report)
+        finally:
+            if report.is_file():
+                args.json.parent.mkdir(parents=True, exist_ok=True)
+                with args.json.open("xb") as output:
+                    output.write(report.read_bytes())
+
+
+def check(panel, tmp, report):
     command = [
         sys.executable,
         Path(__file__).resolve().parents[1] / "tests/compat/run.py",
@@ -46,36 +63,36 @@ def main():
         "2",
         "--keep",
         "--json",
-        "run.json",
+        report,
     ]
     kinds = KINDS
     env = os.environ.copy()
     env.pop("FORI_SEARCH_STRESS", None)
-    if args.panel in RANDOM:
+    if panel in RANDOM:
         env["FORI_SEARCH_STRESS"] = "1"
         kinds = {"sha1-files"}
         command += [
             "--kinds",
             "sha1-files",
             "--filter",
-            rf"^search\.{args.panel}-random$",
+            rf"^search\.{panel}-random$",
         ]
     else:
         env["FORI_SEARCH_PCRE"] = "1"
         command += ["--filter", r"^search\."]
-    with tempfile.TemporaryDirectory() as tmp:
-        env["TMPDIR"] = tmp
-        subprocess.run(command, env=env, check=True)
-        report = Path("run.json")
-        rows = json.loads(report.read_text())
-        if {row["kind"] for row in rows} != kinds:
-            raise ValueError("missing repository kind")
-        (base,) = Path(tmp).glob("compat-*")
-        for row in rows:
-            if row["result"] != "equal":
-                raise ValueError(row)
-            verify(base, row, RANDOM.get(args.panel))
-        report.write_text(json.dumps(rows, indent=2) + "\n")
+    env["TMPDIR"] = tmp
+    subprocess.run(command, env=env, check=True)
+    rows = json.loads(report.read_text())
+    if panel in RANDOM and [row["scenario"] for row in rows] != [f"search.{panel}-random"]:
+        raise ValueError(f"expected exactly one {panel} random scenario")
+    if {row["kind"] for row in rows} != kinds:
+        raise ValueError("missing repository kind")
+    (base,) = Path(tmp).glob("compat-*")
+    for row in rows:
+        if row["result"] != "equal":
+            raise ValueError(row)
+        verify(base, row, RANDOM.get(panel))
+    report.write_text(json.dumps(rows, indent=2) + "\n")
 
 
 if __name__ == "__main__":
