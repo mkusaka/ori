@@ -64,6 +64,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
+    let (watched, rest) = background::watched(rest)?;
     let mut detach = false;
     let mut auto = false;
     let mut quiet = true;
@@ -136,6 +137,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if query && !auto {
         return Ok(ExitStatus::Success);
     }
+    let pack_tasks = !query
+        && !child
+        && !auto
+        && !detach
+        && !tasks.is_empty()
+        && tasks.iter().all(|t| matches!(t, Task::Loose | Task::Incremental));
+    if watched && !pack_tasks {
+        return Err(Error::invalid("invalid supervised maintenance tasks"));
+    }
     if tasks.is_empty() {
         tasks = configured(ctx, scheduled)?;
     }
@@ -167,18 +177,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if detach && tasks == [Task::Rerere] {
         return Err(Error::unsupported("detached rerere maintenance"));
     }
-    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase: Phase::Acquire };
+    let execute = |ctx: &mut Context<'_>, invocation| match ctx.repo.layout.format {
+        fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, invocation, &tasks),
+        fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, invocation, &tasks),
+    };
+    let phase = if watched { Phase::Watched } else { Phase::Acquire };
+    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase };
+    if pack_tasks
+        && !watched
+        && (tasks != [Task::Incremental] || ctx.repo.config.boolean("core.multipackindex", true)?)
+    {
+        // Keep unsupported requests in the original process before starting a writer.
+        let status = execute(ctx, Invocation { phase: Phase::Check, ..run })?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
+        return background::supervise(ctx, rest);
+    }
     if detach
         && !child
         && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental))
     {
         check_combination(&tasks)?;
         if tasks.len() > 1 && tasks.iter().any(|task| matches!(task, Task::Loose | Task::Incremental)) {
-            let check = Invocation { phase: Phase::Check, ..run };
-            let status = match ctx.repo.layout.format {
-                fori_core::Format::Sha1 => group::<fori_core::Sha1>(ctx, check, &tasks),
-                fori_core::Format::Sha256 => group::<fori_core::Sha256>(ctx, check, &tasks),
-            }?;
+            let status = execute(ctx, Invocation { phase: Phase::Check, ..run })?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
@@ -190,10 +212,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         return background::spawn(ctx, "maintenance", rest);
     }
-    match ctx.repo.layout.format {
-        fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, run, &tasks),
-        fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, run, &tasks),
-    }
+    execute(ctx, run)
 }
 
 fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<bool> {
@@ -428,7 +447,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     if incremental && ctx.repo.config.boolean("core.multipackindex", true)? {
         let lock = ctx.repo.layout.objects_dir.join("pack/multi-pack-index.lock");
         if crate::prune_packed::Stamp::get(&lock)?.is_some() {
-            return Err(Error::invalid("multi-pack-index locked"));
+            return Err(Reason::Locked(lock).into());
         }
         crate::multi_pack_index::incremental::<H>(ctx, check)?;
     }
@@ -605,6 +624,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
 #[derive(Clone, Copy)]
 enum Phase {
     Acquire,
+    Watched,
     Check,
     Grouped,
 }
@@ -626,14 +646,19 @@ impl Invocation {
         match self.phase {
             Phase::Check => return Ok(None),
             Phase::Grouped => return Ok(Some(Permit { _lock: None })),
-            Phase::Acquire => (),
+            Phase::Acquire | Phase::Watched => (),
         }
         if self.auto {
             let hooks = fori_repo::Hooks::new(&ctx.repo)?;
             drop(hooks.configured("pre-auto-gc")?);
         }
         let path = ctx.repo.layout.objects_dir.join("maintenance");
-        match Lock::take(&path, FileMode::Normal).and_then(Lock::close) {
+        match Lock::take(&path, FileMode::Normal).and_then(|lock| {
+            if matches!(self.phase, Phase::Watched) {
+                background::confirm(&lock)?;
+            }
+            lock.close()
+        }) {
             Ok(_) if self.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto => Ok(None),
             Ok(lock) => Ok(Some(Permit { _lock: Some(lock) })),
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {

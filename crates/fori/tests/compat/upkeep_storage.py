@@ -1303,6 +1303,33 @@ def check_sparse_roots(repo, tool):
     assert not repo.setup('fsck', '--full')
 
 
+def check_pack_worker(repo, tool):
+    seed(repo)
+    repo.setup('worktree', 'add', '-q', '--detach', '../linked')
+    (repo.base / 'linked/sub').mkdir()
+    root = repo.root / '.git/objects'
+    lock = root / 'maintenance.lock'
+    before = objects(repo)
+    cmd = ['-C', '../linked/sub', '-c', 'maintenance.loose-objects.batchSize=2',
+           'maintenance', 'run', '--no-detach', '--quiet']
+    # A completed worker reporting a task error is not a successful no-op.
+    code, out, err = repo.call(tool, [*cmd, '--task=incremental-repack'])
+    assert code == 1 and not out and err and not lock.exists(), (code, out, err)
+    both = [*cmd, '--task=loose-objects', '--task=incremental-repack']
+    lock.write_bytes(b'peer')
+    inode = lock.stat().st_ino
+    assert repo.call(tool, both) == (0, b'', b'')
+    assert lock.stat().st_ino == inode and lock.read_bytes() == b'peer'
+    assert not list((root / 'pack').glob('*.idx'))
+    lock.unlink()
+    assert repo.call(tool, both) == (0, b'', b'')
+    index, = (root / 'pack').glob('loose-*.idx')
+    assert len(repo.setup('show-index', data=index.read_bytes()).splitlines()) == 2
+    assert not lock.exists() and objects(repo) == before
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('fsck', '--full', '--strict')
+
+
 def check_pack_tasks(repo, tool):
     seed(repo)
     root = repo.root / '.git/objects'
@@ -1317,7 +1344,8 @@ def check_pack_tasks(repo, tool):
         assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
     lock = midx.with_suffix('.lock')
     lock.write_text('peer')
-    assert repo.call(tool, args)[0] and lock.read_text() == 'peer'
+    code, out, err = repo.call(tool, args)
+    assert code == 128 and not out and os.fsencode(lock.resolve()) in err and lock.read_text() == 'peer', (code, out, err)
     lock.unlink()
     assert before == {p: p.read_bytes() for p in root.rglob('*') if p.is_file()}
     expected = objects(repo)
@@ -3316,6 +3344,7 @@ def main():
                   'kept-geometry',
                   'kept-geometry-plain',
                   'pack-tasks',
+                  'pack-worker',
                   'import-rollup',
                   'import-sources',
                   'gc-filter',
@@ -3461,6 +3490,8 @@ def main():
                 check_kept_geometry(repo, args.fori.resolve())
             elif case == 'pack-tasks':
                 check_pack_tasks(repo, args.fori.resolve())
+            elif case == 'pack-worker':
+                check_pack_worker(repo, args.fori.resolve())
             elif case == 'small-repack':
                 check_small_repack(repo, args.fori.resolve())
             elif case == 'import-sources':
