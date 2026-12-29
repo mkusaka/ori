@@ -2612,6 +2612,51 @@ def push_mismatch(r):
     yield step('push', 'origin')
 
 
+def push_signal(r):
+    seed(r)
+    bare_peer(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for action in (b'kill -TERM $$', b'exit 143'):
+        r.write('.git/hooks/pre-push', b'#!/bin/sh\n'+action+b'\n').chmod(0o755)
+        yield step('push', '../peer', 'main')
+        assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+
+
+def push_colour(r):
+    seed(r)
+    bare_peer(r)
+    r.setup('remote', 'add', 'origin', '../peer')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('push', '-q', 'origin', 'main')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    for args in (('origin', 'main'), ('origin', 'HEAD:a:dst'), ('origin/main',)):
+        yield step('-c', 'color.advice=always', '-c', 'color.advice.hint=bold blue',
+                   '-c', 'color.transport=always', '-c', 'color.push=always', 'push', *args)
+    r.env['GIT_ADVICE'] = '0'
+    yield step('push', 'origin', 'main')
+    yield step('push', 'origin', 'HEAD:a:dst')
+
+
+def push_signing(r):
+    seed(r)
+    bare_peer(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('push', '--signed', '../peer', 'main')
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+    yield step('push', '--signed=if-asked', '--dry-run', '../peer', 'main')
+    yield step('-c', 'push.gpgSign=true', 'push', '--no-signed', '--dry-run', '../peer', 'main')
+
+
+def missing_parent(r):
+    seed(r)
+    parent = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'child')
+    (r.root/'.git/objects'/parent[:2]/parent[2:]).unlink()
+    child = r.setup('rev-parse', 'HEAD')
+    yield step('rev-list', '--objects', '--quiet', '--stdin', '--connectivity-check=full', data=child)
+    yield step('rev-list', '--objects', '--quiet', '--stdin', data=child)
+
+
 def push_rejection_advice(r):
     seed(r)
     r.setup('tag', 'existing')
@@ -3302,6 +3347,10 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'transfer.alternate-command': alternate_command,
          'transfer.separate-clone': helper_clone,
          'push.mismatch': push_mismatch,
+         'push.signal': push_signal,
+         'push.colour': push_colour,
+         'push.signing': push_signing,
+         'transfer.missing-parent': missing_parent,
          'push.rejection-advice': push_rejection_advice,
          'push.default-errors': push_default_errors,
          'push.fetch-first': push_fetch_first,

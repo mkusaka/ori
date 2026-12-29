@@ -1,6 +1,6 @@
 use crate::Context;
 use fori_core::{Error, Result};
-use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::Path, process::Command};
+use std::{ffi::OsString, fs, os::unix::ffi::OsStringExt, path::Path};
 
 pub(crate) fn comment<'a>(ctx: &'a Context<'_>) -> Result<&'a [u8]> {
     let config = &ctx.repo.config;
@@ -29,14 +29,14 @@ fn launch_in(editor: OsString, cwd: &Path, path: &Path, repo: Option<&fori_repo:
     if editor == ":" {
         return Ok(());
     }
-    let mut command = Command::new("/bin/sh");
-    let mut script = editor.clone();
-    script.push(" \"$@\"");
-    command.arg("-c").arg(script).arg(editor).arg(path).current_dir(cwd);
+    let mut command = fori_core::child::shell(&editor, true);
+    command.arg(path).current_dir(cwd);
     if let Some(repo) = repo {
         repo.child_env(&mut command);
     }
-    if !fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?.success() {
+    let status = fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?;
+    fori_core::child::report_signal(&editor, status);
+    if !status.success() {
         return Err(Error::invalid("there was a problem with the editor"));
     }
     Ok(())

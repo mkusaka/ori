@@ -132,12 +132,12 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
     state(ctx, name, template)?;
     let path = ctx.repo.layout.git_dir.join(name);
     if editor != ":" {
-        let mut command = std::process::Command::new("/bin/sh");
-        let mut script = editor.clone();
-        script.push(" \"$@\"");
-        command.arg("-c").arg(script).arg(&editor).arg(&path).current_dir(ctx.root()?);
+        let mut command = fori_core::child::shell(&editor, true);
+        command.arg(&path).current_dir(ctx.root()?);
         ctx.repo.child_env(&mut command);
-        if !fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", &path, e))?.success() {
+        let status = fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", &path, e))?;
+        fori_core::child::report_signal(&editor, status);
+        if !status.success() {
             eprintln!("error: there was a problem with the editor '{}'", editor.to_string_lossy());
             return Ok(None);
         }

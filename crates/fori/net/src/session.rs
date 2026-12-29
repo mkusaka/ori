@@ -44,6 +44,7 @@ struct Capabilities {
     report: bool,
     report_v2: bool,
     push_options: bool,
+    push_nonce: Option<Vec<u8>>,
     quiet: bool,
     unadvertised: bool,
     atomic: bool,
@@ -116,6 +117,11 @@ impl Capabilities {
             b"report-status" => self.report = true,
             b"report-status-v2" => self.report_v2 = true,
             b"push-options" => self.push_options = true,
+            b"push-cert" => {
+                if self.push_nonce.replace(value.to_vec()).is_some() {
+                    return Err(invalid("duplicate push certificate capability"));
+                }
+            }
             b"quiet" => self.quiet = true,
             b"allow-tip-sha1-in-want" | b"allow-reachable-sha1-in-want" => self.unadvertised = true,
             b"atomic" => self.atomic = true,
@@ -382,8 +388,9 @@ impl Negotiated {
     fn into_session<H: HashKind>(mut self, shallow: Vec<Id<H>>) -> Session<H> {
         let uri_origin = self.caps.uri_origin.take().map(Vec::from);
         Session {
+            certificate: None,
             upload: self.upload,
-            caps: self.caps,
+            caps: Box::new(self.caps),
             legacy: !matches!(self.greeting, Greeting::V2 { .. }),
             pack: protocol::PackOptions { uri_origin, ..Default::default() },
             advertised: Default::default(),
@@ -400,8 +407,9 @@ fn check_name(name: &[u8]) -> io::Result<()> {
 }
 
 pub struct Session<H: HashKind> {
+    certificate: Option<Vec<u8>>,
     upload: Channel,
-    caps: Capabilities,
+    caps: Box<Capabilities>,
     legacy: bool,
     pack: protocol::PackOptions,
     pub shallow: Vec<Id<H>>,

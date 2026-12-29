@@ -23,11 +23,14 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod certificate;
 mod children;
+use certificate::Signing;
 use children::{Recursion, parse as push_recursion};
 
 #[derive(Clone, Default)]
 struct Options<'a> {
+    signed: Signing,
     set_upstream: bool,
     recursion: Recursion,
     preview: bool,
@@ -69,9 +72,11 @@ pub(crate) fn send_pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
 fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
     let mut recurse = if plumbing { Recursion::No } else { children::configured(&ctx.repo)? };
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
-    opts.transport = ctx.colour("transport")?;
-    opts.errors = ctx.colour("push")?;
-    let mut signed = !plumbing && ctx.repo.config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or(false);
+    opts.transport = send::colour(ctx, "transport")?;
+    opts.errors = send::colour(ctx, "push")?;
+    if !plumbing && let Some(value) = ctx.repo.config.raw("push.gpgsign") {
+        opts.signed = signing(value)?;
+    }
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -95,9 +100,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
-            b"--signed" => signed = true,
-            b"--no-signed" => signed = false,
-            _ if let Some(value) = arg.strip_prefix(b"--signed=") => signed = signing(Some(value))?,
+            b"--signed" => opts.signed = Signing::Required,
+            b"--no-signed" => opts.signed = Signing::Off,
+            _ if let Some(value) = arg.strip_prefix(b"--signed=") => opts.signed = signing(Some(value))?,
             b"--no-ipv4" | b"--no-ipv6" if !plumbing => {
                 eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&arg[2..]));
                 return Ok(ExitStatus::Code(129));
@@ -148,8 +153,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             _ => return Err(Error::unsupported("push option")),
         }
     }
-    if signed {
-        return Err(Error::unsupported("signed push certificates"));
+    if opts.signed != Signing::Off && recurse != Recursion::No {
+        return Err(Error::unsupported("recursive signed push"));
     }
     opts.recursion = recurse;
     let mut rest = positional.into_iter();
@@ -210,19 +215,19 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     Ok(status)
 }
 
-fn signing(value: Option<&[u8]>) -> Result<bool> {
+fn signing(value: Option<&[u8]>) -> Result<Signing> {
     if value.is_some_and(|v| v.eq_ignore_ascii_case(b"if-asked")) {
-        return Ok(true);
+        return Ok(Signing::IfAsked);
     }
-    fori_repo::config_boolean(value)
+    Ok(if fori_repo::config_boolean(value)? { Signing::Required } else { Signing::Off })
 }
 
 #[test]
 fn signing_policy_never_downgrades_a_certificate_request() -> Result<()> {
-    assert!(signing(None)?);
-    assert!(signing(Some(b"1"))?);
-    assert!(signing(Some(b"if-asked"))?);
-    assert!(!signing(Some(b"false"))?);
+    assert_eq!(signing(None)?, Signing::Required);
+    assert_eq!(signing(Some(b"1"))?, Signing::Required);
+    assert_eq!(signing(Some(b"if-asked"))?, Signing::IfAsked);
+    assert_eq!(signing(Some(b"false"))?, Signing::Off);
     assert!(signing(Some(b"sometimes")).is_err());
     Ok(())
 }
@@ -258,17 +263,22 @@ fn push_targets<'a, H: HashKind>(
             names.contains(prefix) && !names.contains(name)
         }
         && !ctx.cwd.join(OsStr::from_bytes(name)).exists()
-        && ctx.repo.config.boolean("advice.pushrepolookslikeref", true)?
-        && std::env::var_os("GIT_ADVICE")
-            .map(|s| fori_repo::config_boolean(Some(s.as_bytes())))
-            .transpose()?
-            .unwrap_or(true)
+        && send::advice(ctx, "advice.pushrepolookslikeref")?
     {
-        return Err(Error::invalid(format!(
-            "'{}' is not a valid push target\nhint: Did you mean to use: git push {} {}?",
-            String::from_utf8_lossy(name),
+        let mut text = format!(
+            "hint: Did you mean to use: git push {} {}?",
             String::from_utf8_lossy(prefix),
             String::from_utf8_lossy(branch)
+        );
+        if ctx.repo.config.raw("advice.pushrepolookslikeref").is_none() {
+            text.push_str(
+                "\nhint: Disable this message with \"git config set --global advice.pushRepoLooksLikeRef false\"",
+            );
+        }
+        return Err(Error::invalid(format!(
+            "'{}' is not a valid push target\n{}",
+            String::from_utf8_lossy(name),
+            send::hints(&send::colour(ctx, "advice")?, &text)
         )));
     }
     if targets.len() <= 1 {
@@ -457,8 +467,8 @@ fn push_url<H: HashKind>(
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
     let partial = crate::fsck::has_promisor(ctx)?;
-    if opts.depth != 0 && config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or(false) {
-        return Err(Error::unsupported("signed push certificates"));
+    if opts.depth != 0 && config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or_default() != Signing::Off {
+        return Err(Error::unsupported("recursive signed push"));
     }
     if partial && opts.preview && opts.depth == 0 {
         return Err(Error::unsupported("partial push in a group"));
@@ -532,7 +542,7 @@ fn push_url<H: HashKind>(
     let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
-    let advice = ctx.colour("advice")?;
+    let advice = send::colour(ctx, "advice")?;
     if opts.verbosity > 0 && !opts.preview {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
@@ -546,7 +556,8 @@ fn push_url<H: HashKind>(
                 tag = [b"refs/tags/".as_slice(), name].concat();
                 tag.as_slice()
             } else {
-                spec.strip_prefix(b"+").unwrap_or(spec).split(|&b| b == b':').next().unwrap_or_default()
+                let raw = spec.strip_prefix(b"+").unwrap_or(spec);
+                raw.iter().rposition(|&b| b == b':').map_or(raw, |at| &raw[..at])
             };
             if !src.is_empty() && !src.contains(&b'*') {
                 plan.source(ctx, &*refs, src)?;
@@ -556,7 +567,7 @@ fn push_url<H: HashKind>(
             for message in &plan.errors {
                 eprintln!("error: {message}");
             }
-            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
+            failed_push(&opts, &transfer::anonymize(url));
             return Ok(ExitStatus::Failure);
         }
     }
@@ -644,7 +655,7 @@ fn push_url<H: HashKind>(
         None
     };
     let tracking = if fetch.is_empty() { &alias_specs } else { &fetch };
-    let observed = if opts.dry || opts.plumbing || tracking.is_empty() {
+    let observed = if tracking.is_empty() || (opts.dry || opts.plumbing) && !leases.uses_tracking() {
         HashMap::new()
     } else {
         transfer::updates::tracking(&*refs, &[], tracking)?
@@ -660,6 +671,28 @@ fn push_url<H: HashKind>(
     let mut bases = Vec::new();
     use transfer::source::Download;
     let (listing, mut session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
+    let nonce = if opts.signed != Signing::Off {
+        let Download::Wire(wire) = &session else {
+            return Err(Error::unsupported("signed push via transport helper"));
+        };
+        match wire.push_nonce() {
+            Some(nonce) => Some(certificate::nonce(nonce)?.to_vec()),
+            None if opts.signed == Signing::Required => {
+                session.finish().map_err(transfer::transport_error)?;
+                return Err(Error::invalid("the receiving end does not support --signed push"));
+            }
+            None => {
+                if !opts.preview {
+                    eprintln!(
+                        "warning: not sending a push certificate since the receiving end does not support --signed push"
+                    );
+                }
+                None
+            }
+        }
+    } else {
+        None
+    };
     if matches!(&session, Download::Helper(_)) && !shallow.is_empty() {
         return Err(Error::unsupported("shallow helper push"));
     }
@@ -719,7 +752,7 @@ fn push_url<H: HashKind>(
             eprintln!("error: {message}");
         }
         if !opts.plumbing {
-            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
+            failed_push(&opts, &transfer::anonymize(url));
         }
         return Ok(ExitStatus::Failure);
     }
@@ -757,32 +790,27 @@ fn push_url<H: HashKind>(
         let local = tracking_name(&fetch, name, &mut scratch)?;
         let old = advertised.get(name).copied().unwrap_or_else(Id::null);
         let change = Update { old, new: candidate.id, name };
-        let (expected, tracked) = leases.expected(&*refs, name, local)?;
-        let decision = if includes
-            && tracked
-            && expected == Some(old)
-            && !opts.force
-            && !candidate.force
+        let (expected, tracked) = leases.expected(&observed, name, local);
+        let force = opts.force || candidate.force;
+        let check = tracked.filter(|_| !force && expected == Some(old) && change.new != old);
+        let decision = if let Some(local) = check
+            && refs.resolve(local)?.id.unwrap_or_else(Id::null) != old
+        {
+            Decision::Reject(b"stale info")
+        } else if includes
+            && !old.is_null()
             && !change.new.is_null()
-            && change.new != old
-            && let Some(local) = local
+            && let Some(local) = check
             && !send::includes(&*refs, &store, &mut history, name, local, old)?
         {
             Decision::Reject(b"remote ref updated since checkout")
         } else {
-            send::decide(
-                &mut history,
-                &store,
-                &change,
-                bases.binary_search(&old).is_ok(),
-                opts.force || candidate.force,
-                expected,
-            )?
+            send::decide(&mut history, &store, &change, bases.binary_search(&old).is_ok(), force, expected)?
         };
         if decision.send()
             && let Download::Helper(batch) = &mut session
         {
-            batch.prepare(&change, opts.force || candidate.force, expected)?;
+            batch.prepare(&change, force, expected)?;
         }
         rows.push(Row { source: plan.name(&candidate.source)?, change, decision, refusal: None });
     }
@@ -866,7 +894,7 @@ fn push_url<H: HashKind>(
         }
         if ctx.hook(Hook::PrePush(OsStr::from_bytes(remote.name), OsStr::from_bytes(url), &input))? == Outcome::Veto {
             session.finish().map_err(transfer::transport_error)?;
-            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
+            failed_push(&opts, &transfer::anonymize(url));
             return Ok(ExitStatus::Failure);
         }
     }
@@ -978,6 +1006,9 @@ fn push_url<H: HashKind>(
             Download::Helper(batch) => batch.push(&changes, opts.atomic)?,
             Download::Bundle(_) => return Err(Error::unsupported("push to bundle")),
             Download::Wire(session) => session
+                .with_certificate(
+                    nonce.as_deref().map(|n| certificate::sign(ctx, url, n, push_options, &changes)).transpose()?,
+                )
                 .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
                     let progress =
                         opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
@@ -1108,7 +1139,10 @@ fn push_url<H: HashKind>(
     if opts.plumbing {
         return Ok(result);
     }
-    let rejected = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward"));
+    let rejected = rows
+        .iter()
+        .filter(|r| r.decision == Decision::Reject(b"non-fast-forward"))
+        .max_by_key(|r| r.change.name == head);
     let has = |reason| rows.iter().any(|r| r.decision == Decision::Reject(reason));
     let key = match rejected {
         Some(row) if row.change.name == head => "advice.pushnonffcurrent",
@@ -1119,18 +1153,12 @@ fn push_url<H: HashKind>(
         None if has(b"remote ref updated since checkout") => "advice.pushrefneedsupdate",
         None => return Ok(result),
     };
-    if config.boolean(key, true)?
+    if send::advice(ctx, key)?
         && config.boolean("advice.pushupdaterejected", true)?
         && config.boolean("advice.pushnonfastforward", true)?
     {
         // Git builtin/push.c: rejected non-fast-forward advice.
-        let hint = |message: &str| {
-            let colour = String::from_utf8_lossy(advice.slot("hint", b"\x1b[33m"));
-            let reset = String::from_utf8_lossy(advice.reset());
-            for line in message.lines() {
-                eprintln!("{colour}{line}{reset}");
-            }
-        };
+        let hint = |message: &str| eprintln!("{}", send::hints(&advice, message));
         if key == "advice.pushalreadyexists" {
             hint("hint: Updates were rejected because the tag already exists in the remote.");
             return Ok(result);
@@ -1264,6 +1292,12 @@ fn pretty(name: &[u8]) -> &[u8] {
         .unwrap_or(name)
 }
 
+fn failed_push(opts: &Options<'_>, url: &[u8]) {
+    let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
+    let reset = String::from_utf8_lossy(opts.errors.reset());
+    eprint!("{colour}error: failed to push some refs to '{}'\n{reset}", String::from_utf8_lossy(url));
+}
+
 fn report<H: HashKind>(
     minimum: usize,
     store: &ObjectStore<H>,
@@ -1321,10 +1355,11 @@ fn report<H: HashKind>(
                 data.extend_from_slice(row.change.name);
                 data.push(b'\t');
             } else {
+                data.push(b' ');
                 if failed(row) {
                     data.extend_from_slice(opts.transport.slot("rejected", b"\x1b[31m"));
                 }
-                data.extend_from_slice(&[b' ', flag, b' ']);
+                data.extend_from_slice(&[flag, b' ']);
             }
             let start = data.len();
             let mut detail = None;
@@ -1362,7 +1397,11 @@ fn report<H: HashKind>(
                 }
             }
             if !opts.porcelain {
-                data.extend(std::iter::repeat_n(b' ', width.saturating_sub(data.len() - start) + 1));
+                data.extend(std::iter::repeat_n(b' ', width.saturating_sub(data.len() - start)));
+                if failed(row) {
+                    data.extend_from_slice(opts.transport.reset());
+                }
+                data.push(b' ');
                 if !row.source.is_empty() {
                     data.extend_from_slice(pretty(row.source));
                     data.extend_from_slice(b" -> ");
@@ -1373,9 +1412,6 @@ fn report<H: HashKind>(
                 data.extend_from_slice(b" (");
                 data.extend_from_slice(detail);
                 data.push(b')');
-            }
-            if !opts.porcelain && failed(row) {
-                data.extend_from_slice(opts.transport.reset());
             }
             data.push(b'\n');
         }
@@ -1389,9 +1425,7 @@ fn report<H: HashKind>(
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
     }
     if failure && !opts.plumbing {
-        let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
-        let reset = String::from_utf8_lossy(opts.errors.reset());
-        eprintln!("{colour}error: failed to push some refs to '{}'{reset}", String::from_utf8_lossy(url));
+        failed_push(opts, url);
     }
     Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })
 }

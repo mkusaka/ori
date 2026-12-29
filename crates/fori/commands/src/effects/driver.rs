@@ -9,7 +9,6 @@ use std::{
     io::{Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
-    process::Command,
 };
 
 #[derive(Debug)]
@@ -86,10 +85,12 @@ pub(crate) fn run(root: &Path, script: &[u8], request: DriverInput<'_>) -> Resul
             _ => expanded.extend_from_slice(&[ch, key]),
         }
     }
-    let mut cmd = Command::new("/bin/sh");
-    cmd.current_dir(root).arg("-c").arg(OsStr::from_bytes(&expanded));
+    let program = OsStr::from_bytes(&expanded);
+    let mut cmd = child::shell(program, false);
+    cmd.current_dir(root);
     child::prepare_path(&mut cmd);
     let status = child::status(&mut cmd, "merge-driver").map_err(|e| Error::io("run merge driver", root, e))?;
+    child::report_signal(program, status);
     if !matches!(status.code(), Some(0..=128)) {
         return Err(Error::io("run merge driver", root, std::io::Error::other(DriverFailure(status))));
     }

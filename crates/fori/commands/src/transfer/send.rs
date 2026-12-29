@@ -229,9 +229,14 @@ impl<H: HashKind> Plan<H> {
                 Ok(())
             });
         }
-        let mut parts = value.splitn(2, |&c| c == b':');
-        let (src, dst) =
-            if delete { (&b""[..], Some(value)) } else { (parts.next().unwrap_or_default(), parts.next()) };
+        // The source revision may itself contain a colon (HEAD:path).
+        let (src, dst) = if delete {
+            (&b""[..], Some(value))
+        } else if let Some(at) = value.iter().rposition(|&c| c == b':') {
+            (&value[..at], Some(&value[at + 1..]))
+        } else {
+            (value, None)
+        };
         let (id, full) = if src.is_empty() {
             (Id::null(), None)
         } else {
@@ -277,8 +282,36 @@ impl<H: HashKind> Plan<H> {
     }
 }
 
-// Git remote.c:show_push_unqualified_ref_name_error. Keep this in the
-// ordinary rejection list so a bad destination cancels the entire send.
+pub(crate) fn advice(ctx: &Context<'_>, key: &str) -> Result<bool> {
+    Ok(ctx.repo.config.boolean(key, true)?
+        && std::env::var_os("GIT_ADVICE")
+            .map(|s| fori_repo::config_boolean(Some(s.as_encoded_bytes())))
+            .transpose()?
+            .unwrap_or(true))
+}
+
+pub(crate) fn colour(ctx: &Context<'_>, group: &str) -> Result<crate::colour::Palette> {
+    use std::io::IsTerminal;
+    // Push uses stderr and the individual colour groups, not color.ui.
+    let palette = ctx.colour(group)?;
+    let auto = std::io::stderr().is_terminal() && std::env::var_os("TERM").is_some_and(|term| term != "dumb");
+    let enabled = match ctx.repo.config.raw(&format!("color.{group}")) {
+        None => auto,
+        Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
+        Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,
+        Some(Some(v)) if v.eq_ignore_ascii_case(b"auto") => auto,
+        Some(value) => auto && fori_repo::config_boolean(value)?,
+    };
+    Ok(palette.force(enabled))
+}
+
+pub(crate) fn hints(palette: &crate::colour::Palette, message: &str) -> String {
+    let colour = String::from_utf8_lossy(palette.slot("hint", b"\x1b[33m"));
+    let reset = String::from_utf8_lossy(palette.reset());
+    message.lines().map(|line| format!("{colour}{line}{reset}")).collect::<Vec<_>>().join("\n")
+}
+
+// Keep this in the ordinary rejection list so a bad destination cancels the entire send.
 fn unqualified<H: HashKind>(ctx: &Context<'_>, id: Id<H>, src: &[u8], dst: &[u8]) -> Result<String> {
     let src = String::from_utf8_lossy(src);
     let dst = String::from_utf8_lossy(dst);
@@ -289,17 +322,21 @@ fn unqualified<H: HashKind>(ctx: &Context<'_>, id: Id<H>, src: &[u8], dst: &[u8]
          - Checking if the <src> being pushed ('{src}')\n  is a ref in \"refs/{{heads,tags}}/\". If so we add a corresponding\n  refs/{{heads,tags}}/ prefix on the remote side.\n\n\
          Neither worked, so we gave up. You must fully qualify the ref."
     );
-    if ctx.repo.config.boolean("advice.pushunqualifiedrefname", true)? {
+    if advice(ctx, "advice.pushunqualifiedrefname")? {
         let (kind, action, prefix) = match ctx.objects::<H>()?.reader().header(&id)?.0 {
             ObjectKind::Commit => ("commit", "create a new branch", "heads"),
             ObjectKind::Tag => ("tag", "create a new tag", "tags"),
             ObjectKind::Tree => ("tree", "tag a new tree", "tags"),
             ObjectKind::Blob => ("blob", "tag a new blob", "tags"),
         };
-        text.push_str(&format!(
-            "\nhint: The <src> part of the refspec is a {kind} object.\n\
+        text.push('\n');
+        text.push_str(&hints(
+            &colour(ctx, "advice")?,
+            &format!(
+                "hint: The <src> part of the refspec is a {kind} object.\n\
              hint: Did you mean to {action} by pushing to\n\
              hint: '{src}:refs/{prefix}/{dst}'?"
+            ),
         ));
     }
     Ok(text)
@@ -351,12 +388,16 @@ impl<'a, H: HashKind> Leases<'a, H> {
         Ok(Self { all, named })
     }
 
-    pub(crate) fn expected(
+    pub(crate) fn uses_tracking(&self) -> bool {
+        self.all || self.named.iter().any(|(_, lease)| matches!(lease, Lease::Tracking))
+    }
+
+    pub(crate) fn expected<'r>(
         &self,
-        refs: &dyn RefStore<H>,
+        observed: &HashMap<Vec<u8>, Id<H>>,
         name: &[u8],
-        tracking: Option<RefName<'_>>,
-    ) -> Result<(Option<Id<H>>, bool)> {
+        tracking: Option<RefName<'r>>,
+    ) -> (Option<Id<H>>, Option<RefName<'r>>) {
         let selected = self.named.iter().find(|(key, _)| {
             *key == name
                 || [b"refs/".as_slice(), b"refs/heads/", b"refs/tags/", b"refs/remotes/"]
@@ -364,14 +405,33 @@ impl<'a, H: HashKind> Leases<'a, H> {
                     .any(|prefix| name.strip_prefix(*prefix) == Some(*key))
         });
         match selected {
-            Some((_, Lease::Exact(id))) => Ok((Some(*id), false)),
-            None if !self.all => Ok((None, false)),
+            Some((_, Lease::Exact(id))) => (Some(*id), None),
+            None if !self.all => (None, None),
             _ => {
-                let current = tracking.map(|local| refs.resolve(local)).transpose()?.and_then(|r| r.id);
-                Ok((Some(current.unwrap_or_else(Id::null)), current.is_some()))
+                // A fetch during discovery must not grant permission to overwrite its new tip.
+                let initial = tracking.and_then(|local| observed.get(local.as_bytes()).copied());
+                (Some(initial.unwrap_or_else(Id::null)), tracking)
             }
         }
     }
+}
+
+#[test]
+fn tracking_lease_pins_tip_or_absence_but_not_explicit_expectations() -> Result<()> {
+    let tip = Id::<fori_core::Sha1>::parse(b"1111111111111111111111111111111111111111")?;
+    let local = RefName::qualified(b"refs/remotes/origin/main")?;
+    let name = b"refs/heads/main";
+    let snapshot = HashMap::from([(local.as_bytes().to_vec(), tip)]);
+    for leases in [Leases { all: true, named: vec![] }, Leases { all: false, named: vec![(b"main", Lease::Tracking)] }]
+    {
+        assert!(leases.uses_tracking());
+        assert_eq!(leases.expected(&snapshot, name, Some(local)), (Some(tip), Some(local)));
+        assert_eq!(leases.expected(&HashMap::new(), name, Some(local)), (Some(Id::null()), Some(local)));
+    }
+    let exact = Leases { all: false, named: vec![(b"main".as_slice(), Lease::Exact(Id::null()))] };
+    assert!(!exact.uses_tracking());
+    assert_eq!(exact.expected(&snapshot, name, Some(local)), (Some(Id::null()), None));
+    Ok(())
 }
 
 /// remote.c:is_reachable_in_reflog. Check a tracking lease against local

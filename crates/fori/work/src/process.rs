@@ -5,7 +5,7 @@ use std::{
     io::{self, BufReader, BufWriter, Read, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
-    process::{Child, ChildStdout, Command, Stdio},
+    process::{Child, ChildStdout, Stdio},
 };
 
 const PAYLOAD: usize = 65516;
@@ -93,6 +93,8 @@ enum Status {
     Unknown,
 }
 struct Process {
+    program: std::ffi::OsString,
+    cleanup: bool,
     child: Child,
     trace: Option<fori_core::trace::Child>,
     input: Option<fori_core::child::ChildInput>,
@@ -105,6 +107,9 @@ impl Drop for Process {
     fn drop(&mut self) {
         self.input.take();
         let status = fori_core::child::wait(&mut self.child);
+        if let Ok(status) = status {
+            fori_core::child::report_termination(&self.program, status, self.cleanup);
+        }
         if let Some(trace) = self.trace.take() {
             trace.finish(Some(self.child.id()), status.map_or(-1, fori_core::child::exit_code));
         }
@@ -112,10 +117,11 @@ impl Drop for Process {
 }
 impl Process {
     fn start(root: &Path, repo: &fori_repo::Repository, cmd: &[u8]) -> io::Result<Self> {
-        let mut command = Command::new("/bin/sh");
+        let program = OsStr::from_bytes(cmd);
+        let mut command = fori_core::child::shell(program, false);
         repo.child_env(&mut command);
         let (reader, writer) = fori_core::child::socket_input()?;
-        command.arg("-c").arg(OsStr::from_bytes(cmd)).current_dir(root).stdin(reader).stdout(Stdio::piped());
+        command.current_dir(root).stdin(reader).stdout(Stdio::piped());
         let trace = fori_core::trace::Child::start(&mut command, "subprocess");
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -126,6 +132,8 @@ impl Process {
         };
         let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
         let mut p = Self {
+            program: program.to_owned(),
+            cleanup: false,
             child,
             trace: Some(trace),
             input: Some(writer),
@@ -135,10 +143,16 @@ impl Process {
             delay: false,
         };
         if let Err(e) = p.handshake() {
-            let _ = p.child.kill();
+            p.terminate();
             return Err(e);
         }
         Ok(p)
+    }
+    fn terminate(&mut self) {
+        if matches!(fori_core::child::try_wait(&mut self.child), Ok(Some(_))) {
+            return;
+        }
+        self.cleanup = self.child.kill().is_ok();
     }
     fn input(&mut self) -> io::Result<BufWriter<&mut fori_core::child::ChildInput>> {
         Ok(BufWriter::new(self.input.as_mut().ok_or_else(protocol)?))
@@ -288,7 +302,7 @@ impl Filters {
     pub(crate) fn available(&mut self, cmd: &[u8], limit: usize) -> Result<Vec<Vec<u8>>> {
         let process = self.running.get_mut(cmd).ok_or_else(|| Error::invalid("missing delayed filter"))?;
         process.available(limit).map_err(|e| {
-            let _ = process.child.kill();
+            process.terminate();
             Error::io("list available blobs", "filter", e)
         })
     }
@@ -339,7 +353,7 @@ impl Filters {
                 // Unlike status=error or status=abort, a broken conversation
                 // forces a restart. Even optional filters report that failure.
                 let _ = writeln!(io::stderr(), "error: external filter '{}' failed", String::from_utf8_lossy(cmd));
-                let _ = p.child.kill();
+                p.terminate();
                 self.running.remove(cmd);
                 failure(e)
             }

@@ -152,6 +152,8 @@ impl Policy {
             cmd.current_dir(cwd);
             let result = child::capture(cmd, &request)?;
             io::stderr().write_all(&result.stderr).map_err(output_error)?;
+            // Helper shell snippets and arguments can contain credentials.
+            child::report_signal(OsStr::new("credential helper"), result.status);
             if !fill {
                 continue;
             }
@@ -481,6 +483,7 @@ impl Credential {
         cmd.current_dir(cwd).arg(OsStr::from_bytes(&prompt));
         let result = child::capture(cmd, b"")?;
         io::stderr().write_all(&result.stderr).map_err(output_error)?;
+        child::report_signal(program, result.status);
         if !result.status.success() {
             return Err(Error::invalid("unable to get password from user"));
         }

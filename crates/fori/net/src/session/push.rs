@@ -182,6 +182,15 @@ impl<H: HashKind> Session<H> {
         self.push_options(diagnostics, changes, atomic, &[], write_pack)
     }
 
+    pub fn push_nonce(&self) -> Option<&[u8]> {
+        self.caps.push_nonce.as_deref()
+    }
+
+    pub fn with_certificate(mut self, certificate: Option<Vec<u8>>) -> Self {
+        self.certificate = certificate;
+        self
+    }
+
     pub fn supports_push_options(&self) -> bool {
         self.caps.push_options
     }
@@ -220,6 +229,9 @@ impl<H: HashKind> Session<H> {
             ));
         }
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
+        if self.certificate.is_some() && (self.push_nonce().is_none() || self.caps.export.is_some()) {
+            return Err(invalid("the receiving end does not support --signed push"));
+        }
         if let Some(export) = self.caps.export {
             let [change] = changes else { return Err(unsupported("multi-ref helper export")) };
             if !shallow.is_empty() || !change.old.is_null() || !change.name.starts_with(b"refs/heads/") {
@@ -259,6 +271,10 @@ impl<H: HashKind> Session<H> {
             buf.push(b' ');
             buf.extend_from_slice(change.name);
             if i == 0 {
+                if self.certificate.is_some() {
+                    buf.clear();
+                    buf.extend_from_slice(b"push-cert");
+                }
                 buf.extend_from_slice(if self.caps.report_v2 { b"\0 report-status-v2" } else { b"\0 report-status" });
                 if self.caps.sideband {
                     buf.extend_from_slice(b" side-band-64k");
@@ -283,7 +299,18 @@ impl<H: HashKind> Session<H> {
                     buf.extend_from_slice(H::FORMAT.name().as_bytes());
                 }
             }
-            Packet::Data(&buf).encode(&mut commands)?;
+            if i == 0 || self.certificate.is_none() {
+                Packet::Data(&buf).encode(&mut commands)?;
+            }
+        }
+        if let Some(cert) = &self.certificate {
+            for line in cert.split_inclusive(|&b| b == b'\n') {
+                if line == b"push-cert-end\n" || line.contains(&0) {
+                    return Err(invalid("invalid push certificate line"));
+                }
+                Packet::Data(line).encode(&mut commands)?;
+            }
+            Packet::Data(b"push-cert-end\n").encode(&mut commands)?;
         }
         Packet::Flush.encode(&mut commands)?;
         if !options.is_empty() {

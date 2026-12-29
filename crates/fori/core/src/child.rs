@@ -18,6 +18,37 @@ pub fn prepare_path(command: &mut Command) {
     }
 }
 
+/// Like Git's prepare_shell_cmd, avoid a shell that could convert a signal
+/// into an ordinary exit. Extra arguments are always passed as data.
+pub fn shell(program: &std::ffi::OsStr, arguments: bool) -> Command {
+    if !program.as_encoded_bytes().iter().any(|b| b"|&;<>()$`\\\"' \t\n*?[#~=%".contains(b)) {
+        return Command::new(program);
+    }
+    let mut script = program.to_owned();
+    if arguments {
+        script.push(" \"$@\"");
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg(script).arg(program);
+    cmd
+}
+
+/// Match run-command.c: a normal exit of 128 + N is not a signal.
+pub fn report_signal(program: &std::ffi::OsStr, status: ExitStatus) {
+    report_termination(program, status, false);
+}
+
+/// A cleanup kill may race a child already dying from a different signal.
+pub fn report_termination(program: &std::ffi::OsStr, status: ExitStatus, cleanup: bool) {
+    use signal_hook::consts::signal::{SIGINT, SIGKILL, SIGPIPE, SIGQUIT};
+    if let Some(signal) = status.signal()
+        && !matches!(signal, SIGINT | SIGQUIT | SIGPIPE)
+        && !(cleanup && signal == SIGKILL)
+    {
+        eprintln!("error: {} died of signal {signal}", program.to_string_lossy());
+    }
+}
+
 pub fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128i32.saturating_add(status.signal().unwrap_or_default()))
 }
@@ -28,25 +59,25 @@ pub fn capture(command: Command, input: &[u8]) -> Result<Output> {
 
 /// Hook stdout also goes to the parent's stderr. An absent input means /dev/null.
 pub fn hook(command: Command, input: Option<&[u8]>) -> Result<i32> {
-    run_hook(command, input, "hook".into())
+    let program = command.get_program().to_owned();
+    let status = run_hook(command, input, "hook".into())?;
+    report_signal(&program, status);
+    Ok(exit_code(status))
 }
 
 /// The pre-push hook receives ref updates on stdin but keeps stdout
 /// separate from diagnostics, unlike hooks invoked by `hook run`.
-pub fn pre_push(command: Command, input: &[u8], class: ChildClass<'_>) -> Result<i32> {
-    let output = run(command, input, Stdio::inherit(), Stdio::inherit(), class)?;
-    Ok(exit_code(output.status))
+pub fn pre_push(command: Command, input: &[u8], class: ChildClass<'_>) -> Result<ExitStatus> {
+    Ok(run(command, input, Stdio::inherit(), Stdio::inherit(), class)?.status)
 }
 
-pub fn run_hook(mut command: Command, input: Option<&[u8]>, class: ChildClass<'_>) -> Result<i32> {
+pub fn run_hook(mut command: Command, input: Option<&[u8]>, class: ChildClass<'_>) -> Result<ExitStatus> {
     let stderr = rustix::io::dup(io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
     let Some(input) = input else {
         command.stdin(Stdio::null()).stdout(Stdio::from(stderr)).stderr(Stdio::inherit());
-        let status = status(&mut command, class).map_err(|e| Error::io("run", command.get_program(), e))?;
-        return Ok(exit_code(status));
+        return status(&mut command, class).map_err(|e| Error::io("run", command.get_program(), e));
     };
-    let output = run(command, input, stderr.into(), Stdio::inherit(), class)?;
-    Ok(exit_code(output.status))
+    Ok(run(command, input, stderr.into(), Stdio::inherit(), class)?.status)
 }
 
 /// All child completions, including errors, cross this boundary before a
@@ -158,6 +189,17 @@ mod tests {
         assert_eq!(out.stdout.len(), 2 << 20);
         assert_eq!(out.stderr.len(), 1 << 20);
         assert_eq!(exit_code(out.status), 12);
+        Ok(())
+    }
+    #[test]
+    fn hook_signal_is_not_an_explicit_exit() -> Result<()> {
+        for (script, signal) in [("kill -TERM $$", Some(15)), ("exit 143", None)] {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            let status = pre_push(command, b"", "hook".into())?;
+            assert_eq!(status.signal(), signal);
+            assert_eq!(exit_code(status), 143);
+        }
         Ok(())
     }
     #[test]

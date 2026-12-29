@@ -51,16 +51,19 @@ impl<'a> Service<'a> {
 }
 
 // A failed negotiation must not leave the helper running or unreaped.
-struct Running(Child, Option<fori_core::trace::Child>);
+struct Running(Child, Option<fori_core::trace::Child>, Option<OsString>);
 impl Drop for Running {
     fn drop(&mut self) {
-        let status = match fori_core::child::try_wait(&mut self.0) {
-            Ok(Some(status)) => Some(status),
+        let (status, cleanup) = match fori_core::child::try_wait(&mut self.0) {
+            Ok(Some(status)) => (Some(status), false),
             _ => {
-                let _ = self.0.kill();
-                fori_core::child::wait(&mut self.0).ok()
+                let cleanup = self.0.kill().is_ok();
+                (fori_core::child::wait(&mut self.0).ok(), cleanup)
             }
         };
+        if let (Some(helper), Some(status)) = (&self.2, status) {
+            fori_core::child::report_termination(helper, status, cleanup);
+        }
         if let (Some(trace), Some(status)) = (self.1.take(), status) {
             trace.finish(Some(self.0.id()), fori_core::child::exit_code(status));
         }
@@ -89,7 +92,11 @@ impl Upload {
         let (stdin, input) = fori_core::child::socket_input()?;
         let trace = fori_core::trace::Child::start(&mut command, "transport");
         let mut child = match command.stdin(stdin).stdout(Stdio::piped()).spawn() {
-            Ok(child) => Running(child, Some(trace)),
+            Ok(child) => {
+                let program = command.get_program();
+                let helper = program.as_bytes().starts_with(b"git-remote-").then(|| program.to_owned());
+                Running(child, Some(trace), helper)
+            }
             Err(err) => {
                 trace.finish(None, -1);
                 return Err(err);
