@@ -24,6 +24,83 @@ def listing(r):
     yield step('-c', 'protocol.file.allow=never', 'ls-remote', '.')
 
 
+def listing_prefixes(r):
+    seed(r)
+    r.setup('branch', 'topic/main')
+    r.setup('tag', '-am', 'tag', 'main')
+    r.setup('update-ref', 'refs/other/main', 'HEAD')
+    for args, expected in [(('--tags',), [b'tags']), (('--branches',), [b'heads']),
+                           (('--heads', '--tags'), [b'tags', b'heads']), (('--refs',), []),
+                           (('-bt', '--no-heads'), [b'tags']), (('--branches', '--no-branches'), [])]:
+        packets = yield from fetch_packets(r, '-c', 'protocol.version=2', 'ls-remote', *args, '.', 'main*')
+        sent = [line.split(b'ls-remote> ref-prefix ')[1] for line in packets.splitlines()
+                if b'ls-remote> ref-prefix ' in line]
+        assert sent == [b'refs/'+name+b'/' for name in expected], sent
+    packets = yield from fetch_packets(r, '-c', 'protocol.version=0', 'ls-remote', '-bt', '.', 'main')
+    assert b'ref-prefix ' not in packets
+
+
+def listing_reset(r):
+    seed(r)
+    r.setup('tag', '-am', 'version', 'v1')
+    r.setup('tag', 'v10')
+    r.setup('remote', 'add', 'source', '.')
+    yield step('ls-remote', '--sort=unknown', '--get-url', 'source')
+    yield step('ls-remote', '--sort=-refname', '--sort=unknown', '--no-sort', 'source')
+    yield step('ls-remote', '--tags', '--no-tags', '--refs', '--no-refs', '--symref', '--no-symref',
+               '--show-object-format', '--no-show-object-format', '--get-url', '--no-get-url', '-q', '--no-quiet')
+    yield step('ls-remote', '--exit-code', '--no-exit-code', 'source', 'missing')
+    packets = yield from fetch_packets(r, 'ls-remote', '--exec=does-not-exist', '--no-upload-pack',
+                                       '-o', 'earlier', '--no-server-option', '-o', 'last', 'source')
+    assert b'ls-remote> server-option=last' in packets and b'server-option=earlier' not in packets
+
+
+def listing_sort(r):
+    seed(r)
+    r.setup('branch', 'topic/v10')
+    r.setup('tag', 'v2')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'topic/v2')
+    r.setup('symbolic-ref', 'refs/heads/alias', 'refs/heads/topic/v2')
+    r.setup('tag', '-am', 'tag', 'v10')
+    for keys in [('objectname',), ('-refname', 'objectname'), ('-objectname', 'refname:strip=-1'),
+                 ('-refname', 'symref'), ('-symref:lstrip=2',), ('version:refname:lstrip=2',),
+                 ('-v:refname:strip=-1',), ('-refname:rstrip=1',), ('refname:rstrip=-2',),
+                 ('-refname:lstrip=100',), ('refname:strip=  2',), ('v:objectname',)]:
+        yield step('ls-remote', '--symref', *('--sort='+key for key in keys), '.')
+    r.setup('init', '-q', '--object-format='+r.algo, '../empty')
+    yield step('-C', '../empty', 'ls-remote', '--sort=-objectname', '../repo')
+    assert not list((r.base/'empty/.git/objects/pack').glob('*.pack'))
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.parent)
+    yield step('-C', '..', 'ls-remote', '--sort', '-refname', '--sort=symref', 'repo')
+    yield step('-C', '..', 'ls-remote', '--sort=refname:lstrip=2', 'repo')
+
+
+def listing_versions(r):
+    seed(r)
+    for name in ('v1', 'v1-pre', 'v1-rc2', 'v1-rc10', 'v1-r', 'v1-post', 'v2', 'v10', 'v01', 'v001'):
+        r.setup('tag', name)
+    args = ('ls-remote', '--sort=version:refname', '--tags', '.')
+    yield step('-c', 'versionsort.prereleaseSuffix=-rc', *args)
+    yield step('-c', 'versionsort.suffix', *args)
+    for value in ('-pre', '-rc', '', '-post', '-r'):
+        r.setup('config', '--add', 'versionsort.suffix', value)
+    yield step(*args)
+    yield step('-c', 'versionsort.prereleaseSuffix=-post', 'ls-remote', '--sort=-v:refname', '--tags', '.')
+    yield step('-c', 'versionsort.prereleaseSuffix=-post', *args, 'v2')
+
+
+def listing_sort_errors(r):
+    seed(r)
+    yield step('ls-remote')
+    yield step('ls-remote', '--get-url')
+    r.setup('remote', 'add', 'source', '.')
+    for key in ('unknown', '', '*', ':bad', 'v:bad:arg', 'refname:bad', 'symref:wrong', 'objectname:bad',
+                'objectname:short=0', 'objectname:short=oops', 'refname:strip=NaN',
+                'refname:lstrip=2147483648', 'symref:rstrip='):
+        yield step('ls-remote', '--show-object-format', '--sort='+key, '--sort=refname')
+
+
 def legacy_listing(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD').strip()
@@ -4542,6 +4619,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.negotiation-tagged-ancestors': negotiation_tagged_ancestors,
          'fetch.negotiation-alternate': negotiation_alternate,
          'ls-remote.legacy': legacy_listing,
+         'ls-remote.prefixes': listing_prefixes,
+         'ls-remote.reset': listing_reset,
+         'ls-remote.sort': listing_sort,
+         'ls-remote.versions': listing_versions,
+         'ls-remote.sort-errors': listing_sort_errors,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
