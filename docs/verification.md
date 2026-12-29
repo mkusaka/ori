@@ -203,6 +203,65 @@ It does not prove the cut calculation, replacement coverage, path identity beyon
 the supplied comparison, or exclusion of a concurrent writer between a check and
 unlink. Linux confirmation is pending.
 
+### F04 — worktree registration ownership and lock override
+
+`compat/verify/fori_worktree.rs` imports the production decisions from
+`crates/fori/commands/src/effects/registration/ownership.rs`. Verus checks:
+
+* `same` rejects either metadata error, even two errors. With two successful reads
+  it compares both parts of the identity returned by the supplied projection.
+  `registration::unchanged` supplies the path's symlink metadata, the open file's
+  metadata and the `(device, inode)` projection.
+* `pending` requires the registration, root, lock and gitfile checks to agree that
+  the pins are current. It can call each check only after its predecessors succeed.
+  `Pending::owned` treats an optional pin not yet acquired as satisfied. This check
+  guards checkout publication, finishing the registration and cleanup on drop.
+* `blocked` preserves the lock probe's answer or error below two force flags. At
+  two or more flags it returns `Ok(false)` without requiring a probe. The same
+  rule is used when checking a stale destination, moving or removing a worktree,
+  and rechecking the registration under the gitdir lock.
+
+The harness composes the identity and override checks for arbitrary identity pairs,
+force counts and lock results with copyable errors. Even double force cannot make a
+changed directory pass that conjunction. A second check supplies all combinations
+of pin answers. The callbacks must satisfy their contracts when reached. Eleven
+controls drop identity or pin checks, accept failed metadata, probe a pin eagerly,
+change the override threshold or swallow a lock error.
+
+These proofs cover the decisions, not the callers, filesystem or lock protocol.
+They assume accurate metadata, pin selection and force counting. Equal device and
+inode do not imply unchanged contents. A path could change after the final check.
+Linux confirmation is pending.
+
+### F05 — lock cleanup and metadata retries
+
+`compat/verify/fori_lock.rs` imports the production functions from
+`crates/fori/core/src/files/ownership.rs`. Verus checks three decisions:
+
+* `inspect` returns the first successful observation unchanged. A failure reaches
+  the retry callback only if the error classifier accepts it. The callback can
+  run at most once per invocation; its result, including a second error, is final.
+  `OwnedFile::check_identity` and `OwnedFile::unlink` classify only `EIO` for retry.
+* `same` requires both device and inode to match. It compares the signed observation
+  with the unsigned device ID without narrowing. In particular a negative device
+  number cannot match a large unsigned one.
+* For directory-relative cleanup, `may_unlink` allows the original file in the
+  selected directory. A replacement requires an explicitly editable name and a
+  parent that has not moved. The parent callback is needed only in that case.
+
+The harness combines the decisions for arbitrary observations, error numbers and
+parent answers. A failed final observation propagates even for an editable name.
+Ten controls drop or narrow identity checks, alter the editable or parent rules,
+probe the parent eagerly, or change which observations trigger another read.
+A Rust test moves a directory containing a replacement editable lock and creates
+a peer lock at the old path. Unlock must fail and leave both files intact.
+
+The proof assumes accurate identity, error and parent observations. It does not
+verify path resolution, directory pinning, the caller's choice of editable names,
+publication, or the interval between the last check and `unlinkat`. A caller may
+attempt cleanup again with a fresh identity check; the retry bound is per inspection,
+not per operation. Linux confirmation is pending.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

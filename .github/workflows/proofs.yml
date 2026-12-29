@@ -20,6 +20,8 @@ on:
       - 'crates/fori/commands/src/repack/cruft/selection.rs'
       - 'crates/fori/commands/src/prune_packed/decision.rs'
       - 'crates/fori/commands/src/repack/retirement.rs'
+      - 'crates/fori/commands/src/effects/registration/ownership.rs'
+      - 'crates/fori/core/src/files/ownership.rs'
       - 'crates/fori/refs/src/table/write/publication.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'

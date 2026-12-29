@@ -1,5 +1,7 @@
 use super::{Context, Error, ExitStatus, HashKind, Registration, Result, fs, read, registrations};
-use crate::effects::registration::{LinkedRoot, OwnedRegistration, Repair, canonical, link_data, linked_dir, pin};
+use crate::effects::registration::{
+    LinkedRoot, OwnedRegistration, Repair, canonical, link_data, linked_dir, ownership, pin,
+};
 use crate::stage::Snapshot;
 use std::{
     ffi::{OsStr, OsString},
@@ -153,7 +155,7 @@ impl<'a> Candidate<'a> {
                 return Err(Error::invalid("worktree path is already registered"));
             }
             let label = path.strip_prefix(&ctx.cwd).unwrap_or(path).display();
-            if force < 2 && read(&wt.dir.join("locked"))?.is_some() {
+            if ownership::blocked(force, || Ok::<_, Error>(read(&wt.dir.join("locked"))?.is_some()))? {
                 return Err(Error::invalid(format!(
                     "'{label}' is a missing but locked worktree;\nuse '{command} -f -f' to override, or 'unlock' and 'prune' or 'remove' to clear"
                 )));
@@ -453,7 +455,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
     if wt.main || ctx.cwd.starts_with(&wt.root) || ctx.repo.layout.common_dir.starts_with(&wt.root) {
         return Err(Error::invalid("cannot move or remove this working tree"));
     }
-    if force < 2 && exists(&wt.dir.join("locked"))? {
+    if ownership::blocked(force, || exists(&wt.dir.join("locked")))? {
         return Err(Error::invalid("working tree is locked"));
     }
     let registration = pin(&wt.dir)?;

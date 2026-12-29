@@ -71,6 +71,8 @@ DECISION = SRC + "prune_packed/decision.rs"
 CRUFT_SELECTION = "crates/fori/commands/src/repack/cruft/selection.rs"
 PRUNE_DECISION = "crates/fori/commands/src/prune_packed/decision.rs"
 RETIREMENT = "crates/fori/commands/src/repack/retirement.rs"
+OWNERSHIP = "crates/fori/commands/src/effects/registration/ownership.rs"
+LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -195,6 +197,38 @@ PROOFS = [
         ("unpublished", RETIREMENT, " && bitmap_absent()?", "", "postcondition not satisfied"),
         ("unpublished", RETIREMENT, "bitmap_absent()?", "match bitmap_absent() { Ok(v) => v, Err(_) => false }",
          "postcondition not satisfied"),
+    ]),
+    ("F04", "verus", "compat/verify/fori_worktree.rs", set(), [
+        ("same", OWNERSHIP, "dev == device && ", "", "postcondition not satisfied"),
+        ("same", OWNERSHIP, " && ino == inode", "", "postcondition not satisfied"),
+        ("same", OWNERSHIP, "_ => false,", "_ => true,", "postcondition not satisfied"),
+        ("pending", OWNERSHIP, "registration && root()", "!registration || root()", "postcondition not satisfied"),
+        ("pending", OWNERSHIP, "root() && lock() && link()", "(!root() || lock() && link())", "postcondition not satisfied"),
+        ("pending", OWNERSHIP, "lock() && link()", "(!lock() || link())", "postcondition not satisfied"),
+        ("pending", OWNERSHIP, " && link()", "", "postcondition not satisfied"),
+        ("pending", OWNERSHIP, "registration && root()", "(registration & root())",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("blocked", OWNERSHIP, "Ok(force < 2", "Ok(force < 1", "postcondition not satisfied"),
+        ("blocked", OWNERSHIP, "Ok(force < 2", "Ok(force <= 2", "postcondition not satisfied"),
+        ("blocked", OWNERSHIP, "locked()?", "match locked() { Ok(v) => v, Err(_) => false }",
+         "postcondition not satisfied"),
+    ]),
+    ("F05", "verus", "compat/verify/fori_lock.rs", set(), [
+        ("same", LOCK_OWNERSHIP, "device == i128::from(expected.0) && ", "", "postcondition not satisfied"),
+        ("same", LOCK_OWNERSHIP, " && inode == expected.1\n", "\n", "postcondition not satisfied"),
+        ("same", LOCK_OWNERSHIP, "device == i128::from(expected.0)", "device as u64 == expected.0",
+         "postcondition not satisfied"),
+        ("may_unlink", LOCK_OWNERSHIP, "original || (editable", "!original && (editable", "postcondition not satisfied"),
+        ("may_unlink", LOCK_OWNERSHIP, "editable && !moved()", "!editable || !moved()", "postcondition not satisfied"),
+        ("may_unlink", LOCK_OWNERSHIP, "editable && !moved()", "editable", "postcondition not satisfied"),
+        ("may_unlink", LOCK_OWNERSHIP, "original || (editable", "original | (editable",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("inspect", LOCK_OWNERSHIP, "if transient(&error) => retry()", "if true => retry()",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("inspect", LOCK_OWNERSHIP, "if transient(&error) => retry()", "if transient(&error) => Err(error)",
+         "postcondition not satisfied"),
+        ("inspect", LOCK_OWNERSHIP, "Ok(value) => Ok(value)", "Ok(_) => retry()",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),

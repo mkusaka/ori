@@ -1,4 +1,5 @@
 //! Registration ownership is checked again after hooks and before unlink or move.
+pub(crate) mod ownership;
 use crate::worktree::{Registration, read};
 use fori_core::{Error, FileMode, Lock, Result, TempFile};
 use std::{
@@ -25,15 +26,17 @@ pub(crate) fn pin(path: &Path) -> Result<fs::File> {
 }
 
 pub(super) fn unchanged(path: &Path, file: &fs::File) -> bool {
-    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+    ownership::same(&path.symlink_metadata(), &file.metadata(), |meta| (meta.dev(), meta.ino()))
 }
 
 impl Pending {
     fn owned(&self) -> bool {
-        unchanged(&self.dir, &self.registration)
-            && self.root.as_ref().is_none_or(|(path, file, _)| unchanged(path, file))
-            && self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file))
-            && self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file))
+        ownership::pending(
+            unchanged(&self.dir, &self.registration),
+            || self.root.as_ref().is_none_or(|(path, file, _)| unchanged(path, file)),
+            || self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file)),
+            || self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file)),
+        )
     }
 
     pub(crate) fn finish(mut self, locked: bool) -> Result<()> {
@@ -266,7 +269,7 @@ impl<'a> OwnedRegistration<'a> {
         if !unchanged(dir, &self.directory)
             || canonical(dir)? != *dir
             || !unchanged(self.pointer.path(), self.pointer.file())
-            || (self.force < 2 && link_data(&dir.join("locked"))?.is_some())
+            || ownership::blocked(self.force, || Ok::<_, Error>(link_data(&dir.join("locked"))?.is_some()))?
             || link_data(&dir.join("commondir"))?.as_deref() != Some(b"../..")
             || link_data(&dir.join("gitdir"))?.is_none_or(|back| {
                 back != link.as_os_str().as_bytes() && back != crate::rev_parse::relative(dir, &link)
@@ -529,6 +532,23 @@ impl Repair {
         Ok(())
     }
 }
+#[test]
+fn a_foreign_lock_pin_stops_both_finish_and_cleanup() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let stage = super::claim::Claimed::scratch(None)?;
+    let mut first = Pending::begin(stage.path(), OsStr::new("first"), b"same reason")?;
+    let mut second = Pending::begin(stage.path(), OsStr::new("second"), b"same reason")?;
+    let locks = [first.dir.join("locked"), second.dir.join("locked")];
+    assert!(first.owned() && second.owned());
+    // Simulate stale handles without depending on inode reuse or timestamp resolution.
+    std::mem::swap(&mut first.lock, &mut second.lock);
+    assert!(first.finish(false).is_err());
+    drop(second);
+    for lock in locks {
+        assert_eq!(fs::read(lock)?, b"same reason\n");
+    }
+    Ok(())
+}
+
 #[test]
 fn repair_rechecks_backlink_under_lock() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let stage = super::claim::Claimed::scratch(None)?;
