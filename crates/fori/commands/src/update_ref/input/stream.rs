@@ -48,7 +48,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
     }
     let store = refs::store::<H>(ctx)?;
     let logs = if options.create_log { fori_refs::LogPolicy::Always } else { refs::log_policy(ctx)? };
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     // Never ask a fallback client to replay consumed pipe input.
     let result = (|| {
         let mut input = io::stdin().lock();

@@ -16,10 +16,7 @@ pub(super) fn explain(ctx: &Context<'_>, opts: &Options, branch: Option<&[u8]>) 
     let repo = words.next();
     let rebase = opts.rebase == Some(true);
     let config = &ctx.repo.config;
-    let field = |suffix: &[u8]| {
-        let key = [b"branch.".as_slice(), branch?, suffix].concat();
-        config.entries().find_map(|(_, k, v)| (k == key).then_some(v).flatten())
-    };
+    let field = |suffix: &[u8]| config.branch_values(branch?, suffix).flatten().next();
     if words.next().is_some() {
         if rebase {
             eprintln!("There is no candidate for rebasing against among the refs that you just fetched.");

@@ -81,6 +81,30 @@ from refs/heads/copy
 
 done
 ''')
+    path = b'd/' * 200 + b'file'
+    commit = (b'commit refs/heads/deep\ncommitter A <a@example.com> 1234 +0000\n'
+              b'data 4\ndeep\n')
+    yield step('fast-import', '--quiet', data=(
+        commit + b'M 100644 inline ' + path + b'\ndata 3\nabc\nls "' + path +
+        b'"\n\n' + commit + b'D ' + path + b'\nls "' + path + b'"\n\ndone\n'))
+
+
+def import_identity(r):
+    # The stream supplies object identities. Reflogs still use the account,
+    # even if user.useConfigOnly would prevent an ordinary commit.
+    for role in ('AUTHOR', 'COMMITTER'):
+        for field in ('NAME', 'EMAIL'):
+            r.env.pop(f'GIT_{role}_{field}', None)
+    for suffix in (b'auto', b'config'):
+        if suffix == b'config':
+            r.setup('config', 'user.useConfigOnly', 'true')
+        yield step('fast-import', '--quiet', '--export-marks=.git/import-marks', data=(
+            b'commit refs/heads/' + suffix + b'\nmark :1\n'
+            b'committer Stream <s@example.org> 1234567000 +0000\ndata 4\nbase\n\n'
+            b'checkpoint\ncommit refs/heads/' + suffix + b'\nmark :2\n'
+            b'committer Stream <s@example.org> 1234567100 +0000\ndata 4\nnext\n\n'
+            b'tag tag-' + suffix + b'\nfrom :2\n'
+            b'tagger Stream <s@example.org> 1234567200 +0000\ndata 3\ntag\ndone\n'))
 
 
 def checkpoint(r):
@@ -218,6 +242,13 @@ def bisect(r):
     yield step('bisect', 'skip', 'c1..c3', 'c4..c6')
     yield step('bisect', 'log')
     yield step('bisect', 'reset')
+    yield step('bisect', 'start', 'c7', 'c1')
+    yield step('bisect', 'run', 'sh', '-c', 'test "$(cat file)" -lt 5')
+    yield step('bisect', 'log')
+    yield step('bisect', 'reset')
+    yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
+    yield step('bisect', 'run', 'false')
+    yield step('bisect', 'reset')
 
 
 def branches(r):
@@ -291,6 +322,7 @@ def pairs(r):
 
 
 cases = {'streams.modified': modified, 'streams.ingest': ingest,
+         'streams.import-identity': import_identity,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
          'streams.replay': replay, 'streams.bisect': bisect, 'streams.notes': notes}

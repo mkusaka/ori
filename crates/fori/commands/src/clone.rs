@@ -47,12 +47,15 @@ struct Options<'a> {
     verbose: bool,
     copy: bool,
     shared: bool,
+    bundle_uri: Option<&'a [u8]>,
     references: Vec<(&'a Path, bool)>,
     alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
     upload: Option<&'a OsStr>,
 }
 
+pub(crate) mod bundles;
+mod connectivity;
 pub(crate) mod modules;
 mod recursive;
 mod reference;
@@ -145,6 +148,7 @@ fn prepare<'a>(
             {
                 opts.jobs = Some(modules::jobs(n)?)
             }
+            b"--bundle-uri" => opts.bundle_uri = Some(required()?),
             b"--reference" | b"--reference-if-able" => {
                 opts.references.push((path(required()?), key == b"--reference-if-able"))
             }
@@ -207,6 +211,9 @@ fn prepare<'a>(
     let dest = cwd.join(&display);
     if args.next().is_some() {
         return Ok(None);
+    }
+    if opts.bundle_uri.is_some() && (opts.depth.is_some() || opts.filter.is_some() || opts.mirror) {
+        return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
     if opts.also_filter && (!opts.recursive || opts.filter.is_none()) {
@@ -370,6 +377,8 @@ fn prepare<'a>(
     if !opts.references.is_empty() && local.is_none() {
         return Err(Error::unsupported("references for non-local clones"));
     }
+    let seed =
+        opts.bundle_uri.map(|uri| bundles::prepare(config, cwd, uri, &dest)).transpose()?.flatten().map(Box::new);
     let remote = Remote::new(name, url);
     if !opts.init.quiet {
         eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
@@ -386,11 +395,12 @@ fn prepare<'a>(
     // An insteadOf rule selects the transport, not the URL recorded in
     // the new repository. A local path still needs its absolute spelling.
     let original = raw.windows(3).any(|w| w == b"://").then_some(raw);
-    let request = Request { cwd, config, dest, local, opts, remote, original, overrides };
+    let request = Request { cwd, config, dest, local, opts, remote, original, overrides, seed };
     Ok(Some((format, request, peer)))
 }
 
 struct Request<'a> {
+    seed: Option<Box<bundles::Seed>>,
     cwd: &'a Path,
     config: &'a Config,
     dest: PathBuf,
@@ -539,7 +549,7 @@ fn download<'a, H: HashKind>(
     out: &'a mut dyn Write,
 ) -> Result<Option<Box<Checkout<'a, H>>>> {
     let Selection { listing, session, branch, head, prefix, mapping } = select::<H>(&request, peer)?;
-    let Request { cwd, config, dest, local, opts, remote, original, overrides } = request;
+    let Request { cwd, config, dest, local, opts, remote, original, overrides, seed } = request;
     let recorded_url = original.unwrap_or(&remote.url);
     let bare = opts.init.bare;
     let empty = listing.advertised().next().is_none();
@@ -583,6 +593,14 @@ fn download<'a, H: HashKind>(
     }
     let refs = refs::store::<H>(&ctx)?;
     let store = ctx.objects::<H>()?;
+    if opts.bundle_uri.is_some() {
+        let dir = ctx.repo.layout.objects_dir.join("bundles");
+        fs::create_dir_all(&dir).map_err(|e| Error::io("create bundle directory", &dir, e))?;
+    }
+    let seeds = match seed {
+        Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
+        None => Vec::new(),
+    };
     let mut tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
@@ -619,17 +637,12 @@ fn download<'a, H: HashKind>(
         if !init.quiet {
             eprintln!("done.");
         }
-        let mut history = fori_history::History::new(&store, Default::default());
-        let ids = pack_objects::closure(&store, &mut history, &tips, &mut HashSet::new())?;
-        let mut present = Vec::new();
-        store.probe(&ids, &mut present)?;
-        if present.contains(&false) {
-            return Err(Error::corrupt("incomplete local clone"));
-        }
+        connectivity::check(&store, &tips)?;
         None
     } else {
         let session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
-        receive::fetch(&options, session, opts.depth, &*refs, &store, tips.drain(..))?
+        let haves = seeds.iter().map(|(_, id)| *id).collect();
+        receive::fetch_seeded(&options, session, opts.depth, &*refs, &store, tips.drain(..), haves)?
     };
     if opts.filter.is_some() {
         options.promisor(Vec::new());
@@ -698,6 +711,9 @@ fn download<'a, H: HashKind>(
             // Git's initial transaction packs only the advertised direct refs;
             // the tracking symref and the local branch are created afterwards.
             refs::initialize_refs(&ctx, &*refs, initial, &store)?;
+        }
+        if !seeds.is_empty() {
+            refs::publish(&ctx, &*refs, &bundles::edits(&seeds)?, false)?;
         }
         let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
         for edit in followed {

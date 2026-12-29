@@ -147,6 +147,22 @@ impl Config {
     pub fn entries(&self) -> impl DoubleEndedIterator<Item = (&Source, &[u8], Option<&[u8]>)> {
         self.entries.iter().map(|e| (&self.sources[e.source], &self.data[e.key.clone()], self.value(e)))
     }
+    /// Keep valueless entries: some callers use the last declaration, others the last value.
+    pub fn branch_values<'a>(
+        &'a self,
+        name: &[u8],
+        suffix: &[u8],
+    ) -> impl DoubleEndedIterator<Item = Option<&'a [u8]>> {
+        self.entries().filter_map(move |(_, key, value)| {
+            (key.strip_prefix(b"branch.")?.strip_suffix(suffix)? == name).then_some(value)
+        })
+    }
+
+    pub fn remote_fields<'a>(&'a self, suffix: &[u8]) -> impl Iterator<Item = (&'a [u8], Option<&'a [u8]>)> {
+        self.entries()
+            .filter_map(move |(_, key, value)| Some((key.strip_prefix(b"remote.")?.strip_suffix(suffix)?, value)))
+    }
+
     fn find(&self, mut pos: usize, key: &[u8]) -> Option<usize> {
         while let Some(e) = self.entries.get(pos) {
             if &self.data[e.key.clone()] == key {

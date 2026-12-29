@@ -639,8 +639,16 @@ pub(crate) fn create<H: HashKind>(
     let mut transaction = objects.transaction();
     let mut refresh = index::Updates::for_image(&snapshot);
     let mut unstaged_match = false;
+    // update-index sees the recreated file before any staged descendants.
+    // It cannot add the file over that directory. Save the same parent
+    // objects as Git, but never publish a stash or clean this checkout.
+    let blocked =
+        recreated.iter().map(|(path, _, _)| path.as_slice()).filter(|path| !index.directory(path).is_empty()).min();
     for (slot, actual, in_scope) in candidates {
         let entry = index.entry(slot)?;
+        if blocked.is_some_and(|path| entry.path > path) {
+            continue;
+        }
         let Some(file) = actual else {
             if !in_scope {
                 continue;
@@ -683,6 +691,9 @@ pub(crate) fn create<H: HashKind>(
     }
     if !recreated.is_empty() {
         for (path, file, mode) in &recreated {
+            if blocked.is_some_and(|stop| path.as_slice() > stop) {
+                continue;
+            }
             data.clear();
             let read = cleaner.read(path, file, &mut data)?;
             refresh.filter_ran |= read.filter_ran;
@@ -703,9 +714,9 @@ pub(crate) fn create<H: HashKind>(
     }
     transaction.commit()?;
     let tree_store = Store(&objects);
-    // Explicit create and staged --keep-index leave the saved index in
-    // place. Keep the TREE payload from the same traversal.
-    let (index_tree, saved_cache) = if (!push || staged && keep) && capture.is_none() && !exact {
+    // Explicit create, staged --keep-index and a failed update-index leave
+    // the saved index in place. Retain TREE from the same traversal.
+    let (index_tree, saved_cache) = if (!push || staged && keep || blocked.is_some()) && capture.is_none() && !exact {
         let (tree, payload) = crate::stage::build_trees(&objects, &index.splice(&[], &Default::default())?)?;
         (tree, Some(payload))
     } else {
@@ -735,11 +746,6 @@ pub(crate) fn create<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let work_tree = if staged || edits.is_empty() {
-        index_tree
-    } else {
-        crate::stage::build_trees(&objects, &index.splice(&edits, &Default::default())?)?.0
-    };
     let index_commit = commit(&objects, index_tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat())?;
     if staged && index_tree == base.tree {
         if !quiet {
@@ -753,6 +759,26 @@ pub(crate) fn create<H: HashKind>(
         let message = [b"untracked files on ".as_slice(), &label, b"\n"].concat();
         parents.push(commit(&objects, tree, &[], &ident, &message)?);
     }
+    if let Some(path) = blocked {
+        if let (Some(lock), Some(payload)) = (reservation, saved_cache) {
+            let mut checked = lock.bind(snapshot)?.check(ctx, refresh)?;
+            checked.prime(ctx, &payload)?;
+            checked.publish(ctx)?;
+        }
+        let path = String::from_utf8_lossy(path);
+        eprintln!("error: '{path}' appears as both a file and as a directory");
+        eprintln!("error: {path}: cannot add to the index - missing --add option?");
+        eprintln!("fatal: Unable to process path {path}");
+        if !quiet {
+            eprintln!("Cannot save the current worktree state");
+        }
+        return Ok(ExitStatus::Fatal);
+    }
+    let work_tree = if staged || edits.is_empty() {
+        index_tree
+    } else {
+        crate::stage::build_trees(&objects, &index.splice(&edits, &Default::default())?)?.0
+    };
     let stash = commit(&objects, work_tree, &parents, &ident, &summary)?;
     if let Some(out) = capture {
         *out = Some(stash);

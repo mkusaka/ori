@@ -86,6 +86,8 @@ pub(super) fn checkout_selected(
             b"--ours" | b"-2" => opts.stage = 2,
             b"--theirs" | b"-3" => opts.stage = 3,
             b"--quiet" | b"-q" => opts.count = false,
+            // No progress meter; this does not suppress the final path count.
+            b"--no-progress" => (),
             b"--no-overlay" => opts.overlay = false,
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,

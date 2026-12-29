@@ -43,20 +43,29 @@ impl<'a> Child<'a> {
         Ok(Self { repo, overrides })
     }
 
-    // Recursive display can keep the caller's cwd. Never inherit its index,
-    // output buffering, pager, storage session or author override.
     pub(crate) fn context(self, cwd: PathBuf, out: &mut dyn Write) -> Context<'_> {
-        Context {
-            repo: self.repo,
-            cwd,
-            out,
-            optional_locks: false,
-            overrides: self.overrides.to_vec(),
-            git_dir: None,
-            storage: Default::default(),
-            author_env: None,
-            paging: false,
-        }
+        context(self.repo, cwd, self.overrides, out)
+    }
+}
+
+// The caller decides how to open the repository and whether to allow optional
+// locks. Never inherit its index, pager, storage session or author override.
+pub(crate) fn context<'a>(
+    repo: Repository,
+    cwd: PathBuf,
+    overrides: &[OsString],
+    out: &'a mut dyn Write,
+) -> Context<'a> {
+    Context {
+        repo,
+        cwd,
+        out,
+        optional_locks: false,
+        overrides: overrides.to_vec(),
+        git_dir: None,
+        storage: Default::default(),
+        author_env: None,
+        paging: false,
     }
 }
 

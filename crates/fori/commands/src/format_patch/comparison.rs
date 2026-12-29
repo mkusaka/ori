@@ -9,6 +9,7 @@ pub(super) struct Comparison<'a> {
     pub previous: Option<&'a [u8]>,
     pub cover: Option<bool>,
     pub numbered: Option<bool>,
+    pub mboxrd: bool,
     pub version: Option<&'a [u8]>,
     pub notes: Selection,
     pub range_notes: Option<Selection>,
@@ -26,6 +27,7 @@ impl<'a> Comparison<'a> {
                     };
                     headers.add(option, value.ok_or_else(|| Error::invalid("missing format header value"))?)?;
                 }
+                b"format.mboxrd" => self.mboxrd = fori_repo::config_boolean(value)?,
                 b"format.numbered" => {
                     self.numbered = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) };
                 }

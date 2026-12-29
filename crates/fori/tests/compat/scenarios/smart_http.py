@@ -31,6 +31,20 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         prefix, _, suffix = url.path.partition('/peer.git/')
         r = self.server.roots.get(prefix)
+        if r and suffix == 'bundle-list' and getattr(r, 'token', None):
+            body = (f'[bundle]\n version = 1\n mode = all\n heuristic = creationToken\n'
+                    f'[bundle "seed"]\n uri = seed.bundle\n creationToken = {r.token}\n').encode()
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if r and suffix == 'seed.bundle' and getattr(r, 'bundle', None):
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(r.bundle)))
+            self.end_headers()
+            self.wfile.write(r.bundle)
+            return
         if r and suffix == 'alias/info/refs' and getattr(r, 'redirect', False):
             self.send_response(301)
             self.send_header('Location', self.path.replace('/alias/info/refs', '/info/refs'))
@@ -131,6 +145,38 @@ def smart(r):
         yield step('push', '-v', '-v', url, 'main')
         yield step('-C', '../copy', 'fetch', '-q', 'origin')
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def bundles(r):
+    peer(r)
+    r.setup('bundle', 'create', '../seed.bundle', 'main')
+    r.bundle = (r.base / 'seed.bundle').read_bytes()
+    with backend(r) as url:
+        yield step('clone', '-q', '--bundle-uri='+url+'/seed.bundle', url, '../copy')
+        tip = r.setup('rev-parse', 'main')
+        for name in ('HEAD', 'refs/bundles/heads/main', 'origin/main'):
+            assert r.setup('-C', '../copy', 'rev-parse', name) == tip
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def bundle_list(r):
+    peer(r)
+    r.setup('bundle', 'create', '../seed.bundle', 'main')
+    r.bundle = (r.base / 'seed.bundle').read_bytes()
+    r.token = 1
+    with backend(r) as url:
+        yield step('clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy')
+        assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'1\n'
+        r.setup('commit', '-q', '--allow-empty', '-m', 'incremental')
+        r.setup('bundle', 'create', '../second.bundle', 'main', '^main~1')
+        r.bundle = (r.base / 'second.bundle').read_bytes()
+        r.token = 2
+        r.setup('push', '-q', '../peer/.git', 'main')
+        yield step('-C', '../copy', 'fetch', '-q', 'origin')
+        assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'2\n'
+        for name in ('refs/bundles/heads/main', 'origin/main'):
+            assert r.setup('-C', '../copy', 'rev-parse', name) == r.setup('rev-parse', 'main')
+        r.setup('-C', '../copy', 'fsck', '--strict')
 
 
 def redirected(r):
@@ -252,4 +298,4 @@ def bad_refs(r):
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
          'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready,
-         'http.redirected': redirected}
+         'http.redirected': redirected, 'http.bundles': bundles, 'http.bundle-list': bundle_list}

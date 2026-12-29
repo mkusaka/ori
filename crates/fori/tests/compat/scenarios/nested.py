@@ -90,6 +90,10 @@ def path_checkout(r):
         r.setup('add', 'sub', '.gitmodules')
         r.setup('commit', '-qm', text)
     r.write('sub/untracked', b'preserve\n')
+    r.write('extra/untracked', b'parent\n')
+    yield step('status', '-su')
+    yield step('status', '-sunormal')
+    yield step('status', '-suno')
     yield step('checkout', 'HEAD^', 'sub')
     yield step('ls-files', '-s', 'sub')
     yield step('checkout', 'HEAD', 'sub')
@@ -114,7 +118,7 @@ def gitlink_slash(r):
     yield step('-C', 'init', 'rev-parse', 'HEAD')
 
 
-def merge_links(r, no_base=False):
+def merge_links(r, no_base=False, resolution=False):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('base', b'parent\n')
     r.setup('add', 'base')
@@ -128,6 +132,14 @@ def merge_links(r, no_base=False):
         if text == 'side':
             r.setup('branch', 'side')
             r.setup('reset', '--mixed', 'HEAD^')
+            if resolution:
+                r.setup('-C', 'sub', 'branch', 'side')
+                r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
+    if resolution:
+        merge = r.setup('-C', 'sub', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-p', 'side', '-m', 'first')
+        r.setup('-C', 'sub', 'branch', 'merged', merge.strip().decode())
+        later = r.setup('-C', 'sub', 'commit-tree', 'HEAD^{tree}', '-p', 'merged', '-p', 'side', '-m', 'later')
+        r.setup('-C', 'sub', 'branch', 'later', later.strip().decode())
     yield step('merge', '--no-edit', 'side')
     yield step('ls-files', '-s', 'sub')
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
@@ -281,6 +293,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),
+         'nested.merge-resolution': lambda r: merge_links(r, resolution=True),
          'nested.merge-links': merge_links, 'nested.merge-no-base': lambda r: merge_links(r, True),
          'nested.merge-ff': lambda r: directory_collision(r, '--ff-only'),
          'nested.merge-no-ff': lambda r: directory_collision(r, '--no-ff')}

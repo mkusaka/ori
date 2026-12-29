@@ -42,6 +42,46 @@ def clone_url(r):
         del r.env['GIT_TRACE2_EVENT']
 
 
+def quiet_checkout(r):
+    from .switch import delay_driver
+    seed(r)
+    r.setup('branch', 'before')
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    r.write('one.delayed', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    delay_driver(r)
+    r.env['GIT_TRACE_PACKET'] = '/dev/null'
+    try:
+        for args in [('.',), ('--', '*.delayed'), ('before',), ('main',)]:
+            if args[0] in ('.', '--'):
+                (r.root/'one.delayed').unlink()
+            yield step('checkout', '--quiet', '--no-progress', *args)
+    finally:
+        del r.env['GIT_TRACE_PACKET']
+
+
+def clone_filter(r):
+    from .switch import delay_driver
+    r.write('.gitattributes', b'*.delayed filter=test\n')
+    r.write('one.delayed', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'filtered')
+    head = r.setup('rev-parse', 'HEAD').strip()
+    name = r.setup('symbolic-ref', 'HEAD').strip()
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    delay_driver(r)
+    r.env['GIT_TRACE_PACKET'] = '/dev/null'
+    try:
+        yield step('-c', 'filter.test.process=python3 ../repo/.git/delay.py',
+                   '-c', 'filter.test.required=true', 'clone', '-q', '--template=',
+                   '--ref-format='+refs, '.', '../filtered')
+        lines = (r.base/'filtered/protocol').read_bytes().splitlines()
+        assert lines.count(b'ref='+name) == 2 and lines.count(b'treeish='+head) == 2, lines
+    finally:
+        del r.env['GIT_TRACE_PACKET']
+
+
 def pack(r):
     seed(r)
     path = r.base/'wire.pack'
@@ -55,6 +95,31 @@ def pack(r):
     r.setup('-C', '../replay.git', 'index-pack', '--strict', '--stdin', data=path.read_bytes())
     head = r.setup('rev-parse', 'HEAD').strip().decode()
     yield step('-C', '../replay.git', 'cat-file', '-t', head)
+
+
+def connectivity(r):
+    import json
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('add', 'a')
+    tree = r.setup('write-tree').strip().decode()
+    tip = r.setup('commit-tree', tree, '-p', 'HEAD', '-m', 'incoming')
+    with tempfile.TemporaryDirectory() as tmp:
+        for mode in ('full', 'incremental'):
+            dest = Path(tmp).resolve()/mode
+            r.env['GIT_TRACE2_EVENT'] = str(dest)
+            try:
+                yield step('rev-list', '--connectivity-check='+mode, '--objects', '--stdin',
+                           '--not', '--all', '--quiet', '--exclude-promisor-objects', data=tip)
+            finally:
+                del r.env['GIT_TRACE2_EVENT']
+            events = [json.loads(line) for line in dest.read_bytes().splitlines()]
+            counts = [(e['key'], e['value']) for e in events
+                      if e['event'] == 'data' and e['category'] == 'connectivity']
+            expected = [('trees_loaded', '2'), ('blobs_checked', '1')] if mode == 'incremental' else []
+            assert counts == expected, counts
 
 
 def bloom(r):
@@ -112,9 +177,12 @@ def services(r):
 cases = {
     'trace.ignored-link': ignored_link,
     'trace.pack': pack,
+    'trace.clone-filter': clone_filter,
+    'trace.quiet-checkout': quiet_checkout,
     'trace.encoding': encoding,
     'trace.record': record,
     'trace.clone-url': clone_url,
     'trace.services': services,
     'trace.bloom': bloom,
+    'trace.connectivity': connectivity,
 }

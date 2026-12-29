@@ -136,6 +136,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
     let mut args = args.iter();
+    let mut exclusions = crate::ranges::groups::Exclusions::default();
     while let Some(arg) = args.next() {
         let layout = &ctx.repo.layout;
         match arg.as_bytes() {
@@ -171,11 +172,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"-q" | b"--quiet" => quiet = true,
             b"--not" => negate = !negate,
-            group @ (b"--bisect" | b"--all" | b"--branches" | b"--tags" | b"--remotes") if !verify => {
-                match layout.format {
-                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, negate, &mut line)?,
-                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, negate, &mut line)?,
+            opt if !verify && (opt.starts_with(b"--exclude=") || opt.starts_with(b"--exclude-hidden=")) => {
+                exclusions.push(ctx, opt)?
+            }
+            group
+                if !verify
+                    && (matches!(group, b"--bisect" | b"--all" | b"--branches" | b"--tags" | b"--remotes")
+                        || [b"--branches=".as_slice(), b"--tags=", b"--remotes=", b"--glob="]
+                            .iter()
+                            .any(|k| group.starts_with(k))) =>
+            {
+                if exclusions.incompatible(group) {
+                    return Ok(ExitStatus::Negative);
                 }
+                match layout.format {
+                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, negate, &exclusions, &mut line)?,
+                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, negate, &exclusions, &mut line)?,
+                }
+                exclusions = crate::ranges::groups::Exclusions::default();
             }
             b"--path-format" => return Err(Error::invalid("--path-format requires an argument")),
             b"--path-format=absolute" => absolute = Some(true),
@@ -511,22 +525,34 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
-// Only do the extra index/tree and disk probes for a failed, nonquiet
-// request. A successful lookup must not pay for spelling suggestions.
 fn group_refs<H: HashKind>(
     ctx: &Context<'_>,
     group: &[u8],
     names: Names,
     negate: bool,
+    exclusions: &crate::ranges::groups::Exclusions,
     line: &mut impl FnMut(&[u8]),
 ) -> Result<()> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let mut parts = group.splitn(2, |&b| b == b'=');
+    let group = parts.next().unwrap_or_default();
+    let glob = parts.next();
     let mut visit = |prefix: &[u8], exclude: bool| {
+        let pattern = glob.map(|g| crate::ranges::groups::pattern(prefix, g));
         crate::ranges::ref_pages(store.as_ref(), prefix, |page| {
             for row in page.rows() {
+                let name = if matches!(group, b"--branches" | b"--tags" | b"--remotes") {
+                    row.name.strip_prefix(prefix).unwrap_or(row.name)
+                } else {
+                    row.name
+                };
+                if exclusions.excludes(name) || pattern.as_ref().is_some_and(|p| !p.matches(row.name)) {
+                    continue;
+                }
                 let mut value = match names {
                     Names::Id => row.id.hex().as_bytes().to_vec(),
-                    Names::Full | Names::Symbolic => row.name.to_vec(),
+                    Names::Full => row.name.to_vec(),
+                    Names::Symbolic => name.to_vec(),
                     Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false)?,
                 };
                 if exclude != negate {
@@ -541,7 +567,7 @@ fn group_refs<H: HashKind>(
         b"--branches" => visit(b"refs/heads/", false),
         b"--remotes" => visit(b"refs/remotes/", false),
         b"--tags" => visit(b"refs/tags/", false),
-        b"--all" => visit(b"refs/", false),
+        b"--all" | b"--glob" => visit(b"refs/", false),
         _ => {
             let terms = crate::ranges::optional(&ctx.repo.layout.git_dir.join("BISECT_TERMS"))?;
             let mut terms = terms.split(|&b| b == b'\n').filter(|s| !s.is_empty());

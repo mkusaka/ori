@@ -382,7 +382,8 @@ impl Render {
                 return Ok(());
             }
         } else {
-            let [left, right] = if opts.full_index { [usize::MAX; 2] } else { file.widths };
+            let full = opts.full_index || opts.binary_level.is_some() && matches!(stat, Stat::Binary { .. });
+            let [left, right] = if full { [usize::MAX; 2] } else { file.widths };
             out.extend_from_slice(b"index ");
             oid(out, p.old.id, left);
             out.extend_from_slice(b"..");

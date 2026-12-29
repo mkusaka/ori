@@ -7,6 +7,7 @@ mod edit;
 mod foreach;
 mod fresh;
 mod mapping;
+pub(crate) use mapping::contents as manifest_contents;
 mod remote;
 mod selection;
 mod status;
@@ -29,6 +30,11 @@ use std::{
     io::{self, Write},
     os::unix::ffi::OsStrExt,
 };
+
+pub(crate) fn manifest_section(bytes: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>> {
+    let config = mapping::parse(bytes)?;
+    Ok(mapping::by_path(&config)?.get(path).map(|entry| [b"submodule.".as_slice(), entry.name].concat()))
+}
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;

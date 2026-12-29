@@ -50,7 +50,8 @@ impl crate::http_settings::Settings {
     /// Download a single resource without service discovery or a Git preamble.
     pub fn download(self, cwd: &Path, url: &[u8], out: &mut impl Write) -> io::Result<()> {
         let mut input = Channel::start(cwd, url, Version::V0, 2, self)?.streaming_pack();
-        io::copy(&mut input, out)?;
+        // Limit decoded disk use, including resources sent with gzip.
+        io::copy(&mut input.by_ref().take(1 << 30), out)?;
         input.finish()
     }
 }

@@ -223,17 +223,7 @@ impl Removal {
         }
         if !force {
             let mut sink = std::io::sink();
-            let child = Context {
-                repo,
-                cwd: path.to_owned(),
-                out: &mut sink,
-                optional_locks: false,
-                overrides: Vec::new(),
-                git_dir: None,
-                storage: Default::default(),
-                author_env: None,
-                paging: false,
-            };
+            let child = super::children::context(repo, path.to_owned(), &[], &mut sink);
             let objects = child.objects::<H>()?;
             let tree = revision::tree(&objects, target, &mut data)?;
             if !fori_diff::merge::staged_paths(&stage::Store(&objects), tree, &image.index)?.is_empty() {

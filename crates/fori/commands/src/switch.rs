@@ -105,7 +105,10 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         let n = args
             .iter()
             .take_while(|arg| {
-                matches!(arg.as_bytes(), b"-q" | b"--quiet" | b"--ours" | b"--theirs" | b"-2" | b"-3" | b"--no-overlay")
+                matches!(
+                    arg.as_bytes(),
+                    b"-q" | b"--quiet" | b"--no-progress" | b"--ours" | b"--theirs" | b"-2" | b"-3" | b"--no-overlay"
+                )
             })
             .count();
         let (before, paths) = args.split_at(n);
@@ -182,6 +185,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         match arg.as_bytes() {
             b"--" if args.len() == 0 => break,
             b"--quiet" | b"-q" => opts.quiet = true,
+            // No progress meter. Branch messages are controlled separately.
+            b"--no-progress" if checkout => (),
             b"-l" if checkout => opts.create_log = true,
             b"--guess" => opts.guess = Some(true),
             b"--no-guess" => opts.guess = Some(false),
@@ -410,14 +415,9 @@ pub(super) fn remote_for<H: HashKind>(
     }
     let mut found = None;
     let mut matches = 0;
-    for (_, key, value) in ctx.repo.config.entries() {
-        let Some(remote) = key.strip_prefix(b"remote.").and_then(|s| s.strip_suffix(b".fetch")) else { continue };
+    for (remote, value) in ctx.repo.config.remote_fields(b".fetch") {
         let spec = crate::transfer::refspec::Spec::fetch(value.unwrap_or_default())?;
-        if spec.destination.is_none() || !spec.matches(&full) {
-            continue;
-        }
-        let mut dest = Vec::new();
-        spec.expand(&full, &mut dest)?;
+        let Some(dest) = spec.mapped(&full)? else { continue };
         if store.resolve(RefName::new(&dest)?)?.id.is_none() {
             continue;
         }
@@ -504,7 +504,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         None
     };
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let messages = detached::prepare(ctx, &objects, &*store, &old, &target, &opts, stay)?;
     let mut tracking_report = Vec::new();
@@ -744,7 +744,7 @@ pub(crate) fn check_submodule_update<H: HashKind>(
     to: Id<H>,
     force: bool,
 ) -> Result<()> {
-    ctx.repo.config.committer()?;
+    ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     let mut buf = Vec::new();
     let base = revision::tree(objects, from, &mut buf)?;
@@ -1568,6 +1568,16 @@ fn install<H: HashKind>(
     if let Some(dest) = branch {
         prepared.source = Some(dest.id);
         prepared.reference = dest.branch.clone();
+    } else if operation == Operation::Clone && prepared.has_filters() {
+        // Clone publishes HEAD before checkout. Smudge requests identify
+        // that commit, not the tree used to resolve attributes above.
+        let head = revision::head::<H>(&ctx.repo.layout)?;
+        let id = head.id.ok_or_else(|| Error::invalid("missing clone HEAD"))?;
+        if revision::tree(objects, id, &mut Vec::new())? != to {
+            return Err(Error::invalid("clone HEAD changed before checkout"));
+        }
+        prepared.source = Some(id);
+        prepared.reference = (head.name != b"HEAD").then_some(head.name);
     }
     if recursion.is_some() {
         if prepared.has_filters() {

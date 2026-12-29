@@ -1,6 +1,27 @@
 from . import seed, step
 
 
+def read_tree_verify(r):
+    seed(r)
+    r.write('a', b'incoming\n')
+    r.write('b', b'new\n')
+    r.setup('add', 'a', 'b')
+    r.setup('commit', '-qm', 'incoming')
+    r.setup('branch', 'incoming')
+    r.setup('reset', '--hard', 'HEAD^')
+    r.write('b', b'untracked\n')
+    yield step('read-tree', '-m', 'HEAD', 'HEAD', 'incoming')
+    assert r.setup('show', ':a') == b'incoming\n'
+    assert r.setup('show', ':b') == b'new\n'
+    assert (r.root / 'a').read_bytes() == b'first\n'
+    assert (r.root / 'b').read_bytes() == b'untracked\n'
+    r.setup('reset', '--mixed', 'HEAD')
+    (r.root / 'a').unlink()
+    yield step('read-tree', '-m', 'HEAD', 'incoming')
+    assert r.setup('show', ':a') == b'incoming\n'
+    assert not (r.root / 'a').exists()
+
+
 def history_fixup(r):
     seed(r)
     yield step('history', 'fixup')
@@ -784,6 +805,7 @@ def submodule_first_checkout(r):
     r.setup('add', '.gitmodules')
     r.setup('commit', '-qm', 'two strategies')
     yield step('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--filter', 'blob:none')
+    yield step('submodule', 'update', '--jobs', '2')
     for strategy in ('merge', 'rebase'):
         assert r.setup('-C', strategy, 'config', 'remote.origin.promisor') == b'true\n'
         assert r.setup('-C', strategy, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
@@ -1142,7 +1164,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.read-tree-verify': read_tree_verify, 'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,

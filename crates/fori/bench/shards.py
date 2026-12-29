@@ -77,6 +77,22 @@ def compact(rows):
     ]
 
 
+def runners(ref):
+    linux, mac = "ubuntu-24.04-arm", "macos-26"
+    schedules = {linux: [20] * 5, mac: [20] * 5}
+    if ref.startswith("fori-ci/ops-compact-status-"):
+        # Preserve 100 pairs and balance which binary starts each pair.
+        # Fewer independent hosts: report intervals, not an acceptance test.
+        schedules = {linux: [34, 34, 32], mac: [50, 50]}
+    elif ref.startswith("fori-ci/bench-apfs-"):
+        schedules = {mac: [20]}
+    return [
+        dict(os=os_name, job=i, pairs=pairs)
+        for os_name, counts in schedules.items()
+        for i, pairs in enumerate(counts, 1)
+    ]
+
+
 def plan(mode, text):
     allowed = file_trace.SHORT if mode == "strace" else bench.LABELS
     labels = text.replace(",", " ").split() or allowed
@@ -115,6 +131,7 @@ def plan(mode, text):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("mode", choices=["bench", "counts", "profile", "strace"])
+    parser.add_argument("--runners", action="store_true")
     args = parser.parse_args()
     selected = os.getenv("OPS", "")
     selection = bench.HERE / "select.txt"
@@ -131,3 +148,5 @@ if __name__ == "__main__":
         if not rows:
             parser.error("APFS check requires operations with a Linux kernel fixture")
     print("shards=" + json.dumps(rows, separators=(",", ":")))
+    if args.runners:
+        print("runners=" + json.dumps(runners(ref), separators=(",", ":")))

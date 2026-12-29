@@ -80,6 +80,57 @@ fn copied_pair(old: &Path, registered: &Path, dir: &Path, root: &Path) -> Result
     Ok(true)
 }
 
+// A regular gitfile can be damaged without its checkout having moved.
+// Do not redirect another active checkout: the named repository must have
+// its own main root and no index, and the registered index must identify
+// the files still here. Never infer ownership from the basename alone.
+fn misplaced_link<H: HashKind>(ctx: &Context<'_>, root: &Path, dir: &Path, other: &Path) -> Result<bool> {
+    let Some(parent) = other.parent() else { return Ok(false) };
+    if other.file_name() != Some(OsStr::new(".git"))
+        || parent == root
+        || canonical(other)? != other
+        || !other.is_dir()
+        || link_data(&dir.join("commondir"))?.as_deref() != Some(b"../..")
+        || !dir.join("index").symlink_metadata().is_ok_and(|m| m.is_file())
+    {
+        return Ok(false);
+    }
+    for file in [other.join("index"), other.join("index.lock"), dir.join("index.lock")] {
+        if !file.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+            return Ok(false);
+        }
+    }
+    let target = fori_repo::Repository::discover_child(parent, &[])?;
+    if target.layout.git_dir != other
+        || target.layout.common_dir != other
+        || target.layout.worktree.as_deref() != Some(parent)
+        || target.layout.index_file != other.join("index")
+    {
+        return Ok(false);
+    }
+    let file = root.join(".git");
+    let Some(back) = link_data(&dir.join("gitdir"))? else { return Ok(false) };
+    if back != file.as_os_str().as_bytes() && back != crate::rev_parse::relative(dir, &file) {
+        return Ok(false);
+    }
+    let work = fori_work::checkout::Worktree::open(root, &ctx.repo.config)?;
+    let index = dir.join("index");
+    let snapshot = Snapshot::<H>::read(&index)?;
+    for slot in snapshot.index.slots() {
+        let entry = snapshot.index.entry(slot)?;
+        if !matches!(entry.mode, 0o100644 | 0o100755)
+            || entry.stage != 0
+            || entry.flags != Default::default()
+            || !work.stat(fori_core::RepoPath::new(entry.path)?)?.is_some_and(|actual| {
+                actual.nlink == 1 && actual.mode & 0o170000 == 0o100000 && actual.stat == entry.stat
+            })
+        {
+            return Ok(false);
+        }
+    }
+    Ok(!snapshot.index.is_empty() && snapshot.unchanged(&index))
+}
+
 fn linked_dir(root: &Path) -> Result<PathBuf> {
     let file = root.join(".git");
     if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
@@ -434,6 +485,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             if inspected.get(dir).is_some_and(|prior| data.as_ref() != Some(prior)) {
                 return Err(Error::invalid("worktree link changed during repair"));
             }
+            let mut misplaced = None;
             let reason = if back.is_none() && selected.is_some() {
                 Some(("gitdir unreadable", pointer))
             } else if root != registered {
@@ -454,6 +506,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                             .then(|| (".git file absolute/relative path mismatch", root.clone()))
                     } else if !exists(&old)? {
                         Some(broken)
+                    } else if selected.is_none()
+                        && trees.iter().filter(|wt| wt.root == *root).count() == 1
+                        && misplaced_link::<H>(ctx, root, dir, &old)?
+                    {
+                        misplaced = Some(old);
+                        Some((".git file incorrect", root.clone()))
                     } else {
                         return Err(Error::invalid("unrelated worktree gitfile"));
                     }
@@ -462,10 +520,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                 }
             };
             if let Some(reason) = reason {
-                changes.push((root, dir, data, back, reason));
+                changes.push((root, dir, data, back, reason, misplaced));
             }
         }
-        for (root, dir, previous, back, (reason, label)) in changes {
+        for (root, dir, previous, back, (reason, label), misplaced) in changes {
             let file = root.join(".git");
             let pointer = dir.join("gitdir");
             let mut lock = Lock::take(&file, FileMode::Normal)?;
@@ -476,6 +534,11 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                 || link_data(&pointer)? != back
             {
                 return Err(Error::invalid("worktree link changed during repair"));
+            }
+            if let Some(other) = misplaced
+                && !misplaced_link::<H>(ctx, root, dir, &other)?
+            {
+                return Err(Error::invalid("worktree ownership changed during repair"));
             }
             let (backlink, target) = super::add::links(ctx, format.take(), root, dir)?;
             format = relative.then_some(super::add::RelativeLinks::Enabled);

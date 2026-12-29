@@ -1,5 +1,5 @@
 use super::{Command, Options, queue::Pair};
-use crate::status::submodules::Ignore;
+use crate::{status::submodules::Ignore, submodule::children::context as child_context};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_repo::{Config, Repository, Scope, Source};
 use std::ffi::OsString;
@@ -22,26 +22,6 @@ impl<H: HashKind> ChildRefresh<H> {
             lock.check(&ctx, self.updates)?.refresh(&ctx)?;
         }
         Ok(())
-    }
-}
-
-fn child_context<'a>(
-    mut repo: Repository,
-    cwd: std::path::PathBuf,
-    overrides: &[OsString],
-    sink: &'a mut std::io::Sink,
-) -> crate::Context<'a> {
-    repo.optional_locks = false;
-    crate::Context {
-        repo,
-        cwd,
-        overrides: overrides.to_vec(),
-        optional_locks: false,
-        git_dir: None,
-        out: sink,
-        storage: Default::default(),
-        author_env: None,
-        paging: false,
     }
 }
 
@@ -170,19 +150,10 @@ impl<'a> Links<'a> {
         let mut retained_out = std::io::sink();
         let child = match self.child(path, &mut sink)? {
             Some(child) => Some(child),
-            None => {
-                crate::submodule::children::retained::<H>(self.repo, path, self.overrides)?.map(|repo| crate::Context {
-                    cwd: repo.layout.git_dir.clone(),
-                    repo,
-                    overrides: self.overrides.to_vec(),
-                    optional_locks: false,
-                    git_dir: None,
-                    out: &mut retained_out,
-                    storage: Default::default(),
-                    author_env: None,
-                    paging: false,
-                })
-            }
+            None => crate::submodule::children::retained::<H>(self.repo, path, self.overrides)?.map(|repo| {
+                let cwd = repo.layout.git_dir.clone();
+                child_context(repo, cwd, self.overrides, &mut retained_out)
+            }),
         };
         let available = self.header(path, pair, inline, child.as_ref(), out)?;
         if !inline || !available || pair.old.id == pair.new.id && !pair.dirty.contains(&b'M') {

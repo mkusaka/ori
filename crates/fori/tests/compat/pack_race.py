@@ -84,6 +84,12 @@ while ! test -f "$HOME/go"; do sleep 0.01; done
 
 
 def collectors(shared, opts, epoch):
+    # One collector of each program per round. Alternate their roles.
+    gc = ('gc', '--quiet')
+    repack = ('repack', '-ad')
+    if not opts.pack_race:
+        left, right = (opts.fori, opts.upstream) if epoch % 2 else (opts.upstream, opts.fori)
+        return [(shared, left, gc, None), (shared, right, repack, None)]
     # A distinct unreferenced loose object exercises cruft handling. It is
     # deliberately not a receipt: its retention is not a writer's contract.
     shared.setup('hash-object', '-w', '--stdin', data=f'cruft {epoch}\n'.encode())
@@ -92,17 +98,15 @@ def collectors(shared, opts, epoch):
     if epoch % 4 in (0, 3):
         blob = shared.setup('hash-object', '--stdin', data=f'{epoch}\n'.encode())
         shared.setup('pack-objects', '.git/objects/pack/pack', data=blob)
-    gc = ('gc', '--quiet', '--no-detach')
-    repack = ('repack', '-ad')
+    gc += ('--no-detach',)
     prune = ('prune-packed',)
     maintenance = ('maintenance', 'run', '--no-detach', '--task=loose-objects')
     # Include isolated pairs as well as a full collision. Otherwise one
     # collector can starve behind another's lock throughout a short trial.
-    schedules = [((gc,), (repack,)), ((repack,), (gc,)),
-                 ((prune, maintenance), (repack,)), ((gc, repack, prune, maintenance), (gc, repack))]
+    schedules = [((gc,), repack), ((repack,), gc),
+                 ((prune, maintenance), repack), ((gc, repack, prune, maintenance, repack), gc)]
     native, reference = schedules[(epoch-1) % len(schedules)]
-    return [(shared, tool, args, None) for tool, commands in ((opts.fori, native), (opts.upstream, reference))
-            for args in commands]
+    return [(shared, opts.fori, args, None) for args in native] + [(shared, opts.upstream, reference, None)]
 
 
 def inventory(repo):

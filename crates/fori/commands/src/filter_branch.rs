@@ -1,7 +1,13 @@
 //! Single-branch history filtering without a shell. Map parents before
 //! children, omit empty commits, and publish the tip then its backup.
 //! A successful rewrite preserves the tip tree, so no checkout is required.
-use crate::{Context, ExitStatus, diff_tree, effects::refs, output_error, ranges};
+use crate::{
+    Context, ExitStatus, diff_tree,
+    effects::refs,
+    output_error, ranges,
+    stage::Snapshot,
+    working::{LockedIndex, Updates},
+};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_history::{Commit, Options, Order};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
@@ -56,6 +62,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         };
         let unstaged = changed(&["--quiet", "--ignore-submodules", "--"])?;
         let staged = changed(&["--cached", "--quiet", "--ignore-submodules", "HEAD", "--"])?;
+        if unstaged || staged {
+            match ctx.repo.layout.format {
+                Format::Sha1 => report_conflicts::<Sha1>(ctx)?,
+                Format::Sha256 => report_conflicts::<Sha256>(ctx)?,
+            }
+        }
         if unstaged {
             eprintln!("Cannot rewrite branches: You have unstaged changes.");
         }
@@ -74,6 +86,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => rewrite::<Sha1>(ctx, filter),
         Format::Sha256 => rewrite::<Sha256>(ctx, filter),
     }
+}
+
+// The quiet refresh in require_clean_work_tree still reports unmerged paths.
+fn report_conflicts<H: HashKind>(ctx: &mut Context<'_>) -> Result<()> {
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut previous = None;
+    for slot in base.index.conflicts() {
+        let path = base.index.path(slot)?;
+        if previous != Some(path) {
+            ctx.out.write_all(path).map_err(output_error)?;
+            ctx.line(b": needs merge")?;
+            previous = Some(path);
+        }
+    }
+    Ok(())
 }
 
 fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<ExitStatus> {
@@ -214,6 +241,20 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
             follow: Follow::NoDeref,
             message: b"",
         });
+    }
+    // The final read-tree -u -m HEAD drops resolve-undo even when the
+    // selected ref is unchanged. Never hold the index across ref hooks.
+    if ctx.repo.layout.worktree.is_some() {
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        if base.index.extension(b"REUC").is_some() {
+            if !edits.is_empty() {
+                return Err(Error::unsupported("filter-branch ref rewrite with resolve-undo (REUC)"));
+            }
+            crate::effects::index::check_write_config(ctx)?;
+            let mut updates = Updates::for_image(&base);
+            updates.discard_undo = true;
+            LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?.publish(ctx)?;
+        }
     }
     if !edits.is_empty() {
         let actor = ctx.repo.config.committer()?;

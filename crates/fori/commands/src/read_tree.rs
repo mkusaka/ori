@@ -65,7 +65,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));
     }
-    if !opts.earlier.is_empty() && (!opts.merge || opts.earlier.len() > 2 || !index_only && !opts.update) {
+    if !opts.earlier.is_empty() && (!opts.merge || opts.earlier.len() > 2) {
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
@@ -192,6 +192,26 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
+// A file replacing a directory conflicts both at the file and below it.
+// Look in the consumed part of the tree: a sibling like d.txt can occur
+// between d and d/x, so the last consumed path alone is not enough.
+fn file_parent<H: HashKind>(tree: &crate::restore::Leaves<H>, end: usize, path: &[u8]) -> Result<bool> {
+    for (offset, _) in path.iter().enumerate().filter(|(_, b)| **b == b'/') {
+        let parent = path.get(..offset).ok_or_else(|| Error::corrupt("read-tree parent"))?;
+        let (mut low, mut high) = (0, end);
+        while low < high {
+            let mid = low + (high - low) / 2;
+            let (name, _) = tree.get(mid)?.ok_or_else(|| Error::corrupt("read-tree position"))?;
+            match name.cmp(parent) {
+                std::cmp::Ordering::Equal => return Ok(true),
+                std::cmp::Ordering::Less => low = mid + 1,
+                std::cmp::Ordering::Greater => high = mid,
+            }
+        }
+    }
+    Ok(false)
+}
+
 fn multi<H: HashKind>(
     ctx: &Context<'_>,
     store: &Store<'_, H>,
@@ -206,6 +226,16 @@ fn multi<H: HashKind>(
     if snapshot.index.conflicts().len() != 0 {
         return Err(Error::invalid("you need to resolve your current index first"));
     }
+    let mut verifier = if opts.verify_worktree {
+        if opts.recurse || ctx.repo.config.boolean("core.sparsecheckout", false)? {
+            return Err(Error::unsupported("recursive or sparse read-tree verification"));
+        }
+        Some((fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?, crate::effects::index::policy(ctx)?))
+    } else {
+        None
+    };
+    let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, b"")?;
+    let mut contents = Vec::new();
     let mut updates = Updates::for_image(&snapshot);
     updates.updated_workdir = true;
     updates.force_write = true;
@@ -242,15 +272,23 @@ fn multi<H: HashKind>(
             return Err(Error::unsupported("read-tree special flags"));
         }
         let index = cached.map(|e| Item { id: e.id, mode: e.mode });
-        let directory = |e: Option<(&[u8], Item<H>)>| {
-            e.is_some_and(|(name, _)| name.strip_prefix(path).is_some_and(|tail| tail.starts_with(b"/")))
+        let directory = |tree: &Leaves<H>, e: Option<(&[u8], Item<H>)>, end| -> Result<bool> {
+            if let Some(tail) = e.and_then(|(name, _)| name.strip_prefix(path)) {
+                if tail.starts_with(b"/") {
+                    return Ok(true);
+                }
+                if tail.first().is_some_and(|c| *c < b'/') && tree.first_descendant(path)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            file_parent(tree, end, path)
         };
         let trees = if ancestor.is_some() {
             Trees::Three {
                 base,
                 ours: old,
-                ours_directory: directory(b),
-                theirs_directory: directory(c),
+                ours_directory: old.is_none() && target.is_some() && directory(&left, b, j)?,
+                theirs_directory: target.is_none() && old.is_some() && directory(&right, c, k)?,
                 aggressive: opts.aggressive,
             }
         } else {
@@ -261,9 +299,35 @@ fn multi<H: HashKind>(
             state.path.check_symlink(hfs, true)?;
         }
         let stage = |n, item: Item<H>| Action::Stage(n, item.id, item.mode, StatData::default(), Default::default());
-        match state.decide(Mode::IndexOnly).map_err(|_| {
+        let change = state.decide(Mode::IndexOnly).map_err(|_| {
             Error::invalid(format!("Entry '{}' would be overwritten by merge", String::from_utf8_lossy(path)))
-        })? {
+        })?;
+        // Without -u Git checks replaced entries, but never checks for
+        // untracked obstructions: no working files will be written.
+        if let (Some((cleaner, policy)), Some(e)) = (&mut verifier, cached)
+            && !matches!(change, Change::Keep)
+        {
+            if e.flags.assume_valid || e.mode == 0o160000 {
+                return Err(Error::unsupported("read-tree special worktree entry"));
+            }
+            if let Some(file) = cleaner.stat(path)? {
+                let status = e.stat.compare(e.mode, &file.stat, file.mode, *policy, e.id == empty, false);
+                if status != fori_index::Comparison::Clean {
+                    return Err(Error::unsupported("read-tree worktree verification"));
+                }
+                if e.stat.is_racy(e.mode, snapshot.timestamp(), policy.nanoseconds) {
+                    if cleaner.would_convert(path)? {
+                        return Err(Error::unsupported("read-tree racy conversion"));
+                    }
+                    contents.clear();
+                    cleaner.read(path, &file, &mut contents)?;
+                    if fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, &contents)? != e.id {
+                        return Err(Error::invalid("entry not up to date"));
+                    }
+                }
+            }
+        }
+        match change {
             Change::Keep => exact &= index == target,
             Change::Replace(None) => updates.push(path, Action::Remove),
             Change::Replace(Some(item)) => {

@@ -49,7 +49,7 @@ impl BasePacks {
                 }
                 continue;
             }
-            if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
+            if fori_odb::temporary_pack(&pack.path) || Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
                 continue;
             }
             if largest.is_none_or(|prior| prior.size() < pack.size()) {
@@ -128,6 +128,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg.as_bytes() {
             b"--quiet" => opts.quiet = true,
             b"--no-quiet" => opts.quiet = false,
+            b"--local" | b"--no-local" => opts.local = arg == "--local",
             b"--no-write-bitmap-index" => bitmap = false,
             b"--write-bitmap-index" => bitmap = true,
             b"--keep-pack" => {
@@ -485,6 +486,11 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             return Err(Error::unsupported("special pack sidecars"));
         }
         if opts.selection == Selection::Incremental || bases.contains(&pack.path) || !unmarked(&pack.path) {
+            // A marker or --keep-pack protects the pair, but cannot make a
+            // temporary basename a durable source of replacement coverage.
+            if fori_odb::temporary_pack(&pack.path) {
+                continue;
+            }
             for i in 0..pack.catalog.count() {
                 skip.insert(pack.catalog.id(i)?);
             }

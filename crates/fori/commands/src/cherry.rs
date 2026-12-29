@@ -1,7 +1,7 @@
-use crate::{Context, ExitStatus, patch_id::Fingerprints, ranges, revision};
-use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
+use crate::{Context, ExitStatus, patch_id::Upstream, ranges, revision};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
-use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut verbose = false;
@@ -31,11 +31,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha256 => compare::<Sha256>(ctx, &names, verbose, width),
     }
 }
-struct Candidate<H: HashKind> {
-    base: Option<Id<H>>,
-    tree: Id<H>,
-    digest: Option<Id<H>>,
-}
 fn compare<H: HashKind>(
     ctx: &mut Context<'_>,
     names: &[&[u8]],
@@ -58,64 +53,44 @@ fn compare<H: HashKind>(
         Some(n) => n.max(4).min(2 * H::LEN),
     };
     let mut history = ranges::history(ctx, &store)?;
-    let mut entries: HashMap<Id<H>, Vec<Candidate<H>>> = HashMap::new();
-    let mut fingerprints = Fingerprints::default();
+    let mut patches = Upstream::collect(&store, &mut history, upstream, head)?;
     let mut page = Page::default();
     let mut buf = Vec::new();
     let mut out = Vec::new();
-    for (tip, exclude, reverse) in [(upstream, std::slice::from_ref(&head), false), (head, excluded.as_slice(), true)] {
-        let mut opts = Options { reverse, ..Default::default() };
-        opts.parents.max = Some(1);
-        let mut walk = history.excluding(&[tip], exclude, opts)?;
-        while walk.read_page(Need::Bodies, 256, &mut page)? {
-            for (id, raw) in page.bodies() {
-                let commit = Commit::<H>::parse(raw)?;
-                let base = commit.parents().next().map(|p| revision::tree(&store, p, &mut buf)).transpose()?;
-                let header = fingerprints.compute(&store, base, commit.tree, true)?;
-                if !reverse {
-                    entries.entry(header).or_default().push(Candidate { base, tree: commit.tree, digest: None });
-                    continue;
-                }
-                let mut sign = b'+';
-                if let Some(matches) = entries.get_mut(&header) {
-                    let digest = fingerprints.compute(&store, base, commit.tree, false)?;
-                    for item in matches {
-                        if item.digest.is_none() {
-                            item.digest = Some(fingerprints.compute(&store, item.base, item.tree, false)?);
-                        }
-                        if item.digest == Some(digest) {
-                            sign = b'-';
-                            break;
-                        }
-                    }
-                }
-                out.extend_from_slice(&[sign, b' ']);
-                let hex = id.hex();
-                if minimum >= 2 * H::LEN {
-                    out.extend_from_slice(hex.as_bytes());
-                } else {
-                    out.extend_from_slice(revision::abbreviated(&store, id, &hex, minimum)?);
-                }
-                if verbose {
-                    if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-                        return Err(Error::unsupported("cherry encoding"));
-                    }
-                    out.push(b' ');
-                    for (n, line) in commit
-                        .message()
-                        .split(|&b| b == b'\n')
-                        .skip_while(|s| s.trim_ascii().is_empty())
-                        .take_while(|s| !s.trim_ascii().is_empty())
-                        .enumerate()
-                    {
-                        if n != 0 {
-                            out.push(b' ');
-                        }
-                        out.extend_from_slice(line.trim_ascii_end());
-                    }
-                }
-                out.push(b'\n');
+    let mut opts = Options { reverse: true, ..Default::default() };
+    opts.parents.max = Some(1);
+    let mut walk = history.excluding(&[head], &excluded, opts)?;
+    while walk.read_page(Need::Bodies, 256, &mut page)? {
+        for (id, raw) in page.bodies() {
+            let commit = Commit::<H>::parse(raw)?;
+            let base = commit.parents().next().map(|p| revision::tree(&store, p, &mut buf)).transpose()?;
+            let sign = if patches.contains(&store, base, commit.tree)? { b'-' } else { b'+' };
+            out.extend_from_slice(&[sign, b' ']);
+            let hex = id.hex();
+            if minimum >= 2 * H::LEN {
+                out.extend_from_slice(hex.as_bytes());
+            } else {
+                out.extend_from_slice(revision::abbreviated(&store, id, &hex, minimum)?);
             }
+            if verbose {
+                if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
+                    return Err(Error::unsupported("cherry encoding"));
+                }
+                out.push(b' ');
+                for (n, line) in commit
+                    .message()
+                    .split(|&b| b == b'\n')
+                    .skip_while(|s| s.trim_ascii().is_empty())
+                    .take_while(|s| !s.trim_ascii().is_empty())
+                    .enumerate()
+                {
+                    if n != 0 {
+                        out.push(b' ');
+                    }
+                    out.extend_from_slice(line.trim_ascii_end());
+                }
+            }
+            out.push(b'\n');
         }
     }
     ctx.out.write_all(&out).map_err(crate::output_error)?;

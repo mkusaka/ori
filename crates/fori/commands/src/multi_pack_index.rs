@@ -11,7 +11,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut dir = ctx.repo.layout.objects_dir.clone();
+    let mut dir = None;
     let mut action: Option<&[u8]> = None;
     let mut bitmap = false;
     let mut progress = false;
@@ -25,11 +25,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--stdin-packs" | b"--no-stdin-packs" if action == Some(b"write") => stdin_packs = arg == "--stdin-packs",
             b"--object-dir" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                dir = ctx.cwd.join(value);
+                dir = Some(object_dir(&ctx.cwd, value)?);
             }
             value if value.starts_with(b"--object-dir=") => {
-                dir = ctx.cwd.join(OsStr::from_bytes(value.strip_prefix(b"--object-dir=").unwrap_or_default()));
+                let value = OsStr::from_bytes(value.strip_prefix(b"--object-dir=").unwrap_or_default());
+                dir = Some(object_dir(&ctx.cwd, value)?);
             }
+            b"--no-object-dir" => dir = None,
             b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => {
                 fori_core::trace::mode(&arg.to_string_lossy());
                 action = Some(arg.as_bytes());
@@ -66,10 +68,37 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"repack") => Action::Repack(batch),
         _ => return Ok(ExitStatus::Usage),
     };
-    let dir = dir.canonicalize().map_err(|e| Error::io("open object directory", &dir, e))?;
+    let dir = match dir {
+        Some(dir) => dir,
+        None => {
+            let root = &ctx.repo.layout.objects_dir;
+            root.canonicalize().map_err(|e| Error::io("open object directory", root, e))?
+        }
+    };
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, &dir, action, progress),
         Format::Sha256 => execute::<Sha256>(ctx, &dir, action, progress),
+    }
+}
+
+fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
+    if value.is_empty() {
+        return Err(Error::invalid("The empty string is not a valid path"));
+    }
+    let path = cwd.join(value);
+    match path.canonicalize() {
+        Ok(dir) => Ok(dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            // Git real_pathdup permits a missing final component. It cannot
+            // be a known object directory; do not create it or its parent.
+            if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+                && let Ok(base) = parent.canonicalize()
+            {
+                return Ok(base.join(name));
+            }
+            Err(Error::io("open object directory", path, err))
+        }
+        Err(err) => Err(Error::io("open object directory", path, err)),
     }
 }
 
@@ -83,7 +112,10 @@ enum Action<'a> {
 fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|root| root == dir) {
-        return Err(Error::unsupported("unknown object directory"));
+        return Err(Error::invalid(format!(
+            "object directory is not an alternate of the current repository: '{}'",
+            dir.display()
+        )));
     }
     if matches!(action, Action::Verify) {
         return verify(ctx, &store, dir, progress);

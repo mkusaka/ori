@@ -121,12 +121,33 @@ fn changed<H: HashKind>(ctx: &Context<'_>, machine: &super::Replay<'_, H>, head:
     Ok(staged || dirty)
 }
 
-fn word(line: &[u8]) -> (&[u8], &[u8]) {
+pub(super) fn word(line: &[u8]) -> (&[u8], &[u8]) {
     let mut fields = line.trim_ascii_start().splitn(2, u8::is_ascii_whitespace);
     (fields.next().unwrap_or_default(), fields.next().unwrap_or_default().trim_ascii_start())
 }
 
-fn render<H: HashKind>(
+fn command(op: &[u8]) -> Option<&'static [u8]> {
+    Some(match op {
+        b"" => b"",
+        s if s.starts_with(b"#") => b"",
+        b"p" | b"pick" => b"pick",
+        b"r" | b"reword" => b"reword",
+        b"e" | b"edit" => b"edit",
+        b"s" | b"squash" => b"squash",
+        b"f" | b"fixup" => b"fixup",
+        b"d" | b"drop" => b"drop",
+        b"b" | b"break" => b"break",
+        b"x" | b"exec" => b"exec",
+        b"l" | b"label" => b"label",
+        b"t" | b"reset" => b"reset",
+        b"u" | b"update-ref" => b"update-ref",
+        b"m" | b"merge" => b"merge",
+        b"noop" => b"noop",
+        _ => return None,
+    })
+}
+
+pub(super) fn render<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     raw: &[u8],
@@ -135,24 +156,10 @@ fn render<H: HashKind>(
     let mut out = Vec::new();
     for line in raw.split(|b| *b == b'\n') {
         let (op, mut arg) = word(line);
-        let action: &[u8] = match op {
-            b"" => continue,
-            s if s.starts_with(b"#") => continue,
-            b"p" | b"pick" => b"pick",
-            b"r" | b"reword" => b"reword",
-            b"e" | b"edit" => b"edit",
-            b"s" | b"squash" => b"squash",
-            b"f" | b"fixup" => b"fixup",
-            b"d" | b"drop" => b"drop",
-            b"b" | b"break" => b"break",
-            b"x" | b"exec" => b"exec",
-            b"l" | b"label" => b"label",
-            b"t" | b"reset" => b"reset",
-            b"u" | b"update-ref" => b"update-ref",
-            b"m" | b"merge" => b"merge",
-            b"noop" => b"noop",
-            _ => return Err(Error::invalid("invalid rebase command")),
-        };
+        let action = command(op).ok_or_else(|| Error::invalid("invalid rebase command"))?;
+        if action.is_empty() {
+            continue;
+        }
         out.extend_from_slice(action);
         let (flag, rest) = word(arg);
         let modifier = matches!(action, b"fixup" | b"merge") && matches!(flag, b"-c" | b"-C");
@@ -185,20 +192,61 @@ fn render<H: HashKind>(
     Ok(out)
 }
 
+fn help(ctx: &Context<'_>, text: &[u8]) -> Vec<u8> {
+    // Git rebase-interactive.c:append_todo_help switches the warning
+    // only in error mode. Do not substitute in commit subjects.
+    let mut out = Vec::new();
+    let strict = ctx.repo.config.get("rebase.missingcommitscheck").is_some_and(|s| s.eq_ignore_ascii_case(b"error"));
+    for line in text.split_inclusive(|&b| b == b'\n') {
+        if strict && line == b"# If you remove a line here THAT COMMIT WILL BE LOST.\n" {
+            out.extend_from_slice(b"# Do not remove any line. Use 'drop' explicitly to remove a commit.\n");
+        } else {
+            out.extend_from_slice(line);
+        }
+    }
+    out
+}
+
 pub(super) fn ongoing<H: HashKind>(ctx: &Context<'_>, todo: &[u8]) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let min = revision::minimum(&ctx.repo.config, &objects)?;
-    let mut template = render(ctx, &objects, todo, Some(min))?;
-    let mut backup = render(ctx, &objects, todo, None)?;
+    let dir = ctx.repo.layout.git_dir.join("rebase-merge");
+    let invalid = invalid_commands(todo);
+    let repair = invalid || crate::sequence::resume::read(&dir, "dropped")?.is_some();
+    let mut template = if invalid {
+        let mut lines = Vec::new();
+        for line in todo.split(|&b| b == b'\n') {
+            let (op, _) = word(line);
+            if !op.is_empty() && !op.starts_with(b"#") {
+                lines.extend_from_slice(line);
+                lines.push(b'\n');
+            }
+        }
+        lines
+    } else {
+        render(ctx, &objects, todo, Some(min))?
+    };
+    let mut backup = if repair { Vec::new() } else { render(ctx, &objects, todo, None)? };
     // Git sequencer.c append_todo_help, ongoing-rebase ending.
     let common = HELP
         .strip_suffix(b"# However, if you remove everything, the rebase will be aborted.\n#\n")
         .ok_or_else(|| Error::corrupt("invalid todo help"))?;
+    let common = help(ctx, common);
     for buf in [&mut template, &mut backup] {
-        buf.extend_from_slice(common);
+        buf.extend_from_slice(&common);
         buf.extend_from_slice(b"# You are editing the todo file of an ongoing interactive rebase.\n# To continue rebase after editing, run:\n#     git rebase --continue\n#\n");
     }
-    let Some(full) = edit(ctx, &objects, &backup, &template)? else { return Ok(ExitStatus::Failure) };
+    let baseline = if repair {
+        crate::sequence::resume::read(&dir, "git-rebase-todo.backup")?
+            .ok_or_else(|| Error::corrupt("missing rebase todo backup"))?
+    } else {
+        state::state(ctx, "rebase-merge/git-rebase-todo.backup", &backup)?;
+        backup
+    };
+    let Edited::Ready(full) = checked(ctx, &objects, &baseline, &template)? else { return Ok(ExitStatus::Failure) };
+    if repair {
+        state::discard(ctx, "rebase-merge/dropped")?;
+    }
     state::state(ctx, "rebase-merge/git-rebase-todo", &full)?;
     Ok(ExitStatus::Success)
 }
@@ -209,23 +257,54 @@ pub(super) fn initial<H: HashKind>(
     backup: &[u8],
     commands: usize,
     minimum: usize,
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Edited<Vec<u8>>> {
     let mut template =
         render(ctx, objects, backup.get(..commands).ok_or_else(|| Error::corrupt("invalid todo"))?, Some(minimum))?;
-    template.extend_from_slice(backup.get(commands..).ok_or_else(|| Error::corrupt("invalid todo"))?);
-    edit(ctx, objects, backup, &template)
+    let (lines, footer) = backup.split_at_checked(commands).ok_or_else(|| Error::corrupt("invalid todo"))?;
+    let footer = help(ctx, footer);
+    template.extend_from_slice(&footer);
+    state::state(ctx, "rebase-merge/git-rebase-todo.backup", &[lines, &footer].concat())?;
+    checked(ctx, objects, backup, &template)
 }
 
-fn edit<H: HashKind>(
+pub(super) enum Edited<T> {
+    Ready(T),
+    Cancelled,
+    Repair,
+}
+
+pub(super) fn invalid_commands(todo: &[u8]) -> bool {
+    let mut invalid = false;
+    for (i, line) in todo.split(|&b| b == b'\n').enumerate() {
+        let (op, _) = word(line);
+        if command(op).is_none() {
+            eprintln!("error: invalid command '{}'", String::from_utf8_lossy(op));
+            eprintln!("error: invalid line {}: {}", i.saturating_add(1), String::from_utf8_lossy(line));
+            invalid = true;
+        }
+    }
+    invalid
+}
+
+fn checked<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     backup: &[u8],
     template: &[u8],
-) -> Result<Option<Vec<u8>>> {
+) -> Result<Edited<Vec<u8>>> {
     let editor = std::env::var_os("GIT_SEQUENCE_EDITOR")
         .or_else(|| ctx.repo.config.get("sequence.editor").map(|v| OsString::from_vec(v.to_vec())))
         .or_else(|| crate::var::editor(&ctx.repo.config).map(OsString::from_vec))
         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
-    state::state(ctx, "rebase-merge/git-rebase-todo.backup", backup)?;
-    state::edit_todo(ctx, editor, template)?.map(|edited| render(ctx, objects, &edited, None)).transpose()
+    let Some(edited) = state::edit_todo(ctx, editor, template)? else { return Ok(Edited::Cancelled) };
+    if invalid_commands(&edited) {
+        eprintln!("{}", super::missing::ADVICE);
+        return Ok(Edited::Repair);
+    }
+    let full = render(ctx, objects, &edited, None)?;
+    if !full.is_empty() && super::missing::rejected(ctx, objects, backup, &full)? {
+        state::state(ctx, "rebase-merge/dropped", b"")?;
+        return Ok(Edited::Repair);
+    }
+    Ok(Edited::Ready(full))
 }

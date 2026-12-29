@@ -212,16 +212,21 @@ pub(super) fn open(
     if push.is_none() && config.raw("fetch.uriprotocols").is_some() {
         return Err(Error::unsupported("HTTP packfile URI downloads"));
     }
-    let mut options = settings(config, url)?;
+    let mut options = authenticated(config, cwd, url)?;
     options.report_post = push.is_some_and(|verbosity| verbosity >= 2);
+    fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
+        .map_err(super::transport_error)
+}
+
+pub(crate) fn authenticated(config: &Config, cwd: &std::path::Path, url: &[u8]) -> Result<Settings> {
+    let mut options = settings(config, url)?;
     options.credentials = Some(crate::credential::http_login(config, cwd, url)?);
     if options.proxy.contains(&b'@') {
         let mut proxy = crate::credential::http_login(config, cwd, &options.proxy)?;
         options.proxy_login = proxy.fill(b"").map_err(super::transport_error)?;
         options.proxy = super::anonymize(&options.proxy).into_owned();
     }
-    fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
-        .map_err(super::transport_error)
+    Ok(options)
 }
 
 #[cfg(test)]

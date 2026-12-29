@@ -45,6 +45,7 @@ pub(super) fn verify<H: HashKind>(
     let commits = history.excluding(&range.tips, &range.negative, opts)?.collect::<Result<Vec<_>>>()?;
     let mut check = Check {
         reader: store.reader(),
+        counts: Counts::default(),
         limit: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
             .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
         trees: HashSet::new(),
@@ -71,8 +72,24 @@ pub(super) fn verify<H: HashKind>(
     Ok(Some(ExitStatus::Success))
 }
 
+// Count reads, not unique IDs: the sets also contain trusted boundary
+// entries which were never loaded or checked. Report partial work on errors.
+#[derive(Default)]
+struct Counts {
+    trees: usize,
+    blobs: usize,
+}
+
+impl Drop for Counts {
+    fn drop(&mut self) {
+        fori_core::trace::number("connectivity", "trees_loaded", self.trees);
+        fori_core::trace::number("connectivity", "blobs_checked", self.blobs);
+    }
+}
+
 struct Check<'a, H: HashKind> {
     reader: Reader<'a, H>,
+    counts: Counts,
     limit: usize,
     trees: HashSet<Id<H>>,
     blobs: HashSet<Id<H>>,
@@ -97,6 +114,7 @@ impl<H: HashKind> Check<'_, H> {
             if self.reader.read(&id, &mut self.current)? != ObjectKind::Tree {
                 return Err(Error::corrupt("expected tree"));
             }
+            self.counts.trees = self.counts.trees.saturating_add(1);
             // Borrow names from the current tree. Only changed directories
             // need the corresponding subtrees of their parent commits.
             let mut dirs = HashMap::new();
@@ -111,6 +129,7 @@ impl<H: HashKind> Check<'_, H> {
                 if self.reader.read(&base, &mut self.previous)? != ObjectKind::Tree {
                     return Err(Error::corrupt("expected parent tree"));
                 }
+                self.counts.trees = self.counts.trees.saturating_add(1);
                 for row in TreeIter::<H>::new(&self.previous) {
                     let row = row?;
                     match row.item.mode {
@@ -140,8 +159,11 @@ impl<H: HashKind> Check<'_, H> {
                         }
                     }
                     0o040000 => (),
-                    _ if self.blobs.insert(row.item.id) && self.reader.header(&row.item.id)?.0 != ObjectKind::Blob => {
-                        return Err(Error::corrupt("expected blob"));
+                    _ if self.blobs.insert(row.item.id) => {
+                        self.counts.blobs = self.counts.blobs.saturating_add(1);
+                        if self.reader.header(&row.item.id)?.0 != ObjectKind::Blob {
+                            return Err(Error::corrupt("expected blob"));
+                        }
                     }
                     _ => (),
                 }

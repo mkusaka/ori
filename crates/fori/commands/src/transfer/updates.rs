@@ -297,7 +297,7 @@ pub(crate) fn remote_head<H: HashKind>(
             message: b"fetch",
         };
         // Even a create-only attempt that finds an existing HEAD runs preparing.
-        let committer = ctx.repo.config.committer()?;
+        let committer = ctx.repo.config.reflog_ident()?;
         let _ = effects::refs::try_publish_as(ctx, refs, &[edit], &committer)?;
         if let Some(old) = previous {
             let (description, old_name): (&[u8], Vec<u8>) = match old {

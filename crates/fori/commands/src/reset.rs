@@ -201,7 +201,7 @@ fn checked<H: HashKind>(
         Vec::new()
     } else {
         refs::log_policy(ctx)?;
-        ctx.repo.config.committer()?
+        ctx.repo.config.reflog_ident()?
     };
     if matches!(opts.kind, Kind::Soft | Kind::Keep)
         && (git.join("MERGE_HEAD").exists()

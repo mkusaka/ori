@@ -644,6 +644,14 @@ impl LogDiff {
         self.opts.stat && self.opts.patch
     }
 
+    pub(crate) fn mail(ctx: &Context<'_>, args: &[OsString], binary: bool) -> Result<Self> {
+        let mut diff = Self::parse(ctx, args)?;
+        if binary {
+            diff.opts.binary_level = Some(options::binary_level(&ctx.repo.config)?);
+        }
+        Ok(diff)
+    }
+
     pub(crate) fn with_merge_summary(mut self) -> Self {
         self.opts.merge_summary = Some(self.high);
         self

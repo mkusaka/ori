@@ -68,6 +68,14 @@ fn collapsed() {
     }
     assert!(matches!(literal(&repo, &image, b"keep/file", Untracked::All).unwrap(), Literal::Tracked { .. }));
     assert!(literal(&repo, &image, b"skip/file", Untracked::All).is_err());
+    // Exercise the worker path independently of the filesystem's clock
+    // resolution. Reusing this slot also tests ordering across partitions.
+    let slots = vec![image.slot(0).unwrap(); 512];
+    let policy = repo.policies().unwrap().stat;
+    let compare = || fori_work::compare_racy(&repo, &image, policy, &slots, |slot| (*slot, None));
+    assert_eq!(compare(), Some(vec![true; slots.len()]));
+    fs::write("keep/.gitattributes", b"file filter=custom\n").unwrap();
+    assert!(compare().is_none());
     fs::create_dir("skip").unwrap();
     assert!(scan(&repo, &image, Untracked::All).is_err());
 }

@@ -58,7 +58,7 @@ pub(super) fn read(root: &Path) -> Result<Option<Config>> {
     contents(root)?.map(|(bytes, _)| parse(&bytes)).transpose()
 }
 
-pub(super) fn contents(root: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>> {
+pub(crate) fn contents(root: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>> {
     let path = root.join(".gitmodules");
     let fd = match open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => fd,

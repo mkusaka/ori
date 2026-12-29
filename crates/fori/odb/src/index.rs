@@ -22,6 +22,7 @@ pub struct Index<H: HashKind> {
     offsets: Option<usize>,
     pub(super) count: usize,
     reverse: OnceLock<Vec<(u64, usize)>>,
+    display_order: OnceLock<Vec<(u64, usize)>>,
     rev: OnceLock<Option<Table>>,
 }
 /// Identity of the pack whose contents were checked against this index.
@@ -132,6 +133,7 @@ impl<H: HashKind> Index<H> {
             verified: Default::default(),
             repack: Default::default(),
             reverse: Default::default(),
+            display_order: Default::default(),
             rev: Default::default(),
         })
     }

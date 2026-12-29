@@ -43,21 +43,62 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         if skip < w.used as u64 {
             return Ok(&w.bytes[skip as usize..w.used]);
         }
-        // A header probe or a single tip usually fits in one page. Once a
-        // reader needs another window, keep the larger read-ahead for scans.
-        if w.bytes.len() < 65536 {
-            w.bytes.resize(if w.bytes.is_empty() { 4096 } else { 65536 }, 0);
+        // Consecutive reads are a scan or a large object. A jump is often
+        // a tree followed by its parent just before it in the same page.
+        const PAGE: usize = 4096;
+        let sequential = w.used != 0 && skip.saturating_sub(w.used as u64) < PAGE as u64;
+        let start = if w.used != 0 && !sequential && w.bytes.len() == PAGE { pos & !(PAGE as u64 - 1) } else { pos };
+        if w.bytes.is_empty() {
+            w.bytes.resize(PAGE, 0);
+        } else if sequential && w.bytes.len() == PAGE {
+            w.bytes.resize(65536, 0);
         }
         w.used = 0;
-        let mut source = Region { file: self.region.file, pos, end: self.region.end };
+        let mut source = Region { file: self.region.file, pos: start, end: self.region.end };
         w.used = source.read(&mut w.bytes)?;
-        w.start = pos;
-        Ok(&w.bytes[..w.used])
+        w.start = start;
+        let offset = (pos - start) as usize;
+        if offset != 0 && w.used <= offset {
+            // A short pread of the page prefix says nothing about the target.
+            w.used = 0;
+            source.pos = pos;
+            w.used = source.read(&mut w.bytes)?;
+            w.start = pos;
+            return Ok(&w.bytes[..w.used]);
+        }
+        Ok(&w.bytes[offset..w.used])
     }
     fn consume(&mut self, n: usize) {
         self.region.pos = self.region.pos.saturating_add(n as u64);
     }
 }
+#[test]
+fn random_probes_share_a_page_before_scanning() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = file.metadata()?.len();
+    let mut window = Window::<Sha1>::default();
+    let pack = Id::null();
+    for pos in [12, 50342, 38194, 37921] {
+        let mut expected = [0; 64];
+        let mut actual = [0; 64];
+        file.read_exact_at(&mut expected, pos)?;
+        window.cursor(pack, Region { file: &file, pos, end }).read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+        assert_eq!(window.bytes.len(), 4096);
+    }
+    assert_eq!(window.start, 36864);
+    let mut actual = [0; 64];
+    let mut expected = [0; 64];
+    file.read_exact_at(&mut expected, 40950)?;
+    window.cursor(pack, Region { file: &file, pos: 40950, end }).read_exact(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert_eq!(window.bytes.len(), 65536);
+    Ok(())
+}
+
 impl<H: HashKind> Read for Cursor<'_, H> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.fill_buf()?.read(buf)?;

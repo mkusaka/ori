@@ -22,31 +22,20 @@ struct Options {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut paths = Vec::new();
-    let mut literal = false;
-    for arg in args {
-        let word = arg.as_bytes();
-        if !literal && word.starts_with(b"-") {
-            match word {
-                b"--" => literal = true,
-                b"--force" => opts.force = true,
-                b"--sparse" => opts.sparse = true,
-                b"--dry-run" => opts.dry = true,
-                b"--verbose" => opts.verbose = true,
-                _ => {
-                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
-                        match ch {
-                            b'f' => opts.force = true,
-                            b'k' => opts.keep_going = true,
-                            b'v' => opts.verbose = true,
-                            b'n' => opts.dry = true,
-                            _ => return Err(Error::unsupported("mv option")),
-                        }
-                    }
-                }
+    use crate::options::Argument::{Flag, Operand};
+    let mut args = crate::options::Flags::new(args);
+    while let Some(arg) = args.next() {
+        match arg {
+            Flag(b"f" | b"--force") => opts.force = true,
+            Flag(b"--sparse") => opts.sparse = true,
+            Flag(b"n" | b"--dry-run") => opts.dry = true,
+            Flag(b"v" | b"--verbose") => opts.verbose = true,
+            Flag(b"k") => opts.keep_going = true,
+            Flag(_) => return Err(Error::unsupported("mv option")),
+            Operand(path) => {
+                opts.destination_dir = path.as_bytes().ends_with(b"/");
+                paths.push(add::normalize(&ctx.repo.layout.prefix, path.as_bytes())?);
             }
-        } else {
-            opts.destination_dir = word.ends_with(b"/");
-            paths.push(add::normalize(&ctx.repo.layout.prefix, word)?);
         }
     }
     if paths.len() < 2 {

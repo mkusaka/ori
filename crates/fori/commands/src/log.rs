@@ -573,7 +573,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     {
         fmt.map.load_once(ctx)?;
     } else if fmt.custom().is_some()
-        || fmt.use_map && !matches!(fmt.style.as_slice(), b"oneline" | b"raw" | b"reference")
+        || fmt.use_map
+            && (filter.as_ref().is_some_and(search::Filter::identities)
+                || !matches!(fmt.style.as_slice(), b"oneline" | b"raw" | b"reference"))
     {
         fmt.map.load(ctx)?;
     }
@@ -753,12 +755,24 @@ fn decorations<H: HashKind>(
     let separator = [punctuation, b", ", reset].concat();
     let mut current = Vec::new();
     let mut buf = Vec::new();
+    let replace_base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
+    let replace_prefix = replace_base.as_deref().map(OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
+    let replacements =
+        ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none();
     ranges::ref_pages(refs, b"refs/", |page| {
         for row in page.rows() {
             let tag = row.name.starts_with(b"refs/tags/");
             if !filter.accepts(row.name) {
                 continue;
             }
+            // A replacement names the original object in its refname, not
+            // in its target. Decorate the visible original ID only.
+            let replaced = if let Some(hex) = row.name.strip_prefix(replace_prefix) {
+                let Some(id) = Id::<H>::from_hex(hex).filter(|_| replacements) else { continue };
+                Some(id)
+            } else {
+                None
+            };
             if !filter.all
                 && filter.include.is_empty()
                 && filter.exclude.is_empty()
@@ -767,11 +781,13 @@ fn decorations<H: HashKind>(
                 && row.name != b"refs/stash"
                 && !row.name.starts_with(b"refs/heads/")
                 && !row.name.starts_with(b"refs/remotes/")
-                && !row.name.starts_with(b"refs/replace/")
+                && replaced.is_none()
             {
                 continue;
             }
-            let short = if fmt.full {
+            let short = if replaced.is_some() {
+                b"replaced".as_slice()
+            } else if fmt.full {
                 row.name
             } else {
                 row.name
@@ -780,8 +796,12 @@ fn decorations<H: HashKind>(
                     .or_else(|| row.name.strip_prefix(b"refs/tags/"))
                     .unwrap_or(row.name)
             };
-            let id = if tag { peel(store, row.id, Peel::Tags, &mut buf)?.0 } else { row.id };
-            let colour = if tag {
+            let id = if tag { peel(store, row.id, Peel::Tags, &mut buf)?.0 } else { replaced.unwrap_or(row.id) };
+            let colour = if replaced.is_some() {
+                colours.slot("grafted", b"\x1b[1;34m")
+            } else if row.name == b"refs/stash" {
+                colours.slot("stash", b"\x1b[1;35m")
+            } else if tag {
                 colours.slot("tag", b"\x1b[1;33m")
             } else if row.name.starts_with(b"refs/remotes/") {
                 colours.slot("remotebranch", b"\x1b[1;31m")
@@ -844,7 +864,13 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut trees = crate::show::Trees::new(&store);
     trees.single = single;
     trees.display_only = true;
-    let mut history = if single { None } else { Some(ranges::display_history(ctx, &store)?.for_display()) };
+    let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
+    let mut history = if single {
+        None
+    } else {
+        let overrides = ranges::display_replacements(ctx, &*refs)?;
+        Some(ranges::history_with(ctx, &store, overrides)?.for_display())
+    };
     let mut page = Page::default();
     let width = Id::<H>::null().hex().as_bytes().len();
     let minimum = match opts.minimum {
@@ -864,7 +890,6 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut names = HashMap::new();
     let mut head = None;
     if only_head || decorate {
-        let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
         let resolved = revision::initial_head(ctx, &*refs)?;
         if implicit
             && resolved.id.is_none()
@@ -887,7 +912,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     {
         history.simplify_by_decoration(names.keys().copied());
     }
-    let mut notes = opts.notes.resolve(ctx, &store)?;
+    let mut notes = opts.notes.resolve_with(ctx, &store, &*refs)?;
     let mut note_buf = Vec::new();
 
     let mut range = ranges::Range::display();
@@ -930,7 +955,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 resolved.id
             }
         };
-        let mut replacements = single.then(|| ranges::display_replacements(ctx)).transpose()?;
+        let mut replacements = single.then(|| ranges::display_replacements(ctx, &*refs)).transpose()?;
         if let Some(overrides) = &mut replacements {
             ranges::read_grafts(ctx, overrides)?;
         }
@@ -1053,6 +1078,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut note = Vec::new();
     let mut converted = Vec::new();
     let mut highlighted = Vec::new();
+    let mut grep_line = Vec::new();
     // Empty --format= suppresses the entire heading, including the
     // separator before patch/stat output. --pretty=format: still separates.
     let heading = opts.fmt.style != b"tformat:";
@@ -1102,6 +1128,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 let indent = graph.as_ref().map_or(0, |g| g.indent(id, original.parents().count()));
                 diff.stat_indent(indent.saturating_add(opts.graph.prefix.len()));
             }
+            if let Some(g) = &graph
+                && opts.fmt.custom().is_some()
+            {
+                opts.fmt.graph_margin = g.indent(id, original.parents().count());
+            }
             let encoding = original.encoding();
             let bytes = opts.encoding.convert(encoding, raw, &mut converted)?;
             let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::<H>::parse(bytes)? };
@@ -1121,7 +1152,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             let parent = parents.next();
             let merge = parents.next().is_some();
             if let Some(filter) = &opts.filter
-                && !filter.matches(raw, commit.message())?
+                && !filter.matches(raw, commit.message(), &opts.fmt, &mut grep_line)?
             {
                 continue;
             }
@@ -1183,7 +1214,12 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                     let mut kept = Vec::new();
                     for p in previous.drain(..) {
                         store.read(&p, &mut parent_body)?;
-                        if filter.matches(&parent_body, Commit::<H>::parse(&parent_body)?.message())? {
+                        if filter.matches(
+                            &parent_body,
+                            Commit::<H>::parse(&parent_body)?.message(),
+                            &opts.fmt,
+                            &mut grep_line,
+                        )? {
                             kept.push(p);
                         }
                     }
@@ -1367,7 +1403,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                             }
                             let future = Commit::<H>::parse(data)?;
                             if let Some(filter) = &opts.filter
-                                && !filter.matches(data, future.message())?
+                                && !filter.matches(data, future.message(), &opts.fmt, &mut grep_line)?
                             {
                                 continue;
                             }

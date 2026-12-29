@@ -336,6 +336,9 @@ impl Filters {
                 failure(io::Error::other("filter declined input"))
             }
             Err(e) => {
+                // Unlike status=error or status=abort, a broken conversation
+                // forces a restart. Even optional filters report that failure.
+                let _ = writeln!(io::stderr(), "error: external filter '{}' failed", String::from_utf8_lossy(cmd));
                 let _ = p.child.kill();
                 self.running.remove(cmd);
                 failure(e)

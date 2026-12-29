@@ -109,6 +109,15 @@ impl<'a> Spec<'a> {
         capture(self.source, name).is_some()
     }
 
+    pub(crate) fn mapped(self, name: &[u8]) -> Result<Option<Vec<u8>>> {
+        if self.destination.is_none() || !self.matches(name) {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        self.expand(name, &mut out)?;
+        Ok(Some(out))
+    }
+
     /// `out` is reused across remote rows. A shorthand source may already
     /// have been disambiguated by the caller before mapping.
     pub(crate) fn expand(self, name: &[u8], out: &mut Vec<u8>) -> Result<()> {

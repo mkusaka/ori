@@ -5,7 +5,7 @@ on:
       part:
         description: Checks to run
         type: choice
-        options: [races, kills, series, all]
+        options: [races, kills, series, effects, all]
         default: all
       kinds:
         description: 'Space separated: sha1-reftable sha256-reftable sha256-files sha1-files (empty: all)'
@@ -35,6 +35,7 @@ jobs:
     outputs:
       races: ${{ steps.plan.outputs.races }}
       kills: ${{ steps.plan.outputs.kills }}
+      effects: ${{ steps.plan.outputs.effects }}
       series: ${{ steps.plan.outputs.series }}
     steps:
       - &checkout
@@ -107,6 +108,31 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
+          path: run.log
+  effects:
+    needs: plan
+    if: needs.plan.outputs.effects != ''
+    name: writer sites ${{ matrix.shard }}
+    timeout-minutes: 29
+    strategy:
+      max-parallel: 4
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.effects) }}
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - *checkout
+      - uses: ./crates/fori/ci
+      - *trace
+      - shell: bash
+        env:
+          WRITERS: ${{ matrix.writers }}
+        run: |
+          read -ra names <<< "$WRITERS"
+          python3 -u "$SUITE/faults.py" --upstream "$FORI_GIT" --fori "$FORI" --effects "${names[@]}" 2>&1 | tee run.log
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: writer-sites-${{ matrix.shard }}
           path: run.log
   sequences:
     needs: plan

@@ -109,7 +109,7 @@ def summarize(row):
 
 def collect(args, root):
     bench.environment(root)
-    repo = bench.fixture(args.size, root)
+    repo = bench.fixture(args.size, root, root / "cache")
     os.chdir(repo)
     cases.history(bench.git, bench.TINY)
     bench.git("update-index", "--refresh")
@@ -186,7 +186,7 @@ def main():
     parser.add_argument("--b", type=Path, required=True)
     parser.add_argument("--ops", nargs="+", choices=COMMANDS, default=list(COMMANDS))
     parser.add_argument("--out", type=Path, default=Path("startup"))
-    parser.add_argument("--size", choices=("small", "linux"), default="small")
+    parser.add_argument("--size", choices=("small", "go", "linux"), default="small")
     parser.add_argument(
         "--counts-only",
         action="store_true",

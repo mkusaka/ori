@@ -31,6 +31,7 @@ pub(crate) enum Integration {
 
 #[derive(Clone, Default)]
 struct Options {
+    bundles_checked: bool,
     upload: Option<OsString>,
     recursion: Option<Mode>,
     integrate: Integration,
@@ -64,7 +65,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(ctx, args, &action(b"fetch", args), false, Integration::None)
+    execute(ctx, args, &action(b"fetch", args), false, Integration::None, false)
 }
 
 pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
@@ -117,7 +118,7 @@ pub(crate) fn run_as(
     integrate: Integration,
 ) -> Result<ExitStatus> {
     fori_core::trace::builtin("fetch", args);
-    fori_core::trace::with_packet_identity("fetch", || execute(ctx, args, action, true, integrate))
+    fori_core::trace::with_packet_identity("fetch", || execute(ctx, args, action, true, integrate, false))
 }
 
 fn execute(
@@ -126,8 +127,9 @@ fn execute(
     action: &[u8],
     inherited: bool,
     integrate: Integration,
+    bundles_checked: bool,
 ) -> Result<ExitStatus> {
-    let mut opts = Options { integrate, ..Default::default() };
+    let mut opts = Options { integrate, bundles_checked, ..Default::default() };
     let mut all = None;
     let mut many = false;
     let mut write_graph = None;
@@ -485,6 +487,12 @@ fn fetch_many(
             _ => (),
         }
     }
+    if !opts.dry_run && !names.is_empty() {
+        match ctx.repo.layout.format {
+            Format::Sha1 => crate::clone::bundles::update::<Sha1>(ctx)?,
+            Format::Sha256 => crate::clone::bundles::update::<Sha256>(ctx)?,
+        }
+    }
     // Git builtin/fetch.c:fetch_multiple clears the head once; each
     // child appends and keeps its own reflog action and transaction.
     if !opts.append && !opts.dry_run && !opts.no_head {
@@ -524,8 +532,13 @@ fn fetch_many(
         }
         child.push(name.clone());
         let status_for_remote = match inherited {
-            Some(action) => run_as(ctx, &child, action, Integration::None),
-            None => run(ctx, &child),
+            Some(action) => {
+                fori_core::trace::builtin("fetch", &child);
+                fori_core::trace::with_packet_identity("fetch", || {
+                    execute(ctx, &child, action, true, Integration::None, true)
+                })
+            }
+            None => execute(ctx, &child, &action(b"fetch", &child), false, Integration::None, true),
         };
         match status_for_remote {
             Ok(ExitStatus::Success) => (),
@@ -668,6 +681,9 @@ fn fetch<H: HashKind>(
                 );
             }
         }
+    }
+    if !opts.bundles_checked && !opts.dry_run {
+        crate::clone::bundles::update::<H>(ctx)?;
     }
     if opts.register && !opts.dry_run {
         receive::register(ctx, remote.name, options.filter)?;

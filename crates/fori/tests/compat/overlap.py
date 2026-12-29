@@ -76,11 +76,14 @@ static void gate(const char *kind, const char *path) {
         errno = saved;
         return;
     }
+    const char *next = getenv("OV_NEXT_PATH");
+    int again = next && !access(getenv("OV_GO"),F_OK);
+    if (again) tail = next;
     if (op && tail && (!strcmp(op,kind) || (!strcmp(op,"append") && !strcmp(kind,"rename"))) &&
         strlen(path) >= strlen(tail) &&
         (tail[0] != '.' || strstr(path,"pack/pack-")) &&
-        !strcmp(path + strlen(path) - strlen(tail), tail) && !mkdir(getenv("OV_HIT"),0700)) {
-        for (int n = 0; access(getenv("OV_GO"),F_OK); n++) {
+        !strcmp(path + strlen(path) - strlen(tail), tail) && !mkdir(getenv(again ? "OV_HIT2" : "OV_HIT"),0700)) {
+        for (int n = 0; access(getenv(again ? "OV_GO2" : "OV_GO"),F_OK); n++) {
             if (n > 90000) _exit(124);
             usleep(1000);
         }
@@ -107,7 +110,7 @@ FOPEN(fopen)
     if (flags & O_CREAT) { \
         va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
         gate("create",p); r = REAL(f)(p,flags,mode); if (r >= 0) gate("after-create",p); \
-    } else { if (getenv("OV_TRACE_FD")) gate("open",p); r = REAL(f)(p,flags); } \
+    } else { gate("open",p); r = REAL(f)(p,flags); } \
     if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)
 OPEN(open)
 #ifndef __APPLE__
@@ -198,23 +201,28 @@ class Repo:
             self.errors.append(detail)
 
     def overlap(self, first, point, second, *, pause_candidate=False, stdin=b'', other_input=b'',
-                held=(), receipt=None, success=(True, True)):
+                held=(), receipt=None, success=(True, True), expected_stdout=None, next_gate=None):
         """1 start, 2 intercept exactly point, 3 complete peer + receipt, 4 release."""
         op, path = point.split(' ', 1)
         hit, go = self.base / 'hit', self.base / 'go'
         left, right = (self.exe, GIT) if pause_candidate else (GIT, self.exe)
         env = dict(self.env, **self.trace, OV_OP=op, OV_PATH=path, OV_HIT=str(hit), OV_GO=str(go))
+        hit2, go2 = self.base / 'hit2', self.base / 'go2'
+        if next_gate:
+            env.update(OV_NEXT_PATH=next_gate[0], OV_HIT2=str(hit2), OV_GO2=str(go2))
         source = self.base / 'input'
         source.write_bytes(stdin)
         with source.open('rb') as inp, sp.Popen(argv(left, first), cwd=self.root, env=env,
                                               stdin=inp, stdout=sp.PIPE, stderr=sp.PIPE) as p:
             try:
-                end = time.monotonic() + TIMEOUT
-                while not hit.exists():
-                    if p.poll() is not None:
-                        raise AssertionError((first, 'missed ' + point, p.returncode, p.communicate()[1][:400]))
-                    check(time.monotonic() < end, (first, 'timeout at ' + point))
-                    time.sleep(.003)
+                def wait_for(marker, label):
+                    end = time.monotonic() + TIMEOUT
+                    while not marker.exists():
+                        if p.poll() is not None:
+                            raise AssertionError((first, 'missed ' + label, p.returncode, p.communicate()[1][:400]))
+                        check(time.monotonic() < end, (first, 'timeout at ' + label))
+                        time.sleep(.003)
+                wait_for(hit, point)
                 self.at_gate = {str(f.relative_to(self.dot)) for f in self.dot.rglob('*.lock')}
                 guards = {self.dot / f: (self.dot / f).stat().st_ino for f in held}
                 q = self.run(second, other_input, right)
@@ -222,10 +230,16 @@ class Repo:
                     self.expect(file.exists() and file.stat().st_ino == ino, 'foreign lock replaced: ' + file.name)
                 if receipt and not q.returncode:
                     receipt()
+                if next_gate and not q.returncode:
+                    go.touch()
+                    wait_for(hit2, next_gate[0])
+                    next_gate[1]()
             finally:
                 go.touch()
+                if next_gate:
+                    go2.touch()
                 try:
-                    _, err = p.communicate(timeout=TIMEOUT)
+                    out, err = p.communicate(timeout=TIMEOUT)
                 except sp.TimeoutExpired:
                     p.kill()
                     p.communicate()
@@ -236,6 +250,8 @@ class Repo:
             self.expect(status in (0, 1, 2, 128, 129, 255), f'{cmd}: abnormal status {status}')
             if want is not None and (status == 0) != want:
                 self.errors.append(f'{cmd}: exit {status} {msg[:180]!r}')
+        if expected_stdout is not None:
+            self.expect(out == expected_stdout, f'{first}: wrong body {out[:120]!r}')
         return p.returncode, q.returncode
 
     def snapshot(self, cwd=None):
@@ -504,14 +520,64 @@ def midx(r):
 @case('midx-expire')
 def midx_expire(r):
     blob = r.oid(':one')
-    r.git('pack-objects .git/objects/pack/pack', (blob + '\n').encode())
-    small = next(r.packs.glob('*.pack'))
-    r.git('repack -a')
-    large = next(p for p in r.packs.glob('*.pack') if p != small)
-    r.git('multi-pack-index write --preferred-pack=' + large.name)
-    r.overlap('multi-pack-index expire', 'after-rename multi-pack-index', 'multi-pack-index write',
+    cmd, _ = writers.prepare(r, 'expire-midx')
+    r.overlap(cmd, 'after-rename multi-pack-index', 'multi-pack-index write',
               pause_candidate=True, success=(None, True))
     r.expect(r.git('cat-file blob ' + blob) == b'one', 'lost duplicate during expiry')
+
+
+@case('add-staged-pack')
+@case('commit-staged-pack')
+def staged_pack(r):
+    # Compare a normal write with the same write while a peer's unpublished
+    # pack is readable. The peer is free to abandon its files at any time.
+    (r.root / 'three').write_bytes(b'three\n')
+    if r.name == 'add-staged-pack':
+        oid = r.git('hash-object -w three').decode()
+        cmd, ref = 'add three', ':three'
+    else:
+        r.git('add three')
+        tree = r.git('write-tree').decode()
+        oid = r.git(['commit-tree', tree, '-p', r.b, '-m', 'three']).decode()
+        cmd, ref = 'commit -qm three', 'HEAD'
+    loose = r.dot / 'objects' / oid[:2] / oid[2:]
+    prefix = r.packs / f'.tmp-{os.getpid()}-pack'
+    if r.exe != GIT:
+        r.git(['pack-objects', prefix], (oid + '\n').encode())
+    loose.unlink()
+    if r.exe != GIT:
+        check(r.run('cat-file -t ' + oid, exe=r.exe).returncode == 0, 'staged member not readable')
+    p = r.run(cmd, exe=r.exe)
+    r.detail.append(str(p.returncode))
+    check(not p.returncode, (cmd, p.returncode, p.stderr[:180]))
+    for file in r.packs.glob(prefix.name + '-*'):
+        file.unlink()
+    r.expect(r.oid(ref) == oid, 'writer published a different object')
+    r.expect(not r.run('cat-file -e ' + oid).returncode, 'entry has no stored object')
+
+
+@case('read-moved-twice')
+@case('read-loose-moved')
+@case('read-pack-moved')
+def read_moved(r):
+    oid = r.oid('HEAD:two')
+    if r.name == 'read-pack-moved':
+        r.git('repack -ad')
+        original, = r.packs.glob('pack-*.pack')
+        r.commit('three')  # force a different pack name
+    else:
+        original = r.dot / 'objects' / oid[:2] / oid[2:]
+    def move_again():
+        first_pack, = r.packs.glob('pack-*.pack')
+        r.commit('three')
+        r.git('repack -ad')
+        r.expect(not first_pack.exists(), 'second repack did not retire the first pack')
+
+    r.expect(original.is_file(), 'missing source before reader starts')
+    r.overlap('cat-file blob ' + oid, 'open ' + original.relative_to(r.dot).as_posix(),
+              'repack -ad', pause_candidate=True, expected_stdout=b'two\n',
+              next_gate=('.pack', move_again) if r.name == 'read-moved-twice' else None,
+              receipt=lambda: r.expect(not original.exists(), 'repack did not retire the source'))
 
 
 @case('pack')
@@ -734,7 +800,8 @@ def effect(r):
             r.expect(Path((r.dot / 'worktrees/linked/gitdir').read_text().strip()) == root / '.git', 'bad backlink')
             r.extra['moved'] = r.snapshot(root)
     elif name in ('sparse-set', 'split-index'):
-        r.overlap('add one', 'after-create index.lock', cmd, held=['index.lock'], success=(True, False))
+        r.overlap(cmd, 'after-create index.lock', 'add one', pause_candidate=True,
+                  held=['index.lock'], success=(True, False))
         r.extra['skip'] = r.git('ls-files -t')
         r.extra['shared'] = bool(r.git('rev-parse --shared-index-path'))
         r.extra['outside'] = (r.root / 'outside/file').exists()

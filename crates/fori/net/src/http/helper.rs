@@ -17,7 +17,7 @@ fn entity(input: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn run() -> io::Result<()> {
+fn run(optional: &mut bool) -> io::Result<()> {
     let mut input = io::stdin().lock();
     let mut header = [0; 2];
     input.read_exact(&mut header)?;
@@ -46,6 +46,7 @@ fn run() -> io::Result<()> {
     drop(input);
     let report = settings.report_post;
     let buffer = settings.post_buffer;
+    *optional = service.is_none();
     let mut rpc = Rpc::discover(&url, service, version, follow, settings)?;
     loop {
         let mut out = io::stdout().lock();
@@ -72,10 +73,12 @@ fn run() -> io::Result<()> {
 }
 
 fn main() -> std::process::ExitCode {
-    match run() {
+    let mut optional = false;
+    match run(&mut optional) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("fatal: HTTP transport: {error}");
+            let severity = if optional { "error" } else { "fatal" };
+            eprintln!("{severity}: HTTP transport: {error}");
             std::process::ExitCode::FAILURE
         }
     }

@@ -182,13 +182,16 @@ fn inventory<H: HashKind>(dir: &Path, mut replacements: Vec<Pack<H>>, names: Nam
             continue;
         }
         let Some(stem) = idx.file_stem().map(OsStrExt::as_bytes) else { continue };
-        let name = if let Some(tmp) = stem.strip_prefix(b".tmp-") {
-            // A foreign repack publishes .tmp-PID-pack-<digest>. Never use
-            // those files, even if its PID is absent in our namespace.
+        let name = if fori_odb::temporary_pack(&idx) {
+            // Only a full repack can retire a completed .tmp-PID-<digest>
+            // pair. It is never a durable basis for skipping a copy.
+            if !matches!(names, Names::FullRepack) {
+                continue;
+            }
+            let Some(tmp) = stem.strip_prefix(b".tmp-") else { continue };
             let mut parts = tmp.splitn(2, |&b| b == b'-');
             let (Some(pid), Some(hash)) = (parts.next(), parts.next()) else { continue };
-            if !matches!(names, Names::FullRepack)
-                || pid.is_empty()
+            if pid.is_empty()
                 || pid.starts_with(b"0")
                 || !pid.iter().all(u8::is_ascii_digit)
                 || std::str::from_utf8(pid).ok().and_then(|s| s.parse::<i32>().ok()).is_none()

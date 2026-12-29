@@ -361,6 +361,27 @@ def remove_directory(version, collapsed):
     return scenario
 
 
+def racy_preflight(version):
+    def scenario(r):
+        stamp = (1577880000,) * 2
+        for name in ('inside/a', 'inside/b', 'outside/c'):
+            os.utime(r.write(name, b'tracked\n'), stamp)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        # An absent sibling never needs the configured input conversion.
+        r.write('.git/info/attributes', b'inside/b working-tree-encoding=unknown-encoding\n')
+        (r.root / 'inside/b').unlink()
+        os.utime(r.root / '.git/index', stamp)
+        os.utime(r.write('inside/a', b'new\n'), stamp)
+        yield step('add', 'inside/a')
+        yield step('ls-files', '--sparse', '-t')
+        yield step('commit', '-qm', 'one file')
+        assert r.setup('show', 'HEAD:inside/b') == b'tracked\n'
+    return scenario
+
+
 def racy_siblings(version, collapsed):
     def scenario(r):
         stamp = 1577880000
@@ -404,8 +425,15 @@ def add_inside(version):
         r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
         r.write('inside/a', b'changed\n')
         yield step('add', 'inside/a')
+        r.write('inside/a', b'explicit\n')
+        yield step('add', '--sparse', 'inside/a')
+        yield step('ls-files', '--sparse', '-t')
         r.write('inside/new', b'new\n')
         yield step('add', 'inside/new')
+        r.write('inside/new2', b'second\n')
+        yield step('add', '--sparse', 'inside/new2')
+        r.write('inside/dir/file', b'directory\n')
+        yield step('add', '--sparse', 'inside')
         r.write('root', b'root\n')
         r.write('inside/sub/x', b'sub\n')
         yield step('add', '.')
@@ -497,6 +525,7 @@ cases.update({f'split.policy.v{v}': split_policy(v) for v in (2, 4)})
 cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
 cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
 cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
+cases.update({f'sparse.racy-preflight.v{v}': racy_preflight(v) for v in (2, 4)})
 cases.update({
     f'sparse.racy-siblings.v{v}.{form}': racy_siblings(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')

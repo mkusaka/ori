@@ -131,17 +131,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     if let Some(change) = plan.change {
         let Move { repo, dir, head, target, display } = change;
-        let mut child = Context {
-            repo,
-            cwd: dir,
-            out: &mut *ctx.out,
-            optional_locks: ctx.optional_locks,
-            overrides: ctx.overrides.clone(),
-            git_dir: None,
-            storage: Default::default(),
-            author_env: None,
-            paging: false,
-        };
+        let mut child = super::children::context(repo, dir, &ctx.overrides, ctx.out);
+        child.optional_locks = ctx.optional_locks;
         let target = match target {
             Destination::Local(id) => id,
             Destination::Fetch(request) => {
@@ -290,11 +281,6 @@ impl<H: HashKind> Plan<H> {
                 pending.push((entry.path, module.name, source, entry.id));
                 continue;
             }
-            // Git checks out a newly cloned gitlink even for merge/rebase:
-            // there is no local history to integrate until the next update.
-            if !matches!(strategy, Strategy::Checkout) {
-                return Err(Error::unsupported("merge or rebase in a populated submodule"));
-            }
             let repo = Repository::discover_child(&dir, &ctx.overrides)?;
             if repo.layout.format != H::FORMAT
                 || repo.layout.worktree.as_deref() != Some(&dir)
@@ -304,6 +290,13 @@ impl<H: HashKind> Plan<H> {
                 return Err(Error::invalid("unexpected submodule repository"));
             }
             let head = revision::head::<H>(&repo.layout)?.id;
+            // An up-to-date child needs no strategy invocation. A fetch can
+            // change the target, so reject unsupported transitions before it.
+            if !matches!(strategy, Strategy::Checkout)
+                && (self.opts.force || self.opts.remote || head != Some(entry.id))
+            {
+                return Err(Error::unsupported("merge or rebase in a populated submodule"));
+            }
             let target = if self.opts.remote {
                 let branch_key = format!("{key}.branch");
                 let branch = config.get(&branch_key).or_else(|| cfg.get(&branch_key)).unwrap_or(b"HEAD");
@@ -339,17 +332,7 @@ impl<H: HashKind> Plan<H> {
                     return Err(Error::unsupported("multiple or recursive submodule transitions"));
                 }
                 let mut sink = io::sink();
-                let child = Context {
-                    repo,
-                    cwd: dir.clone(),
-                    out: &mut sink,
-                    optional_locks: false,
-                    overrides: ctx.overrides.clone(),
-                    git_dir: None,
-                    storage: Default::default(),
-                    author_env: None,
-                    paging: false,
-                };
+                let child = super::children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
                 let target = match child.objects::<H>()?.header(&target) {
                     Ok((ObjectKind::Commit, _)) => Destination::Local(target),
                     Ok(_) => return Err(Error::invalid("submodule target is not a commit")),
@@ -364,17 +347,7 @@ impl<H: HashKind> Plan<H> {
                 self.change = Some(Move { repo: child.repo, dir, head, target, display });
             } else if self.opts.recursive {
                 let mut sink = io::sink();
-                let child = Context {
-                    repo,
-                    cwd: ctx.cwd.clone(),
-                    out: &mut sink,
-                    optional_locks: false,
-                    overrides: ctx.overrides.clone(),
-                    git_dir: None,
-                    storage: Default::default(),
-                    author_env: None,
-                    paging: false,
-                };
+                let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
                 self.visit(&child, &[], depth + 1)?;
             }
         }

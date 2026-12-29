@@ -266,7 +266,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
             return Err(Error::invalid(format!("submodule '{label}' gitfile is locked")));
         }
         refs::log_policy(&child)?;
-        child.repo.config.committer()?;
+        child.repo.config.reflog_ident()?;
         if !matches!(self.phase, Phase::Apply(..)) {
             let (depth, downloads) = match self.phase {
                 Phase::Check(n, downloads) => (n, downloads),

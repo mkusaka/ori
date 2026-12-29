@@ -24,6 +24,7 @@ struct Options {
     exclude: bool,
     exclude_files: Vec<OsString>,
     stage: bool,
+    undo: bool,
     unmerged: bool,
     tags: bool,
     valid: bool,
@@ -60,6 +61,8 @@ impl Options {
                 b"--no-empty-directory" => opts.no_empty_directory = true,
                 b"--empty-directory" => opts.no_empty_directory = false,
                 b"--stage" => opts.stage = true,
+                b"--resolve-undo" => opts.undo = true,
+                b"--no-resolve-undo" => opts.undo = false,
                 b"--unmerged" => opts.unmerged = true,
                 b"--exclude-standard" => opts.exclude = true,
                 b"--exclude-from" => {
@@ -113,7 +116,7 @@ impl Options {
             }
         }
         opts.stage |= opts.unmerged;
-        opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others);
+        opts.cached |= opts.stage || !(opts.deleted || opts.modified || opts.others || opts.undo);
         Ok(opts)
     }
 }
@@ -136,7 +139,7 @@ pub(super) fn with_defaults(
         if opts.eol || defaults != Default::default() {
             return Err(Error::unsupported("recursive ls-files eol or global pathspec"));
         }
-        if opts.deleted || opts.others || opts.unmerged || opts.modified {
+        if opts.deleted || opts.others || opts.unmerged || opts.modified || opts.undo {
             return Err(Error::invalid("ls-files --recurse-submodules unsupported mode"));
         }
         if opts.error_unmatch {
@@ -146,7 +149,7 @@ pub(super) fn with_defaults(
             return Err(Error::unsupported("recursive ls-files format or exclusions"));
         }
     }
-    if opts.format.is_some() && (opts.stage || opts.others || opts.tags) {
+    if opts.format.is_some() && (opts.stage || opts.others || opts.tags || opts.undo) {
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
@@ -299,6 +302,50 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             writeln!(self.bytes, "  dev: {}\tino: {}", s.dev, s.ino).map_err(output_error)?;
             writeln!(self.bytes, "  uid: {}\tgid: {}", s.uid, s.gid).map_err(output_error)?;
             writeln!(self.bytes, "  size: {}\tflags: {flags:x}", s.size).map_err(output_error)?;
+        }
+        Ok(())
+    }
+
+    fn undo(&mut self, base: &Snapshot<H>, config: &fori_repo::Config, out: &mut dyn Write) -> Result<()> {
+        let mut ids = Vec::new();
+        let mut widths = Vec::new();
+        if let Some(abbrev) = self.opts.abbrev {
+            let minimum = match abbrev {
+                Some(n) => n,
+                None => revision::minimum(config, self.store)?,
+            };
+            for entry in base.index.resolve_undo() {
+                ids.extend(entry?.stages.into_iter().flatten().map(|(_, id)| id));
+            }
+            widths.resize(ids.len(), 0);
+            self.store.abbreviations(&ids, minimum, &mut widths)?;
+        }
+        let mut widths = widths.into_iter();
+        for entry in base.index.resolve_undo() {
+            let entry = entry?;
+            let selected = self.selected(entry.path)?;
+            if selected {
+                self.path(entry.path)?;
+            }
+            for (stage, item) in (1..=3).zip(entry.stages) {
+                let Some((mode, id)) = item else { continue };
+                let width = widths.next();
+                if !selected {
+                    continue;
+                }
+                if self.opts.tags || self.opts.valid {
+                    self.bytes.extend_from_slice(b"U ");
+                }
+                write!(self.bytes, "{mode:06o} ").map_err(output_error)?;
+                let hex = id.hex();
+                self.bytes.extend_from_slice(width.and_then(|n| hex.as_bytes().get(..n)).unwrap_or(hex.as_bytes()));
+                write!(self.bytes, " {stage}\t").map_err(output_error)?;
+                self.bytes.extend_from_slice(&self.name);
+                self.bytes.push(if self.opts.zero { 0 } else { b'\n' });
+            }
+            if self.bytes.len() >= 65536 {
+                self.flush(out)?;
+            }
         }
         Ok(())
     }
@@ -579,6 +626,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 output.flush(ctx.out)?;
             }
         }
+    }
+    if opts.undo {
+        output.undo(&base, &ctx.repo.config, ctx.out)?;
     }
     output.flush(ctx.out)?;
     output.finish()

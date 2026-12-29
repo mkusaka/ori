@@ -5,6 +5,14 @@ use fori_diff::text::{Unified, Whitespace, rename::MAX_SCORE};
 use fori_repo::Pathspec;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
+pub(super) fn binary_level(config: &fori_repo::Config) -> Result<i32> {
+    let level = config.integer("core.compression", 1)?;
+    if !(-1..=9).contains(&level) {
+        return Err(Error::invalid("invalid core.compression"));
+    }
+    Ok(if level < 0 { 6 } else { level as i32 })
+}
+
 #[derive(Default, Clone, Copy, PartialEq)]
 pub(super) enum Names {
     #[default]
@@ -411,11 +419,7 @@ impl Options {
                 b"--no-abbrev" => options.abbrev = Some(usize::MAX),
                 b"--full-index" => options.full_index = true,
                 b"--binary" => {
-                    let level = config.integer("core.compression", 1)?;
-                    if !(-1..=9).contains(&level) {
-                        return Err(Error::invalid("invalid core.compression"));
-                    }
-                    options.binary_level = Some(if level < 0 { 6 } else { level as i32 });
+                    options.binary_level = Some(binary_level(config)?);
                     options.full_index = true;
                 }
                 b"--no-binary" => options.binary_level = None,

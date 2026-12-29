@@ -110,6 +110,17 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_status_replicas(self):
+        self.assertEqual(len(shards.runners("main")), 10)
+        self.assertEqual(len(shards.runners("fori-ci/bench-apfs-1")), 1)
+        replicas = shards.runners("fori-ci/ops-compact-status-1")
+        self.assertEqual(len(replicas), 5)
+        for platform, count in [("ubuntu-24.04-arm", 3), ("macos-26", 2)]:
+            jobs = [r for r in replicas if r["os"] == platform]
+            self.assertEqual(len({r["job"] for r in jobs}), count)
+            self.assertEqual(sum(r["pairs"] for r in jobs), 100)
+            self.assertTrue(all(r["pairs"] >= 20 and not r["pairs"] % 2 for r in jobs))
+
     def test_compact_queue(self):
         def coverage(rows):
             return sorted(

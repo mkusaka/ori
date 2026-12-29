@@ -196,7 +196,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStatus> {
     let store = crate::revision::display_refs::<H>(&ctx.repo.layout)?;
-    let objects = ctx.objects::<H>()?;
+    let objects = ctx.display_objects::<H>()?;
     let min = crate::revision::minimum(&ctx.repo.config, &objects)?;
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut rows = Vec::new();

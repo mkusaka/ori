@@ -1,3 +1,4 @@
+mod parallel;
 use super::{
     options::{Names, Options},
     queue::{Pair, Queue, name},
@@ -89,8 +90,23 @@ impl<'a, H: HashKind> Batches<'a, H> {
         out: &mut Render,
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
+        let workers = parallel::workers(q, opts);
+        if workers > 1 {
+            return parallel::render(self, q, opts, out, workers);
+        }
+        self.pairs(q, &q.pairs, opts, out, links)
+    }
+
+    fn pairs(
+        &mut self,
+        q: &Queue<H>,
+        pairs: &[Pair<H>],
+        opts: &Options,
+        out: &mut Render,
+        links: Option<&super::gitlinks::Links<'_>>,
+    ) -> Result<bool> {
         let mut changed = false;
-        for group in q.pairs.chunks(64) {
+        for group in pairs.chunks(64) {
             self.ids.clear();
             self.widths.clear();
             if opts.patch && !opts.full_index || opts.names == Names::Raw && !self.full_raw {

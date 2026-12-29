@@ -87,7 +87,7 @@ impl<'a, H: HashKind> Received<'a, H> {
             let mut local = self.store.reader();
             for tip in tips {
                 if !resolver.ids.contains_key(tip) {
-                    local.header(tip)?;
+                    local.stored_header(tip)?;
                 }
             }
         }

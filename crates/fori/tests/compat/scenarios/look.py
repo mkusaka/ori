@@ -614,6 +614,7 @@ def short_history(r):
     line = b'x' * 8188 + oid + b' ' + oid + b'a ' + oid.upper() + b'\n' + oid
     yield step('name-rev', '--annotate-stdin', data=line)
     yield step('name-rev', '--annotate-stdin', '--name-only', data=line)
+    yield step('name-rev', '--annotate-stdin', data=b'x' * 8191 + b'\r\n' + oid + b'\0tail\n' + oid + b'\r\n')
     for args in [('HEAD^{tree}',), ('HEAD:binary',), ('^HEAD^{tree}', 'HEAD^{tree}'),
                  ('--count', '--all'), ('--count', '--tags'), ('--count', '--max-count=-1', 'HEAD')]:
         yield step('rev-list', '--objects', *args)

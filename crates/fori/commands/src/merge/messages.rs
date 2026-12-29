@@ -15,6 +15,7 @@ pub(crate) fn submodule_advice<H: HashKind>(plan: &Plan<H>, config: &fori_repo::
                     | Kind::SubmoduleNoBase
                     | Kind::SubmoduleRewind
                     | Kind::SubmoduleConflict
+                    | Kind::SubmoduleResolution
             )
         })
         .filter_map(|m| m.paths.first().map(|path| (path, m.kind)))
@@ -49,12 +50,18 @@ pub(crate) fn submodule_advice<H: HashKind>(plan: &Plan<H>, config: &fori_repo::
 }
 
 // Message vocabulary and punctuation from Git merge-ort.c.
-pub(crate) fn display<H: HashKind>(
+pub(crate) fn display<H: HashKind>(out: &mut Vec<u8>, plan: &Plan<H>, names: [&[u8]; 2], nul: bool) -> Result<()> {
+    display_with_children(out, plan, names, nul, None)
+}
+
+pub(super) fn display_with_children<H: HashKind>(
     out: &mut Vec<u8>,
     plan: &Plan<H>,
     [ours, theirs]: [&[u8]; 2],
     nul: bool,
+    ctx: Option<&crate::Context<'_>>,
 ) -> Result<()> {
+    let children = ctx.map(super::children::Children::new);
     for msg in &plan.messages {
         let Some((path, rest)) = msg.paths.split_first() else { return Err(Error::invalid("empty merge message")) };
         let stages = plan.conflicts.get(path);
@@ -76,6 +83,7 @@ pub(crate) fn display<H: HashKind>(
             Kind::SubmoduleNoBase => "CONFLICT (submodule lacks merge base)",
             Kind::SubmoduleRewind => "CONFLICT (submodule may have rewinds)",
             Kind::SubmoduleConflict => "CONFLICT (submodule)",
+            Kind::SubmoduleResolution => "CONFLICT (submodule with possible resolution)",
             _ => return Err(Error::unsupported("merge message kind")),
         };
         if nul {
@@ -126,7 +134,7 @@ pub(crate) fn display<H: HashKind>(
             (Kind::SubmoduleMissingHistory, _) => &[b"Failed to merge submodule ", path, b" (commits not present)"],
             (Kind::SubmoduleNoBase, _) => &[b"Failed to merge submodule ", path, b" (no merge base)"],
             (Kind::SubmoduleRewind, _) => &[b"Failed to merge submodule ", path, b" (commits don't follow merge-base)"],
-            (Kind::SubmoduleConflict, _) => &[b"Failed to merge submodule ", path],
+            (Kind::SubmoduleConflict | Kind::SubmoduleResolution, _) => &[b"Failed to merge submodule ", path],
             (Kind::Contents, _) => &[
                 b"CONFLICT (",
                 if stages.is_some_and(|s| s.iter().flatten().any(|item| item.mode == 0o160000)) {
@@ -196,6 +204,15 @@ pub(crate) fn display<H: HashKind>(
         };
         for part in pieces {
             out.extend_from_slice(part);
+        }
+        if msg.kind == Kind::SubmoduleResolution {
+            let Some([_, Some(a), Some(b)]) = stages else {
+                return Err(Error::invalid("missing submodule conflict stages"));
+            };
+            children
+                .as_ref()
+                .ok_or_else(|| Error::unsupported("submodule resolution outside merge"))?
+                .resolutions(path, a.id, b.id, out)?;
         }
         if msg.kind == Kind::SubmoduleFastForward {
             let target = plan.gitlink_forwards.get(path).ok_or_else(|| Error::invalid("missing gitlink target"))?;

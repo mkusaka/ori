@@ -92,7 +92,9 @@ impl<'a> Listing<'a> {
                     let key = pair.next().unwrap_or_default();
                     let value = pair.next().unwrap_or_default();
                     match key {
-                        b"--branches" | b"--tags" | b"--remotes" => list.revs.push(arg),
+                        b"--branches" | b"--tags" | b"--remotes" | b"--glob" | b"--exclude" | b"--exclude-hidden" => {
+                            list.revs.push(arg)
+                        }
                         b"--max-count" => opts.max_count = limit(value)?,
                         b"--skip" => opts.skip = limit(value)?.unwrap_or_default(),
                         b"--min-parents" => opts.parents.min = limit(value)?.unwrap_or_default(),
@@ -193,7 +195,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("mixed connectivity modes"));
     }
     let checking = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
-    if ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key)) {
+    let full = ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key));
+    if flags.clone().any(|arg| arg == "--exclude-promisor-objects") {
+        if !full && !(incremental && flags.clone().any(|arg| arg == "--quiet")) {
+            return Err(Error::unsupported("promisor exclusion outside quiet connectivity check"));
+        }
+        match ctx.repo.layout.format {
+            Format::Sha1 => connectivity::no_promisors::<Sha1>(ctx)?,
+            Format::Sha256 => connectivity::no_promisors::<Sha256>(ctx)?,
+        }
+    }
+    if full {
         return match ctx.repo.layout.format {
             Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
             Format::Sha256 => connectivity::check::<Sha256>(ctx, args),
@@ -264,7 +276,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     selection = Filter::parse(spec)?;
                 }
                 b"--quiet" => quiet = true,
-                b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
+                b"--connectivity-check=full" | b"--connectivity-check=incremental" | b"--exclude-promisor-objects" => {}
                 _ => expanded.push(arg.clone()),
             }
         }
@@ -333,6 +345,9 @@ fn show<H: HashKind>(
         Some(objects::Objects::prepare(ctx, &store, &list, &mut range, &mut history)?)
     } else {
         for &arg in &list.revs {
+            if range.exclusions.incompatible(arg) {
+                return Ok(ExitStatus::Usage);
+            }
             if list.patterns.is_some() || list.quiet {
                 range.add(ctx, &store, &mut history, arg)?;
             } else {

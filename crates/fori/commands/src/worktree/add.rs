@@ -385,7 +385,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         let tree = revision::tree(&objects, id, &mut Vec::new())?;
         crate::checkout_index::preflight_tree(ctx, &objects, tree)?;
     }
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     let policy = ctx.repo.policies()?;
     let (loose, packed, table, factor, sync) = (
         policy.loose_timeout,

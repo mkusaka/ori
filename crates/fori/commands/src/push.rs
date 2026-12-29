@@ -393,14 +393,23 @@ fn push<'a, H: HashKind>(
         }
         return Ok(ExitStatus::Failure);
     }
-    bases.extend(listing.advertised().map(|(_, id)| id));
-    bases.sort_unstable();
-    bases.dedup();
-    let mut present = Vec::new();
-    store.probe(&bases, &mut present)?;
-    let mut present = present.into_iter();
-    bases.retain(|_| present.next() == Some(true));
-    let mut history = if shallow.is_empty() {
+    // An unchanged tip needs neither pack bases nor an ancestry walk. Still
+    // run lease resolution, child checks, pre-push and tracking updates.
+    let unchanged = required.is_empty()
+        && matches!(plan.rows.as_slice(), [row] if !row.id.is_null()
+            && advertised.get(plan.name(&row.dest)?) == Some(&row.id));
+    if !unchanged {
+        bases.extend(listing.advertised().map(|(_, id)| id));
+        bases.sort_unstable();
+        bases.dedup();
+        let mut present = Vec::new();
+        store.probe(&bases, &mut present)?;
+        let mut present = present.into_iter();
+        bases.retain(|_| present.next() == Some(true));
+    }
+    let mut history = if unchanged {
+        fori_history::History::new(&store, Default::default())
+    } else if shallow.is_empty() {
         ranges::history(ctx, &store)?
     } else {
         // Walk the same snapshot of the boundary we announce on the wire.
@@ -453,7 +462,12 @@ fn push<'a, H: HashKind>(
         rows.sort_by_key(|r| order.get(r.change.name).copied().unwrap_or(usize::MAX));
     }
     let storage = ctx.storage()?;
-    let minimum = revision::minimum(&ctx.repo.config, &store)?;
+    let minimum = if unchanged && opts.verbosity == 0 && ctx.repo.config.get("core.abbrev").is_none() {
+        // The ordinary up-to-date report contains no padded status row.
+        7
+    } else {
+        revision::minimum(&ctx.repo.config, &store)?
+    };
     if rows.iter().any(|r| r.decision.send()) {
         session
             .check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))

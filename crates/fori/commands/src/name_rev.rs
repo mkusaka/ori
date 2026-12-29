@@ -181,12 +181,28 @@ fn annotate<H: HashKind>(
     let mut input = std::io::stdin().lock();
     let mut word = Vec::with_capacity(width);
     let mut long = false;
+    let mut pending_cr = false;
+    let mut unterminated = false;
+    let mut truncated = false;
     let mut name = Vec::new();
     let mut output = Vec::new();
     loop {
         let bytes = input.fill_buf().map_err(|e| Error::io("read", "stdin", e))?;
         output.clear();
         for byte in bytes.iter().copied().map(Some).chain(bytes.is_empty().then_some(None)) {
+            // Git reads CRLF-normalized lines, then passes a C string to
+            // the annotator. Keep only the undecided suffix across reads.
+            if truncated {
+                truncated = byte != Some(b'\n');
+                continue;
+            }
+            if pending_cr && byte != Some(b'\n') {
+                output.push(b'\r');
+            }
+            pending_cr = byte == Some(b'\r');
+            if let Some(c) = byte {
+                unterminated = c != b'\n';
+            }
             if let Some(c @ (b'0'..=b'9' | b'a'..=b'f')) = byte {
                 if word.len() == width {
                     output.append(&mut word);
@@ -219,7 +235,16 @@ fn annotate<H: HashKind>(
                 }
             }
             word.clear();
-            output.extend(byte);
+            match byte {
+                Some(0) => {
+                    truncated = true;
+                    unterminated = false;
+                }
+                Some(b'\r') => (),
+                Some(c) => output.push(c),
+                None if unterminated => output.push(b'\n'),
+                None => (),
+            }
         }
         out.write_all(&output).map_err(output_error)?;
         let n = bytes.len();

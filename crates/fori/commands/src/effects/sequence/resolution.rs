@@ -21,18 +21,26 @@ const FLAGS: OFlags = OFlags::NOFOLLOW.union(OFlags::CLOEXEC);
 struct Prepared<'a> {
     dir: &'a OwnedFd,
     name: String,
+    identity: (u64, u64),
     published: bool,
 }
 
 impl Drop for Prepared<'_> {
     fn drop(&mut self) {
-        if !self.published {
+        if !self.published && self.unchanged().unwrap_or(false) {
             let _ = unlinkat(self.dir, self.name.as_str(), AtFlags::empty());
         }
     }
 }
 
 impl<'a> Prepared<'a> {
+    fn unchanged(&self) -> io::Result<bool> {
+        let file =
+            File::from(openat(self.dir, self.name.as_str(), FLAGS | OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty())?);
+        let meta = file.metadata()?;
+        Ok(meta.is_file() && meta.nlink() == 1 && (meta.dev(), meta.ino()) == self.identity)
+    }
+
     fn write(dir: &'a OwnedFd, mode: u32, data: &[u8]) -> io::Result<Self> {
         for attempt in 0..64 {
             let name = format!(".fori-resolution-{}-{attempt}", std::process::id());
@@ -42,8 +50,9 @@ impl<'a> Prepared<'a> {
                 Err(rustix::io::Errno::EXIST) => continue,
                 Err(err) => return Err(err.into()),
             };
-            let prepared = Self { dir, name, published: false };
             let mut file = File::from(fd);
+            let meta = file.metadata()?;
+            let prepared = Self { dir, name, identity: (meta.dev(), meta.ino()), published: false };
             file.write_all(data)?;
             file.set_permissions(Permissions::from_mode(mode & 0o777))?;
             fori_core::close(file)?;
@@ -70,9 +79,10 @@ impl<'a> Prepared<'a> {
                 return Err(ErrorKind::InvalidData.into());
             }
         }
-        if current.read(&mut buf)? != 0 {
+        if current.read(&mut buf)? != 0 || !self.unchanged()? {
             return Err(ErrorKind::InvalidData.into());
         }
+        fori_core::check_interrupt();
         renameat(self.dir, self.name.as_str(), self.dir, leaf)?;
         self.published = true;
         Ok(())

@@ -1,6 +1,6 @@
 pub(crate) mod config;
 pub(crate) mod diagnostics;
-mod http;
+pub(crate) mod http;
 pub(crate) mod local;
 pub(crate) mod map;
 mod negotiate;

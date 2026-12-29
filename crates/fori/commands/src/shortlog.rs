@@ -14,6 +14,9 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod width;
+mod wrap;
+
 #[derive(Default)]
 struct Group {
     count: usize,
@@ -28,6 +31,7 @@ struct Report {
     committer: bool,
     fmt: pretty::Format,
     minimum: Option<usize>,
+    wrap: Option<wrap::Wrap>,
     groups: BTreeMap<Vec<u8>, Group>,
 }
 impl Report {
@@ -148,6 +152,7 @@ impl Report {
         Ok(())
     }
     fn print(self, out: &mut dyn Write) -> io::Result<()> {
+        let mut out = io::BufWriter::new(out);
         let mut rows = self.groups.into_iter().collect::<Vec<_>>();
         if self.numbered {
             rows.sort_by_key(|(_, group)| std::cmp::Reverse(group.count));
@@ -161,14 +166,18 @@ impl Report {
                 out.write_all(&name)?;
                 writeln!(out, " ({}):", group.count)?;
                 for subject in group.subjects.iter().rev() {
-                    out.write_all(b"      ")?;
-                    out.write_all(subject)?;
+                    if let Some(wrap) = &self.wrap {
+                        wrap.write(&mut out, subject)?;
+                    } else {
+                        out.write_all(b"      ")?;
+                        out.write_all(subject)?;
+                    }
                     out.write_all(b"\n")?;
                 }
                 out.write_all(b"\n")?;
             }
         }
-        Ok(())
+        out.flush()
     }
 }
 
@@ -199,6 +208,7 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
                 break;
             }
             b"--summary" => report.summary = true,
+            [b'-', b'w', spec @ ..] => report.wrap = Some(wrap::Wrap::parse(spec)?),
             b"--numbered" => report.numbered = true,
             b"--email" => report.email = true,
             b"--group=author" => report.author = true,
@@ -225,8 +235,28 @@ fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut report, revs) = parse(args)?;
-    if !revs.is_empty() || io::stdin().is_terminal() {
-        return Err(Error::unsupported("shortlog revisions outside repository"));
+    // --author filters revision walks only; it never filters a log stream.
+    if revs.iter().any(|arg| !arg.as_bytes().starts_with(b"--author=")) {
+        if revs.iter().any(|arg| arg.as_bytes().starts_with(b"-")) {
+            return Err(Error::unsupported("shortlog revisions outside repository"));
+        }
+        // Git 2.98 builtin/shortlog.c: nongit usage and option descriptions.
+        let mut err = io::stderr().lock();
+        let _ = writeln!(err, "error: too many arguments given outside repository");
+        crate::help::usage(&mut err, b"shortlog")?;
+        let _ = writeln!(
+            err,
+            "\n    -c, --[no-]committer  group by committer rather than author
+    -n, --[no-]numbered   sort output according to the number of commits per author
+    -s, --[no-]summary    suppress commit descriptions, only provides commit count
+    -e, --[no-]email      show the email address of each author
+    -w[<w>[,<i1>[,<i2>]]] linewrap output
+    --[no-]group <field>  group by field\n"
+        );
+        return Ok(ExitStatus::Usage);
+    }
+    if io::stdin().is_terminal() {
+        let _ = writeln!(io::stderr(), "(reading log message from standard input)");
     }
     report.fmt.map.standalone(ctx)?;
     report.stdin()?;

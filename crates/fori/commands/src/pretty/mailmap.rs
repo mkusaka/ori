@@ -36,8 +36,15 @@ struct Mapping<'a> {
 }
 
 fn mapping(line: &[u8]) -> Option<Mapping<'_>> {
-    let line = line.split(|&b| b == b'#').next()?;
+    // Only a leading '#' marks a comment. The source identity may
+    // legitimately contain '#' or match a missing email address.
+    if line.starts_with(b"#") {
+        return None;
+    }
     let (name, email, rest) = address(line)?;
+    if email.is_empty() {
+        return None;
+    }
     let (old_name, old_email, email) = match address(rest) {
         Some((old, addr, _)) => (old, addr, email),
         None => (b"".as_slice(), email, b"".as_slice()),

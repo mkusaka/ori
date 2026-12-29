@@ -2,6 +2,8 @@
 //! Re-exec this test binary as the driver so environment and signals stay local to each command.
 #[path = "line/interruption.rs"]
 mod interruption;
+#[path = "line/removal.rs"]
+mod removal;
 use std::{
     env, fs,
     path::PathBuf,
@@ -25,6 +27,8 @@ fn main() -> Test {
         Fixture::new(hash)?.partial_commit(false)?;
         Fixture::new(hash)?.partial_commit(true)?;
         Fixture::new(hash)?.worktree_edits()?;
+        Fixture::new(hash)?.nested_clean()?;
+        Fixture::new(hash)?.remove_gitlink()?;
         Fixture::new(hash)?.index_info()?;
         Fixture::new(hash)?.commit_editor()?;
         Fixture::new(hash)?.fixup_reword()?;

@@ -292,7 +292,23 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut opts = opts;
     opts.update |= opts.refresh || opts.renormalize;
     let root = ctx.root()?;
-    let (base, recollapse) = Snapshot::<H>::for_sparse_edit(ctx, opts.sparse)?;
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    // --sparse permits touching excluded paths. A physical leaf or a
+    // wholly included subtree never needs to expand its sparse siblings.
+    let mut recollapse = base.sparse_rules(ctx, opts.sparse)?;
+    if let Some(rules) = &recollapse
+        && !opts.intent
+        && let [path] = opts.paths.as_slice()
+        && std::env::var_os("GIT_ICASE_PATHSPECS").is_none()
+        && let Ok(name) = normalize(&ctx.repo.layout.prefix, path)
+    {
+        if rules.covers_subtree(&name) {
+            opts.rules = recollapse.take();
+        } else if base.materialized(&name)? {
+            recollapse = None;
+        }
+    }
+    let base = if recollapse.is_some() { crate::sparse_checkout::expand_snapshot(ctx, base)?.0 } else { base };
     guard_gitlinks(&base, &ctx.repo.layout.prefix, None)?;
     if recollapse.is_some() && opts.intent {
         return Err(Error::unsupported("sparse intent-to-add"));
@@ -868,7 +884,9 @@ fn plan<H: HashKind>(
             cleaner.preflight(path)?;
         }
     }
-    // A partial add also revisits racy survivors outside its pathspec at publication.
+    // Publication rechecks racy survivors under lock. Here we need only
+    // validate their input conversions. Probe the file early only when a
+    // rejected encoding might apply: missing or stat-dirty paths need none.
     for &slot in base.index.racy() {
         let entry = base.index.entry(slot)?;
         if entry.stage == 0
@@ -877,11 +895,12 @@ fn plan<H: HashKind>(
             && !entry.flags.assume_valid
             && (!selected(entry.path)? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
+            && let Err(error) = cleaner.preflight_input(entry.path)
             && cleaner.stat_cached(entry.path)?.is_some_and(|s| {
                 entry.stat.compare(entry.mode, &s.stat, s.mode, policy, true, false) == Comparison::Clean
             })
         {
-            cleaner.preflight(entry.path)?;
+            return Err(error);
         }
     }
     let mut advice =

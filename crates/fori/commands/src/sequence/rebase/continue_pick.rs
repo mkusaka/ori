@@ -67,6 +67,47 @@ pub(super) struct Position<'a, H: HashKind> {
     pub completed: usize,
 }
 impl<H: HashKind> Position<'_, H> {
+    fn progress(&self, machine: &Replay<'_, H>, mut template: Option<&mut Vec<u8>>) -> Result<()> {
+        let done = self.completed;
+        let remaining = self.journal.count().saturating_sub(done);
+        let advice = template.is_none();
+        let mut line = Vec::new();
+        let mut section = |heading: std::fmt::Arguments<'_>, range: std::ops::Range<usize>| -> Result<()> {
+            if let Some(out) = &mut template {
+                writeln!(out, "# {heading}").map_err(crate::output_error)?;
+            } else {
+                eprintln!("{heading}");
+            }
+            for i in range.take(2) {
+                line.clear();
+                command(machine, self.journal.line(i)?, template.as_deref_mut().unwrap_or(&mut line))?;
+                if advice {
+                    eprint!("{}", String::from_utf8_lossy(line.strip_prefix(b"# ").unwrap_or(&line)));
+                }
+            }
+            Ok(())
+        };
+        let past = done.saturating_sub(2)..done;
+        if done == 1 {
+            section(format_args!("Last command done (1 command done):"), past)?;
+        } else {
+            section(format_args!("Last commands done ({done} commands done):"), past)?;
+        }
+        if advice && done > 2 {
+            eprintln!("  (see more in file .git/rebase-merge/done)");
+        }
+        let next = done..self.journal.count();
+        match remaining {
+            0 => section(format_args!("No commands remaining."), next)?,
+            1 => section(format_args!("Next command to do (1 remaining command):"), next)?,
+            _ => section(format_args!("Next commands to do ({remaining} remaining commands):"), next)?,
+        }
+        if advice && remaining > 0 {
+            eprintln!("  (use \"git rebase --edit-todo\" to view and edit)");
+        }
+        Ok(())
+    }
+
     pub(super) fn empty(self, machine: &Replay<'_, H>, source: Id<H>, title: &[u8]) -> Result<()> {
         let hex = self.onto.hex();
         let onto = String::from_utf8_lossy(revision::abbreviated(machine.objects, self.onto, &hex, machine.minimum)?);
@@ -74,36 +115,7 @@ impl<H: HashKind> Position<'_, H> {
         eprintln!(
             "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'\ninteractive rebase in progress; onto {onto}"
         );
-        let show = |i| -> Result<()> {
-            let mut line = Vec::new();
-            command(machine, self.journal.line(i)?, &mut line)?;
-            eprint!("{}", String::from_utf8_lossy(line.strip_prefix(b"# ").unwrap_or(&line)));
-            Ok(())
-        };
-        let n = self.completed;
-        if n == 1 {
-            eprintln!("Last command done (1 command done):");
-        } else {
-            eprintln!("Last commands done ({n} commands done):");
-        }
-        for i in n.saturating_sub(2)..n {
-            show(i)?;
-        }
-        if n > 2 {
-            eprintln!("  (see more in file .git/rebase-merge/done)");
-        }
-        let remaining = self.journal.count().saturating_sub(n);
-        match remaining {
-            0 => eprintln!("No commands remaining."),
-            1 => eprintln!("Next command to do (1 remaining command):"),
-            _ => eprintln!("Next commands to do ({remaining} remaining commands):"),
-        }
-        for i in (n..self.journal.count()).take(2) {
-            show(i)?;
-        }
-        if remaining > 0 {
-            eprintln!("  (use \"git rebase --edit-todo\" to view and edit)");
-        }
+        self.progress(machine, None)?;
         if let Some(branch) = self.branch.strip_prefix(b"refs/heads/") {
             eprintln!("You are currently rebasing branch '{}' on '{onto}'.", String::from_utf8_lossy(branch));
         } else {
@@ -231,7 +243,7 @@ impl<H: HashKind> Resolution<H> {
         edit.commit(ctx, machine, Ready { tip: head, tree: base.tree })
     }
     fn describe(self, ctx: &Context<'_>, machine: &Replay<'_, H>, position: Position<'_, H>) -> Result<Self> {
-        let Position { branch, onto, journal, completed } = position;
+        let Position { branch, onto, .. } = position;
         let Self { tree, author, mut template, purpose, parent, second } = self;
         let config = &ctx.repo.config;
         check_editor(ctx)?;
@@ -252,24 +264,7 @@ impl<H: HashKind> Resolution<H> {
             template.extend_from_slice(b"# interactive rebase in progress; onto ");
             template.extend_from_slice(short);
             template.push(b'\n');
-            if completed == 1 {
-                template.extend_from_slice(b"# Last command done (1 command done):\n");
-            } else {
-                writeln!(template, "# Last commands done ({completed} commands done):").map_err(crate::output_error)?;
-            }
-            for i in completed.saturating_sub(2)..completed {
-                command(machine, journal.line(i)?, &mut template)?;
-            }
-            let remaining = journal.count().saturating_sub(completed);
-            match remaining {
-                0 => template.extend_from_slice(b"# No commands remaining.\n"),
-                1 => template.extend_from_slice(b"# Next command to do (1 remaining command):\n"),
-                _ => writeln!(template, "# Next commands to do ({remaining} remaining commands):")
-                    .map_err(crate::output_error)?,
-            }
-            for i in (completed..journal.count()).take(2) {
-                command(machine, journal.line(i)?, &mut template)?;
-            }
+            position.progress(machine, Some(&mut template))?;
             if branch == b"detached HEAD" {
                 template.extend_from_slice(b"# You are currently rebasing.\n#\n");
             } else {

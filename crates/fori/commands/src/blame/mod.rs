@@ -1,3 +1,4 @@
+mod colour;
 mod copies;
 mod ignore;
 mod render;
@@ -36,6 +37,8 @@ struct Options {
     filename: bool,
     silent: bool,
     long: bool,
+    abbrev: Option<usize>,
+    colours: colour::Colours,
     raw: bool,
     mode: Mode,
     encoding: Option<crate::log::Encoding>,
@@ -76,6 +79,7 @@ impl Options {
             .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
             .unwrap_or(b"UTF-8");
         let mut words = Vec::new();
+        let mut selection = colour::Selection::default();
         let mut separator = false;
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -85,7 +89,15 @@ impl Options {
                     break;
                 }
                 b"--first-parent" => opts.first = true,
-                b"--no-abbrev" => opts.long = true,
+                b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
+                value if value.starts_with(b"--abbrev=") => {
+                    let n = number(value.strip_prefix(b"--abbrev=").unwrap_or_default())?;
+                    opts.abbrev = Some(if n == 0 { usize::MAX } else { n.max(4) });
+                }
+                b"--color-lines" => selection.repeated = true,
+                b"--no-color-lines" => selection.repeated = false,
+                b"--color-by-age" => selection.recent = true,
+                b"--no-color-by-age" => selection.recent = false,
                 b"--indent-heuristic" => opts.diff_options.indent_heuristic = true,
                 b"--no-indent-heuristic" => opts.diff_options.indent_heuristic = false,
                 b"--minimal" => opts.diff_options.minimal = true,
@@ -210,6 +222,9 @@ impl Options {
         }
         if path.starts_with(b"/") {
             return Err(Error::unsupported("absolute blame path"));
+        }
+        if !opts.annotate && opts.mode == Mode::Normal {
+            opts.colours = selection.resolve(&ctx.repo.config)?;
         }
         opts.path = crate::revision::prefix_path(&ctx.repo.layout.prefix, path)?;
         RepoPath::new(&opts.path)?;

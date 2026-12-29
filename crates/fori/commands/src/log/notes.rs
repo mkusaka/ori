@@ -27,11 +27,22 @@ impl Selection {
     }
 
     pub(crate) fn resolve<H: HashKind>(&self, ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Source<H>>> {
+        if self.enabled != Some(true) {
+            return Ok(Vec::new());
+        }
+        self.resolve_with(ctx, store, &*revision::display_refs::<H>(&ctx.repo.layout)?)
+    }
+
+    pub(super) fn resolve_with<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        refs: &dyn fori_refs::RefStore<H>,
+    ) -> Result<Vec<Source<H>>> {
         let mut result = Vec::new();
         if self.enabled != Some(true) {
             return Ok(result);
         }
-        let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
         let mut data = Vec::new();
         let mut add = |name: &[u8], id| -> Result<()> {
             if result.iter().any(|source: &Source<H>| source.name == name) {
@@ -44,7 +55,7 @@ impl Selection {
         let mut select = |name: &[u8]| -> Result<()> {
             if name.iter().any(|b| b"*?[".contains(b)) {
                 let pattern = fori_repo::Pattern::new(name, false, false);
-                ranges::ref_pages(&*refs, b"refs/", |page| {
+                ranges::ref_pages(refs, b"refs/", |page| {
                     for row in page.rows().filter(|r| pattern.matches(r.name)) {
                         add(row.name, row.id)?;
                     }

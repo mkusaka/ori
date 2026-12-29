@@ -77,7 +77,17 @@ impl Filter {
         }
         Ok(false)
     }
-    pub(super) fn matches(&self, raw: &[u8], message: &[u8]) -> Result<bool> {
+    pub(super) fn identities(&self) -> bool {
+        !self.author.is_empty() || !self.committer.is_empty()
+    }
+
+    pub(super) fn matches(
+        &self,
+        raw: &[u8],
+        message: &[u8],
+        fmt: &crate::pretty::Format,
+        scratch: &mut Vec<u8>,
+    ) -> Result<bool> {
         // Each header group is required, even when message grep is inverted.
         for (prefix, group) in [(b"author ".as_slice(), &self.author), (b"committer ", &self.committer)] {
             if group.is_empty() {
@@ -89,7 +99,23 @@ impl Filter {
                 return Ok(false);
             };
             let end = person.iter().rposition(|&b| b == b'>').and_then(|n| person.get(..=n)).unwrap_or(person);
-            if !Self::hit(group, end)? {
+            let identity = if fmt.use_map {
+                let original = crate::pretty::Person::parse(end, b"");
+                let mapped = fmt.map.apply(original);
+                if mapped.name == original.name && mapped.email == original.email {
+                    end
+                } else {
+                    scratch.clear();
+                    scratch.extend_from_slice(mapped.name);
+                    scratch.extend_from_slice(b" <");
+                    scratch.extend_from_slice(mapped.email);
+                    scratch.push(b'>');
+                    scratch.as_slice()
+                }
+            } else {
+                end
+            };
+            if !Self::hit(group, identity)? {
                 return Ok(false);
             }
         }

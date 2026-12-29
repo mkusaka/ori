@@ -443,6 +443,31 @@ def repack(r):
     yield step('fsck', '--unreachable')
 
 
+def local_repack(r):
+    seed(r)
+    r.setup('repack', '-adn')
+    directory = r.root / '.git/objects/pack'
+    alternate = r.base / 'borrowed'
+    alternate.mkdir()
+    directory.rename(alternate / 'pack')
+    directory.mkdir()
+    r.write('.git/objects/info/alternates', os.fsencode(alternate) + b'\n')
+    r.write('a', b'local version\n')
+    r.setup('commit', '-qam', 'second')
+    local = set(r.setup('rev-list', '--objects', '--no-object-names', 'HEAD', '^HEAD^').splitlines())
+    # The pack checksum names the encoding; compare the actual indexed IDs.
+    yield step('repack', '-n', '--local')
+    index, = directory.glob('*.idx')
+    rows = r.setup('show-index', data=index.read_bytes()).splitlines()
+    assert {row.split()[1] for row in rows} == local
+    r.setup('fsck', '--full')
+    yield step('repack', '-an', '--local', '--no-local')
+    all_ids = set(r.setup('rev-list', '--objects', '--no-object-names', 'HEAD').splitlines())
+    assert any({row.split()[1] for row in r.setup('show-index', data=idx.read_bytes()).splitlines()} == all_ids
+               for idx in directory.glob('*.idx'))
+    r.setup('fsck', '--full')
+
+
 def bitmap_errors(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -462,6 +487,11 @@ def bitmap_errors(r):
 
 
 def midx(r):
+    yield step('multi-pack-index', '--object-dir=.', 'write')
+    yield step('multi-pack-index', '--object-dir', 'missing', 'verify')
+    yield step('multi-pack-index', '--object-dir=', 'verify')
+    yield step('multi-pack-index', '--object-dir=.', '--no-object-dir', 'verify')
+    assert not (r.root / 'pack').exists() and not (r.root / 'missing').exists()
     yield step('multi-pack-index', 'verify')
     yield step('multi-pack-index', 'write')
     # A real zero-object pack is distinct from no pack at all.
@@ -800,7 +830,7 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader'
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
-         'upkeep.repack': repack, 'upkeep.prune': prune,
+         'upkeep.repack': repack, 'upkeep.local-repack': local_repack, 'upkeep.prune': prune,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,

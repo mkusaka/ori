@@ -65,6 +65,14 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     assert_eq!(index.physical(pos)?, (row as usize, Some(pos + 32)));
     let rev_bytes = index.rev.get().and_then(Option::as_ref).ok_or("missing rev")?.bytes_read();
     assert!(rev_bytes < 16384);
+    // A successful display lookup must never repair the strict cache.
+    let damaged = dir.join("display.pack");
+    fs::write(damaged.with_extension("rev"), b"RIDX")?;
+    let display = Index::<H>::open(damaged, &path)?.ok_or("missing index")?;
+    assert_eq!(display.storage_position(pos, Some(|_| ()))?, (row as usize, Some(pos + 32)));
+    assert_eq!(display.storage_position(pos + 32, Some(|_| ()))?.0, row as usize - 1);
+    assert!(display.storage_position(pos, None).is_err());
+    assert!(display.reverse().is_err());
     let eager = Index::<H>::parse(pack, raw.clone())?;
     eager.verify_names()?;
     for damage in 0..3 {

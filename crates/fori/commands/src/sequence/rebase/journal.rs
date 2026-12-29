@@ -1,5 +1,6 @@
 use super::{
     Request,
+    edit::Edited,
     fold::{Mode, Step},
     message,
 };
@@ -273,18 +274,19 @@ impl Journal {
         ctx: &Context<'_>,
         objects: &ObjectStore<H>,
         minimum: usize,
-    ) -> Result<Option<(Self, Vec<Step<H>>)>> {
-        let Some(full) =
-            super::edit::initial(ctx, objects, &self.text, self.ends.last().copied().unwrap_or_default(), minimum)?
-        else {
-            return Ok(None);
+    ) -> Result<Edited<(Self, Vec<Step<H>>)>> {
+        let len = self.ends.last().copied().unwrap_or_default();
+        let full = match super::edit::initial(ctx, objects, &self.text, len, minimum)? {
+            Edited::Ready(full) => full,
+            Edited::Cancelled => return Ok(Edited::Cancelled),
+            Edited::Repair => return Ok(Edited::Repair),
         };
         if full.is_empty() {
             eprintln!("error: nothing to do");
-            return Ok(None);
+            return Ok(Edited::Cancelled);
         }
         let (journal, ids, _) = Self::resume(Vec::new(), &full)?;
-        Ok(Some((journal, ids)))
+        Ok(Edited::Ready((journal, ids)))
     }
     pub(super) fn begin(&self, ctx: &Context<'_>) -> Result<()> {
         write(ctx, "end", format!("{}\n", self.count()).as_bytes())

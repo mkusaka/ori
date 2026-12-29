@@ -21,6 +21,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       shards: ${{ steps.select.outputs.shards }}
+      runners: ${{ steps.select.outputs.runners }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -28,7 +29,7 @@ jobs:
       - id: select
         env:
           OPS: ${{ inputs.operations }}
-        run: python3 crates/fori/bench/shards.py bench >> "$GITHUB_OUTPUT"
+        run: python3 crates/fori/bench/shards.py bench --runners >> "$GITHUB_OUTPUT"
   sample:
     needs: plan
     timeout-minutes: 25
@@ -37,11 +38,9 @@ jobs:
       max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 5 || 10 }}
       fail-fast: false
       matrix:
-        # Verify the kernel split independently of the full replica queue.
-        os: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/bench-apfs-') && '["macos-26"]' || '["ubuntu-24.04-arm","macos-26"]') }}
-        job: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/bench-apfs-') && '[1]' || '[1,2,3,4,5]') }}
+        replica: ${{ fromJSON(needs.plan.outputs.runners) }}
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ matrix.replica.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -62,14 +61,15 @@ jobs:
         env:
           OPS: ${{ matrix.shard.ops }}
           SIZE: ${{ matrix.shard.size }}
+          PAIRS: ${{ matrix.replica.pairs }}
         run: |
           read -ra names <<< "$OPS"
-          python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs 20 --cold --sizes "$SIZE" --ops "${names[@]}"
+          python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs "$PAIRS" --cold --sizes "$SIZE" --ops "${names[@]}"
           python3 crates/fori/bench/join.py samples.json | tee summary.md >> "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: raw-${{ matrix.os }}-${{ matrix.job }}-${{ matrix.shard.id }}
+          name: raw-${{ matrix.replica.os }}-${{ matrix.replica.job }}-${{ matrix.shard.id }}
           path: |
             samples.json
             summary.md
@@ -88,6 +88,10 @@ jobs:
           pattern: raw-*
       - run: |
           shopt -s nullglob
+          echo "Commit: $GITHUB_SHA" >> summary.md
+          if [[ "$GITHUB_REF_NAME" == fori-ci/ops-compact-status-* ]]; then
+            echo 'Preliminary 95% intervals: 3 Linux jobs, 2 macOS jobs per panel; not five independent replicas.' >> summary.md
+          fi
           for os in ubuntu-24.04-arm macos-26; do
             echo "## $os" >> summary.md
             echo >> summary.md

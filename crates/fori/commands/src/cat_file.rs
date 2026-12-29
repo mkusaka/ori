@@ -340,7 +340,11 @@ fn single<H: HashKind>(
                 id = replacements.resolve(id)?;
             }
             if !mapped(ctx, id)? {
-                store.stream(&id, &mut ctx.out)?;
+                // As in --batch, display installed pack contents without a
+                // second digest pass. Still check the type before any output.
+                store.reader().display(&id, &mut ctx.out, |_, actual, _| {
+                    if actual == want { Ok(()) } else { Err(Error::invalid("unexpected object type")) }
+                })?;
             }
         }
     }

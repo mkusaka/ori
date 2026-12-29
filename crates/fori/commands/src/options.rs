@@ -9,6 +9,48 @@ use std::{
     path::Path,
 };
 
+pub(super) enum Argument<'a> {
+    Flag(&'a [u8]),
+    Operand(&'a OsString),
+}
+
+/// Only for commands accepting clustered short options interspersed with paths.
+pub(super) struct Flags<'a> {
+    args: std::slice::Iter<'a, OsString>,
+    cluster: &'a [u8],
+    literal: bool,
+}
+
+impl<'a> Flags<'a> {
+    pub(super) fn new(args: &'a [OsString]) -> Self {
+        Self { args: args.iter(), cluster: &[], literal: false }
+    }
+
+    pub(super) fn value(&mut self) -> Option<&'a [u8]> {
+        if self.cluster.is_empty() {
+            Some(self.args.next()?.as_bytes())
+        } else {
+            Some(std::mem::take(&mut self.cluster))
+        }
+    }
+
+    pub(super) fn next(&mut self) -> Option<Argument<'a>> {
+        loop {
+            if let Some((flag, tail)) = self.cluster.split_at_checked(1) {
+                self.cluster = tail;
+                return Some(Argument::Flag(flag));
+            }
+            let arg = self.args.next()?;
+            match arg.as_bytes() {
+                b"--" if !self.literal => self.literal = true,
+                long @ [b'-', b'-', ..] if !self.literal => return Some(Argument::Flag(long)),
+                [b'-', short @ ..] if !self.literal => self.cluster = short,
+                _ => return Some(Argument::Operand(arg)),
+            }
+        }
+    }
+}
+
 fn config_env(pair: &[u8]) -> Result<OsString> {
     let mut parts = pair.rsplitn(2, |&b| b == b'=');
     let variable = parts.next().unwrap_or_default();
@@ -388,7 +430,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             Ok(_) if diff_help => return Ok(crate::help::repository_diff_usage()),
             Ok(repo) => (run, repo),
             Err(error)
-                if name == b"config"
+                if matches!(name, b"config" | b"shortlog")
                     && worktree.is_none()
                     && matches!(error.reason(), fori_core::Reason::Invalid(message) if message == "invalid GIT_DIR") =>
             {

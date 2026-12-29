@@ -58,6 +58,7 @@ pub(crate) fn show<H: HashKind>(
     args: &[OsString],
 ) -> Result<ExitStatus> {
     let mut arg = None;
+    let mut all = false;
     let mut limit = usize::MAX;
     let mut template = None;
     let mut abbreviate = true;
@@ -67,6 +68,7 @@ pub(crate) fn show<H: HashKind>(
         match value {
             b"--oneline" | b"--pretty=oneline" | b"--no-color" => (),
             b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
+            b"--all" => all = true,
             b"--abbrev-commit" => abbreviate = true,
             b"-n" | b"--max-count" => {
                 limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
@@ -95,12 +97,31 @@ pub(crate) fn show<H: HashKind>(
     } else {
         label
     };
-    let full = crate::reflog::resolve(refs, label)?;
-    let reference = RefName::new(&full)?;
-    if !refs.reflog_exists(reference)? {
+    let mut logs = Vec::new();
+    let mut add = |full: &[u8]| -> Result<()> {
+        let reference = RefName::new(full)?;
+        if refs.reflog_exists(reference)? {
+            logs.push((full.to_vec(), refs.reflog(reference)?));
+        }
+        Ok(())
+    };
+    if all {
+        if arg.is_some() || ctx.repo.layout.common_dir.join("worktrees").is_dir() {
+            return Err(Error::unsupported("combined or linked reflog walk"));
+        }
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            for row in page.rows() {
+                add(row.name)?;
+            }
+            Ok(())
+        })?;
+        add(b"HEAD")?;
+    } else {
+        add(&crate::reflog::resolve(refs, label)?)?;
+    }
+    if logs.is_empty() {
         return Ok(ExitStatus::Success);
     }
-    let log = refs.reflog(reference)?;
     let store = ctx.display_objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let mut line = Vec::new();
@@ -114,14 +135,36 @@ pub(crate) fn show<H: HashKind>(
     )?;
     let mut converted = Vec::new();
     let mut stamp = Vec::new();
-    for (index, record) in log.entries().rev().enumerate().skip(start.unwrap_or(0)) {
+    // Merge the next visible entry of each log, not all its entries sorted
+    // by date. Clocks can run backwards. Ties retain ref iteration order.
+    let mut cursors: Vec<_> =
+        logs.iter().map(|(_, log)| log.entries().rev().enumerate().skip(start.unwrap_or(0)).peekable()).collect();
+    let mut pending = std::collections::BinaryHeap::new();
+    for (pos, cursor) in cursors.iter_mut().enumerate() {
+        if let Some((_, record)) = cursor.peek() {
+            pending.push((record.timestamp, std::cmp::Reverse(pos)));
+        }
+    }
+    while let Some((_, std::cmp::Reverse(pos))) = pending.pop() {
+        let cursor = cursors.get_mut(pos).ok_or_else(|| Error::invalid("missing reflog cursor"))?;
+        let (index, record) = cursor.next().ok_or_else(|| Error::invalid("empty reflog cursor"))?;
+        if let Some((_, next)) = cursor.peek() {
+            pending.push((next.timestamp, std::cmp::Reverse(pos)));
+        }
+        let full = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?.0.as_slice();
+        let label = if all { full } else { label };
         if limit == 0 {
             break;
         }
         if record.new.is_null() {
             continue;
         }
-        let (id, kind) = fori_history::peel(&store, record.new, fori_history::Peel::Tags, &mut raw)?;
+        // reflog-walk.c:next_reflog_commit skips entries whose commit was
+        // pruned. Keep their selector numbers; never skip an I/O error.
+        let (id, kind) = match fori_history::peel(&store, record.new, fori_history::Peel::Tags, &mut raw) {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+            result => result?,
+        };
         if kind != ObjectKind::Commit {
             continue;
         }

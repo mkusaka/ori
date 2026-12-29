@@ -264,5 +264,5 @@ fn finish_files<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, names: 
     cleanup::remove(
         paths.filter(|path| !matches!(path.symlink_metadata(), Err(e) if e.kind() == std::io::ErrorKind::NotFound)),
     )?;
-    refs::cleanup_auto_merge(ctx, store, &ctx.repo.config.committer()?)
+    refs::cleanup_auto_merge(ctx, store, &ctx.repo.config.reflog_ident()?)
 }

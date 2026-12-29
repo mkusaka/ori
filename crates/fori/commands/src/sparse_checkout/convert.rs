@@ -9,7 +9,10 @@ use fori_index::{Entry, SparseWriter, StatData};
 /// Read a full logical snapshot and whether the physical index was sparse.
 /// The original disk image is retained for the normal lock-time comparison.
 pub(crate) fn read_expanded<H: HashKind>(ctx: &Context<'_>) -> Result<(Snapshot<H>, bool)> {
-    let mut base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    expand_snapshot(ctx, Snapshot::<H>::read(&ctx.repo.layout.index_file)?)
+}
+
+pub(crate) fn expand_snapshot<H: HashKind>(ctx: &Context<'_>, mut base: Snapshot<H>) -> Result<(Snapshot<H>, bool)> {
     let sparse = base.index.extension(b"sdir").is_some();
     if sparse {
         let time = base.metadata.as_ref().map(StatData::from).unwrap_or_default().mtime;

@@ -133,7 +133,7 @@ pub(crate) fn initialize_refs<H: HashKind>(
     if edits.iter().any(|e| !matches!(e.expected, Expected::Missing) || !matches!(e.change, Change::Set(_))) {
         return Err(Error::invalid("initial references must be creations"));
     }
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
     proposal.hook.initial = true;
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
@@ -303,7 +303,7 @@ fn transfer<H: HashKind>(
     mode: fori_refs::Relocation,
     between: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
     let tx = Transaction {
         edits: proposal.edits,
@@ -345,7 +345,7 @@ pub(crate) fn publish_partial<H: HashKind>(
     refs: &dyn RefStore<H>,
     edits: &[Edit<'_, H>],
 ) -> Result<Vec<fori_refs::Rejection>> {
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
     let (prepared, locked) = refs.prepare_partial(proposal.transaction())?;
     prepared.commit()?;
@@ -370,7 +370,7 @@ pub(crate) fn publish_with<H: HashKind>(
     create_log: bool,
     between: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     let logs = if create_log { LogPolicy::Always } else { log_policy(ctx)? };
     Move::checked(ctx, edits, &committer, logs)?.apply(refs, between, || Ok(()))?.finish()
 }

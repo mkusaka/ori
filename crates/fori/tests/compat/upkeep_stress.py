@@ -33,8 +33,10 @@ def configure(repo):
 
 def writers(repo, fori, seconds):
     configure(repo)
+    # Only the foreground loop below schedules collection. Commits in the
+    # linked worktrees share this config; fetch also opts out explicitly.
+    repo.setup('config', 'maintenance.auto', 'false')
     tools = (repo.git, fori)
-    print('mode', 'upstream-only' if fori == repo.git else 'mixed', repo.algo, flush=True)
     staging = [Counter() for _ in range(10)]
     active = None
     required = objects(repo)
@@ -205,7 +207,7 @@ def kill(repo, fori):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=('kill', 'writers', 'control'))
+    parser.add_argument('mode', choices=('kill', 'writers'))
     parser.add_argument('--upstream', type=Path, required=True)
     parser.add_argument('--fori', type=Path, required=True)
     parser.add_argument('--kind', default='sha1-files')
@@ -213,8 +215,8 @@ def main():
     args = parser.parse_args()
     with TemporaryDirectory() as temp:
         repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-        if args.mode != 'kill':
-            writers(repo, repo.git if args.mode == 'control' else args.fori.resolve(), args.seconds)
+        if args.mode == 'writers':
+            writers(repo, args.fori.resolve(), args.seconds)
         else:
             kill(repo, args.fori.resolve())
 

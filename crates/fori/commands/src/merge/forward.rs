@@ -475,7 +475,7 @@ fn execute<H: HashKind>(
             return Err(Error::unsupported("merge commit signing or encoding"));
         }
         let mut output = Vec::new();
-        super::display(&mut output, &merged.plan, [b"HEAD", name], false)?;
+        super::messages::display_with_children(&mut output, &merged.plan, [b"HEAD", name], false, Some(ctx))?;
         super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
         let diff = (clean && opts.commit && opts.stat && !opts.quiet)
             .then(|| super::stat::prepare(ctx, opts.compact))

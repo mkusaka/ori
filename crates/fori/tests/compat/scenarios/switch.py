@@ -442,6 +442,25 @@ def stash_recreated(r):
     assert r.setup('show', 'stash:a') == r.setup('show', 'stash^3:a') == b'recreated'
 
 
+def stash_recreated_directory(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '-b', 'other', '../linked')
+    r.cwd = r.base / 'linked'
+    (r.cwd / 'a').unlink()
+    r.write('a/nested', b'staged')
+    r.setup('add', '-A')
+    (r.cwd / 'a/nested').unlink()
+    (r.cwd / 'a').rmdir()
+    r.write('a', b'recreated')
+    r.write('.gitattributes', b'a text eol=lf\n')
+    yield step('stash', 'push', '-u', '-m', 'blocked')
+    assert (r.cwd / 'a').read_bytes() == b'recreated'
+    assert (r.cwd / '.gitattributes').read_bytes() == b'a text eol=lf\n'
+    assert r.setup('show', ':a/nested') == b'staged'
+    assert not r.setup('stash', 'list')
+    yield step('stash', 'create')
+
+
 def stash_missing_add(r):
     seed(r)
     r.write('shape/nested', b'staged')
@@ -1365,6 +1384,21 @@ def worktree_repair(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_misdirected(r):
+    seed(r)
+    r.setup('init', '-q', '../other')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    link = r.base / 'linked/.git'
+    before = link.read_bytes()
+    other = r.base / 'other/.git'
+    head = (other / 'HEAD').read_bytes()
+    link.write_bytes(b'gitdir: ' + os.fsencode(other.resolve()) + b'\n')
+    yield step('worktree', 'repair')
+    assert link.read_bytes() == before
+    assert (other / 'HEAD').read_bytes() == head and not (other / 'index').exists()
+    yield step('-C', '../linked', 'status', '--porcelain')
+
+
 def worktree_relocated(r):
     seed(r)
     r.setup('worktree', 'add', '--detach', '-q', '../linked')
@@ -1802,9 +1836,11 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,
          'checkout.ambiguous': checkout_ambiguous, 'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,
          'switch.spelling': spelling, 'worktree.bisect': worktree_bisect, 'stash.cache': stash_cache,
+         'stash.recreated-directory': stash_recreated_directory,
          'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
          'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
+         'worktree.misdirected': worktree_misdirected,
          'worktree.relocated': worktree_relocated, 'worktree.replaced': worktree_replaced,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage, 'worktree.relative-move': relative_move,

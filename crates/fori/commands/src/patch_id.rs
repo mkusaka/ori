@@ -5,7 +5,9 @@ use fori_repo::Config;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
+mod upstream;
 pub(crate) use trees::Fingerprints;
+pub(crate) use upstream::Upstream;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

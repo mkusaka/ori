@@ -187,7 +187,6 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
             || merges
             || update_refs
             || !exec.is_empty()
-            || force
             || autostash
             || signoff
             || author_date
@@ -270,6 +269,7 @@ mod edit;
 mod equivalent;
 mod fold;
 mod journal;
+mod missing;
 mod topology;
 mod updates;
 use journal::{Journal, Pause};
@@ -704,6 +704,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         rerere: crate::rerere::enabled(ctx)?,
     };
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut refresh = None;
     let old = if request.autostash {
         merge::preflight::index(ctx, &image.index)?;
         if image.index.conflicts().len() != 0 {
@@ -719,7 +720,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         };
         let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
         let mut dirty = false;
-        crate::status::refresh_after(ctx, &image, &objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+        let (_, mut updates) =
+            crate::status::refresh_after(ctx, &image, &objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
+        // A read-tree index may have no stat data. Publish verified clean
+        // entries before detach, but only after all preflight refusals.
+        updates.force_write = false;
+        if !updates.is_empty() {
+            refresh = Some(updates);
+        }
         if dirty {
             eprintln!("error: cannot rebase: You have unstaged changes.\nerror: Please commit or stash them.");
             return Ok(ExitStatus::Failure);
@@ -811,6 +819,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             if !clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)? {
                 return Ok(ExitStatus::Failure);
             }
+        } else if let Some(updates) = refresh {
+            crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
         }
         if let Some((name, target)) = target {
             if !switch::transition(
@@ -840,10 +850,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         finish_saved(ctx, saved)?;
         return Ok(ExitStatus::Success);
     }
-    // The up-to-date exit above is backend independent. Never start
-    // an apply session using the merge sequencer's journal.
+    // Apply detaches before starting am. With a descendant target the
+    // checkout itself completes the operation, even under --force-rebase.
     if request.apply {
-        return Err(Error::unsupported("apply backend rebase"));
+        if !graph.is_ancestor(before, onto)? {
+            return Err(Error::unsupported("apply backend rebase"));
+        }
+        ids.clear();
     }
     ids.reverse();
     if !request.merges {
@@ -885,6 +898,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             .with_merge_summary()
             .render(&objects, machine.minimum, old, tree, &mut statistics)?;
     }
+    if request.apply && request.force && before == onto && !request.quiet {
+        if branch == b"detached HEAD" {
+            ctx.line(b"HEAD is up to date, rebase forced.")?;
+        } else {
+            ctx.line(&[b"Current branch ".as_slice(), short, b" is up to date, rebase forced."].concat())?;
+        }
+    }
     let hook_arg = if request.root { b"--root".as_slice() } else { request.upstream };
     if !request.no_verify
         && ctx.hook(Hook::PreRebase(
@@ -905,14 +925,42 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     // The sequence editor is an external program: it can change tracked
     // files even when it exits unsuccessfully. Record the receipt and put
     // the worktree at the original tree before giving it control.
-    if let Some(id) = captured
-        && !clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)?
-    {
-        return Ok(ExitStatus::Failure);
+    if let Some(id) = captured {
+        if !clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id)? {
+            return Ok(ExitStatus::Failure);
+        }
+    } else if let Some(updates) = refresh {
+        crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
+    }
+    if request.apply {
+        if !request.quiet {
+            ctx.line(b"First, rewinding head to replay your work on top of it...")?;
+        }
+        if !switch::transition(
+            ctx,
+            &objects,
+            Some(old),
+            tree,
+            (switch::Operation::Switch, switch::Ignored::Overwrite),
+            true,
+        )? {
+            eprintln!("error: Could not detach HEAD");
+            return Ok(ExitStatus::Failure);
+        }
+        detach(ctx, &*refs, &request, before, current, onto, onto)?;
+        ctx.line(&[b"Fast-forwarded ".as_slice(), short, b" to ", request.onto, b"."].concat())?;
+        finish_branch(ctx, &*refs, request.action, branch, before, onto, onto)?;
+        state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
+        state::finish_merge(ctx, &*refs)?;
+        return Ok(ExitStatus::Success);
     }
     if request.interactive {
         let edited = (|| -> Result<_> {
-            let Some((next, order)) = journal.edit(ctx, &objects, machine.minimum)? else { return Ok(None) };
+            let (next, order) = match journal.edit(ctx, &objects, machine.minimum)? {
+                edit::Edited::Ready(pair) => pair,
+                edit::Edited::Cancelled => return Ok(edit::Edited::Cancelled),
+                edit::Edited::Repair => return Ok(edit::Edited::Repair),
+            };
             if order != steps || next.has_labels() || journal.has_labels() {
                 let mut pending = fori_diff::merge::Plan::default();
                 if let Some((empty, _)) = &synthetic {
@@ -921,9 +969,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
                 chain = prepare(ctx, &machine, &request, Ready { tip: onto, tree }, pending, (&order, &next), old)?;
                 merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
             }
-            Ok(Some(next))
+            Ok(edit::Edited::Ready(next))
         })();
-        if !matches!(&edited, Ok(Some(_)))
+        if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(id) = captured
         {
             // Restore against the current index, preserving an editor's
@@ -934,8 +982,26 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
                 .map_err(|err| Error::invalid(format!("cannot restore autostash after editor failure: {err}")))?;
         }
         journal = match edited {
-            Ok(Some(next)) => next,
-            Ok(None) => {
+            Ok(edit::Edited::Ready(next)) => next,
+            Ok(edit::Edited::Repair) => {
+                if let Some((_, body)) = &synthetic
+                    && objects.write(ObjectKind::Commit, body)? != onto
+                {
+                    return Err(Error::corrupt("root rebase id mismatch"));
+                }
+                if switch::transition(
+                    ctx,
+                    &objects,
+                    Some(old),
+                    tree,
+                    (switch::Operation::Switch, switch::Ignored::Overwrite),
+                    true,
+                )? {
+                    detach(ctx, &*refs, &request, before, current, onto, onto)?;
+                }
+                return Ok(ExitStatus::Failure);
+            }
+            Ok(edit::Edited::Cancelled) => {
                 journal.finish(ctx)?;
                 return Ok(ExitStatus::Failure);
             }
@@ -971,6 +1037,52 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         labels: topology::Labels::new(),
     };
     chain.publish(ctx, &machine, &request, original, journal, None)
+}
+
+fn finish_branch<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    action: &[u8],
+    branch: &[u8],
+    original: Id<H>,
+    onto: Id<H>,
+    head: Id<H>,
+) -> Result<()> {
+    if branch != b"detached HEAD" {
+        let log = [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
+        update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
+        let log = [action, b" (finish): returning to ", branch].concat();
+        update(ctx, refs, b"HEAD", Expected::Any, Change::Symbolic(RefName::new(branch)?), &log)?;
+    }
+    Ok(())
+}
+
+fn detach<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    request: &Request<'_>,
+    original: Id<H>,
+    checkout: Id<H>,
+    onto: Id<H>,
+    initial: Id<H>,
+) -> Result<()> {
+    let previous = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
+    update(
+        ctx,
+        refs,
+        b"ORIG_HEAD",
+        previous.map_or(Expected::Any, Expected::Id),
+        Change::Set(original),
+        b"rebase: updating ORIG_HEAD",
+    )?;
+    let hex = onto.hex();
+    let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
+    let start = [request.action, b" (start): checkout ", target].concat();
+    update(ctx, refs, b"HEAD", Expected::Id(checkout), Change::Set(initial), &start)?;
+    if request.checkout_hook {
+        let _ = ctx.hook(Hook::PostCheckout(checkout.hex().as_str(), initial.hex().as_str(), true))?;
+    }
+    Ok(())
 }
 
 fn starts_fold(journal: &Journal, pos: usize) -> Result<bool> {
@@ -1076,8 +1188,7 @@ impl<H: HashKind> Chain<H> {
         let mut initial = self.start.tip;
         let mut initial_tree = self.start.tree;
         let mut skipped = 0;
-        if resume.is_none() && (request.interactive || request.autosquash || !request.exec.is_empty()) && !request.root
-        {
+        if resume.is_none() && !request.root {
             for (i, pick) in self.picks.iter().enumerate() {
                 if !matches!(pick.commit, Outcome::FastForward) || !journal.line(i)?.starts_with(b"pick ") {
                     break;
@@ -1168,23 +1279,7 @@ impl<H: HashKind> Chain<H> {
             if let state::Publication::Stopped = journal.advance(ctx, 0)? {
                 return Ok(ExitStatus::Failure);
             }
-            let previous = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
-            update(
-                ctx,
-                refs,
-                b"ORIG_HEAD",
-                previous.map_or(Expected::Any, Expected::Id),
-                Change::Set(original),
-                b"rebase: updating ORIG_HEAD",
-            )?;
-            let hex = self.start.tip.hex();
-            let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
-            let start = [request.action, b" (start): checkout ", target].concat();
-            update(ctx, refs, b"HEAD", Expected::Id(checkout.tip), Change::Set(initial), &start)?;
-            if request.checkout_hook {
-                // The hook sees the detached start tree and todo, before progress or any picks.
-                let _ = ctx.hook(Hook::PostCheckout(checkout.tip.hex().as_str(), initial.hex().as_str(), true))?;
-            }
+            detach(ctx, refs, request, original, checkout.tip, self.start.tip, initial)?;
             journal.begin(ctx)?;
             (self.start.tip, skipped)
         };
@@ -1540,12 +1635,7 @@ impl<H: HashKind> Chain<H> {
             }
             mapped(ctx, &mut rewritten, head)?;
         }
-        if branch != b"detached HEAD" {
-            let log = [request.action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
-            update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
-            let log = [request.action, b" (finish): returning to ", branch].concat();
-            update(ctx, refs, b"HEAD", Expected::Any, Change::Symbolic(RefName::new(branch)?), &log)?;
-        }
+        finish_branch(ctx, refs, request.action, branch, original, onto, head)?;
         if let Some(diff) = &request.verbose {
             let old = revision::tree(objects, original, &mut Vec::new())?;
             let new = revision::tree(objects, head, &mut Vec::new())?;

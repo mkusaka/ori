@@ -71,7 +71,7 @@ pub(super) fn export<H: HashKind>(
     }
     if target.is_some() {
         refs::log_policy(ctx)?;
-        ctx.repo.config.committer()?;
+        ctx.repo.config.reflog_ident()?;
     }
     if ids.is_empty() {
         let name = RefName::new(STASH)?;

@@ -194,13 +194,19 @@ impl<H: HashKind> Files<H> {
                 continue;
             }
             let err = |e| Error::io("rewrite reflog", &path, e);
+            let mut rest = line.strip_suffix(b"\n").unwrap_or(line);
             if rewrite {
                 let old = previous.hex();
-                let rest = line.get(old.as_bytes().len()..).ok_or_else(|| Error::corrupt("short reflog line"))?;
-                output.write_all(old.as_bytes()).and_then(|()| output.write_all(rest)).map_err(err)?;
-            } else {
-                output.write_all(line).map_err(err)?;
+                rest = rest.get(old.as_bytes().len()..).ok_or_else(|| Error::corrupt("short reflog line"))?;
+                output.write_all(old.as_bytes()).map_err(err)?;
             }
+            // files-backend.c:expire_reflog_ent writes a message separator
+            // even when an update originally omitted the message entirely.
+            output.write_all(rest).map_err(err)?;
+            if !rest.contains(&b'\t') {
+                output.write_all(b"\t").map_err(err)?;
+            }
+            output.write_all(b"\n").map_err(err)?;
             previous = entry.new;
         }
         if cleanup {

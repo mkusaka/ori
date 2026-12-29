@@ -713,6 +713,7 @@ impl Session {
                         | "commit-graph"
                         | "pack-objects"
                         | "negotiation_v2"
+                        | "connectivity"
                 ) && self.worktree.is_some()
                 {
                     "r1"

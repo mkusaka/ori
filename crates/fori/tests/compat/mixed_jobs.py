@@ -24,6 +24,10 @@ def select(value, allowed):
 
 def plan(event, part, kinds, systems, seeds, ref=''):
     parts = ('races', 'kills', 'series')
+    if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):
+        from writers import WRITERS
+        # Keep every baseline and all its site replays on the same runner.
+        return {'effects': {'include': [dict(shard=i, writers=' '.join(WRITERS[i::8])) for i in range(8)]}}
     if event == 'push':
         kinds, seeds = '', 170
         if ref.startswith('fori-ci/mixed-series-'):
@@ -58,7 +62,9 @@ def series(command, seed, count):
         if start == stop:
             return 0
         args = [*command, '--seed', str(start), '--count', str(stop-start), '--steps', '100']
-        print('series', start, 'through', stop-1, flush=True)
+        # Emit the entire range in one write; lanes start concurrently.
+        sys.stdout.write(f'series {start} through {stop-1}\n')
+        sys.stdout.flush()
         with Path(f'series-{start}.log').open('wb') as log:
             return subprocess.run(args, stdout=log, stderr=subprocess.STDOUT).returncode
 

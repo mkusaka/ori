@@ -8,6 +8,7 @@ use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 
 struct Info {
+    band: Option<usize>,
     who: Vec<u8>,
     when: Vec<u8>,
     details: Vec<u8>,
@@ -70,7 +71,8 @@ fn info<H: HashKind>(
         _ => raw.as_slice(),
     };
     let author = format.map.apply(Person::parse(raw, b"author "));
-    let mut result = Info { who: Vec::new(), when: Vec::new(), details: Vec::new() };
+    let mut result =
+        Info { band: opts.colours.band(author.date), who: Vec::new(), when: Vec::new(), details: Vec::new() };
     if opts.mode == Mode::Normal {
         if opts.email {
             result.who.push(b'<');
@@ -225,16 +227,21 @@ pub(super) fn render<H: HashKind>(
         widths.filename |= c.path.as_ref() != path;
     }
     widths.digits = last.to_string().len();
-    if opts.mode == Mode::Normal && opts.long {
+    if opts.mode == Mode::Normal && (opts.long || opts.abbrev == Some(usize::MAX)) {
         // Validate explicit settings without counting packs for the automatic width.
         if !matches!(ctx.repo.config.get("core.abbrev"), None | Some(b"auto")) {
             revision::minimum(&ctx.repo.config, store)?;
         }
         widths.hash = Id::<H>::null().hex().as_bytes().len();
     } else if opts.mode == Mode::Normal {
-        let ids: Vec<_> = authors.keys().copied().collect();
-        let mut lengths = vec![0; ids.len()];
-        store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
+        let width = if let Some(width) = opts.abbrev {
+            width
+        } else {
+            let ids: Vec<_> = authors.keys().copied().collect();
+            let mut lengths = vec![0; ids.len()];
+            store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
+            lengths.into_iter().max().unwrap_or(0)
+        };
         let full = Id::<H>::null().hex().as_bytes().len();
         let extra = credits
             .iter()
@@ -245,19 +252,28 @@ pub(super) fn render<H: HashKind>(
             })
             .max()
             .unwrap_or(0);
-        widths.hash = lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full);
+        widths.hash = width.saturating_add(extra).min(full);
     }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     let mut lines = data.split_inclusive(|&b| b == b'\n').enumerate().peekable();
+    let mut previous = None;
     for c in &credits {
         let (meta, single_path) = authors.get(&c.id).ok_or_else(|| Error::corrupt("missing blame author"))?;
         for (offset, source) in c.span.source.clone().enumerate() {
             let dest = c.span.final_line.saturating_add(offset);
             let number = dest.saturating_add(1);
             if opts.mode == Mode::Normal {
+                let colour = opts.colours.prefix(offset != 0 || previous == Some(c.id), meta.band);
+                if let Some(code) = colour {
+                    out.extend_from_slice(code);
+                }
                 widths.line(&mut out, c, meta, opts, number)?;
+                if colour.is_some() {
+                    out.extend_from_slice(b"\x1b[m");
+                }
+                previous = Some(c.id);
             } else {
                 write!(out, "{} {} {number}", c.id.hex().as_str(), source.saturating_add(1)).map_err(output_error)?;
                 if offset == 0 {

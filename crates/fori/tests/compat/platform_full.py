@@ -3,8 +3,12 @@
 import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+import os
 from pathlib import Path
 import re
+import select
+import signal
+import subprocess
 import sys
 import tempfile
 
@@ -61,10 +65,15 @@ def snapshot(r):
     locks = list(git.rglob('*.lock'))
     if locks:
         raise RuntimeError(('stale lock', locks))
+    # The files backend appends HEAD before refs/heads/main. Git itself
+    # leaves that complete entry if the second append fails. Check both
+    # streams separately against their old and completed byte sequences.
+    logs = r.setup('reflog', 'show', '--all', '--format=%gD %H %gs').splitlines(keepends=True)
     return dict(config=(git/'config').read_bytes(),
                 refs=r.setup('for-each-ref', '--format=%(refname) %(objectname)'),
                 head=r.setup('symbolic-ref', 'HEAD'),
-                logs=r.setup('reflog', 'show', '--all', '--format=%gD %H %gs'),
+                head_log=b''.join(line for line in logs if line.startswith(b'HEAD@{')),
+                logs=b''.join(line for line in logs if not line.startswith(b'HEAD@{')),
                 index=r.setup('ls-files', '--stage', '-z'),
                 files=tuple((r.root/name).read_bytes() for name in ('a', 'keep')))
 
@@ -75,6 +84,8 @@ def verify(r, op, old, expected, code, ids):
     for key, value in new.items():
         if value not in (old[key], expected[key]):
             raise RuntimeError(('unexpected state', key, value, old[key], expected[key]))
+    if op == 'commit' and new['logs'] != old['logs'] and new['head_log'] != expected['head_log']:
+        raise RuntimeError('branch log advanced without the HEAD log')
     if code < 0 or code >= 129:
         raise RuntimeError(('crash or usage error', code))
     if code:
@@ -139,6 +150,63 @@ def trial(git, fori, kind, op, expected=None, site=None, error=None, control=Fal
         return expected, [(name, nth) for name, nth, _ in calls]
 
 
+def interrupted(r, tool, sig, tip):
+    with subprocess.Popen([tool, 'update-ref', '--stdin'], cwd=r.root, env=r.env, bufsize=0,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        try:
+            p.stdin.write(b'start\ncreate refs/heads/new ' + tip + b'\nprepare\n')
+            out = b''
+            while not out.endswith(b'prepare: ok\n'):
+                if not select.select([p.stdout], [], [], 10)[0]:
+                    raise RuntimeError(('prepare timeout', tool, out))
+                data = os.read(p.stdout.fileno(), 4096)
+                if not data:
+                    raise RuntimeError(('prepare failed', tool, out))
+                out += data
+            if not any((r.root/'.git').rglob('*.lock')):
+                raise RuntimeError(('no prepared locks', tool))
+            p.send_signal(sig)
+            # Keep stdin open: EOF would abort the transaction independently.
+            return p.wait(timeout=10), out + p.stdout.read(), p.stderr.read()
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
+def descriptors(git, fori, kind):
+    with tempfile.TemporaryDirectory() as temp:
+        r = Repo(Path(temp), git, kind)
+        seed(r)
+        r.write('keep', b'payload\n' * 32000)
+        r.setup('add', 'keep')
+        tip = r.setup('rev-parse', 'HEAD').strip()
+        old = snapshot(r)
+        for event in ('stdin', 'stdout', 'pipe', signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            results = []
+            for tool in (git, fori):
+                if event == 'pipe':
+                    reader, writer = os.pipe()
+                    os.close(reader)
+                    with os.fdopen(writer, 'wb') as output:
+                        p = subprocess.run([tool, 'cat-file', 'blob', ':keep'], cwd=r.root, env=r.env,
+                                           stdout=output, stderr=subprocess.PIPE, timeout=10)
+                    code, out, err = p.returncode, p.stdout, p.stderr
+                elif event == 'stdin':
+                    code, out, err = r.call('/bin/sh', ['-c', 'exec 0<&-; exec "$@"', 'sh', tool, 'hash-object', '--stdin'])
+                elif event == 'stdout':
+                    code, out, err = r.call('/bin/sh', ['-c', 'exec 1>&-; exec "$@"', 'sh', tool, 'ls-files', '-z'])
+                else:
+                    code, out, err = interrupted(r, tool, event, tip)
+                results.append((128 - code if code < 0 else code, out, err))
+                if snapshot(r) != old:
+                    raise RuntimeError(('changed state', kind, tool, event))
+            expected = 128 + event if isinstance(event, signal.Signals) else (141 if event == 'pipe' else 0)
+            if results[0] != results[1] or results[0][0] != expected:
+                raise RuntimeError((kind, event, results))
+            print(kind, event, 'exit', expected, flush=True)
+        r.setup('fsck', '--strict', '--full')
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--upstream', required=True, type=binary)
@@ -147,7 +215,10 @@ def main():
     args = parser.parse_args()
     tools = args.upstream, args.fori
     control = (*tools, 'sha1-files', 'config')
-    expected, (write,) = trial(*control, control=True)
+    expected, points = trial(*control, control=True)
+    # A clean control also renames its completed lock. Only perturb the
+    # write, which is the one deliberately swallowed exception.
+    write, = (point for point in points if point[0] == 'write')
     try:
         trial(*control, expected, write, 'ENOSPC', control=True)
     except FalseSuccess as exc:
@@ -156,6 +227,7 @@ def main():
         raise RuntimeError('accepted an ignored write error')
     jobs = []
     for kind in ('sha1-files', 'sha256-reftable'):
+        descriptors(*tools, kind)
         for op in COMMANDS:
             expected = trial(*tools, kind, op, reference=True)
             _, points = trial(*tools, kind, op, expected)

@@ -6,27 +6,39 @@ use fori_history::{Commit, Tag};
 use fori_refs::RefStore;
 use std::{collections::HashSet, ffi::OsString, io::BufRead, os::unix::ffi::OsStrExt};
 
-fn hidden(name: &[u8], rules: &[&[u8]]) -> bool {
-    rules
-        .iter()
-        .rev()
-        .find_map(|rule| {
-            let pattern = rule.strip_prefix(b"!").unwrap_or(rule);
-            let mut prefix = pattern.strip_prefix(b"^").unwrap_or(pattern);
-            while let Some(shorter) = prefix.strip_suffix(b"/") {
-                prefix = shorter;
-            }
-            let tail = name.strip_prefix(prefix)?;
-            (tail.is_empty() || tail.starts_with(b"/")).then_some(!rule.starts_with(b"!"))
-        })
-        .unwrap_or(false)
-}
-
 fn collect<H: HashKind>(refs: &dyn RefStore<H>, rules: &[&[u8]], ids: &mut Vec<Id<H>>) -> Result<()> {
     ranges::ref_pages(refs, b"refs/", |page| {
-        ids.extend(page.rows().filter(|row| !hidden(row.name, rules)).map(|row| row.id));
+        ids.extend(
+            page.rows()
+                .filter(|row| !ranges::groups::hidden(row.name, Some(row.name), rules.iter().copied()))
+                .map(|row| row.id),
+        );
         Ok(())
     })
+}
+
+/// Only accept an empty exclusion. Check before consuming the input stream,
+/// including orphaned promisor packs and any in alternate object directories.
+pub(super) fn no_promisors<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    let unsupported = || Error::unsupported("connectivity with promisor objects");
+    if crate::fsck::has_promisor(ctx)? {
+        return Err(unsupported());
+    }
+    for dir in ctx.objects::<H>()?.dirs() {
+        let pack = dir.join("pack");
+        let entries = match std::fs::read_dir(&pack) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(Error::io("read pack directory", &pack, err)),
+        };
+        for entry in entries {
+            let entry = entry.map_err(|err| Error::io("read pack directory", &pack, err))?;
+            if entry.file_name().as_bytes().ends_with(b".promisor") {
+                return Err(unsupported());
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -39,7 +51,7 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
     for arg in args {
         let target = if inverted { &mut negative } else { &mut positive };
         match arg.as_bytes() {
-            b"--quiet" | b"--objects" | b"--connectivity-check=full" => (),
+            b"--quiet" | b"--objects" | b"--connectivity-check=full" | b"--exclude-promisor-objects" => (),
             b"--not" => inverted = !inverted,
             b"--stdin" if !stdin => stdin = true,
             mode @ (b"--exclude-hidden=fetch" | b"--exclude-hidden=receive") => {

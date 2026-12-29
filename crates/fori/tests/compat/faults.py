@@ -259,6 +259,11 @@ DIRTY = ('add -A', 'stash push -u -m save%', 'checkout -- a', 'commit -am tracke
 LINKED = [*DIRTY, 'switch -c side%', 'merge --no-edit other', 'cherry-pick other', 'rebase other']
 
 
+EFFECT_CALLS = set(CALLS) | {'pwritev2', 'copy_file_range', 'sendfile', 'fallocate', 'fchmodat2',
+                             'utime', 'utimes', 'futimesat', 'mknod', 'mknodat', 'fchown', 'fchownat'}
+EFFECT_TRACE = TRACE + ',pwritev2,copy_file_range,sendfile,fallocate,fchown'
+
+
 def write_sites(trace):
     # -y resolves descriptors. Count pipe and terminal calls for strace's
     # occurrence numbering, but do not call a progress message a file write.
@@ -269,13 +274,13 @@ def write_sites(trace):
             continue
         op = match[1]
         counts[op] += 1
-        if op not in CALLS or ' = -1 ' in line:
+        if op not in EFFECT_CALLS or ' = -1 ' in line:
             continue
         if op.startswith('open') and not re.search('O_(CREAT|TRUNC|WRONLY|RDWR)', line):
             continue
         if op.startswith(('write', 'pwrite')) and not re.match(r'\w+\(\d+</', line):
             continue
-        if '/dev/null' not in line:
+        if not re.match(r'\w+\(\d+</dev/null>', line):
             yield op, counts[op]
 
 
@@ -296,7 +301,7 @@ def effect_trial(opts, writer, site=None, *, probe=False):
         args = overlap.argv(opts.fori, cmd)
         editor = writer == 'config-edit'
         if not probe:
-            prefix = ['strace', '-y', '-o', str(log), '-e', 'trace=' + TRACE]
+            prefix = ['strace', '-y', '-o', str(log), '-e', 'trace=' + EFFECT_TRACE]
             if site:
                 prefix.extend(['-e', f'inject={site[0]}:signal=SIGKILL:when={site[1]}'])
             if editor:
@@ -338,8 +343,8 @@ def effect_trial(opts, writer, site=None, *, probe=False):
 
 
 def effects(opts):
-    import overlap
-    overlap.GIT = opts.upstream
+    # overlap binds its default executable when defining Repo.run.
+    os.environ['FORI_GIT'] = str(opts.upstream)
     failures = planned = recovered = 0
     for writer in opts.effects:
         try:

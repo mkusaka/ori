@@ -1,4 +1,5 @@
 mod layout;
+pub(crate) mod mail;
 pub(crate) mod mailmap;
 use crate::{for_each_ref::object::date_value, revision};
 use fori_core::{Error, HashKind, Id, Result};
@@ -9,6 +10,7 @@ use fori_odb::ObjectStore;
 pub(crate) struct Format {
     pub(crate) style: Vec<u8>,
     pub(crate) source: Vec<u8>,
+    pub(crate) graph_margin: usize,
     pub(crate) colour: crate::colour::Palette,
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
@@ -258,7 +260,7 @@ impl<H: HashKind> Entry<'_, H> {
                 pattern = tail;
                 match c {
                     b'<' | b'>' => {
-                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, out) else {
+                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, out, fmt.graph_margin) else {
                             out.extend_from_slice(&[b'%', c]);
                             continue;
                         };
@@ -317,7 +319,7 @@ impl<H: HashKind> Entry<'_, H> {
                     b'(' if tail.starts_with(b"trailers") => {
                         let (spec, next) = layout::arguments(rest)?;
                         let args = spec.strip_prefix(b"trailers:").unwrap_or_default();
-                        layout::trailers(msg, args, out)?;
+                        layout::trailers(msg, args, out);
                         pattern = next;
                     }
                     b'(' if tail.starts_with(b"decorate:") => {
@@ -438,6 +440,7 @@ impl<H: HashKind> Entry<'_, H> {
         if matches!(style, b"email" | b"mboxrd") {
             let author = person(b"author ");
             let (title, body) = message(msg);
+            let start = out.len();
             out.extend_from_slice(b"From ");
             self.oid(self.id, false, out)?;
             out.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
@@ -447,22 +450,8 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(b"\nSubject: [PATCH] ");
             subject(title, out);
             out.extend_from_slice(b"\n\n");
-            if style == b"mboxrd" {
-                for line in body.split_inclusive(|&b| b == b'\n') {
-                    let mut start = line;
-                    while let Some(tail) = start.strip_prefix(b">") {
-                        start = tail;
-                    }
-                    if start.starts_with(b"From ") {
-                        out.push(b'>');
-                    }
-                    expand(line, tabs, out);
-                }
-            } else {
-                for line in body.split_inclusive(|&c| c == b'\n') {
-                    expand(line, tabs, out);
-                }
-            }
+            mail::fold(out, start);
+            mail::body(body, style == b"mboxrd", tabs, out);
             return Ok(());
         }
         out.extend_from_slice(commit_colour);

@@ -250,12 +250,39 @@ jobs:
         with:
           name: streams-linux
           path: streams.jsonl
+  history-diff:
+    if: startsWith(github.ref_name, 'fori-ci/profile-look-diff-')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          perf_dir=$(dirname "$(find /usr/lib/linux-tools -name perf -type f | sort -V | tail -1)")
+          export PATH="$perf_dir:$PATH"
+          original=$(sysctl -n kernel.perf_event_paranoid)
+          trap 'sudo sysctl -w kernel.perf_event_paranoid="$original"' EXIT
+          sudo sysctl -w kernel.perf_event_paranoid=0
+          for size in small go linux; do
+            echo "### $size diff" >> "$GITHUB_STEP_SUMMARY"
+            python3 crates/fori/bench/history_diff.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size "$size" --out "diff-profile/$size" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-diff
+          path: diff-profile/
   startup:
     if: inputs.startup || startsWith(github.ref_name, 'fori-ci/profile-start')
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26]
+        os: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/profile-start-history-') && '["ubuntu-24.04","ubuntu-24.04-arm"]' || '["ubuntu-24.04","ubuntu-24.04-arm","macos-26"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     env:
@@ -314,15 +341,17 @@ jobs:
       - if: startsWith(github.ref_name, 'fori-ci/profile-start-history-')
         shell: bash
         run: |
-          echo '### Linux source fixture' >> "$GITHUB_STEP_SUMMARY"
-          python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size linux --out startup/linux --ops log-1 log-20 show | tee -a "$GITHUB_STEP_SUMMARY"
+          for size in go linux; do
+            echo "### $size source fixture" >> "$GITHUB_STEP_SUMMARY"
+            python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size "$size" --out "startup/$size" --ops log-1 log-20 show | tee -a "$GITHUB_STEP_SUMMARY"
+          done
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: startup-profile-${{ matrix.os }}
           path: startup/
   plan:
-    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-look-diff-') && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

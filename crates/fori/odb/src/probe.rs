@@ -26,7 +26,8 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(dirs)
     }
 
-    /// One catalog observation for the whole question. Does not read object bodies.
+    /// One catalog observation for the whole question. Only stored copies
+    /// count toward negotiation. Does not read object bodies.
     pub fn probe(&self, ids: &[Id<H>], present: &mut Vec<bool>) -> Result<()> {
         present.clear();
         if ids.is_empty() {
@@ -42,7 +43,7 @@ impl<H: HashKind> ObjectStore<H> {
         let mut loose = None;
         'id: for id in ids {
             for index in catalog.iter() {
-                if index.find(id)?.is_some() {
+                if index.find(id)?.is_some() && !super::temporary_pack(&index.path) {
                     present.push(true);
                     continue 'id;
                 }

@@ -51,11 +51,11 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
     };
     run(&["init", "-q", "-b", "main", "--object-format=sha1"], b"")?;
     let mut input = Vec::new();
-    for n in (1..=128).rev() {
+    for n in (1..=320).rev() {
         writeln!(input, "blob\nmark :{n}\ndata 8\nline{n:03}\n")?;
     }
     writeln!(input, "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx")?;
-    for n in 1..=128 {
+    for n in 1..=320 {
         writeln!(input, "M 100644 :{n} file{n:03}")?;
     }
     input.push(b'\n');
@@ -76,7 +76,7 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
     let tree = String::from_utf8(run(&["ls-tree", "HEAD"], b"")?)?;
     let offsets: Vec<_> =
         tree.lines().filter_map(|line| locations.get(line.split_ascii_whitespace().nth(2)?).copied()).collect();
-    assert_eq!(offsets.len(), 128);
+    assert_eq!(offsets.len(), 320);
     let args = ["diff-tree", "--root", "--no-commit-id", "-r", "--no-renames", "-p", "HEAD"];
     let mut argv = vec!["-C".into(), root.0.clone().into_os_string()];
     argv.extend(args.iter().map(std::ffi::OsString::from));
@@ -98,5 +98,19 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
             out.len()
         );
     }
+    // -M defers emission until all candidates are known. The observer is
+    // thread-local, so it sees only the first partition in the parallel run.
+    let args = ["diff-tree", "--root", "--no-commit-id", "-r", "-M", "-p", "HEAD"];
+    argv.truncate(2);
+    argv.extend(args.iter().map(std::ffi::OsString::from));
+    SPANS.replace(Some(Vec::new()));
+    let mut parallel = Vec::new();
+    let status = crate::options::dispatch(&argv, &mut parallel)?;
+    let local = SPANS.take().ok_or("no observed spans")?.len();
+    assert!(matches!(status, crate::ExitStatus::Success));
+    assert_eq!(parallel, out);
+    assert_eq!(parallel, run(&args, b"")?);
+    assert_eq!(local, if fori_core::threads(2) == 2 { 192 } else { 320 });
+    println!("ordered patch: {local} of 320 files on calling thread, {} bytes identical", parallel.len());
     Ok(())
 }

@@ -19,20 +19,12 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
         if records.iter().any(|t: &Tracking<'_>| t.branch == branch) {
             continue;
         }
-        let remote = config
-            .entries()
-            .rev()
-            .find_map(|(_, key, value)| {
-                let name = key.strip_prefix(b"branch.")?.strip_suffix(b".remote")?;
-                (name == branch).then_some(value).flatten()
-            })
-            .unwrap_or(b"origin");
+        let remote = config.branch_values(branch, b".remote").flatten().next_back().unwrap_or(b"origin");
         let mut target = Vec::new();
         if remote == b"." {
             target.extend_from_slice(merge);
         } else {
-            for (_, key, spec) in config.entries() {
-                let Some(name) = key.strip_prefix(b"remote.").and_then(|k| k.strip_suffix(b".fetch")) else { continue };
+            for (name, spec) in config.remote_fields(b".fetch") {
                 if name != remote {
                     continue;
                 }

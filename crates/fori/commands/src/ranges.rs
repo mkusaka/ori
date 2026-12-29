@@ -1,3 +1,4 @@
+pub(crate) mod groups;
 use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::{Commit, Graph, History, Overrides, Peel};
@@ -54,28 +55,40 @@ impl Access {
     }
 }
 
-pub(crate) fn display_replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
-    replacements_with(ctx, Access::Display)
-}
-
 pub(crate) fn replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
     replacements_with(ctx, Access::Strict)
 }
 
 fn replacements_with<H: HashKind>(ctx: &Context<'_>, access: Access) -> Result<Overrides<H>> {
-    let mut overrides = Overrides::default();
-    if ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none() {
-        let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
-        let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
-        ref_pages(access.refs::<H>(ctx)?.as_ref(), prefix, |page| {
-            for row in page.rows() {
-                if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
-                    overrides.replace(id, row.id);
-                }
-            }
-            Ok(())
-        })?;
+    if !use_replacements(ctx)? {
+        return Ok(Overrides::default());
     }
+    read_replacements(ctx, access.refs::<H>(ctx)?.as_ref())
+}
+
+fn use_replacements(ctx: &Context<'_>) -> Result<bool> {
+    Ok(ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none())
+}
+
+pub(crate) fn display_replacements<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Overrides<H>> {
+    if !use_replacements(ctx)? {
+        return Ok(Overrides::default());
+    }
+    read_replacements(ctx, refs)
+}
+
+fn read_replacements<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<Overrides<H>> {
+    let mut overrides = Overrides::default();
+    let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
+    let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
+    ref_pages(refs, prefix, |page| {
+        for row in page.rows() {
+            if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
+                overrides.replace(id, row.id);
+            }
+        }
+        Ok(())
+    })?;
     Ok(overrides)
 }
 
@@ -91,20 +104,19 @@ pub(crate) fn read_grafts<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overri
 }
 
 pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
-    history_with(ctx, store, Access::Strict)
+    history_with(ctx, store, replacements(ctx)?)
 }
 
 pub(crate) fn display_history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
-    history_with(ctx, store, Access::Display)
+    history_with(ctx, store, replacements_with(ctx, Access::Display)?)
 }
 
-fn history_with<'a, H: HashKind>(
+pub(crate) fn history_with<'a, H: HashKind>(
     ctx: &Context<'_>,
     store: &'a ObjectStore<H>,
-    access: Access,
+    mut overrides: Overrides<H>,
 ) -> Result<History<'a, H>> {
     let layout = &ctx.repo.layout;
-    let mut overrides = replacements_with(ctx, access)?;
     read_grafts(ctx, &mut overrides)?;
     let shallow = optional(&layout.common_dir.join("shallow"))?;
     if !shallow.is_empty() {
@@ -135,23 +147,16 @@ fn refs<H: HashKind>(
     prefix: &[u8],
     glob: Option<&[u8]>,
     access: Access,
+    exclusions: &groups::Exclusions,
 ) -> Result<Vec<Id<H>>> {
-    let pattern = glob.map(|g| {
-        let mut bytes = [prefix, g].concat();
-        if !g.iter().any(|b| b"*?[".contains(b)) {
-            if !bytes.ends_with(b"/") {
-                bytes.push(b'/');
-            }
-            bytes.push(b'*');
-        }
-        fori_repo::Pattern::new(&bytes, false, false)
-    });
+    let pattern = glob.map(|g| groups::pattern(prefix, g));
     let refs = access.refs::<H>(ctx)?;
     let mut tips = Vec::new();
     let mut buf = Vec::new();
     ref_pages(refs.as_ref(), prefix, |page| {
         for row in page.rows() {
-            if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) {
+            let name = if prefix == b"refs/" { row.name } else { row.name.strip_prefix(prefix).unwrap_or(row.name) };
+            if pattern.as_ref().is_some_and(|p| !p.matches(row.name)) || exclusions.excludes(name) {
                 continue;
             }
             let id = if let fori_refs::Peel::Peeled(id) = row.peel { id } else { row.id };
@@ -162,6 +167,8 @@ fn refs<H: HashKind>(
         Ok(())
     })?;
     if prefix == b"refs/"
+        && glob.is_none()
+        && !exclusions.excludes(b"HEAD")
         && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
     {
         tips.push(id);
@@ -175,7 +182,7 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
         if text.iter().any(|b| b"!^$.*[\\".contains(b)) {
             return Err(Error::unsupported("revision message pattern"));
         }
-        let tips = refs(ctx, store, b"refs/", None, Access::Strict)?;
+        let tips = refs(ctx, store, b"refs/", None, Access::Strict, &groups::Exclusions::default())?;
         let mut history = history(ctx, store)?;
         let mut walk = history.walk(&tips, Default::default())?;
         let mut page = fori_history::Page::default();
@@ -264,6 +271,7 @@ pub(crate) struct Range<H: HashKind> {
     pub negative: Vec<Id<H>>,
     pub left: Vec<Id<H>>,
     inverted: bool,
+    pub(crate) exclusions: groups::Exclusions,
 }
 
 impl<H: HashKind> Range<H> {
@@ -354,6 +362,8 @@ impl<H: HashKind> Range<H> {
                 }
                 return Ok(());
             }
+            b"--exclude" | b"--exclude-hidden" if glob.is_some() => return self.exclusions.push(ctx, arg),
+            b"--glob" if glob.is_some() => b"refs/",
             b"--all" if glob.is_none() => b"refs/",
             b"--branches" => b"refs/heads/",
             b"--tags" => b"refs/tags/",
@@ -362,7 +372,8 @@ impl<H: HashKind> Range<H> {
             _ => b"",
         };
         if !prefix.is_empty() {
-            let tips = refs(ctx, store, prefix, glob, self.access)?;
+            let tips = refs(ctx, store, prefix, glob, self.access, &self.exclusions)?;
+            self.exclusions = groups::Exclusions::default();
             self.side(false).extend(tips);
         } else if let Some(i) = arg.windows(2).position(|w| w == b"..") {
             let (first, rest) = arg.split_at(i);

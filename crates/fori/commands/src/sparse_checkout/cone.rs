@@ -87,6 +87,13 @@ impl Cone {
         Some(Self { dirs: sorted(dirs), parents: Some(sorted(parents)), full, fold })
     }
 
+    /// Files directly under a cone parent are included, but its other
+    /// subdirectories need not be. Only recursive roots cover all children.
+    pub(super) fn covers(&self, path: &[u8]) -> bool {
+        let contains = |dir: &[u8]| self.dirs.binary_search_by(|v| compare(v, dir, self.fold)).is_ok();
+        self.full || contains(path) || path.iter().enumerate().any(|(i, &b)| b == b'/' && contains(path.split_at(i).0))
+    }
+
     pub(super) fn includes(&self, path: &[u8]) -> bool {
         if self.full {
             return true;

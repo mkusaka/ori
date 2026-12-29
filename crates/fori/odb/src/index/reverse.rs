@@ -50,7 +50,10 @@ impl<H: HashKind> Index<H> {
         self.order(false)
     }
     fn order(&self, ignore_rev: bool) -> Result<&[(u64, usize)]> {
-        if let Some(order) = self.reverse.get() {
+        // Never let a previous display fallback satisfy a strict lookup,
+        // even when the same catalog is subsequently used for verification.
+        let cache = if ignore_rev { &self.display_order } else { &self.reverse };
+        if let Some(order) = cache.get() {
             return Ok(order);
         }
         self.bulk()?;
@@ -75,11 +78,16 @@ impl<H: HashKind> Index<H> {
         if !order.is_sorted_by(|a, b| a.0 < b.0) {
             return Err(invalid());
         }
-        Ok(self.reverse.get_or_init(|| order))
+        Ok(cache.get_or_init(|| order))
     }
     /// Only the display snapshot may derive physical order after a damaged
     /// optional sidecar. Recheck the complete offset order before caching it.
     pub(crate) fn storage_position(&self, pos: u64, report: Option<fn(&str)>) -> Result<(usize, Option<u64>)> {
+        if report.is_some()
+            && let Some(order) = self.display_order.get()
+        {
+            return Self::position(order, pos);
+        }
         match self.physical(pos) {
             Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => {
                 let Some(report) = report else { return Err(e) };
@@ -91,17 +99,18 @@ impl<H: HashKind> Index<H> {
                 {
                     report(message);
                 }
-                self.order(true)?;
-                self.physical(pos)
+                Self::position(self.order(true)?, pos)
             }
             result => result,
         }
     }
+    fn position(order: &[(u64, usize)], pos: u64) -> Result<(usize, Option<u64>)> {
+        let rank = order.binary_search_by_key(&pos, |r| r.0).map_err(|_| invalid())?;
+        Ok((order.get(rank).ok_or_else(invalid)?.1, order.get(rank + 1).map(|r| r.0)))
+    }
     pub(crate) fn physical(&self, pos: u64) -> Result<(usize, Option<u64>)> {
         if self.reverse.get().is_some() || self.reverse_table()?.is_none_or(|t| t.resident() && self.bytes.resident()) {
-            let order = self.reverse()?;
-            let rank = order.binary_search_by_key(&pos, |r| r.0).map_err(|_| invalid())?;
-            return Ok((order.get(rank).ok_or_else(invalid)?.1, order.get(rank + 1).map(|r| r.0)));
+            return Self::position(self.reverse()?, pos);
         }
         let table = self.reverse_table()?.ok_or_else(invalid)?;
         let at = |rank: usize| -> Result<(u64, usize)> {

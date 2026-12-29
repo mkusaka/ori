@@ -14,6 +14,7 @@ struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
     headers: headers::Headers,
     always: bool,
+    ignore_upstream: bool,
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
@@ -28,6 +29,7 @@ struct Mail<'a> {
     stat: bool,
     graph: bool,
     no_binary: bool,
+    per_parent: bool,
     widths: Vec<OsString>,
     keep: bool,
     zero: bool,
@@ -41,6 +43,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         comparison: Default::default(),
         headers: Default::default(),
         always: false,
+        ignore_upstream: false,
         multipart: None,
         numbered_files: false,
         suffix: b".patch",
@@ -55,6 +58,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         stat: true,
         graph: false,
         no_binary: false,
+        per_parent: false,
         widths: vec!["--stat-width=72".into(), "--stat-name-width=0".into(), "--stat-graph-width=0".into()],
         keep: false,
         zero: false,
@@ -68,6 +72,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
             b"--always" | b"--no-always" => opts.always = arg == "--always",
+            b"--ignore-if-in-upstream" | b"--no-ignore-if-in-upstream" => {
+                opts.ignore_upstream = arg == "--ignore-if-in-upstream"
+            }
             key @ (b"--no-to" | b"--no-cc" | b"--no-add-header") => opts.headers.reset(key),
             key @ (b"--to" | b"--cc" | b"--add-header") => {
                 let value = iter.next().ok_or_else(|| Error::invalid("missing header value"))?;
@@ -114,7 +121,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
             b"--no-signature" => opts.signature = b"",
-            b"--no-binary" => opts.no_binary = true,
+            b"--no-binary" | b"--binary" => opts.no_binary = arg == "--no-binary",
+            b"-m" => opts.per_parent = true,
             b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
             b"--stat" => opts.stat = true,
             b"--graph" | b"--no-graph" => opts.graph = arg == "--graph",
@@ -155,8 +163,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.graph || opts.comparison.previous.is_some() || !opts.stdout {
             return Err(Error::unsupported("multipart files, graph or range commentary"));
         }
-    } else if opts.numbered_files || opts.suffix != b".patch" {
-        return Err(Error::unsupported("custom patch filenames"));
+    } else if opts.suffix != b".patch" {
+        return Err(Error::unsupported("custom patch suffix"));
     }
     if opts.stat {
         opts.diff.push("--stat".into());
@@ -185,10 +193,20 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         range.tips.push(ranges::commit(ctx, &store, b"HEAD")?);
     }
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
-    let diff = LogDiff::parse(ctx, &opts.diff)?;
+    let diff = LogDiff::mail(ctx, &opts.diff, !opts.no_binary)?;
     let diff = if opts.stat { diff.with_merge_summary() } else { diff };
+    let mut upstream = if opts.ignore_upstream {
+        let ([head], [base]) = (range.tips.as_slice(), range.negative.as_slice()) else {
+            return Err(Error::unsupported("ignore-if-in-upstream without a two-endpoint range"));
+        };
+        Some(crate::patch_id::Upstream::collect(&store, &mut history, *base, *head)?)
+    } else {
+        None
+    };
     let mut walk_opts = Options { max_count: opts.limit, ..Default::default() };
-    walk_opts.parents.max = Some(1);
+    if !opts.per_parent {
+        walk_opts.parents.max = Some(1);
+    }
     let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
     let mut page = Page::default();
     let mut scratch = Vec::new();
@@ -204,17 +222,22 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     while walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
+            if opts.per_parent && commit.parents().nth(1).is_some() {
+                return Err(Error::unsupported("per-parent merge mail"));
+            }
             if commit.encoding().is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
                 return Err(Error::unsupported("patch encoding"));
             }
             let parent = commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
+            if let Some(index) = &mut upstream
+                && index.contains(&store, parent, commit.tree)?
+            {
+                continue;
+            }
             let mut patch = Vec::new();
             diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
             if patch.is_empty() && !opts.always {
                 continue;
-            }
-            if !opts.no_binary && patch.split(|&c| c == b'\n').any(|line| line.starts_with(b"Binary files ")) {
-                return Err(Error::unsupported("binary patch generation"));
             }
             if series.len() >= 65_536 {
                 return Err(Error::invalid("too many patches in series"));
@@ -250,8 +273,8 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                     subject.push(b' ');
                 }
                 let line = line.trim_ascii_end();
-                if subject.len().saturating_add(line.len()) > 65 {
-                    return Err(Error::unsupported("encoded or folded mail"));
+                if subject.len().saturating_add(line.len()) > 65_536 {
+                    return Err(Error::unsupported("oversized mail subject"));
                 }
                 subject.extend_from_slice(line);
             }
@@ -266,7 +289,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             if opts.multipart.is_some() && (!body.is_empty() || !opts.stat) {
                 content.push(b'\n');
             }
-            content.extend_from_slice(body);
+            crate::pretty::mail::body(body, opts.comparison.mboxrd, 0, &mut content);
             if !content.is_empty() && !content.ends_with(b"\n") {
                 content.push(b'\n');
             }
@@ -370,6 +393,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         }
         header.extend_from_slice(&title);
         header.push(b'\n');
+        crate::pretty::mail::fold(&mut header, 0);
         opts.headers.append(&mut header);
         let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if mime.is_none() {
@@ -423,10 +447,10 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 name.pop();
             }
             name.extend_from_slice(opts.suffix);
+            if opts.numbered_files {
+                name = n.to_string().into_bytes();
+            }
             if let Some(mime) = mime {
-                if opts.numbered_files {
-                    name = n.to_string().into_bytes();
-                }
                 let (text, patch) = splits
                     .pop()
                     .and_then(|offset| content.split_at_checked(offset))

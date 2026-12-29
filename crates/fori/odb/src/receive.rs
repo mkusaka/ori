@@ -38,7 +38,7 @@ pub trait Connectivity<H: HashKind> {
 }
 impl<H: HashKind> Connectivity<H> for &ObjectStore<H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
-        if self.header(id)?.0 != expected {
+        if self.with_reader(|reader| reader.stored_header(id))?.0 != expected {
             return Err(Error::corrupt("wrong object type in pack link"));
         }
         Ok(())

@@ -205,7 +205,19 @@ pub(crate) fn fetch<H: HashKind>(
     store: &ObjectStore<H>,
     tips: impl Iterator<Item = Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    match try_fetch(options, session, depth, refs, store, tips)? {
+    fetch_seeded(options, session, depth, refs, store, tips, Vec::new())
+}
+
+pub(crate) fn fetch_seeded<H: HashKind>(
+    options: &Options<'_>,
+    session: Download<H>,
+    depth: Option<Depth>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    tips: impl Iterator<Item = Id<H>>,
+    seeds: Vec<Id<H>>,
+) -> Result<Option<ReceivedPack<H>>> {
+    match receive(options, session, depth, refs, store, tips, seeds)? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
         Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
@@ -243,6 +255,18 @@ pub(crate) fn try_fetch<H: HashKind>(
     store: &ObjectStore<H>,
     tips: impl Iterator<Item = Id<H>>,
 ) -> Result<Receipt<H>> {
+    receive(options, session, depth, refs, store, tips, Vec::new())
+}
+
+fn receive<H: HashKind>(
+    options: &Options<'_>,
+    session: Download<H>,
+    depth: Option<Depth>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    tips: impl Iterator<Item = Id<H>>,
+    mut haves: Vec<Id<H>>,
+) -> Result<Receipt<H>> {
     let mut wants: Vec<_> = tips.collect();
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -256,8 +280,9 @@ pub(crate) fn try_fetch<H: HashKind>(
     }
     let mut boundary = Boundary::<H>::open(options.dir, depth)?;
     let ordinary = options.source == Source::Fetch && depth.is_none();
-    let mut haves = Vec::new();
-    if !options.refetch && options.algorithm != Algorithm::Noop {
+    if options.refetch || options.algorithm == Algorithm::Noop {
+        haves.clear();
+    } else {
         for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
             ranges::ref_pages(refs, prefix, |page| {
                 haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));

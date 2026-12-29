@@ -51,15 +51,20 @@ impl<H: HashKind> Snapshot<H> {
         ctx: &crate::Context<'_>,
         expand: bool,
     ) -> Result<(Self, Option<crate::sparse_checkout::Rules>)> {
-        if !expand {
-            return Ok((Self::read(&ctx.repo.layout.index_file)?, None));
+        let base = Self::read(&ctx.repo.layout.index_file)?;
+        let rules = base.sparse_rules(ctx, expand)?;
+        let base = if rules.is_some() { crate::sparse_checkout::expand_snapshot(ctx, base)?.0 } else { base };
+        Ok((base, rules))
+    }
+    pub(super) fn sparse_rules(
+        &self,
+        ctx: &crate::Context<'_>,
+        explicit: bool,
+    ) -> Result<Option<crate::sparse_checkout::Rules>> {
+        if !explicit || self.index.extension(b"sdir").is_none() {
+            return Ok(None);
         }
-        let (base, sparse) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
-        if !sparse {
-            return Ok((base, None));
-        }
-        // Expansion has already validated every row and extension with
-        // SparseWriter. Do not introduce incompatible extensions on write.
+        // Do not introduce incompatible extensions on write.
         if ctx.repo.config.raw("core.fsmonitor").is_some()
             || !ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
         {
@@ -67,7 +72,7 @@ impl<H: HashKind> Snapshot<H> {
         }
         let rules = crate::sparse_checkout::Rules::open(ctx)?
             .ok_or_else(|| Error::unsupported("sparse index without checkout rules"))?;
-        Ok((base, Some(rules)))
+        Ok(Some(rules))
     }
     pub(super) fn unchanged(&self, path: &Path) -> bool {
         let Some(before) = &self.metadata else {

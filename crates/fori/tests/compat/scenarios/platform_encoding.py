@@ -31,6 +31,16 @@ def wide(r):
     yield step('checkout-index', '-a')
 
 
+def shortlog_wrap(r):
+    messages = ['word 世界 a\u0301 a𝄞 word word'.encode(), b'a\t\t12\t34\t56',
+                b'longword ABC 1234\xff \xc3\xa9 more words', b'[m abc   def ghij']
+    log = b''.join(b'Author: Test <t@example.org>\n\n    ' + msg + b'\n\n' for msg in messages)
+    yield step('shortlog', '-w15,2,4', data=log)
+    yield step('--git-dir=missing', 'shortlog', '-w', data=log)
+    yield step('--git-dir=missing', 'shortlog', '--author=other', data=log)
+    yield step('--git-dir=missing', 'shortlog', 'extra')
+
+
 def shortlog(r):
     r.write('a', b'a')
     r.setup('add', 'a')
@@ -58,4 +68,5 @@ def bad_bom(r):
 
 
 cases = {'platform.autosquash': autosquash, 'platform.wide': wide,
-         'platform.shortlog': shortlog, 'platform.bad-bom': bad_bom}
+         'platform.shortlog': shortlog, 'platform.shortlog-wrap': shortlog_wrap,
+         'platform.bad-bom': bad_bom}

@@ -25,6 +25,22 @@ def highlighting(r):
     yield step('diff', '--function-context')
 
 
+def upstream_mail(r):
+    seed(r)
+    r.setup('branch', 'base')
+    for branch in ('upstream', 'topic'):
+        r.setup('checkout', '-qb', branch, 'base')
+        r.write('same', b'equivalent change\n')
+        r.setup('add', 'same')
+        r.setup('commit', '-qm', branch + ' common')
+        r.write('same', b'equivalent change\n' + branch.encode() + b'\n')
+        r.setup('commit', '-qam', branch + ' different')
+    r.setup('tag', '-am', 'annotated', 'prior', 'upstream')
+    yield step('cherry', 'upstream', 'topic')
+    yield step('format-patch', '--ignore-if-in-upstream', '--stdout', 'prior..topic')
+    yield step('format-patch', '--ignore-if-in-upstream', 'upstream..topic')
+
+
 def mail_headers(r):
     seed(r)
     r.write('a', b'first\nadded\n')
@@ -301,6 +317,6 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
+cases = {'notes-output.upstream-mail': upstream_mail, 'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

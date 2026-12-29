@@ -1240,6 +1240,44 @@ def rebase_graph(r, edit=False, tail=False):
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
 
 
+def rebase_read_tree(r):
+    divergence(r, True)
+    r.setup('read-tree', '--empty')
+    r.setup('read-tree', 'HEAD')
+    yield step('rebase', 'topic')
+    assert (r.root / '.git/rebase-merge/stopped-sha').is_file()
+    assert b'<<<<<<< HEAD' in (r.root / 'file').read_bytes()
+    yield step('rebase', '--abort')
+    assert (r.root / 'file').read_bytes() == b'main\n'
+
+
+def missing_todo(mode):
+    def run(r):
+        for name in ('A', 'B', 'C', 'D'):
+            r.write(name, b'line\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        r.setup('config', 'rebase.missingCommitsCheck', 'warn' if mode == 'warn' else 'error')
+        def editor(script):
+            r.env['GIT_SEQUENCE_EDITOR'] = f'sed -n "{script}" "$1" >edit && mv edit "$1"; :'
+        editor('1s/^pick /pickled /;p' if mode == 'invalid' else '1p;3p')
+        yield step('rebase', '-i', '--root')
+        if mode == 'invalid':
+            editor('2p;3p')
+            yield step('rebase', '--edit-todo')
+        if mode != 'warn':
+            journal = r.root / '.git/rebase-merge'
+            assert (journal / 'dropped').exists()
+            yield step('rebase', '--continue')
+            (journal / 'git-rebase-todo').write_bytes((journal / 'git-rebase-todo.backup').read_bytes())
+            editor('2s/^pick /drop /;4s/^pick /drop /;p')
+            yield step('rebase', '--edit-todo')
+            assert not (journal / 'dropped').exists()
+            yield step('rebase', '--continue')
+        assert r.setup('log', '--format=%s') == b'C\nA\n'
+    return run
+
+
 def flatten_merges(advanced):
     def run(r):
         def commit(name):
@@ -2020,6 +2058,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
+         'sequence.rebase-read-tree': rebase_read_tree,
+         **{'sequence.missing-' + key: missing_todo(key) for key in ('warn', 'error', 'invalid')},
          'sequence.flatten': flatten_merges(False), 'sequence.flatten-advanced': flatten_merges(True),
          'sequence.rebase-notes': rebase_notes(False), 'sequence.rebase-notes-fold': rebase_notes(True),
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),

@@ -39,15 +39,13 @@ pub(crate) struct Tracking {
 }
 
 fn field<'a>(config: &'a Config, name: &[u8], suffix: &[u8]) -> Option<&'a [u8]> {
-    let wanted = [b"branch.".as_slice(), name, suffix].concat();
-    config.entries().rev().find(|(_, key, _)| *key == wanted)?.2
+    config.branch_values(name, suffix).next_back()?
 }
 
 fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Result<Option<(&'a [u8], Vec<u8>)>> {
     let mut found: Option<(&[u8], Vec<u8>)> = None;
     let mut ambiguous = Vec::new();
-    for (_, key, value) in config.entries() {
-        let Some(owner) = key.strip_prefix(b"remote.").and_then(|k| k.strip_suffix(b".fetch")) else { continue };
+    for (owner, value) in config.remote_fields(b".fetch") {
         if remote.is_some_and(|r| r != owner) {
             continue;
         }
@@ -55,11 +53,7 @@ fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Resul
         let Some(dst) = spec.destination else { continue };
         let spec =
             if remote.is_none() { Spec { source: dst, destination: Some(spec.source), mode: spec.mode } } else { spec };
-        if !spec.matches(name) {
-            continue;
-        }
-        let mut expanded = Vec::new();
-        spec.expand(name, &mut expanded)?;
+        let Some(expanded) = spec.mapped(name)? else { continue };
         if let Some((previous, _)) = &found
             && *previous != owner
         {

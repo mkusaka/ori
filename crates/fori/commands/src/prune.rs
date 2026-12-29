@@ -279,14 +279,10 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     }
     let mut words = value.split(['.', ' ']).filter(|w| !w.is_empty());
     let n = words.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Error::unsupported("expiry date"))?;
-    let scale = match words.next() {
-        Some("second" | "seconds") => 1,
-        Some("minute" | "minutes") => 60,
-        Some("hour" | "hours") => 3600,
-        Some("day" | "days") => 86400,
-        Some("week" | "weeks") => 604800,
-        _ => return Err(Error::unsupported("expiry date")),
-    };
+    let scale = words
+        .next()
+        .and_then(|s| fori_repo::unit_seconds(s.strip_suffix('s').unwrap_or(s).as_bytes()))
+        .ok_or_else(|| Error::unsupported("expiry date"))?;
     if words.next() != Some("ago") || words.next().is_some() {
         return Err(Error::unsupported("expiry date"));
     }

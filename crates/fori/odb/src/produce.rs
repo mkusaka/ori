@@ -309,11 +309,13 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn pack_membership(&self) -> Result<impl Fn(&Id<H>) -> Result<bool>> {
         let catalog = self.indexes(false)?;
         Ok(move |id: &Id<H>| {
-            if catalog.preferred(id)?.is_some() {
+            if let Some((slot, _)) = catalog.preferred(id)?
+                && catalog.iter().nth(slot).is_some_and(|index| !crate::temporary_pack(&index.path))
+            {
                 return Ok(true);
             }
             for index in catalog.iter() {
-                if index.find(id)?.is_some() {
+                if index.find(id)?.is_some() && !crate::temporary_pack(&index.path) {
                     return Ok(true);
                 }
             }

@@ -49,69 +49,46 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
-    let mut literal = false;
+    use crate::options::Argument::{Flag, Operand};
     let mut protected = false;
     let mut patterns = Vec::new();
-    let mut args = args.iter();
+    let mut args = crate::options::Flags::new(args);
     while let Some(arg) = args.next() {
-        let word = arg.as_bytes();
-        if !literal && word.starts_with(b"-") {
-            match word {
-                b"--" => literal = true,
-                b"--force" => opts.force = opts.force.saturating_add(1),
-                b"--dry-run" => opts.dry = true,
-                b"--quiet" => opts.quiet = true,
-                b"--interactive" => opts.interactive = true,
-                b"--no-interactive" => opts.interactive = false,
-                b"--exclude" => {
-                    opts.exclude(ctx, args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes())?
-                }
-                _ if let Some(pattern) = word.strip_prefix(b"--exclude=") => opts.exclude(ctx, pattern)?,
-                _ => {
-                    let mut flags = word.iter().skip(1);
-                    while let Some(ch) = flags.next() {
-                        match ch {
-                            b'f' => opts.force = opts.force.saturating_add(1),
-                            b'q' => opts.quiet = true,
-                            b'i' => opts.interactive = true,
-                            b'e' => {
-                                let rest: Vec<_> = flags.copied().collect();
-                                let pattern = if rest.is_empty() {
-                                    args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes()
-                                } else {
-                                    &rest
-                                };
-                                opts.exclude(ctx, pattern)?;
-                                break;
-                            }
-                            b'n' => opts.dry = true,
-                            b'd' => opts.dirs = true,
-                            b'x' => opts.all = true,
-                            b'X' => opts.ignored = true,
-                            _ => return Err(Error::unsupported("clean option")),
-                        }
-                    }
-                }
+        match arg {
+            Flag(b"f" | b"--force") => opts.force = opts.force.saturating_add(1),
+            Flag(b"n" | b"--dry-run") => opts.dry = true,
+            Flag(b"q" | b"--quiet") => opts.quiet = true,
+            Flag(b"i" | b"--interactive") => opts.interactive = true,
+            Flag(b"--no-interactive") => opts.interactive = false,
+            Flag(b"e" | b"--exclude") => {
+                opts.exclude(ctx, args.value().ok_or_else(|| Error::invalid("missing clean exclude"))?)?
             }
-        } else {
-            // A literal .git component can never be an untracked candidate.
-            // Remember the exclusion: an empty selection must not mean all.
-            if word.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git")) {
-                protected = true;
-                continue;
-            }
-            if word.starts_with(b"/") {
-                let tail = std::path::Path::new(arg)
-                    .strip_prefix(ctx.root()?)
-                    .map_err(|_| Error::invalid("path outside repository"))?;
-                opts.specs.push(add::normalize(
-                    b"",
-                    if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
-                )?);
-            } else if !word.starts_with(b":") && word.contains(&b'*') {
-                patterns.push(arg.clone());
-            } else {
-                opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+            Flag(flag) if let Some(pattern) = flag.strip_prefix(b"--exclude=") => opts.exclude(ctx, pattern)?,
+            Flag(b"d") => opts.dirs = true,
+            Flag(b"x") => opts.all = true,
+            Flag(b"X") => opts.ignored = true,
+            Flag(_) => return Err(Error::unsupported("clean option")),
+            Operand(arg) => {
+                let word = arg.as_bytes();
+                // A literal .git component can never be an untracked candidate.
+                // Remember the exclusion: an empty selection must not mean all.
+                if word.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git")) {
+                    protected = true;
+                    continue;
+                }
+                if word.starts_with(b"/") {
+                    let tail = std::path::Path::new(arg)
+                        .strip_prefix(ctx.root()?)
+                        .map_err(|_| Error::invalid("path outside repository"))?;
+                    opts.specs.push(add::normalize(
+                        b"",
+                        if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
+                    )?);
+                } else if !word.starts_with(b":") && word.contains(&b'*') {
+                    patterns.push(arg.clone());
+                } else {
+                    opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+                }
             }
         }
     }

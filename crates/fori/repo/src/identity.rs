@@ -22,8 +22,14 @@ fn account_name(user: &User) -> Vec<u8> {
     }
     name
 }
-fn account_email(user: &User) -> Result<Vec<u8>> {
-    let mut email = user.name.as_bytes().to_vec();
+#[derive(Clone, Copy, PartialEq)]
+enum Purpose {
+    Object,
+    Reflog,
+}
+
+fn account_email(login: &[u8], purpose: Purpose) -> Result<Vec<u8>> {
+    let mut email = login.to_vec();
     email.push(b'@');
     if let Ok(file) = File::open("/etc/mailname") {
         let mut line = Vec::new();
@@ -35,11 +41,15 @@ fn account_email(user: &User) -> Result<Vec<u8>> {
             return Ok(email);
         }
     }
-    let host = gethostname().map_err(|_| Error::invalid("missing identity hostname"))?;
-    if !host.as_bytes().contains(&b'.') {
-        return Err(Error::invalid("missing identity email"));
+    match gethostname() {
+        Ok(host) if host.as_bytes().contains(&b'.') => email.extend_from_slice(host.as_bytes()),
+        Ok(host) if purpose == Purpose::Reflog => {
+            email.extend_from_slice(host.as_bytes());
+            email.extend_from_slice(b".(none)");
+        }
+        Err(_) if purpose == Purpose::Reflog => email.extend_from_slice(b"(none)"),
+        _ => return Err(Error::invalid("missing identity email")),
     }
-    email.extend_from_slice(host.as_bytes());
     Ok(email)
 }
 
@@ -63,13 +73,18 @@ fn append(out: &mut Vec<u8>, s: &[u8]) {
 }
 impl Config {
     pub fn author(&self) -> Result<Vec<u8>> {
-        self.ident("AUTHOR", "author.name", "author.email")
+        self.ident("AUTHOR", "author.name", "author.email", Purpose::Object)
     }
     pub fn committer(&self) -> Result<Vec<u8>> {
-        self.ident("COMMITTER", "committer.name", "committer.email")
+        self.ident("COMMITTER", "committer.name", "committer.email", Purpose::Object)
     }
-    fn ident(&self, role: &str, name_key: &str, email_key: &str) -> Result<Vec<u8>> {
-        let config_only = self.boolean("user.useconfigonly", false)?;
+    /// Git's git_committer_info(0): local logs need no configured author.
+    /// Never embed this fallback in a commit or annotated tag.
+    pub fn reflog_ident(&self) -> Result<Vec<u8>> {
+        self.ident("COMMITTER", "committer.name", "committer.email", Purpose::Reflog)
+    }
+    fn ident(&self, role: &str, name_key: &str, email_key: &str, purpose: Purpose) -> Result<Vec<u8>> {
+        let config_only = self.boolean("user.useconfigonly", false)? && purpose == Purpose::Object;
         let n = env::var_os(format!("GIT_{role}_NAME"));
         let e = env::var_os(format!("GIT_{role}_EMAIL"));
         let fallback = env::var_os("EMAIL");
@@ -85,31 +100,36 @@ impl Config {
             .or_else(|| self.get(email_key).filter(|s| !s.is_empty()))
             .or_else(|| self.get("user.email"))
             .or_else(|| fallback.as_deref().map(OsStrExt::as_bytes).filter(|s| !s.is_empty() && !config_only));
-        let account = if !config_only && (name.is_none() || email.is_none()) {
-            User::from_uid(Uid::current()).map_err(|_| Error::invalid("cannot read identity account"))?
+        let account = if !config_only && (name.is_none_or(<[u8]>::is_empty) || email.is_none()) {
+            match User::from_uid(Uid::current()) {
+                Ok(user) => user,
+                Err(_) if purpose == Purpose::Reflog => None,
+                Err(_) => return Err(Error::invalid("cannot read identity account")),
+            }
         } else {
             None
         };
-        let default_name;
-        let default_email;
-        let name = match name {
+        let login = account.as_ref().map_or(b"unknown".as_slice(), |user| user.name.as_bytes());
+        let default_name = account.as_ref().map(account_name);
+        let name = match name.or(default_name.as_deref()) {
+            None | Some(b"") if purpose == Purpose::Reflog => login,
             Some(name) => name,
-            None => {
-                default_name = account_name(account.as_ref().ok_or_else(|| Error::invalid("missing identity name"))?);
-                &default_name
-            }
+            None => return Err(Error::invalid("missing identity name")),
         };
+        let default_email;
         let email = match email {
             Some(email) => email,
             None => {
-                default_email =
-                    account_email(account.as_ref().ok_or_else(|| Error::invalid("missing identity email"))?)?;
+                if account.is_none() && purpose == Purpose::Object {
+                    return Err(Error::invalid("missing identity email"));
+                }
+                default_email = account_email(login, purpose)?;
                 &default_email
             }
         };
         let mut out = Vec::new();
         append(&mut out, name);
-        if out.is_empty() {
+        if out.is_empty() && purpose == Purpose::Object {
             return Err(Error::invalid("empty identity name"));
         }
         out.extend_from_slice(b" <");

@@ -152,7 +152,7 @@ fn install<H: HashKind>(
         }
     };
     let edit = Edit { name, expected, change: Change::Set(new), follow: Follow::NoDeref, message: b"" };
-    let committer = ctx.repo.config.committer()?;
+    let committer = ctx.repo.config.reflog_ident()?;
     refs::log_policy(ctx)?;
     if let Some(body) = body {
         ctx.objects::<H>()?.write(fori_core::ObjectKind::Commit, body)?;

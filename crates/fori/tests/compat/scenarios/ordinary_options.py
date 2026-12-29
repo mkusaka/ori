@@ -189,6 +189,28 @@ def dirty_filter_branch(r):
     yield step('rev-parse', 'HEAD', 'other')
 
 
+def resolved_filter_branch(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.setup('checkout', '-qb', 'other')
+    r.write('a', b'other\n')
+    r.setup('commit', '-qam', 'other')
+    r.setup('checkout', '-q', 'main')
+    r.write('a', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    assert r.call(r.git, ('merge', '--no-edit', 'other'))[0] == 1
+    cmd = ('filter-branch', '--prune-empty', '--', 'other')
+    yield step(*cmd)
+    r.write('a', b'resolved\n')
+    r.setup('commit', '-qam', 'resolved')
+    assert r.setup('ls-files', '--resolve-undo')
+    yield step('ls-files', '--resolve-undo')
+    yield step('ls-files', '-tz', '--abbrev=6', '--resolve-undo', '--', 'a')
+    yield step('ls-files', '-s', '--resolve-undo')
+    yield step(*cmd)
+    yield step('ls-files', '--resolve-undo')
+
+
 def prune_empty(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
@@ -218,7 +240,8 @@ def elapsed_time(r, args, data):
 prune_empty.observe = elapsed_time
 
 
-cases = {'ordinary.dirty-filter-branch': dirty_filter_branch,
+cases = {'ordinary.resolved-filter-branch': resolved_filter_branch,
+         'ordinary.dirty-filter-branch': dirty_filter_branch,
          'ordinary.filter-branch': prune_empty,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,

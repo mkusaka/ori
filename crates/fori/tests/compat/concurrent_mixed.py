@@ -110,14 +110,10 @@ def exercise(opts, base, log, shared, peer):
             receipt=('fetch', destination, parent))
         job(shared, 'pack-refs', '--all')
         job(shared, 'reflog', 'expire', '--expire=now', 'refs/heads/main')
-        if opts.pack_race:
-            jobs.extend(pack_race.collectors(shared, opts, epoch))
-            if epoch % 4 == 0:
-                for trace in base.glob('collector-*.trace'):
-                    trace.unlink()
-        else:
-            job(shared, 'gc', '--quiet')
-            job(shared, 'repack', '-ad')
+        jobs.extend(pack_race.collectors(shared, opts, epoch))
+        if opts.pack_race and epoch % 4 == 0:
+            for trace in base.glob('collector-*.trace'):
+                trace.unlink()
         cuts.schedule(jobs, opts, epoch, refs)
         before = pack_race.inventory(shared)
         gate = threading.Barrier(len(jobs))

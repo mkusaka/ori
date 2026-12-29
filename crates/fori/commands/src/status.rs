@@ -196,6 +196,10 @@ fn report(
             }
             b"--branch" | b"-b" => branch = Some(true),
             b"--no-branch" => branch = Some(false),
+            [b'-', b's', b'u', mode @ ..] => {
+                short = true;
+                opts.untracked = if mode.is_empty() { Untracked::All } else { untracked(mode)? };
+            }
             b"--untracked-files" | b"-u" => opts.untracked = Untracked::All,
             bytes if bytes.starts_with(b"--untracked-files=") => {
                 opts.untracked = untracked(bytes.strip_prefix(b"--untracked-files=").unwrap_or_default())?

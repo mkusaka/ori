@@ -33,6 +33,12 @@ use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
+/// A repacker's staging files can disappear without a replacement. They
+/// are readable, but cannot prove that another copy is safe to omit.
+pub fn temporary_pack(path: &Path) -> bool {
+    path.file_name().is_some_and(|name| name.as_bytes().starts_with(b".tmp-"))
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct StoreOptions {
     pub alternates: Vec<PathBuf>,
@@ -162,7 +168,14 @@ impl<H: HashKind> Reader<'_, H> {
             }
             return Ok((ObjectKind::Tree, 0));
         }
-        for refresh in [false, true] {
+        // Always reprepare once on a miss. If that snapshot itself moved
+        // (loose -> incremental pack -> consolidated pack), take one final
+        // snapshot. A busy writer must not keep a missing lookup spinning.
+        for attempt in 0..3 {
+            if attempt == 2 && !self.catalog_moved() {
+                break;
+            }
+            let refresh = attempt != 0;
             // Once the caller has seen a prefix or any bytes, retrying would
             // splice two answers into one (or repeat a failed output write).
             let mut started = false;
@@ -245,7 +258,14 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(self.indexes(false)?.iter().fold(0usize, |n, index| n.saturating_add(index.count)))
     }
     pub fn contains(&self, id: &Id<H>) -> Result<bool> {
-        if *id == self.empty_tree {
+        self.present(id, false)
+    }
+    /// Use for negotiation and decisions to skip a write, not for display.
+    pub fn stored(&self, id: &Id<H>) -> Result<bool> {
+        self.present(id, true)
+    }
+    fn present(&self, id: &Id<H>, require_stored: bool) -> Result<bool> {
+        if !require_stored && *id == self.empty_tree {
             return Ok(true);
         }
         for dir in self.dirs() {
@@ -257,7 +277,7 @@ impl<H: HashKind> ObjectStore<H> {
         let catalog = self.indexes(false)?;
         let catalog = if catalog.changed() { self.indexes(true)? } else { catalog };
         for idx in catalog.iter() {
-            if idx.find(id)?.is_some() {
+            if idx.find(id)?.is_some() && (!require_stored || !temporary_pack(&idx.path)) {
                 return Ok(true);
             }
         }

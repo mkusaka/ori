@@ -7,8 +7,8 @@ use fori_repo::Config;
 fn refspec(config: &Config, remote: &[u8], key: &[u8], source: &[u8]) -> Result<Option<Vec<u8>>> {
     let mut configured = false;
     let mut found = None;
-    for (_, name, value) in config.entries() {
-        if name.strip_prefix(b"remote.").and_then(|s| s.strip_suffix(key)) != Some(remote) {
+    for (name, value) in config.remote_fields(key) {
+        if name != remote {
             continue;
         }
         configured = true;
@@ -46,11 +46,7 @@ pub(crate) fn target(config: &Config, branch: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub(crate) fn destination<'a>(config: &'a Config, branch: &[u8]) -> Result<(&'a [u8], Vec<u8>)> {
-    let setting = |suffix: &[u8]| {
-        config.entries().rev().find_map(|(_, key, value)| {
-            (key.strip_prefix(b"branch.")?.strip_suffix(suffix)? == branch).then_some(value).flatten()
-        })
-    };
+    let setting = |suffix: &[u8]| config.branch_values(branch, suffix).flatten().next_back();
     let fetch = setting(b".remote").unwrap_or(b"origin");
     let remote = setting(b".pushremote").or_else(|| config.get("remote.pushdefault")).unwrap_or(fetch);
     let local = [b"refs/heads/".as_slice(), branch].concat();

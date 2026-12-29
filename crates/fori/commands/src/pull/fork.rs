@@ -25,8 +25,7 @@ fn tracking(ctx: &Context<'_>, branch: &[u8], args: &[OsString]) -> Result<Optio
     });
     let Some(remote) = positional.next() else { return Ok(Some(b"@{upstream}".to_vec())) };
     let Some(spec) = positional.next() else {
-        let key = [b"branch.".as_slice(), branch, b".remote"].concat();
-        let configured = ctx.repo.config.entries().rev().find(|(_, k, _)| *k == key).and_then(|(_, _, v)| v);
+        let configured = ctx.repo.config.branch_values(branch, b".remote").next_back().flatten();
         return Ok((configured.unwrap_or(b"origin") == remote).then(|| b"@{upstream}".to_vec()));
     };
     let src = Spec::fetch(spec)?.source;

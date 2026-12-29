@@ -161,6 +161,7 @@ mod tests {
 
 pub(super) struct Snapshot<H: HashKind> {
     indexes: Vec<Index<H>>,
+    has_temporary: bool,
     multi: Vec<super::midx::MultiIndex>,
     directories: Vec<(std::path::PathBuf, Option<std::time::SystemTime>)>,
 }
@@ -251,7 +252,8 @@ impl<H: HashKind> ObjectStore<H> {
                 multi.push(m);
             }
         }
-        let catalog = Arc::new(Snapshot { indexes, multi, directories });
+        let has_temporary = indexes.iter().any(|index| super::temporary_pack(&index.path));
+        let catalog = Arc::new(Snapshot { indexes, has_temporary, multi, directories });
         *self.packs.catalog.write().map_err(|_| invalid())? = Some(catalog.clone());
         Ok(catalog)
     }
@@ -275,10 +277,37 @@ pub struct Reader<'a, H: HashKind> {
     pin: bool,
 }
 impl<H: HashKind> Reader<'_, H> {
+    /// A received link needs a stored copy, not just a readable staging file.
+    pub fn stored_header(&mut self, id: &Id<H>) -> Result<(ObjectKind, u64)> {
+        let info = self.header(id)?;
+        if self.catalog.as_ref().is_some_and(|snapshot| snapshot.has_temporary)
+            && *id != self.store.empty_tree
+            && !self.store.stored(id)?
+        {
+            return Err(fori_core::Reason::Missing(id.to_string()).into());
+        }
+        Ok(info)
+    }
+
+    pub(super) fn catalog_moved(&self) -> bool {
+        self.catalog.as_ref().is_none_or(|snapshot| snapshot.changed())
+    }
+
     pub(super) fn packed<const VERIFY: bool, W: Write>(
         &mut self,
         id: &Id<H>,
         refresh: bool,
+        output: Option<&mut W>,
+        prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
+    ) -> Result<Option<(ObjectKind, u64)>> {
+        self.packed_except::<VERIFY, _>(id, refresh, None, output, prefix)
+    }
+
+    fn packed_except<const VERIFY: bool, W: Write>(
+        &mut self,
+        id: &Id<H>,
+        refresh: bool,
+        excluded: Option<&std::path::Path>,
         mut output: Option<&mut W>,
         mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<Option<(ObjectKind, u64)>> {
@@ -290,8 +319,12 @@ impl<H: HashKind> Reader<'_, H> {
         let first = preferred.into_iter().map(|(i, off)| (i, Some(off)));
         let rest = (0..catalog.indexes.len()).filter(|&i| preferred.is_none_or(|p| p.0 != i)).map(|i| (i, None));
         let mut failure = None;
+        let mut retired = false;
         for (i, known) in first.chain(rest) {
             let idx = catalog.indexes.get(i).ok_or_else(invalid)?;
+            if excluded == Some(idx.path.as_path()) {
+                continue;
+            }
             let offset = match known {
                 Some(offset) => offset,
                 None => {
@@ -309,7 +342,10 @@ impl<H: HashKind> Reader<'_, H> {
             } else {
                 let file = match File::open(&idx.path) {
                     Ok(f) => f,
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        retired = true;
+                        continue;
+                    }
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
                 let end = file
@@ -348,7 +384,7 @@ impl<H: HashKind> Reader<'_, H> {
                 Err(e) if !started && matches!(e.reason(), fori_core::Reason::Corrupt(_)) => failure = Some(e),
                 Err(e) => return Err(e),
             }
-            if !self.scratch.seen.is_empty() {
+            if excluded.is_none() && !self.scratch.seen.is_empty() {
                 let result = self.store.resolve::<true, true, _>(
                     (idx, opened),
                     offset,
@@ -367,10 +403,19 @@ impl<H: HashKind> Reader<'_, H> {
                 }
             }
         }
+        // A known entry vanished even if directory timestamps are coarse.
+        if retired {
+            self.catalog = None;
+        }
         failure.map_or(Ok(None), Err)
     }
 }
 impl<H: HashKind> ObjectStore<H> {
+    fn other_pack(&self, base: &Id<H>, damaged: &Index<H>, bytes: &mut Vec<u8>) -> Result<Option<(ObjectKind, u64)>> {
+        bytes.clear();
+        self.reader().packed_except::<true, _>(base, false, Some(&damaged.path), Some(bytes), |_, _, _| Ok(()))
+    }
+
     fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
         &self,
         (idx, opened): (&Index<H>, &(File, u64)),
@@ -405,6 +450,15 @@ impl<H: HashKind> ObjectStore<H> {
                         }
                         break 'chain (kind, Arc::new(bytes));
                     }
+                }
+                // A second pack may have a complete copy of this ancestor.
+                // Never recurse into recovery there, or two broken chains
+                // could refer back to each other. Verify even for header reads.
+                if let Ok(Some((kind, size))) = self.other_pack(&base, idx, &mut bytes) {
+                    if output.is_none() {
+                        return Ok((kind, target.unwrap_or(size)));
+                    }
+                    break 'chain (kind, Arc::new(bytes));
                 }
             }
             // Only ancestors are retained. Don't serialize unrelated whole-object reads.

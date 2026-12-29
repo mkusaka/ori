@@ -1,5 +1,6 @@
 //! A no-checkout session lives in the same files and refs as checkout
 //! bisection. Plan the next revision before changing any of those files.
+mod runner;
 mod session;
 mod skip;
 use crate::{
@@ -27,9 +28,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Ok(ExitStatus::Success)
         }
         [b"terms", options @ ..] => terms(ctx, options),
+        [b"run", command @ ..] => match ctx.repo.layout.format {
+            Format::Sha1 => runner::run::<Sha1>(ctx, command),
+            Format::Sha256 => runner::run::<Sha256>(ctx, command),
+        },
         [_command, ..] => match ctx.repo.layout.format {
-            Format::Sha1 => step::<Sha1>(ctx, &args),
-            Format::Sha256 => step::<Sha256>(ctx, &args),
+            Format::Sha1 => step::<Sha1>(ctx, &args, SessionStep::Manual),
+            Format::Sha256 => step::<Sha256>(ctx, &args, SessionStep::Manual),
         },
         _ => Err(unsupported()),
     }
@@ -166,7 +171,12 @@ fn progress(n: usize, reaches: usize, out: &mut Vec<u8>) -> Result<()> {
     .map_err(output_error)
 }
 
-fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
+enum SessionStep<'a> {
+    Manual,
+    Run(&'a mut bool),
+}
+
+fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]], mode: SessionStep<'_>) -> Result<ExitStatus> {
     let (&command, rest) = args.split_first().ok_or_else(unsupported)?;
     let start = command == b"start";
     let refs = refs::store::<H>(ctx)?;
@@ -432,6 +442,10 @@ fn step<H: HashKind>(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus
             sequence::operation_head(ctx, &*refs, b"BISECT_HEAD", Some(candidate))?;
         }
     }
+    if let SessionStep::Run(finished) = mode {
+        *finished = next.is_none() && bad.is_some() && !good.is_empty() && result == ExitStatus::Success;
+        sequence::state(ctx, "BISECT_RUN", &out)?;
+    }
     ctx.out.write_all(&out).map_err(output_error)?;
     Ok(result)
 }
@@ -466,6 +480,7 @@ fn reset<H: HashKind>(
     for name in [
         "BISECT_ANCESTORS_OK",
         "BISECT_LOG",
+        "BISECT_RUN",
         "BISECT_NAMES",
         "BISECT_TERMS",
         "BISECT_FIRST_PARENT",

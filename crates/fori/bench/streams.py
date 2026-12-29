@@ -103,6 +103,11 @@ def main():
     results = {(op, label): [] for op in ("import", "export") for label, _ in programs}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        # Only the stream supplies object identities, not the runner account.
+        for role in ("AUTHOR", "COMMITTER"):
+            for field in ("NAME", "EMAIL", "DATE"):
+                os.environ.pop(f"GIT_{role}_{field}", None)
+        os.environ.pop("EMAIL", None)
         os.environ.update(
             HOME=tmp, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, LC_ALL="C"
         )
@@ -120,6 +125,13 @@ def main():
                 sample = measure(
                     repo, [exe, "fast-import", "--quiet"], source, os.devnull
                 )
+                sample["pack_bytes"] = sum(
+                    pack.stat().st_size
+                    for pack in (repo / "objects/pack").glob("*.pack")
+                )
+                # Git can unpack the small smoke fixture into loose objects.
+                if not args.smoke and not sample["pack_bytes"]:
+                    raise ValueError("no imported pack")
                 results["import", label].append(sample)
                 head = subprocess.check_output([git, "rev-parse", "main"], cwd=repo)
                 if expected.setdefault("head", head) != head:
@@ -146,6 +158,7 @@ def main():
                     os.devnull,
                     export,
                 )
+                sample["stream_bytes"] = export.stat().st_size
                 results["export", label].append(sample)
                 with export.open("rb") as f:
                     digest = hashlib.file_digest(f, "sha256").hexdigest()

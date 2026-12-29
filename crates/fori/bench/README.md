@@ -34,6 +34,10 @@ panels (2 small, 4 Go, 1 Go-200, 7 kernel). This schedules 140 instead of
 250 sample jobs, at most five concurrently. Each operation still receives
 20 pairs in each of five jobs per OS, plus the same cold runs. Use a
 compact branch to check duration before changing the default.
+For a preliminary single-commit table, `fori-ci/ops-compact-status-*`
+redistributes the same 100 pairs across three Linux jobs (34/34/32) and
+only two Mac jobs (50/50) per panel. Its bootstrap intervals have fewer
+independent hosts and do not meet the five-job acceptance rule.
 
 History panels add 128 linear revisions (24 for tiny) above each fixture,
 including a bulk addition 24 commits before the tip. Near and far switches

@@ -108,7 +108,7 @@ impl<H: HashKind> Session<'_, H> {
             }
             // The outer reset and the am child each clear branch state.
             for _ in 0..2 {
-                switch::clear_state(ctx, refs, &ctx.repo.config.committer()?)?;
+                switch::clear_state(ctx, refs, &ctx.repo.config.reflog_ident()?)?;
             }
         } else {
             if !quiet {

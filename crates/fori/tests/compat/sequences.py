@@ -99,9 +99,10 @@ def index_times(r):
 def pair_clock(repos, item):
     now = time.time_ns()
     second, fraction = divmod(now, 10**9)
-    if item['args'] == ['stash', 'pop']:
+    if item['args'] == ['stash', 'pop'] or item['args'][0] in ('revert', 'cherry-pick', 'annotate', 'blame'):
         # A restored file and its new index can straddle a second on just
-        # one side. Start early in a second; never alter the recorded stat.
+        # one side. Blame stamps uncommitted lines with the current second.
+        # Start early; never alter the recorded stat or command output.
         if fraction > 250_000_000:
             time.sleep(1.01-fraction/10**9)
         return

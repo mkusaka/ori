@@ -15,7 +15,7 @@ pub(super) fn clear_pick<H: HashKind>(ctx: &Context<'_>, refs: &dyn fori_refs::R
     if refs.resolve(RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some() {
         state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
     }
-    switch::clear_state(ctx, refs, &ctx.repo.config.committer()?)
+    switch::clear_state(ctx, refs, &ctx.repo.config.reflog_ident()?)
 }
 
 pub(super) struct Resume<H: HashKind> {
@@ -163,7 +163,26 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Err(Error::unsupported("saved rebase option"));
         }
     }
-    let (journal, ids, completed) = Journal::resume::<H>(required("done")?, &required("git-rebase-todo")?)?;
+    let done = read(&dir, "done")?;
+    let mut todo = required("git-rebase-todo")?;
+    let dropped = read(&dir, "dropped")?.is_some();
+    if dropped || done.is_none() {
+        // A rejected first edit stops after detaching, before writing done.
+        // The editor's short object names have not yet been expanded.
+        if super::edit::invalid_commands(&todo) {
+            eprintln!("{}", super::missing::ADVICE);
+            return Ok(ExitStatus::Failure);
+        }
+        todo = super::edit::render(ctx, &objects, &todo, None)?;
+    }
+    let (journal, ids, completed) = Journal::resume::<H>(done.unwrap_or_default(), &todo)?;
+    if dropped {
+        journal.begin(ctx)?;
+        if super::missing::rejected(ctx, &objects, &required("git-rebase-todo.backup")?, &todo)? {
+            return Ok(ExitStatus::Failure);
+        }
+        state::discard(ctx, "rebase-merge/dropped")?;
+    }
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
     let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
     let mut request = Request {

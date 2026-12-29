@@ -139,7 +139,7 @@ impl<H: HashKind> Transaction<'_, H> {
         }
         if let Some(snapshot) = &self.catalog {
             for (index, touched) in snapshot.iter().zip(&mut self.touched) {
-                if index.find(id)?.is_none() {
+                if index.find(id)?.is_none() || super::temporary_pack(&index.path) {
                     continue;
                 }
                 if matches!(touched, PackUse::Unseen) {
@@ -250,7 +250,8 @@ impl<H: HashKind> ObjectStore<H> {
             indexes = self.indexes(true)?;
         }
         for idx in indexes.iter() {
-            if idx.find(id)?.is_none() || idx.path.with_extension("mtimes").exists() {
+            if idx.find(id)?.is_none() || super::temporary_pack(&idx.path) || idx.path.with_extension("mtimes").exists()
+            {
                 continue;
             }
             if idx.freshened.load(Ordering::Relaxed) && idx.path.is_file() {

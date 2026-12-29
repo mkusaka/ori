@@ -3,7 +3,7 @@ pub(crate) use clean::expansion_advice;
 mod cleanup;
 mod cone;
 mod convert;
-pub(crate) use convert::{SparseTree, cache_for_splice, read_expanded};
+pub(crate) use convert::{SparseTree, cache_for_splice, expand_snapshot, read_expanded};
 mod metadata;
 mod modify;
 mod reapply;
@@ -61,6 +61,10 @@ impl Rules {
             Matcher::Cone(cone) => cone.includes(directory_with_slash),
             Matcher::Patterns(_) => true,
         }
+    }
+
+    pub(crate) fn covers_subtree(&self, path: &[u8]) -> bool {
+        matches!(&self.0, Matcher::Cone(cone) if cone.covers(path))
     }
 
     pub(crate) fn includes(&self, path: &[u8]) -> bool {

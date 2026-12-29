@@ -29,44 +29,30 @@ enum Spec {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
-    let mut literal = false;
+    use crate::options::Argument::{Flag, Operand};
     let (mut file, mut nul) = (None, false);
     let mut words = Vec::new();
-    let mut args = args.iter();
+    let mut args = crate::options::Flags::new(args);
     while let Some(arg) = args.next() {
-        let word = arg.as_bytes();
-        if !literal && word.starts_with(b"-") {
-            match word {
-                b"--" => literal = true,
-                b"--cached" => opts.cached = true,
-                b"--sparse" => opts.sparse = true,
-                b"--no-sparse" => opts.sparse = false,
-                b"--pathspec-file-nul" => nul = true,
-                b"--pathspec-from-file" => {
-                    let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
-                    file = Some(value.as_os_str());
-                }
-                flag if flag.starts_with(b"--pathspec-from-file=") => {
-                    file = flag.strip_prefix(b"--pathspec-from-file=").map(std::ffi::OsStr::from_bytes)
-                }
-                b"--ignore-unmatch" => opts.ignore = true,
-                b"--dry-run" => opts.dry = true,
-                b"--force" => opts.force = true,
-                b"--quiet" => opts.quiet = true,
-                _ => {
-                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
-                        match ch {
-                            b'f' => opts.force = true,
-                            b'r' => opts.recursive = true,
-                            b'q' => opts.quiet = true,
-                            b'n' => opts.dry = true,
-                            _ => return Err(Error::unsupported("rm option")),
-                        }
-                    }
-                }
+        match arg {
+            Flag(b"--cached") => opts.cached = true,
+            Flag(b"--sparse") => opts.sparse = true,
+            Flag(b"--no-sparse") => opts.sparse = false,
+            Flag(b"--pathspec-file-nul") => nul = true,
+            Flag(b"--pathspec-from-file") => {
+                let Some(value) = args.value() else { return Ok(ExitStatus::Usage) };
+                file = Some(std::ffi::OsStr::from_bytes(value));
             }
-        } else {
-            words.push(word);
+            Flag(flag) if let Some(value) = flag.strip_prefix(b"--pathspec-from-file=") => {
+                file = Some(std::ffi::OsStr::from_bytes(value));
+            }
+            Flag(b"--ignore-unmatch") => opts.ignore = true,
+            Flag(b"n" | b"--dry-run") => opts.dry = true,
+            Flag(b"f" | b"--force") => opts.force = true,
+            Flag(b"q" | b"--quiet") => opts.quiet = true,
+            Flag(b"r") => opts.recursive = true,
+            Flag(_) => return Err(Error::unsupported("rm option")),
+            Operand(path) => words.push(path.as_bytes()),
         }
     }
     let (mut input, mut decoded) = (Vec::new(), Vec::new());
@@ -194,16 +180,22 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         if !selected {
             continue;
         }
+        let link = entry.mode == 0o160000 && !opts.cached;
         if (entry.flags.skip_worktree && !opts.sparse)
-            || (entry.mode == 0o160000 && !opts.cached)
-            || (entry.stage != 0 && (sparse || (actual.is_some() && !(opts.cached && opts.force))))
+            || (link && (sparse || recollapse.is_some() || entry.flags.skip_worktree))
+            || (entry.stage != 0 && (sparse || (actual.is_some() && !(link || opts.cached && opts.force))))
             || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000 | 0o040000))
         {
             return Err(Error::unsupported("rm populated conflict, sparse or submodule path"));
         }
         // A conflicted name needs one removal, not one per stage. Forced
         // --cached never touches the worktree; splice saves the stages in REUC.
-        if entry.stage != 0 && files.last().is_some_and(|(prior, _, _)| prior.path == entry.path) {
+        if entry.stage != 0
+            && let Some((prior, _, _)) = files.last().filter(|(prior, _, _)| prior.path == entry.path)
+        {
+            if !opts.cached && (prior.mode == 0o160000) != link {
+                return Err(Error::unsupported("mixed gitlink conflict"));
+            }
             continue;
         }
         if !opts.force && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
@@ -235,15 +227,29 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
     }
     // A populated submodule whose recorded tip differs from HEAD needs
     // a child repository check before dropping that staged tip.
-    if !opts.force && files.iter().any(|(entry, actual, staged)| entry.mode == 0o160000 && *staged && actual.is_some())
+    if !opts.force
+        && files.iter().any(|(entry, actual, staged)| {
+            entry.mode == 0o160000 && *staged && actual.is_some() && (opts.cached || entry.stage == 0)
+        })
     {
         return Err(Error::unsupported("rm staged populated submodule"));
     }
+    let mut updates = working::Updates::for_image(&base);
+    let link = if !opts.cached && files.iter().any(|(entry, _, _)| entry.mode == 0o160000) {
+        let [(entry, _, _)] = files.as_slice() else {
+            return Err(Error::unsupported("combined submodule and file removal"));
+        };
+        if cleaner.would_convert(b".gitmodules")? {
+            return Err(Error::unsupported("converted .gitmodules"));
+        }
+        Some(crate::effects::remove_link::Removal::plan(ctx, &base, entry.path, &mut updates)?)
+    } else {
+        None
+    };
     working::preflight_racy(&base, &mut cleaner)?;
     let hints = ctx.repo.config.boolean("advice.rmhints", true)?;
     let (mut both, mut cached, mut local) = (Vec::new(), Vec::new(), Vec::new());
     let reservation = working::LockedIndex::reserve(ctx, &base)?;
-    let mut updates = working::Updates::for_image(&base);
     let mut data = Vec::new();
     let mut names = Vec::new();
     let mut plan = Vec::with_capacity(files.len());
@@ -316,6 +322,10 @@ fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, words: &[&[u8]]) -
         let mut checked = reservation.bind(base)?.check(ctx, updates)?;
         if let Some(rules) = recollapse {
             checked.recollapse(ctx, &rules)?;
+        }
+        if let Some(removal) = link {
+            removal.publish(ctx, &objects, checked)?;
+            return Ok(ExitStatus::Success);
         }
         checked.publish_after(ctx, || {
             if !opts.cached {

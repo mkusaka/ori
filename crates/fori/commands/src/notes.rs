@@ -261,8 +261,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     }
     let name = name?;
     refs::log_policy(ctx)?;
-    let author = ctx.repo.config.author()?;
-    let committer = ctx.repo.config.committer()?;
+    // Only creating the notes commit requires a strict identity. Reject
+    // unsupported settings up front, but defer an absent identity until
+    // after the notes tree, as in notes-utils.c:create_notes_commit.
+    let identity = ctx.repo.config.author().and_then(|author| Ok((author, ctx.repo.config.committer()?)));
+    let identity = match identity {
+        Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)) => return Err(e),
+        result => result,
+    };
     let mut status = ExitStatus::Success;
     let mut action = opts.action;
     let removed = if action == b"prune" {
@@ -365,6 +371,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     };
     let verb = if removed { "removed" } else { "added" };
     let subject = format!("Notes {verb} by 'git notes {}'", String::from_utf8_lossy(action));
+    let (author, committer) = match identity {
+        Ok(pair) => pair,
+        Err(e) => {
+            tree::write(&objects, notes)?;
+            return Err(e);
+        }
+    };
     publish(ctx, &*store, &objects, (name, parent), notes, &subject, (&author, &committer))?;
     Ok(status)
 }
