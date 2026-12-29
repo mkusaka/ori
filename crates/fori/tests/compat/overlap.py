@@ -1515,6 +1515,51 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('index-promise-lock')
+@case('index-promise-peer')
+def index_promise(r):
+    import fcntl
+    oid = r.git('hash-object -w --stdin', b'incoming')
+    pack = r.run('pack-objects --stdout', oid + b'\n').stdout
+    digest = pack[-len(oid)//2:].hex()
+    path = r.packs / f'pack-{digest}.pack'
+    marker = path.with_suffix('.promisor')
+    index = path.with_suffix('.idx')
+    replace = r.name == 'index-promise-peer'
+    saved = []
+
+    def intervene():
+        if r.exe == GIT:
+            return
+        check(not index.exists(), 'index visible before publisher finished')
+        if replace:
+            check(marker.read_bytes() == b'original\n', 'missing promise before index')
+            marker.rename(r.base / 'saved-promise')
+            marker.write_bytes(b'peer\n')
+            saved.append(marker.stat().st_ino)
+        else:
+            with path.open('rb') as fd:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return
+                raise AssertionError('adopter could publish before promise')
+
+    point = 'after-link .rev' if replace else 'after-link .pack'
+    fail = replace and r.exe != GIT
+    cmd = 'index-pack --stdin --rev-index --promisor=original'
+    status, _ = r.overlap(cmd, 'after-link .idx' if r.exe == GIT else point, 'branch peer',
+                          pause_candidate=True, stdin=pack, receipt=intervene, success=(not fail, True),
+                          expected_stdout=b'' if fail else b'pack\t' + digest.encode() + b'\n')
+    if fail:
+        check(status == 128 and not index.exists(), 'published past replaced promise')
+        retry = r.run(cmd, pack, r.exe)
+        check(not retry.returncode and index.exists(), 'cannot retry with existing marker')
+        check(saved == [marker.stat().st_ino] and marker.read_bytes() == b'peer\n', 'lost peer promise')
+    else:
+        check(marker.read_bytes() == b'original\n' and index.exists(), 'incomplete promised pack')
+
+
 @case('promisor-after-index')
 @case('promisor-after-pack')
 @case('promisor-source-marker')

@@ -1,5 +1,5 @@
 use crate::{Context, ExitStatus, output_error};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{Connectivity, ReceiveOptions};
 
 #[derive(Clone, Copy)]
@@ -37,13 +37,67 @@ pub(crate) fn pack_header(raw: &[u8]) -> Result<Vec<u8>> {
 struct Links<'a, H: HashKind> {
     history: fori_history::History<'a, H>,
     external: bool,
+    promisor: bool,
+    tag: bool,
+    local: Vec<Id<H>>,
 }
 impl<H: HashKind> Connectivity<H> for Links<'_, H> {
-    fn check(&mut self, id: &fori_core::Id<H>, kind: fori_core::ObjectKind) -> Result<()> {
-        self.history.check(id, kind)?;
+    fn received(&mut self, _: Id<H>, kind: ObjectKind, _: Option<&[u8]>) {
+        self.tag = kind == ObjectKind::Tag;
+    }
+    fn check(&mut self, id: &Id<H>, kind: ObjectKind) -> Result<()> {
+        match self.history.check(id, kind) {
+            Err(e) if self.promisor && matches!(e.reason(), Reason::Missing(_)) => return Ok(()),
+            result => result?,
+        }
         self.external = true;
+        // Like index-pack, follow tag targets, parents and trees, not direct tree-to-blob edges.
+        if self.promisor && (self.tag || kind != ObjectKind::Blob) {
+            self.local.push(*id);
+        }
         Ok(())
     }
+}
+
+// Protect local dependencies before exposing an incoming promise. Never turn an
+// ordinary source pack into a promise or grant permission to retire it.
+fn protect_links<H: HashKind>(
+    store: &fori_odb::ObjectStore<H>,
+    incoming: impl Iterator<Item = Id<H>>,
+    local: Vec<Id<H>>,
+    opts: &ReceiveOptions,
+) -> Result<Option<fori_odb::ReceivedPack<H>>> {
+    if local.is_empty() {
+        return Ok(None);
+    }
+    let mut seen = incoming.collect();
+    for dir in store.dirs() {
+        for mut pack in crate::prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
+            let path = pack.path.with_extension("promisor");
+            if let Some(marker) = crate::prune_packed::Stamp::get(&path)? {
+                pack.verify_source()?;
+                pack.mark(&mut seen)?;
+                if !marker.matches(&path) || !pack.source_unchanged() {
+                    return Err(Error::invalid("promisor source changed while indexing"));
+                }
+            }
+        }
+    }
+    let ids = crate::prune::mark(store, local, &mut seen)?;
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let options = ReceiveOptions {
+        keep: Some(Vec::new()),
+        promisor: Some(Vec::new()),
+        fsync_method: opts.fsync_method,
+        fsync_pack: opts.fsync_pack,
+        fsync_index: opts.fsync_index,
+        no_reverse_index: opts.no_reverse_index,
+        index_v1: opts.index_v1,
+        ..Default::default()
+    };
+    store.install_repack(&ids, &Default::default(), &options).map(Some)
 }
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -136,6 +190,14 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
         match bytes {
             b"--stdin" => stdin = true,
             b"--report-end-of-input" => mode.report_end = true,
+            b"--promisor" => opts.promisor = Some(Vec::new()),
+            _ if let Some(message) = bytes.strip_prefix(b"--promisor=") => {
+                let mut marker = message.to_vec();
+                if !marker.is_empty() {
+                    marker.push(b'\n');
+                }
+                opts.promisor = Some(marker);
+            }
             _ if let Some(raw) = bytes.strip_prefix(b"--pack_header=") => mode.header = pack_header(raw)?,
             b"--verify" => mode.verify = Some(Verify::Quiet),
             b"--verify-stat" => mode.verify = Some(Verify::Details),
@@ -192,6 +254,14 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
             _ if bytes.starts_with(b"-") => return Err(Error::unsupported("index-pack option")),
             _ if opts.pack_path.is_none() => opts.pack_path = Some(cwd.join(OsStr::from_bytes(bytes))),
             _ => return Ok(ExitStatus::Usage),
+        }
+    }
+    if opts.promisor.is_some() {
+        if !stdin || opts.pack_path.is_some() {
+            return Err(Error::invalid("--promisor requires --stdin without a pack name"));
+        }
+        if opts.output.is_some() || mode.shallow.is_some() || mode.connected || opts.strict {
+            return Err(Error::unsupported("promisor index-pack with custom output, shallow or strict connectivity"));
         }
     }
     if mode.verify.is_some() && (stdin || opts.keep.is_some() || opts.output.is_some()) {
@@ -368,7 +438,13 @@ fn receive<H: HashKind>(
         store.receive_file(&opts)?
     };
     drop(progress);
-    let mut links = Links { history: fori_history::History::new(&store, Default::default()), external: false };
+    let mut links = Links {
+        history: fori_history::History::new(&store, Default::default()),
+        external: false,
+        promisor: opts.promisor.is_some(),
+        tag: false,
+        local: Vec::new(),
+    };
     if mode.report_end {
         // Signal the parent after the trailer, before delta resolution.
         io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
@@ -405,6 +481,7 @@ fn receive<H: HashKind>(
         }
         return Ok(status);
     }
+    let _protection = protect_links(&store, verified.ids(), links.local, &opts)?;
     let result = verified.install()?;
     if let Some(guard) = result.guard {
         guard.persist();
