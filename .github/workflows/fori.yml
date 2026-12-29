@@ -17,22 +17,27 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: fori-${{ github.event_name == 'workflow_dispatch' && 'counts' || github.event_name == 'schedule' && 'daily' || 'check' }}-${{ github.ref }}
-  # Keep the running main check when several small changes land together.
+  # Fast pushes must not queue behind a previous full main check.
+  group: fori-${{ github.event_name == 'workflow_dispatch' && 'counts' || github.event_name == 'schedule' && 'daily' || github.ref == 'refs/heads/main' && 'fast' || 'check' }}-${{ github.ref }}
+  # Keep the running main check and only the newest pending one.
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
 jobs:
   lint:
-    if: &check github.event_name != 'workflow_dispatch' && github.event_name != 'schedule'
+    if: &check github.event_name != 'workflow_dispatch'
     timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - &primary-linux ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
-          - macos-26
+        # Main pushes run lint, workspace tests and controls on primary Linux.
+        # The daily run and dedicated check branches retain the full platform set.
+        os: >-
+          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              (vars.FORI_LINUX_X64 && '["ubuntu-24.04"]' || '["ubuntu-24.04-arm"]') ||
+              (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 &&
+              '["ubuntu-24.04","macos-26"]' || '["ubuntu-24.04-arm","macos-26"]') }}
     # Keep logical OS names for shard selection and artifacts. PRs always use hosted runners.
     runs-on: &platform >-
       ${{ (github.event_name == 'push' || github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') &&
@@ -68,7 +73,9 @@ jobs:
       fail-fast: false
       matrix:
         os: &systems >-
-          ${{ fromJSON(github.event_name == 'push' && vars.FORI_LINUX_X64 &&
+          ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+              (vars.FORI_LINUX_X64 && '["ubuntu-24.04"]' || '["ubuntu-24.04-arm"]') ||
+              (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 &&
               '["ubuntu-24.04","macos-26"]' || '["ubuntu-24.04-arm","ubuntu-24.04","macos-26"]') }}
     runs-on: *platform
     steps:
@@ -96,11 +103,12 @@ jobs:
         working-directory: crates/fori
         run: cargo test --locked -p fori-net --features http
   compat-linux-tools:
-    if: &compat github.event_name != 'workflow_dispatch'
+    if: &full github.event_name != 'workflow_dispatch' && (github.event_name != 'push' || github.ref != 'refs/heads/main')
     timeout-minutes: 45
     strategy:
       matrix:
-        os: &compat-linux [*primary-linux]
+        os: &compat-linux
+          - ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
     runs-on: *platform
     steps: &compat-build
       - *checkout
@@ -118,7 +126,7 @@ jobs:
           retention-days: 1
           if-no-files-found: error
   compat-macos-tools:
-    if: *compat
+    if: *full
     timeout-minutes: 45
     strategy:
       matrix:
@@ -127,7 +135,7 @@ jobs:
     steps: *compat-build
   compat:
     needs: compat-linux-tools
-    if: *compat
+    if: *full
     name: &compat-name compat (${{ matrix.os }}, ${{ matrix.kind }}, ${{ matrix.main }})
     timeout-minutes: 60
     strategy:
@@ -185,7 +193,7 @@ jobs:
           path: run.json
   compat-macos:
     needs: compat-macos-tools
-    if: *compat
+    if: *full
     name: *compat-name
     timeout-minutes: 60
     strategy:
@@ -194,15 +202,11 @@ jobs:
         os: *compat-macos
         kind: *compat-kinds
         main: *compat-main
-        # Keep two macOS kinds on main pushes, all four daily and on check branches.
-        exclude:
-          - {main: true, os: macos-26, kind: sha1-reftable}
-          - {main: true, os: macos-26, kind: sha256-files}
     runs-on: *platform
     steps: *compat-steps
   # A single ARM sample needs no transfer or second queue when x64 is primary.
   compat-arm:
-    if: (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 != ''
+    if: ((github.event_name == 'push' && github.ref != 'refs/heads/main') || github.event_name == 'schedule') && vars.FORI_LINUX_X64 != ''
     name: compat (${{ matrix.os }}, ${{ matrix.kind }})
     timeout-minutes: 60
     strategy:
@@ -218,7 +222,7 @@ jobs:
       - *compat-compare
       - *compat-log
   overlap:
-    if: *check
+    if: *full
     timeout-minutes: 35
     strategy:
       fail-fast: false
@@ -327,7 +331,7 @@ jobs:
           if-no-files-found: ignore
           path: controls.txt
   static-tools:
-    if: &counts github.event_name != 'schedule'
+    if: &counts github.event_name != 'push' || github.ref != 'refs/heads/main'
     timeout-minutes: 25
     runs-on: &linux-x64 ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     steps:
@@ -347,7 +351,7 @@ jobs:
           if-no-files-found: error
   faults:
     needs: static-tools
-    if: *check
+    if: *full
     timeout-minutes: 35
     runs-on: *linux-x64
     steps:
