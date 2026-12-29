@@ -1,6 +1,6 @@
 use fori_core::{Error, Result, child};
 use fori_repo::{Attribute, Repository};
-use std::{ffi::OsStr, io::Write, os::unix::ffi::OsStrExt, process::Command};
+use std::{ffi::OsStr, io::Write, os::unix::ffi::OsStrExt};
 fn command(cmd: &[u8], path: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut rest = cmd;
@@ -93,12 +93,11 @@ fn apply(
         }
         return Ok(false);
     };
-    let mut process = Command::new("/bin/sh");
+    let expanded = command(cmd, name);
+    let program = OsStr::from_bytes(&expanded);
+    let mut process = child::shell(program, false);
     repo.child_env(&mut process);
-    process
-        .arg("-c")
-        .arg(OsStr::from_bytes(&command(cmd, name)))
-        .current_dir(repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?);
+    process.current_dir(repo.layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?);
     let output = child::capture(process, data)?;
     std::io::stderr().write_all(&output.stderr).map_err(|e| Error::io("filter stderr", "stderr", e))?;
     if output.status.success() {
@@ -106,9 +105,9 @@ fn apply(
     } else {
         let cmd = String::from_utf8_lossy(cmd);
         let mut stderr = std::io::stderr().lock();
-        if let Some(code) = output.status.code() {
-            let _ = writeln!(stderr, "error: external filter '{cmd}' failed {code}");
-        }
+        child::report_signal(program, output.status);
+        let code = child::exit_code(output.status);
+        let _ = writeln!(stderr, "error: external filter '{cmd}' failed {code}");
         let _ = writeln!(stderr, "error: external filter '{cmd}' failed");
         if required {
             return Err(failure());

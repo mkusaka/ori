@@ -166,7 +166,7 @@ impl Dispatch<'_> {
         let mut outcome = Outcome::Absent;
         let mut status = 0u8;
         let mut region = None;
-        let mut run = |mut cmd: Command, shell: bool| -> Result<()> {
+        let mut run = |mut cmd: Command, program: &OsStr, shell: bool| -> Result<()> {
             region.get_or_insert_with(|| fori_core::trace::region("hook", name));
             let class = fori_core::trace::ChildClass::Hook { name, shell };
             prepare(&mut cmd);
@@ -179,7 +179,6 @@ impl Dispatch<'_> {
                 let stderr =
                     rustix::io::dup(std::io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
                 child::status(cmd.stdin(stdin).stdout(stderr), class)
-                    .map(child::exit_code)
                     .map_err(|e| Error::io("run", cmd.get_program(), e))
             } else if let Hook::PrePush(_, _, data) = event
                 && !parallel
@@ -189,7 +188,10 @@ impl Dispatch<'_> {
                 child::run_hook(cmd, input, class)
             };
             let code = match result {
-                Ok(code) => code,
+                Ok(status) => {
+                    child::report_signal(program, status);
+                    child::exit_code(status)
+                }
                 Err(e) if matches!(event, Hook::Explicit(..)) => {
                     let fori_core::Reason::Io { action: "run", path, source } = e.reason() else { return Err(e) };
                     if source.kind() == std::io::ErrorKind::NotFound {
@@ -212,16 +214,11 @@ impl Dispatch<'_> {
         };
         // Git runs the entire list, preserving a refusal across later successes.
         for command in hooks.configured(name)? {
-            let mut cmd = Command::new("/bin/sh");
-            let mut script = command.to_owned();
-            if !args.is_empty() {
-                script.push(" \"$@\"");
-            }
-            cmd.arg("-c").arg(script).arg(command);
-            run(cmd, true)?;
+            run(child::shell(command, !args.is_empty()), command, true)?;
         }
         if let Some(path) = hooks.find(name) {
-            run(Command::new(path.strip_prefix(root).unwrap_or(&path)), false)?;
+            let program = path.strip_prefix(root).unwrap_or(&path).as_os_str();
+            run(Command::new(program), program, false)?;
         }
         // Explicit invocation distinguishes a disabled hook from no hook.
         if matches!(event, Hook::Explicit(..))

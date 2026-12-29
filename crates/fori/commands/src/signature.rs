@@ -64,6 +64,34 @@ fn interpolate(path: &[u8]) -> Result<PathBuf> {
     Ok(PathBuf::from(OsStr::from_bytes(path)))
 }
 
+fn default_identity(ctx: &Context<'_>) -> Result<Vec<u8>> {
+    let mut identity = ctx.repo.config.committer()?;
+    let end = identity.iter().rposition(|&b| b == b'>').ok_or_else(|| Error::invalid("invalid signing identity"))?;
+    identity.truncate(end + 1);
+    Ok(identity)
+}
+
+/// The certificate identifies an SSH key by fingerprint, never by its local path.
+pub(crate) fn signing_key_id(ctx: &Context<'_>) -> Result<Vec<u8>> {
+    let key = ctx.repo.config.get("user.signingkey");
+    if Provider::configured(ctx)? != Provider::Ssh {
+        return key.map_or_else(|| default_identity(ctx), |key| Ok(key.to_vec()));
+    }
+    let key = key.ok_or_else(|| Error::invalid("user.signingKey needs to be set for ssh signing"))?;
+    let literal = key.strip_prefix(b"key::").or_else(|| key.starts_with(b"ssh-").then_some(key));
+    let mut command = Command::new("ssh-keygen");
+    command.current_dir(ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.repo.layout.git_dir));
+    command.arg("-lf").arg(if literal.is_some() { PathBuf::from("-") } else { interpolate(key)? });
+    let output = child::capture(command, literal.unwrap_or_default())?;
+    output
+        .stdout
+        .split(u8::is_ascii_whitespace)
+        .nth(1)
+        .filter(|id| output.status.success() && !id.is_empty())
+        .map(<[u8]>::to_vec)
+        .ok_or_else(|| Error::invalid("failed to get the ssh signing key fingerprint"))
+}
+
 pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Result<Vec<u8>> {
     let provider = Provider::configured(ctx)?;
     let key = key.filter(|s| !s.is_empty()).or_else(|| ctx.repo.config.get("user.signingkey"));
@@ -75,10 +103,8 @@ pub(crate) fn sign(ctx: &Context<'_>, payload: &[u8], key: Option<&[u8]>) -> Res
         let key = if let Some(key) = key {
             key
         } else {
-            identity = ctx.repo.config.committer()?;
-            let end =
-                identity.iter().rposition(|&b| b == b'>').ok_or_else(|| Error::invalid("invalid signing identity"))?;
-            identity.get(..=end).ok_or_else(|| Error::invalid("invalid signing identity"))?
+            identity = default_identity(ctx)?;
+            &identity
         };
         let mut command = provider.command(ctx)?;
         command.args(["--status-fd=2", "-bsau"]).arg(OsStr::from_bytes(key));

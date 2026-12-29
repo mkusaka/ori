@@ -264,20 +264,24 @@ pub(super) fn walk<H: HashKind>(
     let boundaries =
         shallow.split(|&b| b == b'\n').filter(|s| !s.is_empty()).map(Id::<H>::parse).collect::<Result<HashSet<_>>>()?;
     let mut seen: HashSet<_> = negative.into_iter().collect();
-    let mut pending: Vec<_> = positive.into_iter().map(|id| (id, None)).collect();
+    let mut pending: Vec<_> = positive.into_iter().map(|id| (id, None, None)).collect();
     let mut reader = store.reader();
     let mut data = Vec::new();
-    while let Some((id, expected)) = pending.pop() {
+    while let Some((id, expected, child)) = pending.pop() {
         if !seen.insert(id) {
             continue;
         }
         let kind = reader
             .header(&id)
-            .map_err(|err| match (err.reason(), expected) {
-                (fori_core::Reason::Missing(_), Some(ObjectKind::Blob)) => {
+            .map_err(|err| match (err.reason(), expected, child) {
+                (fori_core::Reason::Missing(_), _, Some(child)) => {
+                    eprintln!("error: Could not read {id}");
+                    Error::invalid(format!("Failed to traverse parents of commit {child}"))
+                }
+                (fori_core::Reason::Missing(_), Some(ObjectKind::Blob), _) => {
                     Error::invalid(format!("missing blob object '{id}'"))
                 }
-                (fori_core::Reason::Missing(_), Some(ObjectKind::Tree)) => {
+                (fori_core::Reason::Missing(_), Some(ObjectKind::Tree), _) => {
                     Error::invalid(format!("bad tree object {id}"))
                 }
                 _ => err,
@@ -294,9 +298,9 @@ pub(super) fn walk<H: HashKind>(
             ObjectKind::Commit => {
                 let commit = Commit::<H>::parse(&data)?;
                 if !boundaries.contains(&id) {
-                    pending.extend(commit.parents().map(|p| (p, Some(ObjectKind::Commit))));
+                    pending.extend(commit.parents().map(|p| (p, Some(ObjectKind::Commit), Some(id))));
                 }
-                pending.push((commit.tree, Some(ObjectKind::Tree)));
+                pending.push((commit.tree, Some(ObjectKind::Tree), None));
             }
             ObjectKind::Tree => {
                 for row in fori_diff::TreeIter::<H>::new(&data) {
@@ -306,12 +310,12 @@ pub(super) fn walk<H: HashKind>(
                         0o040000 => ObjectKind::Tree,
                         _ => ObjectKind::Blob,
                     };
-                    pending.push((item.id, Some(kind)));
+                    pending.push((item.id, Some(kind), None));
                 }
             }
             ObjectKind::Tag => {
                 let tag = Tag::<H>::parse(&data)?;
-                pending.push((tag.target, Some(tag.kind)));
+                pending.push((tag.target, Some(tag.kind), None));
             }
             ObjectKind::Blob => (),
         }

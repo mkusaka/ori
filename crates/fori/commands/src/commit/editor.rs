@@ -9,7 +9,6 @@ use std::{
     ffi::{OsStr, OsString},
     os::unix::ffi::OsStrExt,
     path::Path,
-    process::Command,
 };
 
 // Only the last setting selects auto, but clearing it can expose earlier values.
@@ -277,16 +276,16 @@ impl Editor {
         if self.program == ":" {
             return Ok(true);
         }
-        let mut command = Command::new("/bin/sh");
-        let mut line = self.program.clone();
-        line.push(" \"$@\"");
-        command.arg("-c").arg(line).arg(&self.program).arg(path).current_dir(ctx.root()?);
+        let mut command = fori_core::child::shell(&self.program, true);
+        command.arg(path).current_dir(ctx.root()?);
         ctx.repo.child_env(&mut command);
         command.env("GIT_INDEX_FILE", index);
         if let Some([name, email, date]) = &ctx.author_env {
             command.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", email).env("GIT_AUTHOR_DATE", date);
         }
-        Ok(fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?.success())
+        let status = fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?;
+        fori_core::child::report_signal(&self.program, status);
+        Ok(status.success())
     }
     pub(super) fn cleanup(&self, message: &mut Vec<u8>, opts: &Options) -> bool {
         let mode = opts.cleanup;
