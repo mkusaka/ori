@@ -84,6 +84,30 @@ jobs:
         with:
           name: stress-${{ matrix.mode }}-${{ matrix.kind }}
           path: run.log
+  retention:
+    if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - uses: ./crates/fori/ci
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Parent of the loose retention change.
+          ref: aa4c05da660564963d4db63b3a0d2958b4c5890f
+          path: before
+          persist-credentials: false
+      - working-directory: before/crates/fori
+        run: cargo build --locked --release -p fori
+      - shell: bash
+        run: |
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          python3 "$SUITE/upkeep_retention.py" --upstream "$FORI_GIT" --before "before/crates/fori/target/$host/release/fori" --fori "$FORI" | tee retention.jsonl
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: retention-counts
+          path: retention.jsonl
   bench:
     runs-on: ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'macos-26' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90

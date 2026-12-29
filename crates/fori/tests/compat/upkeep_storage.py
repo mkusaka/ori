@@ -902,7 +902,9 @@ def check_auto_temp(repo, tool):
     fresh = repo.write('.git/objects/tmp_recent', b'')
     protected = [repo.write('.git/objects/' + name, b'live') for name in
                  ('tmp_obj_abcdef', 'tmp_fori_1_2', 'tmp_objdir-other/file', 'pack/tmp_pack_abcdef')]
-    for path in [stale, *protected]:
+    active = repo.write(f'.git/objects/tmp_objdir-fori-{os.getpid()}-0/stage', b'live')
+    protected.append(active)
+    for path in [stale, *protected, active.parent]:
         os.utime(path, (old, old))
     args = ['maintenance', 'run', '--auto', '--quiet', '--no-detach']
     candidate(repo, tool, *args)
@@ -1027,6 +1029,52 @@ def check_pack_follow(repo, tool):
     assert pack_members(repo, tool, '--stdin-packs=follow', data=line) == sorted([blob, tree.strip()])
     assert pack_members(repo, tool, '--stdin-packs=follow', data=b'!'+line) == [blob]
     assert not pack_members(repo, tool, '--stdin-packs=follow', data=b'^'+line)
+
+
+def check_repack_append(repo, tool):
+    seed(repo)
+    pack = repo.root / '.git/objects/pack'
+    chain = pack / 'multi-pack-index.d/multi-pack-index-chain'
+    cmd = ['repack', '--write-midx=incremental']
+
+    def files():
+        return {p: (p.stat().st_ino, p.read_bytes()) for p in pack.rglob('*') if p.is_file()}
+
+    candidate(repo, tool, *cmd)
+    first = chain.read_bytes()
+    assert len(first.splitlines()) == 1
+    repo.setup('commit', '--allow-empty', '-qm', 'another')
+    lock = chain.with_suffix('.lock')
+    lock.write_bytes(b'peer')
+    before = files()
+    assert repo.call(tool, cmd)[0] and files() == before
+    lock.unlink()
+    chain.write_bytes(first + first)
+    before = files()
+    assert repo.call(tool, cmd)[0] and files() == before
+    chain.write_bytes(first)
+    flat = pack / 'multi-pack-index'
+    flat.write_bytes(b'peer')
+    before = files()
+    assert repo.call(tool, cmd)[0] and files() == before
+    flat.unlink()
+    before = files()
+    for args in ([*cmd, '-ad'], [*cmd, '--geometric=2'], [*cmd, '--write-bitmap-index'],
+                 ['-c', 'repack.midxSplitFactor=1', *cmd], ['-c', 'repack.midxNewLayerThreshold=0', *cmd]):
+        assert repo.call(tool, args)[0] and files() == before, args
+    candidate(repo, tool, '-c', 'repack.midxSplitFactor=3', *cmd)
+    assert chain.read_bytes().startswith(first) and len(chain.read_bytes().splitlines()) == 2
+    after = files()
+    assert all(after[p] == row for p, row in before.items() if p != chain)
+    assert len(list(pack.glob('*.pack'))) == 2 and not (pack / 'multi-pack-index').exists()
+    candidate(repo, tool, *cmd)
+    assert files() == after
+    repo.setup('multi-pack-index', 'verify')
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+    repo.setup('prune-packed')
+    repo.setup('fsck', '--full')
+    repo.setup('cat-file', '-e', 'HEAD^')
+    repo.setup('cat-file', '-e', 'HEAD')
 
 
 def check_incremental_midx(repo, tool):
@@ -1552,7 +1600,8 @@ def main():
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
                   'layer-bitmap',
                   'tree-checkout',
-                  'cruft-input'])
+                  'cruft-input',
+                  'repack-append'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1577,6 +1626,8 @@ def main():
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':
                 check_pack_follow(repo, args.fori.resolve())
+            elif case == 'repack-append':
+                check_repack_append(repo, args.fori.resolve())
             elif case == 'incremental-midx':
                 check_incremental_midx(repo, args.fori.resolve())
             elif case == 'named-bitmap':

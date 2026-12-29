@@ -283,7 +283,7 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
         .next()
         .and_then(|s| fori_repo::unit_seconds(s.strip_suffix('s').unwrap_or(s).as_bytes()))
         .ok_or_else(|| Error::unsupported("expiry date"))?;
-    if words.next() != Some("ago") || words.next().is_some() {
+    if words.next().is_some_and(|word| word != "ago") || words.next().is_some() {
         return Err(Error::unsupported("expiry date"));
     }
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
@@ -332,10 +332,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     check_layout(ctx)?;
-    match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, opts, None),
-        Format::Sha256 => execute::<Sha256>(ctx, opts, None),
+    let (dry, report) = (opts.dry, opts.dry || opts.verbose);
+    // Without an age cutoff a temporary file could still be in use.
+    let temporary = if opts.expiry == u64::MAX {
+        Vec::new()
+    } else {
+        crate::gc::stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?
+    };
+    let status = match ctx.repo.layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, opts, None)?,
+        Format::Sha256 => execute::<Sha256>(ctx, opts, None)?,
+    };
+    if status == ExitStatus::Success {
+        for item in temporary {
+            item.prune(ctx, dry, report)?;
+        }
     }
+    Ok(status)
 }
 
 pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {

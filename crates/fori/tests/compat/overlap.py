@@ -585,6 +585,22 @@ def midx_conversion(r):
         r.expect(not list((r.packs/'multi-pack-index.d').iterdir()), 'old layer retained')
 
 
+@case('geometric-named')
+def geometric_named(r):
+    # Two equal packs would roll up if the named exclusion were ignored.
+    for rev in (b'HEAD^\n', b'HEAD\n^HEAD^\n'):
+        r.git('pack-objects --revs .git/objects/pack/pack', rev)
+    r.git('prune-packed')
+    before = {p: p.stat().st_ino for p in r.packs.glob('*.pack')}
+    check(len(before) == 2, 'expected two packs')
+    name = min(before).name
+    r.overlap('repack --geometric=2 -dm --keep-pack=' + name, 'rename multi-pack-index',
+              'branch peer HEAD', pause_candidate=True, held=['objects/pack/multi-pack-index.lock'])
+    check(before == {p: p.stat().st_ino for p in r.packs.glob('*.pack')}, 'changed retained packs')
+    r.git('multi-pack-index verify')
+    check(r.oid('peer') == r.oid(), 'lost concurrent reference')
+
+
 @case('midx-expire')
 def midx_expire(r):
     blob = r.oid(':one')
@@ -787,6 +803,8 @@ def pending_object(r):
     r.git('cat-file -e ' + oid)
 
 
+@case('gc-cruft-size')
+@case('gc-cruft-config')
 @case('cruft-size')
 def cruft_size(r):
     # Two incompressible objects cross the minimum by just the encoding overhead.
@@ -794,12 +812,13 @@ def cruft_size(r):
     for i in range(2):
         oid = r.git('hash-object -w --stdin', hashlib.shake_256(bytes([i])).digest(1 << 19)).decode()
         path = r.dot / 'objects' / oid[:2] / oid[2:]
-        ages[oid] = 1500000000 + i
+        ages[oid] = (int(time.time()) - 86400 if r.name.startswith('gc-') else 1500000000) + i
         os.utime(path, (ages[oid], ages[oid]))
     r.git('repack --cruft -dn')
     point = 'after-rename .mtimes' if r.exe == GIT else 'after-link .mtimes'
-    r.overlap('repack --cruft -dn --max-cruft-size=1M', point,
-              'branch concurrent', pause_candidate=True)
+    cmd = {'gc-cruft-size': '-c gc.maxCruftSize=2M gc --no-detach --max-cruft-size=1M',
+           'gc-cruft-config': '-c gc.maxCruftSize=1M gc --no-detach'}.get(r.name, 'repack --cruft -dn --max-cruft-size=1M')
+    r.overlap(cmd, point, 'branch concurrent', pause_candidate=True)
     tables = list(r.packs.glob('*.mtimes'))
     check(len(tables) == 2, 'expected split cruft packs')
     actual = {}
@@ -810,11 +829,28 @@ def cruft_size(r):
     check(actual == ages, 'lost age during split')
 
 
+@case('prune-temp')
 @case('gc-temp')
 def gc_temp(r):
     root = r.dot / 'objects'
     stale = root / 'tmp_abandoned'
     replaced = root / 'tmp_replaced'
+    abandoned = root / 'tmp_objdir-fori-2147483646-1'
+    recent = root / 'tmp_objdir-fori-2147483646-2'
+    changed = root / 'tmp_objdir-fori-2147483646-3'
+    outside = r.base / 'outside'
+    outside.mkdir()
+    (outside / 'keep').write_bytes(b'safe')
+    link = root / 'tmp_objdir-fori-2147483646-4'
+    link.symlink_to(outside)
+    for directory in (abandoned, recent, changed):
+        directory.mkdir()
+        (directory / 'stage').write_bytes(b'writer')
+        os.utime(directory / 'stage', (1000000000, 1000000000))
+    (abandoned / 'nested').mkdir()
+    (abandoned / 'nested/link').symlink_to(outside)
+    for path in (abandoned, changed, link):
+        os.utime(path, (1000000000, 1000000000), follow_symlinks=False)
     for path in (stale, replaced):
         path.write_bytes(b'old')
         os.utime(path, (1000000000, 1000000000))
@@ -823,12 +859,29 @@ def gc_temp(r):
         new = r.base / 'new'
         new.write_bytes(b'live')
         new.replace(replaced)
+        changed.rename(r.base / 'away')
+        changed.mkdir()
+        (changed / 'stage').write_bytes(b'new')
         if r.exe != GIT:
             os.utime(replaced, (1000000000, 1000000000))
 
-    r.overlap('gc --no-detach', 'after-create gc.pid.lock', 'branch concurrent',
-              pause_candidate=True, receipt=writer)
+    if r.name == 'prune-temp':
+        oid = r.git('hash-object -w --stdin', b'expired').decode()
+        old = root / oid[:2] / oid[2:]
+        os.utime(old, (1000000000, 1000000000))
+        cmd, point = 'prune --expire 1.day', 'unlink ' + oid[2:]
+        dry = r.run(cmd + ' -n', exe=r.exe)
+        check(not dry.returncode and b'tmp_abandoned' in dry.stdout and stale.exists(), 'bad dry-run')
+        check(abandoned.name.encode() in dry.stdout and abandoned.is_dir(), 'bad directory dry-run')
+    else:
+        cmd, point = 'gc --no-detach', 'after-create gc.pid.lock'
+    r.overlap(cmd, point, 'branch concurrent', pause_candidate=True, receipt=writer)
     check(not stale.exists() and replaced.read_bytes() == b'live', 'wrong temporary file removed')
+    check(not abandoned.exists() and (outside / 'keep').read_bytes() == b'safe', 'unsafe directory cleanup')
+    check((recent / 'stage').read_bytes() == b'writer' and (changed / 'stage').read_bytes() == b'new',
+          'removed young or replaced directory')
+    if r.exe != GIT:
+        check(link.is_symlink(), 'followed or removed staging symlink')
 
 
 @case('gc-loose-writer')

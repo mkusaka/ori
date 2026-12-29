@@ -121,6 +121,16 @@ impl Options {
     }
 }
 
+pub(super) fn cruft_limit(value: &[u8]) -> Result<u64> {
+    let size =
+        u64::try_from(fori_repo::config_integer(value)?).map_err(|_| Error::invalid("invalid maximum cruft size"))?;
+    if size != 0 && size < 1 << 20 {
+        eprintln!("warning: minimum pack size limit is 1 MiB");
+        return Ok(1 << 20);
+    }
+    Ok(size)
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
     let mut opts = Options::defaults(ctx)?;
@@ -172,12 +182,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-keep-unreachable" => keep = false,
             b"--cruft" => cruft = true,
             raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
-                opts.cruft_limit = u64::try_from(fori_repo::config_integer(value)?)
-                    .map_err(|_| Error::invalid("invalid maximum cruft size"))?;
-                if opts.cruft_limit != 0 && opts.cruft_limit < 1 << 20 {
-                    eprintln!("warning: minimum pack size limit is 1 MiB");
-                    opts.cruft_limit = 1 << 20;
-                }
+                opts.cruft_limit = cruft_limit(value)?;
             }
             b"--no-cruft" => cruft = false,
             b"--cruft-expiration" => {
@@ -278,7 +283,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 return Err(Error::invalid(format!("invalid value for --midx-{option}: {value}")));
             }
         }
-        return Err(Error::unsupported("incremental multi-pack-index"));
+        // Only non-geometric appends preserve every existing layer and pack.
+        if opts.delete || geometry.is_some() || opts.selection != Selection::Incremental || cruft || bitmap {
+            return Err(Error::unsupported("incremental multi-pack-index retirement or bitmap"));
+        }
     }
     if let Some(raw) = filter {
         if opts.selection != Selection::All
@@ -336,16 +344,55 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.selection = Selection::Geometric(factor);
     }
     if !keep_names.is_empty() {
-        if geometry.is_some() {
-            return Err(Error::unsupported("geometric repack with named base packs"));
-        }
         opts.bases = BasePacks::Named(keep_names);
+    }
+    if incremental {
+        opts.midx = false;
+        return match ctx.repo.layout.format {
+            Format::Sha1 => append_midx::<Sha1>(ctx, opts),
+            Format::Sha256 => append_midx::<Sha256>(ctx, opts),
+        };
     }
     opts.bitmap = bitmap;
     match ctx.repo.layout.format {
         Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx, None),
         Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx, None),
     }
+}
+
+fn append_midx<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
+    let root = &ctx.repo.layout.objects_dir;
+    let dir = root.join("pack");
+    let layers = dir.join("multi-pack-index.d");
+    let chain = layers.join("multi-pack-index-chain");
+    if ctx.storage()?.shared_repository != 0 || Stamp::get(&dir.join("multi-pack-index"))?.is_some() {
+        return Err(Error::unsupported("shared or monolithic MIDX conversion"));
+    }
+    if !matches!(ctx.repo.config.integer("midx.version", 1)?, 1 | 2) {
+        return Err(Error::invalid("unknown MIDX version"));
+    }
+    if layers.try_exists().map_err(|e| Error::io("stat", &layers, e))?
+        && !layers.symlink_metadata().is_ok_and(|m| m.is_dir())
+    {
+        return Err(Error::unsupported("non-directory MIDX layers"));
+    }
+    if Stamp::get(&chain.with_extension("lock"))?.is_some() {
+        return Err(Error::invalid("MIDX chain locked"));
+    }
+    let prepared = prepare::<H>(ctx, opts)?;
+    if Stamp::get(&chain)?.is_some() {
+        prepared.store.verify_multi_pack_index(root)?;
+    }
+    if prepared.plan.ids.is_empty() && prune_packed::midx_catalogs::<H>(&dir)?.is_empty() {
+        return Err(Error::unsupported("empty MIDX chain"));
+    }
+    let status = prepared.run(ctx, None)?;
+    if status != ExitStatus::Success {
+        return Ok(status);
+    }
+    // Reopen after installing the pack; the layer writer locks and rechecks
+    // the chain and the fresh pack inventory before publishing the new tip.
+    crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into()])
 }
 
 pub(super) struct Prepared<H: HashKind> {
@@ -383,7 +430,7 @@ impl<H: HashKind> Prepared<H> {
 pub(super) fn gc<H: HashKind>(
     ctx: &Context<'_>,
     full: bool,
-    cruft: bool,
+    cruft_limit: Option<u64>,
     aggressive: bool,
     expiry: u64,
     expire_logs: bool,
@@ -399,7 +446,12 @@ pub(super) fn gc<H: HashKind>(
     opts.incremental_gc = !full;
     if full {
         opts.bases = bases;
-        opts.selection = if cruft && expiry != u64::MAX { Selection::Cruft } else { Selection::Loosen };
+        opts.selection = if let Some(limit) = cruft_limit.filter(|_| expiry != u64::MAX) {
+            opts.cruft_limit = limit;
+            Selection::Cruft
+        } else {
+            Selection::Loosen
+        };
         opts.bitmap =
             cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
     }
@@ -568,7 +620,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
-        let (ids, old) = geometry::<H>(root, factor, retire)?;
+        let (ids, old) = geometry::<H>(root, factor, retire, &opts.bases)?;
         return Ok(Plan { ids, old, midx, existing, bitmap: None, cruft: None, filtered: None, loose: HashMap::new() });
     }
     let mut old = Vec::new();
@@ -783,10 +835,12 @@ fn split(weights: &[usize], factor: usize) -> Result<usize> {
 }
 
 type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>);
-fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool) -> Result<Rollup<H>> {
+fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool, bases: &BasePacks) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
     let mut retained = HashSet::new();
-    for pack in catalogs::<H>(&root.join("pack"))? {
+    let inventory = catalogs::<H>(&root.join("pack"))?;
+    let kept = bases.select(&inventory)?;
+    for pack in inventory {
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
             return Err(Error::unsupported("geometric promisor repack"));
         }
@@ -795,7 +849,7 @@ fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool) -> Result<Rol
             cruft::Ages::check(&pack, stamp)?;
             continue;
         }
-        if !plain(&pack.path) {
+        if kept.contains(&pack.path) || !plain(&pack.path) {
             for i in 0..pack.catalog.count() {
                 retained.insert(pack.catalog.id(i)?);
             }

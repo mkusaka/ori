@@ -19,6 +19,7 @@ struct Options {
     quiet: bool,
     aggressive: bool,
     cruft: bool,
+    cruft_limit: u64,
     detach: Option<bool>,
     expiry: u64,
 }
@@ -45,6 +46,7 @@ fn start(
         quiet: false,
         aggressive: false,
         cruft: cfg.boolean("gc.cruftpacks", true)?,
+        cruft_limit: cfg.get("gc.maxcruftsize").map(repack::cruft_limit).transpose()?.unwrap_or(0),
         detach: None,
         expiry: 0,
     };
@@ -63,6 +65,9 @@ fn start(
             b"--aggressive" => opts.aggressive = true,
             b"--no-aggressive" => opts.aggressive = false,
             b"--cruft" => opts.cruft = true,
+            raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
+                opts.cruft_limit = repack::cruft_limit(value)?;
+            }
             b"--no-cruft" => opts.cruft = false,
             b"--prune" => date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"),
             b"--no-prune" => date = b"never",
@@ -213,9 +218,15 @@ pub(super) fn check_worktrees(ctx: &Context<'_>) -> Result<()> {
     Ok(())
 }
 
-// Only regular files directly under objects/. Never age out writer staging
-// names, temporary directories, or files in the pack and fanout directories.
-fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<(PathBuf, Stamp)>> {
+pub(super) struct Temporary {
+    path: PathBuf,
+    stamp: Stamp,
+    directory: bool,
+}
+
+// Only root temporaries. A staging directory's own age, not its contents,
+// determines eligibility, and a live transaction can still need old files.
+pub(super) fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<Temporary>> {
     let mut files = Vec::new();
     if expiry == 0 {
         return Ok(files);
@@ -224,17 +235,71 @@ fn stale_temporaries(root: &Path, expiry: u64) -> Result<Vec<(PathBuf, Stamp)>> 
         let entry = entry.map_err(|e| Error::io("list", root, e))?;
         let name = entry.file_name();
         let Some(suffix) = name.as_bytes().strip_prefix(b"tmp_") else { continue };
-        if !suffix.starts_with(b"obj_")
-            && !suffix.starts_with(b"objdir-")
-            && !suffix.starts_with(b"fori_")
-            && entry.file_type().is_ok_and(|ty| ty.is_file())
-            && let Some(stamp) = Stamp::get(&entry.path())?
-            && stamp.older_than_or_equal(expiry)
-        {
-            files.push((entry.path(), stamp));
+        let path = entry.path();
+        let meta = match path.symlink_metadata() {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io("stat temporary", &path, e)),
+        };
+        let stamp = Stamp::from_metadata(&meta);
+        if !stamp.older_than_or_equal(expiry) {
+            continue;
         }
+        if meta.is_dir() && suffix.starts_with(b"objdir-") {
+            if let Some(rest) = suffix.strip_prefix(b"objdir-fori-")
+                && let Ok(rest) = std::str::from_utf8(rest)
+                && let Some((pid, _)) = rest.split_once('-')
+                && let Ok(pid) = pid.parse::<i32>()
+                && pid > 0
+                && let Some(pid) = Pid::from_raw(pid)
+                && test_kill_process(pid) != Err(rustix::io::Errno::SRCH)
+            {
+                continue;
+            }
+        } else if !meta.is_file() || [b"obj_".as_slice(), b"objdir-", b"fori_"].iter().any(|s| suffix.starts_with(s)) {
+            continue;
+        }
+        files.push(Temporary { path, stamp, directory: meta.is_dir() });
     }
     Ok(files)
+}
+
+impl Temporary {
+    pub(super) fn prune(self, ctx: &mut Context<'_>, dry: bool, report: bool) -> Result<()> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        let Self { path, stamp, directory } = self;
+        if !path.symlink_metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp) {
+            return Ok(());
+        }
+        if report {
+            let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
+            let name = path.strip_prefix(base).unwrap_or(&path);
+            let kind = if directory { b"directory ".as_slice() } else { b"file " };
+            ctx.line(&[b"Removing stale temporary ", kind, name.as_os_str().as_bytes()].concat())?;
+        }
+        if dry {
+            return Ok(());
+        }
+        if !directory {
+            if stamp.matches(&path) {
+                fs::remove_file(&path).map_err(|e| Error::io("prune temporary file", &path, e))?;
+            }
+            return Ok(());
+        }
+        // Claim before descent: never recursively delete a replacement that
+        // arrived at the writer's name between the last stat and removal.
+        let claimed = path.with_file_name(format!("tmp_objdir-fori-{}-prune-{}", std::process::id(), stamp.inode));
+        let rename = |from: &Path, to: &Path| renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE);
+        match rename(&path, &claimed) {
+            Ok(()) => (),
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::EXIST) => return Ok(()),
+            Err(e) => return Err(Error::io("claim temporary directory", &path, e.into())),
+        }
+        if !claimed.symlink_metadata().is_ok_and(|m| m.is_dir() && stamp.published_from(&m)) {
+            return rename(&claimed, &path).map_err(|e| Error::io("restore temporary directory", &claimed, e.into()));
+        }
+        fs::remove_dir_all(&claimed).map_err(|e| Error::io("prune temporary directory", &claimed, e))
+    }
 }
 
 fn finish_collection<H: HashKind>(
@@ -252,7 +317,7 @@ fn finish_collection<H: HashKind>(
     if cfg.get("gc.repackfilter").is_some() || cfg.get("gc.repackfilterto").is_some() {
         return Err(Error::unsupported("filtered gc repack"));
     }
-    if cfg.get("gc.maxcruftsize").is_some() || cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
+    if cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
         return Err(Error::unsupported("gc pack tuning"));
     }
     let pack_refs = match cfg.get("gc.packrefs") {
@@ -288,7 +353,8 @@ fn finish_collection<H: HashKind>(
         None
     } else {
         let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
-        let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs, bases)?;
+        let limit = opts.cruft.then_some(opts.cruft_limit);
+        let prepared = repack::gc::<H>(ctx, full, limit, opts.aggressive, opts.expiry, expire_logs, bases)?;
         let temporary = stale_temporaries(&ctx.repo.layout.objects_dir, opts.expiry)?;
         Some((prepared, horizon, temporary))
     };
@@ -361,10 +427,8 @@ fn finish_collection<H: HashKind>(
                 if status != ExitStatus::Success {
                     return Ok(status);
                 }
-                for (path, stamp) in temporary {
-                    if stamp.matches(&path) {
-                        fs::remove_file(&path).map_err(|e| Error::io("prune temporary file", &path, e))?;
-                    }
+                for item in temporary {
+                    item.prune(ctx, false, false)?;
                 }
             }
         }
