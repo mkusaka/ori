@@ -159,12 +159,15 @@ pub(super) fn for_commit<H: HashKind>(
 ) -> Result<Prepared<H>> {
     let store = machine.objects;
     let parent = parent(machine.opts.mainline, commit)?;
+    let mut synthetic = false;
     let base = if let Some(p) = parent {
         revision::tree(store, p, &mut Vec::new())?
     } else {
         let empty = hash_object(ObjectKind::Tree, b"")?;
-        pending.trees.entry(empty).or_default();
-        // The synthetic base is a read-only input, not a merge result.
+        if let std::collections::btree_map::Entry::Vacant(entry) = pending.trees.entry(empty) {
+            entry.insert(Vec::new());
+            synthetic = true;
+        }
         empty
     };
     let (label, ancestor) = if machine.opts.mail {
@@ -181,13 +184,20 @@ pub(super) fn for_commit<H: HashKind>(
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
     let trees = [base_tree, ours, target];
-    let merged = if !machine.opts.patch.is_empty()
+    let mut merged = if !machine.opts.patch.is_empty()
         && let Some(applied) = crate::apply::replay(ctx, store, &machine.opts.patch, trees, pending, machine.minimum)?
     {
         applied
     } else {
         integrate(trees, &options, pending)?
     };
+    if synthetic {
+        // A root revert can reuse the synthetic input as its actual output.
+        pending.trees.remove(&base);
+        if merged.root == base {
+            merged.plan.trees.entry(base).or_default();
+        }
+    }
     let mut text = message::prepare(ctx, machine, id, commit, parent)?;
     message::trailers(ctx, machine, id, &mut text)?;
     let mut output = Vec::new();

@@ -15,6 +15,7 @@ pub(crate) struct Overlay<'a, H: HashKind> {
     root: Id<H>,
     objects: &'a ObjectStore<H>,
     labels: Option<[&'a [u8]; 3]>,
+    stage_two: bool,
 }
 impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn check(&self, trees: &stage::Materialize<'_, H>, image: &fori_index::Image<H>) -> Result<()> {
@@ -29,6 +30,15 @@ impl<H: HashKind> Overlay<'_, H> {
         tree: Option<Id<H>>,
     ) -> Result<crate::restore::Leaves<H>> {
         let source = super::preflight::Proposed { trees, plan: self.labels.is_none().then_some(self.plan) };
+        if self.stage_two {
+            // Octopus runs merge-one-file against stage two, not ort's marker blob.
+            let mut leaves = crate::restore::Leaves::default();
+            crate::read_tree::unpack(&source, tree, |path, item| {
+                leaves.push(path, self.plan.conflicts.get(path).and_then(|stages| stages[1]).unwrap_or(item));
+                Ok(())
+            })?;
+            return Ok(leaves);
+        }
         crate::restore::Leaves::read(&source, tree)
     }
     pub(crate) fn attributes(&self, destination: Option<Id<H>>) -> Option<Id<H>> {
@@ -56,6 +66,8 @@ impl<H: HashKind> Overlay<'_, H> {
         Ok(Some(out))
     }
     pub(crate) fn stage(self, ctx: &Context<'_>, updates: &mut Updates<H>) -> Result<bool> {
+        // The failed write-tree before merge-index removes the cache tree.
+        updates.discard_tree |= self.stage_two;
         for (path, stages) in &self.plan.conflicts {
             for (stage, item) in (1..=3).zip(stages) {
                 if let Some(item) = item {
@@ -95,8 +107,23 @@ pub(crate) fn automatic<H: HashKind>(
         return Err(Error::unsupported("automatic merge with conflicts"));
     }
     super::preflight::target(ctx, objects, ours, merged.root, Some(&merged.plan))?;
-    // Attribute loading normally opens the destination tree from disk.
-    // Use the old tree only when all its attribute files are unchanged.
+    check_attributes(ctx, objects, ours, merged)?;
+    for (id, bytes) in &merged.plan.blobs {
+        if objects.write(fori_core::ObjectKind::Blob, bytes)? != *id {
+            return Err(Error::corrupt("merge blob id mismatch"));
+        }
+    }
+    merged.plan.conflicts = stages;
+    staged(ctx, objects, ours, merged, false)
+}
+
+// A private destination tree cannot supply attributes from disk.
+pub(super) fn check_attributes<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    ours: Id<H>,
+    merged: &Merged<H>,
+) -> Result<()> {
     let source =
         super::preflight::Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan: Some(&merged.plan) };
     fori_diff::tree_to_tree(&source, Some(ours), Some(merged.root), |change| {
@@ -104,14 +131,17 @@ pub(crate) fn automatic<H: HashKind>(
             return Err(Error::unsupported("automatic merge changes attributes"));
         }
         Ok(())
-    })?;
-    for (id, bytes) in &merged.plan.blobs {
-        if objects.write(fori_core::ObjectKind::Blob, bytes)? != *id {
-            return Err(Error::corrupt("merge blob id mismatch"));
-        }
-    }
-    merged.plan.conflicts = stages;
-    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: None };
+    })
+}
+
+pub(super) fn staged<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    ours: Id<H>,
+    merged: &Merged<H>,
+    stage_two: bool,
+) -> Result<bool> {
+    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: None, stage_two };
     switch::transition_with(
         ctx,
         objects,
@@ -130,7 +160,8 @@ pub(crate) fn installed<H: HashKind>(
     merged: &Merged<H>,
     labels: [&[u8]; 3],
 ) -> Result<bool> {
-    let overlay = Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: Some(labels) };
+    let overlay =
+        Overlay { objects, ours, plan: &merged.plan, root: merged.root, labels: Some(labels), stage_two: false };
     switch::transition_with(
         ctx,
         objects,

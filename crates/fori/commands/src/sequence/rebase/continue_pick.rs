@@ -399,7 +399,13 @@ impl<H: HashKind> Resolution<H> {
         }
         let mut edited = draft.read()?;
         if self.purpose != Purpose::CleanFold {
-            edited = draft.edit(ctx, &edited)?;
+            edited = match draft.edit(ctx, &edited) {
+                Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                    eprintln!("error: {err}");
+                    return Ok(None);
+                }
+                result => result?,
+            };
         }
         if verify && super::has_hook(ctx, "commit-msg")? {
             if ctx.commit_hook(Hook::CommitMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?), true)?

@@ -540,8 +540,12 @@ fn execute<H: HashKind>(
         {
             return Err(Error::unsupported("merge strategy"));
         }
-        let (merged, label) = if octopus && !opts.ours && staged.is_empty() {
-            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.parents, &opts)?, Vec::new())
+        let mut automatic = octopus::Automatic::default();
+        let (mut merged, label) = if octopus && !opts.ours && staged.is_empty() {
+            let (merged, legs) =
+                octopus::fold(ctx, &objects, &snapshot.index, (before, old), &source.parents, &opts, &mut output)?;
+            automatic = legs;
+            (merged, Vec::new())
         } else if opts.ours || !staged.is_empty() {
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
@@ -658,7 +662,18 @@ fn execute<H: HashKind>(
             eprintln!("  {}", String::from_utf8_lossy(&staged.join(&b' ')));
             return failed_strategy(ctx, &objects, backup, &opts, octopus);
         }
-        super::install(&objects, &merged.plan)?;
+        if automatic.failed {
+            super::install(&objects, &merged.plan)?;
+            original(ctx, &*store, before)?;
+            ctx.out.write_all(&output).map_err(crate::output_error)?;
+            eprintln!("fatal: merge program failed");
+            return failed_strategy(ctx, &objects, backup, &opts, true);
+        }
+        if !automatic.paths.is_empty() && !clean {
+            super::install(&objects, &automatic.prior)?;
+        } else {
+            super::install(&objects, &merged.plan)?;
+        }
         let stats = if let Some(diff) = diff {
             super::stat::render(diff, &objects, old, merged.root, minimum)?
         } else {
@@ -678,7 +693,12 @@ fn execute<H: HashKind>(
             return failed_strategy(ctx, &objects, backup, &opts, false);
         }
         // Simple read-tree strategies do not publish ort's AUTO_MERGE tree.
-        let installed = if (octopus || resolve) && !opts.ours {
+        let installed = if !automatic.paths.is_empty() {
+            std::mem::swap(&mut automatic.paths, &mut merged.plan.conflicts);
+            let installed = checkout::staged(ctx, &objects, old, &merged, true)?;
+            std::mem::swap(&mut automatic.paths, &mut merged.plan.conflicts);
+            installed
+        } else if (octopus || resolve) && !opts.ours {
             crate::switch::transition(
                 ctx,
                 &objects,
@@ -700,6 +720,26 @@ fn execute<H: HashKind>(
             return Ok(status);
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
+        if !automatic.paths.is_empty() {
+            for (path, stages) in automatic.paths {
+                let image = stage::Snapshot::read(&ctx.repo.layout.index_file)?;
+                let mut cursor = image.index.cursor();
+                for (stage, expected) in (1..=3).zip(stages) {
+                    if cursor.get(&path, stage)?.map(|e| fori_diff::Item { id: e.id, mode: e.mode }) != expected {
+                        return Err(Error::invalid("index changed during octopus merge"));
+                    }
+                }
+                let status = crate::merge_one_file::apply(ctx, image, &path, crate::merge_index::Stages(stages))?;
+                if (status != ExitStatus::Success) != merged.plan.conflicts.contains_key(&path) {
+                    return Err(Error::invalid("unexpected octopus merge result"));
+                }
+            }
+            if !clean {
+                eprintln!("fatal: merge program failed");
+            } else if crate::commit::prepare(ctx, &objects, false)?.tree != merged.root {
+                return Err(Error::invalid("index changed during octopus merge"));
+            }
+        }
         if clean && opts.commit {
             let Some(id) = super::commit::record(
                 ctx,

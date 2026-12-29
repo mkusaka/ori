@@ -5,7 +5,7 @@ mod plan;
 pub(crate) mod rebase;
 mod record;
 mod resolution;
-pub(crate) use resolution::merge as continue_merge;
+pub(crate) use resolution::{merge as continue_merge, merge_parents};
 mod resume;
 mod strategy;
 mod todo;
@@ -99,6 +99,8 @@ pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> 
         paths.push(layout.git_dir.join("reftable/tables.list.lock"));
     } else {
         paths.push(layout.git_dir.join("HEAD.lock"));
+        paths.push(layout.git_dir.join("CHERRY_PICK_HEAD.lock"));
+        paths.push(layout.git_dir.join("REVERT_HEAD.lock"));
         if branch.starts_with(b"refs/heads/") {
             paths.push(layout.common_dir.join(std::ffi::OsStr::from_bytes(branch)).with_added_extension("lock"));
         }

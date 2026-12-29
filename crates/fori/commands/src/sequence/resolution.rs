@@ -16,8 +16,43 @@ use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 
 pub(super) enum Kind<H: HashKind> {
-    Merge(Id<H>),
+    Merge(Vec<Id<H>>, Vec<u8>),
     Replay(Action, Id<H>),
+}
+
+pub(crate) fn merge_parents<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tip: Id<H>,
+    raw: &[u8],
+) -> Result<Vec<Id<H>>> {
+    let mut parents = vec![tip];
+    for line in raw.trim_ascii_end().split(|b| *b == b'\n') {
+        let mut id = Id::<H>::parse(line)?;
+        match objects.header(&id)?.0 {
+            ObjectKind::Commit => (),
+            ObjectKind::Tag => {
+                let mut data = Vec::new();
+                objects.read(&id, &mut data)?;
+                let tag = fori_history::Tag::<H>::parse(&data)?;
+                if tag.signatures().next().is_some() || tag.message().windows(11).any(|part| part == b"-----BEGIN ") {
+                    return Err(Error::unsupported("signed merge tag"));
+                }
+                id = fori_history::peel(objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut data)?.0;
+            }
+            _ => return Err(Error::invalid("invalid merge head")),
+        }
+        parents.push(id);
+    }
+    if super::resume::read(&ctx.repo.layout.git_dir, "MERGE_MODE")?.as_deref() == Some(b"no-ff") {
+        return Ok(parents);
+    }
+    let mut history = crate::ranges::history(ctx, objects)?;
+    // Like merge-base --independent, keep maximal parents in input order.
+    let options = fori_history::Options { order: fori_history::Order::Topo, maximal_only: true, ..Default::default() };
+    let mut tips = history.walk(&parents, options)?.collect::<Result<std::collections::HashSet<_>>>()?;
+    parents.retain(|id| tips.remove(id));
+    Ok(parents)
 }
 
 pub(crate) fn merge<H: HashKind>(
@@ -39,27 +74,12 @@ pub(crate) fn merge<H: HashKind>(
             crate::pull::autostash::Saved::resume(ctx, id)
         })
         .transpose()?;
-    let raw = crate::bounded::Budget::new(4096).file(&path)?;
-    let id = Id::<H>::from_hex(raw.trim_ascii_end()).ok_or_else(|| Error::unsupported("multiple merge heads"))?;
+    let raw = crate::bounded::Budget::new(64 * 65).file(&path)?;
     let objects = ctx.objects::<H>()?;
-    let kind = objects.header(&id)?.0;
-    if !matches!(kind, ObjectKind::Tag | ObjectKind::Commit) {
-        return Err(Error::invalid("invalid merge head"));
-    }
-    let id = if kind == ObjectKind::Tag {
-        let mut raw = Vec::new();
-        objects.read(&id, &mut raw)?;
-        let tag = fori_history::Tag::<H>::parse(&raw)?;
-        if tag.signatures().next().is_some() || tag.message().windows(11).any(|part| part == b"-----BEGIN ") {
-            return Err(Error::unsupported("signed merge tag"));
-        }
-        fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut raw)?.0
-    } else {
-        id
-    };
     let tip = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
+    let parents = merge_parents(ctx, &objects, tip, &raw)?;
     let (tree, _) = plan::preview(ctx, &objects)?;
-    let committed = finish(ctx, &objects, store, Kind::Merge(id), Ready { tip, tree })?;
+    let committed = finish(ctx, &objects, store, Kind::Merge(parents, raw), Ready { tip, tree })?;
     if committed.is_some() {
         if let Some(auto) = upkeep {
             auto.notify::<H>(ctx, quiet);
@@ -226,7 +246,7 @@ pub(super) fn finish<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let Ready { tip, tree } = ready;
     let config = &ctx.repo.config;
-    let scissors = matches!(kind, Kind::Merge(_))
+    let scissors = matches!(kind, Kind::Merge(..))
         && config.get("commit.cleanup") == Some(b"scissors")
         && editor::comment(ctx)? == b"#";
     if config.boolean("commit.gpgsign", false)?
@@ -242,13 +262,13 @@ pub(super) fn finish<H: HashKind>(
     }
     let old = revision::tree(objects, tip, &mut Vec::new())?;
     let mut text = crate::effects::message::Message::merge_text(ctx)?;
-    let mut parents = vec![tip];
+    let mut parents = std::slice::from_ref(&tip);
     let mut author = config.author()?;
     let committer = config.committer()?;
-    let editing = matches!(kind, Kind::Merge(_));
+    let editing = matches!(kind, Kind::Merge(..));
     let action = match kind {
-        Kind::Merge(next) => {
-            parents.push(next);
+        Kind::Merge(ref next, _) => {
+            parents = next;
             template(ctx, objects, tip, &branch.name, scissors, &mut text)?;
             b"commit (merge)".as_slice()
         }
@@ -296,7 +316,12 @@ pub(super) fn finish<H: HashKind>(
         eprintln!("Aborting commit due to empty commit message.");
         return Ok(None);
     }
-    let id = record::write(ctx, objects, tree, &parents, &author, &text)?;
+    if let Kind::Merge(_, ref raw) = kind
+        && crate::bounded::Budget::new(64 * 65).file(&ctx.repo.layout.git_dir.join("MERGE_HEAD"))? != *raw
+    {
+        return Err(Error::invalid("MERGE_HEAD changed during commit"));
+    }
+    let id = record::write(ctx, objects, tree, parents, &author, &text)?;
     let title = message::subject(&text);
     let log = [action, b": ", title].concat();
     let edit = Edit {
