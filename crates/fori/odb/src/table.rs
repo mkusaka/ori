@@ -1,8 +1,9 @@
 //! Random access to immutable index files without mapping or a shared
 //! seek position. A lookup pins the file it opened across pack rotation.
+mod search;
 use fori_core::{Error, Result};
+use search::lower_bound;
 use std::{
-    cmp::Ordering,
     fs::File,
     io::{self, Read},
     ops::Range,
@@ -247,24 +248,31 @@ impl Fanout {
     }
 }
 
-fn lower_bound(
-    mut lo: usize,
-    mut hi: usize,
-    mut compare: impl FnMut(usize) -> Result<Ordering>,
-) -> Result<(usize, bool)> {
-    // Remember the comparison that established hi instead of fetching that ID twice.
-    let mut matched = false;
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        let order = compare(mid)?;
-        if order.is_lt() {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-            matched = order.is_eq();
+#[test]
+fn fanout_uses_absolute_rows_for_packed_and_strided_names() -> Result<()> {
+    let mut limits = [5; 257];
+    limits[0] = 0;
+    limits[1] = 1;
+    let fan = Fanout(Box::new(limits));
+    for padding in [0, 4] {
+        let mut bytes = Vec::new();
+        for name in [[0, 9], [1, 2], [1, 4], [1, 4], [1, 8]] {
+            bytes.extend(std::iter::repeat_n(0xff, padding));
+            bytes.extend(name);
+        }
+        let data = Table::memory(bytes);
+        for (key, expected) in [
+            ([1, 0], (1, false)),
+            ([1, 4], (2, true)),
+            ([1, 5], (4, false)),
+            ([1, 8], (4, true)),
+            ([1, 9], (5, false)),
+            ([255, 0], (5, false)),
+        ] {
+            assert_eq!(fan.search(&data, &key, padding, 2 + padding)?, expected);
         }
     }
-    Ok((hi, matched))
+    Ok(())
 }
 
 #[test]
@@ -274,7 +282,7 @@ fn first_match_without_a_second_probe() -> Result<()> {
         let mut seen = [false; 4];
         let result = lower_bound(0, names.len(), |row| {
             assert!(!std::mem::replace(&mut seen[row], true));
-            Ok(names[row].cmp(&key))
+            Ok::<_, Error>(names[row].cmp(&key))
         })?;
         assert_eq!(result, (names.partition_point(|&n| n < key), names.contains(&key)));
     }

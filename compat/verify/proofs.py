@@ -76,6 +76,7 @@ LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
 TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
 PACK_ORDER = "crates/fori/odb/src/receive/publish/order.rs"
 DELTA_SEGMENT = "crates/fori/odb/src/delta/segment.rs"
+TABLE_SEARCH = "crates/fori/odb/src/table/search.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -320,6 +321,27 @@ PROOFS = [
         ("fits", DELTA_SEGMENT, "Some(end) if end <= target", "Some(_) if length <= target", "postcondition not satisfied"),
         ("fits", DELTA_SEGMENT, "matches!(written.checked_add(length), Some(end) if end <= target)",
          "written.wrapping_add(length) <= target", "postcondition not satisfied"),
+    ]),
+    ("F10", "verus", "compat/verify/fori_search.rs", set(), [
+        ("lower_bound", TABLE_SEARCH, "let mut lo = start;", "let mut lo = 0;", "invariant not satisfied before loop"),
+        ("lower_bound", TABLE_SEARCH, "let mut matched = false;", "let mut matched = true;",
+         "invariant not satisfied before loop"),
+        ("lower_bound", TABLE_SEARCH, "lo + (hi - lo) / 2", "(lo + hi) / 2", "possible arithmetic underflow/overflow"),
+        ("lower_bound", TABLE_SEARCH, "let order = probe(mid)?;", "let order = probe(hi)?;",
+         r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
+        ("lower_bound", TABLE_SEARCH, "let order = probe(mid)?;",
+         "let order = match probe(mid) { Ok(v) => v, Err(_) => return Ok((hi, matched)) };",
+         "postcondition not satisfied"),
+        ("lower_bound", TABLE_SEARCH, "if matches!(order, Ordering::Less)", "if !matches!(order, Ordering::Greater)",
+         "invariant not satisfied at end of loop body"),
+        ("lower_bound", TABLE_SEARCH, "lo = mid + 1;", "lo = mid;", "decreases not satisfied at end of loop"),
+        ("lower_bound", TABLE_SEARCH, "hi = mid;", "hi = mid + 1;", "decreases not satisfied at end of loop"),
+        ("lower_bound", TABLE_SEARCH, "matched = matches!(order, Ordering::Equal);", "matched = false;",
+         "invariant not satisfied at end of loop body"),
+        ("lower_bound", TABLE_SEARCH, "matched = matches!(order, Ordering::Equal);",
+         "matched = matched || matches!(order, Ordering::Equal);", "invariant not satisfied at end of loop body"),
+        ("lower_bound", TABLE_SEARCH, "Ok((hi, matched))", "Ok((hi - start, matched))", "postcondition not satisfied"),
+        ("lower_bound", TABLE_SEARCH, "Ok((hi, matched))", "Ok((hi, !matched))", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
