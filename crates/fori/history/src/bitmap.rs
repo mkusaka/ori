@@ -366,14 +366,19 @@ impl<H: HashKind> Bitmap<H> {
         self.expected.is_some()
     }
 
-    pub fn reachable(&self, objects: bool) -> Result<Vec<Id<H>>> {
+    fn selected(&self, objects: bool) -> Result<impl Iterator<Item = (u8, usize, Id<H>)> + '_> {
         let bits = self.expected.as_ref().ok_or_else(invalid)?;
-        let mut selected = Vec::new();
-        for (&id, &(kind, pos)) in &self.positions {
-            if (objects || kind == 0) && bits.get(pos / 64).ok_or_else(invalid)? & (1 << (pos % 64)) != 0 {
-                selected.push((kind, pos, id));
-            }
-        }
+        Ok(self.positions.iter().filter_map(move |(&id, &(kind, pos))| {
+            ((objects || kind == 0) && bits[pos / 64] & (1 << (pos % 64)) != 0).then_some((kind, pos, id))
+        }))
+    }
+
+    pub fn count(&self, objects: bool) -> Result<usize> {
+        Ok(self.selected(objects)?.count())
+    }
+
+    pub fn reachable(&self, objects: bool) -> Result<Vec<Id<H>>> {
+        let mut selected: Vec<_> = self.selected(objects)?.collect();
         selected.sort_unstable_by_key(|&(kind, pos, _)| (kind, pos));
         Ok(selected.into_iter().map(|(_, _, id)| id).collect())
     }

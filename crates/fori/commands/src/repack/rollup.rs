@@ -1,8 +1,9 @@
 //! A single fully selected tip has no inherited offsets or surviving members.
 use super::{
-    Context, Error, FileMode, HashKind, Id, ObjectStore, Old, Pack, Path, PathBuf, Result, Stamp, Write, bitmap, fs,
-    plain, prune_packed,
+    Context, Error, FileMode, HashKind, Id, ObjectStore, Old, Pack, Path, PathBuf, Result, Stamp, Write, fs, plain,
+    prune_packed,
 };
+use crate::effects::bitmap::Sidecar;
 use fori_core::Lock;
 use fori_odb::PackIndex;
 
@@ -100,7 +101,7 @@ impl Tip {
         };
         check()?;
         if Stamp::get(&layer)?.is_none() {
-            bitmap::install(&layer, &bytes, sync)?;
+            Sidecar::stage(&layer, None, &bytes, sync)?.publish()?;
         }
         let stamp = Stamp::get(&layer)?.ok_or_else(changed)?;
         if fs::read(&layer).map_err(|e| Error::io("read", &layer, e))? != bytes {
