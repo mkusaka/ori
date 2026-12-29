@@ -265,11 +265,11 @@ impl Output<'_> {
                 if self.mode == Mode::Plain {
                     self.out.extend_from_slice(close);
                 }
-                if !colour.is_empty() {
-                    self.out.extend_from_slice(self.palette.reset());
-                }
                 if self.mode == Mode::Porcelain {
                     self.out.push(b'\n');
+                }
+                if !colour.is_empty() {
+                    self.out.extend_from_slice(self.palette.reset());
                 }
             }
             if line.ends_with(b"\n") {
@@ -287,7 +287,7 @@ impl Output<'_> {
         let text = line.strip_suffix(b"\n").unwrap_or(line);
         let cr = text.ends_with(b"\r");
         let text = text.strip_suffix(b"\r").unwrap_or(text);
-        if !text.is_empty() {
+        if !text.is_empty() || self.mode == Mode::Porcelain {
             self.out.extend_from_slice(self.palette.slot("context", b""));
             self.out.extend_from_slice(text);
             self.out.extend_from_slice(self.palette.reset());

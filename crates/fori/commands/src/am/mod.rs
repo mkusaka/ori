@@ -717,35 +717,39 @@ impl<H: HashKind> Session<'_, H> {
                 let status = match patch.apply_mail::<H>(ctx, subject)? {
                     MailResult::Direct(status) => status,
                     MailResult::ThreeWay(status) => {
-                        if status == ExitStatus::Failure && !self.state.quiet {
+                        if status == ExitStatus::Failure {
                             let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-                            let mut paths = std::collections::BTreeMap::new();
-                            for slot in image.index.conflicts() {
-                                let entry = image.index.entry(slot)?;
-                                *paths.entry(entry.path).or_insert(0u8) |= 1u8 << entry.stage;
-                            }
-                            ctx.line(b"Using index info to reconstruct a base tree...")?;
-                            if !paths.is_empty() {
-                                for (&path, mask) in &paths {
-                                    if mask & 2 != 0 {
-                                        let mut line = b"M\t".to_vec();
-                                        fori_diff::quote_path(
-                                            &mut line,
-                                            path,
-                                            ctx.repo.config.boolean("core.quotepath", true)?,
-                                        );
-                                        ctx.line(&line)?;
-                                    }
-                                }
-                                ctx.line(b"Falling back to patching base and 3-way merge...")?;
-                                for (path, mask) in paths {
-                                    if mask & 12 == 12 {
-                                        ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
-                                        let kind: &[u8] = if mask & 2 == 0 { b"add/add" } else { b"content" };
-                                        ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
-                                    }
-                                }
+                            if image.index.conflicts().next().is_some() {
                                 eprintln!("error: Failed to merge in the changes.");
+                            }
+                            if !self.state.quiet {
+                                let mut paths = std::collections::BTreeMap::new();
+                                for slot in image.index.conflicts() {
+                                    let entry = image.index.entry(slot)?;
+                                    *paths.entry(entry.path).or_insert(0u8) |= 1u8 << entry.stage;
+                                }
+                                ctx.line(b"Using index info to reconstruct a base tree...")?;
+                                if !paths.is_empty() {
+                                    for (&path, mask) in &paths {
+                                        if mask & 2 != 0 {
+                                            let mut line = b"M\t".to_vec();
+                                            fori_diff::quote_path(
+                                                &mut line,
+                                                path,
+                                                ctx.repo.config.boolean("core.quotepath", true)?,
+                                            );
+                                            ctx.line(&line)?;
+                                        }
+                                    }
+                                    ctx.line(b"Falling back to patching base and 3-way merge...")?;
+                                    for (path, mask) in paths {
+                                        if mask & 12 == 12 {
+                                            ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
+                                            let kind: &[u8] = if mask & 2 == 0 { b"add/add" } else { b"content" };
+                                            ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
+                                        }
+                                    }
+                                }
                             }
                         }
                         // A successful three-way fallback can produce exactly

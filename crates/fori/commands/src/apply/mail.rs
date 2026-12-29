@@ -181,6 +181,7 @@ impl<'a> MailPatch<'a> {
         let resumable = attributes.is_some();
         let (mut opts, _) = options(&ctx.repo.config, args)?;
         opts.target = Target::Both;
+        opts.am = resumable;
         let mut fallback = if three {
             opts.quiet = true;
             let mut fallback = args.to_vec();
@@ -192,6 +193,7 @@ impl<'a> MailPatch<'a> {
         // A nonempty mail part with no diff fails at application, leaving am resumable.
         let parser = fallback.as_mut().unwrap_or(&mut opts);
         parser.allow_empty = resumable;
+        parser.am = resumable;
         let mut patches = if resumable {
             match parse::named(raw, parser, b".git/rebase-apply/patch") {
                 Ok(patches) => patches,

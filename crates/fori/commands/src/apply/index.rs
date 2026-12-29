@@ -335,6 +335,41 @@ impl<H: HashKind> fori_diff::PublishTrees<H> for SparseTrees<'_, H> {
     }
 }
 
+fn recovery<'a>(names: impl Iterator<Item = &'a [u8]>, am: bool) -> String {
+    use std::os::unix::ffi::OsStringExt;
+    // Quote twice: the pathspec reader decodes C escapes, the shell sees only literal arguments.
+    let paths = names
+        .map(|name| {
+            let mut path = Vec::new();
+            fori_diff::quote_path(&mut path, name, true);
+            std::ffi::OsString::from_vec(path)
+        })
+        .collect::<Vec<_>>();
+    let args = crate::am::encode_options(&paths);
+    let then = if am { " && git am --continue" } else { "" };
+    format!(
+        "printf '%s\\n'{} | git --literal-pathspecs add -A --pathspec-from-file=-{then}",
+        String::from_utf8_lossy(&args).trim_end()
+    )
+}
+
+fn advise(changes: &[Change], am: bool) {
+    let command = recovery(changes.iter().map(|change| change.name.as_slice()), am);
+    eprintln!(
+        "warning: worktree changed but index publication failed. Review the paths below and resolve any conflicts.\nhint: To finish from the repository root, run:\nhint: {command}"
+    );
+}
+
+#[test]
+fn recovery_quotes_literal_paths() {
+    let paths = [b"a b".as_slice(), b"-x'", b"a\nb", b":(glob)*"];
+    assert_eq!(
+        recovery(paths.into_iter(), true),
+        r#"printf '%s\n' 'a b' '-x'\''' '"a\nb"' ':(glob)*' | git --literal-pathspecs add -A --pathspec-from-file=- && git am --continue"#
+    );
+    assert!(!recovery(paths.into_iter(), false).contains("am --continue"));
+}
+
 pub(super) fn publish_sparse<H: HashKind>(
     ctx: &Context<'_>,
     base: Snapshot<H>,
@@ -343,7 +378,7 @@ pub(super) fn publish_sparse<H: HashKind>(
     changes: &[Change],
     rules: &crate::sparse_checkout::Rules,
 ) -> Result<()> {
-    let advise = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    let warn_expansion = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
     let mut trees = SparseTrees::new(store);
     let mut updates = Updates::for_image(&base);
     for change in changes {
@@ -351,12 +386,22 @@ pub(super) fn publish_sparse<H: HashKind>(
         let id = trees.leaf(ObjectKind::Blob, bytes)?;
         updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
     }
-    trees.publish(ctx, base, updates, rules, || {
-        if advise {
+    let mut replaced = false;
+    let result = trees.publish(ctx, base, updates, rules, || {
+        if warn_expansion {
             crate::sparse_checkout::expansion_advice(ctx);
         }
-        if opts.target == Target::Both { worktree(ctx.root()?, changes, &opts.prefix, true) } else { Ok(Vec::new()) }
-    })
+        if opts.target != Target::Both {
+            return Ok(Vec::new());
+        }
+        let stats = worktree(ctx.root()?, changes, &opts.prefix, true)?;
+        replaced = true;
+        Ok(stats)
+    });
+    if replaced && result.is_err() {
+        advise(changes, opts.am);
+    }
+    result
 }
 
 impl<H: HashKind> SparseTrees<'_, H> {
@@ -510,6 +555,7 @@ pub(super) fn publish<H: HashKind>(
         updates.push(&change.name, action);
     }
     let checked = locked.check(ctx, updates)?;
+    let mut replaced = false;
     let edit = || {
         let mut tx = store.transaction();
         for (expected, bytes) in blobs {
@@ -529,10 +575,15 @@ pub(super) fn publish<H: HashKind>(
         let written =
             if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
         check_entry()?;
+        replaced = opts.target == Target::Both;
         Ok(written)
     };
     if opts.target == Target::Both {
-        checked.publish_paths(ctx, edit)
+        let result = checked.publish_paths(ctx, edit);
+        if replaced && result.is_err() {
+            advise(changes, opts.am);
+        }
+        result
     } else {
         checked.publish_after(ctx, || edit().map(|_| ()))
     }

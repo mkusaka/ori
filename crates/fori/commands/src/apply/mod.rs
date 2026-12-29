@@ -15,9 +15,6 @@ pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
         return Ok(());
     }
     for patch in parse::parse(raw, &Options { strip: 1, ..Default::default() })? {
-        if patch.binary.is_some() {
-            return Err(Error::unsupported("binary range-diff"));
-        }
         let name = patch.name()?;
         out.extend_from_slice(b" ## ");
         if patch.rename
@@ -41,6 +38,13 @@ pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
             write!(out, " (mode change {a:06o} => {b:06o})").map_err(crate::output_error)?;
         }
         out.extend_from_slice(b" ##\n");
+        if patch.binary.is_some() {
+            out.extend_from_slice(b" Binary files ");
+            fori_diff::quote_path(out, patch.old.as_deref().unwrap_or(b"/dev/null"), true);
+            out.extend_from_slice(b" and ");
+            fori_diff::quote_path(out, patch.new.as_deref().unwrap_or(b"/dev/null"), true);
+            out.extend_from_slice(b" differ\n");
+        }
         for hunk in &patch.hunks {
             let mut lines = hunk.raw.split_inclusive(|&b| b == b'\n');
             let head = lines.next().unwrap_or_default();
@@ -113,6 +117,7 @@ struct Options {
     apply: bool,
     target: Target,
     three: bool,
+    am: bool,
     mail_subject: Option<Vec<u8>>,
     favor: Favor,
     style: Style,
@@ -265,8 +270,8 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
     if opts.reject && opts.three {
         return Err(Error::invalid("options '--reject' and '--3way' cannot be used together"));
     }
-    if opts.reject && opts.target != Target::Worktree {
-        return Err(Error::unsupported("reject with index"));
+    if opts.reject && opts.target == Target::Cached {
+        return Err(Error::unsupported("reject with cached-only apply"));
     }
     if opts.check && !opts.apply && config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;
@@ -443,6 +448,7 @@ struct Plan {
     changes: Vec<Change>,
     failed: bool,
     rejected_base: bool,
+    whitespace: Vec<u8>,
     notes: Vec<u8>,
     results: Vec<u8>,
     missing: Vec<(Vec<u8>, Vec<u8>, u32)>,
@@ -521,11 +527,23 @@ impl Plan {
         if add_add && opts.mail_subject.is_none() && p.after.is_some() && p.after != prior {
             return Err(Error::unsupported("three-way addition with different modes"));
         }
+        let verbose = (opts.reject || opts.verbose) && !opts.quiet;
+        let mut quoted = Vec::new();
+        if verbose {
+            fori_diff::quote_path(&mut quoted, name, opts.quote);
+        }
+        let path = String::from_utf8_lossy(if verbose { &quoted } else { name });
+        if verbose {
+            writeln!(self.notes, "Checking patch {path}...").map_err(crate::output_error)?;
+        }
         let mode = p.after.or(prior).unwrap_or(0o100644);
         if let Some(store) = store
             && (p.old.is_some() || add_add && opts.mail_subject.is_none())
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts, self)?
         {
+            if verbose && !opts.check && merged.sides.conflict.is_none() {
+                writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
+            }
             self.errors = self.errors.saturating_add(merged.errors);
             return self.record(p, before, merged.data, mode, Some(merged.sides));
         }
@@ -543,15 +561,6 @@ impl Plan {
         let mut image = Image::new(if p.binary.is_some() || add_add { &[] } else { &data });
         let mut rejects = Vec::new();
         let mut failed = Vec::new();
-        let verbose = (opts.reject || opts.verbose) && !opts.quiet;
-        let mut quoted = Vec::new();
-        if verbose {
-            fori_diff::quote_path(&mut quoted, name, opts.quote);
-        }
-        let path = String::from_utf8_lossy(if verbose { &quoted } else { name });
-        if verbose {
-            writeln!(self.notes, "Checking patch {path}...").map_err(crate::output_error)?;
-        }
         for (i, hunk) in p.hunks.iter().enumerate() {
             if image.apply(hunk, &opts.rules)? {
                 if verbose && image.position != hunk.new.saturating_sub(1) {
@@ -628,13 +637,13 @@ impl Plan {
                 let offset = line.as_ptr().addr().saturating_sub(p.input.as_ptr().addr());
                 let prefix = p.input.get(..offset).unwrap_or_default();
                 let number = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
-                self.notes.extend_from_slice(p.source);
-                writeln!(self.notes, ":{number}: {message}.").map_err(crate::output_error)?;
-                self.notes.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
-                self.notes.push(b'\n');
+                self.whitespace.extend_from_slice(p.source);
+                writeln!(self.whitespace, ":{number}: {message}.").map_err(crate::output_error)?;
+                self.whitespace.extend_from_slice(line.strip_suffix(b"\n").unwrap_or(line));
+                self.whitespace.push(b'\n');
             }
             if image.blank_eof {
-                writeln!(self.notes, "{path}: new blank line at EOF.").map_err(crate::output_error)?;
+                writeln!(self.whitespace, "{path}: new blank line at EOF.").map_err(crate::output_error)?;
             }
         }
         self.errors = self.errors.saturating_add(image.errors);
@@ -686,7 +695,15 @@ impl Plan {
                 files::write(root, name, None, Some((data, *mode)))?;
             }
         }
-        io::stderr().write_all(&self.notes).map_err(crate::output_error)?;
+        io::stderr().write_all(&self.whitespace).map_err(crate::output_error)?;
+        let fatal = self.errors != 0 && opts.rules.whitespace == Whitespace::Error;
+        if !fatal {
+            io::stderr().write_all(&self.notes).map_err(crate::output_error)?;
+            if write {
+                publish(&self.changes)?;
+                io::stderr().write_all(&self.results).map_err(crate::output_error)?;
+            }
+        }
         if self.errors != 0 && opts.rules.whitespace != Whitespace::Ignore && !opts.quiet {
             let count = self.errors;
             if count > 5 {
@@ -702,12 +719,10 @@ impl Plan {
                 eprintln!("{level}: {count} line{plural} {verb} whitespace errors.");
             }
         }
-        if self.errors != 0 && opts.rules.whitespace == Whitespace::Error {
+        if fatal {
             return Ok(ExitStatus::Fatal);
         }
         if write {
-            publish(&self.changes)?;
-            io::stderr().write_all(&self.results).map_err(crate::output_error)?;
             let mut conflicts: Vec<_> = self
                 .changes
                 .iter()
@@ -773,7 +788,15 @@ fn preflight<H: HashKind>(
             crate::working::preflight_racy(index, cleaner)?;
         }
     }
+    let mut cursor = index.index.cursor();
     for patch in patches {
+        if opts.reject
+            && opts.target == Target::Both
+            && let Some(name) = &patch.new
+            && cursor.get(&[name.as_slice(), b".rej"].concat(), 0)?.is_some()
+        {
+            return Err(Error::invalid("tracked reject destination"));
+        }
         let mut style = opts.rules.style;
         for name in patch.paths() {
             let attrs = match &mut cleaner {
@@ -824,7 +847,11 @@ fn sparse_plan<H: HashKind>(
     }
     let sparse = index.sparse_rules(ctx, expand)?;
     if sparse.is_some()
-        && (options.three || options.intent || options.mail_subject.is_some() || patches.iter().any(|p| p.old != p.new))
+        && (options.three
+            || options.reject
+            || options.intent
+            || options.mail_subject.is_some()
+            || patches.iter().any(|p| p.old != p.new))
     {
         return Err(Error::unsupported("structural patch in a sparse directory"));
     }
@@ -958,7 +985,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     } else {
         None
     };
-    // A rejected mail leaves partial edits and .rej files unstaged.
+    // Rejected patches leave partial edits and .rej files unstaged.
     if options.reject && plan.failed && target == Target::Both {
         return plan.finish(root, &options, |changes| index::worktree(root, changes, &options.prefix, false).map(drop));
     }

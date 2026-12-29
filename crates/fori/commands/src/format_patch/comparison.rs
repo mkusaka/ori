@@ -215,7 +215,7 @@ pub(super) fn prepare<H: HashKind>(
             let before = crate::ranges::commit(ctx, &store, prior)?;
             let tree = revision::tree(&store, tip, &mut Vec::new())?;
             let mut patch = Vec::new();
-            LogDiff::parse(ctx, &["-p".into(), "--no-color".into()])?.render(
+            LogDiff::mail(ctx, &["-p".into(), "--no-color".into()], !opts.no_binary)?.render(
                 &store,
                 minimum,
                 Some(before),

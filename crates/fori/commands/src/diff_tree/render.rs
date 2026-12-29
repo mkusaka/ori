@@ -18,6 +18,7 @@ pub(super) struct Render {
     pub external_failed: bool,
     pub check_failed: bool,
     pub picked: bool,
+    pub omitted: std::collections::HashSet<usize>,
     pub rewrites: Vec<u8>,
     pub moves: super::colour::moved::Buffer,
     pub raw: Vec<u8>,
@@ -221,6 +222,9 @@ impl Render {
             if search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)? {
                 self.picked = true;
             } else if !opts.pickaxe_all {
+                if opts.merge_summary.is_some() {
+                    self.omitted.insert(p.path.start);
+                }
                 return Ok(false);
             }
         }

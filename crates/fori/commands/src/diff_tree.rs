@@ -669,6 +669,9 @@ impl<H: HashKind> Output<'_, H> {
                     self.render.directories.render(settings, &mut self.render.raw)?;
                 }
                 if let Some(quote) = opts.merge_summary {
+                    if !self.render.omitted.is_empty() {
+                        self.queue.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
+                    }
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
                     self.render.raw.append(&mut self.render.rewrites);
                 }

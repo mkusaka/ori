@@ -805,9 +805,6 @@ impl Options {
         if options.pickaxe_all && options.check {
             return Err(Error::unsupported("pickaxe-all with check"));
         }
-        if options.pickaxe.is_some() && options.merge_summary.is_some() {
-            return Err(Error::unsupported("pickaxe summary"));
-        }
         let no_output = suppressed
             && !options.patch
             && !options.summary()

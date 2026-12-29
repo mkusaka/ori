@@ -1,6 +1,6 @@
 """Object plumbing and interchange of patches, mail and archives."""
 
-from . import step, _patch_payload as patch_payload
+from . import step, _patch_payload as patch_payload, _patch_pairs
 
 
 def hashing(r):
@@ -1035,6 +1035,76 @@ def everyday(r):
     yield step('-c', 'core.quotePath=false', 'commit', '-m', 'rename')
 
 
+def indexed_rejects(r):
+    r.write('f', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'new\n')
+    r.write('extra', b'added\n')
+    r.setup('add', '.')
+    patch = r.setup('diff', '--cached')
+    r.setup('reset', '--hard')
+    yield step('apply', '--index', '--reject', data=patch)
+    r.setup('reset', '--hard')
+    r.write('f', b'other\n')
+    r.setup('add', 'f')
+    yield step('apply', '--index', '--reject', data=patch)
+    yield step('ls-files', '-s')
+
+
+def verbose_apply(r):
+    r.write('f', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'new\n')
+    patch = r.setup('diff')
+    r.setup('reset', '--hard')
+    dirty = patch.replace(b'+new\n', b'+new  \n')
+    yield step('apply', '-v', '--index', '--whitespace=error', data=dirty)
+    yield step('apply', '-v', '--whitespace=fix', data=dirty)
+    r.setup('reset', '--hard')
+    yield step('apply', '-v', '-3', data=patch)
+
+
+def mail_transport(r):
+    r.write('f', b'first\nold\nlast\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'first\nnew\nlast\n')
+    r.setup('commit', '-qam', 'change')
+    mail = r.setup('format-patch', '--stdout', '--no-signature', '-1')
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('am', '--keep-cr', data=mail.replace(b'\n', b'\r\n'))
+    yield step('am', '--abort')
+    head, body = mail.split(b'\n\n', 1)
+    yield step('am', '--keep', data=head + b'\nContent-Type: text/plain; format=flowed\n\nparagraph \ncontinued\n\n' + body)
+    yield step('am', '--abort')
+    r.write('f', b'first\nlocal\nlast\n')
+    r.setup('commit', '-qam', 'local')
+    yield step('am', '-q', '-3', data=mail)
+    yield step('am', '--abort')
+
+
+def series_comparison(r):
+    r.write('bin', b'\0old')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('bin', b'\0next')
+    r.write('context', b'\nold\n\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'one')
+    r.write('context', b'\nnew\n\n')
+    r.write('bin', b'\0last')
+    r.write('new', b'new word\n')
+    r.write('extra', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'two')
+    yield step('format-patch', '--stdout', '--interdiff=HEAD^', 'HEAD~2..HEAD')
+    yield step('format-patch', '--stdout', '--range-diff=HEAD~2..HEAD^', 'HEAD~2..HEAD')
+    yield step('diff', '--summary', '-Sword', 'HEAD^', 'HEAD')
+    yield step('diff', '--color=always', '--word-diff=porcelain', '--word-diff-regex=[a-z]+', 'HEAD^', 'HEAD')
+
+
 def stat_headers(r):
     path = 'long' * 23 + '/tail'
     r.write(path, b'base\n')
@@ -1246,6 +1316,11 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.everyday': everyday,
          'patches.filesystem': filesystem,
          'patches.builtin-attributes': builtin_attributes,
+         'patches.algorithms': _patch_pairs.algorithms,
+         'patches.indexed-rejects': indexed_rejects,
+         'patches.verbose-apply': verbose_apply,
+         'patches.mail-transport': mail_transport,
+         'patches.series-comparison': series_comparison,
          'patches.stat-headers': stat_headers,
          'patches.sequence-summary': sequence_summary,
          'patches.rewrite-scores': rewrite_scores,

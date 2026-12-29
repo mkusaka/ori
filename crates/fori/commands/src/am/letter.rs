@@ -74,7 +74,7 @@ impl Letter {
     pub(super) fn parse(raw: &[u8], opts: &super::Options<'_>, config: &fori_repo::Config) -> Result<Self> {
         let info = mail::Mail::parse(raw, &opts.mail)?;
         if info.flowed {
-            eprintln!("warning: Patch sent with format=flowed");
+            eprintln!("warning: Patch sent with format=flowed; space at the end of lines might be lost.");
         }
         let field = |prefix: &[u8]| {
             info.metadata

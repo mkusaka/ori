@@ -293,7 +293,10 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
     while !input.is_empty() {
         let header_start = input;
         let (first, rest) = line(input);
-        let header = first.strip_prefix(b"diff --git ");
+        // CRLF transport affects the headers, but a hunk's CR is file data under --keep-cr.
+        let crlf = first.ends_with(b"\r");
+        let metadata = |line: &'a [u8]| if crlf { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
+        let header = metadata(first).strip_prefix(b"diff --git ");
         if header.is_none() && !(first.starts_with(b"--- ") && rest.starts_with(b"+++ ")) {
             if first.starts_with(b"@@ -") {
                 return Err(Error::invalid(format!(
@@ -310,7 +313,7 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             input = rest;
             while !input.is_empty() {
                 let (s, tail) = line(input);
-                let recognized = extended(&mut p, s, opts).map_err(|e| {
+                let recognized = extended(&mut p, metadata(s), opts).map_err(|e| {
                     if let fori_core::Reason::Invalid(msg) = e.reason()
                         && let Some(mode) = msg.strip_prefix("invalid mode: ")
                     {
@@ -368,6 +371,7 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             let (b, rest) = line(rest.strip_prefix(b"+++ ").ok_or_else(|| {
                 Error::invalid(format!("git diff header lacks filename information at {}", at(rest)))
             })?);
+            let (a, b) = (metadata(a), metadata(b));
             let ((a, old_stamp), (b, new_stamp)) = if header.is_none() {
                 (traditional(a), traditional(b))
             } else {
