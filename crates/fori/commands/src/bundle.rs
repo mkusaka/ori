@@ -119,9 +119,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]) -> Result<ExitStatus> {
     let mut quiet = false;
     let mut version = None;
+    let mut progress = None;
     while let Some((arg, rest)) = args.split_first() {
         match arg.as_bytes() {
             b"-q" | b"--quiet" => quiet = true,
+            b"--progress" if op == "create" => progress = Some(true),
+            b"--no-progress" if op == "create" => progress = Some(false),
+            b"--no-quiet" if op == "create" => {
+                quiet = false;
+                progress = Some(true);
+            }
             b"--version=2" if op == "create" => version = Some(2),
             b"--version=3" if op == "create" => version = Some(3),
             b"--" => {
@@ -135,7 +142,9 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
     }
     let Some((path, names)) = args.split_first() else { return Ok(ExitStatus::Usage) };
     if op == "create" {
-        return create::run::<H>(ctx, path, names, version);
+        use std::io::IsTerminal;
+        let progress = !quiet && progress.unwrap_or_else(|| std::io::stderr().is_terminal());
+        return create::run::<H>(ctx, path, names, version, progress);
     }
     if op != "unbundle" && (op != "verify" || !names.is_empty()) {
         return Ok(ExitStatus::Usage);

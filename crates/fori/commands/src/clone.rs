@@ -310,7 +310,7 @@ fn prepare<'a>(
     let custom_storage = Repository::object_payload(storage.unwrap_or(b"files"))?.is_some();
     let mut fallback = false;
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
-    RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
+    crate::remote::validate(name)?;
     // An existing repository named `foo:bar` is local, not scp syntax.
     let candidate = cwd.join(path(raw));
     let mut url = if raw.contains(&b':')

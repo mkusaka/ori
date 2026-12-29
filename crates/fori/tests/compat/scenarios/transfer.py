@@ -124,6 +124,17 @@ def rename_progress(r):
         r.setup('rev-parse', '--verify', 'refs/remotes/parent/child')
 
 
+def set_branches(r):
+    r.setup('remote', 'add', 'peer', '.')
+    yield step('remote', 'set-branches', 'peer', 'main', 'topic/*')
+    yield step('remote', 'set-branches', 'peer', '--add', 'next')
+    yield step('config', '--get-all', 'remote.peer.fetch')
+    r.setup('config', 'remote.peer.mirror', 'true')
+    yield step('remote', 'set-branches', 'peer', 'heads/main')
+    yield step('config', '--get-all', 'remote.peer.fetch')
+    yield step('remote', 'set-branches', 'missing', 'main')
+
+
 def remote_track(r):
     seed(r)
     r.setup('branch', 'side')
@@ -682,6 +693,26 @@ def legacy_remote(r):
     r.setup('-C', '../source', 'fsck', '--full', '--strict')
 
 
+def fetch_refmap(r):
+    seed(r)
+    r.setup('remote', 'add', 'source', '.')
+    yield step('fetch', '--refmap=', 'source', 'main')
+    yield step('fetch', '--refmap=refs/heads/*:refs/remotes/other/*', 'source', 'main')
+    assert r.setup('rev-parse', 'refs/remotes/other/main') == r.setup('rev-parse', 'HEAD')
+    assert not r.setup('for-each-ref', 'refs/remotes/source/')
+    yield step('fetch', '--refmap=', 'source')
+
+
+def fetch_detached(r):
+    seed(r)
+    for option in ('--no-ipv4', '--no-ipv6'):
+        yield step('fetch', option)
+    r.setup('checkout', '-q', '--detach')
+    yield step('fetch', '--set-upstream', '.', 'main')
+    yield step('-c', 'remotes.empty', 'fetch', 'empty')
+    yield step('clone', '-o', 'bad...name', '.', '../invalid')
+
+
 def fetch_set_upstream(r):
     seed(r)
     r.setup('tag', '-am', 'old tag', 'annotated')
@@ -1068,6 +1099,28 @@ def init_templates(r):
     yield step('-C', '../work', 'init', '-q', '--template=')
     yield step('-C', '../work', 'init', '-q', '--template=', '--separate-git-dir=../moved/.git')
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
+
+
+def bundle_revisions(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step('bundle', 'create', '--progress', '-', 'main^!')
+    yield step('bundle', 'create', '-', '--ignore-missing', '--stdin', 'main', data=b'^absent\n^base\n')
+    yield step('bundle', 'create', '-', '--objects', '--all')
+
+
+def observe_revisions(r, args, data):
+    from tempfile import NamedTemporaryFile
+    from ._patch_payload import bundle_records
+    with NamedTemporaryFile() as source:
+        source.write(data)
+        source.flush()
+        r.setup('bundle', 'verify', source.name)
+    return bundle_records(data, r.algo)
+
+
+bundle_revisions.observe = observe_revisions
 
 
 def linked_bundle(r):
@@ -1576,6 +1629,20 @@ def pull_pending_after_fetch(r):
     assert not (r.root/'.git/ORIG_HEAD').exists()
 
 
+def pull_rebase_verify(r):
+    seed(r)
+    r.setup('checkout', '-qb', 'side')
+    r.write('side', b'side\n')
+    r.setup('add', 'side')
+    r.setup('commit', '-qm', 'side')
+    r.setup('checkout', '-q', 'main')
+    r.write('main', b'main\n')
+    r.setup('add', 'main')
+    r.setup('commit', '-qm', 'main')
+    yield step('pull', '--rebase', '--verify-signatures', '.', 'side')
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'side')
+
+
 def pull_verify_initial(r):
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
     r.write('../src/tracked', b'unsigned\n')
@@ -2003,6 +2070,31 @@ def push_selection(r):
     yield step('push', '--porcelain', '../sink', ':')
 
 
+def push_upstream(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', 'origin', '../peer')
+    yield step('push', '-u', 'origin', 'HEAD:other')
+    yield step('push', '--dry-run', '--set-upstream', 'origin', 'main:next')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
+    r.setup('-C', '../peer', 'config', 'receive.denyDeletes', 'true')
+    yield step('push', '-u', 'origin', ':other')
+    assert r.setup('config', 'branch.main.merge') == b'refs/heads/other\n'
+
+
+def auto_upstream(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', 'origin', '../peer')
+    r.setup('config', 'push.autoSetupRemote', 'true')
+    yield step('push', '--dry-run')
+    assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    for mode in ('simple', 'upstream', 'current'):
+        r.setup('checkout', '-qb', mode)
+        yield step('-c', 'push.default='+mode, 'push')
+        assert r.setup('rev-parse', '@{u}') == r.setup('rev-parse', 'HEAD')
+
+
 def push_defaults(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../new-peer')
@@ -2286,6 +2378,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'fetch.set-upstream': fetch_set_upstream,
+         'fetch.refmap': fetch_refmap,
+         'remote.set-branches': set_branches,
+         'fetch.detached-upstream': fetch_detached,
+         'bundle.revisions': bundle_revisions,
+         'push.auto-upstream': auto_upstream,
+         'push.upstream': push_upstream,
+         'pull.rebase-verify': pull_rebase_verify,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'clone.missing-tip': missing_clone_tip,

@@ -28,6 +28,7 @@ use children::{Recursion, parse as push_recursion};
 
 #[derive(Clone, Default)]
 struct Options<'a> {
+    set_upstream: bool,
     recursion: Recursion,
     preview: bool,
     depth: usize,
@@ -83,6 +84,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         match arg {
             b"--" => options = false,
             b"--all" | b"--branches" => opts.all = true,
+            b"-u" | b"--set-upstream" if !plumbing => opts.set_upstream = true,
+            b"--no-set-upstream" if !plumbing => opts.set_upstream = false,
             b"--mirror" if !plumbing => opts.mirror = true,
             b"--receive-pack" | b"--exec" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -473,6 +476,7 @@ fn push_url<H: HashKind>(
     let explicit = !specs.is_empty() && !opts.plumbing;
     let specs = if specs.is_empty() && !opts.tags && !opts.mirror { configured.clone() } else { specs };
     let mut plan = Plan::default();
+    let mut setup = opts.set_upstream;
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let alias_specs = if fetch.is_empty() && !opts.dry && !opts.plumbing {
         remote.alias_fetch(config)?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
@@ -509,12 +513,26 @@ fn push_url<H: HashKind>(
     } else if specs.is_empty() && !opts.tags {
         let default = config.get("push.default").unwrap_or(b"simple");
         let upstream;
+        if matches!(default, b"current" | b"simple" | b"upstream" | b"tracking")
+            && branch.is_some()
+            && config.boolean("push.autosetupremote", false)?
+            && !remote.has_merge
+        {
+            setup = true;
+        }
         let spec = match default {
+            b"upstream" | b"tracking" if setup && branch.is_some() && !remote.has_merge => {
+                if config::fetch_remote(config, Some(layout), None)?.name != remote.name {
+                    return Err(Error::invalid("not pushing to the upstream remote"));
+                }
+                head
+            }
             b"matching" => b":".as_slice(),
             b"current" if branch.is_some() => head,
             b"simple"
                 if branch.is_some()
-                    && (remote.merge.as_slice() == [head]
+                    && (setup && !remote.has_merge
+                        || remote.merge.as_slice() == [head]
                         || config::remote_for_head(config, Some((layout, head)), None)
                             .is_ok_and(|r| r.is_some_and(|r| r.name != remote.name))) =>
             {
@@ -557,6 +575,9 @@ fn push_url<H: HashKind>(
         if order.insert(name, usize::MAX).is_some() {
             eprintln!("error: dst ref {} receives from more than one src", String::from_utf8_lossy(name));
         }
+    }
+    if setup && !config::names(config).contains(remote.name) {
+        return Err(Error::unsupported("setting upstream without a named remote"));
     }
     if order.len() != plan.rows.len() || !plan.errors.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
@@ -851,6 +872,41 @@ fn push_url<H: HashKind>(
         rows = rewritten(rows, &reports.rewrites)?;
     } else {
         session.finish().map_err(transfer::transport_error)?;
+    }
+    if setup {
+        for row in &rows {
+            if row.refusal.is_some() || matches!(row.decision, Decision::Reject(_)) || row.change.new.is_null() {
+                continue;
+            }
+            let local = if row.source == b"HEAD" { head } else { row.source };
+            let Some(branch) = local.strip_prefix(b"refs/heads/") else { continue };
+            let Some(target) = row.change.name.strip_prefix(b"refs/heads/") else { continue };
+            if opts.dry {
+                if !opts.quiet {
+                    out.extend_from_slice(
+                        &[
+                            b"Would set upstream of '".as_slice(),
+                            branch,
+                            b"' to '",
+                            target,
+                            b"' of '",
+                            remote.name,
+                            b"'\n",
+                        ]
+                        .concat(),
+                    );
+                }
+            } else {
+                crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
+                crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.change.name))?;
+                if !opts.quiet {
+                    out.extend_from_slice(
+                        &[b"branch '".as_slice(), branch, b"' set up to track '", remote.name, b"/", target, b"'.\n"]
+                            .concat(),
+                    );
+                }
+            }
+        }
     }
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has

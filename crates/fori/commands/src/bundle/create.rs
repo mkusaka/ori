@@ -5,8 +5,8 @@ use fori_odb::PackOptions;
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
-    io::Write,
-    os::unix::ffi::OsStrExt,
+    io::{BufRead, Write},
+    os::unix::ffi::{OsStrExt, OsStringExt},
 };
 
 struct Selection<H: HashKind> {
@@ -52,8 +52,31 @@ impl<H: HashKind> Selection<H> {
     }
     fn parse(ctx: &Context<'_>, args: &[OsString]) -> Result<Self> {
         let mut result = Self { refs: Vec::new(), tips: Vec::new(), exclude: Vec::new() };
-        for arg in args {
+        let mut stdin = false;
+        let mut ignore_missing = false;
+        let mut pending = args.iter().cloned().rev().collect::<Vec<_>>();
+        while let Some(arg) = pending.pop() {
             match arg.as_bytes() {
+                b"--objects" => (),
+                b"--ignore-missing" => ignore_missing = true,
+                b"--stdin" => {
+                    if stdin {
+                        return Err(Error::invalid("--stdin given twice"));
+                    }
+                    stdin = true;
+                    let start = pending.len();
+                    for line in std::io::stdin().lock().split(b'\n') {
+                        let line = line.map_err(|e| Error::io("read", "stdin", e))?;
+                        if line.is_empty() {
+                            break;
+                        }
+                        if line.starts_with(b"-") || line.contains(&0) {
+                            return Err(Error::invalid("invalid bundle revision on stdin"));
+                        }
+                        pending.push(OsString::from_vec(line));
+                    }
+                    pending[start..].reverse();
+                }
                 flag @ (b"--all" | b"--branches" | b"--tags") => {
                     let prefix = match flag {
                         b"--branches" => b"refs/heads/".as_slice(),
@@ -73,7 +96,24 @@ impl<H: HashKind> Selection<H> {
                     }
                 }
                 [b'-', ..] => return Err(Error::unsupported("bundle revision option")),
-                [b'^', name @ ..] => result.exclude.push(revision::resolve::<H>(ctx, name)?.id),
+                [b'^', name @ ..] => match revision::resolve::<H>(ctx, name) {
+                    Ok(rev) => result.exclude.push(rev.id),
+                    Err(e)
+                        if ignore_missing
+                            && matches!(e.reason(), fori_core::Reason::Invalid(s) if s == "Needed a single revision") =>
+                        {}
+                    Err(e) => return Err(e),
+                },
+                spec if let Some(name) = spec.strip_suffix(b"^!") => {
+                    result.add(ctx, name)?;
+                    let store = ctx.objects::<H>()?;
+                    let tip = ranges::commit(ctx, &store, name)?;
+                    let mut history = ranges::history(ctx, &store)?;
+                    let pos = history.position(tip)?;
+                    for parent in history.get(pos)?.parents.to_vec() {
+                        result.exclude.push(history.id(parent)?);
+                    }
+                }
                 name if let Some(at) = name.windows(2).position(|p| p == b"..") => {
                     let (from, tail) = name.split_at(at);
                     let to = tail.strip_prefix(b"..").ok_or_else(|| Error::invalid("bad bundle range"))?;
@@ -94,6 +134,7 @@ pub(super) fn run<H: HashKind>(
     path: &OsStr,
     args: &[OsString],
     version: Option<u8>,
+    progress: bool,
 ) -> Result<ExitStatus> {
     let format = ctx.repo.layout.format;
     let version = version.unwrap_or(if format == Format::Sha1 { 2 } else { 3 });
@@ -141,7 +182,9 @@ pub(super) fn run<H: HashKind>(
                 }
             }
         }
-        for id in cut {
+        // Revision walking prepends boundary commits before topological ordering.
+        crate::log::boundaries::sort(&store, &mut cut, &HashSet::new(), false)?;
+        for id in cut.into_iter().rev() {
             reader.read(&id, &mut buf)?;
             let commit = Commit::<H>::parse(&buf)?;
             let line = commit.message().trim_ascii_start().split(|&b| b == b'\n').next().unwrap_or_default();
@@ -172,6 +215,9 @@ pub(super) fn run<H: HashKind>(
         lock.write_all(&header).map_err(output_error)?;
         store.write_pack(&ids, &bases, &opts, &mut lock)?;
         lock.commit()?;
+    }
+    if progress {
+        pack_objects::progress("Writing", ids.len());
     }
     Ok(ExitStatus::Success)
 }

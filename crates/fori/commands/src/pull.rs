@@ -424,6 +424,15 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
     }
     if opts.rebase == Some(true) && !forward {
+        if opts
+            .merge
+            .iter()
+            .rev()
+            .find(|arg| *arg == "--verify-signatures" || *arg == "--no-verify-signatures")
+            .is_some_and(|arg| arg == "--verify-signatures")
+        {
+            eprintln!("warning: ignoring --verify-signatures for rebase");
+        }
         // A fork already contained in the fetched history is redundant.
         // Otherwise do not replay commits discarded by an upstream rewind.
         let upstream = match fork {

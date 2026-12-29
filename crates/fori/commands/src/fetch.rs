@@ -56,6 +56,7 @@ struct Options {
     prune_tags: Option<bool>,
     prefetch: bool,
     set_upstream: bool,
+    refmap: bool,
     porcelain: bool,
     quiet: bool,
     verbose: bool,
@@ -136,6 +137,7 @@ fn execute(
     let mut tips = Vec::new();
     let mut all = None;
     let mut many = false;
+    let mut refmap = Vec::new();
     let mut write_graph = None;
     let mut auto_gc = true;
     let mut stdin = false;
@@ -176,6 +178,12 @@ fn execute(
         match opt {
             b"--" => options = false,
             b"--refetch" => opts.refetch = true,
+            b"--no-ipv4" | b"--no-ipv6" => {
+                eprintln!("error: unknown option `{}'", String::from_utf8_lossy(&opt[2..]));
+                return Ok(ExitStatus::Code(129));
+            }
+            b"--refmap" => refmap.push(argv.next().ok_or_else(|| Error::invalid("missing refmap"))?),
+            _ if let Some(value) = opt.strip_prefix(b"--refmap=") => refmap.push(value),
             b"-o" | b"--server-option" => {
                 let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
                 opts.server.push(value.to_vec());
@@ -329,7 +337,9 @@ fn execute(
         let mut members = Vec::new();
         for (_, key, value) in config.entries() {
             if key.strip_prefix(b"remotes.") == Some(name) {
-                let list = value.ok_or_else(|| Error::invalid("remote group requires a value"))?;
+                let list = value.ok_or_else(|| {
+                    Error::invalid(format!("missing value for 'remotes.{}'", String::from_utf8_lossy(name)))
+                })?;
                 members.extend(list.split(|b| matches!(b, b' ' | b'\t' | b'\n')).filter(|v| !v.is_empty()));
             }
         }
@@ -351,6 +361,10 @@ fn execute(
     }
     if (all || many) && opts.upload.is_some() {
         return Err(Error::unsupported("custom upload-pack with multiple remotes"));
+    }
+    opts.refmap = !refmap.is_empty();
+    if opts.refmap && (all || many) {
+        return Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"));
     }
     if all || many && !positional.is_empty() {
         if all && !positional.is_empty() || stdin {
@@ -488,7 +502,11 @@ fn execute(
             specs.push(Spec::fetch(line.strip_suffix(b"\r").unwrap_or(line))?);
         }
     }
-    let mut configured = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    let mut configured = if refmap.is_empty() {
+        remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    } else {
+        refmap.into_iter().filter(|s| !s.is_empty()).map(Spec::fetch).collect::<Result<Vec<_>>>()?
+    };
     if specs.is_empty() && opts.prune_tags == Some(true) {
         let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
         if configured.is_empty() {
@@ -767,7 +785,12 @@ fn fetch<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    let plan = match Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store)) {
+    let selection = if opts.refmap && specs.is_empty() {
+        Err(Error::invalid("--refmap option is only meaningful with command-line refspec(s)"))
+    } else {
+        Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))
+    };
+    let plan = match selection {
         Ok(plan) => plan,
         Err(err) => {
             // Git opens FETCH_HEAD before constructing its ref map. Defer
@@ -1067,10 +1090,18 @@ fn fetch<H: HashKind>(
         if let Some(row) = merge.next()
             && merge.next().is_none()
             && (row.source == b"HEAD" || row.source.starts_with(b"refs/heads/"))
-            && let Some(branch) = refs.resolve(RefName::new(b"HEAD")?)?.name.strip_prefix(b"refs/heads/")
         {
-            crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
-            crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.source))?;
+            let head = refs.resolve(RefName::new(b"HEAD")?)?;
+            if let Some(branch) = head.name.strip_prefix(b"refs/heads/") {
+                crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
+                crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.source))?;
+            } else {
+                eprintln!(
+                    "warning: could not set upstream of HEAD to '{}' from '{}' when it does not point to any branch.",
+                    String::from_utf8_lossy(pretty_ref(row.source)),
+                    String::from_utf8_lossy(remote.name)
+                );
+            }
         }
     }
     report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);

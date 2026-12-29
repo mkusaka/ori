@@ -30,6 +30,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Some(b"add") => add(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-url") => set_url(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-head") => head::run(ctx, args),
+        Some(b"set-branches") => set_branches(ctx, args),
         Some(b"update") => update(ctx, verbose, args),
         Some(b"rename") => {
             use std::io::IsTerminal;
@@ -138,6 +139,7 @@ fn usage(command: Option<&[u8]>) -> ExitStatus {
     --[no-]push           query push URLs rather than fetch URLs
     --[no-]all            return all URLs"
         }
+        Some(b"set-branches") => "set-branches [--add] <name> <branch>...",
         Some(b"set-url") => {
             "set-url [--push] <name> <newurl> [<oldurl>]
    or: git remote set-url --add <name> <newurl>
@@ -163,7 +165,7 @@ fn missing(name: &[u8]) -> ExitStatus {
     ExitStatus::NoMatch
 }
 
-fn validate(name: &[u8]) -> Result<()> {
+pub(crate) fn validate(name: &[u8]) -> Result<()> {
     fori_refs::RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())
         .map(|_| ())
         .map_err(|_| Error::invalid(format!("'{}' is not a valid remote name", String::from_utf8_lossy(name))))
@@ -176,6 +178,71 @@ fn configured(ctx: &Context<'_>, name: &[u8]) -> bool {
         matches!(source.scope, fori_repo::Scope::Local | fori_repo::Scope::Worktree)
             && key.strip_prefix(b"remote.").and_then(|k| k.rsplitn(2, |&b| b == b'.').nth(1)) == Some(name)
     })
+}
+
+fn set_branches<'a>(ctx: &Context<'_>, args: impl Iterator<Item = &'a [u8]>) -> Result<ExitStatus> {
+    let mut append = false;
+    let mut options = true;
+    let mut words = Vec::new();
+    for arg in args {
+        match arg {
+            b"--" if options => options = false,
+            b"--add" | b"--no-add" if options => append = arg == b"--add",
+            [b'-', ..] if options => return Ok(ExitStatus::Usage),
+            _ => words.push(arg),
+        }
+    }
+    let Some((&name, branches)) = words.split_first() else { return Ok(ExitStatus::Usage) };
+    if !configured(ctx, name) {
+        return Ok(missing(name));
+    }
+    let key = [b"remote.", name, b".mirror"].concat();
+    let mirror = ctx
+        .repo
+        .config
+        .entries()
+        .rev()
+        .find(|(_, k, _)| *k == key)
+        .map(|(_, _, value)| fori_repo::config_boolean(value))
+        .transpose()?
+        .unwrap_or(false);
+    let mappings = branch_specs(name, branches, mirror)?;
+    if !append {
+        config::set_local(ctx, &[b"remote.", name, b".fetch"].concat(), None)?;
+    }
+    append_specs(ctx, name, &mappings)?;
+    Ok(ExitStatus::Success)
+}
+
+fn branch_specs(name: &[u8], branches: &[&[u8]], mirror: bool) -> Result<Vec<Vec<u8>>> {
+    let mut mappings = Vec::new();
+    for &branch in branches {
+        let spec = if mirror {
+            [b"+refs/", branch, b":refs/", branch].concat()
+        } else {
+            [b"+refs/heads/", branch, b":refs/remotes/", name, b"/", branch].concat()
+        };
+        crate::transfer::refspec::Spec::fetch(&spec)?;
+        mappings.push(spec);
+    }
+    Ok(mappings)
+}
+
+fn append_specs(ctx: &Context<'_>, name: &[u8], mappings: &[Vec<u8>]) -> Result<()> {
+    let key = [b"remote.", name, b".fetch"].concat();
+    for spec in mappings {
+        config::edit_local(
+            ctx,
+            config::Request::Pair {
+                key: &key,
+                value: Some(spec),
+                matcher: config::Matcher::Any,
+                all: false,
+                append: true,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
@@ -247,16 +314,7 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     if tracking.is_empty() && (!mirror_push || mirror_fetch) {
         tracking.push(b"*");
     }
-    let mut mappings = Vec::new();
-    for branch in tracking {
-        let spec = if mirror_fetch {
-            [b"+refs/", branch, b":refs/", branch].concat()
-        } else {
-            [b"+refs/heads/", branch, b":", &prefix, branch].concat()
-        };
-        crate::transfer::refspec::Spec::fetch(&spec)?;
-        mappings.push(spec);
-    }
+    let mappings = branch_specs(name, &tracking, mirror_fetch)?;
     if fetch {
         crate::fetch::preflight_recursion(ctx, None)?;
         let url = crate::transfer::config::fetch_url(&ctx.repo.config, None, Some(url))?;
@@ -265,19 +323,7 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     }
     let set = |field: &[u8], value: &[u8]| config::set_local(ctx, &[b"remote.", name, field].concat(), Some(value));
     set(b".url", url)?;
-    let key = [b"remote.", name, b".fetch"].concat();
-    for spec in &mappings {
-        config::edit_local(
-            ctx,
-            config::Request::Pair {
-                key: &key,
-                value: Some(spec),
-                matcher: config::Matcher::Any,
-                all: false,
-                append: true,
-            },
-        )?;
-    }
+    append_specs(ctx, name, &mappings)?;
     if mirror_push {
         set(b".mirror", b"true")?;
     }

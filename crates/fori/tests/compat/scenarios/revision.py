@@ -2,6 +2,22 @@
 from . import seed, step
 
 
+def parse_prefix(r):
+    seed(r)
+    r.write('dir/file', b'inner\n')
+    r.setup('add', 'dir/file')
+    r.setup('commit', '-qm', 'nested')
+    yield step('rev-parse', '--prefix', 'dir/', 'HEAD:./file', 'HEAD:../a', 'file')
+    yield step('rev-parse', '--prefix', 'dir/', '--', '../a', 'file')
+
+
+def verify_options(r):
+    seed(r)
+    r.setup('update-ref', 'refs/heads/-tricky', 'HEAD')
+    yield step('rev-parse', '--verify', '--end-of-options', '-tricky')
+    yield step('rev-parse', '--quiet', '--verify', 'HEAD', 'main')
+
+
 def ancestry(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -193,6 +209,8 @@ def crlf(r):
 
 
 cases = {
+    'rev-parse.prefix': parse_prefix,
+    'rev-parse.verify-options': verify_options,
     'revision.ancestry': ancestry,
     'revision.selectors': selectors,
     'revision.counts': counts,

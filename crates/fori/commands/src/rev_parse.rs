@@ -136,32 +136,33 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let (mut sha1_index, mut sha256_index) = (None, None);
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
+    let mut output_prefix = None;
     let mut args = args.iter();
     let mut exclusions = crate::ranges::groups::Exclusions::default();
     while let Some(arg) = args.next() {
         let layout = &ctx.repo.layout;
-        match arg.as_bytes() {
+        let filename = |path: &[u8]| match output_prefix {
+            Some(prefix) if !path.starts_with(b"/") => [prefix, path].concat(),
+            _ => path.to_vec(),
+        };
+        // After --end-of-options even a flag-shaped name is a revision.
+        match if end && arg != "--" { b"".as_slice() } else { arg.as_bytes() } {
             b"--" => {
                 if !verify {
                     line(b"--");
                     for path in args {
-                        line(path.as_bytes());
+                        line(&filename(path.as_bytes()));
                     }
                 }
                 break;
             }
-            path if paths => {
-                line(path);
-                if !is_path(ctx, arg) {
+            _ if paths => {
+                let path = filename(arg.as_bytes());
+                line(&path);
+                if !is_path(ctx, &path, output_prefix.is_some()) {
                     ctx.out.write_all(&output).map_err(crate::output_error)?;
                     return Err(Error::invalid(format!("{}: no such path in the working tree", arg.to_string_lossy())));
                 }
-            }
-            _ if end && arg.as_bytes().starts_with(b"-") => {
-                if quiet && verify {
-                    return Ok(ExitStatus::Failure);
-                }
-                return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
             }
             b"--revs-only" if revs_only => (),
             b"--verify" => verify = true,
@@ -191,6 +192,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Format::Sha256 => group_refs::<Sha256>(ctx, group, names, negate, &exclusions, &mut line)?,
                 }
                 exclusions = crate::ranges::groups::Exclusions::default();
+            }
+            b"--prefix" => {
+                let prefix = args.next().ok_or_else(|| Error::invalid("--prefix requires an argument"))?.as_bytes();
+                ctx.repo.layout.prefix = prefix.to_vec();
+                output_prefix = Some(prefix);
             }
             b"--path-format" => return Err(Error::invalid("--path-format requires an argument")),
             b"--path-format=absolute" => absolute = Some(true),
@@ -414,7 +420,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("rev-parse option")),
-            spec => {
+            _ => {
+                let spec = arg.as_bytes();
                 if !verify
                     && !spec.contains(&b':')
                     && spec != b".."
@@ -512,9 +519,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         if separator {
                             return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
                         }
-                        if is_path(ctx, arg) {
+                        let path = filename(spec);
+                        if is_path(ctx, &path, output_prefix.is_some()) {
                             paths = true;
-                            line(spec);
+                            line(&path);
                             continue;
                         }
                         if !spec.contains(&b':') && !spec.windows(2).any(|s| s == b"@{") {
@@ -549,6 +557,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
                 if verify {
                     if pending.replace(value).is_some() {
+                        if quiet {
+                            return Ok(ExitStatus::Failure);
+                        }
                         return Err(Error::invalid("Needed a single revision"));
                     }
                 } else if !value.is_empty() {
@@ -700,8 +711,8 @@ fn diagnose<H: HashKind>(
     Err(Error::invalid(format!("path '{text}' does not exist {reason}")))
 }
 
-fn is_path(ctx: &Context<'_>, arg: &std::ffi::OsStr) -> bool {
-    let mut bytes = arg.as_bytes().iter();
+fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
+    let mut bytes = arg.iter();
     while let Some(b) = bytes.next() {
         match b {
             b'\\' => {
@@ -711,7 +722,8 @@ fn is_path(ctx: &Context<'_>, arg: &std::ffi::OsStr) -> bool {
             _ => (),
         }
     }
-    std::fs::symlink_metadata(ctx.cwd.join(arg)).is_ok()
+    let base = if prefixed { ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.cwd) } else { &ctx.cwd };
+    std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }
 
 fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], negate: bool, line: &mut impl FnMut(&[u8])) -> Result<()> {
