@@ -58,7 +58,10 @@ fn legacy<H: HashKind>(
                 buf.extend_from_slice(sid.as_bytes());
             }
             if matches!(round, Round::Negotiate) {
-                buf.extend_from_slice(b" multi_ack_detailed no-done");
+                buf.extend_from_slice(b" multi_ack_detailed");
+                if session.http_legacy() {
+                    buf.extend_from_slice(b" no-done");
+                }
             }
             if session.pack.thin {
                 buf.extend_from_slice(b" thin-pack");
@@ -87,19 +90,24 @@ fn legacy<H: HashKind>(
         Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut request)?;
     }
     Packet::Flush.encode(&mut request)?;
+    legacy_haves(&mut request, haves, round)?;
+    Ok(request)
+}
+
+fn legacy_haves<H: HashKind>(request: &mut Vec<u8>, haves: &[Id<H>], round: Round) -> io::Result<()> {
+    let mut buf = Vec::new();
     for id in haves {
         buf.clear();
         buf.extend_from_slice(b"have ");
         buf.extend_from_slice(id.hex().as_bytes());
         buf.push(b'\n');
-        Packet::Data(&buf).encode(&mut request)?;
+        Packet::Data(&buf).encode(request)?;
     }
     match round {
         Round::Negotiate => Packet::Flush,
         Round::Done => Packet::Data(b"done\n"),
     }
-    .encode(&mut request)?;
-    Ok(request)
+    .encode(request)
 }
 
 /// A ready upload-pack has already started sending its pack. It must
@@ -112,6 +120,26 @@ pub enum Progress<H: HashKind> {
 impl<H: HashKind> Session<H> {
     /// Allow deltas against objects held by the receiver. Request this
     /// before negotiation, since a ready response may include the pack.
+    pub fn supports_want_ref(&self) -> bool {
+        !self.legacy && self.caps.ref_in_want
+    }
+
+    pub fn want_ref(&mut self, name: &[u8]) -> io::Result<()> {
+        super::check_name(name)?;
+        if !self.supports_want_ref() || !name.starts_with(b"refs/") {
+            return Err(invalid("invalid want-ref"));
+        }
+        self.pack.wanted.entry(name.to_vec()).or_default();
+        Ok(())
+    }
+
+    fn into_pack(self) -> Pack {
+        let mut pack = Pack::new(self.upload);
+        pack.wanted = self.pack.wanted;
+        pack.diagnostics = self.caps.diagnostics;
+        pack
+    }
+
     pub fn request_thin(&mut self) {
         self.pack.thin = !self.legacy || self.caps.thin;
     }
@@ -165,7 +193,7 @@ impl<H: HashKind> Session<H> {
                     ready_pack(&mut self.upload, batch, depth.is_some(), &mut change)
                 })?;
                 if ready {
-                    return Ok(Pack::new(self.upload));
+                    return Ok(self.into_pack());
                 }
             }
             let request = legacy(wants, haves, &self, Round::Done, shallow, depth.as_ref(), filter)?;
@@ -175,19 +203,20 @@ impl<H: HashKind> Session<H> {
                 shallow_lines(&mut reader, &mut change)?;
             }
             ack(line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?, haves)?;
-            return Ok(Pack::new(self.upload));
+            return Ok(self.into_pack());
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, self.pack)?;
+        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, &self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
         let mut section = Section::Header;
-        Self::pack_section(&mut reader, &mut section, change)?;
-        Ok(Pack::new(self.upload))
+        Self::pack_section(&mut reader, &mut section, &mut self.pack, change)?;
+        Ok(self.into_pack())
     }
 
     fn pack_section(
         reader: &mut Reader<impl Read>,
         section: &mut Section,
+        options: &mut protocol::PackOptions,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<()> {
         if matches!(response::<H>(section, reader.read()?)?, Event::Section(Section::Shallow)) {
@@ -203,10 +232,76 @@ impl<H: HashKind> Session<H> {
             }
             response::<H>(section, reader.read()?)?;
         }
+        if *section == Section::Wanted {
+            loop {
+                match response::<H>(section, reader.read()?)? {
+                    Event::Wanted(id, name) => {
+                        let value = options.wanted.get_mut(name).ok_or_else(|| invalid("unexpected wanted ref"))?;
+                        if !value.is_empty() || id.is_null() {
+                            return Err(invalid("invalid wanted ref"));
+                        }
+                        value.extend_from_slice(id.hex().as_bytes());
+                    }
+                    Event::Section(Section::Header) => break,
+                    _ => return Err(invalid("malformed wanted-refs")),
+                }
+            }
+            response::<H>(section, reader.read()?)?;
+        }
+        if options.wanted.values().any(Vec::is_empty) {
+            return Err(invalid("missing wanted ref"));
+        }
         if *section != Section::Pack {
             return Err(invalid("missing shallow packfile"));
         }
         Ok(())
+    }
+
+    pub fn stateful_rounds(&self) -> bool {
+        self.legacy && !self.http_legacy() && self.caps.detailed && self.caps.sideband && self.shallow.is_empty()
+    }
+
+    pub fn advertised(&self, id: &Id<H>) -> bool {
+        self.advertised.contains(id)
+    }
+
+    /// Stateful upload-pack remembers earlier offers. Only the first batch carries wants.
+    pub fn stateful_batch(&mut self, wants: &[Id<H>], haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
+        if !self.stateful_rounds() || haves.is_empty() {
+            return Err(invalid("invalid stateful negotiation"));
+        }
+        let request = if wants.is_empty() {
+            let mut request = Vec::new();
+            legacy_haves(&mut request, haves, Round::Negotiate)?;
+            request
+        } else {
+            legacy(wants, haves, self, Round::Negotiate, &[], None, None)?
+        };
+        self.upload.request(&request)?;
+        let mut reader = Reader::new(&mut self.upload);
+        let mut ready = false;
+        for _ in 0..haves.len() + 2 {
+            let row = line(&mut reader)?.ok_or_else(|| invalid("missing negotiation reply"))?;
+            if row == b"NAK" {
+                return Ok(ready);
+            }
+            let (id, status) = detailed_ack::<H>(row)?;
+            if !haves.contains(&id) && !common.contains(&id) {
+                return Err(invalid("acknowledgment of unknown offer"));
+            }
+            ready |= status == b"ready";
+            if !common.contains(&id) {
+                common.push(id);
+            }
+        }
+        Err(invalid("too many acknowledgments"))
+    }
+
+    pub fn stateful_done(mut self, common: &[Id<H>]) -> io::Result<Pack> {
+        self.upload.request(b"0009done\n")?;
+        let mut reader = Reader::new(&mut self.upload);
+        ack(line(&mut reader)?.ok_or_else(|| invalid("missing final acknowledgment"))?, common)?;
+        Ok(self.into_pack())
     }
 
     pub fn supports_rounds(&self) -> bool {
@@ -254,14 +349,14 @@ impl<H: HashKind> Session<H> {
         }
         self.caps.request(
             &mut self.upload,
-            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, self.pack)?,
+            protocol::fetch_with(wants, haves, Round::Negotiate, &[], None, None, &self.pack)?,
         )?;
         let mut reader = Reader::new(&mut self.upload);
         if !Self::acknowledgments(&mut reader, haves, common)? {
             return Ok(Progress::Continue(self));
         }
-        Self::pack_section(&mut reader, &mut Section::Header, change)?;
-        Ok(Progress::Ready(Pack::new(self.upload)))
+        Self::pack_section(&mut reader, &mut Section::Header, &mut self.pack, change)?;
+        Ok(Progress::Ready(self.into_pack()))
     }
 
     fn acknowledgments(reader: &mut Reader<impl Read>, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
@@ -304,16 +399,13 @@ impl<H: HashKind> Session<H> {
         if !self.caps.fetch {
             return Err(unsupported("server lacks fetch"));
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, &[], None, None, self.pack)?;
+        let request = protocol::fetch_with(wants, haves, Round::Done, &[], None, None, &self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
-        let response = line(&mut reader)?.ok_or_else(|| invalid("missing fetch response"))?;
-        if response == b"shallow-info" {
-            return Err(unsupported("fetch from a shallow server"));
-        } else if response != b"packfile" {
-            return Err(invalid("missing packfile section"));
-        }
-        Ok(Pack::new(self.upload))
+        Self::pack_section(&mut reader, &mut Section::Header, &mut self.pack, |_, _| {
+            Err(unsupported("fetch from a shallow server"))
+        })?;
+        Ok(self.into_pack())
     }
 }
 
@@ -368,18 +460,29 @@ fn ready_pack<H: HashKind>(
             }
             return Ok(true);
         }
-        let Some((id, status)) = row.strip_prefix(b"ACK ").and_then(|s| {
-            let mut parts = s.splitn(2, |&c| c == b' ');
-            Some((Id::<H>::from_hex(parts.next()?)?, parts.next()?))
-        }) else {
-            return Err(invalid("invalid negotiation reply"));
-        };
-        if !haves.contains(&id) || !matches!(status, b"ready" | b"common") {
+        let (id, status) = detailed_ack::<H>(row)?;
+        if !haves.contains(&id) {
             return Err(invalid("unexpected detailed acknowledgment"));
         }
         ready |= status == b"ready";
     }
     Err(invalid("too many acknowledgments"))
+}
+
+#[test]
+fn detailed_ack_distinguishes_common_from_ready() {
+    use fori_core::Sha1;
+    let row = b"ACK 1111111111111111111111111111111111111111 common";
+    assert_eq!(detailed_ack::<Sha1>(row).unwrap().1, b"common");
+    assert!(detailed_ack::<Sha1>(b"ACK 1111111111111111111111111111111111111111 unknown").is_err());
+}
+
+fn detailed_ack<H: HashKind>(row: &[u8]) -> io::Result<(Id<H>, &[u8])> {
+    let mut parts = row.strip_prefix(b"ACK ").unwrap_or_default().splitn(2, |&c| c == b' ');
+    match (parts.next().and_then(Id::from_hex), parts.next()) {
+        (Some(id), Some(status @ (b"ready" | b"common"))) => Ok((id, status)),
+        _ => Err(invalid("invalid negotiation reply")),
+    }
 }
 
 fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
@@ -393,6 +496,8 @@ fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
 
 pub struct Pack {
     upload: Channel,
+    diagnostics: super::push::Diagnostics,
+    wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     storage: Vec<u8>,
     pending: Range<usize>,
     continued: bool,
@@ -400,8 +505,14 @@ pub struct Pack {
 }
 
 impl Pack {
+    pub fn wanted(&self, name: &[u8]) -> Option<&[u8]> {
+        self.wanted.get(name).map(Vec::as_slice)
+    }
+
     fn new(upload: Channel) -> Self {
         Self {
+            diagnostics: Default::default(),
+            wanted: Default::default(),
             upload: upload.streaming_pack(),
             storage: vec![0; packet::MAX_DATA],
             pending: 0..0,
@@ -440,7 +551,7 @@ impl Pack {
                 Band::Progress(bytes) => {
                     // no-progress suppresses pack counters, not server hook diagnostics.
                     let _ = super::push::sideband::diagnostic(
-                        &super::push::Diagnostics::default(),
+                        &self.diagnostics,
                         &mut io::stderr().lock(),
                         &mut self.continued,
                         bytes,

@@ -215,11 +215,15 @@ pub(super) fn contact(
         }
     }
     let version = version(config)?;
+    let wire = |mut peer: Negotiated| {
+        peer.set_diagnostics(diagnostics::fetch_style(config, url));
+        Some(Peer::Wire(peer))
+    };
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         if upload.is_some() || family.is_some() {
             return Err(Error::unsupported("custom HTTP upload service or address family"));
         }
-        return http::open(config, cwd, url, version, None).map(Peer::Wire).map(Some);
+        return http::open(config, cwd, url, version, None).map(wire);
     }
     let result = match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),
@@ -227,7 +231,7 @@ pub(super) fn contact(
         (None, None) => endpoint.open(cwd, &ssh, version),
     };
     match result {
-        Ok(peer) => Ok(Some(Peer::Wire(peer))),
+        Ok(peer) => Ok(wire(peer)),
         Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(None),
         Err(error) => Err(transport_error(error)),
     }

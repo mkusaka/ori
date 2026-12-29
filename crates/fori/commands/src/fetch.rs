@@ -425,7 +425,7 @@ fn execute(
     }
     // A secondary promisor can have no default filter. A normal fetch
     // from it must still accept previously promised, unchanged blobs.
-    opts.existing_promises = opts.filter.is_none() && (promisor || layout.partial_clone.is_some());
+    opts.existing_promises = opts.filter.is_none() && crate::fsck::has_promisor(ctx)?;
     if opts.prune_tags.is_none() {
         let default = config.boolean("fetch.prunetags", false)?;
         opts.prune_tags = Some(if let Ok(name) = std::str::from_utf8(remote.name) {
@@ -814,6 +814,28 @@ fn fetch<H: HashKind>(
             }
         }
     }
+    // A graph row is not proof that the commit still exists after an alternate changes.
+    if (opts.existing_promises || opts.filter.is_some()) && !opts.refetch {
+        let history = crate::ranges::history(ctx, &store)?;
+        if let Some(graph) = history.graph() {
+            let mut links = Vec::new();
+            let checked = crate::ranges::ref_pages(&*refs, b"refs/", |page| {
+                for row in page.rows() {
+                    links.clear();
+                    if graph.repack_links(row.id, &mut links) && !store.stored(&row.id)? {
+                        return Err(Error::invalid(format!(
+                            "You are attempting to fetch {}, which is in the commit graph file but not in the object database. Use 'git fetch --refetch' to repair it.",
+                            row.id
+                        )));
+                    }
+                }
+                Ok(())
+            });
+            if let Err(error) = checked {
+                return failed_transfer::<H>(ctx, &opts, error);
+            }
+        }
+    }
     if !opts.bundles_checked && !opts.dry_run {
         crate::clone::bundles::update::<H>(ctx)?;
     }
@@ -858,7 +880,6 @@ fn fetch<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
-    let wants = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new);
     if opts.tags == Tags::Auto
         && !plan.destinations.is_empty()
         && let transfer::source::Download::Wire(wire) = &mut session
@@ -866,41 +887,42 @@ fn fetch<H: HashKind>(
         wire.request_tags();
     }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
-    let installed = match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, wants) {
-        Ok(receive::Receipt::Success(pack)) => pack,
-        Ok(receive::Receipt::Shallow(pack, rejected)) => {
-            rows.retain(|row| {
-                if rejected.binary_search(&row.new).is_err() {
-                    return true;
+    let installed =
+        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, empty_tree) {
+            Ok(receive::Receipt::Success(pack)) => pack,
+            Ok(receive::Receipt::Shallow(pack, rejected)) => {
+                rows.retain(|row| {
+                    if rejected.binary_search(&row.new).is_err() {
+                        return true;
+                    }
+                    let name = row.dest.map_or(row.source, |dest| dest.as_bytes());
+                    eprintln!(
+                        "warning: rejected {} because shallow roots are not allowed to be updated",
+                        String::from_utf8_lossy(name)
+                    );
+                    false
+                });
+                pack
+            }
+            Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
+            Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
+            failure => {
+                if let Err(error) | Ok(receive::Receipt::Incomplete(error)) = failure {
+                    eprintln!("error: {error}");
                 }
-                let name = row.dest.map_or(row.source, |dest| dest.as_bytes());
-                eprintln!(
-                    "warning: rejected {} because shallow roots are not allowed to be updated",
-                    String::from_utf8_lossy(name)
-                );
-                false
-            });
-            pack
-        }
-        Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
-        Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
-        failure => {
-            if let Err(error) | Ok(receive::Receipt::Incomplete(error)) = failure {
-                eprintln!("error: {error}");
+                // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
+                // when unbundle or connectivity failed before the first update.
+                if write_head && !opts.append {
+                    fetch_head::<H>(ctx, &[], &remote.url, false)?;
+                }
+                if opts.atomic {
+                    ctx.hook(effects::hooks::Hook::Reference(fori_refs::Phase::Aborted, b""))?;
+                } else {
+                    effects::refs::publish(ctx, &*refs, &[], false)?;
+                }
+                return Ok(ExitStatus::Failure);
             }
-            // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
-            // when unbundle or connectivity failed before the first update.
-            if write_head && !opts.append {
-                fetch_head::<H>(ctx, &[], &remote.url, false)?;
-            }
-            if opts.atomic {
-                ctx.hook(effects::hooks::Hook::Reference(fori_refs::Phase::Aborted, b""))?;
-            } else {
-                effects::refs::publish(ctx, &*refs, &[], false)?;
-            }
-            return Ok(ExitStatus::Failure);
-        }
-    };
+        };
     let backfill;
     let mut tag_pack = None;
     if opts.tags == Tags::Auto && !plan.destinations.is_empty() {

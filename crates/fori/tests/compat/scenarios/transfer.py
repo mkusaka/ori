@@ -384,6 +384,9 @@ def promisor_ids(r, ssh=False, lazy=False):
             '--filter=blob:none', '--no-checkout', 'fixture:../repo' if ssh else '.', '../lazy')
     if lazy:
         first, second = ids.decode().splitlines()
+        r.env['GIT_NO_LAZY_FETCH'] = 'TRUE'
+        yield step('-C', '../lazy', 'cat-file', '-e', first)
+        del r.env['GIT_NO_LAZY_FETCH']
         yield step('-C', '../lazy', 'cat-file', '-p', first)
         yield step('-C', '../lazy', 'cat-file', '-e', second)
         yield step('-C', '../lazy', 'cat-file', '-p', second)
@@ -722,9 +725,12 @@ def incomplete_tip(r):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
-def external_tree(r):
+def external_tree(r, partial=False):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    if partial:
+        # An unrelated promisor must not bypass verification of the external tree.
+        r.setup('-C', '../client', 'config', 'remote.secondary.promisor', 'true')
     r.write('dir/new', b'new blob\n')
     r.setup('add', 'dir/new')
     r.setup('commit', '-qm', 'new tree')
@@ -743,6 +749,43 @@ def external_tree(r):
     assert set(packs.glob('*.idx')) - existing
     assert (r.base/'client/.git/FETCH_HEAD').read_bytes() == b''
     assert r.setup('-C', '../client', 'rev-parse', 'origin/main') == before
+
+
+def partial_closure(r, promised):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', '.', '../client')
+    r.setup('-C', '../client', 'config', 'extensions.partialClone', 'origin')
+    assert list((r.base/'client/.git/objects/pack').glob('*.promisor'))
+    if not promised:
+        r.write('a', b'not in the promisor pack\n')
+        r.setup('add', 'a')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    for spec in ('HEAD', 'HEAD:'):
+        oid = r.setup('rev-parse', spec).decode().strip()
+        path = f'.git/objects/{oid[:2]}/{oid[2:]}'
+        if not promised or spec == 'HEAD':
+            r.write('../client/'+path, (r.cwd/path).read_bytes())
+    header = r.setup('bundle', 'create', '-', 'main').split(b'\n\n', 1)[0]
+    r.write('../empty.bundle', header + b'\n\n' + r.setup('pack-objects', '--stdout'))
+    ref = 'refs/remotes/test/main'
+    yield step('-C', '../client', 'fetch', '../empty.bundle', 'main:'+ref)
+    names = r.setup('-C', '../client', 'for-each-ref', '--format=%(refname)').splitlines()
+    assert (ref.encode() in names) == promised
+    r.setup('-C', '../client', '--no-lazy-fetch', 'fsck', '--full')
+
+
+def stale_promisor_graph(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').decode().strip()
+    r.setup('clone', '-q', '--shared', '--no-checkout', '.', '../client')
+    r.setup('-C', '../client', 'commit-graph', 'write', '--reachable')
+    (r.base/'client/.git/objects/info/alternates').unlink()
+    r.setup('-C', '../client', 'config', 'remote.origin.promisor', 'true')
+    r.setup('-C', '../client', 'config', 'remote.origin.partialclonefilter', 'blob:none')
+    yield step('-C', '../client', 'fetch', 'origin', oid)
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step('-C', '../client', 'cat-file', '-e', oid)
 
 
 def negotiation_config(r):
@@ -804,6 +847,23 @@ def sticky_clone(r):
     yield step('-c', 'submodule.stickyRecursiveClone=true', 'clone', '-q', '--template=',
                '--recurse-submodules', '.', '../copy')
     yield step('-C', '../copy', 'config', '--local', '--get', 'submodule.recurse')
+
+
+def recursive_mixed_names(r):
+    seed(r)
+    r.setup('clone', '-q', '.', 'sub')
+    r.setup('submodule', 'add', './sub', 'sub')
+    oid = r.setup('rev-parse', 'HEAD').decode().strip()
+    r.setup('update-index', '--add', '--cacheinfo', f'160000,{oid},ignored')
+    manifest = r.cwd/'.gitmodules'
+    r.write('.gitmodules', manifest.read_bytes() + b'[submodule "../ignored"]\npath = ignored\nurl = ./sub\n')
+    r.setup('add', '.gitmodules')
+    r.setup('commit', '-qm', 'mixed submodule names')
+    r.env['GIT_TEMPLATE_DIR'] = str(r.write('../templates/info/exclude', b'ignore-me\n').parent.parent)
+    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../mixed')
+    assert (r.base/'mixed/sub/.git').is_file()
+    assert not (r.base/'mixed/ignored/.git').exists()
+    assert not (r.base/'mixed/.git/ignored').exists()
 
 
 def recursive_clone(r, options=None):
@@ -2031,7 +2091,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
          'clone.sticky': sticky_clone, 'clone.recursive-options': lambda r: recursive_clone(r, 'storage'),
-         'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'),
+         'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'), 'clone.mixed-names': recursive_mixed_names,
          'ls-remote.ext-config': external_config, 'remote.legacy-rename': legacy_rename,
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
@@ -2049,7 +2109,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'fetch.set-upstream': fetch_set_upstream,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
+         'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.negotiation-config': negotiation_config,
+         'fetch.stale-promisor-graph': stale_promisor_graph,
+         'fetch.unpromised-blob': lambda r: partial_closure(r, False),
+         'fetch.promised-blob': lambda r: partial_closure(r, True),
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
          'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,

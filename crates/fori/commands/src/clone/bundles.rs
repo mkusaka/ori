@@ -75,7 +75,7 @@ fn collect(config: &Config, cwd: &Path, uri: Option<&[u8]>, dest: &Path, after: 
 }
 
 fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -> Result<Option<Resource>> {
-    if uri.starts_with(b"http://") {
+    if uri.starts_with(b"http://") || uri.starts_with(b"https://") {
         // Match bundle-uri.c's remote-helper line restrictions even though our IPC is binary.
         if uri.iter().any(|c| c.is_ascii_whitespace()) {
             eprintln!("error: bundle-uri: URI is malformed: invalid whitespace");
@@ -90,7 +90,7 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
     let temp;
     let path = match Endpoint::parse(uri)? {
         Endpoint::Local(path) | Endpoint::File(path) => cwd.join(path),
-        Endpoint::Http => {
+        Endpoint::Http | Endpoint::Https => {
             let mut settings = transfer::http::authenticated(config, cwd, uri)?;
             if child {
                 // A list member cannot redirect outside the checked origin.

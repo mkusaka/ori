@@ -13,15 +13,11 @@ pub(crate) fn ensure<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids
     Ok(download(ctx, store, ids)?.is_some())
 }
 
-/// The destination may be a private store with the real store as an
-/// alternate. Keep the verified pack alive until the reader publishes it.
-pub(crate) fn download<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &ObjectStore<H>,
-    mut ids: Vec<Id<H>>,
-) -> Result<Option<fori_odb::ReceivedPack<H>>> {
+/// Collect before opening a connection. A reader may pass repeated IDs or
+/// objects already available through an alternate.
+pub(crate) fn missing<H: HashKind>(store: &ObjectStore<H>, mut ids: Vec<Id<H>>) -> Result<Vec<Id<H>>> {
     if ids.is_empty() {
-        return Ok(None);
+        return Ok(ids);
     }
     ids.sort_unstable();
     ids.dedup();
@@ -29,11 +25,25 @@ pub(crate) fn download<H: HashKind>(
     store.probe(&ids, &mut present)?;
     let mut present = present.into_iter();
     ids.retain(|_| !present.next().unwrap_or(false));
-    let Some(&first) = ids.first() else { return Ok(None) };
-    if std::env::var_os("GIT_NO_LAZY_FETCH").is_some_and(|v| !matches!(v.as_bytes(), b"0" | b"false" | b"no" | b"off"))
+    if let Some(first) = ids.first()
+        && (std::env::var_os("GIT_QUARANTINE_PATH").is_some()
+            || std::env::var_os("GIT_NO_LAZY_FETCH")
+                .is_some_and(|v| fori_repo::config_boolean(Some(v.as_bytes())).unwrap_or(true)))
     {
         return Err(Reason::Missing(first.to_string()).into());
     }
+    Ok(ids)
+}
+
+/// The destination may be a private store with the real store as an
+/// alternate. Keep the verified pack alive until the reader publishes it.
+pub(crate) fn download<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    ids: Vec<Id<H>>,
+) -> Result<Option<fori_odb::ReceivedPack<H>>> {
+    let ids = missing(store, ids)?;
+    let Some(&first) = ids.first() else { return Ok(None) };
     if ids.len() > 50_000 {
         return Err(Error::unsupported("multiple lazy fetch batches"));
     }
@@ -85,7 +95,7 @@ pub(crate) fn download<H: HashKind>(
             fori_core::trace::number("promisor", "fetch_count", ids.len());
             receive::fetch(&opts, session, None, &*refs, store, ids.iter().copied())
         };
-        match attempt() {
+        match fori_core::trace::with_packet_identity("fetch", attempt) {
             Ok(pack) => return Ok(pack),
             Err(error) if matches!(error.reason(), Reason::Unsupported(_)) => return Err(error),
             Err(error) => last = Some((name, error)),

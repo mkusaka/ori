@@ -91,6 +91,11 @@ pub(super) fn populate<H: HashKind>(
                 k.strip_prefix(b"submodule.")?.strip_suffix(b".path")
             })
             .ok_or_else(|| Error::invalid("missing submodule mapping"))?;
+        // Git submodule-config.c: discard invalid section names before URL or path lookup.
+        if name.is_empty() || name.split(|b| matches!(b, b'/' | b'\\')).any(|part| part == b"..") {
+            eprintln!("warning: ignoring suspicious submodule name: {}", name.escape_ascii());
+            continue;
+        }
         // Git submodule-config.c: ignore paths that would be parsed
         // as an option by a submodule child command.
         if link.path.starts_with(b"-") {

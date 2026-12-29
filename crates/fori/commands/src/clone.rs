@@ -597,7 +597,7 @@ fn download<'a, H: HashKind>(
         && opts.depth.is_none()
         && opts.filter.is_none()
         && !opts.mirror
-        && remote.url.starts_with(b"http://")
+        && (remote.url.starts_with(b"http://") || remote.url.starts_with(b"https://"))
         && config.boolean("transfer.bundleuri", false)?
         && let Some(transfer::source::Download::Wire(wire)) = session.as_mut()
     {
@@ -756,15 +756,9 @@ fn download<'a, H: HashKind>(
     {
         let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
         let mut history = fori_history::History::new(&store, Default::default());
-        let mut ids = pack_objects::closure(&store, &mut history, &[tree], &mut HashSet::new())?;
-        let mut present = Vec::new();
-        store.probe(&ids, &mut present)?;
-        let mut present = present.into_iter();
-        ids.retain(|_| !present.next().unwrap_or(false));
+        let ids = pack_objects::closure(&store, &mut history, &[tree], &mut HashSet::new())?;
+        let ids = transfer::promisor::missing(&store, ids)?;
         if !ids.is_empty() {
-            // Unlike the initial advertised refs, promisor fetches name
-            // blobs by hex ID. Git fetch-pack sorts these names too.
-            ids.sort_unstable();
             let session = reconnect()?;
             options.missing_blobs();
             checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;

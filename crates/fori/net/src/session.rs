@@ -25,6 +25,8 @@ struct Capabilities {
     object_info: bool,
     fetch: bool,
     wait_for_done: bool,
+    ref_in_want: bool,
+    diagnostics: push::Diagnostics,
     bundle_uri: bool,
     depth: bool,
     relative: bool,
@@ -90,6 +92,7 @@ impl Capabilities {
             b"bundle-uri" => self.bundle_uri = true,
             b"fetch" => {
                 self.fetch = true;
+                self.ref_in_want = value.split(|&b| b == b' ').any(|feature| feature == b"ref-in-want");
                 self.wait_for_done = value.split(|&b| b == b' ').any(|feature| feature == b"wait-for-done");
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
                 self.filter = value.split(|&b| b == b' ').any(|feature| feature == b"filter");
@@ -211,6 +214,10 @@ impl Negotiated {
         Ok(Self { upload, caps, greeting })
     }
 
+    pub fn set_diagnostics(&mut self, style: push::Diagnostics) {
+        self.caps.diagnostics = style;
+    }
+
     pub fn http_v2(&self) -> bool {
         matches!(self.upload, Channel::Stateless(..)) && self.is_v2()
     }
@@ -265,6 +272,7 @@ impl Negotiated {
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
+        let mut advertised = std::collections::HashSet::new();
         match self.greeting {
             Greeting::V2(_) => {
                 while let Some(bytes) = line(&mut reader)? {
@@ -283,6 +291,7 @@ impl Negotiated {
                         Advertisement::Reference { id, name, .. } => {
                             check_name(name)?;
                             if !(id.is_null() && name == b"capabilities^{}") {
+                                advertised.insert(id);
                                 let symref = if name == b"HEAD" { self.caps.head.as_deref() } else { None };
                                 emit(Reference { name, id: Some(id), symref, peeled: None })?;
                             }
@@ -295,7 +304,9 @@ impl Negotiated {
             }
             Greeting::Legacy(None) => {}
         }
-        Ok(self.into_session(shallow))
+        let mut session = self.into_session(shallow);
+        session.advertised = advertised;
+        Ok(session)
     }
 
     fn into_session<H: HashKind>(self, shallow: Vec<Id<H>>) -> Session<H> {
@@ -304,6 +315,7 @@ impl Negotiated {
             caps: self.caps,
             legacy: !matches!(self.greeting, Greeting::V2(_)),
             pack: protocol::PackOptions::default(),
+            advertised: Default::default(),
             shallow,
         }
     }
@@ -322,6 +334,7 @@ pub struct Session<H: HashKind> {
     legacy: bool,
     pack: protocol::PackOptions,
     pub shallow: Vec<Id<H>>,
+    advertised: std::collections::HashSet<Id<H>>,
 }
 
 impl<H: HashKind> Session<H> {

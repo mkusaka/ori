@@ -121,14 +121,21 @@ impl<H: HashKind> Boundary<H> {
     }
     // A dangling commit or subtree is not evidence that its descendants arrived.
     // Only existing tips stop the walk; shallow commits still require their trees.
-    pub(super) fn verify_objects(&self, store: &ObjectStore<H>, tips: &[Id<H>], haves: &[Id<H>]) -> Result<()> {
-        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves)
+    pub(super) fn verify_objects(
+        &self,
+        store: &ObjectStore<H>,
+        tips: &[Id<H>],
+        haves: &[Id<H>],
+        promised: impl FnMut(&Id<H>) -> Result<bool>,
+    ) -> Result<()> {
+        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves, promised)
     }
     fn walk_objects(
         &self,
         store: &ObjectStore<H>,
         mut pending: Vec<(Id<H>, Option<ObjectKind>)>,
         haves: &[Id<H>],
+        mut promised: impl FnMut(&Id<H>) -> Result<bool>,
     ) -> Result<()> {
         let mut seen = HashSet::new();
         let mut reader = store.reader();
@@ -137,7 +144,16 @@ impl<H: HashKind> Boundary<H> {
             if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
                 continue;
             }
-            let (kind, _) = reader.stored_header(&id)?;
+            let (kind, _) = match reader.stored_header(&id) {
+                Err(err)
+                    if expected == Some(ObjectKind::Blob)
+                        && matches!(err.reason(), fori_core::Reason::Missing(_))
+                        && promised(&id)? =>
+                {
+                    continue;
+                }
+                other => other?,
+            };
             if expected.is_some_and(|want| want != kind) {
                 return Err(Error::corrupt(format!("unexpected object type for {id}")));
             }
@@ -175,15 +191,16 @@ impl<H: HashKind> Boundary<H> {
         links: Links<'_, H>,
         tips: &[Id<H>],
         haves: &[Id<H>],
+        mut promised: impl FnMut(&Id<H>) -> Result<bool>,
     ) -> Result<()> {
         // An unrelated pack member may lead to an incomplete local subtree.
         // On failure walk only the requested tips, as before.
         if let Some(roots) = links.frontier
-            && self.walk_objects(store, roots.into_iter().collect(), haves).is_ok()
+            && self.walk_objects(store, roots.into_iter().collect(), haves, &mut promised).is_ok()
         {
             return Ok(());
         }
-        self.verify_objects(store, tips, haves)
+        self.verify_objects(store, tips, haves, promised)
     }
 }
 

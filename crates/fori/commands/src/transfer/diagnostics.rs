@@ -4,8 +4,50 @@ use fori_repo::Config;
 use std::io::IsTerminal;
 
 pub(crate) fn style(config: &Config) -> Diagnostics {
+    render(config, config.raw("sideband.allowcontrolcharacters"))
+}
+
+pub(super) fn fetch_style(config: &Config, url: &[u8]) -> Diagnostics {
+    let target = fori_net::http_settings::Target::parse(url);
+    let mut selected = config.raw("sideband.allowcontrolcharacters");
+    let mut best = (0, 0, false);
+    for (_, key, value) in config.entries() {
+        let Some(scope) = key.strip_prefix(b"sideband.").and_then(|s| s.strip_suffix(b".allowcontrolcharacters"))
+        else {
+            continue;
+        };
+        let score = if let Some(target) = &target {
+            let Some(score) = target.score(scope) else { continue };
+            score
+        } else if scope == url || scope == b"file://" && url.starts_with(b"file:///") {
+            (0, scope.len(), false)
+        } else {
+            continue;
+        };
+        if score >= best {
+            best = score;
+            selected = Some(value);
+        }
+    }
+    render(config, selected)
+}
+
+#[test]
+fn fetch_controls_are_scoped_to_the_remote() {
+    let mut config = Config::default();
+    config
+        .parse(
+            fori_repo::Source { scope: fori_repo::Scope::Local, file: None },
+            b"[sideband \"https://example.org/repo\"]\nallowControlCharacters = true\n",
+        )
+        .unwrap();
+    assert!(matches!(fetch_style(&config, b"https://example.org/repo").controls, Controls::All));
+    assert!(matches!(fetch_style(&config, b"https://example.org/other").controls, Controls::Colour));
+}
+
+fn render(config: &Config, selected: Option<Option<&[u8]>>) -> Diagnostics {
     let mut style = Diagnostics::default();
-    if let Some(value) = config.raw("sideband.allowcontrolcharacters") {
+    if let Some(value) = selected {
         style.controls = controls(value);
     }
     let auto = std::io::stderr().is_terminal() && std::env::var_os("TERM").is_some_and(|term| term != "dumb");

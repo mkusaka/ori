@@ -217,7 +217,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    match receive(options, session, depth, refs, store, tips, seeds)? {
+    match receive(options, session, depth, refs, store, (tips.collect(), &mut []), seeds)? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
         Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
@@ -255,9 +255,11 @@ pub(crate) fn try_fetch<H: HashKind>(
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    tips: impl Iterator<Item = Id<H>>,
+    rows: &mut [super::updates::Mapped<'_, H>],
+    empty: Id<H>,
 ) -> Result<Receipt<H>> {
-    receive(options, session, depth, refs, store, tips, Vec::new())
+    let tips = rows.iter().filter(|row| !row.virtual_tree(empty)).map(|row| row.new).collect();
+    receive(options, session, depth, refs, store, (tips, rows), Vec::new())
 }
 
 fn receive<H: HashKind>(
@@ -266,10 +268,9 @@ fn receive<H: HashKind>(
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    tips: impl Iterator<Item = Id<H>>,
+    (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
     mut haves: Vec<Id<H>>,
 ) -> Result<Receipt<H>> {
-    let mut wants: Vec<_> = tips.collect();
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
     // the order by hash also changes the server's pack traversal.
@@ -283,10 +284,16 @@ fn receive<H: HashKind>(
     let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
     let ordinary = options.source == Source::Fetch && depth.is_none();
     let updating = options.source == Source::UpdateShallow && depth.is_none();
-    let check_objects = (ordinary || updating) && options.receive.promisor.is_none() && !options.existing_promises;
+    let check_objects = (ordinary || updating) && options.receive.promisor.is_none();
+    let mut promises = promises::Promises::new(store, ());
+    let mut promised = |id: &Id<H>| Ok(options.existing_promises && promises.promised(id)?);
     if options.refetch || options.algorithm == Algorithm::Noop {
         haves.clear();
     } else {
+        if matches!(options.source, Source::Fetch | Source::UpdateShallow) {
+            // A detached HEAD need not be reachable from a branch.
+            haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
+        }
         for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
             ranges::ref_pages(refs, prefix, |page| {
                 haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
@@ -302,6 +309,8 @@ fn receive<H: HashKind>(
         let mut stored = stored.into_iter();
         haves.retain(|_| stored.next() == Some(true));
     }
+    // A partial repository's own refs are not proof of a complete subtree.
+    let stops = if options.existing_promises { &[][..] } else { &haves[..] };
     // --refetch applies a new filter to existing history: neither a local
     // tip nor a negotiated common commit implies that its blobs are present.
     if depth.is_none() && !options.refetch {
@@ -310,7 +319,9 @@ fn receive<H: HashKind>(
         if ordinary || updating {
             // Tags and custom refs can bound a local walk without being negotiation haves.
             let mut local = std::collections::HashSet::new();
-            if check_objects && wants.iter().zip(&present).any(|(id, found)| *found && haves.binary_search(id).is_err())
+            if check_objects
+                && !options.existing_promises
+                && wants.iter().zip(&present).any(|(id, found)| *found && haves.binary_search(id).is_err())
             {
                 ranges::ref_pages(refs, b"refs/", |page| {
                     local.extend(page.rows().map(|row| row.id));
@@ -318,11 +329,11 @@ fn receive<H: HashKind>(
                 })?;
             }
             for (&id, found) in wants.iter().zip(&mut present) {
-                if !*found || haves.binary_search(&id).is_ok() || local.contains(&id) {
+                if !*found || !options.existing_promises && (haves.binary_search(&id).is_ok() || local.contains(&id)) {
                     continue;
                 }
                 *found = if check_objects {
-                    match boundary.verify_objects(store, &[id], &haves) {
+                    match boundary.verify_objects(store, &[id], stops, &mut promised) {
                         Ok(()) => true,
                         Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => false,
                         Err(e) => return Err(e),
@@ -351,14 +362,32 @@ fn receive<H: HashKind>(
             receive.fix_thin = true;
             receive.keep = None;
             let incoming = store.receive(source.pack, &receive)?;
-            let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
+            let verified = if options.existing_promises {
+                incoming.verify_tips(&mut promises::Promises::new(store, &mut boundary.links(store)), &wants)?
+            } else {
+                incoming.verify_tips(&mut boundary.links(store), &wants)?
+            };
             let installed = verified.install()?;
             if check_objects {
-                boundary.verify_objects(store, &wants, &haves)?;
+                boundary.verify_objects(store, &wants, stops, &mut promised)?;
             }
             return Ok(Receipt::Success(Installation::InstalledPack(installed)));
         }
     };
+    let named = session.supports_want_ref() && !rows.is_empty();
+    if named {
+        // A name and a literal ID may refer to the same advertised tip. Keep
+        // the literal want even if the server resolves that name differently.
+        let mut literal = std::collections::HashSet::new();
+        for row in rows.iter().filter(|row| wants.binary_search(&row.new).is_ok()) {
+            if row.source.starts_with(b"refs/") {
+                session.want_ref(row.source).map_err(transport_error)?;
+            } else {
+                literal.insert(row.new);
+            }
+        }
+        wants.retain(|id| literal.contains(id));
+    }
     if options.receive.fix_thin {
         session.request_thin();
     }
@@ -400,6 +429,7 @@ fn receive<H: HashKind>(
         || accept_boundary && session.supports_depth()
     {
         let original = std::mem::take(&mut boundary.original);
+        let direct_v2 = session.supports_rounds();
         let stream = session
             .fetch_with(&wants, &haves, &original, depth.clone(), filtered.then_some(options.filter), |id, add| {
                 if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
@@ -411,6 +441,10 @@ fn receive<H: HashKind>(
                 boundary.change(id, add)
             })
             .map_err(transport_error)?;
+        if direct_v2 {
+            // This path sends wants and done together, bypassing the negotiating queue.
+            fori_core::trace::number("negotiation_v2", "total_rounds", 1);
+        }
         boundary.original = original;
         stream
     } else {
@@ -418,6 +452,16 @@ fn receive<H: HashKind>(
             boundary.source_change(id, add)
         })?
     };
+    if named {
+        for row in rows {
+            if let Some(hex) = stream.wanted(row.source) {
+                row.new = Id::parse(hex)?;
+                wants.push(row.new);
+            }
+        }
+        wants.sort_unstable();
+        wants.dedup();
+    }
     if date_order {
         haves.sort_unstable();
     }
@@ -434,10 +478,11 @@ fn receive<H: HashKind>(
         let mut links = boundary.links(store);
         let installed = install(options, store, &boundary, stream, keep, &wants, Some(&mut links))?;
         // Only our own keep protects the verified pack from concurrent retirement.
+        let stops = if options.existing_promises { &[][..] } else { &haves[..] };
         let result = if matches!(&installed, Installation::InstalledPack(pack) if pack.kept) {
-            boundary.verify_frontier(store, links, &wants, &haves)
+            boundary.verify_frontier(store, links, &wants, stops, promised)
         } else {
-            boundary.verify_objects(store, &wants, &haves)
+            boundary.verify_objects(store, &wants, stops, promised)
         };
         if let Err(error) = result {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
@@ -468,14 +513,14 @@ fn receive<H: HashKind>(
     Ok(Receipt::Success(installed))
 }
 
-fn install<H: HashKind>(
+fn install<'a, H: HashKind>(
     options: &Options<'_>,
-    store: &ObjectStore<H>,
-    boundary: &Boundary<H>,
+    store: &'a ObjectStore<H>,
+    boundary: &'a Boundary<H>,
     mut stream: fori_net::session::Pack,
     keep: Keep,
     wants: &[Id<H>],
-    tracking: Option<&mut super::shallow::Links<'_, H>>,
+    tracking: Option<&mut super::shallow::Links<'a, H>>,
 ) -> Result<Installation<H>> {
     // Choose the installation mode from the transmitted count, before
     // resolving thin bases. The receiver still checks the entire header.
@@ -495,15 +540,20 @@ fn install<H: HashKind>(
     };
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
-    let verified = if options.existing_promises {
-        incoming.verify_tips(&mut promises::Promises::new(store, boundary.links(store)), wants)?
-    } else if let Some(links) = tracking {
+    let mut untracked;
+    let links = if let Some(links) = tracking {
         if keep {
             links.track(wants);
         }
-        incoming.verify_tips(links, wants)?
+        links
     } else {
-        incoming.verify_tips(&mut boundary.links(store), wants)?
+        untracked = boundary.links(store);
+        &mut untracked
+    };
+    let verified = if options.existing_promises {
+        incoming.verify_tips(&mut promises::Promises::new(store, links), wants)?
+    } else {
+        incoming.verify_tips(links, wants)?
     };
     if loose {
         verified.install_loose()?;

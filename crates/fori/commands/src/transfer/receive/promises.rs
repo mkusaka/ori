@@ -17,7 +17,7 @@ impl<'a, H: HashKind, C> Promises<'a, H, C> {
 
     // Only scan if a blob is actually absent. Never infer a promise from
     // reachability through non-promisor commits or the incoming pack.
-    fn promised(&mut self, id: &Id<H>) -> Result<bool> {
+    pub(super) fn promised(&mut self, id: &Id<H>) -> Result<bool> {
         if let Some(blobs) = &self.blobs {
             return Ok(blobs.contains(id));
         }
@@ -62,7 +62,10 @@ impl<'a, H: HashKind, C> Promises<'a, H, C> {
     }
 }
 
-impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for Promises<'_, H, C> {
+impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for Promises<'_, H, &mut C> {
+    fn received(&mut self, id: Id<H>, kind: ObjectKind, body: Option<&[u8]>) {
+        self.links.received(id, kind, body);
+    }
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
         match self.links.check(id, expected) {
             Err(e)

@@ -115,7 +115,7 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
-    fetch_with(wants, haves, round, &[], None, None, PackOptions::default())
+    fetch_with(wants, haves, round, &[], None, None, &PackOptions::default())
 }
 
 #[derive(Clone, Debug)]
@@ -160,8 +160,9 @@ impl std::fmt::Display for BlobFilter {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 pub(crate) struct PackOptions {
+    pub wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     pub thin: bool,
     pub include_tag: bool,
 }
@@ -173,9 +174,9 @@ pub(crate) fn fetch_with<H: HashKind>(
     shallow: &[Id<H>],
     depth: Option<Depth>,
     filter: Option<BlobFilter>,
-    options: PackOptions,
+    options: &PackOptions,
 ) -> io::Result<Vec<u8>> {
-    if wants.is_empty() {
+    if wants.is_empty() && options.wanted.is_empty() {
         return Err(invalid("fetch needs a want"));
     }
     let mut out = begin::<H>(b"command=fetch\n")?;
@@ -199,6 +200,11 @@ pub(crate) fn fetch_with<H: HashKind>(
         }
     }
     for (prefix, ids) in [(b"shallow ".as_slice(), shallow), (b"want ", wants), (b"have ", haves)] {
+        if prefix == b"want " {
+            for name in options.wanted.keys() {
+                Packet::Data(&[b"want-ref ".as_slice(), name, b"\n"].concat()).encode(&mut out)?;
+            }
+        }
         let mut buf = Vec::with_capacity(70);
         for id in ids {
             buf.clear();
@@ -292,6 +298,18 @@ mod tests {
     use super::*;
     use crate::packet::parse;
     use fori_core::{Sha1, Sha256};
+    #[test]
+    fn named_and_literal_wants_can_coexist() -> io::Result<()> {
+        let mut options = PackOptions::default();
+        options.wanted.insert(b"refs/heads/main".to_vec(), Vec::new());
+        let id = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let request = fetch_with(&[id], &[], Round::Done, &[], None, None, &options)?;
+        let text = std::str::from_utf8(&request).unwrap();
+        assert!(text.contains("want-ref refs/heads/main\n"));
+        assert!(text.contains(&format!("want {id}\n")));
+        Ok(())
+    }
+
     #[test]
     fn legacy_and_negotiation() -> io::Result<()> {
         assert!(matches!(advertise::<Sha1>(b"version 1\n")?, Advertisement::Version1));

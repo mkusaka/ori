@@ -9,20 +9,26 @@ pub(super) struct List {
 }
 
 fn origin(url: &[u8]) -> Option<&[u8]> {
-    let rest = url.strip_prefix(b"http://")?;
+    let rest = url.strip_prefix(b"https://").or_else(|| url.strip_prefix(b"http://"))?;
     let host = rest.split(|c| matches!(c, b'/' | b'?' | b'#')).next()?;
-    (!host.is_empty() && !host.contains(&b'@')).then_some(host)
+    if host.is_empty() || host.contains(&b'@') || host.contains(&b'\\') {
+        return None;
+    }
+    url.get(..url.len() - rest.len() + host.len())
 }
 
 fn resolve(base: &[u8], uri: &[u8]) -> Result<Vec<u8>> {
     let fail = || Error::invalid("bundle list entry outside source origin");
-    if base.starts_with(b"http://") {
-        let host = origin(base).ok_or_else(fail)?;
-        if uri.starts_with(b"http://") && origin(uri) == Some(host) {
+    if base.starts_with(b"http://") || base.starts_with(b"https://") {
+        let root = origin(base).ok_or_else(fail)?;
+        if uri.contains(&b'\\') {
+            return Err(fail());
+        }
+        if origin(uri) == Some(root) {
             return Ok(uri.to_vec());
         }
         if uri.starts_with(b"/") && !uri.starts_with(b"//") {
-            return Ok([b"http://".as_slice(), host, uri].concat());
+            return Ok([root, uri].concat());
         }
     } else if uri.starts_with(b"file://") || uri.starts_with(b"/") {
         return Ok(uri.to_vec());
@@ -136,6 +142,18 @@ fn decode<'a>(base: &[u8], pairs: impl Iterator<Item = (&'a [u8], &'a [u8])>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn secure_children_keep_scheme_and_authority() -> Result<()> {
+        let base = b"https://example/a/list";
+        assert_eq!(resolve(base, b"child")?, b"https://example/a/child");
+        assert_eq!(resolve(base, b"/child")?, b"https://example/child");
+        assert_eq!(resolve(base, b"https://example/x")?, b"https://example/x");
+        for bad in [b"http://example/x".as_slice(), b"https://other/x", b"//other/x", b"/\\other/x", b"file:///x"] {
+            assert!(resolve(base, bad).is_err());
+        }
+        Ok(())
+    }
+
     #[test]
     fn remote_list_stays_on_origin() -> Result<()> {
         let base = b"http://example/a/list";

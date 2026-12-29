@@ -87,7 +87,12 @@ impl Queue {
         }
         Ok(true)
     }
-    fn next<H: HashKind>(&mut self, history: &mut History<'_, H>, algorithm: Algorithm) -> Result<Option<Id<H>>> {
+    fn next<H: HashKind>(
+        &mut self,
+        history: &mut History<'_, H>,
+        algorithm: Algorithm,
+        session: &Session<H>,
+    ) -> Result<Option<Id<H>>> {
         while let Some((_, Reverse(pos))) = self.order.pop() {
             let state = self.seen.get_mut(&pos).ok_or_else(|| Error::invalid("unknown negotiation position"))?;
             if state.common {
@@ -98,6 +103,10 @@ impl Queue {
             let next = state.parent(algorithm);
             let commit = history.get(pos)?;
             let id = commit.id;
+            if session.advertised(&id) {
+                self.acknowledge(history, id)?;
+                return Ok(Some(id));
+            }
             self.parents.extend_from_slice(commit.parents);
             let mut queued = false;
             while let Some(parent) = self.parents.pop() {
@@ -161,7 +170,7 @@ pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>,
     loop {
         haves.clear();
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm)? else { break };
+            let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
             if store.stored(&id)? {
                 haves.push(id);
             }
@@ -201,7 +210,8 @@ pub(super) fn start_with<H: HashKind>(
         session.fetch_with(wants, haves, &[], None, None, change).map_err(transport_error)
     };
     let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
-    if !session.supports_rounds() {
+    let stateful = algorithm == Algorithm::Skipping && session.stateful_rounds() && !tips.is_empty();
+    if !stateful && !session.supports_rounds() {
         return finish(session, tips, change);
     }
     let mut history = History::new(store, Default::default());
@@ -212,6 +222,30 @@ pub(super) fn start_with<H: HashKind>(
     }
     let mut haves = Vec::new();
     let mut common = Vec::new();
+    if stateful {
+        // Git pipelines two 16-have requests before consuming the first stateful ACKs.
+        let mut request = wants;
+        loop {
+            haves.clear();
+            for _ in 0..32 {
+                let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
+                if store.stored(&id)? {
+                    haves.push(id);
+                }
+            }
+            if haves.is_empty() && !request.is_empty() {
+                return finish(session, &[], change);
+            }
+            let previous = common.len();
+            if haves.is_empty() || session.stateful_batch(request, &haves, &mut common).map_err(transport_error)? {
+                return session.stateful_done(&common).map_err(transport_error);
+            }
+            for &id in common.iter().skip(previous) {
+                queue.acknowledge(&mut history, id)?;
+            }
+            request = &[];
+        }
+    }
     let mut batch = 16usize;
     let mut unanswered = 0usize;
     let mut rounds = 0usize;
@@ -223,7 +257,7 @@ pub(super) fn start_with<H: HashKind>(
         haves.clear();
         haves.extend_from_slice(&common);
         for _ in 0..batch {
-            let Some(id) = queue.next(&mut history, algorithm)? else { break };
+            let Some(id) = queue.next(&mut history, algorithm, &session)? else { break };
             // Parents may have been read from a still-private repack.
             if store.stored(&id)? {
                 haves.push(id);
