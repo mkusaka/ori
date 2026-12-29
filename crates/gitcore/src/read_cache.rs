@@ -195,6 +195,15 @@ pub(crate) struct MatchConfig {
 }
 
 impl MatchConfig {
+    #[cfg(kani)]
+    pub(crate) fn for_proof() -> Self {
+        Self {
+            stat: StatConfig { trust_ctime: false, check_stat: false, use_nanosec: false },
+            trust_executable_bit: false,
+            has_symlinks: false,
+        }
+    }
+
     pub(crate) fn current() -> MatchConfig {
         let r = the_repository();
         MatchConfig {
@@ -502,6 +511,10 @@ impl entries::Entries for &IndexState {
     }
     fn invalidate_cache_tree(&mut self, ce: &CeRef) {
         self.cache_tree_invalidate_path(ce.name());
+    }
+    fn finish_removal(&mut self, ce: &CeRef) {
+        self.remove_name_hash(ce);
+        self.save_or_free_index_entry(ce);
     }
     fn invalidate_untracked(&mut self, ce: &CeRef) {
         untracked_cache_remove_from_index(self, ce.name());
@@ -969,14 +982,7 @@ impl IndexState {
             return;
         }
         let removed = entries::take_marked(&mut self.cache.borrow_mut());
-        for ce in &removed {
-            if invalidate {
-                self.cache_tree_invalidate_path(ce.name());
-                untracked_cache_remove_from_index(self, ce.name());
-            }
-            self.remove_name_hash(ce);
-            self.save_or_free_index_entry(ce);
-        }
+        entries::finish_marked(&mut &*self, &removed, invalidate);
         self.mark_changed(CE_ENTRY_REMOVED);
     }
 
@@ -1611,12 +1617,17 @@ impl Repository {
 
 /// What `entries.rs` expects of the index (O03, O04): the functions change its list as they say, and nothing else does.
 #[cfg(kani)]
-mod proofs {
+pub mod proofs {
     use super::entries::Entries;
     use super::*;
     use crate::fsmonitor_settings::FsmonitorMode;
     use crate::hash::HashAlgo;
     use crate::proofs::reporting;
+
+    pub(crate) fn empty_stat() -> Stat {
+        // SAFETY: as in fake_lstat, the structure consists of integers.
+        unsafe { std::mem::zeroed() }
+    }
 
     fn index_of(names: &[&[u8]]) -> IndexState {
         let repo = Repository::alloc();
@@ -1686,7 +1697,57 @@ mod proofs {
         }
     }
 
+    #[allow(dead_code, reason = "only named by attributes")]
+    mod rename_env {
+        use super::*;
+
+        pub fn stat(_: &[u8]) -> Option<Stat> {
+            Some(empty_stat())
+        }
+        pub fn changed(_: &IndexState, _: &CacheEntry, _: &Stat, _: u32) -> u32 {
+            1
+        }
+        pub fn same(_: &IndexState, _: &CacheEntry, _: &Stat, _: u32) -> u32 {
+            0
+        }
+        pub fn disabled(_: &IndexState) {}
+
+        // Keep the size passed to the allocator constant even when the name comes from a CeRef.
+        pub fn three(index: &IndexState, name: &[u8]) -> CeRef {
+            assert!(name.len() == 3, "three-byte allocation");
+            index.pool.alloc(index.repo.hash_algo().null_oid(), b"", &name[..3])
+        }
+    }
+
     reporting! {
+        #[kani::unwind(6)]
+        #[kani::stub(std::hash::RandomState::new, no_random_state)]
+        #[kani::stub(Repository::fsmonitor_mode, no_fsmonitor)]
+        #[kani::stub(IndexState::refresh_fsmonitor, rename_env::disabled)]
+        #[kani::stub(IndexState::make_empty_entry, rename_env::three)]
+        #[kani::stub(has_symlink_leading_path, any_check)]
+        #[kani::stub(lstat, rename_env::stat)]
+        #[kani::stub(IndexState::ie_match_stat, rename_env::changed)]
+        #[kani::stub(IndexState::ie_modified, rename_env::same)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn o04_dense_rename() {
+            // The refresh adapter sees the remaining list, before the addition proved in entries.rs.
+            let index = index_of(&[b"bbb"]);
+            let b = index.ce(0);
+            let a = index.make_empty_entry(b"aaa");
+            a.set_mode(0o100755);
+            let pending = Entries::renamed(&&index, &a, b"d/e");
+            assert!(pending.name() == b"d/e" && pending.stage() == 0 && !pending.has(CE_REMOVE));
+            let new = Entries::refreshed(&mut &index, pending.clone());
+            assert!(new.name() == b"d/e", "rename key");
+            assert!(new.stage() == 0 && !new.has(CE_REMOVE) && new.mode() == 0o100755 && !new.is_sparse_dir());
+            assert!(has(&index, &[&b]) && b.name() == b"bbb", "survivor unchanged");
+            kani::cover!(new.is(&pending), "refresh failed");
+            kani::cover!(!new.is(&pending), "replacement");
+            std::mem::forget((index, a, b, pending, new));
+            kani::cover!(true, "the end is reached");
+        }
+
         #[kani::unwind(6)]
         #[kani::stub(std::hash::RandomState::new, no_random_state)]
         fn o04_an_entry_is_removed() {

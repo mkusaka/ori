@@ -107,6 +107,8 @@ impl CacheEntry {
     }
 
     pub fn set_oid(&self, oid: &ObjectId) {
+        #[cfg(kani)]
+        proofs::writing();
         self.oid.set(*oid);
     }
 
@@ -116,6 +118,8 @@ impl CacheEntry {
     }
 
     pub fn set_mode(&self, mode: u32) {
+        #[cfg(kani)]
+        proofs::writing();
         self.mode.set(mode);
     }
 
@@ -131,16 +135,22 @@ impl CacheEntry {
 
     /// `ce->ce_flags |= flags`
     pub fn set_flags(&self, flags: u32) {
+        #[cfg(kani)]
+        proofs::writing();
         self.flags.set(self.flags.get() | flags);
     }
 
     /// `ce->ce_flags &= ~flags`
     pub fn clear_flags(&self, flags: u32) {
+        #[cfg(kani)]
+        proofs::writing();
         self.flags.set(self.flags.get() & !flags);
     }
 
     /// `ce->ce_flags = flags`
     pub fn replace_flags(&self, flags: u32) {
+        #[cfg(kani)]
+        proofs::writing();
         self.flags.set(flags);
     }
 
@@ -177,6 +187,8 @@ impl CacheEntry {
     }
 
     pub fn set_size(&self, size: u32) {
+        #[cfg(kani)]
+        proofs::writing();
         self.stat_data.set(StatData { size, ..self.stat_data.get() });
     }
 
@@ -188,6 +200,8 @@ impl CacheEntry {
     /// `copy_cache_entry()`: copies the object name and stat state from `src`,
     /// but not the name or whether the entry is hashed.
     pub fn copy_from(&self, src: &CacheEntry) {
+        #[cfg(kani)]
+        proofs::writing();
         self.stat_data.set(src.stat_data.get());
         self.mode.set(src.mode.get());
         self.flags.set((src.flags.get() & !CE_HASHED) | (self.flags.get() & CE_HASHED));
@@ -251,7 +265,7 @@ unsafe fn release_chunk(ptr: *mut u8) {
             let layout = chunk_layout(head.size);
             dealloc(chunk, layout);
             #[cfg(kani)]
-            proofs::freed();
+            proofs::freed(chunk);
         }
     }
 }

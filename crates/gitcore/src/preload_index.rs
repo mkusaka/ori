@@ -13,7 +13,7 @@ use crate::trace::performance_enter;
 use crate::trace2;
 use crate::wrapper::lstat;
 use std::ops::Range;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::channel;
 use std::thread::{Builder, scope};
 
 /// Mostly randomly chosen maximum thread counts: we cap the parallelism to 20
@@ -37,7 +37,7 @@ pub(crate) fn preload_skip(ce: &CacheEntry) -> bool {
 
 /// Returns the entries that match their files, and the number of calls of
 /// `lstat()`. Finished entries are counted to `progress`.
-fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<Sender<u64>>) -> (Vec<usize>, i64) {
+fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<impl Fn(u64)>) -> (Vec<usize>, i64) {
     let mut cache = CacheDef::default();
     let (mut valid, mut nr_lstat) = (Vec::new(), 0);
     let (mut nr, mut last_nr) = (range.len(), range.len());
@@ -49,7 +49,7 @@ fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<Send
             continue;
         }
         if let Some(progress) = progress.as_ref().filter(|_| left & 31 == 0) {
-            let _ = progress.send((last_nr - left) as u64);
+            progress((last_nr - left) as u64);
             last_nr = left;
         }
         if p.matched.is_some_and(|matched| !matched[i]) || cache.has_symlink_leading_path(ce.name()) {
@@ -67,9 +67,32 @@ fn preload_thread(p: &ThreadData<'_>, range: Range<usize>, progress: Option<Send
         }
     }
     if let Some(progress) = progress {
-        let _ = progress.send(last_nr as u64);
+        progress(last_nr as u64);
     }
     (valid, nr_lstat)
+}
+
+fn apply_valid(entries: &[CeRef], valid: Vec<usize>, mark: impl Fn(&CacheEntry)) {
+    for i in valid {
+        entries[i].mark_uptodate();
+        mark(&entries[i]);
+    }
+}
+
+#[cfg(kani)]
+pub(crate) fn worker_for_proof(entries: UnchangedEntries<'_>, matched: &[bool]) -> (Vec<usize>, i64) {
+    let data = ThreadData {
+        entries,
+        config: MatchConfig::for_proof(),
+        timestamp: CacheTime { sec: 1, nsec: 0 },
+        matched: Some(matched),
+    };
+    preload_thread(&data, 0..2, None::<fn(u64)>)
+}
+
+#[cfg(kani)]
+pub(crate) fn apply_for_proof(entries: &[CeRef], valid: Vec<usize>) {
+    apply_valid(entries, valid, |_| {});
 }
 
 impl IndexState {
@@ -115,7 +138,12 @@ impl IndexState {
             let handles: Vec<_> = (0..nr)
                 .step_by(work)
                 .map(|start| {
-                    let progress = pd.as_ref().map(|_| sender.clone());
+                    let progress = pd.as_ref().map(|_| {
+                        let sender = sender.clone();
+                        move |done| {
+                            let _ = sender.send(done);
+                        }
+                    });
                     Builder::new()
                         .spawn_scoped(s, move || preload_thread(data, start..nr.min(start + work), progress))
                         .unwrap_or_else(|e| die!("unable to create threaded lstat: {}", crate::usage::io_strerror(&e)))
@@ -137,10 +165,7 @@ impl IndexState {
             }
             (valid, sum_lstat)
         });
-        for i in valid {
-            entries[i].mark_uptodate();
-            self.mark_fsmonitor_valid(&entries[i]);
-        }
+        apply_valid(&entries, valid, |ce| self.mark_fsmonitor_valid(ce));
         if let Some(pd) = pd {
             pd.stop();
         }

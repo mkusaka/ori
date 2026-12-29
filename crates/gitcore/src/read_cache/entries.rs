@@ -142,6 +142,13 @@ pub trait Entries: Sized {
             tree_invalidated(old(self).tree(), final(self).tree(), ce.item().name),
     ;
 
+    fn finish_removal(&mut self, ce: &Self::Entry)
+        ensures
+            final(self).items() == old(self).items(),
+            final(self).sparse() == old(self).sparse(),
+            final(self).tree() == old(self).tree(),
+    ;
+
     fn invalidate_untracked(&mut self, ce: &Self::Entry)
         ensures
             final(self).items() == old(self).items(),
@@ -211,6 +218,8 @@ pub trait Entries: Sized {
     fn insert_entry_at(&mut self, pos: usize, ce: &Self::Entry);
     /// `cache_tree_invalidate_path()`
     fn invalidate_cache_tree(&mut self, ce: &Self::Entry);
+    /// `remove_name_hash()` followed by `save_or_free_index_entry()`
+    fn finish_removal(&mut self, ce: &Self::Entry);
     /// `untracked_cache_remove_from_index()`
     fn invalidate_untracked(&mut self, ce: &Self::Entry);
     /// `untracked_cache_add_to_index()`
@@ -379,6 +388,54 @@ pub fn take_marked<E: IndexEntry>(cache: &mut Vec<E>) -> Vec<E> {
         marked_removed(old(cache)@);
     }
     removed
+}
+
+/// After compaction, visit the removed paths in their original order.
+#[cfg_attr(verus_only, verus_spec(
+    ensures
+        final(index).items() == old(index).items(),
+        !invalidate ==> final(index).tree() == old(index).tree(),
+        invalidate && pending(*old(index), removed@) ==> tree_fits(*final(index)),
+))]
+pub fn finish_marked<I: Entries>(index: &mut I, removed: &[I::Entry], invalidate: bool) {
+    #[cfg(verus_only)]
+    proof! { assert(removed@.skip(0) =~= removed@); }
+    let mut i = 0;
+    #[cfg_attr(verus_only, verus_spec(
+        invariant
+            i <= removed.len(),
+            index.items() == old(index).items(),
+            !invalidate ==> index.tree() == old(index).tree(),
+            invalidate && pending(*old(index), removed@) ==> pending(*index, removed@.skip(i as int)),
+        decreases removed.len() - i,
+    ))]
+    while i < removed.len() {
+        let ce = &removed[i];
+        if invalidate {
+            #[cfg(verus_only)]
+            proof_decl! { let ghost before = *index; }
+            index.invalidate_cache_tree(ce);
+            #[cfg(verus_only)]
+            proof! {
+                if pending(*old(index), removed@) {
+                    let rest = removed@.skip(i as int);
+                    assert(rest[0] == *ce);
+                    pending_step(before, *index, rest);
+                    assert(rest.skip(1) =~= removed@.skip(i as int + 1));
+                }
+            }
+            index.invalidate_untracked(ce);
+        }
+        index.finish_removal(ce);
+        i += 1;
+    }
+    #[cfg(verus_only)]
+    proof! {
+        if invalidate && pending(*old(index), removed@) {
+            assert(removed@.skip(i as int) =~= Seq::empty());
+            pending_done(*index);
+        }
+    }
 }
 
 /// The order of the index.

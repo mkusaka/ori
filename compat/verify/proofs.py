@@ -146,6 +146,9 @@ PROOFS = [
         ("collect", ROOT_CALLS, f"roots.{call};", "", "postcondition not satisfied")
         for call in ("indexes()", "refs(&store)", "head(store)", "other_heads()", "rebase()", "reflogs()")
     ]),
+    ("S03", "kani", ON_DISK + "s03_alternate", {"with_index_lock", "finish_index", "seal_index", "commit_locked_index", "commit", "rename", "delete"}, [
+        ("commit_locked_index", DISK, "Some(name) => lock.commit_to(&name),", "Some(_) => lock.commit(),", "alternate publication target"),
+    ]),
     ("S03", "kani", ON_DISK + "s03_names", {"with_index_lock", "finish_index", "seal_index", "commit", "rename", "delete"}, [
         ("commit", SRC + "lockfile.rs", "self.commit_to(&dest)", "self.commit_to(b\"other\")", "rename to protected target"),
     ]),
@@ -217,6 +220,10 @@ PROOFS = [
     ("S11", "kani", "reftable::stack::s11_snapshot", {"open_snapshot"}, [
         ("open_snapshot", STACK, "for name in names {\n        tables.push(open(name)?);", "for name in names.iter().rev() {\n        tables.push(open(name)?);", "open in list order"),
     ]),
+    ('U02', 'kani', 'cache_entry::proofs::u02_worker', CE_POOL | {'get', 'clone', 'preload_skip', 'preload_thread', 'apply_valid'}, [
+        ('preload_thread', SRC + 'preload_index.rs', '        let left = nr;',
+         '        ce.mark_uptodate();\n        ce.clear_flags(CE_UPTODATE);\n        let left = nr;', 'no setter during worker'),
+    ]),
     ('U02', 'kani', 'cache_entry::proofs::u02_views', CE_POOL | {'get', 'clone', 'preload_skip'}, [
         ('preload_skip', SRC + 'preload_index.rs', '    ce.stage() != 0 ||', '    ce.mark_uptodate();\n    ce.stage() != 0 ||', 'read only'),
         ('get', CE, '        &self.0[i]\n', '        &self.0[0]\n', 'selected entry'),
@@ -226,6 +233,9 @@ PROOFS = [
     ]),
     ('U01', 'kani', 'cache_entry::proofs::u01_lifetime', CE_POOL | {'clone'}, [
         ('release_chunk', CE, 'if refs == 0 {', 'if refs == 0 && false {', 'last owner frees'),
+    ]),
+    ('U01', 'kani', 'cache_entry::proofs::u01_retained', CE_POOL | {'swap', 'alloc_after', 'into_entries', 'clone'}, [
+        ('clone', CE, 'head.refs.set(head.refs.get() + 1);\n        CeRef(self.0)', 'CeRef(self.0)', 'no live chunk freed'),
     ]),
     ('U01', 'kani', 'cache_entry::proofs::u01_rollover', CE_POOL, []),
     ('U01', 'kani', 'cache_entry::proofs::u01_transfer', CE_POOL | {'swap', 'alloc_after', 'into_entries'}, [
@@ -490,6 +500,13 @@ PROOFS = [
     ("E15", "kani", ON_DISK + "e15_fields_are_stored_sha256", {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
         ("store_entry", DISK, "    ce.set_oid(&fields.oid);\n    size", "    size", "the hash"),
     ]),
+    *[("E15", "kani", ON_DISK + "e15_prefix_" + layout, {"create_from_disk", "store_entry", "CePool::alloc", "parse_entry", "parse_fields"}, [
+        ("store_entry", DISK, "    let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);\n"
+         "    let fields = parse_fields(ondisk, algo);\n    ce.stat_data.set(fields.stat_data);\n    ce.set_mode(fields.mode);",
+         "    let fields = parse_fields(ondisk, algo);\n    out.last().unwrap().set_mode(fields.mode);\n"
+         "    let ce = out.alloc_after(algo.null_oid(), copy_len, &ondisk[suffix]);\n    ce.stat_data.set(fields.stat_data);",
+         "previous mode unchanged"),
+    ]) for layout in ("same", "roll")],
     ("E15", "kani", ON_DISK + "e15_name_is_stored", {"store_entry", "CePool::alloc", "parse_fields"}, [
         ("CePool::alloc", ENTRY, "dst.add(base.len()).copy_from_nonoverlapping(", "dst.copy_from_nonoverlapping(", "the name"),
     ]),
@@ -725,6 +742,9 @@ PROOFS = [
     ("O03", "kani", IN_CORE + "o03_valid_path_has_no_empty_component", {"verify_components"}, [
         ("verify_components", INDEX, "                Some(b'/') => return VerifyPath::Invalid,\n", "", "no empty component"),
     ]),
+    ("O04", "kani", IN_CORE + "o04_dense_rename", {"refresh_cache_ent", "renamed", "refreshed", "clone"}, [
+        ("refresh_cache_ent", INDEX, "let updated = self.make_empty_entry(ce.name());", 'let updated = self.make_empty_entry(b"aaa");', "rename key"),
+    ]),
     ("O04", "kani", IN_CORE + "o04_an_entry_is_removed", {"IndexState::remove_entry_at"}, [
         ("IndexState::remove_entry_at", INDEX_ENTRIES, "    cache.remove(pos);\n", "    cache.swap_remove(pos);\n", "only this one is gone"),
     ]),
@@ -876,6 +896,8 @@ PROOFS = [
          "postcondition not satisfied"),
     ]),
     ("I04", "verus", "compat/verify/index.rs", set(), [
+        ("", INDEX_ENTRIES, "        if invalidate {\n", "        if invalidate && i + 1 < removed.len() {\n",
+         "invariant not satisfied at end of loop body"),
         # The parts above the path stay valid.
         ("", TREE_COUNTS, "        self.entry_count = -1;\n", "", "precondition not satisfied"),
         ("", TREE_COUNTS, "                    self.down.remove(pos);\n", "", "precondition not satisfied"),

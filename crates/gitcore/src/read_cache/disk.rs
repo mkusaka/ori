@@ -1417,6 +1417,53 @@ mod proofs {
 
     use crate::tempfile::publication as io;
 
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn alternate_name(_: &Text) -> Option<Vec<u8>> {
+        Some(b"other".to_vec())
+    }
+
+    #[allow(dead_code, reason = "only named by attributes")]
+    fn alternate_rename(from: &[u8], to: &[u8]) -> i32 {
+        assert!(to == b"other", "alternate publication target");
+        // Reuse the normal descriptor and phase observer after checking the actual destination.
+        io::rename(from, b"index")
+    }
+
+    reporting! {
+    #[kani::stub(crate::wrapper::close, io::close)]
+    #[kani::stub(crate::wrapper::rmdir_or_warn, io::no_directory)]
+    #[kani::unwind(24)]
+    #[kani::stub(crate::tempfile::Tempfile::deactivate, io::deactivate)]
+    #[kani::stub(crate::wrapper::rename, alternate_rename)]
+    #[kani::stub(crate::wrapper::unlink_or_warn, io::unlink)]
+    #[kani::stub(crate::usage::errno, io::errno)]
+    #[kani::stub(crate::usage::set_errno, io::set_errno)]
+    #[kani::stub(Text::get, alternate_name)]
+    fn s03_alternate() {
+        let (data, closed, fail, flags): (bool, bool, bool, u32) = kani::any();
+        let mut lock = LockFile::held_for_proof(io::start(false, closed, fail));
+        let result = with_index_lock(&mut lock, flags, false, |lock| {
+            finish_index(lock, flags, |lock| data && seal_index(
+                flags, ALTERNATE_INDEX_OUTPUT.get().is_some(), |options| {
+                    assert!(options & CSUM_HASH_IN_STREAM != 0 && options & CSUM_FSYNC == 0);
+                    io::sealed();
+                }, || lock.temp().close()), commit_locked_index, LockFile::close, || {})
+        });
+        let commit = flags & COMMIT_LOCK != 0;
+        let written = data && closed;
+        assert!(result == (written && (!commit || !fail)));
+        assert!(lock.is_locked() != commit);
+        let phase = if commit { if result { 3 } else { 4 } } else { u8::from(written) };
+        assert!(io::phase() == phase, "alternate lock lifecycle");
+        kani::cover!(commit & result, "alternate committed");
+        kani::cover!(commit & written & fail, "rename failed");
+        kani::cover!(commit & data & !closed, "close failed");
+        kani::cover!(!commit & result, "caller owns lock");
+        std::mem::forget(lock);
+        kani::cover!(true, "the end is reached");
+    }
+    }
+
     fn seal_for_publication(temp: &mut Tempfile, flags: u32) -> bool {
         seal_index(
             flags,
@@ -1764,7 +1811,63 @@ mod proofs {
         std::mem::forget(entries);
     }
 
+    fn prefixed(roll: bool) {
+        let algo = HashAlgo::Sha1;
+        let mut out = SendEntries::with_capacity(3);
+        if roll {
+            out.alloc_after(algo.null_oid(), 0, &[b'a'; 256]);
+        }
+        let prev = out.alloc_after(algo.null_oid(), 0, b"old");
+        prev.set_mode(7);
+        let snapshot = (prev.mode(), prev.flags(), prev.stat_data.get(), prev.oid());
+        // Offset 1, 60 field bytes, flags with length 3, strip one, suffix and NUL, then a sentinel.
+        let mut map = [0u8; 67];
+        let head: [u8; 60] = kani::any();
+        map[1..61].copy_from_slice(&head);
+        let suffix = any_name::<1>()[0];
+        map[61..].copy_from_slice(&[0x90, 3, 1, suffix, 0, 42]);
+        let size = 65;
+        let bad = create_from_disk(&mut out, &map[..61], 4, algo, 1, false);
+        kani::cover!(bad.is_err(), "missing flags");
+        assert!(bad.is_err());
+        // Separate parsing (e15_entry_sha1_is_total) from storage: the concrete v4 header
+        // above strips one byte from "old" and adds one byte at offset 63 of the entry.
+        let parsed = ParsedEntry { flags: 0x9003, copy_len: 2, suffix: 63..64, size };
+        assert!(store_entry(&mut out, &map[1..], algo, parsed) == size, "compressed advance");
+        let entries = out.into_entries();
+        let i = if roll { 2 } else { 1 };
+        assert!(entries.len() == i + 1, "only one append");
+        let prev = &entries[i - 1];
+        assert!(prev.mode() == snapshot.0, "previous mode unchanged");
+        assert!(prev.flags() == snapshot.1 && prev.stat_data.get() == snapshot.2);
+        assert!(prev.name() == b"old");
+        let ce = &entries[i];
+        let fields = parse_fields(&head, algo);
+        assert!(ce.mode() == fields.mode && ce.stat_data.get() == fields.stat_data);
+        let (old, new) = (prev.oid(), ce.oid());
+        for j in 0..5 {
+            assert!(be32(old.raw(), 4 * j) == be32(snapshot.3.raw(), 4 * j));
+            assert!(be32(new.raw(), 4 * j) == be32(fields.oid.raw(), 4 * j));
+        }
+        assert!(ce.flags() == 0x9000 && ce.name() == [b'o', b'l', suffix]);
+        std::mem::forget(entries);
+    }
+
     reporting! {
+        #[kani::unwind(8)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_prefix_same() {
+            prefixed(false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        #[kani::unwind(8)]
+        #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
+        fn e15_prefix_roll() {
+            prefixed(true);
+            kani::cover!(true, "the end is reached");
+        }
+
         #[kani::unwind(12)]
         #[kani::stub(crate::usage::report_msg, crate::proofs::reports::report_msg)]
         fn e15_name_is_stored() {

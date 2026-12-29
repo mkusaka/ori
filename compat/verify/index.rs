@@ -312,6 +312,105 @@ pub proof fn filter_next<E: IndexEntry>(s: Seq<E>, n: int)
     }
 }
 
+/// One step through the two filters used by take_marked. A negative result means no marks remain.
+proof fn first_marked<E: IndexEntry>(s: Seq<E>) -> (pos: int)
+    ensures
+        ({
+            let (mark, keep) = (|e: E| e.item().removed, |e: E| !e.item().removed);
+            if s.filter(mark).len() == 0 {
+                pos == -1 && s.filter(keep) == s
+            } else {
+                &&& 0 <= pos < s.len()
+                &&& s[pos] == s.filter(mark)[0]
+                &&& s.remove(pos).filter(keep) == s.filter(keep)
+                &&& s.remove(pos).filter(mark) == s.filter(mark).skip(1)
+            }
+        }),
+    decreases s.len(),
+{
+    reveal(Seq::filter);
+    if s.len() == 0 { return -1; }
+    let t = s.drop_last();
+    let pos = first_marked(t);
+    let mark = |e: E| e.item().removed;
+    if t.filter(mark).len() == 0 {
+        if s.last().item().removed {
+            assert(s.remove(s.len() - 1) =~= t);
+            assert(s.filter(mark).skip(1) =~= t.filter(mark));
+            s.len() - 1
+        } else {
+            assert(t.push(s.last()) =~= s);
+            -1
+        }
+    } else {
+        assert(s.remove(pos).drop_last() =~= t.remove(pos));
+        assert(s.remove(pos).last() == s.last());
+        assert(s.filter(mark)[0] == t.filter(mark)[0]);
+        if s.last().item().removed {
+            assert(s.filter(mark).skip(1) =~= t.filter(mark).skip(1).push(s.last()));
+        }
+        pos
+    }
+}
+
+/// The physical list has already been compacted. The tree fits a ghost list with precisely the pending paths still in it.
+pub open spec fn pending<I: Entries>(index: I, rest: Seq<I::Entry>) -> bool {
+    exists|s: Seq<I::Entry>| {
+        &&& increasing(#[trigger] items(s))
+        &&& items(s.filter(|e: I::Entry| !e.item().removed)) == index.items()
+        &&& s.filter(|e: I::Entry| e.item().removed) == rest
+        &&& (index.tree() matches Some(it) ==> fits(it, Seq::empty(), items(s)))
+    }
+}
+
+/// Connect the two postconditions of take_marked to the initial traversal invariant.
+pub proof fn after_compaction<I: Entries>(index: I, s: Seq<I::Entry>, rest: Seq<I::Entry>)
+    requires
+        increasing(items(s)),
+        index.tree() matches Some(it) ==> fits(it, Seq::empty(), items(s)),
+        index.items() == items(s.filter(|e: I::Entry| !e.item().removed)),
+        rest == s.filter(|e: I::Entry| e.item().removed),
+    ensures pending(index, rest),
+{
+    assert(increasing(items(s)));
+}
+
+pub proof fn pending_step<I: Entries>(a: I, b: I, rest: Seq<I::Entry>)
+    requires
+        pending(a, rest), rest.len() > 0, a.items() == b.items(),
+        tree_invalidated(a.tree(), b.tree(), rest[0].item().name),
+    ensures pending(b, rest.skip(1)),
+{
+    let s = choose|s: Seq<I::Entry>| {
+        &&& increasing(#[trigger] items(s))
+        &&& items(s.filter(|e: I::Entry| !e.item().removed)) == a.items()
+        &&& s.filter(|e: I::Entry| e.item().removed) == rest
+        &&& (a.tree() matches Some(it) ==> fits(it, Seq::empty(), items(s)))
+    };
+    let pos = first_marked(s);
+    let t = s.remove(pos);
+    assert(items(t) =~= items(s).remove(pos));
+    assert(items(s)[pos] == rest[0].item());
+    removed_one(items(s), pos);
+    removing_is_at_the_path(items(s), pos);
+    follows_when_invalidated(a.tree(), b.tree(), items(s), rest[0].item().name);
+    fits_after_the_change(b.tree(), items(s), items(t), rest[0].item().name);
+    assert(increasing(items(t)));
+}
+
+pub proof fn pending_done<I: Entries>(index: I)
+    requires pending(index, Seq::empty()),
+    ensures tree_fits(index),
+{
+    let s = choose|s: Seq<I::Entry>| {
+        &&& increasing(#[trigger] items(s))
+        &&& items(s.filter(|e: I::Entry| !e.item().removed)) == index.items()
+        &&& s.filter(|e: I::Entry| e.item().removed) == Seq::empty()
+        &&& (index.tree() matches Some(it) ==> fits(it, Seq::empty(), items(s)))
+    };
+    first_marked(s);
+}
+
 /// Those that are left stay sorted.
 pub proof fn marked_removed<E: IndexEntry>(s: Seq<E>)
     ensures
