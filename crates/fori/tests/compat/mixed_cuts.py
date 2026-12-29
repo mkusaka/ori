@@ -65,6 +65,7 @@ def verify_graph(repo, dropped_ids):
     print('refresh graph after explicit cuts', missing, flush=True)
     repo.setup('commit-graph', 'write', '--reachable')
     repo.setup(*command)
+    return tuple(missing)
 
 
 def controls():

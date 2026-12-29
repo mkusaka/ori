@@ -21,7 +21,7 @@ use std::{
 struct Options {
     depth: Option<fori_net::protocol::Depth>,
     atomic: bool,
-    filter: bool,
+    filter: Option<fori_net::protocol::BlobFilter>,
     register: bool,
     keep: bool,
     dry_run: bool,
@@ -91,8 +91,10 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
         }
         match opt {
             b"--" => options = false,
-            b"--filter=blob:none" => opts.filter = true,
-            b"--filter" if argv.next() == Some(b"blob:none") => opts.filter = true,
+            b"--filter" => {
+                opts.filter = Some(receive::blob_filter(argv.next().ok_or_else(|| Error::invalid("missing filter"))?)?)
+            }
+            _ if let Some(v) = opt.strip_prefix(b"--filter=") => opts.filter = Some(receive::blob_filter(v)?),
             b"-k" | b"--keep" => opts.keep = true,
             b"--prefetch" => opts.prefetch = true,
             b"--update-shallow" => opts.update_shallow = true,
@@ -158,8 +160,8 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
                 return Err(Error::invalid("invalid remote name"));
             }
             transfer::check_url(config, &remote.url)?;
-            if remote.field(config, b".partialclonefilter")?.last().is_some_and(|v| *v != b"blob:none") {
-                return Err(Error::unsupported("partial clone filter"));
+            if let Some(value) = remote.field(config, b".partialclonefilter")?.last() {
+                receive::blob_filter(value)?;
             }
             if remote.field(config, b".tagopt")?.last().is_some_and(|v| !matches!(*v, b"--tags" | b"--no-tags")) {
                 return Err(Error::unsupported("remote tag policy"));
@@ -177,21 +179,21 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     let mut rest = positional.into_iter();
     let remote = config::fetch_remote(config, Some(layout), rest.next())?;
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
-    if configured_filter.is_some_and(|v| v != b"blob:none") {
-        return Err(Error::unsupported("partial clone filter"));
-    }
+    let configured_filter = configured_filter.map(receive::blob_filter).transpose()?;
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
         || std::str::from_utf8(remote.name)
             .ok()
             .map(|name| config.boolean(&format!("remote.{name}.promisor"), false))
             .transpose()?
             .unwrap_or(false);
-    if opts.filter && !promisor && !config::names(config).contains(remote.name) {
+    if opts.filter.is_some() && !promisor && !config::names(config).contains(remote.name) {
         return Err(Error::unsupported("filtered fetch without named remote"));
     }
-    opts.register = opts.filter && (!promisor || configured_filter.is_none());
-    opts.filter |= promisor && configured_filter.is_some();
-    if layout.partial_clone.is_some() && !opts.filter {
+    opts.register = opts.filter.is_some() && (!promisor || configured_filter.is_none());
+    if promisor {
+        opts.filter = opts.filter.or(configured_filter);
+    }
+    if layout.partial_clone.is_some() && opts.filter.is_none() {
         return Err(Error::unsupported("partial fetch without blob:none"));
     }
     if opts.prune_tags.is_none() {
@@ -277,7 +279,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
 }
 
 fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString]) -> Result<ExitStatus> {
-    if opts.atomic || opts.depth.is_some() || opts.filter || opts.set_upstream {
+    if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
     // Git builtin/fetch.c:fetch_multiple clears the head once; each
@@ -398,7 +400,8 @@ fn fetch<H: HashKind>(
     if opts.update_shallow {
         options.update_shallow();
     }
-    if opts.filter {
+    if let Some(filter) = opts.filter {
+        options.filter = filter;
         if !session.supports_filter() {
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
@@ -434,7 +437,7 @@ fn fetch<H: HashKind>(
         }
     }
     if opts.register && !opts.dry_run {
-        receive::register(ctx, remote.name)?;
+        receive::register(ctx, remote.name, options.filter)?;
     }
     let write_head = !opts.dry_run && !opts.no_head;
     // Ordinary pruning has its own transaction, before pack negotiation.

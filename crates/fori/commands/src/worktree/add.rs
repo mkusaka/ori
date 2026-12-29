@@ -154,6 +154,31 @@ pub(super) fn links(
     }
 }
 
+// A new checkout inherits worktree settings, but is never bare and must
+// not inherit an explicit path pointing back at its creator's worktree.
+fn inherited_config(ctx: &Context<'_>) -> Result<Option<Vec<u8>>> {
+    use crate::config::{Matcher, Outcome, Request, edit};
+    if !ctx.repo.config.boolean("extensions.worktreeconfig", false)? {
+        return Ok(None);
+    }
+    let Some((config, mut bytes)) = super::per_tree_config(&ctx.repo.layout.git_dir)? else {
+        return Ok(None);
+    };
+    for key in [b"core.bare".as_slice(), b"core.worktree"] {
+        if key == b"core.bare" && !config.boolean("core.bare", false)? {
+            continue;
+        }
+        let mut next = Vec::new();
+        let request = Request::Pair { key, value: None, matcher: Matcher::Any, all: false, append: false };
+        match edit::rewrite(&bytes, request, &mut next)? {
+            Outcome::Changed => bytes = next,
+            Outcome::Missing => (),
+            Outcome::Multiple => return Err(Error::unsupported("multiple worktree config paths")),
+        }
+    }
+    Ok(Some(bytes))
+}
+
 fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool> {
     let mut page = fori_refs::RefPage::default();
     store.read_batch(fori_refs::Query::Prefix { prefix, after: None }, &mut page)?;
@@ -247,7 +272,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         return Err(Error::invalid("the option '--reason' requires '--lock'"));
     }
     let relative = link_format(ctx, relative)?;
-    for key in ["core.sparsecheckout", "extensions.worktreeconfig", "submodule.recurse"] {
+    let inherited = inherited_config(ctx)?;
+    for key in ["core.sparsecheckout", "submodule.recurse"] {
         if ctx.repo.config.boolean(key, false)? {
             return Err(Error::unsupported("worktree add configuration"));
         }
@@ -467,6 +493,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     refs::publish_as(ctx, &*child_store, &[edit], &committer)?;
     if orphan {
         refs::publish_as(ctx, &*child_store, &[Edit { expected: Expected::Any, ..edit }], &committer)?;
+    }
+    if let Some(bytes) = inherited {
+        put(&dir.join("config.worktree"), &bytes)?;
     }
     if checkout {
         let repo = Repository::discover(&root, &ctx.overrides)?;

@@ -68,6 +68,11 @@ impl<H: HashKind> Tree<H> {
             return Ok(());
         }
         validate(path)?;
+        if item.is_some_and(|entry| entry.mode == 0o120000)
+            && path.rsplit(|&b| b == b'/').next().is_some_and(|file| file.eq_ignore_ascii_case(b".gitmodules"))
+        {
+            return Err(Error::invalid(".gitmodules cannot be a symbolic link"));
+        }
         self.edit(objects, path, item)
     }
 

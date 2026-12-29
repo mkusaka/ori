@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, config, refs::branch_name, revision, transfer::refspec::Spec};
+use crate::{Context, ExitStatus, config, revision, transfer::refspec::Spec};
 use fori_core::{Error, HashKind, Result};
 use fori_refs::{RefName, RefStore};
 use fori_repo::Config;
@@ -44,7 +44,8 @@ fn field<'a>(config: &'a Config, name: &[u8], suffix: &[u8]) -> Option<&'a [u8]>
 }
 
 fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Result<Option<(&'a [u8], Vec<u8>)>> {
-    let mut found = None;
+    let mut found: Option<(&[u8], Vec<u8>)> = None;
+    let mut ambiguous = Vec::new();
     for (_, key, value) in config.entries() {
         let Some(owner) = key.strip_prefix(b"remote.").and_then(|k| k.strip_suffix(b".fetch")) else { continue };
         if remote.is_some_and(|r| r != owner) {
@@ -59,10 +60,35 @@ fn mappings<'a>(config: &'a Config, remote: Option<&[u8]>, name: &[u8]) -> Resul
         }
         let mut expanded = Vec::new();
         spec.expand(name, &mut expanded)?;
-        if found.is_some_and(|(previous, _): (&[u8], Vec<u8>)| previous != owner) {
-            return Err(Error::invalid("ambiguous tracking information"));
+        if let Some((previous, _)) = &found
+            && *previous != owner
+        {
+            if ambiguous.is_empty() {
+                ambiguous.push(*previous);
+            }
+            if !ambiguous.contains(&owner) {
+                ambiguous.push(owner);
+            }
         }
         found = Some((owner, expanded));
+    }
+    if !ambiguous.is_empty() {
+        let name = String::from_utf8_lossy(name);
+        let mut msg = format!("not tracking: ambiguous information for ref '{name}'");
+        if config.boolean("advice.ambiguousfetchrefspec", true)? {
+            msg.push_str(&format!("\nhint: There are multiple remotes whose fetch refspecs map to the remote\nhint: tracking ref '{name}':"));
+            for owner in ambiguous {
+                msg.push_str("\nhint:   ");
+                msg.push_str(&String::from_utf8_lossy(owner));
+            }
+            msg.push_str(concat!(
+                "\nhint:\nhint: This is typically a configuration error.\nhint:\n",
+                "hint: To support setting up tracking branches, ensure that\n",
+                "hint: different remotes' fetch refspecs map into different\n",
+                "hint: tracking namespaces."
+            ));
+        }
+        return Err(Error::invalid(msg));
     }
     Ok(found)
 }
@@ -185,7 +211,7 @@ pub(super) fn update<H: HashKind>(
         return Ok(ExitStatus::Usage);
     }
     let full = match opts.names.first() {
-        Some(short) => branch_name(ctx, short)?,
+        Some(short) => super::local_name(ctx, store, short)?,
         None => store.resolve(RefName::new(b"HEAD")?)?.name,
     };
     let short = full.strip_prefix(b"refs/heads/").ok_or_else(|| {

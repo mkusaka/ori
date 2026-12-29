@@ -2,6 +2,10 @@ name: fori profile
 on:
   workflow_dispatch:
     inputs:
+      startup:
+        description: Measure short commands and loader controls on Linux and macOS
+        type: boolean
+        default: false
       strace:
         description: File traces and isolated perf for short read commands on small and linux
         type: boolean
@@ -15,7 +19,37 @@ on:
 permissions:
   contents: read
 jobs:
+  startup:
+    if: inputs.startup || startsWith(github.ref_name, 'fori-ci/profile-start')
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      OPS: ${{ inputs.operations }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          flags=()
+          if [[ -n "$OPS" ]]; then
+            read -ra names <<< "$OPS"
+            flags+=(--ops "${names[@]}")
+          fi
+          python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: startup-profile-${{ matrix.os }}
+          path: startup/
   plan:
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

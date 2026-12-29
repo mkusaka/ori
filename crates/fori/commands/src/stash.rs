@@ -205,6 +205,8 @@ pub(crate) fn create<H: HashKind>(
     let (mut quiet, mut keep) = (false, false);
     let mut include = None;
     let mut staged = false;
+    let mut patch = false;
+    let mut settings = crate::add::patch::Settings::default();
     let mut paths = Vec::new();
     let mut message = Vec::new();
     if push {
@@ -215,6 +217,8 @@ pub(crate) fn create<H: HashKind>(
                     let Some(msg) = args.next() else { return Ok(ExitStatus::Usage) };
                     message = msg.as_bytes().to_vec();
                 }
+                b"-p" | b"--patch" => patch = true,
+                option if settings.option(option, &mut args)? => (),
                 b"-k" | b"--keep-index" => keep = true,
                 b"-S" | b"--staged" => staged = true,
                 b"-u" | b"--include-untracked" => include = Some(fori_work::Untracked::All),
@@ -230,6 +234,10 @@ pub(crate) fn create<H: HashKind>(
         }
     } else {
         message = args.iter().map(|arg| arg.as_bytes()).collect::<Vec<_>>().join(&b' ');
+    }
+    settings.check(patch)?;
+    if patch && (staged || include.is_some() || quiet || capture.is_some()) {
+        return Err(Error::unsupported("combined interactive stash options"));
     }
     if staged && include.is_some() {
         eprintln!("Can't use --staged and --include-untracked or --all at the same time");
@@ -310,6 +318,20 @@ pub(crate) fn create<H: HashKind>(
         return Ok(ExitStatus::Fatal);
     }
     let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree));
+    if patch {
+        if !exact && !fori_diff::merge::staged_paths(&Store(&objects), base.tree, index)?.is_empty() {
+            return Err(Error::unsupported("interactive stash with staged changes"));
+        }
+        let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
+        settings.apply(&mut unified);
+        return crate::restore::patch::stash(ctx, &objects, snapshot, spec, unified, |ctx, work_tree| {
+            let index_message = [b"index on ".as_slice(), &label, b"\n"].concat();
+            let saved = commit(&objects, base.tree, &[id], &ident, &index_message)?;
+            let stash = commit(&objects, work_tree, &[id, saved], &ident, &summary)?;
+            save(ctx, store, stash, &summary)?;
+            ctx.line(&[b"Saved working directory and index state ".as_slice(), &summary].concat())
+        });
+    }
     if push && !exact {
         crate::checkout_index::preflight_tree(ctx, &objects, base.tree)?;
     }

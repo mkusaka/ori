@@ -27,13 +27,23 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let Some(value) =
                     arg.strip_prefix(b"--ref-storage-format=").or_else(|| arg.strip_prefix(b"--ref-format="))
                 else {
+                    if arg.starts_with(b"-") {
+                        return Err(Error::unsupported("reference migration option"));
+                    }
+                    eprintln!("usage: too many arguments");
                     return Ok(ExitStatus::Usage);
                 };
                 target = Some(value);
             }
         }
     }
-    let Some(target) = target else { return Ok(ExitStatus::Usage) };
+    let Some(target) = target else {
+        eprintln!("usage: missing --ref-storage-format=<format>");
+        return Ok(ExitStatus::Usage);
+    };
+    if target.contains(&b':') {
+        return Err(Error::unsupported("reference storage URI migration"));
+    }
     let storage = match target {
         b"files" => RefStorage::Files,
         b"reftable" => RefStorage::Reftable,
@@ -103,8 +113,10 @@ fn migrate<H: HashKind>(ctx: &mut Context<'_>, storage: RefStorage, logs: bool, 
     }
     let Some(lock) = lock else {
         stage.keep = true;
+        let display =
+            if ctx.repo.dot_git_here() { stage.dir.strip_prefix(&ctx.cwd).unwrap_or(&stage.dir) } else { &stage.dir };
         ctx.line(
-            format!("Finished dry-run migration of refs, the result can be found at '{}'", stage.dir.display())
+            format!("Finished dry-run migration of refs, the result can be found at '{}'", display.display())
                 .as_bytes(),
         )?;
         return Ok(ExitStatus::Success);

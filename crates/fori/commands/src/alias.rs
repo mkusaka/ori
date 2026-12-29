@@ -1,5 +1,6 @@
 //! Resolve commands only after the builtin lookup misses. Never use a dashed
 //! upstream helper as an implementation of a missing builtin.
+mod correct;
 use crate::ExitStatus;
 use fori_core::{Error, Reason, Result, child};
 use fori_repo::{Config, DiscoverOptions, Repository};
@@ -91,6 +92,10 @@ fn inherit_config(cmd: &mut Command, overrides: &[OsString]) -> Result<()> {
 // The human GIT_TRACE stream quotes empty arguments and shell punctuation.
 // Keep it separate from trace2's machine-readable event and perf streams.
 pub(super) fn trace<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) {
+    let _ = io::stderr().write_all(&trace_line(label, args));
+}
+
+pub(super) fn trace_line<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) -> Vec<u8> {
     let mut line = format!("trace: {label}:").into_bytes();
     for arg in args {
         let word = arg.as_bytes();
@@ -110,7 +115,7 @@ pub(super) fn trace<'a>(label: &str, args: impl Iterator<Item = &'a OsStr>) {
         }
     }
     line.push(b'\n');
-    let _ = io::stderr().write_all(&line);
+    line
 }
 
 fn tracing() -> bool {
@@ -172,7 +177,7 @@ pub(super) fn resolve(
             return Ok(done);
         }
     }
-    if let Some(alias) = configured(name, args, cwd, options, seen, exec)? {
+    if let Some(alias) = resolve_config(name, args, cwd, options, seen, exec, true)? {
         return Ok(alias);
     }
     let _ = writeln!(io::stderr(), "git: '{}' is not a git command. See 'git --help'.", name.to_string_lossy());
@@ -189,6 +194,18 @@ pub(super) fn configured(
     seen: &mut Vec<OsString>,
     exec: Option<&OsStr>,
 ) -> Result<Option<Resolution>> {
+    resolve_config(name, args, cwd, options, seen, exec, false)
+}
+
+fn resolve_config(
+    name: &OsStr,
+    args: &[OsString],
+    cwd: &Path,
+    options: &DiscoverOptions<'_>,
+    seen: &mut Vec<OsString>,
+    exec: Option<&OsStr>,
+    suggest: bool,
+) -> Result<Option<Resolution>> {
     let key = name.as_bytes();
     let repo = match Repository::discover_with(cwd, options) {
         Ok(repo) => Some(repo),
@@ -203,6 +220,10 @@ pub(super) fn configured(
         &standalone
     };
     let Some(value) = lookup(config, key)? else {
+        if suggest && seen.is_empty() {
+            seen.push(name.to_owned());
+            return correct::suggest(name, args, config, cwd, exec).map(Some);
+        }
         return Ok(None);
     };
     if matches!(args,[arg] if arg=="-h") {

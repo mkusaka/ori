@@ -23,8 +23,22 @@ fn malformed() -> Error {
 
 impl<'a, H: HashKind> PackedRefs<'a, H> {
     pub fn parse(input: &'a [u8]) -> Result<Self> {
+        Self::parse_in(input, None)
+    }
+
+    pub(crate) fn parse_in(input: &'a [u8], common: Option<&std::path::Path>) -> Result<Self> {
+        let bad_line = |reason: &str, line: &[u8]| {
+            let Some(common) = common else { return malformed() };
+            let path = common.join("packed-refs");
+            let display = std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(&path);
+            Error::invalid(format!("{reason} line in {}: {}", display.display(), String::from_utf8_lossy(line)))
+        };
         let Some(body) = input.strip_suffix(b"\n") else {
-            return if input.is_empty() { Ok(Self(Vec::new())) } else { Err(malformed()) };
+            return if input.is_empty() {
+                Ok(Self(Vec::new()))
+            } else {
+                Err(bad_line("unterminated", input.rsplit(|b| *b == b'\n').next().unwrap_or_default()))
+            };
         };
         let mut lines = body.split(|b| *b == b'\n').peekable();
         let mut tags = false;
@@ -43,10 +57,11 @@ impl<'a, H: HashKind> PackedRefs<'a, H> {
         }
         let mut records = Vec::new();
         while let Some(line) = lines.next() {
+            let unexpected = || bad_line("unexpected", line);
             let (hex, rest) =
-                line.split_at_checked(H::LEN.checked_mul(2).ok_or_else(malformed)?).ok_or_else(malformed)?;
-            let id = Id::from_hex(hex).ok_or_else(malformed)?;
-            let name = RefName::new(rest.strip_prefix(b" ").ok_or_else(malformed)?).map_err(|_| malformed())?;
+                line.split_at_checked(H::LEN.checked_mul(2).ok_or_else(malformed)?).ok_or_else(unexpected)?;
+            let id = Id::from_hex(hex).ok_or_else(unexpected)?;
+            let name = RefName::new(rest.strip_prefix(b" ").ok_or_else(unexpected)?).map_err(|_| unexpected())?;
             let peel = if let Some(line) = lines.next_if(|line| line.starts_with(b"^")) {
                 Peel::Peeled(Id::from_hex(line.get(1..).ok_or_else(malformed)?).ok_or_else(malformed)?)
             } else if all || (tags && name.as_bytes().starts_with(b"refs/tags/")) {

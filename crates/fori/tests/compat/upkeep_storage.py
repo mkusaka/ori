@@ -429,6 +429,37 @@ def check_batches(repo, tool):
                 assert snapshots == expected, (commands, snapshots, expected)
 
 
+def check_bases(repo, tool):
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    repo.setup('repack', '-adn')
+    for i in range(2):
+        repo.write('a', f'commit {i}\n'.encode() + bytes(range(256)) * i)
+        repo.setup('commit', '-qam', f'commit {i}')
+        repo.setup('repack', '-dn')
+    sizes = sorted(p.stat().st_size for p in directory.glob('*.pack'))
+    assert len(sizes) == 3 and sizes[-1] > sizes[-2]
+    before = objects(repo)
+    saved = repo.base / 'saved'
+    shutil.copytree(repo.root, saved)
+    for threshold, extra in [(0, ['--keep-largest-pack']), (sizes[-1], []), (1, []),
+                             (1, ['--no-keep-largest-pack']), (1, ['--auto'])]:
+        for binary in (repo.git, tool):
+            shutil.rmtree(repo.root)
+            shutil.copytree(saved, repo.root)
+            candidate(repo, binary, '-c', 'gc.auto=1', '-c', 'gc.autoPackLimit=2',
+                      '-c', f'gc.bigPackThreshold={threshold}', 'gc', '--no-detach', *extra)
+            assert objects(repo) == before
+            assert not list(directory.glob('*.keep'))
+            repo.setup('fsck', '--full')
+            groups = sorted([row.split()[1] for row in repo.setup('show-index', data=idx.read_bytes()).splitlines()]
+                            for idx in directory.glob('*.idx'))
+            if binary == repo.git:
+                expected = groups
+            else:
+                assert groups == expected, (threshold, extra, groups, expected)
+
+
 def check_packs(repo, tool, case):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -470,14 +501,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'filter-preflight':
+            if case == 'bases':
+                check_bases(repo, args.fori.resolve())
+            elif case == 'filter-preflight':
                 check_filter_preflight(repo, args.fori.resolve())
             elif case == 'empty-midx':
                 check_empty_midx(repo, args.fori.resolve())

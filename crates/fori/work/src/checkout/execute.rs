@@ -18,6 +18,7 @@ pub struct Worktree {
     cwd: fs::Stat,
     symlinks: bool,
     ignore_case: bool,
+    cloning: bool,
     precompose: fori_repo::Precompose,
     workers: usize,
     threshold: usize,
@@ -112,6 +113,13 @@ impl<H: HashKind> BatchWriter<'_, H> {
 }
 
 impl Worktree {
+    /// A clone keeps a directory when a tree symlink aliases it and
+    /// reports collisions only after checking actual disk identities.
+    pub fn for_clone(mut self) -> Self {
+        self.cloning = true;
+        self
+    }
+
     pub fn open(root: &Path, config: &Config) -> Result<Self> {
         let root = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
             .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -124,6 +132,7 @@ impl Worktree {
             cwd,
             symlinks: config.boolean("core.symlinks", true)?,
             ignore_case: config.boolean("core.ignorecase", false)?,
+            cloning: false,
             precompose: fori_repo::Precompose::new(config)?,
             workers,
             threshold,
@@ -478,6 +487,12 @@ impl Worktree {
         let mut failure = None;
         let mut parent = None;
         for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
+            if self.cloning
+                && item.mode == 0o120000
+                && self.stat(*name)?.is_some_and(|file| file.mode & 0o170000 == 0o040000)
+            {
+                continue;
+            }
             let result = if matches!(item.mode, 0o100644 | 0o100755) {
                 self.regular(name.as_bytes(), item.mode, body.as_ref(), parallel, &mut parent)
             } else {
@@ -526,17 +541,17 @@ impl Worktree {
     /// An earlier worker may have created the same disk name under another
     /// spelling. The config is a hint, not authority to unlink: verify the
     /// open-file stat and both names on disk, under nofollow parents.
-    fn replace_alias(&self, prior: RepoPath<'_>, current: RepoPath<'_>, written: StatData) -> Result<()> {
+    fn replace_alias(&self, prior: RepoPath<'_>, current: RepoPath<'_>, written: StatData) -> Result<bool> {
         if written == StatData::default() {
-            return Ok(());
+            return Ok(false);
         }
-        let Some(old) = self.stat(prior)? else { return Ok(()) };
+        let Some(old) = self.stat(prior)? else { return Ok(false) };
         if old.stat != written {
             return Err(Error::invalid("checkout alias changed"));
         }
         self.at(current.as_bytes(), |dir, leaf| {
             let found = match fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW) {
-                Err(Errno::NOENT) => return Ok(()),
+                Err(Errno::NOENT) => return Ok(false),
                 result => result?,
             };
             let previous = self.at(prior.as_bytes(), |fd, name| fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW))?;
@@ -545,7 +560,8 @@ impl Worktree {
             {
                 return Err(Errno::EXIST);
             }
-            fs::unlinkat(dir, leaf, AtFlags::empty())
+            fs::unlinkat(dir, leaf, AtFlags::empty())?;
+            Ok(true)
         })
         .map_err(|e| Error::io("replace checkout alias", path(current.as_bytes()), e.into()))
     }
@@ -583,13 +599,14 @@ impl Worktree {
         let workers =
             if plan.files.len() < self.threshold { 1 } else { fori_core::threads(plan.files.len()).min(self.workers) };
         let mut failure = None;
+        let mut collisions = Vec::new();
         let mut folded = std::collections::HashMap::new();
         let mut directories = std::collections::HashSet::new();
         if self.ignore_case {
             directories.extend(plan.directories.iter().map(|p| self.fold(*p)));
         }
         let mut begin = 0;
-        for (i, (name, _)) in plan.files.iter().enumerate() {
+        for (i, (name, item)) in plan.files.iter().enumerate() {
             let key = self.ignore_case.then(|| self.fold(*name));
             let directory = key.as_ref().is_some_and(|k| directories.contains(k));
             let prior = key.and_then(|k| folded.insert(k, i));
@@ -601,11 +618,31 @@ impl Worktree {
                 begin = i;
             }
             if directory {
-                self.replace_directory(*name, plan, stats.get(..i).ok_or_else(|| Error::invalid("checkout stats"))?)?;
+                if self.cloning && self.stat(*name)?.is_some_and(|file| file.mode & 0o170000 == 0o040000) {
+                    let mut prefix = self.fold(*name);
+                    prefix.push(b'/');
+                    collisions.push(*name);
+                    collisions
+                        .extend(plan.files.iter().map(|pair| pair.0).filter(|p| self.fold(*p).starts_with(&prefix)));
+                }
+                if !self.cloning || item.mode != 0o120000 {
+                    self.replace_directory(
+                        *name,
+                        plan,
+                        stats.get(..i).ok_or_else(|| Error::invalid("checkout stats"))?,
+                    )?;
+                }
             }
             if let Some(previous) = prior {
                 let (old, _) = plan.files.get(previous).ok_or_else(|| Error::invalid("checkout alias"))?;
-                self.replace_alias(*old, *name, *stats.get(previous).ok_or_else(|| Error::invalid("checkout stat"))?)?;
+                if self.replace_alias(
+                    *old,
+                    *name,
+                    *stats.get(previous).ok_or_else(|| Error::invalid("checkout stat"))?,
+                )? && self.cloning
+                {
+                    collisions.extend([*old, *name]);
+                }
             }
         }
         if begin < plan.files.len() {
@@ -613,6 +650,20 @@ impl Worktree {
             let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
             let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
             failure = failure.or(error);
+        }
+        if !collisions.is_empty() {
+            collisions.sort_by_cached_key(|p| (self.fold(*p), *p));
+            collisions.dedup();
+            let mut stderr = std::io::stderr().lock();
+            let _ = writeln!(
+                stderr,
+                "warning: the following paths have collided (e.g. case-sensitive paths\non a case-insensitive filesystem) and only one from the same\ncolliding group is in the working tree:\n"
+            );
+            for name in collisions {
+                let _ = stderr.write_all(b"  '");
+                let _ = stderr.write_all(name.as_bytes());
+                let _ = stderr.write_all(b"'\n");
+            }
         }
         failure.map_or(Ok(stats), Err)
     }

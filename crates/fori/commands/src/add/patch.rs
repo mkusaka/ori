@@ -1,6 +1,7 @@
 //! Select changes against the exact bytes used to generate each hunk. Do
 //! not hold an index lock while waiting for a user or an external editor.
 mod manual;
+mod paint;
 pub(crate) mod pieces;
 use super::{Context, ExitStatus, Snapshot, working};
 use crate::{output_error, revision};
@@ -81,8 +82,16 @@ pub(super) fn select<H: HashKind>(
     specs: &[Vec<u8>],
     mode: Mode,
 ) -> Result<ExitStatus> {
-    if let Some(checked) = plan(ctx, base, specs, mode)? {
-        checked.publish(ctx)?;
+    match plan(ctx, base, specs, mode) {
+        Ok(Some(checked)) => checked.publish(ctx)?,
+        Ok(None) => (),
+        Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s=="unknown diff algorithm") => {
+            eprintln!(
+                "error: option diff-algorithm accepts \"myers\", \"minimal\", \"patience\" and \"histogram\"\nerror: could not parse diff"
+            );
+            return Ok(ExitStatus::Failure);
+        }
+        Err(e) => return Err(e),
     }
     Ok(ExitStatus::Success)
 }
@@ -96,6 +105,7 @@ pub(crate) fn plan<H: HashKind>(
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("patch on sparse index"));
     }
+    let paint = paint::Paint::new(ctx)?;
     let mut unified = crate::diff_tree::options::configured_patch(&ctx.repo.config)?;
     if let Mode::Configured(settings) = mode {
         settings.apply(&mut unified);
@@ -301,6 +311,7 @@ pub(crate) fn plan<H: HashKind>(
                 "Stage this hunk"
             };
             let mut pieces = Pieces::new(&patch, change_mode, prompt, file.is_some());
+            pieces.decorate(ctx, &paint, &mut header)?;
             if manual {
                 retained = retained.saturating_add(header.len()).saturating_add(patch.len());
                 if retained > 128 * 1024 * 1024 {

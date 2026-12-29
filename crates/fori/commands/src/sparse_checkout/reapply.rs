@@ -74,8 +74,20 @@ pub(super) fn apply<H: HashKind>(
                 }
             }
         } else if include {
-            if store.header(&entry.id)?.0 != ObjectKind::Blob {
-                return Err(Error::corrupt("expected blob"));
+            match store.header(&entry.id) {
+                Ok((ObjectKind::Blob, _)) => (),
+                Ok(_) => return Err(Error::corrupt("expected blob")),
+                Err(e)
+                    if matches!(e.reason(), fori_core::Reason::Missing(_))
+                        && ctx
+                            .repo
+                            .config
+                            .entries()
+                            .any(|(_, key, _)| key.starts_with(b"remote.") && key.ends_with(b".promisor")) =>
+                {
+                    return Err(Error::unsupported("sparse checkout requires a promised blob"));
+                }
+                Err(e) => return Err(e),
             }
             change = true;
         }

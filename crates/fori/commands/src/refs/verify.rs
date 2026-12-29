@@ -63,6 +63,18 @@ fn text(bytes: &[u8]) -> Cow<'_, str> {
     String::from_utf8_lossy(bytes)
 }
 
+fn table_name(raw: &[u8]) -> bool {
+    let Ok(name) = std::str::from_utf8(raw) else { return false };
+    let Some(base) = name.strip_suffix(".ref").or_else(|| name.strip_suffix(".log")) else { return false };
+    let mut parts = base.split('-');
+    (0..3).all(|_| {
+        parts.next().is_some_and(|s| {
+            let digits = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+            u64::from_str_radix(digits, 16).is_ok()
+        })
+    }) && parts.next().is_none()
+}
+
 pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()> {
     let root = &ctx.repo.layout.common_dir;
     let mut stores = vec![root.clone()];
@@ -86,11 +98,27 @@ pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()
             eprintln!("Checking references consistency");
         }
         match ctx.repo.layout.ref_storage {
-            RefStorage::Reftable => Reftable::<H>::new(dir).verify(|name| {
-                if verbose {
-                    eprintln!("Checking table: {}", text(name));
-                }
-            })?,
+            RefStorage::Reftable => Reftable::<H>::new(dir)
+                .verify(|name| {
+                    if verbose {
+                        eprintln!("Checking table: {}", text(name));
+                    }
+                    if !table_name(name) {
+                        report.warn(&format!("{}: badReftableTableName: invalid reftable table name", text(name)));
+                    }
+                })
+                .map_err(|e| {
+                    if dir != root
+                        && matches!(e.reason(), fori_core::Reason::Io { .. })
+                        && let Some(id) = dir.file_name()
+                    {
+                        return Error::invalid(format!(
+                            "reftable stack for worktree '{}' is broken",
+                            id.to_string_lossy()
+                        ));
+                    }
+                    e
+                })?,
             RefStorage::Files => {
                 loose::<H>(root, dir, verbose, &mut report)?;
                 if dir != root {

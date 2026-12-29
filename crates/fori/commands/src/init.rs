@@ -444,8 +444,12 @@ impl Options<'_> {
                     .or_else(|| config.get("init.defaultobjectstorageformat"))
             }
         });
-        if objects.is_some_and(|value| !matches!(value, b"files" | b"files://")) {
-            return Err(Error::unsupported("non-files object storage"));
+        let payload = fori_repo::Repository::object_payload(objects.unwrap_or(b"files"))?;
+        if existing
+            && payload
+                != fori_repo::Repository::object_payload(old.get("extensions.objectstorage").unwrap_or(b"files"))?
+        {
+            return Err(Error::invalid("cannot change object storage format when reinitializing"));
         }
         let format = if existing {
             hash(old.get("extensions.objectformat").unwrap_or(b"sha1"))?
@@ -521,8 +525,18 @@ impl Options<'_> {
                 eprintln!("warning: templates not found in {}", source.display());
             }
         }
-        for dir in ["objects", "objects/pack", "objects/info", "refs"] {
-            let name = git.join(dir);
+        // Git keeps an empty objects/ discovery marker for custom storage.
+        let mut odb = git.join("objects");
+        if let Some(payload) = payload {
+            directory(&odb)?;
+            adjust(&odb, shared)?;
+            odb = git.clone();
+            for part in payload {
+                odb.push(part);
+                directory(&odb)?;
+            }
+        }
+        for name in [odb.clone(), odb.join("pack"), odb.join("info"), git.join("refs")] {
             directory(&name)?;
             adjust(&name, shared)?;
         }
@@ -563,14 +577,19 @@ impl Options<'_> {
             if refs == RefStorage::Reftable {
                 set(b"extensions.refstorage", b"reftable")?;
             }
+            if let Some(format) = objects.filter(|_| payload.is_some()) {
+                set(b"extensions.objectstorage", format)?;
+            }
             set(
                 b"core.repositoryformatversion",
-                if format == Format::Sha1 && refs == RefStorage::Files { b"0" } else { b"1" },
+                if format == Format::Sha1 && refs == RefStorage::Files && payload.is_none() { b"0" } else { b"1" },
             )?;
             set(b"core.filemode", b"true")?;
             set(b"core.bare", if self.bare { b"true" } else { b"false" })?;
             if !self.bare {
-                set(b"core.logallrefupdates", b"true")?;
+                if config.raw("core.logallrefupdates").is_none() && old.raw("core.logallrefupdates").is_none() {
+                    set(b"core.logallrefupdates", b"true")?;
+                }
                 if let Some(worktree) = &self.worktree {
                     let worktree = worktree.canonicalize().map_err(|e| Error::io("resolve worktree", worktree, e))?;
                     set(b"core.worktree", worktree.as_os_str().as_bytes())?;

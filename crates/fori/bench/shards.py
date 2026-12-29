@@ -14,7 +14,8 @@ def panel(label):
         return "linked"
     if label.startswith("clone-"):
         return "clone"
-    if label.startswith("fetch-"):
+    # Share the transfer panel to stay below the hosted matrix limit.
+    if label.startswith(("fetch-", "push-")):
         return "fetch"
     if label.startswith("switch-") or label in (
         "commit-a",

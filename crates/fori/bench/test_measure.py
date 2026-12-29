@@ -97,6 +97,17 @@ class Measurement(unittest.TestCase):
         self.assertEqual(groups["switch-linux"], "switch-near switch-far")
         self.assertEqual(groups["pack-linux"], "pack")
 
+    def test_push_sources(self):
+        labels = [
+            f"push-{transport}-{volume}"
+            for transport in ("local", "ssh")
+            for volume in ("one", "200", "new", "uptodate")
+        ]
+        rows = shards.plan("bench", " ".join(labels))
+        self.assertEqual([row["size"] for row in rows], ["small", "go"])
+        for row in rows:
+            self.assertEqual(row["ops"].split(), labels)
+
     def test_clone_sources(self):
         rows = shards.plan("bench", "clone-local clone-ssh")
         self.assertEqual([r["size"] for r in rows], ["small", "go", "go-200"])
@@ -206,6 +217,38 @@ class Measurement(unittest.TestCase):
         self.assertEqual(
             data, dict(bytes_read=75, syscalls=dict(read=2, pread64=1, close=1))
         )
+
+    def test_noise_is_reported_not_gated(self):
+        limits = json.loads((bench.HERE / "limits.json").read_text())
+        noise = "futex munmap madvise brk sched_yield".split()
+        stable = "openat read pread64 write newfstatat clone execve".split()
+        row = dict(
+            instructions=100,
+            allocations=100,
+            bytes_read=100,
+            syscalls=dict.fromkeys(noise + stable, 1),
+        )
+        old = dict(
+            limits="same",
+            platform="test",
+            rows={"small/head": dict(fori=row, git=copy.deepcopy(row))},
+        )
+        new = copy.deepcopy(old)
+        arms = new["rows"]["small/head"]
+        arms["git"]["instructions"] = 200
+        arms["git"]["syscalls"]["openat"] = 9
+        arms["fori"]["syscalls"].update(dict.fromkeys(noise, 3))
+        with contextlib.redirect_stdout(io.StringIO()) as table:
+            count.report(new, old, limits)
+            for name in noise:
+                self.assertIn(name + ": 3 (+2)", table.getvalue())
+            self.assertIn("200 (+100)", table.getvalue())
+            for name in stable:
+                with self.subTest(name=name):
+                    arms["fori"]["syscalls"][name] = 2
+                    with self.assertRaises(SystemExit):
+                        count.report(new, old, limits)
+                    arms["fori"]["syscalls"][name] = 1
 
     def test_limit(self):
         limits = json.loads((bench.HERE / "limits.json").read_text())

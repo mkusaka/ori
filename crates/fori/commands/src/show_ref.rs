@@ -58,15 +58,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
+    let modes = [(opts.exclude.is_some(), "--exclude-existing"), (opts.verify, "--verify"), (opts.exists, "--exists")];
+    let mut active = modes.into_iter().filter_map(|(set, name)| set.then_some(name));
+    if let (Some(a), Some(b)) = (active.next(), active.next()) {
+        return Err(Error::invalid(format!("options '{a}' and '{b}' cannot be used together")));
+    }
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
     if opts.exists {
-        if opts.verify || opts.exclude.is_some() {
-            return Ok(ExitStatus::Usage);
-        }
         let [name] = opts.patterns.as_slice() else {
             return Err(Error::invalid("--exists requires exactly one reference"));
         };
-        let raw = RefName::new(name).and_then(|n| refs.read(n));
+        // Query legacy names using the same path-safety rules as repair, not creation.
+        let raw = RefName::for_deletion(name).and_then(|n| refs.read(n));
         return Ok(match raw {
             Ok(Some(_)) => ExitStatus::Success,
             Ok(None) => {

@@ -3,15 +3,25 @@ use super::{
     Action, Context, Decision, Disk, Error, HashKind, Item, LockedIndex, Mode, ObjectKind, PathState, RepoPath, Result,
     Trees, Updates, Worktree, hash_object, plan,
 };
+use super::{Format, Leaves, OsStrExt, OsString, Pathspec, Sha1, Sha256, Store, revision};
 use crate::stage::Snapshot;
+use crate::{
+    ExitStatus,
+    add::patch::pieces::{Pieces, Step},
+    output_error, working,
+};
+use fori_core::Id;
+use fori_diff::text::{Unified, Workspace, is_binary};
 use fori_odb::ObjectStore;
 use fori_work::FileStat;
+use std::io::{self, Write};
 
 struct Replacement<H: HashKind> {
     name: Vec<u8>,
     before: Option<(FileStat, Item<H>)>,
     mode: u32,
     data: Vec<u8>,
+    saved: Option<Vec<u8>>,
 }
 
 /// An interactive editor may have run for minutes. Validate the entire
@@ -90,16 +100,6 @@ fn install<H: HashKind>(
     Ok(())
 }
 
-use super::{Format, Leaves, OsStrExt, OsString, Pathspec, Sha1, Sha256, Store, revision};
-use crate::{
-    ExitStatus,
-    add::patch::pieces::{Pieces, Step},
-    output_error, working,
-};
-use fori_core::Id;
-use fori_diff::text::{Unified, Workspace, is_binary};
-use std::io::{self, Write};
-
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) enum Target {
     Reset,
@@ -157,10 +157,13 @@ enum Destination {
     Index,
     Both,
     Work,
+    Stash,
 }
 impl Destination {
     fn prompt(self, added: bool, deleted: bool) -> &'static str {
         match (self, added, deleted) {
+            (Self::Stash, _, true) => "Stash deletion",
+            (Self::Stash, _, _) => "Stash this hunk",
             (Self::Index, true, _) => "Unstage addition",
             (Self::Index, _, true) => "Unstage deletion",
             (Self::Index, _, _) => "Unstage this hunk",
@@ -191,19 +194,87 @@ fn select<H: HashKind>(
 ) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    working::check_write_config(ctx)?;
-    crate::merge::preflight::index(ctx, &snapshot.index)?;
     let work =
         if destination != Destination::Index { Some(Worktree::open(ctx.root()?, &ctx.repo.config)?) } else { None };
-    let tree = if destination == Destination::Work {
+    let files = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec)?;
+    if files.is_empty() {
+        ctx.line(b"No changes.")?;
+        return Ok(ExitStatus::Success);
+    }
+    let choices = interact(ctx, &objects, files, destination, unified).map_err(after_input)?;
+    install(ctx, &objects, snapshot, choices, work.as_ref(), destination != Destination::Work).map_err(after_input)?;
+    Ok(ExitStatus::Success)
+}
+
+fn after_input(err: Error) -> Error {
+    if matches!(err.reason(), fori_core::Reason::Unsupported(_)) { Error::invalid(err.to_string()) } else { err }
+}
+
+pub(crate) fn stash<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &ObjectStore<H>,
+    snapshot: Snapshot<H>,
+    spec: Pathspec,
+    unified: Unified<'_>,
+    publish: impl FnOnce(&mut Context<'_>, Id<H>) -> Result<()>,
+) -> Result<ExitStatus> {
+    let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let files = collect(ctx, objects, &snapshot, Some(&work), Destination::Stash, spec)?;
+    if files.is_empty() {
+        ctx.line(b"No local changes to save")?;
+        return Ok(ExitStatus::Success);
+    }
+    let choices = interact(ctx, objects, files, Destination::Stash, unified).map_err(after_input)?;
+    if choices.is_empty() {
+        eprintln!("No changes selected");
+        return Ok(ExitStatus::Failure);
+    }
+    let reservation = LockedIndex::reserve(ctx, &snapshot).map_err(after_input)?;
+    let mut edits = Vec::new();
+    let mut cursor = snapshot.index.cursor();
+    for choice in &choices {
+        let path = choice.name.as_slice();
+        let edit = if let Some(saved) = &choice.saved {
+            let entry = cursor.get(path, 0)?.ok_or_else(|| Error::invalid("missing interactive stash entry"))?;
+            let id = objects.write(ObjectKind::Blob, saved).map_err(after_input)?;
+            fori_index::Edit::Put(fori_index::Entry { id, ..entry })
+        } else {
+            fori_index::Edit::Remove(path)
+        };
+        edits.push(edit);
+    }
+    let splice = snapshot.index.splice(&edits, &Default::default())?;
+    let (tree, _) = fori_diff::trees_for_splice(&Store(objects), &splice).map_err(after_input)?;
+    if !snapshot.unchanged(&ctx.repo.layout.index_file) {
+        return Err(Error::invalid("index changed during patch selection"));
+    }
+    // Hooks may read or update the real index. Recheck both the index and
+    // the selected files after the stash receipt is safely published.
+    drop(reservation);
+    publish(ctx, tree).map_err(after_input)?;
+    install(ctx, objects, snapshot, choices, Some(&work), false).map_err(after_input)?;
+    Ok(ExitStatus::Success)
+}
+
+fn collect<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    snapshot: &Snapshot<H>,
+    work: Option<&Worktree>,
+    destination: Destination,
+    spec: Pathspec,
+) -> Result<Vec<File<H>>> {
+    working::check_write_config(ctx)?;
+    crate::merge::preflight::index(ctx, &snapshot.index)?;
+    let tree = if matches!(destination, Destination::Work | Destination::Stash) {
         None
     } else {
-        revision::head::<H>(&ctx.repo.layout)?.id.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?
+        revision::head::<H>(&ctx.repo.layout)?.id.map(|id| revision::tree(objects, id, &mut Vec::new())).transpose()?
     };
-    let leaves = Leaves::read(&Store(&objects), tree)?;
+    let leaves = Leaves::read(&Store(objects), tree)?;
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &snapshot.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
-    working::preflight_racy(&snapshot, &mut cleaner)?;
+    working::preflight_racy(snapshot, &mut cleaner)?;
     let policy = working::policy(ctx)?;
     let mut cursor = snapshot.index.cursor();
     let mut current = cursor.advance()?;
@@ -224,7 +295,7 @@ fn select<H: HashKind>(
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
-        if destination == Destination::Work {
+        if matches!(destination, Destination::Work | Destination::Stash) {
             old = index;
         }
         let mut new = index;
@@ -280,25 +351,16 @@ fn select<H: HashKind>(
         }
         files.push(File { name: name.to_vec(), old, new, stat, before, after });
     }
-    drop(cleaner);
-    if files.is_empty() {
-        ctx.line(b"No changes.")?;
-        return Ok(ExitStatus::Success);
-    }
-    interact(ctx, &objects, snapshot, files, destination, work.as_ref(), unified).map_err(|err| {
-        if matches!(err.reason(), fori_core::Reason::Unsupported(_)) { Error::invalid(err.to_string()) } else { err }
-    })
+    Ok(files)
 }
 
 fn interact<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
-    snapshot: Snapshot<H>,
     files: Vec<File<H>>,
     destination: Destination,
-    work: Option<&Worktree>,
     unified: Unified<'_>,
-) -> Result<ExitStatus> {
+) -> Result<Vec<Replacement<H>>> {
     let minimum = revision::minimum(&ctx.repo.config, objects)?;
     let mut input = io::stdin().lock();
     let mut workspace = Workspace::default();
@@ -354,7 +416,9 @@ fn interact<H: HashKind>(
             }
         };
         ctx.line(b"")?;
-        let hunks = pieces.assemble()?;
+        // Stash builds a forward patch for the saved tree, then reverses
+        // that same patch. Checkout and reset select in reverse directly.
+        let hunks = if destination == Destination::Stash { pieces.assemble()? } else { pieces.assemble_reverse()? };
         if !hunks.is_empty() {
             let data = crate::apply::selected(&file.after, &hunks, true, true)?
                 .ok_or_else(|| Error::invalid("patch does not apply"))?;
@@ -363,12 +427,19 @@ fn interact<H: HashKind>(
             } else {
                 file.old.or(file.new).ok_or_else(|| Error::invalid("missing patch mode"))?.mode
             };
-            choices.push(Replacement { name: file.name, before: file.stat.zip(file.new), mode, data });
+            let saved = if destination == Destination::Stash && file.new.is_some() {
+                Some(
+                    crate::apply::selected(&file.before, &hunks, false, true)?
+                        .ok_or_else(|| Error::invalid("stash patch does not apply"))?,
+                )
+            } else {
+                None
+            };
+            choices.push(Replacement { name: file.name, before: file.stat.zip(file.new), mode, data, saved });
         }
         if quit {
             break;
         }
     }
-    install(ctx, objects, snapshot, choices, work, destination != Destination::Work)?;
-    Ok(ExitStatus::Success)
+    Ok(choices)
 }

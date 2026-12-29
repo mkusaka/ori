@@ -52,6 +52,9 @@ fn copy(mut offset: usize, mut count: usize, out: &mut Vec<u8>) {
     }
 }
 impl Seeds {
+    pub(super) fn bytes(&self) -> usize {
+        self.0.capacity() * std::mem::size_of::<u32>()
+    }
     fn build(&mut self, source: &[u8]) {
         if !self.0.is_empty() {
             return;

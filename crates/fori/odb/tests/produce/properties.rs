@@ -61,6 +61,76 @@ fn round_trip<H: HashKind>() -> Test {
     Ok(())
 }
 
+fn hostile_size<H: HashKind>() -> Test {
+    use zlib_rs::{Deflate, DeflateFlush, Status};
+    let source = Repo::new::<H>("hostile-size")?;
+    let store = ObjectStore::<H>::open(source.objects(), &Default::default())?;
+    let id = store.write(ObjectKind::Blob, b"short")?;
+    let name = id.hex();
+    let (dir, tail) = name.as_str().split_at(2);
+    let path = source.objects().join(dir).join(tail);
+    for size in [u128::from(u64::MAX), u128::from(u64::MAX) + 1] {
+        let body = format!("blob {size}\0short");
+        let mut z = Deflate::new(1, true, 15);
+        let mut bytes = [0; 128];
+        let status = z.compress(body.as_bytes(), &mut bytes, DeflateFlush::Finish).map_err(|_| "deflate")?;
+        assert_eq!(status, Status::StreamEnd);
+        std::fs::remove_file(&path)?;
+        std::fs::write(&path, bytes.get(..z.total_out() as usize).ok_or("short fixture")?)?;
+        let header = store.reader().header(&id);
+        if size == u128::from(u64::MAX) {
+            // A valid header is not permission to reserve the advertised size.
+            assert_eq!(header?, (ObjectKind::Blob, u64::MAX));
+        } else {
+            assert!(header.is_err());
+        }
+        let opts = PackOptions { threads: 8, window: usize::MAX, depth: usize::MAX, ..Default::default() };
+        assert!(store.write_pack(&[id], &[], &opts, std::io::sink()).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn declared_size_cannot_drive_allocation() -> Test {
+    hostile_size::<Sha1>()?;
+    hostile_size::<Sha256>()
+}
+
+fn named_pairs<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("named-pairs")?;
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let mut ids = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for version in 0..2 {
+        for name in 1..=80u32 {
+            let mut data: Vec<_> = (0..96u32).flat_map(|n| (name * 1024 + n).to_le_bytes()).collect();
+            data.push(version);
+            let id = store.write(ObjectKind::Blob, &data)?;
+            ids.push(id);
+            names.insert(id, name);
+        }
+    }
+    let options = PackOptions { threads: 2, depth: 1, window: 1, delta_base_offset: true, ..Default::default() };
+    let mut pack = Vec::new();
+    let (sum, stats) = store.write_named_pack_stats(&ids, &[], &names, &options, &mut pack)?;
+    assert_eq!(stats.deltas, 80);
+    validate(&pack, sum, &ids, 1)?;
+    // Installation also concatenates runs, rebasing both offsets and
+    // the reverse index's order numbers rather than the OFS payloads.
+    let installed = store.install_repack(&ids, &options, &Default::default())?;
+    let idx = format!(".git/objects/pack/pack-{}.idx", installed.checksum);
+    repo.git(&["verify-pack", "-v", &idx], b"");
+    repo.git(&["fsck", "--strict", "--full", "--no-dangling"], b"");
+    let path = repo.objects().join(format!("pack/pack-{}.pack", installed.checksum));
+    validate(&std::fs::read(path)?, installed.checksum, &ids, 1)
+}
+
+#[test]
+fn name_runs_and_installed_offsets_across_workers() -> Test {
+    named_pairs::<Sha1>()?;
+    named_pairs::<Sha256>()
+}
+
 #[test]
 fn random_and_repetitive_packs_across_threads() -> Test {
     round_trip::<Sha1>()?;

@@ -6,6 +6,7 @@
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
 #include <unistd.h>
@@ -23,6 +24,29 @@
     } HOOK(fn)
 
 static _Atomic long allocations, bytes, reads, preads, readvs, opens, openats;
+static _Atomic long env_queries, configs;
+// No logging or allocation from within getenv. Keep only Git variable names,
+// never values, in fixed slots for the optional single-process startup report.
+static char names[128][64];
+static _Atomic int capture;
+static char *count_getenv(const char *name) {
+    long slot = env_queries++;
+    if (capture && slot >= 0 && slot < 128 && !strncmp(name, "GIT_", 4)) {
+        size_t n = strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_");
+        if (n < sizeof names[0] && !name[n]) memcpy(names[slot], name, n + 1);
+    }
+    return getenv(name);
+}
+HOOK(getenv)
+__attribute__((constructor)) static void setup(void) {
+    capture = getenv("FORI_STARTUP_NAMES") != NULL;
+}
+
+static void config_attempt(const char *path) {
+    const char *name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    if (!strcmp(name, "config") || !strcmp(name, "config.worktree") || !strcmp(name, ".gitconfig")) configs++;
+}
 static _Atomic long stats, lstats, fstats, fstatats, closes, writes, writevs, accesses;
 COUNT(void *, malloc, (size_t n), (n), allocations)
 COUNT(void *, calloc, (size_t n, size_t s), (n, s), allocations)
@@ -40,8 +64,15 @@ READ(read, (int f, void *p, size_t size), (f, p, size), reads)
 READ(pread, (int f, void *p, size_t size, off_t off), (f, p, size, off), preads)
 READ(readv, (int f, const struct iovec *p, int count), (f, p, count), readvs)
 
+static FILE *count_fopen(const char *p, const char *mode) {
+    config_attempt(p);
+    return fopen(p, mode);
+}
+HOOK(fopen)
+
 static int count_open(const char *p, int flags, ...) {
     opens++;
+    config_attempt(p);
     if (!(flags & O_CREAT)) return open(p, flags);
     va_list ap;
     va_start(ap, flags);
@@ -53,6 +84,7 @@ HOOK(open)
 
 static int count_openat(int dir, const char *p, int flags, ...) {
     openats++;
+    config_attempt(p);
     if (!(flags & O_CREAT)) return openat(dir, p, flags);
     va_list ap;
     va_start(ap, flags);
@@ -68,13 +100,21 @@ __attribute__((destructor)) static void report(void) {
     if (task_info(mach_task_self(), TASK_EVENTS_INFO, (task_info_t)&info, &n) != KERN_SUCCESS) return;
     char buf[1024];
     int len = snprintf(buf, sizeof buf,
-        "{\"allocations\":%ld,\"bytes_read\":%ld,\"syscalls\":{\"unix\":%d,\"mach\":%d,"
+        "{\"getenv\":%ld,\"config_opens\":%ld,\"allocations\":%ld,\"bytes_read\":%ld,\"syscalls\":{\"unix\":%d,\"mach\":%d,"
         "\"read\":%ld,\"pread\":%ld,\"readv\":%ld,\"open\":%ld,\"openat\":%ld,"
         "\"stat\":%ld,\"lstat\":%ld,\"fstat\":%ld,\"fstatat\":%ld,\"close\":%ld,"
         "\"write\":%ld,\"writev\":%ld,\"access\":%ld}}\n",
-        allocations, bytes, info.syscalls_unix, info.syscalls_mach,
+        env_queries, configs, allocations, bytes, info.syscalls_unix, info.syscalls_mach,
         reads, preads, readvs, opens, openats, stats, lstats, fstats, fstatats,
         closes, writes, writevs, accesses);
     int fd = open(getenv("FORI_COUNTERS"), O_WRONLY | O_CREAT | O_APPEND, 0600);
     if (fd >= 0 && len > 0 && len < (int)sizeof buf) write(fd, buf, len);
+    if (capture) {
+        const char *path = getenv("FORI_STARTUP_NAMES");
+        FILE *out = path ? fopen(path, "a") : NULL;
+        if (out) {
+            for (int i = 0; i < 128; i++) if (names[i][0]) fprintf(out, "%s\n", names[i]);
+            fclose(out);
+        }
+    }
 }

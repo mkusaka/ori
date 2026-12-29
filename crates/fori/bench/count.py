@@ -14,7 +14,7 @@ def invoke(cmd, data, reset, **env):
         )
 
 
-def darwin(cmd, data, reset, root):
+def darwin(cmd, data, reset, root, *, startup_names=None):
     samples = []
     for _ in range(9):
         result = invoke(["/usr/bin/time", "-l", *cmd], data, reset)
@@ -25,21 +25,30 @@ def darwin(cmd, data, reset, root):
             }
         retired = re.search(rb"(\d+)\s+instructions retired", result.stderr)
         if not retired:
+            if startup_names is not None:
+                break
             raise RuntimeError(
                 "macOS does not expose instructions retired; use Linux Cachegrind"
             )
         samples.append(int(retired[1]))
     log = root / "calls"
     log.unlink(missing_ok=True)
+    flags = {}
+    if startup_names is not None:
+        startup_names.unlink(missing_ok=True)
+        flags["FORI_STARTUP_NAMES"] = str(startup_names)
     invoke(
         cmd,
         data,
         reset,
+        **flags,
         DYLD_INSERT_LIBRARIES=str(root / "count.dylib"),
         FORI_COUNTERS=str(log),
     ).check_returncode()
     counts = dict(
-        instructions=round(statistics.mean(sorted(samples)[1:-1])),
+        instructions=(
+            round(statistics.mean(sorted(samples)[1:-1])) if len(samples) == 9 else None
+        ),
         allocations=0,
         bytes_read=0,
         syscalls=collections.Counter(),
@@ -49,6 +58,9 @@ def darwin(cmd, data, reset, root):
         for key in ("allocations", "bytes_read"):
             counts[key] += report[key]
         counts["syscalls"].update(report["syscalls"])
+        if startup_names is not None:
+            for key in ("getenv", "config_opens"):
+                counts[key] = counts.get(key, 0) + report[key]
     return counts
 
 
@@ -75,7 +87,7 @@ def trace(lines):
     return dict(syscalls=dict(sorted(calls.items())), bytes_read=total)
 
 
-def linux(cmd, data, reset, root):
+def linux(cmd, data, reset, root, *, cachegrind=None):
     log = root / "calls"
     result = invoke(["strace", "-f", "-s", "0", "-o", log, *cmd], data, reset)
     if result.returncode:
@@ -93,7 +105,7 @@ def linux(cmd, data, reset, root):
         ("memcheck", "allocations", r"total heap usage:\s+([\d,]+) allocs"),
     ]:
         opts = (
-            ["--cachegrind-out-file=/dev/null"]
+            [f"--cachegrind-out-file={cachegrind or os.devnull}"]
             if tool == "cachegrind"
             else ["--leak-check=no", "--undef-value-errors=no"]
         )
@@ -208,6 +220,13 @@ def flatten(row):
     }
 
 
+# Thread scheduling and allocator page reclamation vary even on identical
+# inputs. Keep these visible in deltas without gating on their timing.
+VOLATILE = {
+    "syscalls." + name for name in ("futex", "munmap", "madvise", "brk", "sched_yield")
+}
+
+
 def report(current, previous, limits):
     enforce = previous.get("limits") == current["limits"]
     failures = []
@@ -227,10 +246,11 @@ def report(current, previous, limits):
     for name, arms in current["rows"].items():
         for side, row in arms.items():
             old = previous.get("rows", {}).get(name, {}).get(side, {})
+            gate = enforce and side == "fori"
             prefix = f"|{name}|{side}|"
             if "error" in row:
                 print(prefix + "—|—|—|—|" + cell(row["error"]) + "|")
-                if enforce and "instructions" in old:
+                if gate and "instructions" in old:
                     failures.append(name + " " + side + " missing")
                 continue
             before = flatten(old) if "instructions" in old else {}
@@ -243,7 +263,8 @@ def report(current, previous, limits):
                 if base is not None and base != v:
                     values[key] += f" ({v-base:+})"
                     if (
-                        enforce
+                        gate
+                        and key not in VOLATILE
                         and key.split(".")[0] in limits["metrics"]
                         and 100 * (v - base) > limits["max_growth_percent"] * base
                     ):

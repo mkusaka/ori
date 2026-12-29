@@ -214,7 +214,12 @@ impl Fixture {
             fs::write(&helper, b"#!/bin/sh\necho ran > invoked\n")?;
             fs::set_permissions(&helper, fs::Permissions::from_mode(0o755))?;
             let out = self.command(true)?.env("GIT_EXEC_PATH", &dir).arg(name).output()?;
-            assert_eq!(out.status.code(), Some(128), "{name}: {out:?}");
+            let expected = match name {
+                "difftool--helper" | "sh-i18n--envsubst" => 0,
+                "web--browse" => 1,
+                _ => 128,
+            };
+            assert_eq!(out.status.code(), Some(expected), "{name}: {out:?}");
             assert!(!self.dir.join("invoked").exists());
         }
         Ok(())
@@ -424,6 +429,10 @@ impl Fixture {
         use std::io::Write;
         let id = String::from_utf8(self.setup(&["rev-parse", "HEAD:a"])?.stdout)?;
         let id = id.trim();
+        self.driver(&["update-index", "--add", "--chmod=+x", "a"])?;
+        assert!(self.setup(&["ls-files", "--stage", "a"])?.stdout.starts_with(b"100755 "));
+        self.driver(&["update-index", "--chmod", "-x", "a"])?;
+        assert!(self.setup(&["ls-files", "--stage", "a"])?.stdout.starts_with(b"100644 "));
         self.driver(&["update-index", "--add", "--cacheinfo", &format!("100755,{id},b")])?;
         self.driver(&["update-index", "--skip-worktree", "b"])?;
         assert_eq!(self.setup(&["ls-files", "-t", "b"])?.stdout, b"S b\n");

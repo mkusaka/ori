@@ -258,6 +258,11 @@ def format_patch(r):
     r.setup('add', 'moved')
     r.setup('commit', '-qm', 'edit without resizing')
     yield step('diff', '--stat', '--numstat', 'HEAD^', 'HEAD')
+    (r.cwd/'moved').chmod(0o755)
+    r.setup('rm', 'letter')
+    r.setup('commit', '-qam', 'chmod binary and delete text')
+    yield step('format-patch', '-1', '--stdout', '--no-signature')
+    yield step('diff', '--stat', '--numstat', '-a', 'HEAD^', 'HEAD')
 
 
 def mailinfo(r):

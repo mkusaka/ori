@@ -1,5 +1,5 @@
 use super::{Decoder, Entry, Item, Region, Resolver, invalid};
-use crate::{ObjectStore, loose_path};
+use crate::{ObjectStore, index::PackStamp, loose_path};
 use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
 use std::io::{self, BufReader, Read, Write};
 
@@ -29,13 +29,27 @@ fn check<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>, kind: ObjectKind, inpu
     Ok(())
 }
 impl<H: HashKind> Resolver<'_, H> {
-    pub(super) fn check_existing(&self, store: &ObjectStore<H>, items: &[Item<H>]) -> Result<()> {
+    pub(super) fn check_existing(
+        &self,
+        store: &ObjectStore<H>,
+        items: &[Item<H>],
+        source: Option<Id<H>>,
+    ) -> Result<()> {
         let indexes = store.indexes(true)?;
         // An empty receiver has no fanout directories. Avoid one failed stat per incoming object.
         let fanout = store.fanout()?;
         if indexes.iter().len() == 0 && !fanout.contains(&true) {
             return Ok(());
         }
+        // verify-pack on a repository pack has just inflated and hashed
+        // that pack. Its own index is not a second copy of the object.
+        // Only skip the same physical entry, never a loose or other copy.
+        let same_pack = source.and_then(|checksum| {
+            let stamp = PackStamp::from(self.file.metadata().ok()?);
+            indexes.iter().position(|index| {
+                index.checksum() == checksum && index.path.metadata().is_ok_and(|meta| PackStamp::from(meta) == stamp)
+            })
+        });
         for (key, item) in items.iter().enumerate() {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let first = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
@@ -50,8 +64,10 @@ impl<H: HashKind> Resolver<'_, H> {
                 }
             }
             if !found {
-                for idx in indexes.iter() {
-                    if idx.find(&id)?.is_some() {
+                for (n, idx) in indexes.iter().enumerate() {
+                    if let Some(offset) = idx.find(&id)?
+                        && (Some(n) != same_pack || offset != item.offset)
+                    {
                         found = true;
                         break;
                     }

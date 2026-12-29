@@ -10,17 +10,41 @@ use std::path::Path;
 
 const KEY: &[u8] = b"maintenance.repo";
 
-fn contains(path: &Path, root: &[u8]) -> Result<bool> {
+#[derive(Default)]
+struct Registration {
+    found: bool,
+    missing_value: bool,
+}
+
+impl Registration {
+    fn observe(&mut self, key: &[u8], value: Option<&[u8]>, root: &[u8]) {
+        if key == KEY {
+            self.found |= value == Some(root);
+            self.missing_value |= value.is_none();
+        }
+    }
+
+    fn registered(&self) -> bool {
+        // Git rejects the entire list if even one entry has no value.
+        if self.missing_value {
+            eprintln!("error: missing value for 'maintenance.repo'");
+            return false;
+        }
+        self.found
+    }
+}
+
+fn inspect(path: &Path, root: &[u8]) -> Result<Registration> {
     match fs::symlink_metadata(path) {
         Ok(m) if m.is_file() => (),
         Ok(_) => return Err(Error::unsupported("non-regular maintenance config")),
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Registration::default()),
         Err(e) => return Err(Error::io("stat config", path, e)),
     }
     let bytes = fs::read(path).map_err(|e| Error::io("read config", path, e))?;
-    let mut found = false;
+    let mut found = Registration::default();
     fori_repo::parse(&bytes, |key, value| {
-        found |= key == KEY && value == Some(root);
+        found.observe(key, value, root);
         Ok(())
     })?;
     Ok(found)
@@ -49,14 +73,18 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
     let root = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
     let canonical = root.canonicalize().map_err(|e| Error::io("resolve maintenance repository", root, e))?;
     let value = canonical.as_os_str().as_bytes();
-    let registered = ctx.repo.config.entries().any(|(_, key, v)| key == KEY && v == Some(value));
+    let mut loaded = Registration::default();
+    for (_, key, v) in ctx.repo.config.entries() {
+        loaded.observe(key, v, value);
+    }
     let path = match file {
         Some(name) => root.join(name),
         None => config::global_path(ctx)?,
     };
-    let present = contains(&path, value)?;
+    let target = inspect(&path, value)?;
     if remove {
-        if !(if file.is_some() { present } else { registered }) {
+        let registration = if file.is_some() { target } else { loaded };
+        if !registration.registered() {
             return if force { Ok(ExitStatus::Success) } else { Err(Error::invalid("repository is not registered")) };
         }
         let request = Request::Pair { key: KEY, value: None, matcher: Matcher::Fixed(value), all: true, append: false };
@@ -64,13 +92,13 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString], remove: bool) -> Result<
             return Err(Error::invalid("could not unregister repository"));
         }
     } else {
-        contains(&layout.common_dir.join("config"), value)?;
+        inspect(&layout.common_dir.join("config"), value)?;
         config::set_local(ctx, b"maintenance.auto", Some(b"false"))?;
         if ctx.repo.config.raw("maintenance.strategy").is_none() {
             config::set_local(ctx, b"maintenance.strategy", Some(b"incremental"))?;
         }
         // An explicit file is not necessarily among the loaded config sources.
-        if !registered {
+        if !loaded.registered() {
             let request =
                 Request::Pair { key: KEY, value: Some(value), matcher: Matcher::Any, all: false, append: true };
             if config::edit::apply(&path, request)? != Outcome::Changed {

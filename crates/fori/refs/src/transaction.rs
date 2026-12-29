@@ -130,7 +130,10 @@ impl<'a, H: HashKind> Transaction<'a, H> {
                 RefName::new(dest.as_bytes())?;
             }
             if !seen.insert(edit.name) {
-                return Err(Error::invalid("duplicate reference update"));
+                return Err(Error::invalid(format!(
+                    "multiple updates for ref '{}' not allowed",
+                    String::from_utf8_lossy(edit.name.as_bytes())
+                )));
             }
             if edit.name.is_pseudo() || !(edit.name.is_root() || edit.name.as_bytes().starts_with(b"refs/")) {
                 return Err(Error::unsupported("updating special reference"));

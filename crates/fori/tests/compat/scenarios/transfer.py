@@ -164,6 +164,27 @@ def filtered(r, ssh=False):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
+def blob_limit(r):
+    seed(r)
+    r.write('a', b'latest version\n')
+    r.write('tiny', b'1')
+    r.setup('add', 'a', 'tiny')
+    r.setup('commit', '-qm', 'mixed sizes')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    for limit in ('0', '3'):
+        dest = '../limited'+limit
+        spec = 'blob:limit='+limit
+        yield step('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+                   '--filter='+spec, '.', dest)
+        assert r.setup('-C', dest, 'config', 'remote.origin.partialclonefilter').strip() == spec.encode()
+        assert (r.root/dest/'a').read_bytes() == b'latest version\n'
+        assert (r.root/dest/'tiny').read_bytes() == b'1'
+        r.setup('-C', dest, 'fsck', '--full', '--strict')
+        yield step('-C', dest, 'fetch', '-q', 'origin')
+
+
 def promisor_ids(r, ssh=False):
     seed(r)
     r.write('b', b'second blob\n')
@@ -506,6 +527,25 @@ def init_repo(r):
         r.setup('-C', directory, 'fsck', '--full', '--strict')
 
 
+def object_storage(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    flags = ['--template=', '--ref-format='+refs]
+    payload = '--object-storage-format=files://objs'
+    yield step('-c', 'core.logAllRefUpdates=false', 'init', '-q', '--object-format='+r.algo,
+               *flags, payload, '../payload')
+    yield step('clone', '-q', '--bare', *flags, payload, '.', '../custom/.git')
+    yield step('-C', '../custom/.git', 'rev-parse', '--show-object-storage-format')
+    assert (r.base/'custom/.git/objs/pack').is_dir()
+    assert not (r.base/'custom/.git/objects/pack').exists()
+    yield step('clone', '-q', '--local', *flags, '../custom/.git', '../denied')
+    assert not (r.base/'denied').exists()
+    yield step('clone', '-q', *flags, '../custom/.git', '../fallback')
+    assert r.setup('-C', '../fallback', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    for name in ('payload', 'custom/.git', 'fallback'):
+        r.setup('-C', '../'+name, 'fsck', '--full', '--strict')
+
+
 def init_environment(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     other = 'files' if refs == 'reftable' else 'reftable'
@@ -522,7 +562,13 @@ def init_environment(r):
     r.env.pop('GIT_REFERENCE_BACKEND')
     yield step('init', '-q', '--template=', '--object-format='+r.algo,
                '--ref-storage-format='+refs, '--object-storage-format=files', '../explicit')
-    for name in ('defaults', 'override', 'legacy', 'explicit'):
+    r.env.update(GIT_DIR='../unused.git', GIT_COMMON_DIR=str(r.base/'custom-common'))
+    yield step('init', '-q', '--template=', '--bare', '--object-format='+r.algo,
+               '--ref-storage-format='+refs, '../custom-common')
+    r.env.pop('GIT_DIR')
+    r.env.pop('GIT_COMMON_DIR')
+    assert not (r.base/'unused.git').exists()
+    for name in ('defaults', 'override', 'legacy', 'explicit', 'custom-common'):
         r.setup('-C', '../'+name, 'fsck', '--full', '--strict')
 
 
@@ -972,6 +1018,25 @@ def push_defaults(r):
     r.setup('-C', '../new-peer', 'fsck', '--full', '--strict')
 
 
+def push_options(r, ssh=False):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../peer' if ssh else '../peer')
+    r.setup('-C', '../peer', 'config', 'receive.advertisePushOptions', 'true')
+    r.write('../peer/hooks/pre-receive', b'''#!/bin/sh
+cat >/dev/null
+echo "$GIT_PUSH_OPTION_COUNT:$GIT_PUSH_OPTION_0:$GIT_PUSH_OPTION_1" >>options
+''').chmod(0o755)
+    for value in ('ignored', '', 'one', 'two'):
+        r.setup('config', '--add', 'push.pushOption', value)
+    yield step('push', '-q', 'origin', 'main')
+    yield step('push', '--porcelain', 'origin', '-o', 'three', '--push-option=four 4', 'main:topic')
+    assert (r.base/'peer/options').read_bytes() == b'2:one:two\n2:three:four 4\n'
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_rewrites(r, ssh=False):
     seed(r)
     first = r.setup('rev-parse', 'HEAD').strip()
@@ -1041,6 +1106,36 @@ printf '  ERROR: message\\nwarning: test\\nhinting: plain\\nSUCCESS\\n\\033[31mr
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
+def push_snapshots(r, ssh=False):
+    r.write('a/leaf', b'a' * 500)
+    r.write('file', b'file')
+    r.write('a.c', b'unchanged')
+    r.write('sibling/x/y', b'untouched')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'boundary')
+    r.setup('clone', '--bare', '--no-local', '-q', '.', '../peer')
+    r.setup('-C', '../peer', 'config', '--remove-section', 'remote.origin')
+    if ssh:
+        ssh_script(r)
+    url = 'fixture:../peer' if ssh else '../peer'
+    r.setup('rm', '-qr', 'a', 'file')
+    r.write('a', b'intermediate')
+    r.write('file/sub', b'b' * 500)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'intermediate file-directory swaps')
+    r.setup('rm', '-qr', 'file', 'a')
+    r.write('a/leaf', b'a' * 499 + b'z')
+    r.write('file', b'restored')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'final')
+    r.setup('commit', '-qm', 'same tree', '--allow-empty')
+    yield step('push', '--porcelain', url, 'main')
+    assert r.setup('-C', '../peer', 'show', 'main~2:a') == b'intermediate'
+    assert r.setup('-C', '../peer', 'show', 'main~2:file/sub') == b'b' * 500
+    assert r.setup('-C', '../peer', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../peer', 'fsck', '--full', '--strict')
+
+
 def push_roundtrip(r, ssh=False):
     seed(r)
     r.setup('clone', '--bare', '--no-local', '-q', '.', '../peer')
@@ -1082,9 +1177,12 @@ if test -f veto; then exit 1; fi
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+         'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
+         'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
+         'clone.blob-limit': blob_limit,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),

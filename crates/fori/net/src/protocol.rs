@@ -110,7 +110,7 @@ pub enum Round {
     Done,
 }
 pub fn fetch<H: HashKind>(wants: &[Id<H>], haves: &[Id<H>], round: Round) -> io::Result<Vec<u8>> {
-    fetch_with(wants, haves, round, &[], None, false, false)
+    fetch_with(wants, haves, round, &[], None, None, false)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -120,13 +120,29 @@ pub enum Depth {
     Unshallow,
 }
 
+/// Blob-only filters retain complete commit and tree connectivity.
+#[derive(Clone, Copy, Debug)]
+pub enum BlobFilter {
+    Omit,
+    Limit(u64),
+}
+
+impl std::fmt::Display for BlobFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Omit => f.write_str("blob:none"),
+            Self::Limit(n) => write!(f, "blob:limit={n}"),
+        }
+    }
+}
+
 pub(crate) fn fetch_with<H: HashKind>(
     wants: &[Id<H>],
     haves: &[Id<H>],
     round: Round,
     shallow: &[Id<H>],
     depth: Option<Depth>,
-    blob_none: bool,
+    filter: Option<BlobFilter>,
     thin: bool,
 ) -> io::Result<Vec<u8>> {
     if wants.is_empty() {
@@ -137,8 +153,8 @@ pub(crate) fn fetch_with<H: HashKind>(
         Packet::Data(b"thin-pack\n").encode(&mut out)?;
     }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
-    if blob_none {
-        Packet::Data(b"filter blob:none\n").encode(&mut out)?;
+    if let Some(filter) = filter {
+        Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
     }
     if let Some(depth) = depth {
         let n = match depth {

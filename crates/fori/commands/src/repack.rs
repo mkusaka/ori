@@ -26,8 +26,49 @@ enum Selection {
     Cruft,
     Geometric(usize),
 }
+pub(super) enum BasePacks {
+    None,
+    Largest,
+    Threshold { bytes: u64, auto_limit: Option<usize> },
+}
+
+impl BasePacks {
+    // Only exclude packs in this plan. Creating .keep on a published pack
+    // changes what another collector sees between selection and retirement.
+    fn select<H: HashKind>(&self, packs: &[Pack<H>]) -> Result<HashSet<PathBuf>> {
+        let mut keep = HashSet::new();
+        if matches!(self, Self::None) {
+            return Ok(keep);
+        }
+        let mut largest: Option<&Pack<H>> = None;
+        for pack in packs {
+            if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
+                continue;
+            }
+            if largest.is_none_or(|prior| prior.size() < pack.size()) {
+                largest = Some(pack);
+            }
+            if let Self::Threshold { bytes, .. } = self
+                && pack.size() >= *bytes
+            {
+                keep.insert(pack.path.clone());
+            }
+        }
+        if matches!(self, Self::Largest)
+            || matches!(self, Self::Threshold { auto_limit: Some(limit), .. } if keep.len() >= *limit)
+        {
+            keep.clear();
+            if let Some(pack) = largest {
+                keep.insert(pack.path.clone());
+            }
+        }
+        Ok(keep)
+    }
+}
+
 struct Options {
     selection: Selection,
+    bases: BasePacks,
     delete: bool,
     quiet: bool,
     local: bool,
@@ -47,6 +88,7 @@ impl Options {
             expiry: 0,
             expire_logs: false,
             selection: Selection::Incremental,
+            bases: BasePacks::None,
             delete: false,
             quiet: false,
             local: false,
@@ -209,6 +251,7 @@ pub(super) fn gc<H: HashKind>(
     aggressive: bool,
     expiry: u64,
     expire_logs: bool,
+    bases: BasePacks,
 ) -> Result<Prepared<H>> {
     let mut opts = Options::defaults(ctx)?;
     let cfg = &ctx.repo.config;
@@ -218,6 +261,7 @@ pub(super) fn gc<H: HashKind>(
     opts.expiry = expiry;
     opts.expire_logs = expire_logs;
     if full {
+        opts.bases = bases;
         opts.selection = if cruft && expiry != u64::MAX { Selection::Cruft } else { Selection::Loosen };
         opts.bitmap =
             cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
@@ -378,9 +422,28 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut old = Vec::new();
     let mut skip = HashSet::new();
     let mut ages = cruft::Ages::<H>::default();
-    let packs = catalogs::<H>(&dir)?;
+    let mut packs = catalogs::<H>(&dir)?;
+    let bases = opts.bases.select(&packs)?;
     let mut seen = HashSet::new();
-    let mut ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen)?;
+    // Move one mandatory check before the walk. One lookup in the largest
+    // retiring pack avoids chasing chains to identify blobs, without
+    // multiplying the walk cost by the number of packs on a miss.
+    let verified = if retire {
+        packs.iter_mut().filter(|p| !bases.contains(&p.path) && unmarked(&p.path)).max_by_key(|p| p.catalog.count())
+    } else {
+        None
+    };
+    let mut ids = if let Some(pack) = verified {
+        pack.verify()?;
+        let ids = prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, Some(&pack.catalog))?;
+        if !pack.verified_unchanged() {
+            let stale = io::Error::new(io::ErrorKind::Interrupted, "verified pack changed during walk");
+            return Err(Error::io("mark for repack", &pack.path, stale));
+        }
+        ids
+    } else {
+        prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, None)?
+    };
     for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
         let bitmap = Stamp::get(&pack.path.with_extension("bitmap"))?;
@@ -390,7 +453,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         {
             return Err(Error::unsupported("special pack sidecars"));
         }
-        if opts.selection == Selection::Incremental || !unmarked(&pack.path) {
+        if opts.selection == Selection::Incremental || bases.contains(&pack.path) || !unmarked(&pack.path) {
             for i in 0..pack.catalog.count() {
                 skip.insert(pack.catalog.id(i)?);
             }
@@ -557,17 +620,27 @@ pub(super) fn install<H: HashKind>(
     ids: &[Id<H>],
     pack: &PackOptions,
 ) -> Result<ReceivedPack<H>> {
-    write_pack(ctx, store, ids, pack, false)
+    store.install_repack(ids, pack, &receive_options(ctx)?)
 }
 
-fn write_pack<H: HashKind>(
+fn receive_options(ctx: &Context<'_>) -> Result<ReceiveOptions> {
+    let storage = ctx.storage()?;
+    Ok(ReceiveOptions {
+        keep: Some(b"fori repack in progress".to_vec()),
+        fsync_pack: storage.fsync_pack,
+        fsync_index: storage.fsync_pack_metadata,
+        no_reverse_index: !storage.write_reverse_index,
+        ..Default::default()
+    })
+}
+
+fn install_loose_batch<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     ids: &[Id<H>],
     pack: &PackOptions,
-    loose_batch: bool,
 ) -> Result<ReceivedPack<H>> {
-    let storage = ctx.storage()?;
+    let mut options = receive_options(ctx)?;
     let dir = ctx.repo.layout.objects_dir.join("pack");
     let mut file = TempFile::new(&dir, FileMode::ReadOnly)?;
     let checksum = {
@@ -577,14 +650,7 @@ fn write_pack<H: HashKind>(
         sum
     };
     file.file_mut().rewind().map_err(|e| Error::io("rewind pack", &dir, e))?;
-    let options = ReceiveOptions {
-        keep: Some(b"fori repack in progress".to_vec()),
-        pack_path: loose_batch.then(|| dir.join(format!("loose-{checksum}.pack"))),
-        fsync_pack: storage.fsync_pack,
-        fsync_index: storage.fsync_pack_metadata,
-        no_reverse_index: !storage.write_reverse_index,
-        ..Default::default()
-    };
+    options.pack_path = Some(dir.join(format!("loose-{checksum}.pack")));
     let result = store.receive_pack(file.file(), &options)?;
     if result.checksum != checksum || result.count as usize != ids.len() {
         return Err(Error::corrupt("unexpected replacement pack"));
@@ -599,6 +665,7 @@ pub(super) fn loose_objects<H: HashKind>(
     task: crate::maintenance::Invocation,
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
+    let start = std::time::Instant::now();
     let threshold = if task.auto { cfg.integer("maintenance.loose-objects.auto", 100)? } else { -1 };
     if threshold == 0 {
         return Ok(ExitStatus::Success);
@@ -642,7 +709,10 @@ pub(super) fn loose_objects<H: HashKind>(
     }
     prune_packed::duplicates::<H>(ctx, false)?;
     if !ids.is_empty() {
-        write_pack(ctx, &store, &ids, &opts.pack, true)?;
+        if !task.quiet && crate::maintenance::show_progress(start) {
+            eprintln!("Enumerating objects: {}, done.", ids.len());
+        }
+        install_loose_batch(ctx, &store, &ids, &opts.pack)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -655,13 +725,15 @@ fn apply<H: HashKind>(
     mut horizon: Option<&mut prune::Horizon<H>>,
 ) -> Result<ExitStatus> {
     let dir = ctx.repo.layout.objects_dir.join("pack");
+    let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
+    let options = receive_options(ctx)?;
     let installed = if plan.ids.is_empty() {
         if !opts.quiet {
             ctx.line(b"Nothing new to pack.")?;
         }
         None
     } else {
-        Some(install(ctx, store, &plan.ids, &opts.pack)?)
+        Some(store.install_repack_from(&plan.ids, &opts.pack, &options, &sources)?)
     };
     #[cfg(test)]
     tests::pause(tests::Phase::Published, ctx.repo.layout.worktree.as_deref());
@@ -683,7 +755,7 @@ fn apply<H: HashKind>(
     let cruft_pack = if let Some(cruft) = &mut plan.cruft
         && !cruft.ids.is_empty()
     {
-        let result = install(ctx, store, &cruft.ids, &opts.pack)?;
+        let result = store.install_repack_from(&cruft.ids, &opts.pack, &options, &sources)?;
         let stamp = cruft.publish(&dir, result.checksum, ctx.storage()?.fsync_pack_metadata)?;
         copies.push((dir.join(format!("pack-{}.mtimes", result.checksum)), stamp));
         Some(result)

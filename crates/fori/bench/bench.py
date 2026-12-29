@@ -315,6 +315,12 @@ def run(row, commands, data, restore, args):
                 ):
                     row.update(state="invalid", error=f"incomplete clone: {actual!r}")
                     return
+            if not result.returncode and "/push-" in row["name"]:
+                try:
+                    cases.verify_push(A, row["name"])
+                except (sp.CalledProcessError, ValueError) as error:
+                    row.update(state="invalid", error=f"incomplete push: {error}")
+                    return
             outputs.append(result)
     a, b = outputs
     if a.returncode or b.returncode or a.stdout != b.stdout:

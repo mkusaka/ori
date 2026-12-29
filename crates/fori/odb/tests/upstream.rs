@@ -583,6 +583,34 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
     target.git(&["fsck", "--full"], &[]);
     Ok(())
 }
+#[test]
+fn verified_blob_rows() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("blob-rows")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let bodies: Vec<_> = (0..135).map(|n| format!("{}{n}", "body".repeat(100))).collect();
+        let mut input = vec![(ObjectKind::Tree, b"".as_slice())];
+        input.extend(bodies.iter().map(|s| (ObjectKind::Blob, s.as_bytes())));
+        let mut bytes = Vec::new();
+        let checksum = store.pack_new(&input, &Default::default(), &mut bytes)?;
+        store.receive_pack(bytes.as_slice(), &Default::default())?;
+        let path = repo.objects().join(format!("pack/pack-{checksum}.pack"));
+        let data = fs::read(path.with_extension("idx"))?;
+        let index = fori_odb::PackIndex::<H>::parse(path, data)?;
+        for &(kind, data) in &input {
+            assert!(!index.verified_blob(&fori_core::hash_object(kind, data)?)?);
+        }
+        index.verify_contents()?;
+        for &(kind, data) in &input {
+            assert_eq!(index.verified_blob(&fori_core::hash_object(kind, data)?)?, kind == ObjectKind::Blob);
+        }
+        assert!(!index.verified_blob(&Id::null())?);
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
 fn packed<H: HashKind>() -> Test {
     let source = Repo::new::<H>("source")?;
     let mut names = Vec::new();

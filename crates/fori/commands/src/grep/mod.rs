@@ -1,6 +1,7 @@
 mod colour;
 mod directory;
 mod lines;
+mod nested;
 pub(crate) use directory::standalone;
 mod options;
 mod pattern;
@@ -47,8 +48,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Search<'a, H: HashKind> {
     repo: &'a Repository,
     store: ObjectStore<H>,
-    opts: Options,
-    paths: Pathspec,
+    opts: &'a Options,
+    paths: &'a Pathspec,
+    prefix: &'a [u8],
+    base: &'a [u8],
+    depth: u8,
     quote: bool,
 }
 
@@ -69,21 +73,27 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     if paths.needs_attributes() {
         return Err(Error::unsupported("grep attribute pathspec"));
     }
-    let search =
-        Search::<H> { repo, store: ctx.objects()?, opts, paths, quote: repo.config.boolean("core.quotepath", true)? };
+    if opts.recurse && opts.source == Source::Untracked {
+        return Err(Error::invalid("--untracked not supported with --recurse-submodules"));
+    }
+    let search = Search::<H> {
+        repo,
+        store: ctx.objects()?,
+        opts: &opts,
+        paths: &paths,
+        prefix: &repo.layout.prefix,
+        base: b"",
+        depth: 0,
+        quote: repo.config.boolean("core.quotepath", true)?,
+    };
     let mut matches = Matches::default();
     if search.opts.revisions.is_empty() {
-        let image = if search.opts.source == Source::Directory {
-            Image::empty()
-        } else {
-            Snapshot::read_for_diff(&repo.layout.index_file)?.index
-        };
-        search.index(&image, &mut matches)?;
+        search.work(ctx, &mut matches)?;
     } else {
         for name in &search.opts.revisions {
             let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
             let tree = revision::tree(&search.store, id, &mut Vec::new())?;
-            search.tree(tree, name.as_bytes(), &mut matches)?;
+            search.tree(ctx, tree, name.as_bytes(), &mut matches)?;
         }
     }
     ctx.out.write_all(&matches.bytes).map_err(output_error)?;
@@ -130,22 +140,34 @@ impl<H: HashKind> Search<'_, H> {
         Ok(kind)
     }
 
-    fn selected(&self, path: &[u8]) -> Result<bool> {
-        let relative = path.strip_prefix(self.repo.layout.prefix.as_slice());
+    fn full<'a>(&self, path: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+        if self.base.is_empty() {
+            return path;
+        }
+        scratch.clear();
+        scratch.extend_from_slice(self.base);
+        scratch.extend_from_slice(path);
+        scratch
+    }
+
+    fn selected(&self, path: &[u8], scratch: &mut Vec<u8>) -> Result<bool> {
+        let path = self.full(path, scratch);
+        let relative = path.strip_prefix(self.prefix);
         if self.opts.paths.is_empty() && relative.is_none() {
             return Ok(false);
         }
         Ok(self.paths.matches(path, None)? && self.opts.within_depth(relative.unwrap_or(path))?)
     }
 
-    fn name(&self, path: &[u8], tree: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+    fn name(&self, path: &[u8], tree: &[u8], buffer: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<()> {
         buffer.clear();
         if !tree.is_empty() {
             buffer.extend_from_slice(tree);
             buffer.push(b':');
         }
-        let relative = path
-            .strip_prefix(self.repo.layout.prefix.as_slice())
+        let relative = self
+            .full(path, scratch)
+            .strip_prefix(self.prefix)
             .ok_or_else(|| Error::unsupported("grep outside subdirectory"))?;
         if self.opts.zero {
             buffer.extend_from_slice(relative);
@@ -155,24 +177,27 @@ impl<H: HashKind> Search<'_, H> {
         Ok(())
     }
 
-    fn index(&self, image: &Image<H>, out: &mut Matches) -> Result<()> {
+    fn index<'a>(
+        &self,
+        image: &'a Image<H>,
+        entries: impl Iterator<Item = Result<fori_index::Entry<'a, H>>>,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let mut scratch = Vec::new();
         let mut paths = Vec::new();
         let mut ids = Vec::new();
         let cached = self.opts.source == Source::Cached;
         let mut assumed = Vec::new();
-        for slot in image.slots() {
-            let entry = image.entry(slot)?;
+        for entry in entries {
+            let entry = entry?;
             if self.opts.source == Source::Work && entry.flags.skip_worktree {
                 continue;
             }
             if entry.mode == fori_diff::DIRECTORY && cached {
                 return Err(Error::unsupported("grep sparse directory"));
             }
-            if !self.selected(entry.path)? {
+            if !self.selected(entry.path, &mut scratch)? {
                 continue;
-            }
-            if entry.mode == 0o160000 {
-                return Err(Error::unsupported("grep submodules"));
             }
             if entry.mode & 0o170000 != 0o100000 {
                 continue;
@@ -198,7 +223,7 @@ impl<H: HashKind> Search<'_, H> {
             let how = if self.opts.source == Source::Directory { Untracked::Unfiltered } else { Untracked::All };
             scan = fori_work::scan(self.repo, image, how)?;
             for path in scan.untracked.iter() {
-                if self.selected(path)? {
+                if self.selected(path, &mut scratch)? {
                     paths.push(path);
                 }
             }
@@ -303,13 +328,14 @@ impl<H: HashKind> Search<'_, H> {
         let mut drivers = Drivers::default();
         let mut body = Vec::new();
         let mut name = Vec::new();
+        let mut scratch = Vec::new();
         for path in paths {
             if !files.read_raw(path, &mut body)? {
                 continue;
             }
             let Some(candidate) = self.opts.candidate(&body) else { continue };
             let kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
-            self.name(path, b"", &mut name)?;
+            self.name(path, b"", &mut name, &mut scratch)?;
             self.opts.search(candidate, &name, kind, out)?;
             if out.hit && self.opts.quiet {
                 break;

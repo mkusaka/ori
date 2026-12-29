@@ -31,7 +31,9 @@ impl Context<'_> {
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
             let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")) else { continue };
-            slots.push((slot.to_vec(), parse(value.ok_or_else(invalid)?)?));
+            let value = value
+                .ok_or_else(|| Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(name))))?;
+            slots.push((slot.to_vec(), parse(value)?));
         }
         let slots = (!slots.is_empty()).then(|| Arc::from(slots));
         Ok(Palette { enabled, automatic, slots })

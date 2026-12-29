@@ -62,6 +62,8 @@ def config_types(r):
 
 
 def config_inline(r):
+    for path in ('hooks', 'hooks/abc', 'hooks-extra/abc'):
+        yield step('-c', 'core.hooksPath=.git/custom-hooks', 'rev-parse', '--git-path', path)
     r.write('cfg', b'bare = keep\n[sec] key = old\n\tother = x\n[next]   value = line\n')
     yield step('config', '--file', 'cfg', 'sec.key', 'new')
     yield step('config', '--file', 'cfg', '--rename-section', 'next', 'renamed')
@@ -192,6 +194,14 @@ def nested_branch(r):
     yield step('branch', '--create-reflog', 'm')
     yield step('branch', '-m', 'm', 'm/m')
     yield step('reflog', 'exists', 'refs/heads/m/m')
+    yield step('branch', '-m', 'm/m', 'm')
+    yield step('reflog', 'exists', 'refs/heads/m')
+    yield step('branch', '--create-reflog', 'o/o')
+    yield step('branch', 'o/p')
+    yield step('branch', '-m', 'o/o', 'o')
+    yield step('show-ref', '--verify', 'refs/heads/o/o', 'refs/heads/o/p')
+    yield step('branch', '-d', 'o/p')
+    yield step('branch', '-m', 'o/o', 'o')
     yield step('branch', '-m', 'main', 'main/child')
     yield step('show-ref', '--head')
 
@@ -637,7 +647,15 @@ def enumeration_errors(r):
 
 def repairs(r):
     seed(r)
+    r.setup('update-ref', 'refs/heads/main-worktree/HEAD', 'HEAD')
+    yield step('rev-parse', 'main-worktree/HEAD')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', 'main-worktree/HEAD')
+    r.setup('update-ref', '-d', 'refs/heads/main-worktree/HEAD')
     if not (r.cwd / '.git/reftable').is_dir():
+        r.setup('branch', 'shadow')
+        broken = r.write('.git/refs/tags/shadow', b'ref: refs/heads/broken...ref\n')
+        yield step('rev-parse', '--verify', 'shadow')
+        broken.unlink()
         bad = r.write('.git/refs/heads/bad', b'broken\n')
         yield step('show-ref')
         yield step('show-ref', 'main')

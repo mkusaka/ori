@@ -13,6 +13,11 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod conflict;
+mod merge;
+mod tree;
+use tree::load;
+
 #[derive(Default)]
 struct Options<'a> {
     action: &'a [u8],
@@ -57,6 +62,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if !name.starts_with(b"refs/notes/") {
         return Err(Error::invalid("refusing to operate outside refs/notes/"));
+    }
+    if action == b"merge" {
+        let name = name.to_vec();
+        return match ctx.repo.layout.format {
+            Format::Sha1 => merge::run::<Sha1>(ctx, &name, it),
+            Format::Sha256 => merge::run::<Sha256>(ctx, &name, it),
+        };
     }
     if !matches!(action, b"list" | b"show" | b"add" | b"append" | b"edit" | b"copy" | b"remove" | b"prune") {
         return Err(Error::unsupported("notes subcommand"));
@@ -133,26 +145,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 type Notes<H> = BTreeMap<Id<H>, Id<H>>;
-fn load<H: HashKind>(store: &ObjectStore<H>, parent: Option<Id<H>>) -> Result<Notes<H>> {
-    let mut notes = Notes::new();
-    let Some(parent) = parent else { return Ok(notes) };
-    let mut raw = Vec::new();
-    let tree = revision::tree(store, parent, &mut raw)?;
-    if store.read(&tree, &mut raw)? != ObjectKind::Tree {
-        return Err(Error::corrupt("expected notes tree"));
-    }
-    for row in fori_diff::TreeIter::<H>::new(&raw) {
-        let row = row?;
-        let Some(target) = Id::from_hex(row.name) else { return Err(Error::unsupported("non-flat notes tree")) };
-        if row.item.mode != 0o100644
-            || target.hex().as_bytes() != row.name
-            || notes.insert(target, row.item.id).is_some()
-        {
-            return Err(Error::unsupported("nonstandard notes tree"));
-        }
-    }
-    Ok(notes)
-}
 
 fn blob<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
@@ -304,9 +296,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
     } else {
         let target = revision::resolve::<H>(ctx, arg)?.id;
         let previous = notes.get(&target).copied();
-        if notes.len() >= 255 && previous.is_none() && opts.action != b"remove" {
-            return Err(Error::unsupported("notes fanout"));
-        }
         if action == b"add" && opts.parts.is_empty() && previous.is_some() && !opts.force {
             action = b"edit";
         }
@@ -372,17 +361,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, spec: &[u8], opts: Options<'_>) -
             }
         }
     };
-    let mut raw = Vec::new();
-    for (object, note) in notes {
-        raw.extend_from_slice(b"100644 ");
-        raw.extend_from_slice(object.hex().as_bytes());
-        raw.push(0);
-        raw.extend_from_slice(note.as_bytes());
-    }
-    let tree = objects.write(ObjectKind::Tree, &raw)?;
+    let tree = tree::write(&objects, notes)?;
     let verb = if removed { "removed" } else { "added" };
     let subject = format!("Notes {verb} by 'git notes {}'", String::from_utf8_lossy(action));
-    raw.clear();
+    let mut raw = Vec::new();
     writeln!(raw, "tree {tree}").map_err(crate::output_error)?;
     if let Some(parent) = parent {
         writeln!(raw, "parent {parent}").map_err(crate::output_error)?;
@@ -427,9 +409,6 @@ fn copy_stream<H: HashKind>(ctx: &Context<'_>, notes: &mut Notes<H>, force: bool
             );
             status = ExitStatus::Failure;
         } else if let Some(&note) = notes.get(&source) {
-            if notes.len() >= 255 && !notes.contains_key(&target) {
-                return Err(Error::invalid("notes input exceeds flat tree limit"));
-            }
             notes.insert(target, note);
             changed = true;
         } else {

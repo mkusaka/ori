@@ -66,7 +66,7 @@ impl<'a> RefName<'a> {
         {
             return Ok(name);
         }
-        Err(Error::corrupt("unsafe stored reference name"))
+        Err(Error::corrupt("broken reference: unsafe stored reference name"))
     }
 
     /// Permit repair of legacy names without allowing path traversal. A

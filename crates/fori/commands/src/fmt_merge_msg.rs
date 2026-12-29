@@ -171,17 +171,7 @@ fn title(ctx: &Context<'_>, sources: &[Source<'_>], dest: &[u8], out: &mut Vec<u
             out.extend_from_slice(s.name);
         }
     }
-    let mut suppressed = None;
-    for p in ctx.repo.config.all("merge.suppressdest") {
-        suppressed = Some(match p {
-            None => false,
-            Some(p) => suppressed.unwrap_or(false) || fori_repo::Pattern::new(p, false, false).matches(dest),
-        });
-    }
-    if !suppressed.unwrap_or(matches!(dest, b"main" | b"master")) {
-        out.extend_from_slice(b" into ");
-        out.extend_from_slice(dest);
-    }
+    crate::merge::append_destination(&ctx.repo.config, dest, out);
     out.push(b'\n');
 }
 

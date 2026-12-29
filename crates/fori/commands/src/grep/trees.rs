@@ -1,4 +1,5 @@
-use super::{Drivers, FileKind, Matches, Search};
+use super::{Context, Drivers, FileKind, Matches, Search, Snapshot};
+use crate::submodule::children::Children;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{DIRECTORY, TreeIter};
 use fori_index::Image;
@@ -8,6 +9,8 @@ use std::ops::Range;
 
 #[derive(Default)]
 struct Names {
+    links: Vec<(usize, Vec<u8>)>,
+    scratch: Vec<u8>,
     bytes: Vec<u8>,
     spans: Vec<Range<usize>>,
 }
@@ -39,12 +42,37 @@ impl<H: HashKind> Search<'_, H> {
         })
     }
 
-    pub(super) fn tree(&self, tree: Id<H>, prefix: &[u8], out: &mut Matches) -> Result<()> {
+    pub(super) fn tree(&self, ctx: &Context<'_>, tree: Id<H>, prefix: &[u8], out: &mut Matches) -> Result<()> {
         let mut names = Names::default();
         let mut ids = Vec::new();
         self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids)?;
-        self.opts.parallel(&ids, out, |start, chunk, result| {
-            let paths = names.spans.iter().skip(start).filter_map(|r| names.bytes.get(r.clone()));
+        let mut start = 0;
+        if !names.links.is_empty() {
+            let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
+            let children = Children::active(ctx, &snapshot)?;
+            for (at, path) in &names.links {
+                self.tree_run(tree, prefix, &names, &ids, start..*at, out)?;
+                let id = ids.get(*at).ok_or_else(|| Error::corrupt("missing grep gitlink"))?;
+                self.child(ctx, &children, path, Some((*id, prefix)), out)?;
+                start = at.saturating_add(1);
+            }
+        }
+        self.tree_run(tree, prefix, &names, &ids, start..ids.len(), out)
+    }
+
+    fn tree_run(
+        &self,
+        tree: Id<H>,
+        prefix: &[u8],
+        names: &Names,
+        ids: &[Id<H>],
+        range: Range<usize>,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let ids = ids.get(range.clone()).ok_or_else(|| Error::corrupt("invalid grep tree run"))?;
+        let spans = names.spans.get(range).ok_or_else(|| Error::corrupt("invalid grep tree paths"))?;
+        self.opts.parallel(ids, out, |start, chunk, result| {
+            let paths = spans.iter().skip(start).filter_map(|r| names.bytes.get(r.clone()));
             if self.repo.layout.worktree.is_none() {
                 let mut reader = self.store.reader();
                 let mut attrs = SnapshotAttributes::from_tree(self.repo, tree, |id, data| reader.read(id, data))?;
@@ -61,6 +89,33 @@ impl<H: HashKind> Search<'_, H> {
             let mut attrs = Cleaner::new(self.repo, &empty)?;
             self.blobs(paths, chunk, prefix, |path, cache| self.kind(attrs.checkout_attributes(path)?, cache), result)
         })
+    }
+
+    // Tree traversal tests the gitlink itself before descending. A wildcard
+    // can keep it interesting, but its fixed prefix must fit in the link.
+    fn tree_link(&self, path: &[u8], scratch: &mut Vec<u8>) -> Result<bool> {
+        use std::os::unix::ffi::OsStrExt;
+        let full = self.full(path, scratch);
+        if self.opts.paths.is_empty() {
+            return Ok(full.starts_with(self.prefix));
+        }
+        if self.paths.matches(full, None)? {
+            return Ok(true);
+        }
+        for arg in &self.opts.paths {
+            let raw = arg.as_bytes();
+            if raw.starts_with(b":") || raw.contains(&b'\\') || raw.split(|&c| c == b'/').any(|c| c == b"..") {
+                return Err(Error::unsupported("complex recursive grep tree pathspec"));
+            }
+            let raw = raw.strip_prefix(b"./").unwrap_or(raw);
+            if let Some(i) = memchr::memchr3(b'*', b'?', b'[', raw)
+                && let Some(relative) = full.strip_prefix(self.prefix)
+                && relative.starts_with(raw.split_at(i).0)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn walk(
@@ -88,8 +143,12 @@ impl<H: HashKind> Search<'_, H> {
                     path.push(b'/');
                     self.walk(entry.item.id, path, depth.saturating_add(1), names, ids)?;
                 }
-                0o160000 => return Err(Error::unsupported("grep submodules")),
-                0o100644 | 0o100755 if self.selected(path)? => {
+                0o160000 if self.opts.recurse && self.tree_link(path, &mut names.scratch)? => {
+                    names.links.push((ids.len(), path.clone()));
+                    names.spans.push(0..0);
+                    ids.push(entry.item.id);
+                }
+                0o100644 | 0o100755 if self.selected(path, &mut names.scratch)? => {
                     let start = names.bytes.len();
                     names.bytes.extend_from_slice(path);
                     names.spans.push(start..names.bytes.len());
@@ -114,6 +173,7 @@ impl<H: HashKind> Search<'_, H> {
         let mut page = Batch::new(8 << 20);
         let mut large = Vec::new();
         let mut name = Vec::new();
+        let mut scratch = Vec::new();
         for chunk in ids.chunks(512) {
             for result in reader.read_into(chunk, &mut page) {
                 let path = paths.next().ok_or_else(|| Error::corrupt("missing grep path"))?;
@@ -123,7 +183,7 @@ impl<H: HashKind> Search<'_, H> {
                     _ => return Err(Error::corrupt("expected grep blob")),
                 };
                 let Some(candidate) = self.opts.candidate(data) else { continue };
-                self.name(path, tree, &mut name)?;
+                self.name(path, tree, &mut name, &mut scratch)?;
                 self.opts.search(candidate, &name, kind(path, &mut drivers)?, out)?;
                 if out.hit && self.opts.quiet {
                     return Ok(());

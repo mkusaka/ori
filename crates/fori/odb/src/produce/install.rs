@@ -41,7 +41,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut temp = self.pack_temp()?;
         let sink = BufWriter::with_capacity(65536, &mut temp);
-        let result = self.pack_ids(ids, &[], pack, sink, Some(prior))?;
+        let result = self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(prior))?;
         let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
         install_rows(
             Some(temp),

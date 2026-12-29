@@ -1,9 +1,16 @@
 //! Resolve paths from the superproject index, not from an untrusted manifest.
+mod absorb;
+pub(crate) mod children;
+mod deinit;
 mod edit;
 mod foreach;
 mod mapping;
 mod remote;
+mod selection;
 mod status;
+mod sync;
+mod update;
+use selection::Selection;
 mod url;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -12,7 +19,7 @@ enum Operation {
     Init,
     Sync,
 }
-use crate::{Context, ExitStatus, output_error, stage::Snapshot};
+use crate::{Context, ExitStatus, output_error};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{
     ffi::OsString,
@@ -31,6 +38,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         {
             return edit::run(ctx, rest, action == "set-url", true);
         }
+        [action, rest @ ..] if action == "absorbgitdirs" => return absorb::run(ctx, rest),
+        [action, rest @ ..] if action == "deinit" => return deinit::run(ctx, rest, false),
+        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "deinit" => {
+            return deinit::run(ctx, rest, true);
+        }
+        [action, rest @ ..] if action == "update" => return update::run(ctx, rest, false),
+        [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "update" => {
+            return update::run(ctx, rest, true);
+        }
         [action, rest @ ..] if action == "foreach" => return foreach::run(ctx, rest, false, false),
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "foreach" => {
             return foreach::run(ctx, rest, true, false);
@@ -46,6 +62,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut paths = Vec::new();
     for arg in args {
         match arg.as_bytes() {
+            b"--" | b"--end-of-options" | b"--recursive" if options && !action => {
+                eprintln!("usage: git submodule [--quiet] [--cached]");
+                return Ok(ExitStatus::Failure);
+            }
             b"--" if options => options = false,
             b"init" if options && !action => {
                 op = Operation::Init;
@@ -62,20 +82,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             v if options && (!action || v.starts_with(b"-")) => {
                 return Err(Error::unsupported("submodule command or option"));
             }
-            path => {
-                mapping::validate(path)?;
-                paths.push(path);
-            }
+            _ => paths.push(arg.clone()),
         }
     }
-    if op == Operation::Sync && recursive {
-        return Err(Error::unsupported("recursive submodule sync"));
-    }
-    if op != Operation::Status && (cached || recursive) {
+    if op != Operation::Status && cached || op == Operation::Init && recursive {
         return Ok(ExitStatus::Usage);
     }
-    if !ctx.repo.layout.prefix.is_empty() && (op != Operation::Status || !paths.is_empty()) {
-        return Err(Error::unsupported("submodule pathspec from subdirectory"));
+    if op == Operation::Sync {
+        let mut plan = sync::Plan { quiet, recursive, ..Default::default() };
+        match ctx.repo.layout.format {
+            Format::Sha1 => plan.visit::<Sha1>(ctx, &paths, None, 0)?,
+            Format::Sha256 => plan.visit::<Sha256>(ctx, &paths, None, 0)?,
+        }
+        for lock in plan.prepare()? {
+            lock.commit()?;
+        }
+        ctx.out.write_all(&plan.messages).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
     }
     let mut listing = status::Listing { quiet, cached, recursive, ..Default::default() };
     match ctx.repo.layout.format {
@@ -87,6 +110,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [action, rest @ ..] = args
+        && action == "update"
+    {
+        return update::run(ctx, rest, false);
+    }
     if let [action, rest @ ..] = args
         && action == "get-default-remote"
     {
@@ -113,8 +141,15 @@ pub(crate) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     {
         return foreach::run(ctx, rest, false, true);
     }
-    if args.first().is_some_and(|a| a == "init" || a == "status" || a == "sync" || a == "set-branch" || a == "set-url")
-    {
+    if args.first().is_some_and(|a| {
+        a == "absorbgitdirs"
+            || a == "deinit"
+            || a == "init"
+            || a == "status"
+            || a == "sync"
+            || a == "set-branch"
+            || a == "set-url"
+    }) {
         return run(ctx, args);
     }
     Err(Error::unsupported("submodule helper"))
@@ -124,14 +159,12 @@ fn execute<H: HashKind>(
     ctx: &Context<'_>,
     op: Operation,
     listing: &mut status::Listing,
-    paths: &[&[u8]],
+    paths: &[OsString],
     depth: u8,
 ) -> Result<()> {
     let root = ctx.root()?;
-    if ctx.repo.config.raw("submodule.active").is_some() {
-        return Err(Error::unsupported("active submodule pathspec"));
-    }
-    let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut selection = Selection::new(ctx, paths)?;
+    let (image, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
     let cfg = mapping::load(ctx, &image)?;
     let mappings = mapping::by_path(&cfg)?;
     let mut links = Vec::new();
@@ -140,13 +173,25 @@ fn execute<H: HashKind>(
         if entry.mode == 0o040000 {
             return Err(Error::unsupported("sparse submodule index"));
         }
-        if entry.mode != 0o160000 || (!paths.is_empty() && !paths.contains(&entry.path)) {
+        if entry.mode != 0o160000 || !selection.selected(entry.path)? {
             continue;
         }
         if entry.stage != 0 {
             return Err(Error::unsupported("unmerged submodule"));
         }
+        let missing_url = || {
+            Error::invalid(format!(
+                "No url found for submodule path '{}' in .gitmodules",
+                String::from_utf8_lossy(&crate::rev_parse::relative(
+                    &ctx.cwd,
+                    &root.join(std::ffi::OsStr::from_bytes(entry.path))
+                ))
+            ))
+        };
         let Some(module) = mappings.get(entry.path) else {
+            if op == Operation::Init {
+                return Err(missing_url());
+            }
             return Err(Error::invalid(format!(
                 "no submodule mapping found in .gitmodules for path '{}'",
                 String::from_utf8_lossy(entry.path)
@@ -156,12 +201,12 @@ fn execute<H: HashKind>(
         let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
         let key = format!("submodule.{name}");
         let known = ctx.repo.config.raw(&format!("{key}.url")).is_some();
-        let active = ctx.repo.config.boolean(&format!("{key}.active"), known)?;
-        if op == Operation::Sync && active && foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_some() {
-            return Err(Error::unsupported("populated submodule sync"));
+        let active = selection.active(ctx, module.name, entry.path)?;
+        if op == Operation::Init && paths.is_empty() && selection.active_paths.is_some() && !active {
+            continue;
         }
-        let resolved = if (op == Operation::Init && !known) || (op == Operation::Sync && active) {
-            Some(url::resolve(ctx, module.url.ok_or_else(|| Error::invalid("missing submodule URL"))?)?)
+        let resolved = if op == Operation::Init && !known {
+            Some(url::resolve(ctx, module.url.ok_or_else(missing_url)?)?)
         } else {
             None
         };
@@ -171,9 +216,7 @@ fn execute<H: HashKind>(
         }
         links.push((entry, module, key, active, resolved));
     }
-    if paths.iter().any(|path| !links.iter().any(|(entry, ..)| entry.path == *path)) {
-        return Err(Error::unsupported("submodule pathspec"));
-    }
+    selection.finish()?;
     if op == Operation::Status || links.is_empty() {
         return Ok(());
     }
@@ -181,16 +224,7 @@ fn execute<H: HashKind>(
         return Err(Error::invalid("expected regular repository config"));
     }
     for (entry, module, key, active, resolved) in links {
-        if op == Operation::Sync {
-            if let Some(value) = resolved {
-                crate::config::set_local(ctx, format!("{key}.url").as_bytes(), Some(&value))?;
-                if !listing.quiet {
-                    listing.bytes.extend_from_slice(b"Synchronizing submodule url for '");
-                    listing.bytes.extend_from_slice(entry.path);
-                    listing.bytes.extend_from_slice(b"'\n");
-                }
-            }
-        } else {
+        {
             if !active {
                 crate::config::set_local(ctx, format!("{key}.active").as_bytes(), Some(b"true"))?;
             }

@@ -216,6 +216,20 @@ def strategy_backup(staged):
     return run
 
 
+def staged_and_dirty_backup(r):
+    divergence(r, True)
+    r.write('shape/nested', b'staged\n')
+    r.write('kept', b'unchanged\n')
+    r.setup('add', 'shape/nested', 'kept')
+    r.write('shape/nested', b'edited\n')
+    yield step('merge', '--no-edit', 'topic')
+    assert r.setup('show', ':shape/nested') == b'staged\n'
+    assert (r.root / 'shape/nested').read_bytes() == b'edited\n'
+    assert r.setup('show', 'AUTO_MERGE:shape/nested') == b'edited\n'
+    assert b'ctime: 0:0' in r.setup('ls-files', '--debug', 'shape/nested')
+    assert b'ctime: 0:0' not in r.setup('ls-files', '--debug', 'kept')
+
+
 def squash_autostash(mode):
     def run(r):
         divergence(r, mode == 'conflict')
@@ -465,6 +479,28 @@ def merge_hook(r):
                 (b'echo amended > "$1"\n' if hook == 'prepare-commit-msg' else b''))
         (r.root / path).chmod(0o755)
     yield step('merge', '--no-stat', '--no-edit', 'topic')
+
+
+def detached_merge(r):
+    divergence(r, False)
+    r.setup('switch', '-q', '--detach')
+    yield step('merge', '--no-edit', 'topic')
+    assert r.setup('log', '-1', '--format=%s') == b"Merge branch 'topic' into HEAD\n"
+    assert r.setup('rev-parse', 'HEAD^1') == r.setup('rev-parse', 'main')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+
+
+def suppress_destination(r):
+    divergence(r, False)
+    r.setup('config', 'merge.suppressDest', 'release/*')
+    for dest, suffix in [('main', ' into main'), ('release/v1', ''), ('release/old/v1', ' into release/old/v1')]:
+        yield step('merge', '--no-commit', '--into-name', dest, 'topic')
+        assert (r.root / '.git/MERGE_MSG').read_bytes().strip() == ("Merge branch 'topic'" + suffix).encode()
+        r.setup('merge', '--abort')
+    r.setup('config', '--add', 'merge.suppressDest', '')
+    yield step('merge', '--no-commit', '--into-name', 'release/v1', 'topic')
+    assert (r.root / '.git/MERGE_MSG').read_bytes().strip() == b"Merge branch 'topic' into release/v1"
+    r.setup('merge', '--abort')
 
 
 def branch_options(r):
@@ -1286,6 +1322,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.rules-' + mode: replay_rules(mode) for mode in ('removed', 'add', 'drop', 'diradd', 'dirdrop')},
          'merge-tree.bad-inputs': tree_bad_inputs,
          'merge.backup-staged': strategy_backup(True), 'merge.backup-dirty': strategy_backup(False),
+         'merge.backup-both': staged_and_dirty_backup,
          'merge.stat-config': merge_stat_config, 'sequence.rebase-fork-tag': rebase_fork_tag,
          **{'sequence.rebase-empty-' + mode: rebase_empty(mode) for mode in ('drop', 'keep', 'stop', 'ask', 'skip', 'interactive', 'exec', 'reapply', 'discard')},
          'sequence.rebase-editor-failure': rebase_editor_failure,
@@ -1348,6 +1385,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'merge.pending-hooks': pending_hooks, 'merge.refused': ff_refused, 'merge.forced': forced_merge,
          'merge.auto': auto_merge, 'merge.hook': merge_hook, 'merge.veto': veto,
          'merge.hook-changes': merge_hook_changes, 'merge.branch-options': branch_options,
+         'merge.detached': detached_merge, 'merge.suppress-destination': suppress_destination,
          'merge.pending': pending, 'merge.conflict': conflict, 'merge.quit': quit_merge,
          'merge.forward': forward, 'merge-file.text': merge_file, 'merge-tree.conflicts': merge_tree,
          'merge-tree.attributes': tree_attributes, 'merge-tree.dir-rename': tree_dir_rename,

@@ -64,12 +64,65 @@ struct Nested {
     name: Vec<u8>,
     reference: (PathBuf, TempFile),
     log: Option<(PathBuf, TempFile)>,
+    collapse: Option<Collapse>,
+}
+
+// For n/n -> n the two destination locks are siblings of directories,
+// so they can be reserved before the source deletion transaction.
+struct Collapse {
+    source: PathBuf,
+    _reference: Lock,
+    _log: Lock,
+}
+
+fn only_child(root: &Path, source: &Path) -> Result<()> {
+    let mut dir = root.to_owned();
+    while dir != source {
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(Error::io("inspect reference directory", dir, e)),
+        };
+        let mut child = None;
+        for entry in entries {
+            let path = entry.map_err(|e| Error::io("inspect reference directory", &dir, e))?.path();
+            if !source.starts_with(&path) {
+                return Err(Error::invalid("reference has descendants"));
+            }
+            child = Some(path);
+        }
+        let Some(next) = child else { break };
+        dir = next;
+    }
+    Ok(())
 }
 
 impl Nested {
     fn publish(self) -> Result<()> {
         let name = RefName::new(&self.name)?;
         let (path, reference) = self.reference;
+        if let Some(guard) = self.collapse {
+            // A sibling might have appeared during the hook. Never overwrite
+            // it, or a replacement of the original source, on rollback.
+            let publish = || -> Result<()> {
+                remove_empty_tree(&path)?;
+                if let Some((log, file)) = self.log {
+                    remove_empty_tree(&log)?;
+                    file.persist_new(&log)?;
+                    crate::published();
+                }
+                fs::hard_link(reference.path(), &path).map_err(|e| Error::io("link reference", &path, e))?;
+                crate::published();
+                Ok(())
+            };
+            if let Err(error) = publish() {
+                if parents(&guard.source).is_ok() {
+                    let _ = fs::hard_link(reference.path(), &guard.source);
+                }
+                return Err(error);
+            }
+            return Ok(());
+        }
         check_path(&path, name, false)?;
         parents(&path)?;
         let _guard = Lock::take(&path, FileMode::Normal)?;
@@ -156,7 +209,10 @@ pub(crate) fn adjust(file: &fs::File, path: &Path, shared: i32) -> Result<()> {
 
 pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
     let depth = name.as_bytes().split(|b| *b == b'/').count().saturating_add(usize::from(log));
-    for component in path.ancestors().take(depth).skip(usize::from(!log)) {
+    // The repository may deliberately share its entire refs directory. A
+    // link below that storage root (or anywhere in logs) is still forbidden.
+    let shared_root = !log && name.as_bytes().starts_with(b"refs/");
+    for component in path.ancestors().take(depth.saturating_sub(usize::from(shared_root))).skip(usize::from(!log)) {
         match fs::symlink_metadata(component) {
             Ok(meta) if meta.is_symlink() => return Err(Error::invalid("symlink in reference storage path")),
             Ok(_) => (),
@@ -324,7 +380,16 @@ impl<H: HashKind> Files<H> {
         if mode == crate::Relocation::Branch
             && let [[source, dest]] = pairs
             && source.change == Change::Delete
-            && dest.name.as_bytes().strip_prefix(source.name.as_bytes()).is_some_and(|suffix| suffix.starts_with(b"/"))
+            && (dest
+                .name
+                .as_bytes()
+                .strip_prefix(source.name.as_bytes())
+                .is_some_and(|suffix| suffix.starts_with(b"/"))
+                || source
+                    .name
+                    .as_bytes()
+                    .strip_prefix(dest.name.as_bytes())
+                    .is_some_and(|suffix| suffix.starts_with(b"/")))
         {
             tx.edits = std::slice::from_ref(source);
             return self.prepare_nested(tx, source, dest);
@@ -415,6 +480,39 @@ impl<H: HashKind> Files<H> {
         }
         let src = self.path(source.name, true)?;
         check_path(&src, source.name, true)?;
+        let collapse = if source.name.as_bytes().len() > dest.name.as_bytes().len() {
+            let reference = self.path(dest.name, false)?;
+            let log = self.path(dest.name, true)?;
+            let original = self.path(source.name, false)?;
+            check_path(&original, source.name, false)?;
+            check_path(&log, dest.name, true)?;
+            parents(&reference)?;
+            parents(&log)?;
+            let guard = Collapse {
+                source: original,
+                _reference: self.loose_timeout.take(&reference)?,
+                _log: self.loose_timeout.take(&log)?,
+            };
+            let prefix = [dest.name.as_bytes(), b"/"].concat();
+            let mut children = std::collections::BTreeMap::new();
+            self.overlay(&prefix, false, &mut children, &mut BTreeSet::new())?;
+            if let Some(child) = children.keys().find(|name| name.as_slice() != source.name.as_bytes()) {
+                return Err(conflict(dest.name.as_bytes(), child, false));
+            }
+            if let Some(child) =
+                PackedRefs::<H>::parse(&self.packed()?)?.scan(&prefix).find(|entry| entry.name != source.name)
+            {
+                return Err(conflict(dest.name.as_bytes(), child.name.as_bytes(), false));
+            }
+            if self.read(dest.name)?.is_some() {
+                return Err(Error::invalid("reference has unexpected old value"));
+            }
+            only_child(&reference, &guard.source)?;
+            only_child(&log, &src)?;
+            Some(guard)
+        } else {
+            None
+        };
         let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))?;
         let create = creates(tx.logs, dest.name.as_bytes());
         let line = log_record(id, id, tx.committer, dest.message);
@@ -440,8 +538,12 @@ impl<H: HashKind> Files<H> {
         } else {
             None
         };
-        let nested =
-            Nested { name: dest.name.as_bytes().to_vec(), reference: (self.path(dest.name, false)?, reference), log };
+        let nested = Nested {
+            name: dest.name.as_bytes().to_vec(),
+            reference: (self.path(dest.name, false)?, reference),
+            log,
+            collapse,
+        };
         prepared.destination = Some(Box::new(Destination { saved, log: None, reference: None, nested: Some(nested) }));
         Ok(prepared)
     }
@@ -545,7 +647,12 @@ impl<H: HashKind> Files<H> {
                         return Err(error);
                     }
                 };
-                let raw = self.read(name)?;
+                let raw = self.read(name).map_err(|error| {
+                    if matches!(error.reason(), fori_core::Reason::Corrupt(msg) if msg == "broken loose reference") {
+                        return unresolved(edit.name, name, ": reference broken");
+                    }
+                    error
+                })?;
                 if edit.follow == Follow::Dereference
                     && let Some(Target::Symbolic(next)) = raw
                 {
@@ -572,6 +679,9 @@ impl<H: HashKind> Files<H> {
                 Expected::Symbolic(dest) => matches!(&raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
+                if raw.is_none() && matches!(edit.expected, Expected::Id(_)) && self.path(name, false)?.is_dir() {
+                    return Err(unresolved(edit.name, name, ""));
+                }
                 return Err(crate::transaction::mismatch(&current, edit.expected, old));
             }
             let path = self.path(name, false)?;
@@ -608,7 +718,15 @@ impl<H: HashKind> Files<H> {
             }
             if matches!(action, Action::Publish) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
-                self.check_conflicts(name, &names)?;
+                self.check_conflicts(name, &names).map_err(|error| {
+                    if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
+                        let requested = String::from_utf8_lossy(edit.name.as_bytes());
+                        let target = String::from_utf8_lossy(&current);
+                        let display = std::env::current_dir().ok().and_then(|cwd| path.strip_prefix(cwd).ok()).unwrap_or(&path);
+                        return Error::invalid(format!("cannot lock ref '{requested}': there is a non-empty directory '{}' blocking reference '{target}'", display.display()));
+                    }
+                    error
+                })?;
             }
             let record = |n: &[u8]| {
                 new.map(|id| {
@@ -709,6 +827,12 @@ impl<H: HashKind> Files<H> {
     }
 }
 
+fn unresolved(requested: RefName<'_>, target: RefName<'_>, suffix: &str) -> Error {
+    let requested = String::from_utf8_lossy(requested.as_bytes());
+    let target = String::from_utf8_lossy(target.as_bytes());
+    Error::invalid(format!("cannot lock ref '{requested}': unable to resolve reference '{target}'{suffix}"))
+}
+
 fn conflict(name: &[u8], existing: &[u8], loose: bool) -> Error {
     let name = String::from_utf8_lossy(name);
     let existing = String::from_utf8_lossy(existing);
@@ -755,9 +879,9 @@ impl<H: HashKind> Files<H> {
     }
 
     fn stage_deletes(&self, deletes: &[Vec<u8>], hook: &mut Option<&mut dyn TransactionHook>) -> Result<PackedDelete> {
-        let path = self.common.join("packed-refs");
+        let path = self.packed_destination()?;
         let lock = self.packed_timeout.take(&path)?;
-        let bytes = self.packed()?;
+        let bytes = Self::packed_at(&path)?;
         let packed = PackedRefs::<H>::parse(&bytes)?;
         let mut lines = Vec::new();
         let mut needed = false;
@@ -782,7 +906,7 @@ impl<H: HashKind> Files<H> {
                 return Err(err);
             }
             let deletes: BTreeSet<&[u8]> = deletes.iter().map(Vec::as_slice).collect();
-            let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
+            let mut tmp = TempFile::create(path.with_added_extension("new"), FileMode::Normal)?;
             adjust(tmp.file(), &path, self.shared)?;
             tmp.write_all(crate::pack::HEADER).map_err(|e| Error::io("write packed header", &path, e))?;
             let mut skip = false;

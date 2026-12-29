@@ -116,8 +116,8 @@ impl Render {
             return Ok(true);
         }
         self.hunks.clear();
-        let identical_move = file.from.is_some() && p.old.id == p.new.id;
-        let stat = if identical_move && !opts.unified.force_text && fori_diff::text::is_binary(file.old) {
+        let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
+        let stat = if unchanged_blob && fori_diff::text::is_binary(file.old) {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
         } else if opts.patch {
             self.text.unified(file.old, file.new, opts.unified, &mut self.hunks)?
@@ -139,7 +139,7 @@ impl Render {
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts =
                     if p.old.id == p.new.id && p.dirty != *b".." { Stat::Text { added: 0, deleted: 0 } } else { stat };
-                self.stats.record(opts, Some(counts), file.from, file.path, file.high, identical_move)?;
+                self.stats.record(opts, Some(counts), file.from, file.path, file.high, unchanged_blob)?;
             }
             if opts.patch {
                 let start = self.patch.len();

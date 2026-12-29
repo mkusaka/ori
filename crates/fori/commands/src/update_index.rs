@@ -28,6 +28,7 @@ enum Operation {
 struct Options<'a> {
     op: Operation,
     add: bool,
+    chmod: Option<bool>,
     remove: bool,
     replace: bool,
     quiet: bool,
@@ -65,6 +66,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--add" => opts.add = true,
+            value if value == b"--chmod" || value.starts_with(b"--chmod=") => {
+                if !opts.paths.is_empty() {
+                    return Err(Error::unsupported("per-path chmod"));
+                }
+                opts.chmod = Some(match value.strip_prefix(b"--chmod=").or_else(|| args.next()) {
+                    Some(b"+x") => true,
+                    Some(b"-x") => false,
+                    _ => return Ok(ExitStatus::Usage),
+                });
+            }
             b"--remove" => opts.remove = true,
             b"--replace" => opts.replace = true,
             b"-q" | b"--quiet" => opts.quiet = true,
@@ -133,6 +144,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             word if word.starts_with(b"-") => return Err(Error::unsupported("update-index option")),
             path => opts.paths.push(path),
         }
+    }
+    if opts.chmod.is_some() && opts.op != Operation::Work {
+        return Err(Error::unsupported("combined update-index chmod"));
     }
     if opts.op == Operation::Cache && (!opts.paths.is_empty() || opts.stdin) {
         return Err(Error::unsupported("mixed cacheinfo and paths"));
@@ -398,6 +412,9 @@ fn work<H: HashKind>(
     let mut cursor = base.index.cursor();
     for path in paths {
         let entry = cursor.get(&path, 0)?;
+        if opts.chmod.is_some() && entry.is_some_and(|e| e.flags.skip_worktree || e.flags.assume_valid) {
+            return Err(Error::unsupported("chmod on skipped entry"));
+        }
         if entry.is_some_and(|e| e.flags.skip_worktree) {
             if opts.remove && !opts.ignore_skipped {
                 skip_removals.push(path);
@@ -409,6 +426,16 @@ fn work<H: HashKind>(
         match std::fs::symlink_metadata(&file) {
             Ok(m) if m.is_dir() => return Err(Error::unsupported("update-index directory")),
             Ok(_) if !tracked && !opts.add => return Err(Error::invalid("missing --add option")),
+            Ok(m) if !m.is_file() && opts.chmod.is_some() => {
+                return Err(Error::invalid(format!(
+                    "git update-index: cannot chmod {}x '{}'",
+                    if opts.chmod == Some(true) { '+' } else { '-' },
+                    String::from_utf8_lossy(&path)
+                )));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && opts.chmod.is_some() && opts.remove => {
+                return Err(Error::unsupported("chmod of missing path"));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && !opts.remove => {
                 return Err(Error::invalid("missing --remove option"));
             }
@@ -429,5 +456,5 @@ fn work<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    add::update_paths(ctx, base, &selected, opts.add, &skip_removals)
+    add::update_paths(ctx, base, &selected, opts.add, &skip_removals, opts.chmod)
 }

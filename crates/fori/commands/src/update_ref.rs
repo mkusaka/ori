@@ -74,7 +74,58 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
     }
 }
 
+// A linked worktree store already locks the private and shared stacks
+// together. Select it for the entire transaction, not one edit at a time.
+fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Result<Option<Box<dyn RefStore<H>>>> {
+    use fori_refs::Scope;
+    let Some(id) = edits.iter().find_map(|edit| match edit.name.split_scope().0 {
+        Scope::Linked(id) => Some(id),
+        _ => None,
+    }) else {
+        return Ok(None);
+    };
+    if let Some(edit) =
+        edits.iter().find(|e| matches!(e.name.split_scope().0, Scope::Linked(_)) && matches!(e.change, Change::Delete))
+    {
+        return Err(Error::invalid(format!(
+            "refusing to update ref with bad name '{}'",
+            String::from_utf8_lossy(edit.name.as_bytes())
+        )));
+    }
+    if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
+        return Err(Error::unsupported("cross-worktree reftable transaction"));
+    }
+    let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+    if hooks.find("reference-transaction").is_some() || hooks.configured("reference-transaction")?.next().is_some() {
+        // Hook input must retain the fully qualified names.
+        return Err(Error::unsupported("cross-worktree reference hooks"));
+    }
+    for edit in edits.iter_mut() {
+        RefName::new(edit.name.as_bytes())?;
+        let (scope, name) = edit.name.split_scope();
+        match scope {
+            Scope::Linked(other) if id == other && name.as_bytes().starts_with(b"refs/") => edit.name = name,
+            Scope::Shared if matches!(edit.expected, Expected::Missing) => (),
+            _ => return Err(Error::unsupported("multiple worktree reference contexts")),
+        }
+        if matches!(edit.change, Change::Symbolic(_)) {
+            return Err(Error::unsupported("cross-worktree symbolic update"));
+        }
+    }
+    let dir = ctx.repo.layout.common_dir.join("worktrees").join(std::ffi::OsStr::from_bytes(id));
+    if !dir.canonicalize().is_ok_and(|path| path == dir)
+        || !dir.join("commondir").is_file()
+        || !dir.join("gitdir").is_file()
+    {
+        return Err(Error::invalid("unknown worktree for reference update"));
+    }
+    crate::effects::refs::worktree_store(ctx, &dir).map(Some)
+}
+
 fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
+    if ctx.repo.config.boolean("core.prefersymlinkrefs", false)? {
+        return Err(Error::unsupported("symbolic link references"));
+    }
     if opts.stdin {
         return input::run::<H>(ctx, opts);
     }
@@ -107,8 +158,23 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             }
         }
     };
-    let edit = Edit { name, expected, change, follow, message: opts.message };
+    let mut edit = Edit { name, expected, change, follow, message: opts.message };
+    let refs = match linked_store(ctx, std::slice::from_mut(&mut edit)) {
+        Ok(other) => other.unwrap_or(refs),
+        Err(error) if opts.delete && matches!(error.reason(), fori_core::Reason::Invalid(_)) => {
+            eprintln!("error: {error}");
+            return Ok(ExitStatus::Failure);
+        }
+        Err(error) => return Err(error),
+    };
     match crate::effects::refs::publish_named(ctx, &*refs, edit, opts.create_log) {
+        Err(e)
+            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+                && matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "entry too large") =>
+        {
+            let name = String::from_utf8_lossy(name.as_bytes());
+            Err(Error::invalid(format!("update_ref failed for ref '{name}': reftable: transaction failure: {e}")))
+        }
         Err(e) if opts.delete => {
             eprintln!("error: {e}");
             Ok(ExitStatus::Failure)
@@ -169,12 +235,19 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
 
 // Non-strict shortening checks only names that would win DWIM resolution.
 fn shorten<'a, H: HashKind>(refs: &dyn RefStore<H>, target: &'a [u8]) -> Result<&'a [u8]> {
-    let rules = [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"];
-    for (i, prefix) in rules.iter().enumerate().rev() {
-        let Some(short) = target.strip_prefix(*prefix) else { continue };
+    let rules: [(&[u8], &[u8]); 6] = [
+        (b"", b""),
+        (b"refs/", b""),
+        (b"refs/tags/", b""),
+        (b"refs/heads/", b""),
+        (b"refs/remotes/", b""),
+        (b"refs/remotes/", b"/HEAD"),
+    ];
+    for (i, &(prefix, suffix)) in rules.iter().enumerate().rev() {
+        let Some(short) = target.strip_prefix(prefix).and_then(|s| s.strip_suffix(suffix)) else { continue };
         let mut ambiguous = false;
-        for earlier in rules.iter().take(i) {
-            let candidate = [*earlier, short].concat();
+        for &(earlier, end) in rules.iter().take(i) {
+            let candidate = [earlier, short, end].concat();
             if let Ok(name) = RefName::new(&candidate)
                 && refs.resolve(name)?.id.is_some()
             {

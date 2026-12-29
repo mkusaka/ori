@@ -1,10 +1,12 @@
 //! Decide which advertised tips may move before starting receive-pack's write phase.
+mod objects;
 use super::refspec::{Mode, Spec};
 use crate::{Context, revision};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::History;
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, RefStore};
+pub(crate) use objects::{Objects, objects};
 use std::{collections::HashMap, ops::Range};
 
 pub(crate) struct Candidate<H: HashKind> {
@@ -18,6 +20,7 @@ pub(crate) struct Candidate<H: HashKind> {
 pub(crate) struct Plan<H: HashKind> {
     names: Vec<u8>,
     pub rows: Vec<Candidate<H>>,
+    pub errors: Vec<String>,
 }
 
 impl<H: HashKind> Plan<H> {
@@ -32,6 +35,51 @@ impl<H: HashKind> Plan<H> {
         let split = self.names.len();
         self.names.extend_from_slice(dst);
         self.rows.push(Candidate { source: start..split, dest: split..self.names.len(), id, force });
+        Ok(())
+    }
+
+    // builtin/push.c:refspec_append_mapped. Explicit source-only names
+    // select a single mapping, never all branches matching that wildcard.
+    pub(crate) fn remap(&mut self, index: usize, configured: &[&[u8]], ctx: &Context<'_>) -> Result<()> {
+        let Some(row) = self.rows.get(index) else { return Ok(()) };
+        let name = self.name(&row.source)?;
+        if !name.starts_with(b"refs/") {
+            return Ok(());
+        }
+        let mut destination = Vec::new();
+        let mut force = false;
+        for raw in configured {
+            if !raw.contains(&b':') || matches!(*raw, b":" | b"+:") {
+                continue;
+            }
+            let spec = Spec::fetch(raw)?;
+            if spec.matches(name) && spec.destination.is_some() {
+                spec.expand(name, &mut destination)?;
+                force = spec.mode == Mode::Force;
+                break;
+            }
+        }
+        if destination.is_empty()
+            && matches!(ctx.repo.config.get("push.default"), Some(b"upstream" | b"tracking"))
+            && let Some(branch) = name.strip_prefix(b"refs/heads/")
+        {
+            let key = [b"branch.", branch, b".merge"].concat();
+            let mut targets = ctx.repo.config.entries().filter_map(|(_, k, v)| (k == key).then_some(v).flatten());
+            if let Some(target) = targets.next()
+                && targets.next().is_none()
+            {
+                destination.extend_from_slice(target);
+            }
+        }
+        if destination.is_empty() {
+            return Ok(());
+        }
+        RefName::qualified(&destination)?;
+        let start = self.names.len();
+        self.names.extend_from_slice(&destination);
+        let row = self.rows.get_mut(index).ok_or_else(|| Error::invalid("missing push row"))?;
+        row.dest = start..self.names.len();
+        row.force |= force;
         Ok(())
     }
 
@@ -73,7 +121,14 @@ impl<H: HashKind> Plan<H> {
         let (id, full) = if src.is_empty() {
             (Id::null(), None)
         } else {
-            let resolved = revision::resolve::<H>(ctx, src)?;
+            let resolved = match revision::resolve::<H>(ctx, src) {
+                Ok(revision) => revision,
+                Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                    self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             (resolved.id, resolved.name)
         };
         let base = full.as_deref().unwrap_or(src);
@@ -84,16 +139,31 @@ impl<H: HashKind> Plan<H> {
         }
         let branch = [b"refs/heads/", dst].concat();
         let tag = [b"refs/tags/", dst].concat();
-        let target = match (remote.contains_key(branch.as_slice()), remote.contains_key(tag.as_slice())) {
-            (true, true) => return Err(Error::invalid("ambiguous push destination")),
-            (true, false) => branch,
-            (false, true) => tag,
-            _ if src.is_empty() => return Err(Error::invalid("remote ref does not exist")),
-            _ if base.starts_with(b"refs/tags/") => tag,
-            _ if base.starts_with(b"refs/heads/") => branch,
+        // Git remote.c:add_refspec_match: heads, tags and names spelled
+        // from the top level win over abbreviated remote-tracking names.
+        let top = [b"refs/", dst].concat();
+        let mut matches = [&branch, &tag, &top].into_iter().filter(|name| remote.contains_key(name.as_slice()));
+        let first = matches.next();
+        if matches.next().is_some() {
+            self.errors.push(format!("dst refspec {} matches more than one", String::from_utf8_lossy(dst)));
+            return Ok(());
+        }
+        if let Some(target) = first {
+            return self.add(source, target, id, force);
+        }
+        let tracking = [b"refs/remotes/", dst].concat();
+        let target = match () {
+            _ if remote.contains_key(tracking.as_slice()) => &tracking,
+            _ if src.is_empty() => {
+                self.errors
+                    .push(format!("unable to delete '{}': remote ref does not exist", String::from_utf8_lossy(dst)));
+                return Ok(());
+            }
+            _ if base.starts_with(b"refs/tags/") => &tag,
+            _ if base.starts_with(b"refs/heads/") => &branch,
             _ => return Err(Error::invalid("push destination must be fully qualified")),
         };
-        self.add(source, &target, id, force)
+        self.add(source, target, id, force)
     }
 }
 

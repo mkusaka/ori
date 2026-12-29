@@ -17,7 +17,7 @@ use fori_net::session::push::{Rewrite, Status, Update};
 use fori_odb::{ObjectStore, PackOptions};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     ffi::{OsStr, OsString},
     io::{self, Write},
     os::unix::ffi::OsStrExt,
@@ -70,6 +70,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--helper-status" if plumbing => opts.helper_status = true,
             b"--stdin" if plumbing => stdin = true,
             b"--force" | b"-f" => opts.force = true,
+            b"--no-force" => opts.force = false,
             b"--force-with-lease" => opts.lease_all = true,
             b"--dry-run" | b"-n" => opts.dry = true,
             b"--tags" => opts.tags = true,
@@ -195,6 +196,9 @@ fn push<'a, H: HashKind>(
         return Err(Error::unsupported("shallow or partial push"));
     }
     let config = &ctx.repo.config;
+    if let Some((_, key, _)) = config.entries().find(|(_, key, _)| key.starts_with(b"branch..")) {
+        return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
+    }
     let store = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let head = revision::head::<H>(layout)?;
@@ -238,7 +242,9 @@ fn push<'a, H: HashKind>(
     if opts.all {
         specs.push(b"refs/heads/*:refs/heads/*");
     }
-    let specs = if specs.is_empty() && !opts.tags { remote.field(config, b".push")? } else { specs };
+    let configured = remote.field(config, b".push")?;
+    let explicit = !specs.is_empty() && !opts.plumbing;
+    let specs = if specs.is_empty() && !opts.tags { configured.clone() } else { specs };
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
@@ -274,11 +280,39 @@ fn push<'a, H: HashKind>(
         };
         plan.expand(ctx, &*refs, &advertised, spec, false)?;
     }
-    for spec in specs {
+    let mut specs = specs.into_iter();
+    while let Some(spec) = specs.next() {
+        if explicit && spec == b"tag" {
+            let name = specs.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
+            let full = [b"refs/tags/".as_slice(), name].concat();
+            plan.expand(ctx, &*refs, &advertised, &full, opts.delete)?;
+            continue;
+        }
+        let index = plan.rows.len();
         plan.expand(ctx, &*refs, &advertised, spec, opts.delete)?;
+        if explicit && !opts.delete && !spec.contains(&b':') && !spec.contains(&b'*') && !spec.starts_with(b"+") {
+            plan.remap(index, &configured, ctx)?;
+        }
     }
     if opts.tags {
         plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false)?;
+    }
+    let mut order = HashMap::with_capacity(plan.rows.len());
+    for candidate in &plan.rows {
+        let name = plan.name(&candidate.dest)?;
+        if order.insert(name, usize::MAX).is_some() {
+            eprintln!("error: dst ref {} receives from more than one src", String::from_utf8_lossy(name));
+        }
+    }
+    if order.len() != plan.rows.len() || !plan.errors.is_empty() {
+        session.finish().map_err(transfer::transport_error)?;
+        for message in &plan.errors {
+            eprintln!("error: {message}");
+        }
+        if !opts.plumbing {
+            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
+        }
+        return Ok(ExitStatus::Failure);
     }
     let mut bases: Vec<_> = listing.advertised().map(|(_, id)| id).collect();
     bases.sort_unstable();
@@ -289,13 +323,9 @@ fn push<'a, H: HashKind>(
     bases.retain(|_| present.next() == Some(true));
     let mut history = ranges::history(ctx, &store)?;
     let mut scratch = Vec::new();
-    let mut order = HashMap::new();
-    let mut rows = Vec::new();
+    let mut rows = Vec::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
-        if order.insert(name, usize::MAX).is_some() {
-            return Err(Error::invalid("duplicate push destination"));
-        }
         let local = tracking_name(&fetch, name, &mut scratch)?;
         let old = advertised.get(name).copied().unwrap_or_else(Id::null);
         let change = Update { old, new: candidate.id, name };
@@ -381,9 +411,7 @@ fn push<'a, H: HashKind>(
         session.finish().map_err(transfer::transport_error)?;
     } else {
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
-        let mut visited = HashSet::new();
-        let bases = crate::pack_objects::closure(&store, &mut history, &bases, &mut visited)?;
-        let ids = crate::pack_objects::closure(&store, &mut history, &tips, &mut visited)?;
+        let send::Objects { ids, bases } = send::objects(&store, &mut history, &tips, &bases)?;
         let options = PackOptions {
             thin: opts.thin,
             compression: storage.pack_compression,

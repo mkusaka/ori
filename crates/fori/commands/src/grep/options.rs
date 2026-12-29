@@ -26,6 +26,7 @@ pub(super) enum Source {
 #[derive(Default)]
 pub(super) struct Options {
     pub source: Source,
+    pub recurse: bool,
     pub colour: super::colour::Mode,
     pub colours: Option<Box<super::colour::Colours>>,
     pub output: Output,
@@ -161,6 +162,8 @@ impl Parser {
     fn long(&mut self, key: &[u8]) -> Result<()> {
         match key {
             b"--cached" => self.source(Source::Cached)?,
+            b"--recurse-submodules" => self.opts.recurse = true,
+            b"--no-recurse-submodules" => self.opts.recurse = false,
             b"--untracked" => self.source(Source::Untracked)?,
             b"--no-index" => self.source(Source::Directory)?,
             b"--column" => self.opts.column = true,
@@ -260,6 +263,7 @@ impl Parser {
 pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -> Result<Options> {
     let mut p = Parser::default();
     p.opts.threads = usize::try_from(config.integer("grep.threads", 0)?).map_err(|_| Error::invalid("grep.threads"))?;
+    p.opts.recurse = config.boolean("submodule.recurse", false)?;
     p.opts.line = config.boolean("grep.linenumber", false)?;
     p.opts.column = config.boolean("grep.column", false)?;
     p.settings.utf = super::utf_locale();

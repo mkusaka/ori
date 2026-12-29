@@ -181,7 +181,10 @@ impl Options {
             [path] => *path,
             _ => return Err(Error::unsupported("blame revision range")),
         };
-        if opts.contents.is_some() && opts.revision.is_some() {
+        if opts.annotate && opts.revision.is_none() && ctx.repo.layout.worktree.is_none() {
+            opts.revision = Some(b"HEAD".to_vec());
+        }
+        if opts.contents.is_some() && opts.revision.is_some() && (!opts.annotate || opts.reverse) {
             return Err(Error::invalid("contents with final revision"));
         }
         opts.path.extend_from_slice(&ctx.repo.layout.prefix);

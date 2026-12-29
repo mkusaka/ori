@@ -29,21 +29,33 @@ def member(repo, name):
     return checksum, rows
 
 
-def single_index(repo, raw):
-    # Only recognize a complete, single-pack v1 MIDX with four standard
-    # chunks. Rebuild the encoding so unknown fields and padding stay visible.
+def verified_index(repo, raw):
+    # Rebuild the four standard v1 chunks from disjoint pack indexes. Only
+    # the order induced by the pack checksums may change between fixtures.
     version = 1 if repo.algo == 'sha1' else 2
-    head = b'MIDX'+bytes([1, version, 4, 0])+struct.pack('>I', 1)
-    if not raw.startswith(head):
+    if not raw.startswith(b'MIDX'+bytes([1, version, 4, 0])):
         return raw
-    name = raw[72:].partition(b'\0')[0]
-    _, rows = member(repo, name.decode())
+    head = raw[:12]
+    count, = struct.unpack_from('>I', raw, 8)
+    size = 10 + 2*hashlib.new(repo.algo).digest_size
+    names = raw[72:72+count*size].split(b'\0')
+    if not count or len(names) != count+1 or names[-1] or names[:-1] != sorted(set(names[:-1])):
+        return raw
+    pnam = b'\0'.join(names)
+    groups, rows = [], []
+    for i, name in enumerate(names[:-1]):
+        _, entries = member(repo, name.decode())
+        groups.append(tuple(oid for oid, _ in entries))
+        rows.extend((oid, i, offset) for oid, offset in entries)
+    rows.sort()
+    if any(a[0] == b[0] for a, b in zip(rows, rows[1:])):
+        return raw
     counts = [0]*256
-    for oid, _ in rows:
+    for oid, _, _ in rows:
         counts[oid[0]] += 1
-    chunks = [(b'PNAM', name+b'\0'*3), (b'OIDF', struct.pack('>256I', *accumulate(counts))),
-              (b'OIDL', b''.join(oid for oid, _ in rows)),
-              (b'OOFF', b''.join(struct.pack('>II', 0, offset) for _, offset in rows)),
+    chunks = [(b'PNAM', pnam+bytes(-len(pnam) % 4)), (b'OIDF', struct.pack('>256I', *accumulate(counts))),
+              (b'OIDL', b''.join(oid for oid, _, _ in rows)),
+              (b'OOFF', b''.join(struct.pack('>II', i, offset) for _, i, offset in rows)),
               (bytes(4), b'')]
     table = bytearray(head)
     payload = bytearray()
@@ -54,7 +66,7 @@ def single_index(repo, raw):
     if body+hashlib.new(repo.algo, body).digest() != raw:
         return raw
     repo.setup('-C', str(repo.root), 'multi-pack-index', 'verify')
-    return head, tuple(oid for oid, _ in rows)
+    return head, tuple(sorted(groups))
 
 
 def advertised_subset(repo, listing, expected):
@@ -87,7 +99,7 @@ def normalize(repo, state):
             if not isinstance(raw, bytes):
                 continue
             if name == 'multi-pack-index':
-                state[key] = mode, single_index(repo, raw)
+                state[key] = mode, verified_index(repo, raw)
             elif name.endswith('.mtimes'):
                 checksum, rows = member(repo, name[:-7]+'.idx')
                 header = struct.pack('>4sII', b'MTME', 1, 1 if repo.algo == 'sha1' else 2)

@@ -161,7 +161,7 @@ fn parse<'a, H: HashKind>(
             let id = resolve(value, "old")?;
             Ok(if id.is_null() { Expected::Missing } else { Expected::Id(id) })
         };
-        let name = RefName::new(name)?;
+        let name = RefName::new(name).map_err(|_| Error::invalid(format!("invalid ref format: {label}")))?;
         let (change, old) = match (*command, rest) {
             (b"update", [new, old @ ..]) if old.len() <= 1 => {
                 let id = resolve(new, "new")?;

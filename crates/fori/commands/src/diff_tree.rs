@@ -1,8 +1,9 @@
 //! Shared tree and index comparison driver. Only rename selection and aggregate
 //! output require a complete queue; raw and patch output can drain by page.
 mod batch;
-mod colour;
+pub(crate) mod colour;
 mod combined;
+pub(crate) mod diff_pairs;
 mod gitlinks;
 pub(crate) mod options;
 pub(crate) mod queue;
@@ -97,6 +98,14 @@ pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
         return crate::diff::run(ctx, args);
     }
     dispatch(ctx, args, Command::Diff)
+}
+
+pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut Vec<u8>) -> Result<ExitStatus> {
+    let (opts, revs, paths) = Options::parse(ctx, args, Command::Diff)?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => compare::<Sha1>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
+        Format::Sha256 => compare::<Sha256>(ctx, Command::Diff, &opts, &revs, &paths, Some(dest)),
+    }
 }
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {

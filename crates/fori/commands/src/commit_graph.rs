@@ -101,8 +101,9 @@ pub(super) fn check_layout(ctx: &Context<'_>, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn gc(ctx: &Context<'_>) -> Result<ExitStatus> {
-    write(ctx, &["--reachable".into()], None)
+pub(super) fn gc(ctx: &Context<'_>, progress: bool) -> Result<ExitStatus> {
+    let mode = if progress { "--progress" } else { "--no-progress" };
+    write(ctx, &["--reachable".into(), mode.into()], None)
 }
 
 pub(super) fn maintain(ctx: &Context<'_>, task: crate::maintenance::GraphTask) -> Result<ExitStatus> {
@@ -326,7 +327,9 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         } else {
             "Finding commits for commit graph"
         };
-        eprintln!("{phase}: {}, done.", tips.len());
+        let count =
+            if opts.reachable { tips.iter().collect::<std::collections::HashSet<_>>().len() } else { tips.len() };
+        eprintln!("{phase}: {count}, done.");
     }
     let info = dir.join("info");
     let single = info.join("commit-graph");
@@ -422,6 +425,9 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         return Ok(ExitStatus::Success);
     };
     let new_commits = layer.count;
+    if opts.progress {
+        eprintln!("Computing commit graph generation numbers: 100% ({new_commits}/{new_commits}), done.");
+    }
     if opts.shape == Shape::Split {
         let mut count = layer.count;
         while let Some(graph) = base.as_ref() {

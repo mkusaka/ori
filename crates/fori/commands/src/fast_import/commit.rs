@@ -35,11 +35,19 @@ fn path_end(input: &[u8]) -> Result<usize> {
     }
     Err(Error::invalid("unterminated quoted path"))
 }
-fn path<'a>(input: &'a [u8], decoded: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-    if input.starts_with(b"\"") && path_end(input)? != input.len() {
-        return Err(Error::invalid("garbage after path"));
+pub(super) fn path<'a>(input: &'a [u8], decoded: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    field(input, decoded, "path")
+}
+fn field<'a>(input: &'a [u8], decoded: &'a mut Vec<u8>, label: &str) -> Result<&'a [u8]> {
+    let invalid = |_| Error::invalid(format!("invalid {label}"));
+    if input.starts_with(b"\"") && path_end(input).map_err(invalid)? != input.len() {
+        return Err(Error::invalid(format!("garbage after {label}")));
     }
-    unquote(input, decoded)
+    let value = unquote(input, decoded).map_err(invalid)?;
+    if value.contains(&0) {
+        return Err(Error::invalid(format!("NUL in {label}")));
+    }
+    Ok(value)
 }
 
 impl<H: HashKind> Import<'_, H> {
@@ -120,6 +128,22 @@ impl<H: HashKind> Import<'_, H> {
             None
         };
         let committer = self.identity(input.required()?.strip_prefix(b"committer ").ok_or_else(invalid)?)?;
+        // The stream puts signatures before encoding. The stored header
+        // follows encoding, with continuation spaces even on empty lines.
+        let (mut sha1, mut sha256) = (None, None);
+        while let Some(sig) = input.required()?.strip_prefix(b"gpgsig ") {
+            let (hash, format) = token(sig)?;
+            if !matches!(format, b"openpgp" | b"x509" | b"ssh" | b"unknown") {
+                return Err(Error::invalid("invalid signature format in gpgsig"));
+            }
+            let slot = match hash {
+                b"sha1" => &mut sha1,
+                b"sha256" => &mut sha256,
+                _ => return Err(Error::invalid("unknown git hash algorithm in gpgsig")),
+            };
+            slot.get_or_insert(input.data(message)?);
+        }
+        input.unread();
         let encoding = if let Some(value) = input.required()?.strip_prefix(b"encoding ") {
             Some(value.to_vec())
         } else {
@@ -160,7 +184,7 @@ impl<H: HashKind> Import<'_, H> {
                 tree = Tree::empty();
                 continue;
             }
-            if self.query(ctx, line, Some(&mut tree))? {
+            if !line.starts_with(b"get-mark ") && self.query(ctx, line, Some(&mut tree))? {
                 continue;
             }
             if !matches!(line, [b'M' | b'D' | b'R' | b'C' | b'N', b' ', ..]) {
@@ -184,6 +208,18 @@ impl<H: HashKind> Import<'_, H> {
             bytes.extend_from_slice(b"\nencoding ");
             bytes.extend_from_slice(&value);
         }
+        for (header, signature) in [(b"\ngpgsig".as_slice(), sha1), (b"\ngpgsig-sha256", sha256)] {
+            if let Some(signature) = signature {
+                bytes.extend_from_slice(header);
+                for (i, line) in signature.split(|&b| b == b'\n').enumerate() {
+                    if i != 0 {
+                        bytes.push(b'\n');
+                    }
+                    bytes.push(b' ');
+                    bytes.extend_from_slice(line);
+                }
+            }
+        }
         bytes.extend_from_slice(b"\n\n");
         bytes.extend_from_slice(&msg);
         let id = self.objects.pack.append(ObjectKind::Commit, &bytes)?;
@@ -205,19 +241,21 @@ impl<H: HashKind> Import<'_, H> {
         match op {
             b"D" => tree.set(&mut self.objects, path(args, &mut decoded)?, None),
             b"C" | b"R" => {
+                let missing = || Error::invalid("missing space after source");
                 let (source, target) = if args.starts_with(b"\"") {
-                    let (source, rest) = args.split_at_checked(path_end(args)?).ok_or_else(invalid)?;
-                    (source, rest.strip_prefix(b" ").ok_or_else(invalid)?)
+                    let end = path_end(args).map_err(|_| Error::invalid("invalid source"))?;
+                    let (source, rest) = args.split_at_checked(end).ok_or_else(invalid)?;
+                    (source, rest.strip_prefix(b" ").ok_or_else(missing)?)
                 } else {
-                    token(args)?
+                    token(args).map_err(|_| missing())?
                 };
-                let source = path(source, &mut decoded)?;
+                let source = field(source, &mut decoded, "source")?;
                 let value =
                     tree.lookup(&mut self.objects, source)?.ok_or_else(|| Error::invalid("source path missing"))?;
                 if op == b"R" {
                     tree.set(&mut self.objects, source, None)?;
                 }
-                tree.set(&mut self.objects, path(target, &mut decoded)?, Some(value))
+                tree.set(&mut self.objects, field(target, &mut decoded, "dest")?, Some(value))
             }
             b"M" | b"N" => {
                 let (mode, args) = if op == b"M" { token(args)? } else { (b"100644".as_slice(), args) };
@@ -230,6 +268,12 @@ impl<H: HashKind> Import<'_, H> {
                     _ => return Err(Error::invalid("invalid file mode")),
                 };
                 let (data, name) = token(args)?;
+                if data != b"inline" && !data.starts_with(b":") && Id::<H>::from_hex(data).is_none() {
+                    if data.get(..2 * H::LEN).and_then(Id::<H>::from_hex).is_some() {
+                        return Err(Error::invalid("missing space after SHA1"));
+                    }
+                    return Err(Error::invalid("invalid dataref"));
+                }
                 let note;
                 let name = if op == b"N" {
                     note = self.tip(ctx, name)?.id.hex();

@@ -161,9 +161,29 @@ impl<H: HashKind> Files<H> {
         Ok(path)
     }
 
+    /// Resolve the storage link before choosing either the lock or the staging
+    /// name. Keep using this path through the final rename, not the link.
+    pub(crate) fn packed_destination(&self) -> Result<PathBuf> {
+        let mut path = self.common.join("packed-refs");
+        for _ in 0..5 {
+            match fs::read_link(&path) {
+                Ok(target) => {
+                    path.pop();
+                    path.push(target);
+                }
+                Err(e) if missing(&e) || e.kind() == io::ErrorKind::InvalidInput => return Ok(path),
+                Err(e) => return Err(Error::io("resolve packed references", path, e)),
+            }
+        }
+        Err(Error::invalid("too many packed-refs symlinks"))
+    }
+
     pub(crate) fn packed(&self) -> Result<Vec<u8>> {
-        let path = self.common.join("packed-refs");
-        match fs::read(&path) {
+        Self::packed_at(&self.common.join("packed-refs"))
+    }
+
+    pub(crate) fn packed_at(path: &Path) -> Result<Vec<u8>> {
+        match fs::read(path) {
             Ok(bytes) => Ok(bytes),
             Err(e) if missing(&e) => Ok(Vec::new()),
             Err(e) => Err(Error::io("read packed references", path, e)),
@@ -265,6 +285,11 @@ fn log_files(root: &Path, private: Option<bool>, out: &mut Vec<Vec<u8>>) -> Resu
                 pending.push(path);
                 continue;
             }
+            // A dangling log link has no entries to expire. Never open or
+            // rewrite a symlink pointing at a live file during enumeration.
+            if kind.is_symlink() && matches!(path.metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+                continue;
+            }
             if !kind.is_file() {
                 return Err(Error::corrupt("non-regular reflog"));
             }
@@ -330,7 +355,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         if name.split_scope().0 != Scope::Shared {
             return Ok(None);
         }
-        Ok(PackedRefs::parse(&self.packed()?)?.get(name).map(|r| Target::Direct(r.id, r.peel)))
+        Ok(PackedRefs::parse_in(&self.packed()?, Some(&self.common))?.get(name).map(|r| Target::Direct(r.id, r.peel)))
     }
 }
 

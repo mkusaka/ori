@@ -166,6 +166,37 @@ fn reftable_auto_pack_threshold() -> Test {
 }
 
 #[test]
+fn geometric_compaction_keeps_locked_base_and_combines_free_suffix() -> Test {
+    let repo = fixture("sha1", true, "suffix-lock")?;
+    repo.git(&["pack-refs", "--all"]);
+    let root = repo.0.join(".git");
+    let stack = root.join("reftable");
+    let list = stack.join("tables.list");
+    let base = fs::read_to_string(&list)?;
+    let lock = stack.join(format!("{}.lock", base.trim_end()));
+    fs::write(&lock, b"foreign")?;
+    for name in ["refs/heads/one", "refs/heads/two"] {
+        let status =
+            repo.command(&["update-ref", name, "HEAD"]).env("GIT_TEST_REFTABLE_AUTOCOMPACTION", "0").status()?;
+        assert!(status.success());
+    }
+    let store = fori_refs::Reftable::<Sha1>::new(&root);
+    let before = fs::read_to_string(&list)?;
+    assert_eq!(before.lines().count(), 3);
+    assert!(store.optimize(false).is_err());
+    assert_eq!(fs::read_to_string(&list)?, before);
+    store.optimize(true)?;
+    let after = fs::read_to_string(&list)?;
+    assert!(after.starts_with(&base));
+    assert_eq!(after.lines().count(), 2);
+    assert_eq!(fs::read(lock)?, b"foreign");
+    for name in ["refs/heads/one", "refs/heads/two"] {
+        assert_eq!(repo.git(&["rev-parse", name]), repo.git(&["rev-parse", "HEAD"]));
+    }
+    Ok(())
+}
+
+#[test]
 fn initial_packed_veto_leaves_no_loose_or_packed_references() -> Test {
     struct Probe<'a> {
         dir: &'a std::path::Path,
@@ -269,6 +300,52 @@ fn relocation_veto_preserves_only_existing_parents() -> Test {
     assert!(parent.is_dir());
     assert!(!parent.join("nested").try_exists()?);
     assert_eq!(store.resolve(source)?.id, Some(id));
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn collapsing_branch_keeps_source_if_sibling_arrives_under_lock() -> Test {
+    let repo = fixture("sha1", false, "collapse-race")?;
+    repo.git(&["branch", "topic/old"]);
+    let root = repo.0.join(".git");
+    let store = Files::<Sha1>::new(&root, &root);
+    let source = RefName::new(b"refs/heads/topic/old")?;
+    let dest = RefName::new(b"refs/heads/topic")?;
+    let id = store.resolve(source)?.id.ok_or("missing test ref")?;
+    let log = root.join("logs/refs/heads/topic/old");
+    let before = fs::read(&log)?;
+    let edits = [
+        Edit {
+            name: source,
+            expected: Expected::Id(id),
+            change: Change::Delete,
+            follow: Follow::NoDeref,
+            message: b"rename",
+        },
+        Edit {
+            name: dest,
+            expected: Expected::Missing,
+            change: Change::Set(id),
+            follow: Follow::NoDeref,
+            message: b"rename",
+        },
+    ];
+    let tx = Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    };
+    let prepared = store.prepare_relocation(tx, fori_refs::Relocation::Branch)?;
+    let sibling = root.join("refs/heads/topic/new");
+    assert!(root.join("refs/heads/topic.lock").try_exists()?);
+    fs::write(&sibling, format!("{id}\n"))?;
+    assert!(prepared.commit().is_err());
+    assert_eq!(store.resolve(source)?.id, Some(id));
+    assert_eq!(fs::read(&log)?, before);
+    assert_eq!(fs::read_to_string(sibling)?, format!("{id}\n"));
+    assert!(!root.join("refs/heads/topic.lock").try_exists()?);
     Ok(())
 }
 

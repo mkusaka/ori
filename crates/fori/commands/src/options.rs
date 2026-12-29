@@ -36,10 +36,33 @@ fn config_env(pair: &[u8]) -> Result<OsString> {
 }
 
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
+    // Do not create or append a trace file on a refusal. In particular an
+    // in-tree trace must not change the set of paths seen by the fallback.
+    let mut deferred = None;
+    let result = execute(args, out, &mut deferred);
+    if let Some((path, line)) = deferred
+        && !matches!(&result,Err(e) if matches!(e.reason(),fori_core::Reason::Unsupported(_)))
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Err(e) = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o666)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&line))
+        {
+            eprintln!("warning: could not write trace file '{}': {e}", path.to_string_lossy());
+        }
+    }
+    result
+}
+
+fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsString, Vec<u8>)>) -> Result<ExitStatus> {
     // Consumers parse these streams. Refuse before discovery rather than
     // silently running a command with a missing or partial trace. GIT_TRACE_BARE
     // and GIT_TRACE2_EVENT_NESTING only modify streams, never enable them.
     let mut trace = false;
+    let mut trace_path = None;
     for key in [
         "GIT_TRACE2_EVENT",
         "GIT_TRACE2_PERF",
@@ -53,6 +76,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         "GIT_TRACE_WORKING_TREE_ENCODING",
     ] {
         let Some(value) = env::var_os(key) else { continue };
+        if key == "GIT_TRACE" && Path::new(&value).is_absolute() {
+            trace_path = Some(value);
+            continue;
+        }
         if key == "GIT_TRACE" && matches!(value.as_bytes(), b"1" | b"2") {
             trace = true;
             continue;
@@ -210,13 +237,15 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
-    if trace {
-        crate::alias::trace(
-            "built-in",
-            [OsStr::new("git"), OsStr::from_bytes(name)]
-                .into_iter()
-                .chain(args.as_slice().iter().map(OsString::as_os_str)),
-        );
+    if trace || trace_path.is_some() {
+        let words = [OsStr::new("git"), OsStr::from_bytes(name)]
+            .into_iter()
+            .chain(args.as_slice().iter().map(OsString::as_os_str));
+        if let Some(path) = trace_path {
+            *deferred = Some((path, crate::alias::trace_line("built-in", words)));
+        } else {
+            crate::alias::trace("built-in", words);
+        }
     }
     if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
         return Err(Error::unsupported("global attribute source"));

@@ -13,7 +13,7 @@ pub struct Index<H: HashKind> {
     pub(super) freshened: AtomicBool,
     pub(super) checksum: Id<H>,
     pub(super) opened: OnceLock<(std::fs::File, u64)>,
-    pub(super) verified: OnceLock<PackStamp>,
+    pub(super) verified: OnceLock<(PackStamp, Vec<u64>)>,
     bytes: Table,
     fan: Fanout,
     first: usize,
@@ -143,6 +143,15 @@ impl<H: HashKind> Index<H> {
     }
     pub(super) fn lower_bound(&self, id: &Id<H>) -> Result<usize> {
         Ok(self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?.0)
+    }
+    /// A positive answer refers to the snapshot from `verify_contents`.
+    /// A caller using it for a traversal must check the pack and index
+    /// identities before and after that traversal, just as for retirement.
+    /// No filesystem access is required for each object in the walk.
+    pub fn verified_blob(&self, id: &Id<H>) -> Result<bool> {
+        let Some((_, blobs)) = self.verified.get() else { return Ok(false) };
+        let (row, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;
+        Ok(found && blobs.get(row / 64).is_some_and(|bits| bits & (1 << (row % 64)) != 0))
     }
     pub fn find(&self, id: &Id<H>) -> Result<Option<u64>> {
         let (i, found) = self.fan.search(&self.bytes, id.as_bytes(), self.first, self.stride)?;

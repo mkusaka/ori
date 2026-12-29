@@ -464,10 +464,11 @@ pub(super) fn update_paths<H: HashKind>(
     specs: &[Vec<u8>],
     add: bool,
     skip_removals: &[Vec<u8>],
+    chmod: Option<bool>,
 ) -> Result<ExitStatus> {
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     watch.reuse = false;
-    let opts = Options { update: !add, update_index: true, force: add, ..Default::default() };
+    let opts = Options { update: !add, update_index: true, force: add, chmod, ..Default::default() };
     let (reservation, mut updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
     updates.updated_skipworktree = true;
     for path in skip_removals {

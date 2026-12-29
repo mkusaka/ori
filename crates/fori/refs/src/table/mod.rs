@@ -55,6 +55,7 @@ struct Settings {
     sync: bool,
     timeout: crate::LockTimeout,
     factor: u8,
+    auto_compact: bool,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -66,6 +67,7 @@ impl Default for Settings {
             sync: false,
             timeout: crate::LockTimeout::REFERENCE,
             factor: 2,
+            auto_compact: true,
         }
     }
 }
@@ -126,6 +128,14 @@ impl<H: HashKind> Reftable<H> {
         self
     }
 
+    /// Control opportunistic compaction after publication, independently of
+    /// explicit pack-refs and maintenance requests.
+    #[must_use]
+    pub fn with_auto_compaction(mut self, enabled: bool) -> Self {
+        self.settings.auto_compact = enabled;
+        self
+    }
+
     pub fn with_write_options(mut self, shared: i32, size: i64, restart: i64, index: bool) -> Result<Self> {
         if !(0..=0xff_ffff).contains(&size) {
             return Err(Error::invalid("reftable block size cannot exceed 16MB"));
@@ -141,20 +151,30 @@ impl<H: HashKind> Reftable<H> {
     }
 
     fn snapshot(&self) -> Result<Arc<Snapshot<H>>> {
+        self.load_snapshot(false)
+    }
+
+    fn load_snapshot(&self, verify: bool) -> Result<Arc<Snapshot<H>>> {
         let path = self.dir.join("tables.list");
         let mut cache = self.cache.lock().map_err(|_| Error::invalid("reftable cache unavailable"))?;
         reload(|| {
             let list = fs::read(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
-            if cache.list == list {
+            if !verify && cache.list == list {
                 return Ok(Some(Arc::clone(&cache)));
             }
             let mut next = Snapshot::default();
             for line in list.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
                 let name = std::str::from_utf8(line).map_err(|_| Error::corrupt("invalid table name"))?;
-                if !name.ends_with(".ref") || name.contains(['/', '\\', ':', '\0']) {
+                if (!verify && !name.ends_with(".ref"))
+                    || matches!(name, "." | ".." | "tables.list")
+                    || name.contains(['/', '\\', ':', '\0'])
+                {
                     return Err(Error::corrupt("invalid table name"));
                 }
                 let file = self.dir.join(name);
+                if verify && file.symlink_metadata().is_ok_and(|meta| !meta.is_file()) {
+                    return Err(Error::corrupt("invalid table file type"));
+                }
                 match fs::read(&file) {
                     Ok(data) => next.apply(&data)?,
                     Err(e)
@@ -166,6 +186,10 @@ impl<H: HashKind> Reftable<H> {
                 }
             }
             next.list = list;
+            // A diagnostic read tolerates noncanonical names. Never cache it for a writer.
+            if verify {
+                return Ok(Some(Arc::new(next)));
+            }
             *cache = Arc::new(next);
             Ok(Some(Arc::clone(&cache)))
         })
@@ -173,7 +197,7 @@ impl<H: HashKind> Reftable<H> {
 
     /// Decode the full stack, including log blocks normally skipped by reference pages.
     pub fn verify(&self, mut member: impl FnMut(&[u8])) -> Result<()> {
-        let snapshot = self.snapshot()?;
+        let snapshot = self.load_snapshot(true)?;
         for table in snapshot.list.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
             member(table);
         }
@@ -182,7 +206,13 @@ impl<H: HashKind> Reftable<H> {
             match target {
                 Target::Direct(id, _) if id.is_null() => return Err(Error::corrupt("null reference id")),
                 Target::Symbolic(dest) => {
-                    RefName::new(dest)?;
+                    if !RefName::new(dest).is_ok_and(RefName::is_root) && RefName::qualified(dest).is_err() {
+                        return Err(Error::invalid(format!(
+                            "{}: badReferentName: points to invalid refname '{}'",
+                            String::from_utf8_lossy(name),
+                            String::from_utf8_lossy(dest)
+                        )));
+                    }
                     if name == b"HEAD" && !dest.starts_with(b"refs/heads/") {
                         return Err(Error::corrupt("HEAD points to non-branch"));
                     }

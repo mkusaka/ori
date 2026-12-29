@@ -52,6 +52,17 @@ def refs(r):
     yield step('update-ref', '-d', 'refs/heads/side', 'HEAD')
 
 
+def linked_transaction(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    name = 'worktrees/linked/refs/bisect/first'
+    yield step('update-ref', name, 'HEAD')
+    yield step('update-ref', '--stdin', data=(
+        b'start\ncreate worktrees/linked/refs/bisect/second HEAD\n'
+        b'create refs/branches/shared HEAD\nprepare\ncommit\n'))
+    yield step('update-ref', '-d', name)
+
+
 def ref_batch(r):
     seed(r)
     yield step('update-ref', '--stdin', data=b'create refs/heads/one HEAD\ncreate refs/heads/two HEAD\n')
@@ -160,7 +171,6 @@ def pin_replaced(fn):
     return run
 
 
-@pin_replaced
 def patch_hunks(r, command):
     before = b''.join(b'%02d\n' % n for n in range(24))
     after = before.replace(b'03', b'first').replace(b'19', b'second')
@@ -179,6 +189,21 @@ def patch_hunks(r, command):
         yield step('show', 'stash^2:a')
 
 
+def patch_repeated_context(r, command):
+    r.write('a', b'line\n' * 7)
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'line\ninsert\n' * 6 + b'line\n')
+    if command == 'reset':
+        r.setup('add', 'a')
+    with (r.root / 'a').open('rb'):
+        yield step(command, '-p', data=b's\nn\nn\ny\nq\n')
+    if command == 'stash':
+        yield step('show', 'stash:a')
+    if command == 'reset':
+        yield step('show', ':a')
+
+
 def patch_addition(r):
     seed(r)
     r.write('new', b'added\n')
@@ -187,6 +212,7 @@ def patch_addition(r):
     yield step('status', '--porcelain=v2', '-z')
 
 
+@pin_replaced
 def checkout_index(r):
     seed(r)
     r.write('a', b'changed')
@@ -1394,6 +1420,19 @@ def worktree_bad_head(r):
         assert not (r.base / 'foo').exists()
 
 
+def worktree_bare_config(r):
+    seed(r)
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    r.setup('config', 'unset', 'core.bare')
+    r.setup('config', '--worktree', 'core.bare', 'true')
+    r.cwd = r.root / '.git'
+    yield step('worktree', 'add', '../../secondary')
+    r.cwd = r.base / 'secondary'
+    yield step('worktree', 'list', '--porcelain', '-z')
+    yield step('checkout', 'main')
+    r.cwd = r.root
+
+
 def worktree_unborn(r):
     for flags in [('-b', 'a', '-B', 'b'), ('--detach', '-b', 'a'), ('--orphan', '--detach'),
                   ('--orphan', '--no-checkout'), ('--orphan', '--track')]:
@@ -1541,6 +1580,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'stash.patch': lambda r: patch_hunks(r, 'stash'),
+         'stash.patch-context': lambda r: patch_repeated_context(r, 'stash'),
+         'checkout.patch-context': lambda r: patch_repeated_context(r, 'checkout'),
+         'reset.patch-context': lambda r: patch_repeated_context(r, 'reset'),
          'restore.patch': lambda r: patch_hunks(r, 'restore'),
          'reset.patch': lambda r: patch_hunks(r, 'reset'), 'reset.patch-addition': patch_addition,
          'checkout.implicit': checkout_implicit,
@@ -1553,7 +1595,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
-         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bad-head': worktree_bad_head,
+         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config, 'worktree.bad-head': worktree_bad_head,
+         'update-ref.linked': linked_transaction,
          'update-ref.eof': ref_eof, 'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
          'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,
          'checkout.ambiguous': checkout_ambiguous, 'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,

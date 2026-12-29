@@ -15,6 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 struct Options {
     auto: bool,
+    keep_largest: Option<bool>,
     quiet: bool,
     aggressive: bool,
     cruft: bool,
@@ -40,6 +41,7 @@ fn start(
     let mut date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago");
     let mut opts = Options {
         auto: false,
+        keep_largest: None,
         quiet: false,
         aggressive: false,
         cruft: cfg.boolean("gc.cruftpacks", true)?,
@@ -53,6 +55,9 @@ fn start(
             b"--no-quiet" => opts.quiet = false,
             b"--auto" => opts.auto = true,
             b"--no-auto" => opts.auto = false,
+            b"--keep-largest-pack" | b"--no-keep-largest-pack" => {
+                opts.keep_largest = Some(arg == "--keep-largest-pack")
+            }
             b"--detach" => opts.detach = Some(true),
             b"--no-detach" => opts.detach = Some(false),
             b"--aggressive" => opts.aggressive = true,
@@ -201,10 +206,7 @@ fn finish_collection<H: HashKind>(
     if cfg.get("gc.repackfilter").is_some() || cfg.get("gc.repackfilterto").is_some() {
         return Err(Error::unsupported("filtered gc repack"));
     }
-    if cfg.get("gc.bigpackthreshold").is_some()
-        || cfg.get("gc.maxcruftsize").is_some()
-        || cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft"))
-    {
+    if cfg.get("gc.maxcruftsize").is_some() || cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
         return Err(Error::unsupported("gc pack tuning"));
     }
     let pack_refs = match cfg.get("gc.packrefs") {
@@ -221,7 +223,18 @@ fn finish_collection<H: HashKind>(
     prune::check_layout(ctx)?;
     crate::maintenance::preflight_refs::<H>(ctx)?;
     let mut horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
-    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs)?;
+    let bytes =
+        u64::try_from(cfg.integer("gc.bigpackthreshold", 0)?).map_err(|_| Error::invalid("gc.bigPackThreshold"))?;
+    let bases = match (opts.auto, opts.keep_largest) {
+        (false, Some(true)) => repack::BasePacks::Largest,
+        (false, Some(false)) => repack::BasePacks::None,
+        _ if bytes == 0 => repack::BasePacks::None,
+        _ => repack::BasePacks::Threshold {
+            bytes,
+            auto_limit: if opts.auto { usize::try_from(cfg.integer("gc.autopacklimit", 50)?).ok() } else { None },
+        },
+    };
+    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs, bases)?;
     let _maintenance = if let Some(task) = invocation {
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
         Some(lock)
@@ -264,6 +277,7 @@ fn finish_collection<H: HashKind>(
     } else {
         None
     };
+    let start = std::time::Instant::now();
     let result = (|| {
         let status = prepared.run(ctx, Some(&mut horizon))?;
         if status != ExitStatus::Success {
@@ -272,7 +286,8 @@ fn finish_collection<H: HashKind>(
         if opts.expiry != 0 {
             horizon.prune(ctx, opts.expiry)?;
         }
-        if graph && let Err(e) = commit_graph::gc(ctx) {
+        let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
+        if graph && let Err(e) = commit_graph::gc(ctx, progress) {
             eprintln!("warning: could not write commit-graph: {e}");
         }
         if old_log.is_some_and(|s| s.matches(&log)) {

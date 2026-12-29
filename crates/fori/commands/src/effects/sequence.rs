@@ -57,14 +57,14 @@ pub(crate) fn restore_backup<H: HashKind>(
         return Err(Error::invalid("index changed during merge"));
     }
     let mut updates = Updates::for_image(base);
-    if !staged {
-        fori_diff::tree_to_tree(&store, Some(index), Some(work), |change| {
-            if let Some(item) = change.before {
-                updates.push(change.path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
-            }
-            Ok(())
-        })?;
-    }
+    // Reapplying the saved index restores the staged blob, not the stat
+    // data of the different worktree version, even on newly staged paths.
+    fori_diff::tree_to_tree(&store, Some(index), Some(work), |change| {
+        if let Some(item) = change.before {
+            updates.push(change.path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+        }
+        Ok(())
+    })?;
     let mut checked = lock.check(ctx, updates)?;
     if staged && checked.tree(ctx, objects)? != index {
         return Err(Error::invalid("stash index changed"));

@@ -20,7 +20,30 @@ pub(super) struct Output<H: HashKind, W> {
 fn io(e: std::io::Error) -> Error {
     Error::io("write pack", "output", e)
 }
+impl<H: HashKind> Output<H, Vec<u8>> {
+    pub(super) fn segment(indexed: bool) -> Self {
+        Self {
+            rows: indexed.then(Vec::new),
+            sink: Vec::new(),
+            hash: None,
+            header: Vec::with_capacity(12 + H::LEN),
+            pos: 0,
+            stats: PackStats::default(),
+        }
+    }
+}
 impl<H: HashKind, W: Write> Output<H, W> {
+    pub(super) fn join(&mut self, segment: Output<H, Vec<u8>>) -> Result<()> {
+        if let Some(rows) = segment.rows {
+            for row in rows {
+                self.row(row.id, self.pos.checked_add(row.offset).ok_or_else(invalid)?, row.crc);
+            }
+        }
+        self.stats.deltas += segment.stats.deltas;
+        self.stats.reused += segment.stats.reused;
+        self.stats.reused_deltas += segment.stats.reused_deltas;
+        self.send(&segment.sink)
+    }
     pub(super) fn start(sink: W, count: usize) -> Result<Self> {
         let count = u32::try_from(count).map_err(|_| Error::unsupported("too many objects for one pack"))?;
         let mut output = Self {

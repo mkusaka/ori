@@ -10,6 +10,7 @@ mod archive;
 mod backfill;
 mod blame;
 mod branch;
+mod bugreport;
 mod bundle;
 mod cat_file;
 mod check_attr;
@@ -28,9 +29,14 @@ mod config;
 mod count_objects;
 mod credential;
 mod describe;
+mod diagnose;
 mod diff;
 mod diff_tree;
+mod difftool;
+mod difftool_helper;
 mod effects;
+mod envsubst;
+mod fast_export;
 mod fast_import;
 mod fetch;
 mod fetch_pack;
@@ -85,6 +91,7 @@ mod read_tree;
 mod reflog;
 mod refs;
 mod remote;
+mod remote_ext;
 mod repack;
 mod replace;
 mod repo;
@@ -98,6 +105,7 @@ mod rm;
 mod sequence;
 mod shortlog;
 mod show;
+mod show_branch;
 mod show_index;
 mod show_ref;
 mod signature;
@@ -120,6 +128,7 @@ mod var;
 mod verify_pack;
 mod verify_signature;
 mod version;
+mod web_browse;
 mod whatchanged;
 mod work_path;
 mod working;
@@ -253,6 +262,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"init-db", init::run, Nothing),
     (b"version", version::run, Nothing),
     (b"help", help::run, RepositoryIfThere(help::standalone)),
+    (b"web--browse", web_browse::run, RepositoryIfThere(web_browse::standalone)),
+    (b"sh-i18n--envsubst", envsubst::run, Nothing),
     (b"clone", clone::run, Nothing),
     (b"check-ref-format", refs::check, RepositoryIfThere(refs::standalone)),
     (b"var", var::run, RepositoryIfThere(var::standalone)),
@@ -291,6 +302,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"blame", blame::run),
     (b"pickaxe", blame::run),
     (b"branch", branch::run),
+    (b"bugreport", bugreport::run, RepositoryIfThere(bugreport::standalone)),
+    (b"diagnose", diagnose::run),
     (b"bundle", bundle::run, RepositoryIfThere(bundle::standalone)),
     (b"pack-refs", refs::pack),
     (b"notes", notes::run),
@@ -332,6 +345,9 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"diff", diff_tree::diff, RepositoryIfThere(unsupported_standalone)),
     (b"describe", describe::run),
     (b"name-rev", name_rev::run),
+    (b"difftool", difftool::run, RepositoryIfThere(unsupported_standalone)),
+    (b"difftool--helper", difftool_helper::run, RepositoryIfThere(difftool_helper::standalone)),
+    (b"diff-pairs", diff_tree::diff_pairs::run),
     (b"diff-tree", diff_tree::run),
     (b"diff-index", diff_tree::index),
     (b"diff-files", diff_tree::files),
@@ -374,6 +390,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"ls-tree", ls_tree::run),
     (b"log", log::run),
     (b"show", log::show),
+    (b"show-branch", show_branch::run),
+    (b"fast-export", fast_export::run),
     (b"fast-import", fast_import::run),
     (b"fetch", fetch::run),
     (b"fetch-pack", fetch_pack::run),
@@ -382,6 +400,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"push", push::run),
     (b"ls-remote", ls_remote::run, RepositoryIfThere(ls_remote::standalone)),
     (b"remote", remote::run),
+    (b"remote-ext", remote_ext::run, Nothing),
 ];
 
 pub fn run(args: &[OsString]) -> ExitStatus {

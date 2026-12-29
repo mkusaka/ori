@@ -3,6 +3,10 @@ use crate::colour::Palette;
 // Structural lines precede the first hunk. Inside a hunk, a line starting
 // with +++ or --- is content, never a filename.
 pub(super) fn patch(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>) {
+    render(palette, bytes, out, false);
+}
+
+pub(crate) fn render(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>, highlight_old: bool) {
     let meta = palette.slot("meta", b"\x1b[1m");
     let hunk = palette.slot("frag", b"\x1b[36m");
     let function = palette.slot("func", b"");
@@ -41,6 +45,12 @@ pub(super) fn patch(palette: &Palette, bytes: &[u8], out: &mut Vec<u8>) {
                 emit(new, content);
             }
             if let Some(space) = added.strip_prefix(content).filter(|s| !s.is_empty()) {
+                emit(whitespace, space);
+            }
+        } else if highlight_old && line.starts_with(b"-") {
+            let content = line.trim_ascii_end();
+            emit(old, content);
+            if let Some(space) = line.strip_prefix(content).filter(|s| !s.is_empty()) {
                 emit(whitespace, space);
             }
         } else {

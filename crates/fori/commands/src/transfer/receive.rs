@@ -6,7 +6,7 @@ use super::{
 };
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, Result};
-use fori_net::protocol::Depth;
+use fori_net::protocol::{BlobFilter, Depth};
 use fori_odb::{FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
 use fori_refs::RefStore;
 
@@ -14,6 +14,7 @@ pub(crate) struct Options<'a> {
     dir: &'a std::path::Path,
     receive: ReceiveOptions,
     algorithm: Algorithm,
+    pub(crate) filter: BlobFilter,
     keep: Keep,
     source: Source,
 }
@@ -66,6 +67,7 @@ impl Options<'_> {
     /// their trees are complete. Fetch only the specified raw IDs.
     pub(crate) fn missing_blobs(&mut self) {
         self.algorithm = Algorithm::Noop;
+        self.filter = BlobFilter::Omit;
         self.keep = Keep::Always;
         self.promisor(Vec::new());
     }
@@ -75,13 +77,25 @@ impl Options<'_> {
     }
 }
 
-pub(crate) fn register(ctx: &Context<'_>, name: &[u8]) -> Result<()> {
+pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
+    if value == b"blob:none" {
+        return Ok(BlobFilter::Omit);
+    }
+    value
+        .strip_prefix(b"blob:limit=")
+        .filter(|s| s.iter().all(u8::is_ascii_digit))
+        .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
+        .map(BlobFilter::Limit)
+        .ok_or_else(|| Error::unsupported("partial clone filter"))
+}
+
+pub(crate) fn register(ctx: &Context<'_>, name: &[u8], filter: BlobFilter) -> Result<()> {
     use crate::config::set_local;
     if ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0 {
         set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
     }
     set_local(ctx, &[b"remote.", name, b".promisor"].concat(), Some(b"true"))?;
-    set_local(ctx, &[b"remote.", name, b".partialclonefilter"].concat(), Some(b"blob:none"))
+    set_local(ctx, &[b"remote.", name, b".partialclonefilter"].concat(), Some(filter.to_string().as_bytes()))
 }
 
 pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Result<Options<'a>> {
@@ -122,6 +136,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
         dir: &ctx.repo.layout.common_dir,
         receive: options,
         algorithm: Algorithm::parse(config)?,
+        filter: BlobFilter::Omit,
         keep,
         source: Source::Fetch,
     })
@@ -226,7 +241,7 @@ pub(crate) fn try_fetch<H: HashKind>(
     {
         let original = std::mem::take(&mut boundary.original);
         let stream = session
-            .fetch_with(&wants, &haves, &original, depth, filtered, |id, add| {
+            .fetch_with(&wants, &haves, &original, depth, filtered.then_some(options.filter), |id, add| {
                 if depth.is_none()
                     && original.is_empty()
                     && matches!(options.source, Source::Fetch | Source::RejectShallow)

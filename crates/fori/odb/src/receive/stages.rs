@@ -73,7 +73,8 @@ impl<'a, H: HashKind> Received<'a, H> {
                 items.get_mut(key).ok_or_else(super::invalid)?.redundant = true;
             }
         }
-        resolver.check_existing(self.store, items)?;
+        let source = matches!(self.source, Source::Existing(_)).then_some(self.batch.checksum);
+        resolver.check_existing(self.store, items, source)?;
         let check_links = tips.is_some() || self.options.promisor.is_some();
         if check_links || self.options.strict || self.options.fsck_objects {
             resolver.strict(items, links, &self.options, self.store, check_links)?;

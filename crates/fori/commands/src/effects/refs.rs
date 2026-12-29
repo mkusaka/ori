@@ -34,6 +34,12 @@ fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fo
     fori_refs::Reftable::with_common_dir(dir, &ctx.repo.layout.common_dir)
         .with_lock_timeout(policy.table_timeout)
         .with_geometric_factor(policy.geometric_factor)
+        .with_auto_compaction(
+            std::env::var_os("GIT_TEST_REFTABLE_AUTOCOMPACTION")
+                .map(|value| fori_repo::config_boolean(Some(value.as_encoded_bytes())))
+                .transpose()?
+                .unwrap_or(true),
+        )
         .with_fsync(policy.storage.fsync_reference)
         .with_write_options(
             policy.storage.shared_repository,
@@ -105,10 +111,7 @@ pub(crate) fn initialize_refs<H: HashKind>(
         return proposal.apply(refs, || Ok(()), || Ok(()))?.finish();
     }
     let mut scratch = Vec::new();
-    files::<H>(ctx)?.initialize_packed(proposal.transaction(), |id| {
-        let (peeled, _) = fori_history::peel(objects, id, fori_history::Peel::Tags, &mut scratch)?;
-        Ok((id != peeled).then_some(peeled))
-    })
+    files::<H>(ctx)?.initialize_packed(proposal.transaction(), |id| cached_peel(objects, id, &mut scratch))
 }
 
 struct RefHook<'a, 'b, H: HashKind> {
@@ -153,6 +156,22 @@ impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
     }
 }
 
+/// A mismatched declared tag type invalidates the cached peel, not the
+/// reference to the tag itself. Do not hide object read failures.
+pub(crate) fn cached_peel<H: HashKind>(
+    objects: &fori_odb::ObjectStore<H>,
+    id: fori_core::Id<H>,
+    scratch: &mut Vec<u8>,
+) -> Result<Option<fori_core::Id<H>>> {
+    match fori_history::peel(objects, id, fori_history::Peel::Tags, scratch) {
+        Ok((peeled, _)) => Ok((peeled != id).then_some(peeled)),
+        Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(msg) if msg == "tag target has the wrong type") => {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 pub(crate) fn log_policy(ctx: &Context<'_>) -> Result<LogPolicy> {
     let default = ctx.repo.layout.worktree.is_some();
     Ok(match ctx.repo.config.get("core.logallrefupdates") {
@@ -187,8 +206,10 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
                     None => objects.insert(ctx.objects::<H>()?),
                 };
                 let kind = store.header(&id)?.0;
-                if kind == ObjectKind::Tag && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
-                    let (peeled, _) = fori_history::peel(store, id, fori_history::Peel::Tags, &mut scratch)?;
+                if kind == ObjectKind::Tag
+                    && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+                    && let Some(peeled) = cached_peel(store, id, &mut scratch)?
+                {
                     hook.peeled.push((slot, peeled));
                 }
                 Some(kind)

@@ -55,8 +55,10 @@ adds paths whose blobs are already packed, while `add-thousand-new` writes new
 blobs. Timing compares this pair on the synthetic small fixture; the downloaded
 repositories have no guaranteed packed counterpart. Use `--ops head staged`
 to select rows, `--previous counts.json --json next.json` for changes. CI checks
-both binaries against the first parent's counts, when available. A change over
-`limits.json`'s threshold fails unless that file changed. Compare like platforms,
+both binaries against the first parent's counts, when available. Only fori growth
+over `limits.json`'s threshold fails unless that file changed. Scheduling and
+allocator noise (`futex`, `munmap`, `madvise`, `brk`, `sched_yield`) stays in the
+table but does not fail the check. Compare like platforms,
 compilers and tools. Linux uses Valgrind Cachegrind Ir and Memcheck heap allocation
 counts in separate runs, plus strace process-tree calls and successful read/pread
 family bytes. Darwin uses a trimmed mean of nine `/usr/bin/time -l` readings
@@ -104,3 +106,18 @@ calls and file-backed mmap lengths (not bytes actually faulted in). Then perf
 records 600 starts per program (`--starts` overrides), without repository setup,
 resets or strace. The report excludes the repeat launcher by comm. To collect
 only syscall traces, combine `--strace` with `--collect`.
+
+### Short commands
+
+Dispatch **fori profile** with `startup` checked, or push `fori-ci/profile-start**`.
+`startup.py --a "$FORI_GIT" --b "$FORI"` compares fresh processes on one small
+fixture. `--ops` accepts `version`, `discover`, `head`, `log-1`, `show`,
+`merge-base`, `for-each-ref`, `config-get`, `status-clean`. Version and repository
+discovery are controls, not quantities subtracted from command times. The panel
+checks output equality, takes 20 alternating pairs (one for tiny), and counts
+work in separate passes. Linux retains Cachegrind function reports, loader
+statistics and per-file traces. Darwin reports dyld images, public `getenv`
+calls, up to 128 Git variable names (no values), and attempts to open config
+files via open/openat/fopen. Missing hosted Darwin instruction counters are
+shown as a dash. The macOS call total is Unix plus Mach, not the sum of libc
+calls. Tiny/debug timings are for validation only.

@@ -57,6 +57,9 @@ pub(super) fn branch(ctx: &Context<'_>, head: &[u8]) -> Result<Vec<OsString>> {
 
 pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [OsString]) -> Result<Options<'a>> {
     let config = &ctx.repo.config;
+    if config.all("merge.suppressdest").any(|value| value.is_none()) {
+        return Err(Error::invalid("missing value for 'merge.suppressdest'"));
+    }
     // The last spelling wins. Git treats future style names as diffstat,
     // and parses only textual booleans here, not arbitrary integers.
     let mut stat = match config.entries().rev().find(|(_, k, _)| matches!(*k, b"merge.stat" | b"merge.diffstat")) {

@@ -15,12 +15,35 @@ enum Layout {
     Plain,
 }
 #[derive(Default)]
-struct Mode {
+pub(crate) struct Mode {
     enabled: bool,
     dense: bool,
     layout: Layout,
 }
 impl Mode {
+    fn configured(config: &Config, command: Option<&[u8]>) -> Result<Self> {
+        let mut mode = Self::default();
+        for (_, key, value) in config.entries() {
+            if key == b"column.ui" || command.is_some_and(|cmd| key.strip_prefix(b"column.") == Some(cmd)) {
+                mode.set(value.ok_or_else(|| Error::invalid("missing column mode"))?)?;
+            }
+        }
+        Ok(mode)
+    }
+    pub(crate) fn listing(config: &Config, command: &[u8], option: Option<&[u8]>) -> Result<Option<Self>> {
+        let mut mode = Self::configured(config, Some(command))?;
+        if let Some(value) = option {
+            mode.enabled = true;
+            mode.set(value)?;
+        }
+        Ok(mode.enabled.then_some(mode))
+    }
+    pub(crate) fn print(self, lines: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
+        let lines: Vec<_> = lines.iter().map(|line| (line.as_slice(), visible(line))).collect();
+        Table { lines: &lines, mode: self, indent: b"", nl: b"\n", padding: 1, width: terminal_width() }
+            .write(out)
+            .map_err(output_error)
+    }
     fn set(&mut self, input: &[u8]) -> Result<()> {
         let mut active = None;
         let mut layout = None;
@@ -62,12 +85,7 @@ fn number(s: &[u8]) -> Result<usize> {
 }
 fn display(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     let command = args.first().and_then(|s| s.as_bytes().strip_prefix(b"--command="));
-    let mut mode = Mode::default();
-    for (_, key, value) in config.entries() {
-        if key == b"column.ui" || command.is_some_and(|cmd| key.strip_prefix(b"column.") == Some(cmd)) {
-            mode.set(value.ok_or_else(|| Error::invalid("missing column mode"))?)?;
-        }
-    }
+    let mut mode = Mode::configured(config, command)?;
     let mut width = 0;
     let mut padding = 1;
     let mut indent = b"".as_slice();
@@ -116,8 +134,7 @@ fn display(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<Ex
         }
     }
     if width == 0 {
-        width =
-            std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n != 0).unwrap_or(80) - 1;
+        width = terminal_width();
     }
     if !mode.enabled {
         mode.layout = Layout::Plain;
@@ -138,6 +155,9 @@ fn display(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<Ex
     let table = Table { lines: &lines, mode, indent, nl, padding, width: width.saturating_sub(indent.len()) };
     table.write(out).map_err(output_error)?;
     Ok(ExitStatus::Success)
+}
+fn terminal_width() -> usize {
+    std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n != 0).unwrap_or(80) - 1
 }
 // SGR sequences take no terminal cells. Invalid UTF-8 is measured in bytes.
 fn visible(mut input: &[u8]) -> usize {

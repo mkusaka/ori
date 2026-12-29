@@ -12,6 +12,7 @@ import shutil
 import tempfile
 
 from mixed_checks import check, controls, Loss
+from mixed_cuts import verify_graph
 from mixed_steps import coverage, date_edit, fixture, INPUT, series
 import mixed_packs
 from scenarios import _patch_payload
@@ -95,6 +96,29 @@ def index_times(r):
     return dict(ctime=divmod(meta.st_ctime_ns, 10**9), mtime=divmod(meta.st_mtime_ns, 10**9), entries=entries)
 
 
+def pair_clock(repos, item):
+    now = time.time_ns()
+    second, fraction = divmod(now, 10**9)
+    if item['args'] == ['stash', 'pop']:
+        # A restored file and its new index can straddle a second on just
+        # one side. Start early in a second; never alter the recorded stat.
+        if fraction > 250_000_000:
+            time.sleep(1.01-fraction/10**9)
+        return
+    # Renaming within the source ctime second can leave the old stat in
+    # the index. Do not let just one fixture cross that boundary.
+    if item['args'][:2] != ['mv', 'a']:
+        return
+    for repo in repos:
+        try:
+            source = (repo.base/item['tree']/'a').lstat()
+        except FileNotFoundError:
+            continue
+        if source.st_ctime_ns // 10**9 == second:
+            time.sleep(((second+1)*10**9-now)/10**9 + .01)
+            break
+
+
 def perform(r, inputs, item, mixed, refused):
     r.cwd = r.base/item['tree']
     n, args = item['n'], item['args']
@@ -105,11 +129,15 @@ def perform(r, inputs, item, mixed, refused):
     cmd = args[0]
     if cmd == 'merge-one-file' and args[2:3] == ['@ours']:
         args = [*args[:2], inputs['ours'], *args[3:]]
-    # Cruft packs retain loose-object mtimes. Supply identical input times
-    # without changing the worktree/index timestamps used by refresh.
+    # Cruft ages come from loose mtimes or a regular pack's mtime. Give
+    # those sources distinct, paired input times. Never rewrite MTME ages.
     if cmd in ('gc', 'repack', 'maintenance'):
-        for obj in (r.root/'.git/objects').glob('[0-9a-f][0-9a-f]/*'):
+        objects = r.root/'.git/objects'
+        for obj in objects.glob('[0-9a-f][0-9a-f]/*'):
             os.utime(obj, (r.object_time, r.object_time))
+        for pack in (objects/'pack').glob('pack-*.pack'):
+            if not pack.with_suffix('.mtimes').exists():
+                os.utime(pack, (r.object_time+n, r.object_time+n))
     data = inputs.get(cmd, INPUT.get(cmd, '').encode())
     r.index_before = index_times(r)
     if mixed and item['fori']:
@@ -211,6 +239,20 @@ def compare_bundles(repos, item, results, verified):
                 result['state'][key] = mode, 'verified bundle'
 
 
+def popped_commits(before, after):
+    # Only the worktree commit and its private index/untracked parents are
+    # disposable. The first parent is the original branch tip, never a cut.
+    tip = before['references'].get(b'refs/stash')
+    if not tip or tip == after['references'].get(b'refs/stash'):
+        return ()
+    oid = tip[1]
+    kind, data = before['objects'][oid]
+    parents = re.findall(rb'^parent ([0-9a-f]+)$', data.partition(b'\n\n')[0], re.M)
+    if kind != b'commit' or len(parents) not in (2, 3):
+        return ()
+    return (oid, *parents[1:])
+
+
 def replay(opts, steps, refused, history):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
@@ -226,7 +268,10 @@ def replay(opts, steps, refused, history):
         inputs = [fixture(r, opts.kind) for r in repos]
         failure = None
         verified = {}
+        dropped = set()
+        previous = None
         for item in steps:
+            pair_clock(repos, item)
             left, right = [perform(r, data, item, i and opts.fori, refused)
                            for i, (r, data) in enumerate(zip(repos, inputs))]
             compare_bundles(repos, item, (left, right), verified)
@@ -242,8 +287,27 @@ def replay(opts, steps, refused, history):
                     break
             if failure:
                 break
+            if previous and item['args'] == ['stash', 'pop'] and left['status'] == 0:
+                dropped.update(popped_commits(previous, left['state']))
+            previous = left['state']
         for r in repos:
             r.cwd = r.root
+        if dropped and not failure:
+            try:
+                # Only refresh a stale graph reproduced by the oracle. Both
+                # fixtures must have exactly the same missing, popped IDs.
+                repaired = [verify_graph(r, dropped) for r in repos]
+                if repaired[0] != repaired[1]:
+                    raise Loss(('graph members', repaired))
+                if repaired[0]:
+                    refreshed = [{'state': state(r)} for r in repos]
+                    compare_bundles(repos, item, refreshed, verified)
+                    delta = difference(*refreshed)
+                    if delta:
+                        raise Loss(('state after graph refresh', delta))
+            except (RuntimeError, Loss) as exc:
+                failure = item['n'], 'commit-graph', str(exc)
+        for r in repos:
             try:
                 check(r, {}, {})
                 for other in r.base.iterdir():

@@ -42,9 +42,10 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             b"--quiet" | b"--objects" | b"--connectivity-check=full" => (),
             b"--not" => inverted = !inverted,
             b"--stdin" if !stdin => stdin = true,
-            b"--exclude-hidden=fetch" => {
+            mode @ (b"--exclude-hidden=fetch" | b"--exclude-hidden=receive") => {
+                let hide: &[u8] = if mode.ends_with(b"receive") { b"receive.hiderefs" } else { b"fetch.hiderefs" };
                 rules.extend(ctx.repo.config.entries().filter_map(|(_, key, value)| {
-                    matches!(key, b"transfer.hiderefs" | b"fetch.hiderefs").then_some(value).flatten()
+                    (key == b"transfer.hiderefs" || key == hide).then_some(value).flatten()
                 }));
             }
             b"--all" => {

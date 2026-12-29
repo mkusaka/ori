@@ -52,14 +52,16 @@ impl<H: HashKind> PackIndex<H> {
         let before = stamp()?;
         // Only the producer can reuse a completed check. Explicit checks and
         // retirement verification still read, inflate and hash every entry.
-        if reuse && self.verified.get() == Some(&before) {
+        if reuse && self.verified.get().is_some_and(|(stamp, _)| *stamp == before) {
             return Ok(());
         }
-        self.scan_file(file)?.check_index(self)?;
+        let batch = self.scan_file(file)?;
+        let mut blobs = vec![0; batch.items.len().div_ceil(64)];
+        batch.check_index(self, Some(&mut blobs))?;
         if before != stamp()? {
             return Err(Error::corrupt("pack changed during verification"));
         }
-        let _ = self.verified.set(before);
+        let _ = self.verified.set((before, blobs));
         Ok(())
     }
 
@@ -94,11 +96,11 @@ impl<H: HashKind> Verified<'_, H> {
 
 impl<H: HashKind> Batch<H> {
     fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
-        self.check_index(index)?;
+        self.check_index(index, None)?;
         self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))
     }
 
-    fn check_index(&self, index: &PackIndex<H>) -> Result<()> {
+    fn check_index(&self, index: &PackIndex<H>, mut blobs: Option<&mut [u64]>) -> Result<()> {
         index.verify_checksum()?;
         let batch = self;
         if batch.checksum != index.checksum() || batch.items.len() != index.count() {
@@ -108,7 +110,12 @@ impl<H: HashKind> Batch<H> {
         let order = index.reverse()?;
         verify_reverse(index)?;
         for (item, &(offset, row)) in batch.items.iter().zip(order) {
-            let (id, _) = item.resolved.ok_or_else(invalid)?;
+            let (id, kind) = item.resolved.ok_or_else(invalid)?;
+            if kind == ObjectKind::Blob
+                && let Some(bits) = blobs.as_deref_mut()
+            {
+                *bits.get_mut(row / 64).ok_or_else(invalid)? |= 1 << (row % 64);
+            }
             if item.offset != offset || index.id(row)? != id || index.crc(row)?.is_some_and(|crc| crc != item.crc) {
                 return Err(invalid());
             }

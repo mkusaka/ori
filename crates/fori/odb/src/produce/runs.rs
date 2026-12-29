@@ -1,34 +1,30 @@
 //! Copy ranges of already-compressed entries. An offset delta survives a
 //! move unchanged iff its base moved by the same distance. After a gap we
 //! rewrite just its header. A missing base breaks the run, not the pack.
-use super::{Output, PackOptions, invalid};
+use super::{Output, PackOptions, families::Fallbacks, invalid};
 use crate::{
     PackIndex,
     pack::{self, Entry},
 };
 use fori_core::{Error, HashKind, Id, Result};
-use std::{
-    collections::{HashMap, HashSet},
-    fs::File,
-    io::Write,
-    os::unix::fs::FileExt,
-};
+use std::{collections::HashSet, fs::File, io::Write, num::NonZeroU64, os::unix::fs::FileExt};
 
 const BLOCK: usize = 512 * 1024;
-struct Record<H: HashKind> {
-    id: Id<H>,
+// The index is pinned and resident. Keep its row instead of duplicating
+// every object name; ordinary stdout runs need no names after selection.
+struct Record {
     start: u64,
     end: u64,
+    row: u32,
     crc: u32,
 }
 pub(super) struct Source<'a, H: HashKind> {
     index: &'a PackIndex<H>,
     file: File,
-    records: Vec<Record<H>>,
+    records: Vec<Record>,
 }
-struct Written<H: HashKind> {
-    id: Id<H>,
-    pos: u64,
+struct Written {
+    pos: NonZeroU64,
     depth: usize,
 }
 
@@ -43,24 +39,19 @@ impl<'a, H: HashKind> Source<'a, H> {
             index.bulk()?;
         }
         let mut selected = Vec::new();
-        if wanted.len() < index.count() / 8 {
+        let sparse = wanted.len() < index.count() / 8;
+        if sparse {
             // The sort below restores physical order before any emission.
             #[allow(clippy::iter_over_hash_type)]
             for &id in wanted.iter() {
                 if let Some(pos) = index.find(&id)? {
-                    selected.push((pos, id));
+                    selected.push(pos);
                 }
             }
-        } else {
-            for &(pos, row) in index.reverse()? {
-                let id = index.id(row)?;
-                if wanted.contains(&id) {
-                    selected.push((pos, id));
-                }
+            if selected.is_empty() {
+                return Ok(None);
             }
-        }
-        if selected.is_empty() {
-            return Ok(None);
+            selected.sort_unstable();
         }
         let file = match File::open(&index.path) {
             Ok(f) => f,
@@ -81,37 +72,54 @@ impl<'a, H: HashKind> Source<'a, H> {
         }
         index.verify_checksum()?;
         let order = index.reverse()?;
-        selected.sort_unstable_by_key(|&(pos, _)| pos);
-        let mut records = Vec::with_capacity(selected.len());
-        let mut rank = 0usize;
-        for (start, id) in selected {
-            let tail = order.get(rank..).ok_or_else(invalid)?;
-            if tail.first().is_none_or(|r| r.0 != start) {
-                rank += tail.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
+        let count = if sparse { selected.len() } else { wanted.len().min(order.len()) };
+        let mut records = Vec::with_capacity(count);
+        let mut take = |rank: usize, start: u64, row: usize| -> Result<()> {
+            let id = index.id(row)?;
+            if !wanted.remove(&id) {
+                return if sparse { Err(invalid()) } else { Ok(()) };
             }
-            let &(_, row) = order.get(rank).ok_or_else(invalid)?;
-            rank += 1;
-            let next = order.get(rank).map_or(end, |r| r.0);
-            if start < 12 || next > end || next <= start || index.id(row)? != id || !wanted.remove(&id) {
+            let next = order.get(rank + 1).map_or(end, |r| r.0);
+            if start < 12 || next > end || next <= start {
                 return Err(invalid());
             }
-            records.push(Record { id, start, end: next, crc: index.crc(row)?.ok_or_else(invalid)? });
+            records.push(Record {
+                start,
+                end: next,
+                row: u32::try_from(row).map_err(|_| invalid())?,
+                crc: index.crc(row)?.ok_or_else(invalid)?,
+            });
+            Ok(())
+        };
+        if sparse {
+            for start in selected {
+                let rank = order.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
+                let &(_, row) = order.get(rank).ok_or_else(invalid)?;
+                take(rank, start, row)?;
+            }
+        } else {
+            for (rank, &(start, row)) in order.iter().enumerate() {
+                take(rank, start, row)?;
+            }
         }
-        Ok(Some(Self { index, file, records }))
+        Ok((!records.is_empty()).then_some(Self { index, file, records }))
     }
     pub(super) fn copy(
         &self,
         opts: &PackOptions,
         out: &mut Output<H, impl Write>,
-        fallback: &mut Vec<Id<H>>,
+        fallback: &mut Fallbacks<H>,
         buf: &mut [u8],
     ) -> Result<()> {
+        fallback.next_source();
         // Only an index checked against resolved IDs can supply rows to
         // the installer. A valid CRC alone authenticates no object name.
         if out.rows.is_some() {
             self.index.verify_file(&self.file)?;
         }
-        let mut written = HashMap::with_capacity(self.records.len());
+        // Rows are already in physical order. Only a delta needs a
+        // lookup, and its base must precede it in the destination.
+        let mut written = Vec::with_capacity(self.records.len());
         let mut rest = self.records.as_slice();
         while let Some(first) = rest.first() {
             let start = first.start;
@@ -153,7 +161,8 @@ impl<'a, H: HashKind> Source<'a, H> {
                 }
                 let pos = out.pos.checked_add(span.len() as u64).ok_or_else(invalid)?;
                 let Some(item) = self.locate(rec, raw, opts, pos, &written)? else {
-                    fallback.push(rec.id);
+                    written.push(None);
+                    fallback.miss(self.index, self.index.id(rec.row as usize)?, rec.start, raw, opts.depth)?;
                     flush(out, bytes, &mut span)?;
                     continue;
                 };
@@ -161,13 +170,16 @@ impl<'a, H: HashKind> Source<'a, H> {
                     flush(out, bytes, &mut span)?;
                     out.delta_header(delta.id, delta.pos, delta.size)?;
                     span.start = a.checked_add(delta.skip).ok_or_else(invalid)?;
-                    out.encoded_row(rec.id, pos, raw.get(delta.skip..).ok_or_else(invalid)?);
-                } else {
-                    out.row(rec.id, pos, rec.crc);
+                    if out.rows.is_some() {
+                        let id = self.index.id(rec.row as usize)?;
+                        out.encoded_row(id, pos, raw.get(delta.skip..).ok_or_else(invalid)?);
+                    }
+                } else if out.rows.is_some() {
+                    out.row(self.index.id(rec.row as usize)?, pos, rec.crc);
                 }
                 span.end = b;
                 out.stats.record(item.location.depth != 0, true);
-                written.insert(rec.start, item.location);
+                written.push(Some(item.location));
             }
             flush(out, bytes, &mut span)?;
         }
@@ -175,29 +187,32 @@ impl<'a, H: HashKind> Source<'a, H> {
     }
     fn locate(
         &self,
-        rec: &Record<H>,
+        rec: &Record,
         mut raw: &[u8],
         opts: &PackOptions,
         pos: u64,
-        written: &HashMap<u64, Written<H>>,
+        written: &[Option<Written>],
     ) -> Result<Option<CopyEntry<H>>> {
         let length = raw.len();
         let (entry, size) = pack::header::<H>(&mut raw, rec.start)?;
-        let mut item = CopyEntry { location: Written { id: rec.id, pos, depth: 0 }, rewrite: None };
+        let mut item =
+            CopyEntry { location: Written { pos: NonZeroU64::new(pos).ok_or_else(invalid)?, depth: 0 }, rewrite: None };
         let (base, ofs) = match entry {
             Entry::Whole(_) => return Ok(Some(item)),
             Entry::Ofs(at) => (at, true),
             Entry::Ref(id) => (self.index.find(&id)?.ok_or_else(invalid)?, false),
         };
-        let Some(parent) = written.get(&base) else { return Ok(None) };
+        let prior = self.records.get(..written.len()).ok_or_else(invalid)?;
+        let Ok(slot) = prior.binary_search_by_key(&base, |r| r.start) else { return Ok(None) };
+        let Some(Some(parent)) = written.get(slot) else { return Ok(None) };
         if !opts.reuse_deltas || parent.depth >= opts.depth {
             return Ok(None);
         }
         item.location.depth = parent.depth + 1;
-        if ofs && (!opts.delta_base_offset || rec.start.checked_sub(base) != pos.checked_sub(parent.pos)) {
+        if ofs && (!opts.delta_base_offset || rec.start.checked_sub(base) != pos.checked_sub(parent.pos.get())) {
             item.rewrite = Some(Rewrite {
-                id: parent.id,
-                pos: opts.delta_base_offset.then_some(parent.pos),
+                id: self.index.id(prior.get(slot).ok_or_else(invalid)?.row as usize)?,
+                pos: opts.delta_base_offset.then_some(parent.pos.get()),
                 size: usize::try_from(size).map_err(|_| invalid())?,
                 skip: length - raw.len(),
             });
@@ -206,11 +221,11 @@ impl<'a, H: HashKind> Source<'a, H> {
     }
     fn large(
         &self,
-        rec: &Record<H>,
+        rec: &Record,
         opts: &PackOptions,
         out: &mut Output<H, impl Write>,
-        written: &mut HashMap<u64, Written<H>>,
-        fallback: &mut Vec<Id<H>>,
+        written: &mut Vec<Option<Written>>,
+        fallback: &mut Fallbacks<H>,
         buf: &mut [u8],
     ) -> Result<()> {
         let mut crc = crc32fast::Hasher::new();
@@ -225,7 +240,8 @@ impl<'a, H: HashKind> Source<'a, H> {
             let mut skip = 0;
             if at == rec.start {
                 let Some(item) = self.locate(rec, bytes, opts, out.pos, written)? else {
-                    fallback.push(rec.id);
+                    written.push(None);
+                    fallback.root(self.index.id(rec.row as usize)?, rec.start);
                     return Ok(());
                 };
                 if let Some(delta) = item.rewrite {
@@ -234,7 +250,7 @@ impl<'a, H: HashKind> Source<'a, H> {
                     skip = delta.skip;
                 }
                 out.stats.record(item.location.depth != 0, true);
-                written.insert(at, item.location);
+                written.push(Some(item.location));
             }
             let payload = bytes.get(skip..).ok_or_else(invalid)?;
             if let Some(hash) = &mut rewritten {
@@ -246,12 +262,14 @@ impl<'a, H: HashKind> Source<'a, H> {
         if crc.finalize() != rec.crc {
             return Err(Error::corrupt("bad packed object CRC"));
         }
-        out.row(rec.id, pos, rewritten.map_or(rec.crc, crc32fast::Hasher::finalize));
+        if out.rows.is_some() {
+            out.row(self.index.id(rec.row as usize)?, pos, rewritten.map_or(rec.crc, crc32fast::Hasher::finalize));
+        }
         Ok(())
     }
 }
 struct CopyEntry<H: HashKind> {
-    location: Written<H>,
+    location: Written,
     rewrite: Option<Rewrite<H>>,
 }
 struct Rewrite<H: HashKind> {
@@ -267,6 +285,7 @@ fn flush<H: HashKind>(out: &mut Output<H, impl Write>, bytes: &[u8], span: &mut 
     }
     Ok(())
 }
-pub(super) fn buffer() -> Vec<u8> {
-    vec![0; BLOCK]
+pub(super) fn buffer<H: HashKind>(sources: &[Source<'_, H>]) -> Vec<u8> {
+    let span = sources.iter().filter_map(|s| Some(s.records.last()?.end.saturating_sub(s.records.first()?.start)));
+    vec![0; span.max().unwrap_or(0).min(BLOCK as u64) as usize]
 }

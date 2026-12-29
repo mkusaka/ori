@@ -105,9 +105,19 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
             break;
         };
         match line {
-            b"" => (),
             b"done" => break,
             b"checkpoint" => state.checkpoint(ctx)?,
+            b"alias" => {
+                let mark = optional_mark(&mut input)?.ok_or_else(|| Error::invalid("alias requires a mark"))?;
+                let token =
+                    input.required()?.strip_prefix(b"to ").ok_or_else(|| Error::invalid("alias requires a target"))?;
+                let id = state.resolve(ctx, token)?;
+                state.objects.header(&id)?;
+                state.marks.define(&mark, id)?;
+                if input.next()?.is_some_and(|line| !line.is_empty()) {
+                    input.unread();
+                }
+            }
             b"blob" => {
                 let mark = optional_mark(&mut input)?;
                 let id = state.blob(&mut input)?;
@@ -133,7 +143,10 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
                         if !delete {
                             tip = Some(state.tip(ctx, from)?);
                         }
-                    } else {
+                        if input.next()?.is_some_and(|line| !line.is_empty()) {
+                            input.unread();
+                        }
+                    } else if !next.is_empty() {
                         input.unread();
                     }
                 }
@@ -149,6 +162,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
             _ if line.starts_with(b"progress ") => {
                 ctx.line(line)?;
                 ctx.out.flush().map_err(output_error)?;
+                if input.next()?.is_some_and(|line| !line.is_empty()) {
+                    input.unread();
+                }
             }
             _ if state.query(ctx, line, None)? => (),
             _ => return Err(Error::invalid(format!("unsupported command: {}", String::from_utf8_lossy(line)))),
@@ -159,10 +175,10 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
 }
 
 fn branch_name(name: &[u8]) -> Result<Vec<u8>> {
-    if !name.starts_with(b"refs/") {
+    let reference = RefName::new(name)?;
+    if !name.starts_with(b"refs/") && !reference.is_root() {
         return Err(Error::invalid("expected a full reference name"));
     }
-    RefName::new(name)?;
     Ok(name.to_vec())
 }
 
@@ -198,11 +214,20 @@ impl<H: HashKind> Import<'_, H> {
         if let Some(Some(tip)) = self.branches.get(token) {
             return Ok(*tip);
         }
-        let id = self.resolve(ctx, token)?;
-        if self.objects.header(&id)?.0 != ObjectKind::Commit {
-            return Err(Error::invalid("expected commit"));
+        let mut id = self.resolve(ctx, token)?;
+        let mut data = Vec::new();
+        for _ in 0..128 {
+            let (kind, size) = self.objects.header(&id)?;
+            if !matches!(kind, ObjectKind::Commit | ObjectKind::Tag) || size > 128 << 20 {
+                return Err(Error::invalid("expected commit or tag"));
+            }
+            self.objects.read(&id, &mut data)?;
+            if kind == ObjectKind::Commit {
+                return Ok(Tip { id, tree: Commit::<H>::parse(&data)?.tree });
+            }
+            id = fori_history::Tag::<H>::parse(&data)?.target;
         }
-        Ok(Tip { id, tree: self.objects.tree(id)? })
+        Err(Error::invalid("tag chain too deep"))
     }
     fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
         let next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
@@ -211,12 +236,28 @@ impl<H: HashKind> Import<'_, H> {
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
         for (name, tip) in &self.branches {
+            let tip = tip.filter(|tip| {
+                let keep = name.strip_prefix(b"refs/replace/") != Some(tip.id.hex().as_bytes());
+                if !keep && !self.opts.quiet {
+                    eprintln!("warning: dropping {} since it would point to itself", String::from_utf8_lossy(name));
+                }
+                keep
+            });
             let name = RefName::new(name)?;
             let old = refs.resolve(name)?.id;
             let expected = old.map_or(Expected::Missing, Expected::Id);
             if let (Some(old), Some(new)) = (old, tip)
                 && !self.opts.force
-                && !history.is_ancestor(old, new.id)?
+                && !history.is_ancestor(
+                    fori_history::peel(
+                        self.objects.store,
+                        old,
+                        fori_history::Peel::To(ObjectKind::Commit),
+                        &mut Vec::new(),
+                    )?
+                    .0,
+                    new.id,
+                )?
             {
                 eprintln!(
                     "warning: not updating {} (new tip {} does not contain {})",
@@ -265,7 +306,14 @@ impl<H: HashKind> Import<'_, H> {
             writeln!(self.reply, "{}", self.marks.get(mark)?).map_err(output_error)?;
         } else if let Some(token) = line.strip_prefix(b"cat-blob ") {
             let id = self.resolve(ctx, token)?;
-            let (kind, size) = self.objects.header(&id)?;
+            let (kind, size) = match self.objects.header(&id) {
+                Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
+                    writeln!(self.reply, "{id} missing").map_err(output_error)?;
+                    self.reply.flush().map_err(output_error)?;
+                    return Ok(true);
+                }
+                result => result?,
+            };
             if kind != ObjectKind::Blob {
                 return Err(Error::invalid("expected blob"));
             }
@@ -282,12 +330,16 @@ impl<H: HashKind> Import<'_, H> {
                 (current.ok_or_else(|| Error::invalid("ls requires a tree"))?, args)
             } else {
                 let mut words = args.splitn(2, |&b| b == b' ');
-                let id = self.resolve(ctx, words.next().unwrap_or_default())?;
+                let token = words.next().unwrap_or_default();
+                if token.len() > 2 * H::LEN && token.get(..2 * H::LEN).and_then(Id::<H>::from_hex).is_some() {
+                    return Err(Error::invalid("missing space after tree-ish"));
+                }
+                let id = self.resolve(ctx, token)?;
                 other = Tree::Stored(self.objects.tree(id)?);
                 (&mut other, words.next().ok_or_else(|| Error::invalid("ls requires a path"))?)
             };
             let mut decoded = Vec::new();
-            let path = crate::hash_object::unquote(path, &mut decoded)?;
+            let path = commit::path(path, &mut decoded)?;
             if let Some(item) = tree.lookup(&mut self.objects, path)? {
                 let kind = match item.mode {
                     0o040000 => "tree",

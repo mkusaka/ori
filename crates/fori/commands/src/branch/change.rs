@@ -1,10 +1,27 @@
 mod relocate;
 pub(crate) mod tracking;
-use crate::{Context, ExitStatus, config, effects::refs, ranges, refs::branch_name, revision};
+use crate::{Context, ExitStatus, config, effects::refs, ranges, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
 use tracking::Mode;
+
+fn branch_name(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
+    match crate::refs::branch_name(ctx, input) {
+        Err(e)
+            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.ends_with("is not a valid branch name"))
+                && ctx.repo.config.boolean("advice.refsyntax", true)? =>
+        {
+            let disable = if ctx.repo.config.raw("advice.refsyntax").is_none() {
+                "\nhint: Disable this message with \"git config set --global advice.refSyntax false\""
+            } else {
+                ""
+            };
+            Err(Error::invalid(format!("{e}\nhint: See 'git help check-ref-format'{disable}")))
+        }
+        result => result,
+    }
+}
 
 pub(super) fn handles(args: &[OsString]) -> bool {
     let mut positional = false;
@@ -109,6 +126,27 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+fn local_name<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
+    if let Some(pos) = input.iter().rposition(|&b| b == b'@') {
+        let (branch, selector) = input.split_at(pos);
+        if selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}") {
+            let full = match branch {
+                b"" | b"HEAD" => store.resolve(RefName::new(b"HEAD")?)?.name,
+                _ => branch_name(ctx, branch)?,
+            };
+            if let Some(short) = full.strip_prefix(b"refs/heads/")
+                && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
+                    .into_iter()
+                    .find(|r| r.branch == short && r.target.starts_with(b"refs/heads/"))
+            {
+                RefName::new(&record.target)?;
+                return Ok(record.target);
+            }
+        }
+    }
+    branch_name(ctx, input)
+}
+
 fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
     if opts.names.is_empty() && (opts.rename || opts.copy || opts.delete) {
         return Err(Error::invalid("branch name required"));
@@ -143,7 +181,7 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if rest.len() > 1 {
         return Ok(ExitStatus::Usage);
     }
-    let full = branch_name(ctx, short)?;
+    let full = local_name(ctx, &*store, short)?;
     let name = RefName::new(&full)?;
     let existing = store.read(name)?.is_some();
     if existing && !opts.force {
@@ -203,22 +241,8 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     for &short in &opts.names {
         // Expand only a local tracking name. Resolving the revision here would
         // follow a symbolic branch and could delete its referent instead.
-        let upstream = short.iter().rposition(|&b| b == b'@').and_then(|at| {
-            let (branch, selector) = short.split_at_checked(at)?;
-            (selector.eq_ignore_ascii_case(b"@{u}") || selector.eq_ignore_ascii_case(b"@{upstream}")).then_some(branch)
-        });
-        let full = if let Some(branch) = upstream
-            && let Some(branch) = match branch {
-                b"" | b"HEAD" => head.name.strip_prefix(b"refs/heads/"),
-                other => Some(other),
-            }
-            && let Some(record) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-                .into_iter()
-                .find(|r| r.branch == branch && r.target.starts_with(b"refs/heads/"))
-        {
-            record.target
-        } else if short.starts_with(b"@{-") {
-            branch_name(ctx, short)?
+        let full = if short.windows(2).any(|s| s == b"@{") {
+            local_name(ctx, store, short)?
         } else {
             [b"refs/heads/".as_slice(), short].concat()
         };
@@ -299,7 +323,7 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
         return Ok(ExitStatus::Usage);
     }
     let full = match opts.names.first() {
-        Some(name) => branch_name(ctx, name)?,
+        Some(name) => local_name(ctx, store, name)?,
         None => store.resolve(RefName::new(b"HEAD")?)?.name,
     };
     let short =

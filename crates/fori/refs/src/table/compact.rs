@@ -43,6 +43,9 @@ impl<H: HashKind> Reftable<H> {
 }
 
 pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
+    if !settings.auto_compact {
+        return Ok(());
+    }
     compact::<H>(dir, true, settings)
 }
 
@@ -82,6 +85,9 @@ fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Resu
 /// Replay the first geometric decision of a two-table publication. A concurrent
 /// compaction may already have consumed the boundary; never guess by position.
 pub(super) fn before_deletion<H: HashKind>(dir: &Path, settings: Settings, deletion: &str) -> Result<()> {
+    if !settings.auto_compact {
+        return Ok(());
+    }
     compact_prefix::<H>(dir, true, settings, Some(deletion))
 }
 
@@ -95,14 +101,23 @@ fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, 
         let Some(end) = names.iter().position(|&name| name == stop) else { return Ok(()) };
         names.truncate(end);
     }
-    let Some(range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
+    let Some(mut range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
         return Ok(());
     };
-    let selected = names.get(range.clone()).ok_or_else(invalid)?;
+    // Acquire newest first. An older merger may own the base while newer
+    // writers can still combine a contiguous suffix of at least two tables.
     let mut held = Vec::new();
-    for name in selected {
-        held.push(Lock::take(&dir.join(name), FileMode::Normal)?);
+    for name in names.get(range.clone()).ok_or_else(invalid)?.iter().rev() {
+        match Lock::take(&dir.join(name), FileMode::Normal) {
+            Ok(lock) => held.push(lock.close()?),
+            Err(error) if geometric && held.len() >= 2 && matches!(error.reason(), fori_core::Reason::Locked(_)) => {
+                range.start = range.end.checked_sub(held.len()).ok_or_else(invalid)?;
+                break;
+            }
+            Err(error) => return Err(error),
+        }
     }
+    let selected = names.get(range.clone()).ok_or_else(invalid)?;
     // Writers can append while this segment is being merged. The per-table
     // locks exclude overlapping compactions, not independent new transactions.
     drop(lock);

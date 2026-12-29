@@ -25,6 +25,7 @@ struct Options<'a> {
     delete: bool,
     list: bool,
     lines: usize,
+    column: Option<&'a [u8]>,
     filters: Vec<OsString>,
 }
 
@@ -52,13 +53,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opt.signing_key = Some(required()?);
                 opt.sign = Some(true);
             }
+            b"--column" => opt.column = Some(value.unwrap_or(b"always")),
+            b"--no-column" => opt.column = Some(b"never"),
             b"--format" | b"--sort" => {
                 opt.filters.push(OsStr::from_bytes(key).to_owned());
                 opt.filters.push(OsStr::from_bytes(required()?).to_owned());
             }
-            b"--points-at" | b"--contains" | b"--no-contains" | b"--merged" | b"--no-merged" => {
+            b"--no-with" | b"--no-without" => return Ok(ExitStatus::Usage),
+            b"--points-at" | b"--contains" | b"--no-contains" | b"--with" | b"--without" | b"--merged"
+            | b"--no-merged" => {
                 opt.list = true;
-                let target = value.or_else(|| args.next_if(|v| !v.starts_with(b"-"))).unwrap_or(b"HEAD");
+                let key = match key {
+                    b"--with" => b"--contains".as_slice(),
+                    b"--without" => b"--no-contains",
+                    _ => key,
+                };
+                let target = value.or_else(|| args.next()).unwrap_or(b"HEAD");
+                if target.starts_with(b"-") {
+                    eprintln!("error: malformed object name {}", String::from_utf8_lossy(target));
+                    return Ok(ExitStatus::Usage);
+                }
                 opt.filters.push(OsString::from_vec([key, b"=", target].concat()));
             }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
@@ -78,6 +92,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("tag option")),
         }
     }
+    let explicit_annotate = opt.annotate;
     opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
     if opt.verify {
         if opt.names.is_empty() || opt.delete || opt.list || opt.annotate || opt.force || !opt.filters.is_empty() {
@@ -109,7 +124,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !opt.delete && opt.sign.is_none() {
         opt.sign = Some(
             ctx.repo.config.boolean("tag.gpgsign", false)?
-                || (opt.annotate && ctx.repo.config.boolean("tag.forcesignannotated", false)?),
+                || (opt.annotate && !explicit_annotate && ctx.repo.config.boolean("tag.forcesignannotated", false)?),
         );
         opt.annotate |= opt.sign == Some(true);
     }
@@ -164,6 +179,9 @@ fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
             Format::Sha256 => plain::<Sha256>(ctx, &opt),
         };
     }
+    if opt.lines == 0 && crate::column::Mode::listing(&ctx.repo.config, b"tag", opt.column)?.is_some() {
+        return Err(Error::unsupported("columns with formatted or sorted tag listing"));
+    }
     let listing = Listing::new(&opt);
     let mut args = vec![OsString::from("--format=%(refname:strip=2)")];
     for sort in ctx.repo.config.all("tag.sort").flatten() {
@@ -205,7 +223,13 @@ impl Listing {
         line.extend(std::iter::repeat_n(b' ', 15usize.saturating_sub(width) + 1));
         let msg = match objects.read(&id, &mut self.raw)? {
             ObjectKind::Commit => fori_history::Commit::<H>::parse(&self.raw)?.message(),
-            ObjectKind::Tag => fori_history::Tag::<H>::parse(&self.raw)?.message(),
+            ObjectKind::Tag => {
+                let tag = fori_history::Tag::<H>::parse(&self.raw)?;
+                let message = tag.message();
+                let signature_len =
+                    tag.signatures().find(|(_, span)| span.end == self.raw.len()).map_or(0, |(_, span)| span.len());
+                message.get(..message.len().saturating_sub(signature_len)).unwrap_or_default()
+            }
             _ => b"".as_slice(),
         };
         for (i, part) in msg.split_inclusive(|&b| b == b'\n').take(self.lines).enumerate() {
@@ -221,12 +245,22 @@ impl Listing {
 fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitStatus> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let objects = (opt.lines != 0).then(|| ctx.objects::<H>()).transpose()?;
+    let mode = crate::column::Mode::listing(&ctx.repo.config, b"tag", opt.column)?;
+    if opt.lines != 0 && opt.column.is_some() && mode.is_some() {
+        return Err(Error::invalid("--column and -n are incompatible"));
+    }
+    let mode = mode.filter(|_| opt.lines == 0);
+    let mut columns = Vec::new();
     let mut listing = Listing::new(opt);
     let mut line = Vec::new();
     crate::ranges::ref_pages(&*store, b"refs/tags/", |page| {
         for row in page.rows() {
             let Some(name) = row.name.strip_prefix(b"refs/tags/") else { continue };
             if !listing.accepts(row.name) {
+                continue;
+            }
+            if mode.is_some() {
+                columns.push(name.to_vec());
                 continue;
             }
             line.clear();
@@ -239,6 +273,9 @@ fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitSt
         }
         Ok(())
     })?;
+    if let Some(mode) = mode {
+        mode.print(&columns, ctx.out)?;
+    }
     Ok(ExitStatus::Success)
 }
 
@@ -281,7 +318,21 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitS
             let id = revision::resolve::<H>(ctx, target)?.id;
             let kind = objects.header(&id)?.0;
             let log = log_message(ctx, &objects, id, kind)?;
+            let advise =
+                opt.annotate && kind == ObjectKind::Tag && ctx.repo.config.boolean("advice.nestedtag", true)?;
             let new = if opt.annotate { annotated(ctx, opt, &objects, tag, id, kind, old)? } else { id };
+            if advise {
+                eprintln!(
+                    concat!(
+                        "hint: You have created a nested tag. The object referred to by your new tag is\n",
+                        "hint: already a tag. If you meant to tag the object that it points to, use:\nhint:\n",
+                        "hint: \tgit tag -f {} {}^{{}}\n",
+                        "hint: Disable this message with \"git config set --global advice.nestedTag false\""
+                    ),
+                    String::from_utf8_lossy(tag),
+                    String::from_utf8_lossy(target)
+                );
+            }
             let edit = Edit {
                 name,
                 expected: old.map_or(Expected::Missing, Expected::Id),

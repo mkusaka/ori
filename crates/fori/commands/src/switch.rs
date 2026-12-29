@@ -554,6 +554,7 @@ pub(super) fn post_checkout<H: HashKind>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
     Switch,
+    Clone,
     Integrate,
     ReadTree,
     Discard,
@@ -698,6 +699,7 @@ fn install<H: HashKind>(
     // index before unpacking. Only a racy stat match warrants rehashing.
     let unrefreshed = matches!(operation, Operation::Keep | Operation::Merge | Operation::ReadTree);
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let work = if operation == Operation::Clone { work.for_clone() } else { work };
     let (snapshot, observed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked)),
         None => (crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?, None),

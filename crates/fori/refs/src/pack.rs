@@ -61,7 +61,7 @@ impl<H: HashKind> Files<H> {
             return Err(Error::invalid("initial reference store is not empty"));
         }
         phase(Phase::Preparing)?;
-        let tmp = self.stage_packed(records, peel)?;
+        let tmp = self.stage_packed(&path, records, peel)?;
         phase(Phase::Prepared)?;
         tmp.persist(&path)?;
         crate::published();
@@ -105,10 +105,10 @@ impl<H: HashKind> Files<H> {
         if auto && !self.pack_required(&selected)? {
             return Ok(());
         }
-        let path = self.common.join("packed-refs");
+        let path = self.packed_destination()?;
         let packed_lock = self.packed_timeout.take(&path)?;
-        let data = self.packed()?;
-        let packed = PackedRefs::<H>::parse(&data)?;
+        let data = Self::packed_at(&path)?;
+        let packed = PackedRefs::<H>::parse_in(&data, Some(&self.common))?;
         let mut records = BTreeMap::new();
         for record in packed.scan(b"") {
             records.insert(record.name, (record.id, record.peel));
@@ -128,7 +128,7 @@ impl<H: HashKind> Files<H> {
                 }
             }
         }
-        self.stage_packed(records, peel)?.persist(&path)?;
+        self.stage_packed(&path, records, peel)?.persist(&path)?;
         crate::published();
         drop(packed_lock);
         self.prune_packed(candidates)
@@ -136,13 +136,13 @@ impl<H: HashKind> Files<H> {
 
     fn stage_packed(
         &self,
+        path: &std::path::Path,
         records: BTreeMap<RefName<'_>, (Id<H>, Peel<H>)>,
         mut peel: impl FnMut(Id<H>) -> Result<Option<Id<H>>>,
     ) -> Result<TempFile> {
-        let path = self.common.join("packed-refs");
-        let mut tmp = TempFile::new(&self.common, FileMode::Normal)?;
-        crate::publish::adjust(tmp.file(), &path, self.shared)?;
-        let err = |e| Error::io("write packed references", &path, e);
+        let mut tmp = TempFile::create(path.with_added_extension("new"), FileMode::Normal)?;
+        crate::publish::adjust(tmp.file(), path, self.shared)?;
+        let err = |e| Error::io("write packed references", path, e);
         tmp.write_all(HEADER).map_err(err)?;
         for (name, (id, state)) in records {
             let peeled = match state {
@@ -160,7 +160,7 @@ impl<H: HashKind> Files<H> {
             }
         }
         if self.sync {
-            fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
+            fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", path, e))?;
         }
         Ok(tmp)
     }

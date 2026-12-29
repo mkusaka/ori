@@ -163,6 +163,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--resolve-git-dir" if !end => line(git_dir(&ctx.cwd, args.next())?.as_os_str().as_bytes()),
             b"--git-path" => {
                 let path = args.next().ok_or_else(|| Error::invalid("--git-path requires an argument"))?;
+                if let Some(rest) = path.as_bytes().strip_prefix(b"hooks")
+                    && (rest.is_empty() || rest.starts_with(b"/"))
+                    && let Some(hooks) = ctx.repo.config.path("core.hookspath")?
+                {
+                    // Git substitutes the configured prefix verbatim before path formatting.
+                    let mut raw = hooks.into_os_string();
+                    raw.push(std::ffi::OsStr::from_bytes(rest));
+                    let base = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
+                    let target = base.join(&raw);
+                    if absolute == Some(true) {
+                        let clean: std::path::PathBuf = target.components().collect();
+                        line(clean.as_os_str().as_bytes());
+                    } else if absolute.is_none() && Path::new(&raw).is_absolute() {
+                        line(raw.as_bytes());
+                    } else {
+                        line(&relative(&ctx.cwd, &target));
+                    }
+                    continue;
+                }
                 let target = match path.as_bytes() {
                     b"index" => layout.index_file.clone(),
                     b"objects" => layout.objects_dir.clone(),
@@ -176,7 +195,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     _ => return Err(Error::unsupported("linked worktree git path")),
                 };
-                if absolute == Some(true) {
+                // Linked worktrees resolve the gitfile before constructing
+                // paths. Only an explicit relative format rebases them.
+                if absolute.unwrap_or(layout.git_dir != layout.common_dir) {
                     line(target.as_os_str().as_bytes());
                 } else {
                     line(&relative(&ctx.cwd, &target));
@@ -276,9 +297,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 };
                 line(format!("--{key}={seconds}").as_bytes());
             }
-            // Discovery accepts only the files object backend, independently
-            // of the repository's object hash and reference storage.
-            b"--show-object-storage-format" => line(b"files"),
+            b"--show-object-storage-format" => {
+                let format = ctx.repo.config.entries().rev().find_map(|(source, key, value)| {
+                    (source.scope == fori_repo::Scope::Local && key == b"extensions.objectstorage")
+                        .then_some(value)
+                        .flatten()
+                });
+                line(format.filter(|v| *v != b"files://").unwrap_or(b"files"));
+            }
             b"--show-ref-format" | b"--show-ref-storage-format" => line(match layout.ref_storage {
                 fori_repo::RefStorage::Files => b"files",
                 fori_repo::RefStorage::Reftable => b"reftable",
@@ -552,6 +578,17 @@ fn resolve(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: 
 
 fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: Names) -> Result<Vec<u8>> {
     let rev = revision::resolve::<H>(ctx, spec)?;
+    if (spec.starts_with(b"main-worktree/") || spec.starts_with(b"worktrees/"))
+        && let Ok(reference) = fori_refs::RefName::new(spec)
+        && matches!(reference.split_scope().0, fori_refs::Scope::Main | fori_refs::Scope::Linked(_))
+        && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
+    {
+        let store = revision::refs::<H>(&ctx.repo.layout)?;
+        let branch = [b"refs/heads/".as_slice(), spec].concat();
+        if store.resolve(reference)?.id.is_some() && store.resolve(fori_refs::RefName::new(&branch)?)?.id.is_some() {
+            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
+        }
+    }
     if names == Names::Symbolic {
         return Ok(spec.to_vec());
     }

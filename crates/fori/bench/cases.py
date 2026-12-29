@@ -41,6 +41,11 @@ EXTRA = [
         ("Network", f"clone-{transport}", "clone -q", "history", 1)
         for transport in ("local", "ssh")
     ],
+    *[
+        ("Network", f"push-{transport}-{volume}", "push -q", "push", 1)
+        for transport in ("local", "ssh")
+        for volume in ("one", "200", "new", "uptodate")
+    ],
     ("Upkeep", "pack-objects", "pack-objects --stdout", "batch", 1),
 ]
 
@@ -69,8 +74,7 @@ def history(git, tiny):
     git("repack", "-d")
 
 
-def network(git, label, directory, argv):
-    source = Path.cwd()
+def transport(label, directory, source, service):
     url = str(source)
     if "-ssh" in label:
         url = "ssh://loopback" + url
@@ -79,12 +83,94 @@ def network(git, label, directory, argv):
         script.write_text(
             '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
             '[ "$1" = loopback ] || exit 2\n'
-            'exec "$FORI_SERVER" upload-pack "$FORI_SOURCE"\n'
+            f'exec "$FORI_SERVER" {service} "$FORI_SOURCE"\n'
         )
         script.chmod(0o700)
         os.environ.update(
             GIT_SSH=str(script), GIT_SSH_VARIANT="ssh", FORI_SOURCE=str(source)
         )
+    return url
+
+
+def push_fixture(git, label, directory, argv):
+    # Public fixtures can be shallow. Give the same tree a real root, then
+    # disconnect from the fixture before creating any sender-only objects.
+    seed = directory / "seed"
+    receiver = directory / "receiver"
+    tree = git("rev-parse", "HEAD^{tree}").strip()
+    git("init", "-q", "--bare", "-b", "main", seed)
+    alternate = seed / "objects/info/alternates"
+    alternate.write_text(str(Path.cwd() / ".git/objects") + "\n")
+    base = git("-C", seed, "commit-tree", tree, "-m", "base").strip()
+    git("-C", seed, "update-ref", "refs/heads/main", base)
+    git("-C", seed, "repack", "-ad")
+    alternate.unlink()
+    git("-C", seed, "config", "receive.autoGC", "false")
+    git("-C", seed, "config", "gc.auto", "0")
+    git("clone", "-qn", seed, directory / "client")
+    os.chdir(directory / "client")
+    git("remote", "remove", "origin")
+    volume = label.split("-")[-1]
+    # A new branch has a new tip; up-to-date sends neither commands nor a pack.
+    length = {"one": 1, "200": 200, "new": 1, "uptodate": 0}[volume]
+    if length:
+        stream = bytearray()
+        for i in range(length):
+            data = f"revision {i}\n".encode()
+            stream.extend(
+                b"commit refs/heads/main\ncommitter Test <test@example.org> 1704067200 +0000\ndata 4\nstep\n"
+            )
+            if not i:
+                stream.extend(b"from " + base + b"\n")
+            stream.extend(
+                b"M 100644 inline bench-history\ndata %d\n" % len(data) + data + b"\n"
+            )
+        sp.run(
+            [os.environ["FORI_SERVER"], "fast-import", "--quiet"],
+            input=stream,
+            check=True,
+        )
+        git("repack", "-ad")
+    url = transport(label, directory, receiver, "receive-pack")
+    target = "topic" if volume == "new" else "main"
+    argv.extend([url, f"HEAD:refs/heads/{target}"])
+
+    def reset():
+        # Removing just the branch leaves the sent objects behind. Start each
+        # arm with the exact same packs; never hardlink mutable refs or config.
+        if receiver.exists():
+            shutil.rmtree(receiver)
+        shutil.copytree(
+            seed,
+            receiver,
+            copy_function=lambda s, d: (
+                os.link(s, d) if "/objects/pack/" in s else shutil.copy2(s, d)
+            ),
+        )
+
+    reset()
+    return reset
+
+
+def verify_push(binary, name):
+    receiver = Path.cwd().parent / "receiver"
+    volume = name.split("/")[1].split("-")[-1]
+    target = "topic" if volume == "new" else "main"
+    expected = sp.check_output([binary, "rev-parse", "HEAD"])
+    actual = sp.check_output(
+        [binary, "-C", receiver, "rev-parse", "refs/heads/" + target]
+    )
+    if expected != actual:
+        raise ValueError(f"push did not update {target}: {actual!r} != {expected!r}")
+    sp.run(
+        [binary, "-C", receiver, "fsck", "--connectivity-only", "--no-dangling"],
+        check=True,
+    )
+
+
+def network(git, label, directory, argv):
+    source = Path.cwd()
+    url = transport(label, directory, source, "upload-pack")
     os.chdir(directory)
     if label.startswith("clone-"):
         git("init", "-q")
@@ -113,6 +199,9 @@ def setup(git, label, change, tracked, root, argv):
         directory = Path(tmp)
         linked = directory / "linked"
         try:
+            if label.startswith("push-"):
+                yield push_fixture(git, label, directory, argv), directory
+                return
             if label.startswith(("fetch-", "clone-")):
                 network(git, label, directory, argv)
             if change == "linked":

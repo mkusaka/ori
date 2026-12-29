@@ -90,6 +90,9 @@ pub(super) struct Pack<H: HashKind> {
     verified: bool,
 }
 impl<H: HashKind> Pack<H> {
+    pub(super) fn size(&self) -> u64 {
+        self.pack.len
+    }
     pub(super) fn seconds(&self) -> i64 {
         self.pack.seconds()
     }

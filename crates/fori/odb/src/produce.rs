@@ -1,3 +1,4 @@
+mod families;
 mod install;
 mod matches;
 mod open;
@@ -5,6 +6,7 @@ pub use open::OpenPack;
 pub(crate) mod output;
 mod reuse;
 mod runs;
+mod work;
 use crate::{ObjectStore, Reader, write::compress};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
 use matches::Seeds;
@@ -87,29 +89,21 @@ fn prepare<H: HashKind>(
     reader: &mut Reader<'_, H>,
     request: Request<'_, H>,
     options: &PackOptions,
-    z: &mut Deflate,
 ) -> Result<Prepared<H>> {
     let mut data = Vec::new();
     let mut reuse = None;
     if let Some(bytes) = request.data {
         data.extend_from_slice(bytes);
-    } else {
+    } else if !request.external {
         if reader.read(&request.id, &mut data)? != request.kind || data.len() as u64 != request.size {
             return Err(invalid());
         }
-        if !request.external && options.reuse_objects {
+        if options.reuse_objects {
             reuse = reader.store.reuse(&request.id)?;
         }
     }
-    let mut whole = Vec::new();
     let copied = reuse.as_ref().is_some_and(|r| r.base.is_none());
-    if !request.external {
-        if copied {
-            whole = reuse.take().ok_or_else(invalid)?.compressed;
-        } else {
-            deflate(z, &data, &mut whole)?;
-        }
-    }
+    let whole = if copied { reuse.take().ok_or_else(invalid)?.compressed } else { Vec::new() };
     Ok(Prepared { data, reuse, whole, copied })
 }
 #[derive(Clone, Copy)]
@@ -121,6 +115,7 @@ struct Base<H: HashKind> {
     kind: ObjectKind,
     id: Id<H>,
     location: Location,
+    size: usize,
     data: Vec<u8>,
     seeds: Seeds,
 }
@@ -152,13 +147,25 @@ impl<H: HashKind> Window<H> {
         options: &PackOptions,
         out: &mut Output<H, impl Write>,
     ) -> Result<()> {
+        self.append_with(req, ready, options, out, None)
+    }
+    fn append_with(
+        &mut self,
+        req: Request<'_, H>,
+        ready: Prepared<H>,
+        options: &PackOptions,
+        out: &mut Output<H, impl Write>,
+        mut reader: Option<&mut Reader<'_, H>>,
+    ) -> Result<()> {
         let Prepared { data, reuse, mut whole, mut copied } = ready;
         let mut location = Location { pos: None, depth: 0 };
         if !req.external {
             let mut base = None;
             let mut size = data.len();
             let overhead = |loc: Location| if loc.pos.is_some() && options.delta_base_offset { 3 } else { H::LEN };
-            let mut best = whole.len();
+            // Delay whole-object compression until the delta search has
+            // failed. OpenPack can also supply already compressed bytes.
+            let mut best = if whole.is_empty() { usize::MAX } else { whole.len() };
             if options.reuse_deltas
                 && let Some(old) = reuse
                 && let Some(id) = old.base
@@ -179,26 +186,43 @@ impl<H: HashKind> Window<H> {
                 // Git's try_delta budgets the uncompressed instructions, not
                 // just the compressed savings. This matters for thin packs:
                 // a marginal win may force the receiver to add a whole base.
-                let mut limit = (data.len() / 2).saturating_sub(H::LEN);
+                let mut budget = (data.len() / 2).saturating_sub(H::LEN);
+                let mut reference_depth = 1;
                 let mut candidate = None;
                 // Compare instruction lengths first, as in try_delta. Shrink
                 // the search budget after each improvement and deflate just
                 // the winning stream, not every match in the window.
                 for other in self.bases.iter_mut().rev() {
                     let loc = other.location;
-                    if other.kind != req.kind
-                        || loc.depth >= options.depth
-                        || other.data.len() > data.len().saturating_mul(4)
-                        || data.len() > other.data.len().saturating_mul(4)
+                    if other.kind != req.kind || loc.depth >= options.depth || data.len() < other.size / 32 {
+                        continue;
+                    }
+                    // Git's try_delta penalizes long chains. Widen the
+                    // product because the configured depth can be huge.
+                    let remaining = options.depth - loc.depth;
+                    let reference = options.depth - (reference_depth - 1);
+                    let limit =
+                        ((budget as u128 * remaining as u128) / reference as u128).min(usize::MAX as u128) as usize;
+                    if data.len().saturating_sub(other.size) >= limit {
+                        continue;
+                    }
+                    // Preferred bases have no output entry. Inflate only
+                    // on their first surviving comparison, never on arrival.
+                    if other.data.is_empty() {
+                        let reader = reader.as_deref_mut().ok_or_else(invalid)?;
+                        if reader.read(&other.id, &mut other.data)? != other.kind || other.data.len() != other.size {
+                            return Err(invalid());
+                        }
+                    }
+                    let before = other.seeds.bytes();
+                    let matched = other.seeds.delta(&other.data, &data, &mut self.delta, limit);
+                    self.bytes += other.seeds.bytes() - before;
+                    if !matched || candidate.is_some() && self.delta.len() == budget && loc.depth + 1 >= reference_depth
                     {
                         continue;
                     }
-                    if data.len().saturating_sub(other.data.len()) >= limit
-                        || !other.seeds.delta(&other.data, &data, &mut self.delta, limit)
-                    {
-                        continue;
-                    }
-                    limit = self.delta.len().saturating_sub(1);
+                    budget = self.delta.len();
+                    reference_depth = loc.depth + 1;
                     candidate = Some((other.id, loc));
                     std::mem::swap(&mut self.winner, &mut self.delta);
                 }
@@ -214,6 +238,9 @@ impl<H: HashKind> Window<H> {
                     }
                 }
             }
+            if whole.is_empty() {
+                deflate(&mut self.z, &data, &mut whole)?;
+            }
             let offset = out.pos;
             if out.rows.is_some() && hash_object(req.kind, &data)? != req.id {
                 return Err(Error::corrupt("object ID mismatch during repack"));
@@ -226,13 +253,14 @@ impl<H: HashKind> Window<H> {
         if options.reuse_deltas {
             self.written.insert(req.id, location);
         }
-        if (50..=32 << 20).contains(&data.len()) && options.window > 0 && location.depth < options.depth {
-            self.bytes += data.len();
-            self.bases.push_back(Base { kind: req.kind, id: req.id, location, data, seeds: Seeds::default() });
-            while self.bases.len() > options.window || self.bytes > 64 << 20 {
-                let old = self.bases.pop_front().ok_or_else(invalid)?;
-                self.bytes -= old.data.len();
-            }
+        if (50..=32 << 20).contains(&req.size) && options.window > 0 && location.depth < options.depth {
+            let size = req.size as usize;
+            self.bytes += size;
+            self.bases.push_back(Base { kind: req.kind, id: req.id, location, size, data, seeds: Seeds::default() });
+        }
+        while self.bases.len() > options.window || self.bytes > 64 << 20 {
+            let old = self.bases.pop_front().ok_or_else(invalid)?;
+            self.bytes -= old.size + old.seeds.bytes();
         }
         Ok(())
     }
@@ -250,13 +278,26 @@ impl<H: HashKind> ObjectStore<H> {
         options: &PackOptions,
         out: impl Write,
     ) -> Result<(Id<H>, PackStats)> {
-        let result = self.pack_ids(ids, bases, options, out, None)?;
+        self.write_named_pack_stats(ids, bases, &HashMap::new(), options, out)
+    }
+    /// Optional version-one path hashes group versions of a file without
+    /// retaining its path. Missing hints have rank zero.
+    pub fn write_named_pack_stats(
+        &self,
+        ids: &[Id<H>],
+        bases: &[Id<H>],
+        names: &HashMap<Id<H>, u32>,
+        options: &PackOptions,
+        out: impl Write,
+    ) -> Result<(Id<H>, PackStats)> {
+        let result = self.pack_ids(ids, bases, names, options, out, None)?;
         Ok((result.checksum, result.stats))
     }
     fn pack_ids(
         &self,
         ids: &[Id<H>],
         bases: &[Id<H>],
+        names: &HashMap<Id<H>, u32>,
         options: &PackOptions,
         out: impl Write,
         prior: Option<&[&crate::PackIndex<H>]>,
@@ -286,12 +327,21 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut reader = self.reader();
         let mut plan = Vec::new();
+        let mut tips = Vec::new();
         for &id in ids {
             if wanted.remove(&id) {
                 let (kind, size) = reader.header(&id)?;
-                plan.push(Request { id, kind, size, external: false, data: None });
+                let req = Request { id, kind, size, external: false, data: None };
+                if !sources.is_empty() && matches!(kind, ObjectKind::Commit | ObjectKind::Tag) {
+                    tips.push(req);
+                } else {
+                    plan.push(req);
+                }
             }
         }
+        // Don't keep the full selection table live alongside destination
+        // rows, offsets, and compression windows.
+        drop(wanted);
         if indexed && count != ids.len() {
             return Err(Error::invalid("duplicate object in repack"));
         }
@@ -299,13 +349,26 @@ impl<H: HashKind> ObjectStore<H> {
         if indexed {
             out.rows = Some(Vec::with_capacity(count));
         }
+        // Runs already took the reusable v2 entries and their families.
+        // Don't fetch rejected deltas a second time. An indexed fallback
+        // must always encode its checked body, not copy from a new source.
+        let mut resolved = options.clone();
+        if indexed || !options.preserve_order && options.reuse_objects && options.reuse_deltas {
+            resolved.reuse_objects = false;
+            resolved.reuse_deltas = false;
+        }
+        let mut fallback = families::Fallbacks::default();
+        if !tips.is_empty() {
+            // Keep fresh history at the front. A whole run can move as a
+            // unit without changing its internal OFS distances.
+            self.produce(tips, names, &fallback.families, &resolved, &mut out)?;
+        }
         if !sources.is_empty() {
-            let mut buf = runs::buffer();
-            let mut fallback = Vec::new();
+            let mut buf = runs::buffer(&sources);
             for source in sources {
                 source.copy(options, &mut out, &mut fallback, &mut buf)?;
             }
-            for id in fallback {
+            for id in fallback.roots {
                 let (kind, size) = reader.header(&id)?;
                 plan.push(Request { id, kind, size, external: false, data: None });
             }
@@ -320,9 +383,9 @@ impl<H: HashKind> ObjectStore<H> {
             let need = |kind| plan.iter().any(|r| r.kind == kind && r.size >= 50);
             let (trees, blobs) = (need(ObjectKind::Tree), need(ObjectKind::Blob));
             if trees || blobs {
-                wanted.extend(ids.iter().copied());
+                let mut seen: HashSet<_> = ids.iter().copied().collect();
                 for &id in bases {
-                    if !wanted.insert(id) {
+                    if !seen.insert(id) {
                         continue;
                     }
                     let (kind, size) = reader.header(&id)?;
@@ -334,15 +397,8 @@ impl<H: HashKind> ObjectStore<H> {
                 }
             }
         }
-        // Only runs come from verified, pinned repack sources. A fallback
-        // was resolved by ID, possibly using another pack after a refresh.
-        // Re-encode that checked body rather than copying from that pack.
-        let mut resolved = options.clone();
-        if indexed {
-            resolved.reuse_objects = false;
-            resolved.reuse_deltas = false;
-        }
-        self.produce(plan, &resolved, out)
+        self.produce(plan, names, &fallback.families, &resolved, &mut out)?;
+        out.finish()
     }
     /// Pack unstored data without publishing any loose objects.
     pub fn pack_new(&self, objects: &[(ObjectKind, &[u8])], options: &PackOptions, out: impl Write) -> Result<Id<H>> {
@@ -357,17 +413,20 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
-        let out = Output::start(out, plan.len())?;
-        self.produce(plan, options, out).map(|result| result.checksum)
+        let mut out = Output::start(out, plan.len())?;
+        self.produce(plan, &HashMap::new(), &HashMap::new(), options, &mut out)?;
+        Ok(out.finish()?.checksum)
     }
     fn produce(
         &self,
         mut plan: Vec<Request<'_, H>>,
+        names: &HashMap<Id<H>, u32>,
+        families: &HashMap<Id<H>, families::Family<H>>,
         options: &PackOptions,
-        mut out: Output<H, impl Write>,
-    ) -> Result<Finished<H>> {
+        out: &mut Output<H, impl Write>,
+    ) -> Result<()> {
         if options.window != 0 && options.depth != 0 {
-            out.stats.candidates = plan.iter().filter(|r| !r.external && r.size >= 50).count();
+            out.stats.candidates += plan.iter().filter(|r| !r.external && r.size >= 50).count();
         }
         if options.preserve_order {
             // External bases feed the window but have no output position.
@@ -375,57 +434,25 @@ impl<H: HashKind> ObjectStore<H> {
                 plan.rotate_left(first);
             }
         } else {
-            // Let a preferred base precede slightly larger descendants in the same window.
-            plan.sort_by_key(|r| {
-                let rank = if r.external { r.size.saturating_add(r.size / 4) } else { r.size };
-                (r.kind, std::cmp::Reverse(rank), !r.external)
-            });
-        }
-        let mut window = Window::new(options);
-        let workers = fori_core::threads(plan.len() / 128).min(if options.threads == 0 { 4 } else { options.threads });
-        let mut reader = self.reader();
-        let mut z = Deflate::new(options.compression, true, 15);
-        let mut rest = plan.as_slice();
-        while !rest.is_empty() {
-            let mut bytes = 0u64;
-            let count = rest
-                .iter()
-                .take(256)
-                .take_while(|r| {
-                    bytes = bytes.saturating_add(r.size);
-                    bytes <= 8 << 20
-                })
-                .count()
-                .max(1);
-            let (page, next) = rest.split_at(count);
-            rest = next;
-            if workers <= 1 || count < 32 {
-                for &req in page {
-                    window.append(req, prepare(&mut reader, req, options, &mut z)?, options, &mut out)?;
-                }
+            // The stable tie-break is enumeration order (newest first).
+            // Process independent type layers in write order, so commits
+            // precede trees and blobs even when the walk interleaves them.
+            use std::cmp::Reverse;
+            let layer = |kind| match kind {
+                ObjectKind::Commit => 0,
+                ObjectKind::Tag => 1,
+                ObjectKind::Tree => 2,
+                ObjectKind::Blob => 3,
+            };
+            if names.is_empty() {
+                plan.sort_by_key(|r| (layer(r.kind), !r.external, Reverse(r.size)));
             } else {
-                let parts = std::thread::scope(|scope| {
-                    let mut jobs = Vec::new();
-                    for chunk in page.chunks(count.div_ceil(workers)) {
-                        let job = std::thread::Builder::new()
-                            .spawn_scoped(scope, move || {
-                                let mut reader = self.reader();
-                                let mut z = Deflate::new(options.compression, true, 15);
-                                chunk
-                                    .iter()
-                                    .map(|&r| prepare(&mut reader, r, options, &mut z))
-                                    .collect::<Result<Vec<_>>>()
-                            })
-                            .map_err(|e| Error::io("start compressor", "pack", e))?;
-                        jobs.push(job);
-                    }
-                    jobs.into_iter().map(|job| job.join().map_err(|_| invalid())?).collect::<Result<Vec<_>>>()
-                })?;
-                for (&req, ready) in page.iter().zip(parts.into_iter().flatten()) {
-                    window.append(req, ready, options, &mut out)?;
-                }
+                plan.sort_by_cached_key(|r| {
+                    let hash = names.get(&r.id).copied().unwrap_or_default();
+                    (layer(r.kind), Reverse(hash), !r.external, Reverse(r.size))
+                });
             }
         }
-        out.finish()
+        work::write(self, &plan, names, families, options, out)
     }
 }

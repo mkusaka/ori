@@ -12,8 +12,9 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // These are not all visible in a refs/ iteration, even with reftable.
+// ORIG_HEAD records a previous tip, not a live operation. A rebase has
+// its own orig-head below; ordinary resets rely on reflog retention.
 const SPECIAL: &[&str] = &[
-    "ORIG_HEAD",
     "FETCH_HEAD",
     "MERGE_HEAD",
     "AUTO_MERGE",
@@ -94,10 +95,11 @@ pub(super) fn mark_for_pack<H: HashKind>(
     ctx: &Context<'_>,
     expire_logs: bool,
     seen: &mut HashSet<Id<H>>,
+    verified: Option<&fori_odb::PackIndex<H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
-    let ids = mark(store, plan_roots(ctx, expire_logs, &mut operations)?, seen)?;
-    for id in mark(store, operations, seen)? {
+    let ids = expand(store, plan_roots(ctx, expire_logs, &mut operations)?, seen, verified)?;
+    for id in expand(store, operations, seen, verified)? {
         seen.remove(&id);
     }
     Ok(ids)
@@ -111,7 +113,7 @@ fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool, operations: &mu
     fsck::reference_roots(ctx, &dirs, !expire_logs, |id, _| roots.push(id))?;
     for dir in dirs {
         operation_ids(&dir, operations)?;
-        // Root refs may have no loose file (notably ORIG_HEAD in reftable).
+        // Root refs may have no loose file (e.g. AUTO_MERGE in reftable).
         let refs = fsck::worktree_refs::<H>(layout, &dir);
         // GC expires logs before repacking. Project the same cuts for planning
         // without changing a log yet. Actual prune always rereads every root.
@@ -152,8 +154,17 @@ fn plan_roots<H: HashKind>(ctx: &Context<'_>, expire_logs: bool, operations: &mu
 /// can share work with marking refs. Missing or unreadable links stop the plan.
 pub(super) fn mark<H: HashKind>(
     store: &ObjectStore<H>,
+    pending: Vec<Id<H>>,
+    seen: &mut HashSet<Id<H>>,
+) -> Result<Vec<Id<H>>> {
+    expand(store, pending, seen, None)
+}
+
+fn expand<H: HashKind>(
+    store: &ObjectStore<H>,
     mut pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
+    verified: Option<&fori_odb::PackIndex<H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     let mut bytes = Vec::new();
@@ -163,6 +174,13 @@ pub(super) fn mark<H: HashKind>(
             continue;
         }
         order.push(id);
+        // Only a resolved, hashed object proves there are no links to
+        // follow. A referring tree's mode alone would not be sufficient.
+        if let Some(index) = verified
+            && index.verified_blob(&id)?
+        {
+            continue;
+        }
         let (kind, _) = reader.header(&id)?;
         if kind != ObjectKind::Blob {
             let actual = reader.read(&id, &mut bytes)?;

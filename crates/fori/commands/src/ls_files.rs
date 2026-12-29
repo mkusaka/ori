@@ -1,4 +1,5 @@
 pub(super) mod format;
+mod nested;
 mod worktree;
 use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
@@ -11,6 +12,7 @@ pub(crate) use worktree::gitlink;
 #[derive(Default)]
 struct Options {
     cached: bool,
+    recurse: bool,
     deleted: bool,
     modified: bool,
     others: bool,
@@ -41,6 +43,8 @@ impl Options {
                     break;
                 }
                 b"--cached" => opts.cached = true,
+                b"--recurse-submodules" => opts.recurse = true,
+                b"--no-recurse-submodules" => opts.recurse = false,
                 b"--deleted" => opts.deleted = true,
                 b"--modified" => opts.modified = true,
                 b"--others" => opts.others = true,
@@ -105,6 +109,17 @@ impl Options {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let opts = Options::parse(args)?;
+    if opts.recurse {
+        if opts.deleted || opts.others || opts.unmerged || opts.modified {
+            return Err(Error::invalid("ls-files --recurse-submodules unsupported mode"));
+        }
+        if opts.error_unmatch {
+            return Err(Error::invalid("ls-files --recurse-submodules does not support --error-unmatch"));
+        }
+        if opts.format.is_some() || opts.abbrev.is_some() || opts.exclude || !opts.exclude_files.is_empty() {
+            return Err(Error::unsupported("recursive ls-files format or exclusions"));
+        }
+    }
     if opts.format.is_some() && (opts.stage || opts.others || opts.tags) {
         return Ok(ExitStatus::Usage);
     }
@@ -309,6 +324,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     }
     let paths = Pathspec::parse(prefix, path_args)?;
     let attributes = if paths.needs_attributes() {
+        if opts.recurse {
+            return Err(Error::unsupported("recursive ls-files attribute pathspec"));
+        }
         if ctx.repo.layout.worktree.is_none() {
             return Err(Error::unsupported("bare ls-files attribute pathspec"));
         }
@@ -334,6 +352,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         relative: Vec::new(),
         bytes: Vec::new(),
     };
+    if opts.recurse {
+        output.recurse(ctx, &base, &mut Vec::new(), 0)?;
+        output.flush(ctx.out)?;
+        return output.finish();
+    }
     let dirty = worktree::observe(ctx, &base, &mut output)?;
     output.flush(ctx.out)?;
     let mut widths = Vec::new();

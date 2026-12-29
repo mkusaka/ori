@@ -19,6 +19,13 @@ struct Entry<H: HashKind> {
     name: Vec<u8>,
     data: Vec<u8>,
 }
+pub(crate) fn diagnostics_zip(files: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u8>> {
+    let entries: Vec<_> =
+        files.into_iter().map(|(name, data)| Entry { id: Id::<Sha1>::null(), mode: 0o100644, name, data }).collect();
+    let stamp = u64::try_from(jiff::Timestamp::now().as_second()).map_err(|_| Error::invalid("archive time"))?;
+    zip::encode(&entries, None, stamp, 6)
+}
+
 #[derive(Default, PartialEq, Clone, Copy)]
 enum Kind {
     #[default]

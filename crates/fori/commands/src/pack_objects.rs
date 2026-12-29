@@ -2,7 +2,7 @@ use crate::{Context, ExitStatus, ranges, revision};
 use fori_core::{Error, FileMode, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, TempFile};
 use fori_history::{History, Tag};
 use fori_odb::{ObjectStore, PackOptions, ReceiveOptions};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, BufRead, Seek};
 use std::os::unix::ffi::OsStrExt;
@@ -77,6 +77,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Selection<H: HashKind> {
     ids: Vec<Id<H>>,
     bases: Vec<Id<H>>,
+    names: HashMap<Id<H>, u32>,
+}
+
+// Git pack-objects.h, pack_name_hash v1. Carry the prefix through the
+// tree stack so hashing a leaf never needs the complete path.
+fn name_hash(prefix: u32, path: &[u8]) -> u32 {
+    path.iter()
+        .filter(|b| !b.is_ascii_whitespace())
+        .fold(prefix, |hash, &b| (hash >> 2).wrapping_add(u32::from(b) << 24))
 }
 
 fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus> {
@@ -90,8 +99,13 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
     let stats = if let Some(mut name) = plan.prefix {
         let storage = ctx.storage()?;
         let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
-        let (checksum, stats) =
-            store.write_pack_stats(&selection.ids, &[], &plan.opts, io::BufWriter::new(&mut file))?;
+        let (checksum, stats) = store.write_named_pack_stats(
+            &selection.ids,
+            &[],
+            &selection.names,
+            &plan.opts,
+            io::BufWriter::new(&mut file),
+        )?;
         file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
         name.push(format!("-{checksum}.pack"));
         let options = ReceiveOptions {
@@ -105,7 +119,7 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         ctx.line(checksum.hex().as_bytes())?;
         stats
     } else {
-        store.write_pack_stats(&selection.ids, &selection.bases, &plan.opts, &mut ctx.out)?.1
+        store.write_named_pack_stats(&selection.ids, &selection.bases, &selection.names, &plan.opts, &mut ctx.out)?.1
     };
     if plan.progress {
         if stats.candidates > 1 {
@@ -176,10 +190,14 @@ fn select<H: HashKind>(
             let token = line.split(|b| b.is_ascii_whitespace()).next().unwrap_or_default();
             let garbage =
                 |_| Error::invalid(format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(raw)));
-            if let Some(base) = token.strip_prefix(b"-") {
-                selection.bases.push(Id::parse(base).map_err(garbage)?);
+            let id = Id::parse(token.strip_prefix(b"-").unwrap_or(token)).map_err(garbage)?;
+            if let Some(name) = line.get(token.len()..).filter(|path| !path.is_empty()) {
+                selection.names.entry(id).or_insert_with(|| name_hash(0, name));
+            }
+            if token.starts_with(b"-") {
+                selection.bases.push(id);
             } else {
-                selection.ids.push(Id::parse(token).map_err(garbage)?);
+                selection.ids.push(id);
             }
         }
     }
@@ -187,8 +205,9 @@ fn select<H: HashKind>(
         selection.ids.extend(range.tips);
         selection.bases.extend(range.negative);
         let mut seen = HashSet::new();
-        selection.bases = closure(store, &mut history, &selection.bases, &mut seen)?;
-        selection.ids = closure(store, &mut history, &selection.ids, &mut seen)?;
+        selection.bases =
+            walk(store, &mut history, &selection.bases, &mut seen, plan.opts.thin.then_some(&mut selection.names))?;
+        selection.ids = walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names))?;
     }
     if plan.include_tag && !selection.ids.is_empty() {
         include_tags(ctx, store, &mut selection.ids)?;
@@ -253,6 +272,16 @@ pub(crate) fn closure<H: HashKind>(
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
+    walk(store, history, roots, seen, None)
+}
+
+fn walk<H: HashKind>(
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    roots: &[Id<H>],
+    seen: &mut HashSet<Id<H>>,
+    mut names: Option<&mut HashMap<Id<H>, u32>>,
+) -> Result<Vec<Id<H>>> {
     let mut result = Vec::new();
     let mut trees = Vec::new();
     let mut commits = Vec::new();
@@ -267,7 +296,7 @@ pub(crate) fn closure<H: HashKind>(
                     break;
                 }
                 ObjectKind::Tree => {
-                    trees.push(id);
+                    trees.push((id, 0));
                     break;
                 }
                 ObjectKind::Blob => {
@@ -291,23 +320,40 @@ pub(crate) fn closure<H: HashKind>(
         }
         result.push(id);
         let commit = history.get(pos)?;
-        trees.push(commit.tree);
+        trees.push((commit.tree, 0));
         commits.extend(commit.parents.iter().copied());
     }
-    while let Some(tree) = trees.pop() {
+    if names.is_some() {
+        trees.reverse();
+    }
+    while let Some((tree, prefix)) = trees.pop() {
         if !seen.insert(tree) {
             continue;
         }
         result.push(tree);
+        if prefix != 0
+            && let Some(hints) = &mut names
+        {
+            hints.insert(tree, prefix);
+        }
         if reader.read(&tree, &mut bytes)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
         for entry in fori_diff::TreeIter::<H>::new(&bytes) {
-            let item = entry?.item;
+            let entry = entry?;
+            let item = entry.item;
             match item.mode {
-                0o040000 => trees.push(item.id),
+                0o040000 => {
+                    let path = if names.is_some() { name_hash(name_hash(prefix, entry.name), b"/") } else { 0 };
+                    trees.push((item.id, path));
+                }
                 0o160000 => (),
-                _ if seen.insert(item.id) => result.push(item.id),
+                _ if seen.insert(item.id) => {
+                    result.push(item.id);
+                    if let Some(hints) = &mut names {
+                        hints.insert(item.id, name_hash(prefix, entry.name));
+                    }
+                }
                 _ => (),
             }
         }

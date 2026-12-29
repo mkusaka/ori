@@ -1,13 +1,14 @@
 //! Command discovery and short usage never require a repository.
+mod catalog;
 use crate::{COMMANDS, Context, ExitStatus, Standalone, output_error};
-use fori_core::{Error, Result, child};
+use catalog::{BUILTINS, DEVELOPER, GUIDES, INTERFACES, SECTIONS};
+use fori_core::{Error, Result};
 use fori_repo::Config;
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
     os::unix::ffi::OsStrExt,
     path::Path,
-    process::Command,
 };
 
 // Headings and group order from Git help.c and command-list.txt.
@@ -18,9 +19,6 @@ const GROUPS: &[(&str, &str)] = &[
     ("grow, mark and tweak your common history", "branch commit merge rebase reset switch tag"),
     ("collaborate (see also: git help workflows)", "fetch pull push"),
 ];
-const GUIDES: &str = "attributes cli core-tutorial credentials cvs-migration diffcore everyday faq glossary hooks ignore modules namespaces remote-helpers revisions submodules tutorial tutorial-2 workflows";
-const INTERFACES: &str =
-    "attributes cli credentials hooks ignore mailmap modules namespaces repository-layout revisions submodules";
 const TRAILER: &str = "'git help -a' and 'git help -g' list available subcommands and some\nconcept guides. See 'git help <command>' or 'git help <concept>'\nto read about a specific subcommand or concept.\nSee 'git help git' for an overview of the system.\n";
 // Builtins which do not use parse-options, from Git git.c commands[].
 const NO_PARSE: &str = "check-ref-format credential diff diff-files diff-index diff-tree fetch-pack get-tar-commit-id index-pack mailsplit merge-index merge-ours merge-recursive merge-recursive-ours merge-recursive-theirs merge-subtree pack-redundant remote-ext remote-fd rev-list rev-parse unpack-file unpack-objects upload-archive upload-archive--writer";
@@ -33,13 +31,14 @@ pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
     if !matches!(kind, b"builtins" | b"parseopt") {
         return Err(Error::unsupported("command list category"));
     }
-    let mut names: Vec<_> = COMMANDS.iter().map(|(name, _)| *name).collect();
-    names.sort_unstable();
-    for name in names {
-        if kind == b"parseopt" && NO_PARSE.split_ascii_whitespace().any(|k| k.as_bytes() == name) {
-            continue;
+    for name in BUILTINS.split_ascii_whitespace() {
+        if kind == b"parseopt" {
+            if !NO_PARSE.split_ascii_whitespace().any(|k| k == name) {
+                write!(out, "{name} ").map_err(output_error)?;
+            }
+        } else {
+            writeln!(out, "{name}").map_err(output_error)?;
         }
-        out.write_all(name).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -73,6 +72,8 @@ pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
         b"mergetool" => "[--tool=<tool>] [--no-prompt] [--] [<file>...]",
         b"pack-redundant" => "[--verbose] [--alt-odb] (--all | <pack-filename>...)",
         b"remote-ext" | b"remote-fd" => "<remote> <url>",
+        b"receive-pack" | b"upload-pack" | b"upload-archive" | b"upload-archive--writer" => "[<options>] <directory>",
+        b"replay" => "[<options>] <revision-range>",
         b"show-branch" => "[<options>] [<rev>...]",
         b"web--browse" => "[--browser=<browser>] <url-or-file>...",
         _ => return None,
@@ -89,6 +90,7 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
         b"rm" => "[-f] [-n] [-r] [--cached] [--] <pathspec>...",
         b"mv" => "[-f] [-n] [-v] <source> <destination>",
         b"clean" => "[-d] [-f] [-n] [-q] [-x | -X] [--] [<pathspec>...]",
+        b"maintenance" => "<subcommand> [<options>]\n",
         b"rev-parse" => "[<options>] <args>...",
         b"update-index" => "[--add] [--remove] [--refresh] [--] [<file>...]",
         b"var" => "[-z] (-l | <variable>...)",
@@ -204,9 +206,16 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         }
         match kind {
             b"-a" | b"--all" => {
-                writeln!(out, "See 'git help <command>' to read about a specific subcommand\n\nAvailable commands\n")
-                    .map_err(output_error)?;
-                list(out, b"builtins")?;
+                if verbose {
+                    writeln!(out, "See 'git help <command>' to read about a specific subcommand")
+                        .map_err(output_error)?;
+                    for &(heading, topics) in SECTIONS {
+                        writeln!(out, "\n{heading}").map_err(output_error)?;
+                        entries(out, topics)?;
+                    }
+                } else {
+                    list(out, b"builtins")?;
+                }
                 if aliases && verbose {
                     let mut names = std::collections::BTreeMap::new();
                     for (_, key, value) in config.entries() {
@@ -227,11 +236,12 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 }
             }
             b"-g" | b"--guides" => {
-                writeln!(out, "The Git concept guides are:\n").map_err(output_error)?;
+                writeln!(out, "The Git concept guides are:").map_err(output_error)?;
                 entries(out, GUIDES)?;
-                writeln!(out, "\n{TRAILER}").map_err(output_error)?;
+                write!(out, "\n{TRAILER}").map_err(output_error)?;
             }
             b"--user-interfaces" => entries(out, INTERFACES)?,
+            b"--developer-interfaces" => entries(out, DEVELOPER)?,
             _ => return Err(Error::unsupported("help reference catalog")),
         }
         return Ok(ExitStatus::Success);
@@ -243,6 +253,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             || !GUIDES
                 .split_ascii_whitespace()
                 .chain(INTERFACES.split_ascii_whitespace())
+                .chain(DEVELOPER.split_ascii_whitespace())
                 .any(|s| s.as_bytes() == topic))
     {
         return Ok(ExitStatus::Failure);
@@ -260,23 +271,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 .get("help.browser")
                 .or_else(|| config.get("web.browser"))
                 .ok_or_else(|| Error::unsupported("default help browser"))?;
-            let key = [b"browser.".as_slice(), browser, b".cmd"].concat();
-            let program = config
-                .entries()
-                .rev()
-                .find_map(|(_, k, v)| (k == key).then_some(v).flatten())
-                .ok_or_else(|| Error::unsupported("unconfigured browser"))?;
-            let mut script = OsStr::from_bytes(program).to_owned();
-            script.push(" \"$@\"");
-            let status = Command::new("/bin/sh")
-                .current_dir(cwd)
-                .arg("-c")
-                .arg(script)
-                .arg(OsStr::from_bytes(program))
-                .arg(path)
-                .status()
-                .map_err(|e| Error::io("run browser", path, e))?;
-            Ok(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))
+            crate::web_browse::launch(config, cwd, browser, &[path.to_owned()])
         }
         _ => Err(Error::unsupported("manual viewer")),
     }

@@ -359,7 +359,48 @@ fn alternate_reference_stores_never_fall_back_to_local_refs() {
     }
 }
 
+#[test]
+fn files_payload_is_relative_to_common_directory() {
+    assert_eq!(Repository::object_payload(b"files://objs").ok().flatten(), Some(Path::new("objs")));
+    assert_eq!(Repository::object_payload(b"files").ok(), Some(None));
+    for v in [b"files:///tmp".as_slice(), b"files://../objects", b"files://hooks", b"other://objs"] {
+        assert!(Repository::object_payload(v).is_err());
+    }
+}
+
 impl Repository {
+    /// The default `objects` directory remains a discovery marker even for
+    /// repositories using a separate, relative files object database.
+    pub fn object_payload(format: &[u8]) -> Result<Option<&Path>> {
+        if matches!(format, b"files" | b"files://") {
+            return Ok(None);
+        }
+        let name = format.strip_prefix(b"files://").ok_or_else(|| Error::unsupported("object storage"))?;
+        // Only an independent directory below the common directory. Never
+        // let a payload name redirect object writes to administrative files.
+        let first = name.split(|&c| c == b'/').next().unwrap_or_default();
+        if name.split(|&c| c == b'/').any(|part| {
+            part.is_empty()
+                || part.starts_with(b".")
+                || !part.iter().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(c))
+        }) || matches!(
+            first.to_ascii_lowercase().as_slice(),
+            b"refs"
+                | b"hooks"
+                | b"config"
+                | b"head"
+                | b"logs"
+                | b"reftable"
+                | b"worktrees"
+                | b"modules"
+                | b"index"
+                | b"info"
+        ) {
+            return Err(Error::unsupported("object storage path"));
+        }
+        Ok(Some(path(name)))
+    }
+
     /// Probe only the supplied directory or gitfile, without reading config
     /// or searching parents. A literal directory retains its input spelling.
     pub fn resolve_git_dir(cwd: &Path, name: &Path) -> Result<Option<PathBuf>> {
@@ -427,6 +468,7 @@ impl Repository {
         }
         let mut format = Format::Sha1;
         let mut ref_storage = RefStorage::Files;
+        let mut payload = None;
         for (_, key, v) in local.entries() {
             if let Some(ext) = key.strip_prefix(b"extensions.") {
                 match ext {
@@ -449,9 +491,7 @@ impl Repository {
                     }
                     b"submodulepathconfig" if version == 1 && !crate::config::boolean(v)? => (),
                     b"objectstorage" if version == 1 => {
-                        if v != Some(b"files") {
-                            return Err(Error::unsupported("object storage"));
-                        }
+                        payload = Self::object_payload(v.unwrap_or_default())?.map(Path::to_owned);
                     }
                     b"noop-v1"
                     | b"objectformat"
@@ -507,6 +547,7 @@ impl Repository {
         }
         c.append(local);
         c.append(command);
+        includes.set_worktree(worktree.as_deref());
         includes.set_head(f.head, (ref_storage == RefStorage::Reftable).then_some(format), dot_git_here);
         includes.expand(&mut c, Some(&f.git), false)?;
         includes.expand(&mut c, Some(&f.git), true)?;
@@ -524,7 +565,20 @@ impl Repository {
         }
         let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
         let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
-        let objects_dir = env_path(base, "GIT_OBJECT_DIRECTORY").unwrap_or_else(|| f.common.join("objects"));
+        let objects_dir = if let Some(dir) = env_path(base, "GIT_OBJECT_DIRECTORY") {
+            dir
+        } else if let Some(payload) = payload {
+            let mut dir = f.common.clone();
+            for part in &payload {
+                dir.push(part);
+                if dir.is_symlink() {
+                    return Err(Error::unsupported("symbolic link in object storage path"));
+                }
+            }
+            dir
+        } else {
+            f.common.join("objects")
+        };
         let alternates = if nested { Vec::new() } else { alternates(base)? };
         let child_worktree = options.worktree.is_some() || (!nested && env::var_os("GIT_WORK_TREE").is_some());
         let child_git_dir = if nested && f.link.is_none() {

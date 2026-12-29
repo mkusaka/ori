@@ -156,12 +156,25 @@ credential-cache capability
 credential-cache--daemon
 credential-store --file=../empty-store get
 url-parse --component=path https://example.invalid/project
+backfill --all
+difftool --no-prompt --extcmd=true initial main -- a
+difftool--helper
+merge-recursive initial -- HEAD other
+merge-recursive-ours --ours initial -- HEAD other
+merge-recursive-theirs --theirs initial -- HEAD other
+merge-subtree initial -- HEAD initial
+remote-ext origin true
+sh-i18n--envsubst --variables 'Hello $USER ${name}'
+web--browse
+bugreport --no-diagnose -o ../base -s test
+diagnose --mode=stats -o ../base -s test
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
 MAIL = ('From: Test <test@example.org>\nDate: Tue, 14 Nov 2023 22:13:20 +0000\n'
         'Subject: [PATCH] test\n\nbody\n---\n'+PATCH)
-INPUT = {'credential-store': 'protocol=https\nhost=example.invalid\n\n',
+INPUT = {'remote-ext': 'capabilities\n',
+         'credential-store': 'protocol=https\nhost=example.invalid\n\n',
          'mailinfo': MAIL, 'mailsplit': 'From test Tue Nov 14 22:13:20 2023\n'+MAIL,
          'apply': PATCH, 'patch-id': PATCH, 'pack-objects': 'HEAD\n', 'hash-object': 'payload\0',
          'stripspace': '  text  \n# ignored\n', 'interpret-trailers': 'body\n\nTest: ok\n'}

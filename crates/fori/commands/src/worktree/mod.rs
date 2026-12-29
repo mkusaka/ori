@@ -53,10 +53,35 @@ fn resolve_root(path: &Path) -> Result<PathBuf> {
     Err(Error::invalid("invalid worktree path"))
 }
 
+fn per_tree_config(dir: &Path) -> Result<Option<(fori_repo::Config, Vec<u8>)>> {
+    let file = dir.join("config.worktree");
+    match file.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(Error::io("inspect worktree config", &file, err)),
+        Ok(meta) if !meta.is_file() => return Err(Error::unsupported("non-regular worktree config")),
+        Ok(_) => (),
+    }
+    let bytes = fs::read(&file).map_err(|err| Error::io("read worktree config", &file, err))?;
+    let mut config = fori_repo::Config::default();
+    config.parse(fori_repo::Source { scope: fori_repo::Scope::Worktree, file: Some(file) }, &bytes)?;
+    if config.entries().any(|(_, key, _)| key == b"include.path" || key.starts_with(b"includeif.")) {
+        return Err(Error::unsupported("worktree config includes"));
+    }
+    Ok(Some((config, bytes)))
+}
+
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
-    let bare = ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?;
+    let bare = if layout.git_dir != dir && ctx.repo.config.boolean("extensions.worktreeconfig", false)? {
+        // Only the main worktree's private config describes its bare HEAD.
+        match per_tree_config(&dir)? {
+            Some((config, _)) => config.boolean("core.bare", false)?,
+            None => false,
+        }
+    } else {
+        ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?
+    };
     let mut root = dir.clone();
     if root.file_name() == Some(OsStr::new(".git")) {
         root.pop();

@@ -26,6 +26,9 @@ pub(super) struct Options {
 impl Options {
     pub(super) fn parse(ctx: &Context<'_>, args: &[OsString], input: &mut Input<impl BufRead>) -> Result<Self> {
         let storage = ctx.storage()?;
+        if ctx.repo.config.integer("fastimport.unpacklimit", 0)? != 0 {
+            return Err(Error::unsupported("fast-import loose object conversion"));
+        }
         let mut opts = Self {
             fd: 1,
             pack: PackOptions { compression: storage.pack_compression, depth: 50, window: 10, ..Default::default() },
@@ -71,6 +74,23 @@ impl Options {
         let mut parts = arg.splitn(2, |&b| b == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
+        if !trusted
+            && matches!(
+                key,
+                b"rewrite-submodules-from"
+                    | b"rewrite-submodules-to"
+                    | b"export-pack-edges"
+                    | b"import-marks"
+                    | b"import-marks-if-exists"
+                    | b"export-marks"
+            )
+        {
+            let kind = if key == b"export-pack-edges" { "option" } else { "feature" };
+            return Err(Error::invalid(format!(
+                "{kind} '{}' forbidden in input without --allow-unsafe-features",
+                String::from_utf8_lossy(key)
+            )));
+        }
         match (key, value) {
             (b"force", None) => self.force = true,
             (b"done", None) => self.done = true,
@@ -94,9 +114,6 @@ impl Options {
             }
             (b"big-file-threshold", Some(value)) => self.threshold = decimal(value)?,
             (b"import-marks" | b"import-marks-if-exists" | b"export-marks", Some(value)) => {
-                if !trusted {
-                    return Err(Error::invalid("unsafe feature in fast-import stream"));
-                }
                 let base =
                     if self.relative { ctx.repo.layout.git_dir.join("info/fast-import") } else { ctx.cwd.clone() };
                 let path = base.join(OsStr::from_bytes(value));

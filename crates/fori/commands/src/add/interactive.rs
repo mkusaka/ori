@@ -61,6 +61,27 @@ fn prompt(out: &mut dyn Write, message: &[u8]) -> Result<Vec<u8>> {
     }
     Ok(line)
 }
+fn commands(out: &mut dyn Write, palette: &crate::colour::Palette) -> Result<Vec<u8>> {
+    let header = palette.slot("header", b"\x1b[1m");
+    let key = palette.slot("prompt", b"\x1b[1;34m");
+    let reset = palette.reset();
+    let mut menu = [header, b"*** Commands ***", reset, b"\n"].concat();
+    for (i, name) in ["status", "update", "revert", "add untracked", "patch", "diff", "quit", "help"].iter().enumerate()
+    {
+        write!(menu, "  {}: ", i.saturating_add(1)).map_err(output_error)?;
+        let Some((&first, rest)) = name.as_bytes().split_first() else { continue };
+        menu.extend_from_slice(if palette.enabled() { key } else { b"[" });
+        menu.push(first);
+        menu.extend_from_slice(if palette.enabled() { reset } else { b"]" });
+        menu.extend_from_slice(rest);
+        menu.push(if i % 4 == 3 { b'\n' } else { b'\t' });
+    }
+    for part in [key, b"What now", reset, b"> "] {
+        menu.extend_from_slice(part);
+    }
+    prompt(out, &menu)
+}
+
 fn number(raw: &[u8]) -> Option<usize> {
     std::str::from_utf8(raw).ok()?.parse().ok()
 }
@@ -160,15 +181,17 @@ pub(crate) fn plan<H: HashKind>(
         new.clear();
         if let Some(item) = change.before {
             if item.mode == 0o160000 {
-                return Err(Error::unsupported("interactive gitlink"));
+                writeln!(old, "Subproject commit {}", item.id).map_err(output_error)?;
+            } else {
+                store.read(&item.id, &mut old)?;
             }
-            store.read(&item.id, &mut old)?;
         }
         if let Some(item) = change.after {
             if item.mode == 0o160000 {
-                return Err(Error::unsupported("interactive gitlink"));
+                writeln!(new, "Subproject commit {}", item.id).map_err(output_error)?;
+            } else {
+                store.read(&item.id, &mut new)?;
             }
-            store.read(&item.id, &mut new)?;
         }
         rows.insert(
             change.path.to_vec(),
@@ -182,6 +205,20 @@ pub(crate) fn plan<H: HashKind>(
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
         let e = base.index.entry(slot)?;
         if e.flags.skip_worktree || e.flags.assume_valid || !specs.matches(e.path, None)? {
+            continue;
+        }
+        if e.mode == 0o160000 && actual.is_none_or(|f| f.mode & 0o170000 == 0o040000) {
+            // The menu compares child HEADs, not dirt in the child worktree.
+            let delta = if actual.is_none() {
+                Some("+0/-1")
+            } else if super::gitlink::<H>(ctx, e.path)?.is_some_and(|tip| tip != e.id) {
+                Some("+1/-1")
+            } else {
+                None
+            };
+            if let Some(delta) = delta {
+                rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta.to_owned());
+            }
             continue;
         }
         if e.mode == 0o160000 || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000)) {
@@ -219,10 +256,17 @@ pub(crate) fn plan<H: HashKind>(
         rows.entry(e.path.to_vec()).or_insert_with(Row::empty).work = Some(delta(&mut workspace, &old, &new));
     }
     drop(cleaner);
+    let palette = ctx.colour("interactive")?;
     let mut show = true;
     loop {
         if show {
-            writeln!(ctx.out, "           staged     unstaged path").map_err(output_error)?;
+            if !rows.is_empty() {
+                for part in
+                    [palette.slot("header", b"\x1b[1m"), b"           staged     unstaged path", palette.reset(), b"\n"]
+                {
+                    ctx.out.write_all(part).map_err(output_error)?;
+                }
+            }
             for (n, (name, row)) in rows.iter().enumerate() {
                 write!(
                     ctx.out,
@@ -234,10 +278,13 @@ pub(crate) fn plan<H: HashKind>(
                 .map_err(output_error)?;
                 ctx.out.write_all(name).and_then(|()| ctx.out.write_all(b"\n")).map_err(output_error)?;
             }
+            ctx.out.write_all(b"\n").map_err(output_error)?;
             show = false;
         }
-        // Menu labels and numbering from Git add-interactive.c.
-        let answer=prompt(ctx.out,b"\n*** Commands ***\n  1: [s]tatus\t  2: [u]pdate\t  3: [r]evert\t  4: [a]dd untracked\n  5: [p]atch\t  6: [d]iff\t  7: [q]uit\t  8: [h]elp\nWhat now> ")?;
+        let answer = commands(ctx.out, &palette)?;
+        if answer.is_empty() {
+            ctx.out.write_all(b"\n").map_err(output_error)?;
+        }
         let action = match answer.trim_ascii() {
             b"" | b"7" | b"q" | b"quit" => {
                 ctx.out.write_all(b"Bye.\n").map_err(output_error)?;
@@ -252,9 +299,27 @@ pub(crate) fn plan<H: HashKind>(
             b"4" | b"a" | b"add" => Choice::Add,
             b"5" | b"p" | b"patch" => Choice::Patch,
             b"6" | b"d" | b"diff" => Choice::Diff,
-            _ => {
-                writeln!(ctx.out, "Select a command by number or letter; select paths by number, range or *.")
-                    .map_err(output_error)?;
+            b"8" | b"h" | b"help" => {
+                for line in [
+                    "status        - show paths with changes",
+                    "update        - add working tree state to the staged set of changes",
+                    "revert        - revert staged set of changes back to the HEAD version",
+                    "patch         - pick hunks and update selectively",
+                    "diff          - view diff between HEAD and index",
+                    "add untracked - add contents of untracked files to the staged set of changes",
+                ] {
+                    for part in [palette.slot("help", b"\x1b[1;31m"), line.as_bytes(), palette.reset(), b"\n"] {
+                        ctx.out.write_all(part).map_err(output_error)?;
+                    }
+                }
+                continue;
+            }
+            unknown => {
+                let token = unknown.split(u8::is_ascii_whitespace).next().unwrap_or_default();
+                let mut err = io::stderr().lock();
+                for part in [palette.slot("error", b"\x1b[1;31m"), b"Huh (", token, b")?", palette.reset(), b"\n"] {
+                    err.write_all(part).map_err(output_error)?;
+                }
                 continue;
             }
         };

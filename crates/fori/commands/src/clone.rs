@@ -33,7 +33,7 @@ struct Options<'a> {
     origin: Option<&'a [u8]>,
     branch: Option<&'a [u8]>,
     mirror: bool,
-    filter: bool,
+    filter: Option<fori_net::protocol::BlobFilter>,
     reject_shallow: bool,
     recursive: bool,
     single: bool,
@@ -105,12 +105,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"-b" | b"--branch" => opts.branch = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
-            b"--filter" => {
-                if required()? != b"blob:none" {
-                    return Err(Error::unsupported("clone filter"));
-                }
-                opts.filter = true;
-            }
+            b"--filter" => opts.filter = Some(receive::blob_filter(required()?)?),
             b"--depth" => {
                 opts.depth = Some(fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?))
             }
@@ -188,9 +183,15 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         opts.init.git_dir = Some(dest.clone());
         opts.init.worktree = Some(worktree);
     }
-    if opts.local == Some(true) && opts.init.object_storage.is_some_and(|v| !matches!(v, b"files" | b"files://")) {
-        return Err(Error::invalid("cannot perform local clone with non-default object storage format"));
-    }
+    let object_env =
+        std::env::var_os("GIT_OBJECT_STORAGE_FORMAT").or_else(|| std::env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT"));
+    let storage = opts
+        .init
+        .object_storage
+        .or_else(|| object_env.as_deref().map(OsStrExt::as_bytes))
+        .or_else(|| config.get("init.defaultobjectstorageformat"));
+    let custom_storage = Repository::object_payload(storage.unwrap_or(b"files"))?.is_some();
+    let mut fallback = false;
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
     RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
     // An existing repository named `foo:bar` is local, not scp syntax.
@@ -209,7 +210,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         let dir = cwd.join(dir);
         url = dir.as_os_str().as_bytes().to_vec();
         if opts.local != Some(false) && !raw.starts_with(b"file://") && !bundle && !transfer::source::is_bundle(&dir) {
-            if opts.filter {
+            if opts.filter.is_some() {
                 eprintln!("warning: --filter is ignored in local clones; use file:// instead.");
             }
             if opts.depth.is_some() {
@@ -251,8 +252,14 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             {
                 return Err(Error::unsupported("local clone of partial or alternate database"));
             }
-            // Git builtin/clone.c: never hardlink a shallow object store.
-            if layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))? {
+            // Git builtin/clone.c: non-default stores must transfer through
+            // the service, never hardlink the discovery marker directory.
+            if custom_storage || layout.objects_dir != layout.common_dir.join("objects") {
+                if opts.local == Some(true) {
+                    return Err(Error::invalid("cannot perform local clone with non-default object storage format"));
+                }
+                fallback = true;
+            } else if layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))? {
                 if opts.reject_shallow {
                     return Err(Error::invalid("source repository is shallow, reject to clone."));
                 }
@@ -266,7 +273,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                 // copy. Leave filtered advertisements and custom protocol
                 // or upload-pack behavior to the requested service.
                 if opts.upload.is_none()
-                    && !opts.filter
+                    && opts.filter.is_none()
                     && std::env::var_os("GIT_NAMESPACE").is_none()
                     && std::env::var_os("GIT_TEST_PROTOCOL_VERSION").is_none()
                     && config.raw("protocol.version").is_none()
@@ -284,6 +291,9 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     let remote = Remote::new(name, url);
     if !opts.init.quiet {
         eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
+    }
+    if fallback {
+        eprintln!("warning: falling back to non-local clone because of non-default object storage format");
     }
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
@@ -419,8 +429,9 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     let mut tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
-    if opts.filter {
-        receive::register(&ctx, remote.name)?;
+    if let Some(filter) = opts.filter {
+        options.filter = filter;
+        receive::register(&ctx, remote.name, filter)?;
         if local.is_none() && !session.as_ref().is_some_and(|s| s.supports_filter()) {
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
@@ -461,7 +472,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         let session = session.ok_or_else(|| Error::invalid("missing clone service"))?;
         receive::fetch(&options, session, opts.depth, &*refs, &store, tips.drain(..))?
     };
-    if opts.filter {
+    if opts.filter.is_some() {
         options.promisor(Vec::new());
     }
     let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
@@ -497,7 +508,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     // Walk only the checkout tree. A single request fills missing blobs
     // before publishing refs or letting worktree code touch the destination.
     let mut checkout_pack = None;
-    if opts.filter
+    if opts.filter.is_some()
         && !bare
         && !opts.no_checkout
         && let Some(id) = checkout
@@ -602,7 +613,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         && let Some(id) = checkout
     {
         let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-        if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Switch, switch::Ignored::Overwrite), true)?
+        if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Clone, switch::Ignored::Overwrite), true)?
         {
             return Ok(ExitStatus::Failure);
         }

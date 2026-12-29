@@ -73,16 +73,16 @@ impl<H: HashKind> Session<H> {
         haves: &[Id<H>],
         shallow: &[Id<H>],
         depth: Option<protocol::Depth>,
-        blob_none: bool,
+        filter: Option<protocol::BlobFilter>,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<Pack> {
-        if blob_none && !self.supports_filter() {
+        if filter.is_some() && !self.supports_filter() {
             return Err(unsupported("server lacks filter support"));
         }
         if (depth.is_some() || !shallow.is_empty()) && !self.supports_depth() {
             return Err(unsupported("server lacks v2 shallow support"));
         }
-        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, blob_none, self.thin)?;
+        let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, self.thin)?;
         self.upload.input.write_all(&request)?;
         let mut reader = Reader::new(&mut self.upload.output);
         let mut section = Section::Header;
@@ -119,7 +119,7 @@ impl<H: HashKind> Session<H> {
             Round::Negotiate,
             &[],
             None,
-            false,
+            None,
             self.thin,
         )?)?;
         let mut reader = Reader::new(&mut self.upload.output);
@@ -163,7 +163,7 @@ impl<H: HashKind> Session<H> {
             if !self.caps.fetch {
                 return Err(unsupported("server lacks fetch"));
             }
-            protocol::fetch_with(wants, haves, Round::Done, &[], None, false, self.thin)?
+            protocol::fetch_with(wants, haves, Round::Done, &[], None, None, self.thin)?
         };
         self.upload.input.write_all(&request)?;
         let mut reader = Reader::new(&mut self.upload.output);

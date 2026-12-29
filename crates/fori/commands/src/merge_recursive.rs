@@ -60,8 +60,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
         Ok(v) => v.parse::<i64>().map_err(|_| Error::invalid("invalid merge verbosity"))?,
         Err(_) => ctx.repo.config.integer("merge.verbosity", 2)?,
     };
-    if verbosity > 3 {
-        return Err(Error::unsupported("verbose merge-recursive trace"));
+    if !(0..=5).contains(&verbosity) {
+        return Err(Error::invalid("invalid merge verbosity"));
     }
     let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     merge::preflight::index(ctx, &snapshot.index)?;
@@ -72,24 +72,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
     let heads = [ranges::commit(ctx, &objects, left.as_bytes())?, ranges::commit(ctx, &objects, right.as_bytes())?];
     let [a, b] = heads;
     let ours = revision::tree(&objects, a, &mut Vec::new())?;
-    let staged = fori_diff::merge::staged_paths(&stage::Store(&objects), ours, &snapshot.index)?;
-    if !staged.is_empty() {
-        eprintln!(
-            "error: Your local changes to the following files would be overwritten by merge:\n  {}",
-            String::from_utf8_lossy(&staged.join(&b' '))
-        );
-        return Ok(ExitStatus::Fatal);
-    }
     let left = label(left.as_bytes(), a.hex().as_str().len());
     let right = label(right.as_bytes(), b.hex().as_str().len());
-    let opts = fori_diff::merge::Options { labels: [b"", &left, &right], subtree: shift, ..settings };
-    let input = if bases.is_empty() {
-        merge::Input::Heads(heads, true)
-    } else {
-        let ids = bases.iter().map(|name| ranges::commit(ctx, &objects, name)).collect::<Result<Vec<_>>>()?;
-        merge::Input::Resolved(heads, ids)
-    };
-    let (merged, base) = merge::integrate(ctx, &objects, input, &opts)?;
     let mut output = Vec::new();
     if verbosity >= 3 {
         output.extend_from_slice(b"Merging ");
@@ -98,6 +82,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
         output.extend_from_slice(&right);
         output.push(b'\n');
     }
+    let staged = fori_diff::merge::staged_paths(&stage::Store(&objects), ours, &snapshot.index)?;
+    if !staged.is_empty() {
+        ctx.out.write_all(&output).map_err(output_error)?;
+        eprintln!(
+            "error: Your local changes to the following files would be overwritten by merge:\n  {}",
+            String::from_utf8_lossy(&staged.join(&b' '))
+        );
+        return Ok(ExitStatus::Fatal);
+    }
+    let opts = fori_diff::merge::Options { labels: [b"", &left, &right], subtree: shift, ..settings };
+    let ids = if bases.is_empty() {
+        ranges::history(ctx, &objects)?.merge_bases(a, &[b])?
+    } else {
+        bases.iter().map(|name| ranges::commit(ctx, &objects, name)).collect::<Result<Vec<_>>>()?
+    };
+    if verbosity == 5 && ids.len() > 1 {
+        return Err(Error::unsupported("verbose recursive base messages"));
+    }
+    let (merged, base) = merge::integrate(ctx, &objects, merge::Input::Resolved(heads, ids), &opts)?;
     if verbosity != 0 {
         merge::display(&mut output, &merged.plan, [&left, &right], false)?;
     }

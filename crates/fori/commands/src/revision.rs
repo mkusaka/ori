@@ -169,8 +169,27 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
             &qualified
         };
         let Ok(reference) = RefName::new(candidate) else { continue };
-        let resolved = store.resolve(reference)?;
-        let Some(mut id) = resolved.id else { continue };
+        let resolved = match store.resolve(reference) {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                // Like Git refs.c:expand_ref, ignore a dangling symbolic
+                // candidate, but never hide an I/O error reading its target.
+                if candidate != b"HEAD"
+                    && let Some(fori_refs::Target::Symbolic(target)) = store.read(reference)?
+                    && RefName::new(&target).is_err()
+                {
+                    eprintln!("warning: ignoring dangling symref {}", String::from_utf8_lossy(candidate));
+                    continue;
+                }
+                return Err(error);
+            }
+        };
+        let Some(mut id) = resolved.id else {
+            if candidate != b"HEAD" && resolved.name != candidate {
+                eprintln!("warning: ignoring dangling symref {}", String::from_utf8_lossy(candidate));
+            }
+            continue;
+        };
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
             id = selector.select(&store.reflog(log_ref)?, id, name, &resolved.name)?;

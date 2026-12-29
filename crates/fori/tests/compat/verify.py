@@ -12,7 +12,7 @@ import zlib
 import mixed_packs
 from run import KINDS, Repo, binary, cases
 from scenarios import seed
-from scenarios._patch_payload import bundle_records
+from scenarios._patch_payload import bundle_records, observe
 from state import TABLE, index as decode_index
 
 
@@ -113,6 +113,14 @@ def sidecar_control(r):
     path.unlink()
     r.setup('hash-object', '-w', '--stdin', data=b'unreachable')
     r.setup('repack', '--cruft', '-d')
+    r.setup('multi-pack-index', 'write')
+    data = path.read_bytes()
+    header, groups = next(iter(observed(path, data).values()))[1]
+    assert header == data[:12] and len(groups) == 2 and groups[0] != groups[1]
+    # Change the final pack selector or offset, then repair the checksum.
+    for pos in (-5, -1):
+        bad = changed(data, pos)
+        assert next(iter(observed(path, bad).values()))[1] == bad
     path, = folder.glob('*.mtimes')
     names = [b'P '+p.name.encode()+b'\n' for p in folder.glob('pack-*.pack')]
     first, second = names
@@ -131,9 +139,29 @@ def sidecar_control(r):
     print('  MIDX member/offset, MTME mode/age/header/trailer and extra bytes checked')
 
 
+def bundle_control(r):
+    args = ('bundle', 'create', '-', '--all')
+    raw = r.setup(*args)
+    header, pack, entries = bundle_records(raw, r.algo)
+    assert all(isinstance(record, bytes) for record, _ in entries)
+
+    def image(records):
+        data = pack[:8] + struct.pack('>I', len(records))
+        data += b''.join(record + zlib.compress(body) for record, body in records)
+        return header + data + hashlib.new(r.algo, data).digest()
+
+    expected = observe(r, args, raw)
+    assert isinstance(expected, tuple) and expected == observe(r, args, image(entries[::-1]))
+    # Even objects not needed for HEAD must be compared, at equal pack count.
+    left, right = [observe(r, args, image(entries + ((b'\x31', value),))) for value in (b'x', b'y')]
+    assert isinstance(left, tuple) and isinstance(right, tuple) and left != right
+    assert observe(r, args, raw + b'x') == raw + b'x'
+
+
 def check_state(r):
     seed(r)
     inode_control(r)
+    bundle_control(r)
     head = r.setup('rev-parse','HEAD').strip()
     tree = r.setup('rev-parse','HEAD^{tree}').strip()
     blob = r.setup('rev-parse','HEAD:a').strip()

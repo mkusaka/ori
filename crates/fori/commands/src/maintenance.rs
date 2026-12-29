@@ -18,19 +18,37 @@ enum Task {
     Gc,
 }
 
+pub(super) fn show_progress(start: std::time::Instant) -> bool {
+    let delay = std::env::var("GIT_PROGRESS_DELAY").ok().and_then(|v| v.parse().ok()).unwrap_or(2);
+    start.elapsed().as_secs() >= delay
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, rest)) = args.split_first() else { return Ok(ExitStatus::Usage) };
+    const USAGE: &str = "usage: git maintenance <subcommand> [<options>]\n";
+    let Some((action, rest)) = args.split_first() else {
+        eprintln!("error: need a subcommand\n{USAGE}");
+        return Ok(ExitStatus::Usage);
+    };
+    if action == "-h" && rest.is_empty() {
+        ctx.line(USAGE.as_bytes())?;
+        return Ok(ExitStatus::Success);
+    }
     if action == "register" || action == "unregister" {
         return register::run(ctx, rest, action == "unregister");
     }
     let query = action == "is-needed";
     if action != "run" && !query {
-        return Err(Error::unsupported("maintenance subcommand"));
+        if matches!(action.as_bytes(), b"start" | b"stop") || action.as_bytes().starts_with(b"-") {
+            return Err(Error::unsupported("maintenance subcommand"));
+        }
+        eprintln!("error: unknown subcommand: `{}'\n{USAGE}", action.to_string_lossy());
+        return Ok(ExitStatus::Usage);
     }
     let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
     let mut detach = false;
     let mut auto = false;
     let mut quiet = true;
+    let mut scheduled = false;
     let mut tasks = Vec::new();
     let mut args = rest.iter();
     while let Some(arg) = args.next() {
@@ -56,23 +74,55 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 continue;
             }
             b"--" if args.len() == 0 => break,
+            raw if !query && (raw == b"--schedule" || raw.starts_with(b"--schedule=")) => {
+                let Some(value) = raw.strip_prefix(b"--schedule=").or_else(|| args.next().map(|s| s.as_bytes())) else {
+                    eprintln!("error: option `schedule' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                if ![b"daily".as_slice(), b"hourly", b"weekly"].iter().any(|v| value.eq_ignore_ascii_case(v)) {
+                    return Err(Error::invalid(format!(
+                        "unrecognized --schedule argument '{}'",
+                        String::from_utf8_lossy(value)
+                    )));
+                }
+                scheduled = true;
+                continue;
+            }
             b"--task" => args.next().map(|s| s.as_bytes()),
             raw => raw.strip_prefix(b"--task="),
         };
-        let task = match task {
-            Some(t) if t.eq_ignore_ascii_case(b"commit-graph") => Task::Graph,
-            Some(t) if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,
-            Some(t) if t.eq_ignore_ascii_case(b"loose-objects") => Task::Loose,
-            Some(t) if t.eq_ignore_ascii_case(b"geometric-repack") => Task::Geometric,
-            Some(t) if t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
-            Some(t) if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
-            Some(t) if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
-            _ => return Err(Error::unsupported("maintenance task or option")),
+        let name = task.ok_or_else(|| Error::unsupported("maintenance task or option"))?;
+        let task = match name {
+            t if t.eq_ignore_ascii_case(b"commit-graph") => Task::Graph,
+            t if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,
+            t if t.eq_ignore_ascii_case(b"loose-objects") => Task::Loose,
+            t if t.eq_ignore_ascii_case(b"geometric-repack") => Task::Geometric,
+            t if t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
+            t if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
+            t if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
+            t if [b"prefetch".as_slice(), b"worktree-prune", b"rerere-gc"]
+                .iter()
+                .any(|v| t.eq_ignore_ascii_case(v)) =>
+            {
+                return Err(Error::unsupported("maintenance task or option"));
+            }
+            _ => {
+                eprintln!("error: '{}' is not a valid task", String::from_utf8_lossy(name));
+                return Ok(ExitStatus::Usage);
+            }
         };
         if tasks.contains(&task) {
+            eprintln!("error: task '{}' cannot be selected multiple times", String::from_utf8_lossy(name));
             return Ok(ExitStatus::Usage);
         }
         tasks.push(task);
+    }
+    if scheduled {
+        if auto || !tasks.is_empty() {
+            let option = if auto { "--auto" } else { "--task=" };
+            return Err(Error::invalid(format!("options '{option}' and '--schedule=' cannot be used together")));
+        }
+        return Err(Error::unsupported("scheduled maintenance"));
     }
     if query && !auto {
         return Ok(ExitStatus::Success);
@@ -185,7 +235,7 @@ fn configured(ctx: &Context<'_>) -> Result<Vec<Task>> {
     let strategy = cfg.get("maintenance.strategy").unwrap_or(b"geometric");
     let geometric = strategy.eq_ignore_ascii_case(b"geometric");
     if !geometric && !strategy.eq_ignore_ascii_case(b"incremental") && !strategy.eq_ignore_ascii_case(b"gc") {
-        return Err(Error::invalid("unknown maintenance strategy"));
+        return Err(Error::invalid(format!("unknown maintenance strategy: '{}'", String::from_utf8_lossy(strategy))));
     }
     if cfg.boolean("maintenance.rerere-gc.enabled", geometric)?
         || cfg.boolean("maintenance.worktree-prune.enabled", geometric)?

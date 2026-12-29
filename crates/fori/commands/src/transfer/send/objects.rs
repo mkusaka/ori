@@ -1,0 +1,110 @@
+//! Limit push object selection to the change in the common fast-forward case.
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::{DIRECTORY, TreeIter, base_name_compare};
+use fori_history::History;
+use fori_odb::ObjectStore;
+use std::collections::HashSet;
+
+pub(crate) struct Objects<H: HashKind> {
+    pub ids: Vec<Id<H>>,
+    pub bases: Vec<Id<H>>,
+}
+
+pub(crate) fn objects<H: HashKind>(
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    tips: &[Id<H>],
+    bases: &[Id<H>],
+) -> Result<Objects<H>> {
+    if tips.is_empty() {
+        return Ok(Objects { ids: Vec::new(), bases: Vec::new() });
+    }
+    if let ([tip], [base]) = (tips, bases)
+        && store.header(tip)?.0 == ObjectKind::Commit
+        && store.header(base)?.0 == ObjectKind::Commit
+        && let Some(plan) = linear(store, history, *tip, *base)?
+    {
+        return Ok(plan);
+    }
+    let mut seen = HashSet::new();
+    let bases = crate::pack_objects::closure(store, history, bases, &mut seen)?;
+    let ids = crate::pack_objects::closure(store, history, tips, &mut seen)?;
+    Ok(Objects { ids, bases })
+}
+
+// Each commit needs its own snapshot, not just the final diff. Compare to
+// the advertised tree, so only objects the peer already has can be omitted
+// or used as external delta bases. Merges and unrelated histories use the
+// general closure walker. Bound the speculative walk on a forced update.
+fn linear<H: HashKind>(
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    tip: Id<H>,
+    base: Id<H>,
+) -> Result<Option<Objects<H>>> {
+    let mut pos = history.position(tip)?;
+    let stop = history.position(base)?;
+    let boundary = history.get(stop)?.tree;
+    let mut plan = Objects { ids: Vec::new(), bases: Vec::new() };
+    let mut trees = Vec::new();
+    while pos != stop {
+        if plan.ids.len() == 1024 {
+            return Ok(None);
+        }
+        plan.ids.push(history.id(pos)?);
+        let commit = history.get(pos)?;
+        let [parent] = commit.parents else {
+            return Ok(None);
+        };
+        trees.push((commit.tree, Some(boundary)));
+        pos = *parent;
+    }
+    let mut reader = store.reader();
+    let mut seen = HashSet::new();
+    let (mut old, mut new) = (Vec::new(), Vec::new());
+    let mut cached = None;
+    while let Some((id, prior)) = trees.pop() {
+        if Some(id) == prior || !seen.insert(id) {
+            continue;
+        }
+        plan.ids.push(id);
+        if reader.read(&id, &mut new)? != ObjectKind::Tree {
+            return Err(Error::corrupt("expected tree"));
+        }
+        if let Some(other) = prior {
+            plan.bases.push(other);
+            if prior != cached {
+                if reader.read(&other, &mut old)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected tree"));
+                }
+                cached = prior;
+            }
+        }
+        let mut before = TreeIter::<H>::new(if prior.is_some() { &old } else { &[] });
+        let mut left = before.next().transpose()?;
+        for entry in TreeIter::<H>::new(&new) {
+            let right = entry?;
+            if right.item.mode == 0o160000 {
+                continue;
+            }
+            let compare =
+                |e: &fori_diff::TreeEntry<'_, H>| base_name_compare(e.name, e.item.mode, right.name, right.item.mode);
+            while left.as_ref().is_some_and(|e| compare(e).is_lt()) {
+                left = before.next().transpose()?;
+            }
+            let other = left.filter(|e| compare(e).is_eq() && e.item.mode != 0o160000).map(|e| e.item.id);
+            if other == Some(right.item.id) {
+                continue;
+            }
+            if right.item.mode == DIRECTORY {
+                trees.push((right.item.id, other));
+            } else if seen.insert(right.item.id) {
+                plan.ids.push(right.item.id);
+                plan.bases.extend(other);
+            }
+        }
+    }
+    plan.bases.sort_unstable();
+    plan.bases.dedup();
+    Ok(Some(plan))
+}

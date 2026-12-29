@@ -211,6 +211,11 @@ impl<H: HashKind> Session<H> {
                 if self.caps.sideband {
                     buf.extend_from_slice(b" side-band-64k");
                 }
+                // Like send-pack without progress, suppress server progress,
+                // not hook diagnostics on the same sideband.
+                if self.caps.quiet {
+                    buf.extend_from_slice(b" quiet");
+                }
                 if atomic {
                     buf.extend_from_slice(b" atomic");
                 }

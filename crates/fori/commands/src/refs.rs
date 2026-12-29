@@ -56,6 +56,13 @@ pub(crate) fn pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatu
         Format::Sha256 => options.apply::<Sha256>(ctx),
     };
     match result {
+        Err(e)
+            if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
+                && matches!(e.reason(), fori_core::Reason::Locked(_)) =>
+        {
+            eprintln!("error: unable to compact stack: data is locked");
+            Ok(ExitStatus::Negative)
+        }
         Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s == "entry too large") => {
             eprintln!("error: unable to compact stack: entry too large");
             Ok(ExitStatus::Negative)
@@ -84,10 +91,7 @@ impl Pack {
             self.auto,
             !self.keep,
             |name| self.selected(name),
-            |id| {
-                let (peeled, _) = fori_history::peel(&objects, id, fori_history::Peel::Tags, &mut buf)?;
-                Ok((peeled != id).then_some(peeled))
-            },
+            |id| refs::cached_peel(&objects, id, &mut buf),
         )
     }
 }

@@ -89,7 +89,7 @@ impl<H: HashKind> Files<H> {
         }
         rows.sort_unstable_by(|a, b| names.get(a.0.clone()).cmp(&names.get(b.0.clone())));
         let data = packed_image()?;
-        let records = PackedRefs::<H>::parse(&data)?;
+        let records = PackedRefs::<H>::parse_in(&data, Some(&self.common))?;
         let mut packed = records
             .scan(prefix)
             .filter(|r| {
@@ -141,7 +141,7 @@ impl<H: HashKind> Files<H> {
             rows.push(pending);
         }
         let data = if need_packed { packed_image()? } else { Vec::new() };
-        let packed = PackedRefs::parse(&data)?;
+        let packed = PackedRefs::parse_in(&data, Some(&self.common))?;
         for (name, row) in names.iter().zip(rows) {
             if row.emit(name.as_bytes(), &packed, page)? == Next::More {
                 return Ok(Next::More);

@@ -81,6 +81,26 @@ fn deleting_missing_leaves_only_prunes_empty_parents() -> TestResult {
 }
 
 #[test]
+fn clone_preserves_a_directory_in_place_of_a_symlink() -> TestResult {
+    let scratch = Scratch::new("clone-directory")?;
+    let tree = Worktree::open(&scratch.0, &Config::default())?.for_clone();
+    let dir = scratch.0.join("alias");
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("child"), b"keep")?;
+    let plan = Plan::<Sha256> {
+        removals: Vec::new(),
+        prune_only: Vec::new(),
+        directories: Vec::new(),
+        files: vec![(RepoPath::new(b"alias")?, Item { mode: 0o120000, id: Id::null() })],
+        edits: Vec::new(),
+    };
+    let stats = tree.execute(&plan, |_| Ok(vec![b"outside".to_vec()]))?;
+    assert_eq!(stats, [fori_index::StatData::default()]);
+    assert_eq!(fs::read(dir.join("child"))?, b"keep");
+    Ok(())
+}
+
+#[test]
 fn modes_and_stats_follow_the_written_file() -> TestResult {
     let scratch = Scratch::new("stats")?;
     let tree = Worktree::open(&scratch.0, &Config::default())?;

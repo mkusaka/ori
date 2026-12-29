@@ -156,6 +156,48 @@ def sparse_reapply(r):
     yield step('ls-files', '-t')
 
 
+def remote_ext(r):
+    r.write('client', b'#!/bin/sh\nprintf "%s\\n" "$GIT_EXT_SERVICE" "$GIT_EXT_SERVICE_NOPREFIX" "$@"\ncat\n').chmod(0o755)
+    yield step('remote-ext', 'remote', './client', data=b'capabilities\n')
+    yield step('remote-ext', 'remote', './client %S %s %% two% words',
+               data=b'capabilities\nconnect git-upload-pack\n')
+    yield step('remote-ext', 'remote', './client %G/project %Vexample.org', data=b'connect git-upload-pack\n')
+    yield step('remote-ext', 'remote', './client', data=b'bad\n')
+
+
+def difftool(r):
+    seed(r)
+    r.write('a', b'edited\n')
+    r.write('b name', b'added\n')
+    cmd = 'printf "%s\\n" "$MERGED"; cat "$LOCAL" "$REMOTE"'
+    r.setup('config', 'difftool.fixture.cmd', cmd)
+    yield step('difftool', '-y', '--tool=fixture')
+    r.setup('add', 'a', 'b name')
+    yield step('difftool', '--no-prompt', '-t', 'fixture', '--cached')
+    yield step('difftool', '-y', '-x', 'cat', '--cached', '--', 'b name')
+    r.setup('commit', '-m', 'edited')
+    yield step('difftool', '-y', '--extcmd=cat', 'HEAD^', 'HEAD')
+    yield step('difftool', '-y', '-x', 'false', 'HEAD^', 'HEAD')
+    yield step('difftool', '-y', '-t', 'fixture', '-x', 'cat')
+
+
+def backfill(r):
+    seed(r)
+    r.write('dir/a', b'first\n')
+    r.setup('add', '.')
+    r.setup('commit', '-m', 'add')
+    r.write('dir/a', b'second\n')
+    r.setup('commit', '-am', 'change')
+    yield step('backfill')
+    yield step('backfill', '--no-include-edges', 'HEAD~2..HEAD', '--', 'dir/*')
+    yield step('backfill', '--first-parent', '--all')
+    yield step('backfill', '--objects', '--filter=tree:1')
+    yield step('backfill', '--objects', '--filter=blob:limit=10m')
+    r.setup('sparse-checkout', 'set', 'dir')
+    yield step('backfill', '--sparse')
+    yield step('backfill', '--no-sparse')
+
+
 def repo_info(r):
     yield step('repo', 'info', '--keys')
     yield step('repo', 'info', '-z', '--keys')
@@ -240,6 +282,10 @@ def fmt_merge_msg(r):
              head + b"\tnot-for-merge\tbranch 'skip' of .\n")
     yield step('fmt-merge-msg', data=fetch)
     yield step('fmt-merge-msg', '--log=2', '--into-name=topic', data=fetch)
+    yield step('-c', 'merge.suppressDest=topic/*', 'fmt-merge-msg', '--into-name=topic/one', data=fetch)
+    yield step('-c', 'merge.suppressDest=topic/*', 'fmt-merge-msg', '--into-name=topic/one/two', data=fetch)
+    yield step('-c', 'merge.suppressDest=topic/*', '-c', 'merge.suppressDest=',
+               'fmt-merge-msg', '--into-name=topic/one', data=fetch)
     yield step('fmt-merge-msg', '--log', '-m', 'custom title', data=fetch)
     r.write('heads', head + b"\t\tbranch 'other' of https://example.com/upstream\n")
     r.setup('config', 'merge.log', 'true')
@@ -462,6 +508,91 @@ def submodule_foreach(r):
     yield step('submodule', 'foreach', '--recursive', show)
 
 
+def submodule_deinit(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, 'lib/one')
+    r.write('lib/one/tracked', b'base\n')
+    r.setup('-C', 'lib/one', 'add', 'tracked')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qm', 'base')
+    r.write('.gitmodules', b'[submodule "child"]\n path = lib/one\n url = https://example.org/child\n')
+    r.setup('add', '.gitmodules', 'lib/one')
+    r.setup('-c', 'maintenance.auto=false', 'commit', '-qm', 'parent')
+    r.setup('submodule', 'init')
+    yield step('submodule', 'absorbgitdirs', 'lib/one')
+    assert (r.root / 'lib/one/.git').read_bytes() == b'gitdir: ../../.git/modules/child\n'
+    yield step('submodule', 'absorbgitdirs')
+    r.setup('config', 'submodule.child.extra', 'gone')
+    r.setup('config', 'submodule.child2.extra', 'kept')
+    yield step('submodule', 'deinit')
+    yield step('-C', 'lib', 'submodule', 'deinit', 'one')
+    assert not list((r.root / 'lib/one').iterdir())
+    assert r.setup('config', 'submodule.child2.extra') == b'kept\n'
+    assert b'worktree' not in (r.root / '.git/modules/child/config').read_bytes().lower()
+    yield step('submodule', 'deinit', '--all')
+    (r.root / 'lib/one').rmdir()
+    yield step('submodule', 'deinit', '-q', '--all')
+    assert (r.root / 'lib/one').is_dir()
+
+
+def submodule_update(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, 'lib/one')
+    r.write('lib/one/tracked', b'base\n')
+    r.setup('-C', 'lib/one', 'add', 'tracked')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qm', 'base')
+    first = r.setup('-C', 'lib/one', 'rev-parse', 'HEAD')
+    r.write('.gitmodules', b'[submodule "child"]\n path = lib/one\n url = https://example.org/child\n')
+    r.setup('add', '.gitmodules', 'lib/one')
+    yield step('submodule', 'update', 'lib/one')
+    r.setup('submodule', 'init')
+    r.setup('submodule', 'absorbgitdirs')
+    yield step('submodule', 'update', '--init', '--recursive')
+    r.write('lib/one/tracked', b'next\n')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qam', 'next')
+    yield step('submodule', 'update', '--no-fetch', '--checkout', '--', 'lib/one')
+    assert r.setup('-C', 'lib/one', 'rev-parse', 'HEAD') == first
+    assert (r.root / 'lib/one/tracked').read_bytes() == b'base\n'
+    r.write('lib/one/tracked', b'changed\n')
+    yield step('-C', 'lib', 'submodule', 'update', '--force', 'one')
+    assert (r.root / 'lib/one/tracked').read_bytes() == b'base\n'
+    r.setup('config', 'submodule.child.update', 'none')
+    yield step('submodule', 'update')
+    yield step('submodule', '--quiet', 'update', '--checkout')
+
+
+def submodule_sync(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    for path in ('lib/one', 'lib/one/inner', 'excluded'):
+        r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, path)
+        r.setup('-C', path, '-c', 'maintenance.auto=false', 'commit', '-qm', path, '--allow-empty')
+    r.write('lib/one/.gitmodules', b'[submodule "inner"]\n path = inner\n url = ./inner\n')
+    r.setup('-C', 'lib/one', 'add', '.gitmodules', 'inner')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qm', 'nested')
+    r.setup('-C', 'lib/one', 'config', 'submodule.inner.active', 'true')
+    r.setup('-C', 'lib/one', 'remote', 'add', 'upstream', 'https://example.org/old')
+    r.setup('-C', 'lib/one', 'config', 'branch.main.remote', 'upstream')
+    r.write('.gitmodules', b'[submodule "first"]\n path = lib/one\n url = ../one\n'
+                           b'[submodule "second"]\n path = excluded\n url = ../two\n')
+    r.setup('add', '.gitmodules', 'lib/one', 'excluded')
+    r.setup('config', 'remote.origin.url', 'https://example.org/projects/main')
+    r.setup('config', 'submodule.active', 'lib/*')
+    yield step('submodule', 'init')
+    yield step('submodule', 'status')
+    yield step('-C', 'lib', 'submodule', 'status', '../lib/one')
+    yield step('submodule', 'sync', '--recursive')
+    assert r.setup('-C', 'lib/one', 'config', 'remote.upstream.url') == b'https://example.org/projects/one\n'
+    assert r.setup('-C', 'lib/one/inner', 'config', 'remote.origin.url') == b'https://example.org/projects/one/inner\n'
+    r.setup('submodule', 'absorbgitdirs')
+    yield step('submodule', 'set-url', 'lib/one', 'https://example.org/new')
+    yield step('submodule', '--quiet', 'sync', '--recursive')
+    assert r.setup('-C', 'lib/one/inner', 'config', 'remote.origin.url') == b'https://example.org/new/inner\n'
+    yield step('submodule', 'init', 'excluded')
+    yield step('submodule', 'status', 'excluded/')
+
+
 def submodule_sparse(r):
     seed(r)
     oid = r.setup('rev-parse', 'HEAD').strip().decode('ascii')
@@ -606,9 +737,9 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
-         'rest.repo-info': repo_info,
+         'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info,
          'rest.credential': credential, 'rest.credential-store': credential_store,
          'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,

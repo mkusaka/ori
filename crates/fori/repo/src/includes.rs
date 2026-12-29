@@ -77,7 +77,8 @@ fn branch(git: &Path, head: &[u8], format: Option<fori_core::Format>) -> Result<
     Ok(target.and_then(|t| t.strip_prefix(b"refs/heads/").map(Vec::from)))
 }
 #[derive(Default)]
-pub(crate) struct Includes {
+pub(crate) struct Includes<'a> {
+    worktree: Option<&'a Path>,
     files: HashMap<PathBuf, Option<Rc<Config>>>,
     branch: Option<Option<Vec<u8>>>,
     head: Vec<u8>,
@@ -85,7 +86,10 @@ pub(crate) struct Includes {
     local_dot_git: bool,
     logical: Option<Option<PathBuf>>,
 }
-impl Includes {
+impl<'a> Includes<'a> {
+    pub(crate) fn set_worktree(&mut self, worktree: Option<&'a Path>) {
+        self.worktree = worktree;
+    }
     pub(crate) fn set_head(&mut self, head: Vec<u8>, table: Option<fori_core::Format>, local_dot_git: bool) {
         self.local_dot_git = local_dot_git;
         self.head = head;
@@ -98,6 +102,9 @@ impl Includes {
                 urls.is_some_and(|c| c.entries().any(|(_, k, v)| remote(k) && v.is_some_and(|v| pat.matches(v))))
             );
         }
+        if let Some(p) = cond.strip_prefix(b"hostname:") {
+            return Ok(crate::hostname().is_some_and(|host| Pattern::new(p, false, false).matches(host.as_bytes())));
+        }
         let Some(git) = git else { return Ok(false) };
         let mut literal = 0;
         let (mut pattern, target, fold) = if let Some(p) = cond.strip_prefix(b"onbranch:") {
@@ -106,7 +113,16 @@ impl Includes {
             }
             let Some(Some(branch)) = &self.branch else { return Ok(false) };
             (p.to_vec(), branch.as_slice(), false)
-        } else if let Some(p) = cond.strip_prefix(b"gitdir:").or_else(|| cond.strip_prefix(b"gitdir/i:")) {
+        } else if let Some((kind, p)) = [b"gitdir:".as_slice(), b"gitdir/i:", b"worktree:", b"worktree/i:"]
+            .into_iter()
+            .find_map(|kind| cond.strip_prefix(kind).map(|p| (kind, p)))
+        {
+            let target = if kind.starts_with(b"worktree") {
+                let Some(root) = self.worktree else { return Ok(false) };
+                root
+            } else {
+                git
+            };
             let mut prefix = Vec::new();
             if let Some(rest) = p.strip_prefix(b"./") {
                 // The config's own directory is literal, even when it
@@ -127,7 +143,7 @@ impl Includes {
                 }
                 prefix.extend_from_slice(expanded.as_os_str().as_bytes())
             }
-            (prefix, git.as_os_str().as_bytes(), cond.starts_with(b"gitdir/i:"))
+            (prefix, target.as_os_str().as_bytes(), kind.ends_with(b"/i:"))
         } else {
             return Ok(false);
         };
@@ -253,6 +269,22 @@ impl Includes {
         }
         Ok(())
     }
+}
+
+#[test]
+fn worktree_and_hostname_conditions_use_distinct_contexts() -> Result<()> {
+    let src = Source { scope: crate::Scope::Global, file: None };
+    let mut includes = Includes::default();
+    let git = Some(Path::new("/main/.git/worktrees/topic"));
+    assert!(!includes.matches(b"worktree:**", &src, git, None)?);
+    assert!(!includes.matches(b"worktree:**", &src, None, None)?);
+    includes.set_worktree(Some(Path::new("/linked/topic")));
+    assert!(includes.matches(b"worktree:/linked/", &src, git, None)?);
+    assert!(includes.matches(b"worktree/i:/LINKED/topic", &src, git, None)?);
+    assert!(!includes.matches(b"worktree:/LINKED/topic", &src, git, None)?);
+    assert!(!includes.matches(b"gitdir:/linked/", &src, git, None)?);
+    assert_eq!(includes.matches(b"hostname:*", &src, None, None)?, crate::hostname().is_some());
+    Ok(())
 }
 
 #[test]

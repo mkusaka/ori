@@ -15,8 +15,9 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
     let refs = refs::store::<H>(ctx)?;
     match args {
         [cmd, tail @ ..] if cmd == "list" => {
-            if !tail.is_empty() {
-                return Ok(ExitStatus::Usage);
+            if let Some(extra) = tail.first() {
+                eprintln!("error: list does not accept arguments: '{}'", extra.to_string_lossy());
+                return Ok(ExitStatus::Negative);
             }
             for name in refs.reflog_names()? {
                 ctx.line(&name)?;
@@ -24,11 +25,35 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
             Ok(ExitStatus::Success)
         }
         [cmd, tail @ ..] if cmd == "exists" => {
-            let [name] = tail else { return Ok(ExitStatus::Usage) };
+            let usage = "usage: git reflog exists <ref>\n";
+            if matches!(tail, [flag] if flag == "-h") {
+                ctx.line(usage.as_bytes())?;
+                return Ok(ExitStatus::Success);
+            }
+            let name = match tail {
+                [flag, name] if flag == "--" || flag == "--end-of-options" => name,
+                [name] if !name.as_bytes().starts_with(b"-") => name,
+                _ => {
+                    if let Some(option) = tail.first().and_then(|s| s.as_bytes().strip_prefix(b"--"))
+                        && !option.is_empty()
+                    {
+                        eprintln!("error: unknown option `{}'", String::from_utf8_lossy(option));
+                    }
+                    eprintln!("{usage}");
+                    return Ok(ExitStatus::Usage);
+                }
+            };
             let Ok(name) = RefName::new(name.as_bytes()) else { return Ok(ExitStatus::Failure) };
             Ok(if refs.reflog_exists(name)? { ExitStatus::Success } else { ExitStatus::Failure })
         }
         [cmd, tail @ ..] if cmd == "delete" || cmd == "expire" => prune(ctx, &*refs, tail, cmd == "delete"),
+        [cmd, tail @ ..] if cmd == "write" => {
+            if tail.len() != 4 && !tail.iter().any(|s| s.as_bytes().starts_with(b"-")) {
+                eprintln!("usage: git reflog write <ref> <old-oid> <new-oid> <message>\n");
+                return Ok(ExitStatus::Usage);
+            }
+            Err(Error::unsupported("manual reflog write"))
+        }
         [cmd, ..] if cmd == "drop" => Err(Error::unsupported("reflog drop")),
         [cmd, tail @ ..] if cmd == "show" => show(ctx, &*refs, tail),
         _ => show(ctx, &*refs, args),
@@ -40,7 +65,10 @@ pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Resu
     for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
         let full = [prefix, input].concat();
         let Ok(name) = RefName::new(&full) else { continue };
-        if !name.is_root() && !full.starts_with(b"refs/") {
+        if !name.is_root()
+            && !full.starts_with(b"refs/")
+            && !matches!(name.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main)
+        {
             continue;
         }
         if refs.reflog_exists(name)? || refs.read(name)?.is_some() {
@@ -60,6 +88,23 @@ pub(crate) fn selector(input: &[u8]) -> Result<(&[u8], Option<usize>)> {
         return Ok((name, Some(revision::number(index)?)));
     }
     Ok((input, None))
+}
+
+fn delete_selector(input: &[u8]) -> Result<(&[u8], Option<usize>, Option<u64>)> {
+    if let Some(pos) = input.windows(2).position(|part| part == b"@{") {
+        let (name, suffix) = input.split_at(pos);
+        if let Some(date) = suffix.strip_prefix(b"@{").and_then(|s| s.strip_suffix(b"}"))
+            && !date.iter().all(u8::is_ascii_digit)
+        {
+            let invalid = || Error::unsupported("relative reflog deletion date");
+            let date = std::str::from_utf8(date).map_err(|_| invalid())?;
+            let parsed = fori_repo::parse_date(date).map_err(|_| invalid())?;
+            let time = parsed.split_ascii_whitespace().next().and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
+            return Ok((name, None, Some(time)));
+        }
+    }
+    let (name, index) = selector(input)?;
+    Ok((name, index, None))
 }
 
 fn prune<H: HashKind>(
@@ -108,17 +153,58 @@ fn prune<H: HashKind>(
                 if !*current && key.split_scope().0 == fori_refs::Scope::Shared {
                     continue;
                 }
+                // A logs/ tree may contain placeholders left by other tools.
+                // Preserve opaque files rather than treating them as empty logs.
+                // A partly damaged log still fails closed during validation.
+                if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                    let log = store.reflog(key)?;
+                    if log.checked_entries().next().is_some_and(|entry| entry.is_err())
+                        && log.entries().next().is_none()
+                    {
+                        continue;
+                    }
+                }
                 let cut = policy.cut(ctx, &**store, key)?;
                 work.push((&**store, name, cut));
             }
         }
     }
+    if delete && names.is_empty() {
+        return Ok(ExitStatus::Usage);
+    }
     for input in names {
-        let (name, pos) = selector(input)?;
-        let full = resolve(refs, name)?;
-        let cut = match (pos, &policy) {
-            (Some(index), None) => refs.reflog(RefName::new(&full)?)?.delete_cut(index)?,
-            (None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
+        let (name, pos, before) = if delete { delete_selector(input)? } else { (input, None, None) };
+        let full = match resolve(refs, name) {
+            Ok(full) => full,
+            Err(e)
+                if !delete && matches!(e.reason(), fori_core::Reason::Invalid(s) if s.starts_with("no reflog for")) =>
+            {
+                eprintln!("error: reflog could not be found: '{}'", String::from_utf8_lossy(input));
+                return Ok(ExitStatus::Negative);
+            }
+            Err(e) => return Err(e),
+        };
+        let cut = match (pos, before, &policy) {
+            (Some(index), None, None) => refs.reflog(RefName::new(&full)?)?.delete_cut(index)?,
+            (None, Some(time), None) => {
+                let log = refs.reflog(RefName::new(&full)?)?;
+                // Git counts older entries, even for non-monotonic timestamps.
+                // Capture the selected line from the same snapshot for locked revalidation.
+                let mut newer = 0;
+                let mut matched = false;
+                for entry in log.checked_entries() {
+                    if entry?.timestamp < time || time == 0 {
+                        matched = true;
+                    } else {
+                        newer += 1;
+                    }
+                }
+                if !matched {
+                    continue;
+                }
+                log.delete_cut(newer)?
+            }
+            (None, None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
             _ => return Err(Error::invalid("invalid reflog selector")),
         };
         if matches!(RefName::new(&full)?.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
@@ -126,7 +212,7 @@ fn prune<H: HashKind>(
         }
         work.push((refs, full, cut));
     }
-    if work.is_empty() && !all {
+    if work.is_empty() && !all && !delete {
         return Ok(ExitStatus::Usage);
     }
     for (refs, name, cut) in work {

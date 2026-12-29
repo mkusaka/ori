@@ -41,6 +41,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
                 return Err(Error::invalid("cannot backfill with blob size limits"));
             }
             a if a.starts_with(b"--filter=tree:") => {
+                let filter = a.strip_prefix(b"--filter=").unwrap_or_default();
+                eprintln!("error: {} filter not supported by the path-walk API", String::from_utf8_lossy(filter));
                 return Err(Error::invalid("cannot backfill with these filter options"));
             }
             a if a.starts_with(b"--since=") => {
@@ -75,9 +77,18 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
         revisions.push(b"HEAD");
     }
     for arg in revisions {
-        range.add(ctx, &store, &mut history, arg)?;
+        if let Err(e) = range.add(ctx, &store, &mut history, arg) {
+            if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") {
+                return Err(Error::invalid(format!(
+                    "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+                    String::from_utf8_lossy(arg)
+                )));
+            }
+            return Err(e);
+        }
     }
-    let boundary = edges && (!range.negative.is_empty() || options.since.is_some());
+    // Edge hints come from excluded revisions, not the date cutoff.
+    let boundary = edges && !range.negative.is_empty();
     let first_parent = options.first_parent;
     let mut walk = history.excluding(&range.tips, &range.negative, options)?;
     let mut page = Page::default();
@@ -118,6 +129,10 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     ids.retain(|_| !present.next().unwrap_or(false));
     if ids.is_empty() {
         return Ok(ExitStatus::Success);
+    }
+    if std::env::var_os("GIT_NO_LAZY_FETCH").is_some_and(|v| !matches!(v.as_bytes(), b"0" | b"false" | b"no" | b"off"))
+    {
+        return Err(Error::invalid("lazy fetching disabled; some objects may not be available"));
     }
     if ids.len() > 50_000 {
         return Err(Error::unsupported("backfill multiple batches"));

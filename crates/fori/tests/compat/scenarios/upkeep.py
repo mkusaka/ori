@@ -120,6 +120,36 @@ def fsck(r):
     assert (r.root / '.git/lost-found/other' / oid).read_bytes() == body
 
 
+def promised(r):
+    seed(r)
+    ids = r.setup('rev-parse', 'HEAD', 'HEAD^{tree}')
+    pack = r.setup('pack-objects', '.git/objects/pack/pack', data=ids).strip().decode()
+    r.setup('prune-packed')
+    blob = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    loose = r.root / '.git/objects' / blob[:2] / blob[2:]
+    loose.unlink()
+    r.setup('config', 'remote.origin.promisor', 'true')
+    # Neither the configuration nor the marker alone promises the blob.
+    yield step('fsck', '--full')
+    marker = r.write(f'.git/objects/pack/pack-{pack}.promisor', b'')
+    yield step('fsck', '--full', '--strict')
+    yield step('fsck', '--connectivity-only')
+    yield step('fsck', '--no-full')
+    r.setup('config', 'remote.origin.promisor', 'false')
+    yield step('fsck', '--full')
+    r.setup('config', 'remote.origin.partialclonefilter', 'blob:none')
+    yield step('fsck', '--full')
+    # A new loose commit is not part of the promisor pack. Its private
+    # missing dependency must still be reported.
+    r.write('a', b'local replacement\n')
+    r.setup('commit', '-qam', 'local')
+    local = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    (r.root / '.git/objects' / local[:2] / local[2:]).unlink()
+    yield step('fsck', '--full')
+    yield step('fsck', '--connectivity-only')
+    assert marker.exists() and not loose.exists()
+
+
 def missing(r):
     oid = r.setup('hash-object', '-w', '--stdin', data=b'xyz').strip().decode()
     loose = r.root / '.git/objects' / oid[:2] / oid[2:]
@@ -338,7 +368,7 @@ def gc_expiry(r):
     r.setup('commit', '-qam', 'old')
     orphan = r.setup('rev-parse', 'HEAD').strip().decode()
     r.setup('reset', '--hard', 'HEAD^')
-    r.setup('update-ref', '-d', 'ORIG_HEAD')
+    assert r.setup('rev-parse', 'ORIG_HEAD').strip().decode() == orphan
     r.setup('config', 'gc.reflogExpire', 'all')
     yield step('gc', '--prune=now', '--no-detach')
     assert r.call(r.git, ['cat-file', '-e', orphan])[0] != 0
@@ -362,6 +392,15 @@ def maintain_refs(r):
     r.setup('tag', 'saved')
     r.setup('config', 'repack.updateServerInfo', 'false')
     task = ('maintenance', 'run', '--no-detach')
+    yield step('maintenance', '-h')
+    yield step('maintenance')
+    yield step('maintenance', 'bogus')
+    yield step(*task, '--task=unknown')
+    yield step(*task, '--task=gc', '--task=gc')
+    yield step(*task, '--schedule=annually')
+    yield step(*task, '--schedule=daily', '--auto')
+    yield step(*task, '--task=pack-refs', '--schedule=daily')
+    yield step('-c', 'maintenance.strategy=unknown', *task)
     yield step(*task, '--task=pack-refs')
     yield step(*task, '--task=reflog-expire')
     yield step(*task, '--task=gc', '--auto')
@@ -468,4 +507,4 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,
          'upkeep.maintain-refs': maintain_refs, 'upkeep.maintain-register': register,
          'upkeep.maintain-auto': maintain_auto,
-         'upkeep.fsck': fsck, 'upkeep.missing': missing}
+         'upkeep.fsck': fsck, 'upkeep.missing': missing, 'upkeep.promised': promised}

@@ -40,7 +40,7 @@ pub(super) fn default_remote(repo: &fori_repo::Repository) -> Result<&[u8]> {
     Ok(remote)
 }
 
-fn relative(base: &[u8], mut value: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn relative(base: &[u8], mut value: &[u8]) -> Result<Vec<u8>> {
     if base.is_empty() || base.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid superproject URL"));
     }

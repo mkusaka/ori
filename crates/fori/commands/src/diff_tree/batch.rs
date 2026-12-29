@@ -22,8 +22,9 @@ pub(super) struct Batches<'a, H: HashKind> {
     pub high: bool,
 }
 
-fn identical_move<H: HashKind>(opts: &Options, p: &Pair<H>) -> bool {
-    (opts.stat || opts.numstat) && !opts.unified.force_text && p.from.is_some() && p.old.id == p.new.id && blob(p.old)
+pub(super) fn unchanged_blob_stat<H: HashKind>(opts: &Options, p: &Pair<H>) -> bool {
+    // Even -a does not suppress binary detection for metadata-only stats.
+    (opts.stat || opts.numstat) && (p.from.is_some() || p.old.mode != p.new.mode) && p.old.id == p.new.id && blob(p.old)
 }
 
 fn blob<H: HashKind>(item: Item<H>) -> bool {
@@ -96,7 +97,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     if p.status == b'U' {
                         continue;
                     }
-                    if identical_move(opts, p) && q.content(p.old.id).is_none() {
+                    if unchanged_blob_stat(opts, p) && q.content(p.old.id).is_none() {
                         self.ids.push(p.old.id);
                     }
                     for item in [p.old, p.new] {
@@ -121,8 +122,7 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 let path = name(&q.paths, pair.path.clone())?;
                 let from = pair.from.clone().map(|r| name(&q.paths, r)).transpose()?;
                 let dirty = pair.dirty != *b"..";
-                let (old, new) = if identical_move(opts, pair) {
-                    // Stat needs the binary classification even for an exact rename.
+                let (old, new) = if unchanged_blob_stat(opts, pair) {
                     let data = body(&mut self.reader, q, pair.old, false, &mut self.old, &mut results)?;
                     (data, data)
                 } else if opts.bodies() && pair.status != b'U' && (pair.old.id != pair.new.id || dirty) {

@@ -270,12 +270,21 @@ impl<H: HashKind> View<'_, H> {
                     String::from_utf8_lossy(name)
                 ))
             };
-            if let Some((child, _)) =
-                self.stack(name).refs.range(prefix.clone()..).next().filter(|(n, _)| n.starts_with(&prefix))
+            if let Some((child, _)) = self
+                .stack(name)
+                .refs
+                .range(prefix.clone()..)
+                .take_while(|(n, _)| n.starts_with(&prefix))
+                .find(|(n, _)| Some(n.as_slice()) != moving)
             {
                 return Err(conflict(child));
             }
-            if delta.refs.range(prefix.clone()..).next().is_some_and(|(n, _)| n.starts_with(&prefix)) {
+            if delta
+                .refs
+                .range(prefix.clone()..)
+                .take_while(|(n, _)| n.starts_with(&prefix))
+                .any(|(n, _)| Some(n.as_slice()) != moving)
+            {
                 return Err(Error::invalid("reference has descendants"));
             }
             for pos in memchr::memchr_iter(b'/', name) {

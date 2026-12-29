@@ -36,13 +36,9 @@ pub(super) fn describe<H: HashKind>(
         } else {
             [b"Merge ".as_slice(), kind, b" '", opts.name, b"'"].concat()
         };
-        let dest = opts.into.or_else(|| branch.strip_prefix(b"refs/heads/"));
-        if let Some(dest) = dest
-            && !matches!(dest, b"main" | b"master")
-        {
-            title.extend_from_slice(b" into ");
-            title.extend_from_slice(dest);
-        }
+        // A detached HEAD is itself the destination name.
+        let dest = opts.into.unwrap_or_else(|| branch.strip_prefix(b"refs/heads/").unwrap_or(branch));
+        super::append_destination(&ctx.repo.config, dest, &mut title);
         title
     };
     if source.id != next {

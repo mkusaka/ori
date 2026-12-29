@@ -1,11 +1,13 @@
 //! One file's interactive decisions. Navigation never changes the index;
 //! assemble accepted pieces in source order, not in the order visited.
+use super::paint::Paint;
 use crate::output_error;
 use fori_core::{Error, Result};
 use std::io::{BufRead, Read, Write};
 
 struct Piece {
     text: Vec<u8>,
+    display: Option<Vec<u8>>,
     answer: Option<bool>,
     // Split pieces show both copies of shared context, but the combined
     // patch must apply it only once. Never coalesce unrelated equal lines.
@@ -53,11 +55,18 @@ fn split(piece: &Piece) -> Result<Vec<Piece>> {
         let change = matches!(line.first(), Some(b'+' | b'-'));
         if line.is_empty() || change && gap.is_some() {
             let bytes = data.get(begin..pos).ok_or_else(invalid)?;
-            let mut text =
-                format!("@@ -{old},{} +{new},{} @@\n", removed.saturating_add(common), added.saturating_add(common))
-                    .into_bytes();
+            let mut text = Vec::new();
+            for (sign, offset, count) in
+                [("@@ -", old, removed.saturating_add(common)), (" +", new, added.saturating_add(common))]
+            {
+                write!(text, "{sign}{offset}").map_err(output_error)?;
+                if count != 1 {
+                    write!(text, ",{count}").map_err(output_error)?;
+                }
+            }
+            text.extend_from_slice(b" @@\n");
             text.extend_from_slice(bytes);
-            pieces.push(Piece { text, answer: None, overlap });
+            pieces.push(Piece { text, display: None, answer: None, overlap });
             if line.is_empty() {
                 break;
             }
@@ -92,6 +101,7 @@ pub(crate) struct Pieces {
     mode: bool,
     prompt: &'static str,
     editable: bool,
+    paint: Paint,
     manual: bool,
     pub(super) backwards: bool,
 }
@@ -106,25 +116,62 @@ impl Pieces {
         let mut hunks = Vec::new();
         let has_mode = mode.is_some();
         if let Some(text) = mode {
-            hunks.push(Piece { text, answer: None, overlap: 0 });
+            hunks.push(Piece { text, display: None, answer: None, overlap: 0 });
         }
         let mut text = Vec::new();
         for line in patch.split_inclusive(|&c| c == b'\n') {
             if line.starts_with(b"@@ ") && !text.is_empty() {
-                hunks.push(Piece { text: std::mem::take(&mut text), answer: None, overlap: 0 });
+                hunks.push(Piece { text: std::mem::take(&mut text), display: None, answer: None, overlap: 0 });
             }
             text.extend_from_slice(line);
         }
         if !text.is_empty() {
-            hunks.push(Piece { text, answer: None, overlap: 0 });
+            hunks.push(Piece { text, display: None, answer: None, overlap: 0 });
         }
-        Self { hunks, current: 0, mode: has_mode, prompt, editable, manual: false, backwards: false }
+        Self {
+            hunks,
+            current: 0,
+            mode: has_mode,
+            prompt,
+            editable,
+            paint: Paint::default(),
+            manual: false,
+            backwards: false,
+        }
+    }
+    pub(super) fn decorate(&mut self, ctx: &crate::Context<'_>, paint: &Paint, header: &mut Vec<u8>) -> Result<()> {
+        self.paint = paint.clone();
+        if !paint.enabled() {
+            return Ok(());
+        }
+        let mut rendered = paint.render(header);
+        for hunk in &self.hunks {
+            rendered.extend_from_slice(&paint.render(&hunk.text));
+        }
+        let filtered = paint.filter(ctx, rendered)?;
+        let mut lines = filtered.split_inclusive(|&b| b == b'\n');
+        let mismatch = || Error::invalid("mismatched output from interactive.diffFilter");
+        let mut take = |text: &[u8]| -> Result<Vec<u8>> {
+            let mut display = Vec::new();
+            for _ in text.split_inclusive(|&b| b == b'\n') {
+                display.extend_from_slice(lines.next().ok_or_else(mismatch)?);
+            }
+            Ok(display)
+        };
+        *header = take(header)?;
+        for hunk in &mut self.hunks {
+            hunk.display = Some(take(&hunk.text)?);
+        }
+        if lines.next().is_some() {
+            return Err(mismatch());
+        }
+        Ok(())
     }
     pub(super) fn manual(mut self) -> Self {
         self.manual = true;
         if self.hunks.is_empty() {
             self.editable = false;
-            self.hunks.push(Piece { text: Vec::new(), answer: None, overlap: 0 });
+            self.hunks.push(Piece { text: Vec::new(), display: None, answer: None, overlap: 0 });
         }
         self
     }
@@ -135,6 +182,12 @@ impl Pieces {
         self.mode && self.hunks.first().is_some_and(|p| p.answer == Some(true))
     }
     pub(crate) fn assemble(&self) -> Result<Vec<u8>> {
+        self.selected(false)
+    }
+    pub(crate) fn assemble_reverse(&self) -> Result<Vec<u8>> {
+        self.selected(true)
+    }
+    fn selected(&self, reverse: bool) -> Result<Vec<u8>> {
         let mut selected = Vec::new();
         let mut previous = false;
         for piece in self.hunks.iter().skip(usize::from(self.mode)) {
@@ -153,9 +206,9 @@ impl Pieces {
             }
             previous = true;
         }
-        // apply searches around the new-side position. Recompute it after
-        // dropping or editing earlier hunks, otherwise repeated context can
-        // make an otherwise valid patch land on a different line.
+        // Apply searches around the destination position. For a reverse
+        // patch this is the '-' side. Preserve the source coordinate and
+        // count only accepted edits, even when context repeats.
         if self.hunks.len() > 1 && !selected.is_empty() {
             let mut rebased = Vec::with_capacity(selected.len());
             let mut delta = 0isize;
@@ -164,26 +217,34 @@ impl Pieces {
                     let mut words = header.splitn(3, |&c| c == b' ');
                     let old = words.next().ok_or_else(invalid)?;
                     let new = words.next().and_then(|w| w.strip_prefix(b"+")).ok_or_else(invalid)?;
-                    let original = old.split(|&c| c == b',').next().ok_or_else(invalid)?;
+                    let (source, target) = if reverse { (new, old) } else { (old, new) };
+                    let original = source.split(|&c| c == b',').next().ok_or_else(invalid)?;
                     let at =
                         std::str::from_utf8(original).ok().and_then(|s| s.parse::<usize>().ok()).ok_or_else(invalid)?;
                     let at = at
-                        .checked_add(usize::from(old.ends_with(b",0")))
+                        .checked_add(usize::from(source.ends_with(b",0")))
                         .and_then(|n| n.checked_add_signed(delta))
-                        .and_then(|n| n.checked_sub(usize::from(new.ends_with(b",0"))))
+                        .and_then(|n| n.checked_sub(usize::from(target.ends_with(b",0"))))
                         .ok_or_else(invalid)?;
                     rebased.extend_from_slice(b"@@ -");
-                    rebased.extend_from_slice(old);
-                    write!(rebased, " +{at}").map_err(output_error)?;
-                    if let Some(comma) = new.iter().position(|&c| c == b',') {
-                        rebased.extend_from_slice(new.get(comma..).ok_or_else(invalid)?);
+                    if !reverse {
+                        rebased.extend_from_slice(old);
+                        rebased.extend_from_slice(b" +");
+                    }
+                    write!(rebased, "{at}").map_err(output_error)?;
+                    if let Some(comma) = target.iter().position(|&c| c == b',') {
+                        rebased.extend_from_slice(target.get(comma..).ok_or_else(invalid)?);
+                    }
+                    if reverse {
+                        rebased.extend_from_slice(b" +");
+                        rebased.extend_from_slice(new);
                     }
                     rebased.push(b' ');
                     rebased.extend_from_slice(words.next().ok_or_else(invalid)?);
                 } else {
-                    match line.first() {
-                        Some(b'+') => delta = delta.saturating_add(1),
-                        Some(b'-') => delta = delta.saturating_sub(1),
+                    match (line.first(), reverse) {
+                        (Some(b'+'), false) | (Some(b'-'), true) => delta = delta.saturating_add(1),
+                        (Some(b'-'), false) | (Some(b'+'), true) => delta = delta.saturating_sub(1),
                         _ => (),
                     }
                     rebased.extend_from_slice(line);
@@ -221,6 +282,8 @@ impl Pieces {
             .and_then(|patch| crate::apply::selected(old, &patch, false, true))
             .is_ok_and(|image| image.is_some())
         {
+            let piece = self.hunks.get_mut(self.current).ok_or_else(invalid)?;
+            piece.display = self.paint.edited(&piece.text);
             self.advance(false);
             return Ok(true);
         }
@@ -289,9 +352,19 @@ impl Pieces {
                 None => "",
             };
             if print {
-                out.write_all(&piece.text).map_err(output_error)?;
+                if let Some(text) = &piece.display {
+                    out.write_all(text)
+                } else if self.paint.enabled() {
+                    out.write_all(&self.paint.render(&piece.text))
+                } else {
+                    out.write_all(&piece.text)
+                }
+                .map_err(output_error)?;
             }
+            let colours = &self.paint.interactive;
+            out.write_all(colours.slot("prompt", b"\x1b[1;34m")).map_err(output_error)?;
             write!(out, "({ordinal}/{n}) {prompt}{was} [{options}p,P,?]? ").map_err(output_error)?;
+            out.write_all(colours.reset()).map_err(output_error)?;
             let Some(line) = read(out, input)? else { return Ok(Step::Quit) };
             print = true;
             let Some((&key, arg)) = line.trim_ascii().split_first() else {
@@ -361,7 +434,9 @@ impl Pieces {
                 b'k' | b'j' if other => self.advance(key == b'k'),
                 b's' if split_ok => {
                     let parts = split(piece)?;
-                    writeln!(out, "Split into {} hunks.", parts.len()).map_err(output_error)?;
+                    out.write_all(colours.slot("header", b"\x1b[1m")).map_err(output_error)?;
+                    write!(out, "Split into {} hunks.", parts.len()).map_err(output_error)?;
+                    out.write_all(colours.reset()).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
                     self.hunks.splice(self.current..ordinal, parts);
                 }
                 b's' => {

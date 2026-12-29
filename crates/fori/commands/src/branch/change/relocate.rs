@@ -21,7 +21,10 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
         [from, to] => (*from, *to),
         _ => return Ok(ExitStatus::Usage),
     };
-    let old = branch_name(ctx, from)?;
+    // Porcelain rejects these names for creation, but a direct ref written
+    // by plumbing must still be repairable. Validate the full ref below.
+    let misnamed = opts.rename && (from == b"HEAD" || from.starts_with(b"-"));
+    let old = if misnamed { [b"refs/heads/".as_slice(), from].concat() } else { branch_name(ctx, from)? };
     let new = branch_name(ctx, to)?;
     let src = RefName::new(&old)?;
     let dest = RefName::new(&new)?;
@@ -36,16 +39,25 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             return Err(Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" }));
         }
     };
-    let expected = match store.read(dest)? {
+    let destination = store.read(dest)?;
+    let expected = match destination {
         Some(Target::Direct(id, _)) if old == new => Expected::Id(id),
         None => Expected::Missing,
+        // A dangling symref does not occupy a branch name. Replace the link
+        // itself, conditional on its exact target, never its missing referent.
+        Some(Target::Symbolic(ref target)) if store.resolve(dest)?.id.is_none() => {
+            Expected::Symbolic(RefName::new(target)?)
+        }
         Some(_) if !opts.force => {
             return Err(Error::invalid(format!("a branch named '{}' already exists", String::from_utf8_lossy(to))));
         }
         Some(Target::Direct(id, _)) => Expected::Id(id),
         _ => return Err(Error::unsupported("overwrite symbolic branch")),
     };
+    // Only an existing destination is a forced update. An unborn HEAD
+    // can point at the missing destination after a partial worktree rename.
     if old != new
+        && matches!(expected, Expected::Id(_))
         && let Some((path, _)) = in_use(ctx, store, &new)?
     {
         return Err(Error::invalid(format!(
@@ -69,7 +81,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
                 }
             }
             if matches!(store.read(RefName::new(&wt.head)?)?,Some(Target::Symbolic(s)) if s==old) {
-                heads.push(refs::worktree_store::<H>(ctx, &wt.dir)?);
+                heads.push((refs::worktree_store::<H>(ctx, &wt.dir)?, wt.root.clone()));
             }
         }
     }
@@ -90,9 +102,22 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             message: &message,
         };
         let target = Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: &message };
-        refs::relocate(ctx, &[source, target])?;
+        refs::relocate(ctx, &[source, target]).map_err(|error| {
+            if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '")) {
+                eprintln!("error: {error}");
+                Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" })
+            } else {
+                error
+            }
+        })?;
     }
-    for store in heads {
+    if misnamed {
+        eprintln!("warning: renamed a misnamed branch '{}' away", String::from_utf8_lossy(from));
+    }
+    // The branch is already published. A locked HEAD must not prevent
+    // other worktrees from following it to its new name.
+    let mut failed = false;
+    for (store, root) in heads {
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             // refs_update_symref reports the null old ID to transaction hooks.
@@ -101,7 +126,17 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             follow: Follow::NoDeref,
             message: &message,
         };
-        refs::publish(ctx, &*store, &[edit], false)?;
+        if let Err(error) = refs::publish(ctx, &*store, &[edit], false) {
+            eprintln!("error: {error}");
+            eprintln!("error: HEAD of working tree {} is not updated", root.display());
+            failed = true;
+        }
+    }
+    if failed {
+        return Err(Error::invalid(format!(
+            "branch renamed to {}, but HEAD is not updated",
+            String::from_utf8_lossy(to)
+        )));
     }
     let old = [b"branch.".as_slice(), from].concat();
     let new = [b"branch.".as_slice(), to].concat();

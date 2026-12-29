@@ -130,7 +130,14 @@ impl TempFile {
         Err(Error::invalid("cannot find an unused temporary file name"))
     }
 
-    fn create(path: PathBuf, mode: FileMode) -> Result<Self> {
+    /// Reserve an exact staging name exclusively. An existing file, including
+    /// another writer's abandoned staging file, is never opened or removed.
+    pub fn create(path: PathBuf, mode: FileMode) -> Result<Self> {
+        let path = if path.is_absolute() {
+            path
+        } else {
+            std::path::absolute(&path).map_err(|e| Error::io("resolve", &path, e))?
+        };
         listen()?;
         let mut files = live();
         let file = OpenOptions::new()

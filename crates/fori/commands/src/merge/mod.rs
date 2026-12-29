@@ -24,6 +24,22 @@ pub(crate) use forward::{preflight_pull, pull, run};
 mod messages;
 pub(super) use messages::{display, submodule_advice};
 
+/// Explicit patterns replace the built-in defaults; an empty entry
+/// clears patterns accumulated from earlier configuration sources.
+pub(crate) fn append_destination(config: &Config, dest: &[u8], title: &mut Vec<u8>) {
+    let mut suppressed = None;
+    for word in config.all("merge.suppressdest") {
+        suppressed = Some(match word {
+            None | Some(b"") => false,
+            Some(pattern) => suppressed == Some(true) || fori_repo::Pattern::new(pattern, true, false).matches(dest),
+        });
+    }
+    if !suppressed.unwrap_or(matches!(dest, b"main" | b"master")) {
+        title.extend_from_slice(b" into ");
+        title.extend_from_slice(dest);
+    }
+}
+
 pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
     let style = match config.get("merge.conflictstyle") {
         None | Some(b"merge") => Style::Merge,

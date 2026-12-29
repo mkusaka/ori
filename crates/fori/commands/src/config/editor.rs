@@ -21,7 +21,7 @@ pub(super) fn edit_config(config: &fori_repo::Config, cwd: &Path, path: &Path) -
     launch(program(config)?, cwd, path, None)
 }
 
-fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Context<'_>>) -> Result<()> {
+pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Context<'_>>) -> Result<()> {
     if editor == ":" {
         return Ok(());
     }

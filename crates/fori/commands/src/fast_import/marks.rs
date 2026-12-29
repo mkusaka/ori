@@ -12,7 +12,11 @@ pub(super) struct Marks<H: HashKind>(BTreeMap<u64, Id<H>>);
 
 fn number(token: &[u8]) -> Result<u64> {
     let bad = || Error::invalid("expected non-zero mark");
-    let value = decimal(token.strip_prefix(b":").ok_or_else(bad)?)?;
+    let digits = token.strip_prefix(b":").ok_or_else(bad)?;
+    if !digits.iter().all(u8::is_ascii_digit) {
+        return Err(Error::invalid("missing space after mark"));
+    }
+    let value = decimal(digits)?;
     if value == 0 {
         return Err(bad());
     }

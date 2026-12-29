@@ -101,15 +101,18 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     continue;
                 }
             }
-            let edits = parse::<H>(ctx, &options, &data, &decoded)?;
-            if line == b"abort" || (eof && started) {
+            let mut edits = parse::<H>(ctx, &options, &data, &decoded)?;
+            let aborting = line == b"abort" || (eof && started);
+            let linked = if aborting { None } else { super::super::linked_store(ctx, &mut edits)? };
+            let store = linked.as_deref().unwrap_or(&*store);
+            if aborting {
                 abort(ctx, &edits)?;
                 if !eof {
                     reply(&mut output, "abort")?;
                 }
             } else if line == b"prepare" {
                 let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)?;
-                let held = proposal.prepare(&*store)?;
+                let held = proposal.prepare(store)?;
                 reply(&mut output, "prepare")?;
                 if record(&mut input, end, &mut line)?.is_none() {
                     held.abort();
@@ -127,7 +130,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     _ => return Err(Error::invalid("prepared transactions can only be closed")),
                 }
             } else {
-                publish(ctx, &*store, &edits, options.create_log)?;
+                publish(ctx, store, &edits, options.create_log)?;
                 if !eof {
                     reply(&mut output, "commit")?;
                 }

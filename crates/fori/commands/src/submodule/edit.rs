@@ -39,7 +39,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
         return Err(Error::unsupported("submodule edit from subdirectory"));
     }
     let root = ctx.root()?;
-    let dir = mapping::directory(root, path)?;
+    mapping::directory(root, path)?;
     let file = root.join(".gitmodules");
     let (bytes, permissions) = mapping::contents(root)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let manifest = mapping::parse(&bytes)?;
@@ -52,28 +52,20 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
     })?;
     let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 module name"))?;
     let key = format!("submodule.{name}.{}", if url { "url" } else { "branch" });
-    let sync =
-        url && ctx.repo.config.boolean(&format!("submodule.{name}.active"), ctx.repo.config.raw(&key).is_some())?;
-    if url && ctx.repo.config.raw("submodule.active").is_some() {
-        return Err(Error::unsupported("active submodule pathspec"));
-    }
-    let resolved = if sync { value.map(|raw| super::url::resolve(ctx, raw)).transpose()? } else { None };
-    if sync {
-        match dir.join(".git").symlink_metadata() {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-            _ => return Err(Error::unsupported("populated submodule URL synchronization")),
-        }
-        let local = ctx.repo.layout.common_dir.join("config");
-        if !local.symlink_metadata().is_ok_and(|m| m.is_file()) {
-            return Err(Error::invalid("expected regular repository config"));
-        }
-    }
+    let sync = url && super::Selection::new(ctx, &[])?.active(ctx, module.name, path)?;
     let mut updated = Vec::new();
     let req = Request::Pair { key: key.as_bytes(), value, matcher: Matcher::Any, all: false, append: false };
     if config::edit::rewrite(&bytes, req, &mut updated)? != Outcome::Changed {
         return Ok(ExitStatus::Failure);
     }
     mapping::by_path(&mapping::parse(&updated)?)?;
+    let mut plan = super::sync::Plan { quiet, ..Default::default() };
+    if sync && let Some(raw) = value {
+        match ctx.repo.layout.format {
+            fori_core::Format::Sha1 => plan.add::<fori_core::Sha1>(ctx, path, module.name, raw, None, 0)?,
+            fori_core::Format::Sha256 => plan.add::<fori_core::Sha256>(ctx, path, module.name, raw, None, 0)?,
+        }
+    }
     let mut lock = match Lock::take(&file, FileMode::Normal) {
         Ok(lock) => lock,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
@@ -90,14 +82,11 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
     }
     lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
     lock.write_all(&updated).map_err(|e| Error::io("write", &file, e))?;
+    let configs = plan.prepare()?;
     lock.commit()?;
-    if sync {
-        if !quiet {
-            writeln!(ctx.out, "Synchronizing submodule url for '{}'", String::from_utf8_lossy(path))
-                .map_err(output_error)?;
-        }
-        config::set_local(ctx, key.as_bytes(), resolved.as_deref())
-            .map_err(|e| Error::invalid(format!(".gitmodules updated, failed to register URL: {e}")))?;
+    for config in configs {
+        config.commit()?;
     }
+    ctx.out.write_all(&plan.messages).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }
