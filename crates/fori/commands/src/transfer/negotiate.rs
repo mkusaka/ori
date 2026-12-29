@@ -11,21 +11,30 @@ use std::{
 };
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) enum Algorithm {
+pub(crate) enum Algorithm {
     Consecutive,
     Skipping,
     Noop,
 }
 
 impl Algorithm {
-    pub(super) fn parse(config: &fori_repo::Config) -> Result<Self> {
-        match config.raw("fetch.negotiationalgorithm") {
-            None if config.boolean("feature.experimental", false)? => Ok(Self::Skipping),
-            None | Some(Some(b"default" | b"consecutive")) => Ok(Self::Consecutive),
-            Some(Some(b"skipping")) => Ok(Self::Skipping),
-            Some(Some(b"noop")) => Ok(Self::Noop),
-            _ => Err(Error::invalid("unknown fetch negotiation algorithm")),
+    pub(crate) fn parse(config: &fori_repo::Config) -> Result<Self> {
+        if let Some(value) = config.raw("fetch.negotiationalgorithm") {
+            let value = value.ok_or_else(|| Error::invalid("missing value for 'fetch.negotiationalgorithm'"))?;
+            if value.eq_ignore_ascii_case(b"consecutive") {
+                return Ok(Self::Consecutive);
+            }
+            if value.eq_ignore_ascii_case(b"skipping") {
+                return Ok(Self::Skipping);
+            }
+            if value.eq_ignore_ascii_case(b"noop") {
+                return Ok(Self::Noop);
+            }
+            if !value.eq_ignore_ascii_case(b"default") {
+                return Err(Error::invalid("unknown fetch negotiation algorithm"));
+            }
         }
+        Ok(if config.boolean("feature.experimental", false)? { Self::Skipping } else { Self::Consecutive })
     }
 }
 

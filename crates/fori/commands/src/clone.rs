@@ -38,7 +38,7 @@ struct Options<'a> {
     recursive: bool,
     jobs: Option<usize>,
     remote_submodules: bool,
-    also_filter: bool,
+    also_filter: Option<bool>,
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
     no_checkout: bool,
@@ -210,8 +210,8 @@ fn prepare<'a>(
             b"--no-local" => opts.local = Some(false),
             b"--remote-submodules" => opts.remote_submodules = true,
             b"--no-remote-submodules" => opts.remote_submodules = false,
-            b"--also-filter-submodules" => opts.also_filter = true,
-            b"--no-also-filter-submodules" => opts.also_filter = false,
+            b"--also-filter-submodules" => opts.also_filter = Some(true),
+            b"--no-also-filter-submodules" => opts.also_filter = Some(false),
             b"--recurse-submodules" | b"--recursive" => opts.recursive = true,
             b"--no-recurse-submodules" | b"--no-recursive" => opts.recursive = false,
             b"--reject-shallow" => opts.reject_shallow = true,
@@ -240,7 +240,7 @@ fn prepare<'a>(
         return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
-    if opts.also_filter && (!opts.recursive || opts.filter.is_none()) {
+    if opts.also_filter == Some(true) && (!opts.recursive || opts.filter.is_none()) {
         return Err(Error::invalid("--also-filter-submodules requires --filter and --recurse-submodules"));
     }
     if opts.init.bare && opts.init.separate.is_some() {
@@ -331,10 +331,17 @@ fn prepare<'a>(
             }
             // Local clone checks ownership of the source git directory,
             // not its worktree. Resolve a gitfile without probing parents.
-            let source = match Repository::resolve_git_dir(cwd, &dir.join(".git"))? {
+            // Keep the unsuffixed spelling for the remote URL.
+            let probe = |dir: &Path| match Repository::resolve_git_dir(cwd, &dir.join(".git"))? {
+                Some(git) => Ok(Some(git)),
+                None => Repository::resolve_git_dir(cwd, dir),
+            };
+            let source = match probe(&dir)? {
                 Some(git) => git,
                 None => {
-                    Repository::resolve_git_dir(cwd, &dir)?.ok_or_else(|| Error::invalid("not a local repository"))?
+                    let mut suffixed = dir.into_os_string();
+                    suffixed.push(".git");
+                    probe(Path::new(&suffixed))?.ok_or_else(|| Error::invalid("not a local repository"))?
                 }
             };
             let source_args = reference::protected(cwd, config, overrides);
@@ -549,11 +556,14 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     let opts = &request.opts;
     let recursive = opts.recursive;
     let quiet = opts.init.quiet;
-    let policy = (opts.remote_submodules || opts.also_filter || opts.jobs.is_some()).then_some(modules::Policy {
+    let also_filter = opts.also_filter.unwrap_or(request.config.boolean("clone.filtersubmodules", false)?);
+    let policy = modules::Policy {
         jobs: opts.jobs,
         remote: opts.remote_submodules,
-        filter: opts.filter.filter(|_| opts.also_filter),
-    });
+        single: opts.single,
+        refs: opts.init.refs,
+        filter: opts.filter.filter(|_| also_filter),
+    };
     let Some(checkout) = download::<H>(request, peer, out)? else {
         return Ok(ExitStatus::Success);
     };
@@ -570,11 +580,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         return Ok(ExitStatus::Code(code));
     }
     if recursive {
-        if let Some(policy) = policy {
-            modules::populate_with::<H>(&mut ctx, &url, quiet, 0, policy)?;
-        } else {
-            modules::populate::<H>(&mut ctx, &url, quiet, 0)?;
-        }
+        modules::populate::<H>(&mut ctx, &url, quiet, 0, policy)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -614,6 +620,7 @@ fn download<'a, H: HashKind>(
         recursive: opts.recursive,
         no_tags: opts.no_tags,
     };
+    let sticky = opts.recursive && config.boolean("submodule.stickyrecursiveclone", false)?;
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
     let (git, _, pending) = init.create(cwd, &dest, config)?;
     // This is the private repository just initialized by this operation,
@@ -637,6 +644,9 @@ fn download<'a, H: HashKind>(
         return Err(Error::invalid("unexpected clone repository"));
     }
     crate::trace::local(&ctx.repo.config);
+    if sticky {
+        config::set_local(&ctx, b"submodule.recurse", Some(b"true"))?;
+    }
     if !opts.alternates.is_empty() {
         local::borrow_objects(&opts.alternates, &ctx.repo.layout.objects_dir)?;
     }

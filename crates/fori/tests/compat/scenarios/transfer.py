@@ -688,6 +688,32 @@ def fetch_description(r):
                'refs/heads/*:refs/crazyheads/*', 'refs/others/*:refs/heads/*')
 
 
+def incomplete_tip(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    r.write('dir/new', b'new blob\n')
+    r.setup('add', 'dir/new')
+    r.setup('commit', '-qm', 'new tree')
+    for spec in ('HEAD', 'HEAD:', 'HEAD:dir'):
+        oid = r.setup('rev-parse', spec).decode().strip()
+        path = f'.git/objects/{oid[:2]}/{oid[2:]}'
+        r.write('../client/'+path, (r.cwd/path).read_bytes())
+    # A valid but empty pack cannot repair the missing blob or advance the ref.
+    header = r.setup('bundle', 'create', '-', 'main').split(b'\n\n', 1)[0]
+    r.write('../empty.bundle', header + b'\n\n' + r.setup('pack-objects', '--stdout'))
+    yield step('-C', '../client', 'fetch', '../empty.bundle', 'main:refs/remotes/origin/main')
+    yield step('-C', '../client', 'rev-parse', 'origin/main')
+    yield step('-C', '../client', 'fetch', '-q', 'origin')
+    yield step('-C', '../client', 'cat-file', 'blob', 'origin/main:dir/new')
+    r.setup('-C', '../client', 'fsck', '--full', '--strict')
+
+
+def negotiation_config(r):
+    r.write('.git/FETCH_HEAD', b'old\n')
+    yield step('-c', 'fetch.negotiationAlgorithm', 'fetch')
+    yield step('-c', 'fetch.negotiationAlgorithm=SKIPPING', 'fetch', '.')
+
+
 def fetch_no_default(r):
     seed(r)
     r.setup('checkout', '--detach', '-q')
@@ -736,7 +762,14 @@ def fetch_all(r):
     r.setup('fsck', '--full', '--strict')
 
 
-def recursive_clone(r):
+def sticky_clone(r):
+    seed(r)
+    yield step('-c', 'submodule.stickyRecursiveClone=true', 'clone', '-q', '--template=',
+               '--recurse-submodules', '.', '../copy')
+    yield step('-C', '../copy', 'config', '--local', '--get', 'submodule.recurse')
+
+
+def recursive_clone(r, options=None):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     template = r.write('../templates/info/exclude', b'ignore-me\n').parent.parent
@@ -746,7 +779,21 @@ def recursive_clone(r):
     r.setup('submodule', 'add', './sub', 'sub')
     r.setup('commit', '-qm', 'add submodule')
     r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next')
-    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../recursive')
+    if options == 'filter':
+        for source in ('.', 'sub'):
+            r.setup('-C', source, 'config', 'uploadpack.allowFilter', 'true')
+        yield step('-c', 'protocol.file.allow=always', '-c', 'clone.filterSubmodules=true', 'clone', '-q',
+                   '--recurse-submodules', '--filter=blob:none', r.cwd.as_uri(), '../recursive')
+        yield step('-C', '../recursive/sub', 'config', 'remote.origin.partialclonefilter')
+    elif options == 'storage':
+        other = 'reftable' if refs == 'files' else 'files'
+        r.setup('-C', 'sub', 'branch', 'other')
+        yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '--single-branch',
+                   '--ref-storage-format='+other, '.', '../recursive')
+        yield step('-C', '../recursive/sub', 'rev-parse', '--show-ref-storage-format')
+        yield step('-C', '../recursive/sub', 'for-each-ref', '--format=%(refname)', 'refs/remotes')
+    else:
+        yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules', '.', '../recursive')
     for path in ('../recursive', '../recursive/sub'):
         r.setup('-C', path, 'fsck', '--full', '--strict')
         assert not r.setup('-C', path, 'status', '--porcelain')
@@ -973,6 +1020,23 @@ cat >> phases
     yield step('fetch', '-q', '--porcelain', '--atomic', '../incremental.bundle', 'main:refs/remotes/peer/main')
     assert r.setup('rev-parse', 'refs/remotes/peer/main') == src('rev-parse', 'HEAD')
     r.setup('fsck', '--full', '--strict')
+
+
+def clone_corrupt_ref(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '--ref-format=files', '.', '../source.git')
+    r.setup('-C', '../source.git', 'remote', 'remove', 'origin')
+    r.write('../source.git/refs/heads/topic', b'a\n')
+    yield step('clone', '-q', '../source.git', '../copy')
+
+
+def clone_implicit_suffix(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--bare', '--ref-format='+refs, '.', '../source.git')
+    r.setup('-C', '../source.git', 'remote', 'remove', 'origin')
+    yield step('clone', '-q', '--shared', '--template=', '--ref-format='+refs, '../source', '../copy')
+    yield step('-C', '../copy', 'remote', 'get-url', 'origin')
 
 
 def clone_detached_source(r):
@@ -1915,6 +1979,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'clone.alternates': clone_alternates,
+         'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
@@ -1928,6 +1993,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
+         'clone.sticky': sticky_clone, 'clone.recursive-options': lambda r: recursive_clone(r, 'storage'),
+         'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'),
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'remote.update': remote_update, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.alternates': push_alternates,
          'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
@@ -1943,6 +2010,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'fetch.set-upstream': fetch_set_upstream,
+         'fetch.incomplete-tip': incomplete_tip, 'fetch.negotiation-config': negotiation_config,
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
          'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,

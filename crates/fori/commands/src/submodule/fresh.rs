@@ -158,7 +158,13 @@ impl<H: HashKind> Fresh<H> {
     }
 
     /// Add keeps the cloned branch attached, unlike update's detached checkout.
-    pub(super) fn attach(self, ctx: &Context<'_>, quiet: bool, branch: Option<&[u8]>) -> Result<()> {
+    pub(super) fn attach(
+        self,
+        ctx: &Context<'_>,
+        quiet: bool,
+        branch: Option<&[u8]>,
+        refs: Option<fori_repo::RefStorage>,
+    ) -> Result<()> {
         if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
@@ -168,7 +174,8 @@ impl<H: HashKind> Fresh<H> {
         let client =
             Standalone { cwd: ctx.cwd.clone(), config: self.config, overrides: ctx.overrides.clone(), out: &mut sink };
         let Source::Clone(source) = self.source else { return Err(Error::invalid("expected new submodule")) };
-        let mut child = clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, None)?;
+        let policy = clone::modules::Policy { refs, ..Default::default() };
+        let mut child = clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, policy)?;
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
@@ -445,7 +452,7 @@ impl<H: HashKind> Fresh<H> {
         quiet: bool,
         checkout: bool,
         top: &Path,
-        filter: Option<fori_net::protocol::BlobFilter>,
+        policy: clone::modules::Policy,
     ) -> Result<()> {
         let source = match self.source {
             Source::Clone(source) => source,
@@ -489,7 +496,7 @@ impl<H: HashKind> Fresh<H> {
             self.admin,
             quiet,
             checkout.then_some(self.target),
-            filter,
+            policy,
         )?;
         if !checkout {
             return Ok(());
@@ -512,7 +519,7 @@ impl<H: HashKind> Fresh<H> {
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = self.dir;
             for nested in self.nested {
-                nested.install(&mut child, quiet, true, top, filter)?;
+                nested.install(&mut child, quiet, true, top, policy)?;
             }
         }
         Ok(())
@@ -577,6 +584,6 @@ fn helper_clone<H: HashKind>(
         .filter(|e| e.mode == 0o160000)
         .ok_or_else(|| Error::invalid("missing gitlink"))?;
     let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
-    plan.install(ctx, quiet, false, &ctx.cwd.clone(), filter)?;
+    plan.install(ctx, quiet, false, &ctx.cwd.clone(), clone::modules::Policy { filter, ..Default::default() })?;
     Ok(ExitStatus::Success)
 }

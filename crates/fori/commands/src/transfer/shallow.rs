@@ -118,6 +118,30 @@ impl<H: HashKind> Boundary<H> {
     pub(super) fn connected(&self, store: &ObjectStore<H>, tip: Id<H>, haves: &[Id<H>]) -> Result<bool> {
         reachable(store, tip, &self.original, haves, Some(&self.current))
     }
+    // A dangling commit or subtree is not evidence that its descendants arrived.
+    // Only existing tips stop the walk; shallow commits still require their trees.
+    pub(super) fn verify_objects(&self, store: &ObjectStore<H>, tips: &[Id<H>], haves: &[Id<H>]) -> Result<()> {
+        let mut pending: Vec<_> = tips.iter().map(|&id| (id, None)).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut reader = store.reader();
+        let mut data = Vec::new();
+        while let Some((id, expected)) = pending.pop() {
+            if haves.binary_search(&id).is_ok() || !seen.insert((id, expected)) {
+                continue;
+            }
+            let (kind, _) = reader.stored_header(&id)?;
+            if expected.is_some_and(|want| want != kind) {
+                return Err(Error::corrupt(format!("unexpected object type for {id}")));
+            }
+            if kind != ObjectKind::Blob {
+                reader.read(&id, &mut data)?;
+                crate::fsck::links(kind, &data, self.current.contains(&id), |child, kind| {
+                    pending.push((child, Some(kind)));
+                })?;
+            }
+        }
+        Ok(())
+    }
     pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Publication<'_, H>> {
         // A shallow server advertises roots of unrelated branches as
         // well. Only record roots present in the verified clone pack.

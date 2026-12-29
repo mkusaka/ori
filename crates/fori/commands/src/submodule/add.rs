@@ -24,11 +24,13 @@ struct Add<'a> {
     branch: Option<&'a [u8]>,
     force: bool,
     quiet: bool,
+    refs: Option<fori_repo::RefStorage>,
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
+    let mut refs = None;
     while let Some(&arg) = iter.peek() {
         match arg {
             b"--" => {
@@ -37,15 +39,20 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
             }
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
-            b"-b" | b"--branch" | b"--name" => {
+            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == b"--name" {
+                if arg == b"--ref-storage-format" {
+                    refs = Some(crate::init::storage(value)?);
+                } else if arg == b"--name" {
                     name = Some(value)
                 } else {
                     branch = Some(value)
                 }
                 continue;
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--ref-storage-format=") => {
+                refs = Some(crate::init::storage(value)?)
             }
             a if a.starts_with(b"--name=") => name = a.strip_prefix(b"--name="),
             a if a.starts_with(b"--branch=") => branch = a.strip_prefix(b"--branch="),
@@ -84,7 +91,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;
-    let opts = Add { path, name, url, branch, force, quiet };
+    let opts = Add { path, name, url, branch, force, quiet, refs };
     match ctx.repo.layout.format {
         Format::Sha1 => opts.execute::<Sha1>(ctx),
         Format::Sha256 => opts.execute::<Sha256>(ctx),
@@ -110,6 +117,45 @@ impl Add<'_> {
         let mut registration = Vec::new();
         pair(&mut registration, name, "url", self.url)?;
         mapping::parse(&registration)?;
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let original = mapping::contents(root)?;
+        let mut manifest = original.as_ref().map(|(data, _)| data.clone()).unwrap_or_default();
+        let current = mapping::for_add(&manifest)?;
+        let modules = mapping::by_path(&current)?;
+        if modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name) {
+            return Err(Error::unsupported("existing submodule mapping"));
+        }
+        let mut tracked = false;
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
+                return Err(Error::unsupported("submodule add with special index entries"));
+            }
+            if entry.path == b".gitmodules" {
+                tracked = true;
+                if entry.mode != 0o100644
+                    || original.is_none()
+                    || entry.id != hash_object::<H>(ObjectKind::Blob, &manifest)?
+                {
+                    return Err(Error::unsupported("modified .gitmodules"));
+                }
+            }
+            if entry.path == self.path || entry.path.strip_prefix(self.path).is_some_and(|s| s.starts_with(b"/")) {
+                if !self.force {
+                    return Err(Error::invalid(format!(
+                        "'{}' already exists in the index",
+                        String::from_utf8_lossy(self.path)
+                    )));
+                }
+                return Err(Error::unsupported("submodule add index overlap"));
+            }
+            if self.path.strip_prefix(entry.path).is_some_and(|s| s.starts_with(b"/")) {
+                return Err(Error::unsupported("submodule add index overlap"));
+            }
+        }
+        if !tracked && original.is_some() {
+            return Err(Error::unsupported("untracked .gitmodules"));
+        }
         let resolved = url::resolve(ctx, self.url)?;
         let (child, fresh, head) = if let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? {
             let child = Repository::discover_child(&dir, &ctx.overrides)?;
@@ -146,39 +192,6 @@ impl Add<'_> {
             || hooks.configured("post-index-change")?.next().is_some()
         {
             return Err(Error::unsupported("submodule add configuration"));
-        }
-        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-        let original = mapping::contents(root)?;
-        let mut manifest = original.as_ref().map(|(data, _)| data.clone()).unwrap_or_default();
-        let current = mapping::for_add(&manifest)?;
-        let modules = mapping::by_path(&current)?;
-        if modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name) {
-            return Err(Error::unsupported("existing submodule mapping"));
-        }
-        let mut tracked = false;
-        for slot in base.index.slots() {
-            let entry = base.index.entry(slot)?;
-            if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
-                return Err(Error::unsupported("submodule add with special index entries"));
-            }
-            if entry.path == b".gitmodules" {
-                tracked = true;
-                if entry.mode != 0o100644
-                    || original.is_none()
-                    || entry.id != hash_object::<H>(ObjectKind::Blob, &manifest)?
-                {
-                    return Err(Error::unsupported("modified .gitmodules"));
-                }
-            }
-            if entry.path == self.path
-                || entry.path.strip_prefix(self.path).is_some_and(|s| s.starts_with(b"/"))
-                || self.path.strip_prefix(entry.path).is_some_and(|s| s.starts_with(b"/"))
-            {
-                return Err(Error::unsupported("submodule add index overlap"));
-            }
-        }
-        if !tracked && original.is_some() {
-            return Err(Error::unsupported("untracked .gitmodules"));
         }
         let mut cleaner = Cleaner::new(&ctx.repo, &base.index)?;
         if cleaner.would_convert(b".gitmodules")? {
@@ -253,7 +266,7 @@ impl Add<'_> {
         checked.publish_paths(ctx, || {
             let mut stats = Vec::with_capacity(2);
             if let Some(plan) = fresh {
-                plan.attach(ctx, self.quiet, self.branch)?;
+                plan.attach(ctx, self.quiet, self.branch, self.refs)?;
                 let dir =
                     tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing fresh submodule"))?;
                 stats.push((self.path.to_vec(), dir.stat));

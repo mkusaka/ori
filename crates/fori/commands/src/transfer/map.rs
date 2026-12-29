@@ -42,10 +42,13 @@ impl<H: HashKind> Listing<H> {
             list.record(b"HEAD", id, None);
         }
         crate::ranges::ref_pages(&*refs, b"refs/", |page| {
+            if let Some(name) = page.broken().next() {
+                return Err(Error::invalid(format!(
+                    "'{}' has neither a valid OID nor a target",
+                    String::from_utf8_lossy(name)
+                )));
+            }
             for row in page.rows() {
-                if row.id.is_null() {
-                    return Err(Error::corrupt("invalid local reference"));
-                }
                 list.record(row.name, row.id, None);
             }
             Ok(())

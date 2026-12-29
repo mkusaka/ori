@@ -280,6 +280,8 @@ fn receive<H: HashKind>(
     }
     let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
     let ordinary = options.source == Source::Fetch && depth.is_none();
+    let updating = options.source == Source::UpdateShallow && depth.is_none();
+    let check_objects = (ordinary || updating) && options.receive.promisor.is_none() && !options.existing_promises;
     if options.refetch || options.algorithm == Algorithm::Noop {
         haves.clear();
     } else {
@@ -303,11 +305,29 @@ fn receive<H: HashKind>(
     if depth.is_none() && !options.refetch {
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
-        if ordinary || options.source == Source::UpdateShallow {
+        if ordinary || updating {
+            // Tags and custom refs can bound a local walk without being negotiation haves.
+            let mut local = std::collections::HashSet::new();
+            if check_objects && wants.iter().zip(&present).any(|(id, found)| *found && haves.binary_search(id).is_err())
+            {
+                ranges::ref_pages(refs, b"refs/", |page| {
+                    local.extend(page.rows().map(|row| row.id));
+                    Ok(())
+                })?;
+            }
             for (&id, found) in wants.iter().zip(&mut present) {
-                if *found && haves.binary_search(&id).is_err() {
-                    *found = boundary.connected(store, id, &haves)?;
+                if !*found || haves.binary_search(&id).is_ok() || local.contains(&id) {
+                    continue;
                 }
+                *found = if check_objects {
+                    match boundary.verify_objects(store, &[id], &haves) {
+                        Ok(()) => true,
+                        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => false,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    boundary.connected(store, id, &haves)?
+                };
             }
         }
         let mut present = present.into_iter();
@@ -330,7 +350,11 @@ fn receive<H: HashKind>(
             receive.keep = None;
             let incoming = store.receive(source.pack, &receive)?;
             let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
-            return Ok(Receipt::Success(Installation::InstalledPack(verified.install()?)));
+            let installed = verified.install()?;
+            if check_objects {
+                boundary.verify_objects(store, &wants, &haves)?;
+            }
+            return Ok(Receipt::Success(Installation::InstalledPack(installed)));
         }
     };
     if options.receive.fix_thin {
@@ -344,7 +368,6 @@ fn receive<H: HashKind>(
     };
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
     let accept_boundary = options.source != Source::Fetch;
-    let updating = options.source == Source::UpdateShallow && depth.is_none();
     if !session.shallow.is_empty() && options.source == Source::RejectShallow {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
     }
@@ -406,6 +429,9 @@ fn receive<H: HashKind>(
         return Ok(Receipt::Success(installed));
     }
     let installed = install(options, store, &boundary, stream, keep, &wants)?;
+    if check_objects {
+        boundary.verify_objects(store, &wants, &haves)?;
+    }
     if ordinary && boundary.changed() {
         let mut rejected = Vec::new();
         for id in wants {

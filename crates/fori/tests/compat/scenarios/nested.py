@@ -199,6 +199,31 @@ def directory_collision(r, merge=None, absorb=False, replay=None):
     yield step('diff-files', '--raw')
 
 
+def mixed_storage(r):
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    other = 'reftable' if refs == 'files' else 'files'
+    template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '-b', 'main', '../source')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'first')
+    r.setup('remote', 'add', 'origin', r.cwd.as_uri())
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--ref-storage-format='+other,
+               '../source', 'child')
+    yield step('-C', 'child', 'rev-parse', '--show-ref-storage-format')
+    r.setup('commit', '-qm', 'add child')
+    r.setup('clone', '-q', r.cwd.as_uri(), '../copy')
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init',
+               '--ref-storage-format='+other)
+    yield step('-C', '../copy/child', 'rev-parse', '--show-ref-storage-format')
+
+
+def tracked_add(r):
+    r.write('tracked/file', b'keep\n')
+    r.setup('add', 'tracked/file')
+    r.setup('commit', '-qm', 'tracked')
+    yield step('submodule', 'add', str(r.cwd), 'tracked')
+
+
 def relative_add(r):
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     template = r.write('../templates/info/exclude', b'ignored\n').parent.parent
@@ -412,6 +437,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.recursive-update': recursive_update,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
+         'nested.tracked-add': tracked_add, 'nested.mixed-storage': mixed_storage,
          'nested.relative-add': relative_add, 'nested.file-add': file_add,
          'nested.partial-mapping': partial_mapping, 'nested.reconnect': reconnect,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),

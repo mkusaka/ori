@@ -33,7 +33,7 @@ struct Options {
     quiet: bool,
     force: bool,
     strategy: Option<Strategy>,
-    filter: Option<fori_net::protocol::BlobFilter>,
+    clone: crate::clone::modules::Policy,
     recursive: bool,
     init: bool,
     remote: bool,
@@ -84,11 +84,20 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--rebase" => opts.strategy = Some(Strategy::Rebase),
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
-            a if a.starts_with(b"--filter=") => opts.filter = Some(crate::transfer::receive::blob_filter(&a[9..])?),
-            b"--filter" => {
+            a if let Some(value) = a.strip_prefix(b"--ref-storage-format=") => {
+                opts.clone.refs = Some(crate::init::storage(value)?)
+            }
+            a if a.starts_with(b"--filter=") => {
+                opts.clone.filter = Some(crate::transfer::receive::blob_filter(&a[9..])?)
+            }
+            b"--filter" | b"--ref-storage-format" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                opts.filter = Some(crate::transfer::receive::blob_filter(value.as_bytes())?);
+                if arg == "--ref-storage-format" {
+                    opts.clone.refs = Some(crate::init::storage(value.as_bytes())?);
+                } else {
+                    opts.clone.filter = Some(crate::transfer::receive::blob_filter(value.as_bytes())?);
+                }
                 continue;
             }
             b"--jobs" | b"-j" => {
@@ -105,7 +114,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
         }
         iter.next();
     }
-    if opts.filter.is_some() && !opts.init {
+    if opts.clone.filter.is_some() && !opts.init {
         eprintln!("usage: git submodule update --init --filter=<filter-spec> [--] [<path>...]");
         return Ok(ExitStatus::Usage);
     }
@@ -136,7 +145,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let top = ctx.cwd.clone();
     for clone in plan.clones {
-        clone.install(ctx, plan.opts.quiet, true, &top, plan.opts.filter)?;
+        clone.install(ctx, plan.opts.quiet, true, &top, plan.opts.clone)?;
     }
     let mut result = ExitStatus::Success;
     for change in changes {
@@ -187,7 +196,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 .map_err(output_error)?;
         }
         for nested in fresh.drain(..) {
-            nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.filter)?;
+            nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.clone)?;
         }
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;

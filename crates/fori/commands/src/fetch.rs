@@ -311,6 +311,8 @@ fn execute(
             String::from_utf8_lossy(raw.unwrap_or_default())
         )));
     }
+    // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
+    transfer::negotiate::Algorithm::parse(config)?;
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
     let group = |name: &[u8]| -> Result<Vec<&[u8]>> {
         let mut members = Vec::new();

@@ -47,17 +47,15 @@ fn destination(root: &Path, path: &[u8]) -> Result<PathBuf> {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Policy {
-    pub(super) jobs: Option<usize>,
-    pub(super) remote: bool,
-    pub(super) filter: Option<fori_net::protocol::BlobFilter>,
+pub(crate) struct Policy {
+    pub(crate) jobs: Option<usize>,
+    pub(crate) remote: bool,
+    pub(crate) single: bool,
+    pub(crate) refs: Option<fori_repo::RefStorage>,
+    pub(crate) filter: Option<fori_net::protocol::BlobFilter>,
 }
 
-pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: bool, depth: usize) -> Result<()> {
-    populate_with::<H>(ctx, base, quiet, depth, Policy::default())
-}
-
-pub(super) fn populate_with<H: HashKind>(
+pub(super) fn populate<H: HashKind>(
     ctx: &mut Context<'_>,
     base: &[u8],
     quiet: bool,
@@ -237,7 +235,7 @@ pub(super) fn populate_with<H: HashKind>(
                 author_env: None,
                 paging: false,
             };
-            populate_with::<H>(&mut child, &url, quiet, depth + 1, policy)?;
+            populate::<H>(&mut child, &url, quiet, depth + 1, policy)?;
         }
     }
     Ok(())
@@ -266,7 +264,7 @@ impl<H: HashKind> Job<'_, H> {
         let mut output = Vec::new();
         let client =
             Standalone { cwd: cwd.to_owned(), config: self.config, overrides: overrides.to_vec(), out: &mut output };
-        let mut child = install::<H>(client, &self.url, self.dest, self.admin, quiet, self.target, policy.filter)?;
+        let mut child = install::<H>(client, &self.url, self.dest, self.admin, quiet, self.target, policy)?;
         let checked =
             crate::revision::head::<H>(&child.repo.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
         if !quiet {
@@ -288,9 +286,9 @@ pub(crate) fn checkout<'a, H: HashKind>(
     admin: PathBuf,
     quiet: bool,
     target: Option<fori_core::Id<H>>,
-    filter: Option<fori_net::protocol::BlobFilter>,
+    policy: Policy,
 ) -> Result<Context<'a>> {
-    install(standalone, url, dest, admin, quiet, target.map_or(Target::None, Target::Pinned), filter)
+    install(standalone, url, dest, admin, quiet, target.map_or(Target::None, Target::Pinned), policy)
 }
 
 enum Target<H: HashKind> {
@@ -306,13 +304,23 @@ fn install<'a, H: HashKind>(
     admin: PathBuf,
     quiet: bool,
     target: Target<H>,
-    filter: Option<fori_net::protocol::BlobFilter>,
+    policy: Policy,
 ) -> Result<Context<'a>> {
     let mut args: Vec<OsString> = vec!["--no-checkout".into(), "--separate-git-dir".into(), admin.clone().into()];
     if quiet {
         args.push("-q".into());
     }
-    if let Some(filter) = filter {
+    if policy.single {
+        args.push("--single-branch".into());
+    }
+    if let Some(refs) = policy.refs {
+        args.push("--ref-storage-format".into());
+        args.push(match refs {
+            fori_repo::RefStorage::Files => "files".into(),
+            fori_repo::RefStorage::Reftable => "reftable".into(),
+        });
+    }
+    if let Some(filter) = policy.filter {
         args.push(format!("--filter={filter}").into());
     }
     args.extend(["--".into(), OsStr::from_bytes(url).to_owned(), dest.clone().into()]);
