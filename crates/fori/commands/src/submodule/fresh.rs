@@ -2,6 +2,7 @@
 //! source tree (including grandchildren) before the first registration.
 use super::{mapping, url};
 use crate::effects::{bootstrap, claim, gitlink};
+use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, Standalone, clone, rev_parse, revision, stage, switch, transfer};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
 use fori_repo::{Config, Repository};
@@ -31,6 +32,40 @@ pub(super) struct Fresh<H: HashKind> {
     recommended: bool,
     nested: Vec<Self>,
     config: Config,
+}
+
+// A staged clone or a sibling checkout can run hooks. Watch a constant
+// number of inputs rather than rescan the whole index for each child.
+pub(super) struct Parent(Vec<(PathBuf, Option<Stamp>)>);
+
+impl Parent {
+    pub(super) fn capture(ctx: &Context<'_>) -> Result<Self> {
+        let layout = &ctx.repo.layout;
+        let mut inputs = Vec::new();
+        for path in [
+            layout.index_file.clone(),
+            ctx.root()?.join(".gitmodules"),
+            layout.common_dir.join("config"),
+            layout.git_dir.join("config.worktree"),
+            layout.git_dir.join("HEAD"),
+        ] {
+            let stamp = Stamp::get(&path)?;
+            inputs.push((path, stamp));
+        }
+        Ok(Self(inputs))
+    }
+
+    pub(super) fn check(&self, ctx: &Context<'_>) -> Result<()> {
+        for (path, stamp) in &self.0 {
+            if Stamp::get(path)? != *stamp {
+                return Err(Error::invalid("superproject changed during submodule update"));
+            }
+        }
+        if Repository::resolve_child_git_dir(ctx.root()?)?.as_ref() != Some(&ctx.repo.layout.git_dir) {
+            return Err(Error::invalid("superproject gitdir changed during submodule update"));
+        }
+        Ok(())
+    }
 }
 
 fn local_path(config: &Config, cwd: &Path, source: &[u8]) -> Result<PathBuf> {
@@ -701,7 +736,68 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
-    pub(super) fn install(
+    // A checkout hook may have changed the repository we are about to
+    // register children in. Never copy settings from a replacement manifest.
+    pub(super) fn check_checkout(ctx: &Context<'_>, target: Id<H>) -> Result<()> {
+        let root = ctx.root()?;
+        let layout = &ctx.repo.layout;
+        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&layout.git_dir)
+            || revision::head::<H>(layout)?.id != Some(target)
+        {
+            return Err(Error::invalid("submodule checkout changed before recursive initialization"));
+        }
+        let current = Repository::discover_child(root, &ctx.overrides)?;
+        // Clone relativizes core.worktree after discovery. Compare its resolved path instead.
+        fn settings(config: &Config) -> impl Iterator<Item = (&[u8], Option<&[u8]>)> {
+            config.entries().filter(|(_, k, _)| *k != b"core.worktree").map(|(_, k, v)| (k, v))
+        }
+        if current.layout.git_dir != layout.git_dir
+            || current.layout.common_dir != layout.common_dir
+            || current.layout.worktree != layout.worktree
+            || !settings(&current.config).eq(settings(&ctx.repo.config))
+        {
+            return Err(Error::invalid("submodule configuration changed during checkout"));
+        }
+        let image = stage::Snapshot::<H>::read(&layout.index_file)?;
+        let objects = ctx.objects::<H>()?;
+        let tree = revision::tree(&objects, target, &mut Vec::new())?;
+        fori_diff::staged(&stage::Store(&objects), Some(tree), &image.index, fori_diff::Intent::Show, |change| {
+            if change.path == b".gitmodules"
+                || change.unmerged
+                || change.before.is_some_and(|e| e.mode == 0o160000)
+                || change.after.is_some_and(|e| e.mode == 0o160000)
+            {
+                return Err(Error::invalid("submodule index changed during checkout"));
+            }
+            Ok(())
+        })?;
+        let expected = mapping::load_from(None, &image, || ctx.objects::<H>())?;
+        let actual = mapping::read(root)?.ok_or_else(|| Error::invalid("missing checked out .gitmodules"))?;
+        if !super::update::same_config(&expected, &actual) || !image.unchanged(&layout.index_file) {
+            return Err(Error::invalid("submodule inputs changed during checkout"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn install_all(
+        plans: Vec<Self>,
+        ctx: &mut Context<'_>,
+        quiet: bool,
+        top: &Path,
+        policy: clone::modules::Policy,
+        references: &clone::modules::References,
+    ) -> Result<()> {
+        let parent = (plans.len() > 1).then(|| Parent::capture(ctx)).transpose()?;
+        for plan in plans {
+            if let Some(parent) = &parent {
+                parent.check(ctx)?;
+            }
+            plan.install(ctx, quiet, true, top, policy, references)?;
+        }
+        Ok(())
+    }
+
+    fn install(
         self,
         ctx: &mut Context<'_>,
         quiet: bool,
@@ -794,13 +890,12 @@ impl<H: HashKind> Fresh<H> {
             )?;
         }
         if !self.nested.is_empty() {
+            Self::check_checkout(&child, self.target)?;
             let mut listing = super::status::Listing { quiet, ..Default::default() };
             child.cwd = top.to_owned();
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = self.dir;
-            for nested in self.nested {
-                nested.install(&mut child, quiet, true, top, policy, references)?;
-            }
+            Self::install_all(self.nested, &mut child, quiet, top, policy, references)?;
         }
         Ok(())
     }

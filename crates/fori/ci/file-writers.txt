@@ -35,7 +35,7 @@ commands/src/effects/merge_file.rs .persist .set_len .set_permissions .write*2 T
 commands/src/effects/message.rs .persist File::create TempFile::new TempFile::with_suffix*2 file.write_all*2 fs::remove_file*2 fs::rename fs::write*2 temp.write_all
 commands/src/effects/migration.rs DirBuilder::new File::create_new file.write_all fs::create_dir_all fs::remove_dir_all import:renameat_with lock.commit renameat_with
 commands/src/effects/notes.rs Lock::take OFlags::CREATE OFlags::WRONLY fs::create_dir fs::unlinkat
-commands/src/effects/registration.rs .persist_new*2 Lock::take*5 TempFile::new*2 file.write_all*2 fs::create_dir*4 fs::create_dir_all fs::remove_dir*5 fs::remove_dir_all*3 fs::remove_file*3 fs::rename*2 fs::unlinkat fs::write lock.commit*2 lock.write_all pointer.write_all tmp.write_all
+commands/src/effects/registration.rs .persist_new*2 Lock::take*6 TempFile::new*2 file.write_all*2 fs::create_dir*4 fs::create_dir_all fs::remove_dir*5 fs::remove_dir_all*3 fs::remove_file*3 fs::rename*2 fs::unlinkat fs::write lock.commit*2 lock.write_all pointer.write_all tmp.write_all
 commands/src/effects/remove_link.rs .set_permissions Lock::take*3 file.write_all fs::unlinkat*2 lock.commit
 commands/src/effects/rerere.rs .persist*2 .persist_new .set_modified TempFile::new*2 fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/effects/sequence.rs .persist_new Lock::take*2 file.write_all fs::create_dir*2 fs::remove_dir_all fs::remove_file*2 fs::write

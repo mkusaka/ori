@@ -3052,6 +3052,24 @@ def module_nested_command(r):
     assert r.setup('-C', '../outer/middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
 
 
+def module_recursive_hook(r):
+    r.setup('commit', '--allow-empty', '-qm', 'before submodule')
+    registered_child(r)
+    permit = ('-c', 'protocol.file.allow=always')
+    outer = ('-C', '../outer')
+    r.setup('init', '-q', '../outer')
+    r.setup(*outer, *permit, 'submodule', 'add', '-q', '../repo', 'middle')
+    r.setup(*outer, 'commit', '-qm', 'outer')
+    r.setup(*outer, '-C', 'middle', 'checkout', '-q', 'HEAD^')
+    hook = r.write('../outer/.git/modules/middle/hooks/post-checkout', b'#!/bin/sh\necho ok >>note\n')
+    hook.chmod(0o755)
+    update = (*outer, *permit, 'submodule', 'update', '--init', '--recursive', '-q')
+    yield step(*update)
+    assert r.setup(*outer, '-C', 'middle/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+    yield step(*update)
+    assert (r.base / 'outer/middle/note').read_bytes() == b'ok\n'
+
+
 def module_recursive_obstruction(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -3518,6 +3536,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.sibling-shallow': module_sibling_shallow,
          'submodule.nested-command': module_nested_command,
          'submodule.recursive-obstruction': module_recursive_obstruction,
+         'submodule.recursive-hook': module_recursive_hook,
          'submodule.missing-reference': module_missing_reference,
          'submodule.relocated-child': module_relocated,
          'submodule.forced-readd': module_readd,

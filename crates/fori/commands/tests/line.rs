@@ -32,6 +32,7 @@ fn main() -> Test {
         Fixture::new(hash)?.retry_failed_module_checkout()?;
         Fixture::new(hash)?.missing_module_reference()?;
         Fixture::new(hash)?.locked_nested_sibling(hash)?;
+        Fixture::new(hash)?.changed_module_inputs(hash)?;
         Fixture::new(hash)?.module_template()?;
         Fixture::new(hash)?.remove_busy_checkout()?;
         Fixture::new(hash)?.manual_resolution()?;
@@ -851,6 +852,112 @@ echo post >>.git/seen"#,
         for path in ["left", "right"] {
             assert_eq!(fs::read(self.dir.join("outer").join(path).join("leaf/a"))?, b"one\n");
         }
+        Ok(())
+    }
+
+    fn changed_module_inputs(&self, hash: &str) -> Test {
+        use std::os::unix::fs::PermissionsExt;
+        self.setup(&["clone", "-q", ".", "leaf"])?;
+        self.setup(&["submodule", "add", "./leaf", "leaf"])?;
+        self.setup(&["commit", "-qm", "middle"])?;
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "outer"])?;
+        for name in ["first", "second"] {
+            self.setup(&["-C", "outer", "-c", "protocol.file.allow=always", "submodule", "add", "../", name])?;
+        }
+        self.setup(&["-C", "outer", "commit", "-qm", "outer"])?;
+        let template = self.dir.join("templates");
+        fs::create_dir_all(template.join("hooks"))?;
+        let run = |copy: &str, script: &str, recursive: bool| -> Test<Output> {
+            self.setup(&["clone", "-q", "outer", copy])?;
+            let hook = "templates/hooks/post-checkout";
+            self.write(hook, format!("#!/bin/sh\ncase $PWD in */first) {script};; esac\n").as_bytes())?;
+            fs::set_permissions(self.dir.join(hook), fs::Permissions::from_mode(0o755))?;
+            let mut command = self.command(true)?;
+            command.env("GIT_TEMPLATE_DIR", &template).args([
+                "-C",
+                copy,
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "update",
+                "--init",
+                "--quiet",
+            ]);
+            if recursive {
+                command.arg("--recursive");
+            }
+            Ok(command.output()?)
+        };
+
+        // A checkout hook owns its edits. Do not register the original URL over them.
+        let peer = "echo '[submodule \"leaf\"]' >>../.git/modules/first/config; echo ' url = peer' >>../.git/modules/first/config";
+        for (copy, script, message) in [
+            ("config", peer, "configuration changed"),
+            ("manifest", "echo ' branch = peer' >>.gitmodules", "inputs changed"),
+            ("index", "mv ../.git/modules/first/index ../.git/modules/first/saved", "index changed"),
+        ] {
+            let failed = run(copy, script, true)?;
+            assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+            assert!(String::from_utf8_lossy(&failed.stderr).contains(message), "{failed:?}");
+            let root = self.dir.join(copy);
+            assert!(!root.join(".git/modules/first/modules").try_exists()?);
+            assert!(!root.join("first/leaf/.git").try_exists()?);
+            assert!(!root.join(".git/modules/second").try_exists()?);
+            assert!(!root.join(".git/modules/first/config.lock").try_exists()?);
+        }
+        assert_eq!(self.setup(&["-C", "config/first", "config", "--get-all", "submodule.leaf.url"])?.stdout, b"peer\n");
+        assert!(fs::read(self.dir.join("manifest/first/.gitmodules"))?.ends_with(b"branch = peer\n"));
+        assert!(self.dir.join("index/.git/modules/first/saved").is_file());
+
+        // Invalidate the next sibling without touching its destination.
+        for (copy, script) in [
+            ("changed", "echo ' branch = peer' >>../.gitmodules"),
+            ("moved", "mv ../.git/index ../.git/saved"),
+            ("local", "echo '[peer]' >>../.git/config"),
+        ] {
+            let failed = run(copy, script, false)?;
+            assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+            assert!(String::from_utf8_lossy(&failed.stderr).contains("superproject changed"));
+            let root = self.dir.join(copy);
+            assert!(root.join("first/.git").is_file());
+            assert!(!root.join(".git/modules/second").try_exists()?);
+            assert!(!root.join("second/.git").try_exists()?);
+        }
+        assert!(self.dir.join("moved/.git/saved").is_file());
+        assert!(fs::read(self.dir.join("local/.git/config"))?.ends_with(b"[peer]\n"));
+        let clean = run("normal", "echo peer >note", true)?;
+        assert!(clean.status.success(), "{clean:?}");
+        assert_eq!(fs::read(self.dir.join("normal/first/note"))?, b"peer\n");
+        assert_eq!(fs::read(self.dir.join("normal/second/leaf/a"))?, b"one\n");
+
+        // A reference hook can run in the private clone before any child is visible.
+        let url = format!("file://{}", self.dir.canonicalize()?.display());
+        self.setup(&["clone", "-q", &url, "staged"])?;
+        let hook = "templates/hooks/reference-transaction";
+        self.write(
+            hook,
+            br#"#!/bin/sh
+cd "$PARENT_REPO" || exit 1
+if test ! -f ran; then
+    echo ok >ran
+    echo '[submodule "leaf"]' >>.git/config
+    echo ' url = peer' >>.git/config
+fi
+"#,
+        )?;
+        fs::set_permissions(self.dir.join(hook), fs::Permissions::from_mode(0o755))?;
+        let staged = self.dir.join("staged");
+        let failed = self
+            .command(true)?
+            .env("GIT_TEMPLATE_DIR", template)
+            .env("PARENT_REPO", &staged)
+            .args(["-C", "staged", "-c", "protocol.file.allow=always", "submodule", "update", "--init", "--depth=1"])
+            .output()?;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("superproject changed"), "{failed:?}");
+        assert!(staged.join("ran").is_file());
+        assert!(!staged.join(".git/modules").try_exists()?);
+        assert_eq!(self.setup(&["-C", "staged", "config", "--get-all", "submodule.leaf.url"])?.stdout, b"peer\n");
         Ok(())
     }
 

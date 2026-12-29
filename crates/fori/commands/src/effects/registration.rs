@@ -1,5 +1,6 @@
 //! Registration ownership is checked again after hooks and before unlink or move.
 pub(crate) mod ownership;
+use crate::prune_packed::Stamp;
 use crate::worktree::{Registration, read};
 use fori_core::{Error, FileMode, Lock, Result, TempFile};
 use std::{
@@ -241,6 +242,11 @@ pub(crate) fn linked_dir(root: &Path) -> Result<PathBuf> {
     canonical(&root.join(OsStr::from_bytes(dir)))
 }
 // The backlink is the stable end of a move, even for relative links.
+enum Retirement {
+    Remove,
+    Prune(Option<Stamp>),
+}
+
 pub(crate) struct OwnedRegistration<'a> {
     wt: &'a Registration,
     directory: fs::File,
@@ -319,6 +325,14 @@ impl<'a> OwnedRegistration<'a> {
     }
 
     pub(crate) fn erase(self) -> Result<()> {
+        self.retire(Retirement::Remove)
+    }
+
+    pub(crate) fn prune(self, index: Option<Stamp>) -> Result<()> {
+        self.retire(Retirement::Prune(index))
+    }
+
+    fn retire(self, reason: Retirement) -> Result<()> {
         self.disconnected()?;
         let dir = &self.wt.dir;
         // Never expose a half-deleted reftable stack to readers of worktrees/.
@@ -326,10 +340,37 @@ impl<'a> OwnedRegistration<'a> {
         let stage = super::claim::Claimed::create(common)?;
         let retired = stage.path().join("retired");
         self.disconnected()?;
+        // A moved checkout can still write through its gitfile. Reserve the
+        // index across retirement, including when the expiry check found none.
+        let index = match reason {
+            Retirement::Remove => None,
+            Retirement::Prune(expected) => {
+                let lock = Lock::take(&dir.join("index"), FileMode::Normal)?;
+                let meta = lock.file().metadata().map_err(|e| Error::io("inspect", lock.path(), e))?;
+                self.check()?;
+                Some((lock.close()?, Stamp::from_metadata(&meta), expected))
+            }
+        };
+        let meta = self.pointer.file().metadata().map_err(|e| Error::io("inspect", self.pointer.path(), e))?;
+        let pointer = Stamp::from_metadata(&meta);
         let guard = self.pointer.close()?;
+        let matches = |root: &Path| {
+            pointer.matches(&root.join("gitdir.lock"))
+                && index.as_ref().is_none_or(|(_, lock, expected)| {
+                    lock.matches(&root.join("index.lock"))
+                        && Stamp::get(&root.join("index")).is_ok_and(|now| now == *expected)
+                })
+        };
+        if !matches(dir) {
+            return Err(Error::invalid("worktree registration changed during retirement"));
+        }
         fs::rename(dir, &retired).map_err(|e| Error::io("retire worktree registration", dir, e))?;
         guard.parent_removed();
-        if !unchanged(&retired, &self.directory) {
+        let owned = unchanged(&retired, &self.directory) && matches(&retired);
+        if let Some((lock, _, _)) = index {
+            lock.parent_removed();
+        }
+        if !owned {
             stage.retain();
             return Err(Error::invalid(format!("worktree registration changed; retained {}", retired.display())));
         }

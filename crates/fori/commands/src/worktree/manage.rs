@@ -264,17 +264,18 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                     return Err(Error::io("inspect worktree", &file, err));
                 }
                 let index = wt.dir.join("index");
-                match index.symlink_metadata() {
+                let expected = match index.symlink_metadata() {
                     Ok(meta) if !meta.is_file() => continue,
                     Ok(meta) => {
                         use std::os::unix::fs::MetadataExt;
                         if meta.mtime().max(0) as u64 > expiry {
                             continue;
                         }
+                        Some(crate::prune_packed::Stamp::from_metadata(&meta))
                     }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                     Err(e) => return Err(Error::io("inspect worktree index", index, e)),
-                }
+                };
                 if dry || verbose {
                     eprintln!(
                         "Removing worktrees/{}: gitdir file points to non-existent location",
@@ -282,7 +283,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                     );
                 }
                 if !dry {
-                    OwnedRegistration::take(wt, pin(&wt.dir)?, 0)?.erase()?;
+                    OwnedRegistration::take(wt, pin(&wt.dir)?, 0)?.prune(expected)?;
                 }
             }
         }

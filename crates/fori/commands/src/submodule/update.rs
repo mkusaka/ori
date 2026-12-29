@@ -1,7 +1,7 @@
 //! Inspect all selected repositories before moving a checkout.
 use super::{
     Selection, foreach,
-    fresh::{Fresh, Request},
+    fresh::{Fresh, Parent, Request},
     mapping,
 };
 use crate::{
@@ -183,6 +183,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         if initial.needed() || !plan.changes.is_empty() || plan.strategy.is_some() {
             return Err(Error::unsupported("mixed nested submodule initialization"));
         }
+        let parent = Parent::capture(ctx)?;
         let mut staged = 0;
         for nested in &mut plan.nested {
             let count = nested.initial.check_references(ctx, &plan.opts, &[])?;
@@ -212,6 +213,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
         for nested in plan.nested {
             // A private fetch or an earlier checkout hook can change the outer pins.
             initial.check_inputs(ctx)?;
+            parent.check(ctx)?;
             let repo = nested.reopen(ctx)?;
             let mut child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, ctx.out);
             if !nested.initial.install(&mut child, &plan.opts, &[])? {
@@ -244,12 +246,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
     let references = &plan.opts.references;
-    initial.check_references(ctx, &plan.opts, &fresh)?;
+    let staged = initial.check_references(ctx, &plan.opts, &fresh)?;
+    let parent = (staged != 0).then(|| Parent::capture(ctx)).transpose()?;
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
     for child in &mut fresh {
         child.stage_clone(ctx, plan.opts.clone, plan.opts.single, plan.opts.quiet, plan.opts.no_fetch)?;
     }
     initial.stage(ctx, &plan.opts)?;
+    if let Some(parent) = parent {
+        parent.check(ctx)?;
+    }
     if !initial.install(ctx, &plan.opts, paths)? {
         return Ok(ExitStatus::Failure);
     }
@@ -350,21 +356,22 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
                 .map_err(output_error)?;
         }
+        if !fresh.is_empty() {
+            Fresh::<H>::check_checkout(&child, target)?;
+        }
         if plan.opts.init && !fresh.is_empty() {
             let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
             let cwd = std::mem::replace(&mut child.cwd, top.clone());
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = cwd;
         }
-        for nested in fresh.drain(..) {
-            nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.clone, references)?;
-        }
+        Fresh::install_all(std::mem::take(&mut fresh), &mut child, plan.opts.quiet, &top, plan.opts.clone, references)?;
     }
     io::stderr().write_all(&plan.warnings).map_err(output_error)?;
     Ok(result)
 }
 
-fn same_config(left: &fori_repo::Config, right: &fori_repo::Config) -> bool {
+pub(super) fn same_config(left: &fori_repo::Config, right: &fori_repo::Config) -> bool {
     left.entries().map(|(_, k, v)| (k, v)).eq(right.entries().map(|(_, k, v)| (k, v)))
 }
 
@@ -441,9 +448,7 @@ impl<H: HashKind> Initial<H> {
             }
         }
         let top = ctx.cwd.clone();
-        for clone in self.clones {
-            clone.install(ctx, opts.quiet, true, &top, opts.clone, &opts.references)?;
-        }
+        Fresh::install_all(self.clones, ctx, opts.quiet, &top, opts.clone, &opts.references)?;
         Ok(true)
     }
 }

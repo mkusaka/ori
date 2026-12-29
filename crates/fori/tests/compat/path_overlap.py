@@ -457,6 +457,59 @@ def descriptor_limit(base, table):
     print('PASS descriptor limit 256, 1500 refs, update-ref and fetch', 'reftable' if table else 'files', flush=True)
 
 
+def prune_index(base, trace):
+    for case in ('missing', 'replaced', 'backdated', 'reserved'):
+        r = Repo(base/case, FORI, trace, False)
+        r.git('worktree add -q --detach ../linked HEAD')
+        moved = r.base/'moved'
+        (r.base/'linked').rename(moved)
+        admin = r.dot/'worktrees/linked'
+        index = admin/'index'
+        if case == 'missing':
+            index.unlink()
+        else:
+            os.utime(index, (1000000000,) * 2)
+        (moved/'peer').write_bytes(b'peer\n')
+        reserved = case == 'reserved'
+        point = 'rename retired' if reserved else 'after-create gitdir.lock'
+        held = ['worktrees/linked/gitdir.lock']
+        if reserved:
+            held.append('worktrees/linked/index.lock')
+
+        def receipt():
+            if case == 'backdated':
+                os.utime(index, (1000000000,) * 2)
+
+        status = r.overlap('worktree prune --expire 2.days.ago', point, '-C ../moved add peer',
+                           pause_candidate=True, held=held, receipt=receipt, success=(reserved, not reserved))
+        check(not r.errors, (case, status, r.errors))
+        if reserved:
+            check(not admin.exists(), 'prune did not finish under its reservation')
+        else:
+            check(status == (128, 0), (case, status))
+            check(r.git('-C ../moved show :peer') == b'peer', 'lost acknowledged index update')
+            check(not list(admin.rglob('*.lock')), 'prune left a lock')
+        check((moved/'peer').read_bytes() == b'peer\n', 'lost working file')
+        r.git('fsck --full --strict')
+    for name in ('index', 'index.lock', 'gitdir.lock'):
+        r = Repo(base/name, FORI, trace, False)
+        r.git('worktree add -q --detach ../linked HEAD')
+        (r.base/'linked').rename(r.base/'moved')
+        admin = r.dot/'worktrees/linked'
+        os.utime(admin/'index', (1000000000,) * 2)
+        peer = r.base/'peer'
+        peer.write_bytes(b'peer update\n')
+        inode = peer.stat().st_ino
+        status = r.overlap('worktree prune --expire 2.days.ago', 'rename retired', 'rev-parse HEAD',
+                           pause_candidate=True, held=['worktrees/linked/gitdir.lock', 'worktrees/linked/index.lock'],
+                           receipt=lambda: peer.replace(admin/name), success=(False, True))
+        check(not r.errors and status == (128, 0), (name, status, r.errors))
+        kept, = r.dot.glob('.fori-stage-*/retired/' + name)
+        check(kept.stat().st_ino == inode and kept.read_bytes() == b'peer update\n', name)
+        r.git('fsck --full --strict')
+    print('PASS prune preserved concurrent index updates and reserved retirement', flush=True)
+
+
 def main():
     with TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -473,6 +526,7 @@ def main():
             replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
+            prune_index(base/'prune', trace)
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):
             require_dynamic(left, trace, base)
