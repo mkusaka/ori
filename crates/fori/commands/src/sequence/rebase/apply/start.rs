@@ -234,7 +234,12 @@ impl<H: HashKind> Session<'_, H> {
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;
         state::finish_merge(ctx, machine.refs)?;
-        super::finish::<H>(ctx, dir)?;
+        let saved = super::saved::<H>(ctx, dir)?;
+        if saved.is_some() {
+            rebase::check_restore(ctx, machine.refs, branch, tip)?;
+        }
+        super::restore(ctx, saved)?;
+        state::retire_rebase(dir)?;
         Ok(ExitStatus::Success)
     }
 }

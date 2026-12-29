@@ -158,6 +158,15 @@ def check_retry(base, trace, kind):
     for command in ('cherry-pick', 'revert'):
         for action in ('--skip', '--continue'):
             check_torn_receipt(base/command/action, kind, command, action)
+    for name in ('rebase', 'apply', 'cherry-pick', 'revert'):
+        check_replay_locks(base/'locks'/name, kind, name)
+    for backend in ('rebase', 'apply'):
+        for event in ('post-rewrite', 'reference-transaction'):
+            check_changed_checkout(base/backend/event, kind, backend, event)
+        check_changed_checkout(base/backend/'abort', kind, backend, 'reference-transaction', '--abort')
+        if kind.endswith('-files'):
+            check_return_lock(base/backend/'return', kind, backend)
+    check_checkout_hook(base/'checkout', kind)
     check_apply_receipts(base/'apply', kind)
     check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
@@ -169,6 +178,125 @@ def check_retry(base, trace, kind):
     check_pending_merge_locks(base/'conflict', kind, True)
     if kind.endswith('-files'):
         check_pop_drop_lock(base/'drop', kind)
+        check_attached_skip(base/'detach', trace, kind)
+
+
+def check_attached_skip(base, trace, kind):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, 'detach')
+    original = r.setup('rev-parse', 'main')
+    _, _, events = run(base/'probe', trace, r, TOOLS[1], args, data)
+    site = next(e for e in events if e[1] == '.git/HEAD.lock')
+    root, code, _ = run(base/'failed', trace, r, TOOLS[1], args, data, (*site, 'error'))
+    assert code == 128 and (root/'.git/HEAD').read_bytes() == b'ref: refs/heads/main\n'
+    for i, tool in enumerate(TOOLS):
+        dest = base/str(i)
+        code, _, err = recover(dest, root, r, 'rebase', 'skip', tool)
+        assert not code and not (dest/'repo/.git/rebase-merge').exists(), err
+        assert (dest/'repo/.git/HEAD').read_bytes() == b'ref: refs/heads/main\n'
+        assert (dest/'repo/file').read_bytes() == b'main\n'
+        result = subprocess.run([r.git, 'rev-parse', 'HEAD'], cwd=dest/'repo', env=r.env, capture_output=True, check=True)
+        assert result.stdout == original
+
+
+def check_replay_locks(base, kind, name):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, name)
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    r.write('file', b'resolution\n')
+    r.setup('add', 'file')
+    locks = ['MERGE_LABELS', 'MERGE_HEAD', 'MERGE_MODE', 'MERGE_MSG']
+    if args[0] == 'rebase':
+        locks.append('REBASE_HEAD')
+    if kind.endswith('-files'):
+        branch = 'topic' if args[0] == 'rebase' else 'main'
+        locks += ['AUTO_MERGE', 'refs/heads/' + branch]
+    else:
+        locks.append('reftable/tables.list')
+    for path in locks:
+        lock = r.root/'.git'/(path + '.lock')
+        with lock.open('xb') as peer:
+            peer.write(b'foreign')
+        inode = lock.stat().st_ino
+        before = r.state(raw=True)
+        for action in ('--skip', '--abort', '--continue'):
+            code, _, err = r.call(TOOLS[1], [args[0], action])
+            assert code and lock.name.encode() in err and action.encode() in err, (name, action, path, err)
+            assert lock.stat().st_ino == inode and lock.read_bytes() == b'foreign'
+            assert r.state(raw=True) == before, (name, action, path)
+        lock.unlink()
+    code, _, err = r.call(TOOLS[1], [args[0], '--continue'])
+    assert not code and not r.setup('status', '--porcelain'), err
+    assert (r.root/'file').read_bytes() == b'resolution\n'
+    assert (r.root/'three').exists() == (name != 'revert')
+    r.setup('fsck', '--strict')
+
+
+def check_return_lock(base, kind, backend):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, backend)
+    original = r.setup('rev-parse', 'topic')
+    r.write('one', b'private edit\n')
+    args.insert(1, '--autostash')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    r.write('.git/hooks/post-rewrite', b'#!/bin/sh\nset -C\nprintf peer >.git/HEAD.lock\n').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--skip'])
+    assert code and b'HEAD.lock' in err and b'Applied autostash' not in err, err
+    assert (r.root/'.git/HEAD.lock').read_bytes() == b'peer'
+    assert (r.root/'one').read_bytes() == b'first\n'
+    # Merge runs the hook after publishing the branch, apply runs it before.
+    assert (r.setup('rev-parse', 'topic') == original) == (backend == 'apply')
+    journal = r.root/'.git'/('rebase-apply' if backend == 'apply' else 'rebase-merge')
+    saved = (journal/'autostash').read_text().strip()
+    assert r.setup('show', saved + ':one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_changed_checkout(base, kind, backend, event, action='--skip'):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, backend)
+    original = r.setup('rev-parse', 'topic')
+    r.write('one', b'private edit\n')
+    args.insert(1, '--autostash')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    journal = r.root/'.git'/('rebase-apply' if backend == 'apply' else 'rebase-merge')
+    saved = (journal/'autostash').read_bytes()
+    # Change the symbolic target without changing the object ID, including
+    # between publishing the topic branch and reattaching HEAD.
+    hook = b'#!/bin/sh\n'
+    if event == 'reference-transaction':
+        hook += b'test "$1" = committed && grep -q " refs/heads/topic$" || exit 0\n'
+    hook += b'git update-ref refs/heads/peer HEAD && git symbolic-ref HEAD refs/heads/peer\n'
+    r.write('.git/hooks/' + event, hook).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', action])
+    assert code and b'HEAD changed' in err and b'Applied autostash' not in err, err
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+    peer = r.setup('rev-parse', 'peer')
+    published = action == '--skip' and (event == 'reference-transaction' or backend == 'rebase')
+    assert r.setup('rev-parse', 'topic') == (peer if published else original)
+    assert (journal/'autostash').read_bytes() == saved and (r.root/'one').read_bytes() == b'first\n'
+    if published:
+        before = r.state(raw=True)
+        code, _, err = r.call(TOOLS[1], ['rebase', '--abort'])
+        assert code and b'already points at HEAD' in err and r.state(raw=True) == before, err
+    code, _, err = r.call(TOOLS[1], ['rebase', '--quit'])
+    assert not code and not journal.exists() and r.setup('rev-parse', 'peer') == peer, err
+    assert r.setup('rev-parse', 'stash').strip() == saved.strip()
+    assert r.setup('show', 'stash:one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_checkout_hook(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, 'rebase')
+    original = r.setup('rev-parse', 'topic')
+    r.write('.git/hooks/post-checkout', b'#!/bin/sh\ngit symbolic-ref HEAD refs/heads/main\n').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], args, data)
+    assert code and b'HEAD changed' in err and r.setup('rev-parse', 'topic') == original, err
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert not (r.root/'one').exists() and not r.setup('status', '--porcelain')
+    assert (r.root/'.git/rebase-merge').is_dir()
+    r.setup('fsck', '--strict')
 
 
 def check_late_apply_head(base, kind):

@@ -96,7 +96,6 @@ impl<H: HashKind> Session<'_, H> {
         {
             return Err(Error::invalid("apply rebase head changed"));
         }
-        crate::sequence::check_locks([ctx.repo.layout.git_dir.join("REBASE_HEAD.lock")])?;
         let quiet = required("quiet")?.trim_ascii() == b"t";
         let rerere_auto = read(dir, "rerere-autoupdate")?.map(|v| v.trim_ascii() == b"t");
         if rerere_auto == Some(true) {
@@ -231,6 +230,9 @@ impl<H: HashKind> Session<'_, H> {
         update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
+        if saved.is_some() {
+            super::check_restore(ctx, refs, branch, tip)?;
+        }
         restore(ctx, saved)?;
         state::retire_rebase(dir)?;
         Ok(ExitStatus::Success)

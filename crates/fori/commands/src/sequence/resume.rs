@@ -177,9 +177,8 @@ pub(super) fn run<H: HashKind>(
         }
         return Err(Error::unsupported("replay onto unborn branch"));
     }
-    if control != Control::Continue {
-        super::check_reset_locks(ctx, &refs.resolve(RefName::new(b"HEAD")?)?.name)?;
-    }
+    super::check_reset_locks(ctx, &refs.resolve(RefName::new(b"HEAD")?)?.name)?;
+    super::check_replay_locks(ctx)?;
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
     if opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;

@@ -1445,6 +1445,25 @@ fn start<H: HashKind>(
     chain.publish(ctx, &machine, &request, original, journal, None)
 }
 
+// An observer can switch branches without changing the commit. Compare both before
+// publishing the replay, returning to the branch, or restoring a saved worktree.
+fn check_checkout<H: HashKind>(refs: &dyn RefStore<H>, name: &[u8], tip: Id<H>) -> Result<()> {
+    let current = refs.resolve(RefName::new(b"HEAD")?)?;
+    let expected = if name == b"detached HEAD" { b"HEAD".as_slice() } else { name };
+    if current.name != expected || current.id != Some(tip) {
+        return Err(Error::invalid("HEAD changed during rebase; inspect the checkout before recovering"));
+    }
+    Ok(())
+}
+
+fn check_restore<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, branch: &[u8], tip: Id<H>) -> Result<()> {
+    check_checkout(refs, branch, tip)?;
+    super::check_reset_locks(ctx, branch).map_err(|error| {
+        // The branch is already published. Generic lock advice would suggest repeating the command.
+        Error::invalid(format!("HEAD was updated; verify the checkout before restoring the autostash: {error}"))
+    })
+}
+
 fn finish_branch<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -1454,13 +1473,32 @@ fn finish_branch<H: HashKind>(
     onto: Id<H>,
     head: Id<H>,
 ) -> Result<()> {
-    if branch != b"detached HEAD" {
-        let log = [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
-        update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
-        let log = [action, b" (finish): returning to ", branch].concat();
-        update(ctx, refs, b"HEAD", Expected::Any, Change::Symbolic(RefName::new(branch)?), &log)?;
+    if branch == b"detached HEAD" {
+        return check_checkout(refs, branch, head);
     }
-    Ok(())
+    // The verified single-pick recovery can skip a failed detach without moving HEAD.
+    let attached = head == original && refs.resolve(RefName::new(b"HEAD")?)?.name == branch;
+    let previous = if attached { branch } else { b"HEAD" };
+    check_checkout(refs, previous, head)?;
+    // Keep Git's two ref transactions and their distinct reflogs, but don't start
+    // the first one when returning to the branch is already blocked.
+    if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+        super::check_locks([ctx.repo.layout.git_dir.join("HEAD.lock")])?;
+    }
+    let log = [action, b" (finish): ", branch, b" onto ", onto.hex().as_bytes()].concat();
+    update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
+    let log = [action, b" (finish): returning to ", branch].concat();
+    let target = RefName::new(branch)?;
+    let expected = if attached { Expected::Symbolic(target) } else { Expected::Id(head) };
+    check_checkout(refs, previous, head)
+        .and_then(|()| update(ctx, refs, b"HEAD", expected, Change::Symbolic(target), &log))
+        .and_then(|()| check_checkout(refs, branch, head))
+        .inspect_err(|_| {
+            eprintln!(
+                "hint: Rebase updated {} to {head}. Verify HEAD and the branch before using 'git rebase --quit'; do not replay the commits.",
+                String::from_utf8_lossy(branch)
+            );
+        })
 }
 
 fn detach_advice<H: HashKind>(head: &fori_refs::Resolved<H>, initial: Id<H>, todo: bool) -> Option<&'static str> {
@@ -1513,6 +1551,7 @@ fn detach<H: HashKind>(
     })?;
     if request.checkout_hook {
         let _ = ctx.hook(Hook::PostCheckout(checkout.hex().as_str(), initial.hex().as_str(), true))?;
+        check_checkout(refs, b"HEAD", initial)?;
     }
     Ok(())
 }
@@ -2332,9 +2371,11 @@ impl<H: HashKind> Chain<H> {
                 eprintln!("error: {error}");
             }
             let _ = ctx.hook(Hook::Rebased(&rewritten));
+            check_checkout(refs, branch, head)?;
         }
         if let Some(id) = control::autostash::<H>(ctx)? {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
+            check_restore(ctx, refs, branch, head)?;
             restore.apply(ctx, objects, refs)?;
         }
         let Some(updated) = updates.finish(ctx, refs, request.quiet) else {
