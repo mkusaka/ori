@@ -191,7 +191,7 @@ jobs:
   recovery:
     needs: interpose
     runs-on: *linux
-    timeout-minutes: 55
+    timeout-minutes: 65
     strategy: *interpose-matrix
     steps:
       - *checkout
@@ -220,6 +220,10 @@ jobs:
         if: *run-recovery
         timeout-minutes: 10
         run: python3 "$SUITE/upkeep_faults.py" --kind '${{ matrix.kind }}' --command pack-refs
+      - name: Compare GC expiry retries with Git on the interrupted stack
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' && endsWith(matrix.kind, '-reftable') }}
+        timeout-minutes: 10
+        run: python3 "$SUITE/upkeep_expiry.py" --kind '${{ matrix.kind }}'
   stress:
     needs: release
     if: vars.FORI_LINUX_X64 != ''
