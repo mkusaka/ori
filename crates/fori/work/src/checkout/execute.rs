@@ -15,6 +15,7 @@ use std::{fs::File, io::Write, os::unix::fs::MetadataExt, path::Path};
 /// A component replaced by a link can never redirect a later unlink or create.
 pub struct Worktree {
     root: OwnedFd,
+    preimages: Option<super::preimages::Preimages>,
     cwd: fs::Stat,
     symlinks: bool,
     ignore_case: bool,
@@ -285,6 +286,7 @@ impl Worktree {
         let cwd = fs::stat(".").map_err(|e| Error::io("stat current directory", ".", e.into()))?;
         Ok(Self {
             root,
+            preimages: None,
             cwd,
             symlinks: config.boolean("core.symlinks", true)?,
             ignore_case: config.boolean("core.ignorecase", false)?,
@@ -528,6 +530,31 @@ impl Worktree {
         Ok(())
     }
 
+    /// The caller owns the private staging directory and keeps it pinned until release.
+    pub fn save_merge_inputs<H: HashKind>(&mut self, dir: File, location: &Path, plan: &Plan<'_, H>, proven: &[bool]) {
+        self.preimages = Some(super::preimages::Preimages::new(dir, location.to_owned(), plan, proven));
+    }
+
+    /// A later removal or directory creation can fail before any output is
+    /// opened. Never recreate a previously installed file a peer has removed.
+    pub fn restore_unopened(&self) {
+        if let Some(saved) = &self.preimages {
+            for name in saved.unopened() {
+                if let Err(e) = self.at(name, |dir, leaf| saved.restore(name, dir, leaf)) {
+                    eprintln!("error: cannot restore '{}': {e}", String::from_utf8_lossy(name));
+                }
+            }
+        }
+    }
+
+    pub fn release_merge_inputs(&mut self) -> Result<()> {
+        self.preimages.take().map_or(Ok(()), |saved| saved.release())
+    }
+
+    pub fn has_merge_input(&self, path: RepoPath<'_>) -> bool {
+        self.preimages.as_ref().is_some_and(|saved| saved.saved(path.as_bytes()))
+    }
+
     /// Only an exclusive checkout creation with the same stat and exact output
     /// bytes may be discarded when its index could not be published.
     pub fn discard_written(&self, name: RepoPath<'_>, written: StatData, data: &[u8]) -> bool {
@@ -558,10 +585,16 @@ impl Worktree {
                 0o120000 if fs::readlinkat(dir, leaf, Vec::new())?.as_bytes() == data => (),
                 _ => return Ok(false),
             }
+            if let Some(saved) = &self.preimages {
+                saved.check(name.as_bytes())?;
+            }
             if current()? != before {
                 return Ok(false);
             }
             fs::unlinkat(dir, leaf, AtFlags::empty())?;
+            if let Some(saved) = &self.preimages {
+                saved.restore(name.as_bytes(), dir, leaf)?;
+            }
             Ok(true)
         })
         .unwrap_or(false)
@@ -599,6 +632,11 @@ impl Worktree {
                     }
                     if current != before {
                         return Ok(false);
+                    }
+                    if let Some(saved) = &self.preimages
+                        && saved.save(name, dir, leaf, before)?
+                    {
+                        return Ok(true);
                     }
                 }
             }
@@ -789,6 +827,9 @@ impl Worktree {
         let create = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
         let (dir, leaf) = self.sibling(name, parent).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let fd = fs::openat(dir, leaf, create, perms).map_err(|e| Error::io("create file", path(name), e.into()))?;
+        if let Some(saved) = &self.preimages {
+            saved.opened(name);
+        }
         let mut file = File::from(fd);
         let discard = |stat, bytes: &[u8]| {
             if !RepoPath::new(name).is_ok_and(|path| self.discard_written(path, stat, bytes)) {

@@ -127,12 +127,17 @@ def merge_preimage(base, trace):
     auto = [s for s in sites if s[0] == 'write' and s[2] == '.git/AUTO_MERGE.lock']
     index = next(s for s in reversed(sites) if s[0] == 'write' and s[2] == '.git/index.lock')
     check(auto and auto[-1][1] < index[1], sites)
-    for site in [*auto, index]:
-        r, _, _ = prepare(str(site[1]))
+    output = [s for s in sites if s[0] in ('write', 'close') and s[2] == 'two']
+    check({s[0] for s in output} == {'write', 'close'}, sites)
+    failures = [*output, *auto, index]
+    for site, full in [(s, False) for s in failures] + [(s, True) for s in failures if s[0] == 'write']:
+        r, _, _ = prepare(f'{site[0]}-{site[1]}-{full}')
         head = r.oid()
-        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, data, (*site, errno.EIO), 'merge-driver')
+        fault = (*site, errno.ENOSPC if full else errno.EIO)
+        p, _ = io_errors.run(trace, r.base, r.root, args, r.env, data, fault, 'merge-driver', full=full)
         check(p.returncode and r.oid() == head and r.oid(':two') == r.oid('HEAD:two'), (site, p.stderr))
         check((r.root/'two').read_bytes() == b'main\n', (site, p.stderr))
+        check(not list(r.dot.glob('.fori-stage-*')), (site, p.stderr))
         writers.check_locks(r)
         r.run(cmd, exe=FORI).check_returncode()
         check((r.root/'two').read_bytes() == r.git('show :two') + b'\n' == b'resolved\n', site)
@@ -150,6 +155,48 @@ def merge_preimage(base, trace):
     check(blocker.read_bytes() == b'held' and (r.root/'two').read_bytes() == b'peer edit\n', r.errors)
     check(not r.errors and r.oid(':two') == r.oid('HEAD:two'), r.errors)
     blocker.unlink()
+    r.git('fsck --strict')
+
+    # An editor can keep the old inode open across checkout's replacement.
+    r, _, _ = prepare('old-handle')
+    with (r.root/'two').open('ab', buffering=0) as editor:
+        def edit_original():
+            check((r.root/'two').read_bytes() == b'resolved\n', 'not yet installed')
+            editor.write(b'late edit\n')
+            (r.dot/'AUTO_MERGE.lock').write_bytes(b'held')
+        r.overlap(cmd, 'create AUTO_MERGE.lock', 'rev-parse HEAD', pause_candidate=True,
+                  held=['index.lock'], receipt=edit_original, success=(False, True))
+    saved, = r.dot.glob('.fori-stage-*/*')
+    check(saved.read_bytes() == b'main\nlate edit\n' and not r.errors, r.errors)
+    check((r.root/'two').read_bytes() == b'resolved\n', 'removed output without a verified preimage')
+    check((r.dot/'AUTO_MERGE.lock').read_bytes() == b'held', 'lost peer lock')
+    (r.dot/'AUTO_MERGE.lock').unlink()
+    r.git('fsck --strict')
+
+
+def merge_retirement(base, trace):
+    seed = Repo(base/'seed', FORI, trace, False)
+    seed.git('switch -qc side')
+    for name in ('one', 'two'):
+        (seed.root/name).write_bytes(b'incoming\n')
+    seed.git('commit -qam incoming')
+    seed.git('switch -q main')
+    seed.commit('third')
+    args = [FORI, 'merge', '--no-commit', '--no-ff', 'side']
+    control = Repo(base/'control', FORI, trace, False, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'merge-driver')
+    check(not p.returncode, p.stderr)
+    # Exclusive descriptor-relative moves report their numeric destination leaf.
+    first, second = [s for s in sites if s[0] == 'rename' and s[2] in ('0', '1')]
+    check(first[2] == '0' and second[2] == '1', sites)
+    r = Repo(base/'fault', FORI, trace, False, seed=seed)
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*second, errno.EIO), 'merge-driver')
+    check(p.returncode and not list(r.dot.glob('.fori-stage-*')), p.stderr)
+    for name in ('one', 'two'):
+        check((r.root/name).read_bytes() == r.git('show HEAD:' + name) + b'\n', name)
+    r.run(args[1:], exe=FORI).check_returncode()
+    check(r.git('cat-file --batch-all-objects --batch-check') ==
+          control.git('cat-file --batch-all-objects --batch-check'), 'extra objects after retirement retry')
     r.git('fsck --strict')
 
 
@@ -388,6 +435,8 @@ if __name__ == '__main__':
         print('racy index preparation and failed clean filter recovery passed')
         merge_preimage(root/'merge-preimage', trace)
         print('Failed merge stage and index publication restored clean files and kept peer edits')
+        merge_retirement(root/'retirement', trace)
+        print('Merge output write, close, retirement and persistent disk failures kept tracked preimages')
         merge_addition(root/'addition', trace)
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)
