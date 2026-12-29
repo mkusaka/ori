@@ -173,8 +173,13 @@ def formats(wrapper, build):
             jobs = plan.matrix(Path(build), scope)['include']
             for kind in plan.KINDS:
                 selected = plan.scripts(Path(build), kind, scope)
-                parts = [share(selected, f"{j['part']}/{j['parts']}") for j in jobs if j['kind'] == kind]
+                parts = [share(selected, f"{j['part']}/{j['parts']}", balanced=True)
+                         for j in jobs if j['kind'] == kind]
                 assert all(parts) and sorted(s for part in parts for s in part) == selected
+                if parts:
+                    costs = [sum(map(plan.weight, part)) for part in parts]
+                    assert max(costs) - min(costs) <= max(map(plan.weight, selected))
+                    print(scope, kind, 'estimated share costs:', *costs)
                 if kind == 'sha1-files' or scope == 'full':
                     assert selected == [s.name for s in scripts]
                 elif scope == 'focused':

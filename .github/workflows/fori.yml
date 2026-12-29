@@ -30,8 +30,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: &primary
-          - ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
+        os:
+          - &primary-linux ${{ (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 && 'ubuntu-24.04' || 'ubuntu-24.04-arm' }}
           - macos-26
     # Keep logical OS names for shard selection and artifacts. PRs always use hosted runners.
     runs-on: &platform >-
@@ -95,29 +95,60 @@ jobs:
         if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo test --locked -p fori-net --features http
+  compat-linux-tools:
+    if: &compat github.event_name != 'workflow_dispatch'
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        os: &compat-linux [*primary-linux]
+    runs-on: *platform
+    steps: &compat-build
+      - *checkout
+      - name: Check native client packaging on this platform
+        run: python3 -B -m unittest discover -s crates/fori/tests/compat -p test_compat_clients.py -v
+      - &native-clients
+        uses: ./crates/fori/ci
+        with:
+          http: true
+      - run: bash crates/fori/ci/compat_clients.sh pack
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: clients-${{ matrix.os }}
+          path: compat-clients.tar
+          retention-days: 1
+          if-no-files-found: error
+  compat-macos-tools:
+    if: *compat
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        os: &compat-macos [macos-26]
+    runs-on: *platform
+    steps: *compat-build
   compat:
-    if: github.event_name != 'workflow_dispatch'
+    needs: compat-linux-tools
+    if: *compat
+    name: &compat-name compat (${{ matrix.os }}, ${{ matrix.kind }}, ${{ matrix.main }})
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        os: *primary
-        kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
-        # Keep two macOS kinds on main pushes, all four daily and on check branches.
-        main: ['${{ github.ref == ''refs/heads/main'' && github.event_name != ''schedule'' }}']
-        exclude:
-          - {main: true, os: macos-26, kind: sha1-reftable}
-          - {main: true, os: macos-26, kind: sha256-files}
-        # This merges into the existing ARM row when ARM is primary.
-        include:
-          - {os: ubuntu-24.04-arm, kind: sha256-reftable}
+        os: *compat-linux
+        kind: &compat-kinds [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
+        main: &compat-main ['${{ github.ref == ''refs/heads/main'' && github.event_name != ''schedule'' }}']
     runs-on: *platform
-    steps:
+    steps: &compat-steps
       - *checkout
+      # Use the prefix-aware Git cache on the consumer, not another machine's install.
       - uses: ./crates/fori/ci
         with:
-          http: true
-      - name: Refuse compatibility-format writers before touching state or stdin
+          mode: controls
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: clients-${{ matrix.os }}
+      - run: bash crates/fori/ci/compat_clients.sh restore
+      - &compat-writers
+        name: Refuse compatibility-format writers before touching state or stdin
         run: python3 -B crates/fori/tests/compat/revision_writers.py --upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}'
       - name: Test HTTPS with disposable certificates and Git http-backend
         if: matrix.kind == 'sha1-files'
@@ -140,16 +171,52 @@ jobs:
           unset GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH
           GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
             "$FORI" ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" HEAD
-      - env:
+      - &compat-compare
+        env:
           # 500 series of edits of configuration files, once per run.
           FORI_NAMES_STRESS: ${{ runner.os == 'Linux' && matrix.kind == 'sha1-files' && '1' || '' }}
         run: bash crates/fori/ci/compare.sh run '${{ matrix.kind }}'
-      - if: ${{ !cancelled() }}
+      - &compat-log
+        if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: compat-${{ matrix.os }}-${{ matrix.kind }}
           if-no-files-found: ignore
           path: run.json
+  compat-macos:
+    needs: compat-macos-tools
+    if: *compat
+    name: *compat-name
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *compat-macos
+        kind: *compat-kinds
+        main: *compat-main
+        # Keep two macOS kinds on main pushes, all four daily and on check branches.
+        exclude:
+          - {main: true, os: macos-26, kind: sha1-reftable}
+          - {main: true, os: macos-26, kind: sha256-files}
+    runs-on: *platform
+    steps: *compat-steps
+  # A single ARM sample needs no transfer or second queue when x64 is primary.
+  compat-arm:
+    if: (github.event_name == 'push' || github.event_name == 'schedule') && vars.FORI_LINUX_X64 != ''
+    name: compat (${{ matrix.os }}, ${{ matrix.kind }})
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: ubuntu-24.04-arm, kind: sha256-reftable}
+    runs-on: *platform
+    steps:
+      - *checkout
+      - *native-clients
+      - *compat-writers
+      - *compat-compare
+      - *compat-log
   overlap:
     if: *check
     timeout-minutes: 35
@@ -371,6 +438,7 @@ jobs:
   counts:
     needs: [count-plan, static-tools]
     strategy:
+      max-parallel: 4
       fail-fast: false
       matrix:
         shard: ${{ fromJSON(needs.count-plan.outputs.shards) }}

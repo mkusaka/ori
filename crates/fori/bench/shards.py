@@ -187,10 +187,16 @@ def plan(mode, text):
         for size in sizes:
             shard = kernel_panel(group, name) if size == "linux" else group
             groups.setdefault((shard, size), []).append(name)
-    return [
+    rows = [
         dict(id=group + "-" + size, size=size, ops=" ".join(names))
         for (group, size), names in groups.items()
     ]
+    if mode == "counts" and not text.strip():
+        # Longest first on four runners. Seconds exclude setup in check-integrated-13.
+        seconds = {"fetch": 213, "clone": 172, "edits": 127, "parallel": 114,
+                   "original": 105, "read": 70, "linked": 46, "contents": 23}
+        rows.sort(key=lambda row: -seconds.get(row["id"].removesuffix("-both"), 0))
+    return rows
 
 
 if __name__ == "__main__":
