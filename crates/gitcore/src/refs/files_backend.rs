@@ -1116,6 +1116,8 @@ fn refs_rename_ref_available(refs: Refs, old_refname: &[u8], new_refname: &[u8])
     ok
 }
 
+#[cfg(kani)]
+mod locked;
 mod order;
 
 struct FilesEffects<'a> {
@@ -1203,10 +1205,7 @@ impl order::Finish for FilesEffects<'_> {
     }
 
     fn packed(&mut self) -> RefResult {
-        if let Some(mut packed_transaction) = self.data.packed_transaction.take() {
-            packed_transaction.commit(self.err)?;
-        }
-        Ok(())
+        publish_packed(&mut self.data.packed_transaction, self.err)
     }
 
     fn count(&self) -> usize {
@@ -1214,19 +1213,63 @@ impl order::Finish for FilesEffects<'_> {
     }
 
     fn loose(&mut self, index: usize) -> RefResult {
-        let update = &mut self.transaction.updates[index];
-        if update.rejection.is_none() && update.flags & REF_DELETING != 0 && update.flags & REF_LOG_ONLY == 0 {
-            update.flags |= REF_DELETED_RMDIR;
-            if update.type_ & REF_ISPACKED == 0 || update.type_ & REF_ISSYMREF != 0 {
-                let path = self.store.ref_path(self.refs, &update.refname);
-                if unlink(&path) != 0 && errno() != libc::ENOENT {
-                    append_errno_message(self.err, "unable to unlink", &path);
-                    return Err(RefTransactionError::Generic);
-                }
+        delete_loose(self.store, self.refs, &mut self.transaction.updates[index], self.err)
+    }
+}
+
+fn publish_packed(packed: &mut Option<RefTransaction>, err: &mut Vec<u8>) -> RefResult {
+    if let Some(mut packed_transaction) = packed.take() {
+        packed_transaction.commit(err)?;
+    }
+    Ok(())
+}
+
+fn delete_loose(store: &FilesRefStore, refs: Refs, update: &mut RefUpdate, err: &mut Vec<u8>) -> RefResult {
+    if update.rejection.is_none() && update.flags & REF_DELETING != 0 && update.flags & REF_LOG_ONLY == 0 {
+        update.flags |= REF_DELETED_RMDIR;
+        if update.type_ & REF_ISPACKED == 0 || update.type_ & REF_ISSYMREF != 0 {
+            let path = store.ref_path(refs, &update.refname);
+            if unlink(&path) != 0 && errno() != libc::ENOENT {
+                append_errno_message(err, "unable to unlink", &path);
+                return Err(RefTransactionError::Generic);
             }
         }
-        Ok(())
     }
+    Ok(())
+}
+
+// Exercise the real deletion callbacks and their ordering without reflog I/O.
+#[cfg(kani)]
+pub(super) fn finish_shadowed(tx: &mut RefTransaction, packed: RefTransaction) -> RefResult {
+    struct Deletion<'a> {
+        tx: &'a mut RefTransaction,
+        packed: Option<RefTransaction>,
+        err: Vec<u8>,
+    }
+    impl order::Finish for Deletion<'_> {
+        type Error = RefTransactionError;
+        fn update(&mut self, _: usize, _: bool) -> RefResult {
+            Ok(())
+        }
+        fn delete_reflogs(&mut self) {}
+        fn packed(&mut self) -> RefResult {
+            publish_packed(&mut self.packed, &mut self.err)
+        }
+        fn count(&self) -> usize {
+            self.tx.updates.len()
+        }
+        fn loose(&mut self, i: usize) -> RefResult {
+            delete_loose(crate::proofs::never_read(), self.tx.ref_store, &mut self.tx.updates[i], &mut self.err)
+        }
+    }
+    tx.updates[0].flags |= REF_DELETING;
+    let mut effects = Deletion { tx, packed: Some(packed), err: Vec::new() };
+    order::finish(&mut effects, false)
+}
+
+#[cfg(kani)]
+fn shadow_path(_store: &FilesRefStore, _refs: Refs, name: &[u8]) -> Vec<u8> {
+    name.to_vec()
 }
 
 #[derive(Default)]
@@ -1240,8 +1283,35 @@ struct FilesTransactionData {
 
 impl FilesTransactionData {
     fn lock(&mut self, idx: usize) -> &mut RefLock {
-        self.locks[idx].as_mut().unwrap_or_else(|| BUG!("lock of a reference was released"))
+        held_lock(&mut self.locks, idx)
     }
+}
+
+fn held_lock(locks: &mut [Option<RefLock>], idx: usize) -> &mut RefLock {
+    locks[idx].as_mut().unwrap_or_else(|| BUG!("lock of a reference was released"))
+}
+
+/// Check a direct reference, including the target of a split symbolic update.
+fn check_locked_oid(
+    transaction: &RefTransaction,
+    idx: usize,
+    locks: &mut [Option<RefLock>],
+    lock_idx: usize,
+    referent: &[u8],
+    err: &mut Vec<u8>,
+) -> RefResult {
+    let old_oid = held_lock(locks, lock_idx).old_oid;
+    check_old_oid(transaction, idx, &old_oid, referent, err)?;
+    // If this update is happening indirectly because of a symbolic
+    // reference, record the old value in the parent updates.
+    let mut parent = transaction.updates[idx].parent_update;
+    while let Some(p) = parent {
+        if let Some(parent_lock) = transaction.updates[p].lock {
+            held_lock(locks, parent_lock).old_oid = old_oid;
+        }
+        parent = transaction.updates[p].parent_update;
+    }
+    Ok(())
 }
 
 /// If `update` is a direct update of `head_ref`, the reference pointed to by
@@ -1440,17 +1510,7 @@ impl FilesRefStore {
                 );
                 return Err(RefTransactionError::ExpectedSymref);
             }
-            let old_oid = data.lock(lock_idx).old_oid;
-            check_old_oid(transaction, idx, &old_oid, &referent, err)?;
-            // If this update is happening indirectly because of a symbolic
-            // reference, record the old value in the parent updates.
-            let mut parent = update.parent_update;
-            while let Some(p) = parent {
-                if let Some(parent_lock) = transaction.updates[p].lock {
-                    data.lock(parent_lock).old_oid = old_oid;
-                }
-                parent = transaction.updates[p].parent_update;
-            }
+            check_locked_oid(transaction, idx, &mut data.locks, lock_idx, &referent, err)?;
         }
 
         let update = &mut transaction.updates[idx];

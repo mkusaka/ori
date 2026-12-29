@@ -28,6 +28,7 @@ use std::collections::HashSet;
 use std::sync::OnceLock;
 
 mod debug;
+mod dispatch;
 mod files_backend;
 pub mod internal;
 pub mod iterator;
@@ -1848,6 +1849,10 @@ impl RefTransaction {
         true
     }
 
+    fn null_oid(&self) -> ObjectId {
+        self.ref_store.repo.hash_algo().null_oid()
+    }
+
     /// `ref_transaction_add_update()`: does not verify that the name is
     /// well-formed. Returns the index of the update.
     pub(crate) fn add_update(&mut self, u: &NewUpdate<'_>) -> usize {
@@ -1860,7 +1865,7 @@ impl RefTransaction {
         if u.new_oid.is_some() && u.new_target.is_some() {
             BUG!("only one of new_oid and new_target should be non NULL");
         }
-        let null = self.ref_store.repo.hash_algo().null_oid();
+        let null = self.null_oid();
         let oid = |flag: u32, oid: Option<&ObjectId>| oid.filter(|_| u.flags & flag != 0).copied().unwrap_or(null);
         let log = u.flags & REF_SKIP_CREATE_REFLOG == 0;
         let idx = self.updates.len();
@@ -1996,7 +2001,7 @@ impl RefTransaction {
             addf!(*err, "'{}' has neither a valid OID nor a target", b(refname));
             return Err(RefTransactionError::Generic);
         }
-        let null = self.ref_store.repo.hash_algo().null_oid();
+        let null = self.null_oid();
         self.update(refname, Some(new), Some(RefValue::Oid(&null)), flags, msg, err)
     }
 
@@ -2014,7 +2019,7 @@ impl RefTransaction {
         if old.and_then(RefValue::target).is_some() && flags & REF_NO_DEREF == 0 {
             BUG!("delete cannot operate on symrefs with deref mode");
         }
-        let null = self.ref_store.repo.hash_algo().null_oid();
+        let null = self.null_oid();
         self.update(refname, Some(RefValue::Oid(&null)), old, flags, msg, err)
     }
 
@@ -2077,50 +2082,17 @@ impl RefTransaction {
 
     /// Locks the references and verifies that the updates can succeed.
     pub fn prepare(&mut self, err: &mut Vec<u8>) -> RefResult {
-        let refs = self.ref_store;
-        self.state.check_prepare();
-        if refs.repo.disable_ref_updates.get() {
-            err.extend_from_slice(&tr!("ref updates forbidden inside quarantine environment").0);
-            return Err(RefTransactionError::Generic);
-        }
-        self.refnames.sort();
-        self.reject_duplicates(err)?;
-        // Checks before locking references.
-        if self.run_hook("preparing") != 0 {
-            let _ = self.do_abort(err);
-            die!("in '{}' phase, update aborted by the reference-transaction hook", "preparing");
-        }
-        refs.be.transaction_prepare(refs, self, err)?;
-        if self.run_hook("prepared") != 0 {
-            let _ = self.do_abort(err);
-            die!("in '{}' phase, update aborted by the reference-transaction hook", "prepared");
-        }
-        Ok(())
-    }
-
-    fn do_abort(&mut self, err: &mut Vec<u8>) -> RefResult {
-        let refs = self.ref_store;
-        let ret = if self.state.abort_backend() { refs.be.transaction_abort(refs, self, err) } else { Ok(()) };
-        self.run_hook("aborted");
-        ret
+        dispatch::prepare(&mut TransactionEffects { refs: self.ref_store, tx: self, err })
     }
 
     /// Releases all locks without performing the updates.
     pub fn abort(mut self, err: &mut Vec<u8>) -> RefResult {
-        self.do_abort(err)
+        dispatch::abort(&mut TransactionEffects { refs: self.ref_store, tx: &mut self, err })
     }
 
     /// Performs the updates, after preparing them if that was not done.
     pub fn commit(&mut self, err: &mut Vec<u8>) -> RefResult {
-        let refs = self.ref_store;
-        if self.state.prepare_before_commit() {
-            self.prepare(err)?;
-        }
-        refs.be.transaction_finish(refs, self, err)?;
-        if self.flags & REF_TRANSACTION_FLAG_INITIAL == 0 {
-            self.run_hook("committed");
-        }
-        Ok(())
+        dispatch::commit(&mut TransactionEffects { refs: self.ref_store, tx: self, err })
     }
 
     /// Calls `f` with the name, the old and the new value of each update.
@@ -2162,6 +2134,65 @@ impl RefTransaction {
         let (referent, old_target) = (b(referent), b(old_target));
         addf!(*err, "verifying symref target: '{name}': is at {referent} but expected {old_target}");
         Err(RefTransactionError::IncorrectOldValue)
+    }
+}
+
+struct TransactionEffects<'a> {
+    refs: Refs,
+    tx: &'a mut RefTransaction,
+    err: &'a mut Vec<u8>,
+}
+
+impl dispatch::Effects for TransactionEffects<'_> {
+    type Error = RefTransactionError;
+
+    fn check_prepare(&self) {
+        self.tx.state.check_prepare();
+    }
+
+    fn prepare_before_commit(&self) -> bool {
+        self.tx.state.prepare_before_commit()
+    }
+
+    fn abort_backend(&self) -> bool {
+        self.tx.state.abort_backend()
+    }
+
+    fn validate(&mut self) -> RefResult {
+        if self.refs.repo.disable_ref_updates.get() {
+            self.err.extend_from_slice(&tr!("ref updates forbidden inside quarantine environment").0);
+            return Err(RefTransactionError::Generic);
+        }
+        self.tx.refnames.sort();
+        self.tx.reject_duplicates(self.err)
+    }
+
+    fn hook(&self, phase: &str) -> bool {
+        self.tx.run_hook(phase) == 0
+    }
+
+    fn committed(&self) {
+        if self.tx.flags & REF_TRANSACTION_FLAG_INITIAL == 0 {
+            self.tx.run_hook("committed");
+        }
+    }
+
+    fn refused(&self, phase: &str) -> RefResult {
+        die!("in '{}' phase, update aborted by the reference-transaction hook", phase);
+    }
+
+    fn stage(&mut self) -> RefResult {
+        self.refs.be.transaction_prepare(self.refs, self.tx, self.err)
+    }
+
+    fn finish(&mut self) -> RefResult {
+        self.refs.be.transaction_finish(self.refs, self.tx, self.err)
+    }
+
+    fn cancel(&mut self) -> RefResult {
+        // As in the public abort path, use the transaction's current store.
+        let refs = self.tx.ref_store;
+        refs.be.transaction_abort(refs, self.tx, self.err)
     }
 }
 

@@ -52,6 +52,8 @@ HEADER = {"append_commit_header", "parse_buffer", "parse_tree_line", "parse_pare
 # [(function to break, source file, text, its replacement, message)]
 TEMP = SRC + "tempfile.rs"
 TX_GUARDS = {"check_prepare", "abort_backend", "prepare_before_commit"}
+PACKED_SEQUENCE = {"merge", "merge_stream", "keep_old", "skip_old", "next_record", "write_update", "write_packed_entry",
+                   "check_old_value", "maybe_set_rejected", "parse_ref_line", "parse_peeled_line"}
 OUTSIDE = "dereference failure: pointer outside object bounds"
 
 # Each harness of a stream opens and ends one.
@@ -116,6 +118,9 @@ PROOFS = [
     ("S07", "verus", "compat/verify/files_order.rs", set(), [
         ("finish", FILES_ORDER, "tx.update(j, symlinks)?;", "", "invariant not satisfied at end of loop body"),
         ("finish", FILES_ORDER, "tx.loose(i)?;", "", "invariant not satisfied at end of loop body"),
+    ]),
+    ("S08", "kani", PACKED_REFS + "s08_shadow", PACKED_SEQUENCE | {"replace", "cleanup", "publish_packed", "delete_loose"}, [
+        ("merge", PACKED_MERGE, "                s.skip_old();\n", "", "no packed fallback"),
     ]),
     ("S08", "verus", "compat/verify/files_order.rs", set(), [
         ("finish", PACKED_PUBLISH, "let result = tx.replace();", "let result = Ok(());", "postcondition not satisfied"),
@@ -240,10 +245,24 @@ PROOFS = [
     ("S14", "kani", "tempfile::signal_proofs::s14_interrupt", {"activate", "deactivate", "release_name", "nodes", "remove_tempfiles_in_signal", "rename", "delete", "close"}, [
         ("remove_tempfiles_in_signal", TEMP, "libc::unlink(name);", "if fd >= 0 { libc::unlink(name); }", "all registered names exactly once"),
     ]),
+    ("S05", "verus", "compat/verify/refs_dispatch.rs", set(), [
+        ("prepare", SRC + "refs/dispatch.rs", "    tx.stage()?;", "", "postcondition not satisfied"),
+        ("commit", SRC + "refs/dispatch.rs", "        prepare(tx)?;", "        let _ = prepare(tx);", "precondition not satisfied"),
+        ("abort", SRC + "refs/dispatch.rs", "tx.cancel()", "Ok(())", "postcondition not satisfied"),
+    ]),
     ("S05", "kani", REF_NAMES + "s05_permitted", TX_GUARDS, [
         ("prepare_before_commit", REFS, "Self::Open => true,", "Self::Open => false,", "prepare exactly once"),
     ]),
     ("S05", "kani", REF_NAMES + "s05_rejected", TX_GUARDS, []),
+    ("S05", "kani", PACKED_REFS + "s05_packed_prepare_abort", {"transaction_prepare", "transaction_abort", "cleanup"}, [
+        ("transaction_prepare", PACKED, "Ok(()) => transaction.state = RefTransactionState::Prepared,", "Ok(()) => (),", "prepared on success"),
+    ]),
+    ("S09", "kani", "refs::files_backend::locked::s09_split", {"split_symref_update", "check_locked_oid", "check_old_oid", "compare_old_oid", "needs_old_oid"}, [
+        ("check_locked_oid", SRC + "refs/files_backend.rs", "let old_oid = held_lock(locks, lock_idx).old_oid;", "let old_oid = held_lock(locks, 0).old_oid;", "compare under appended lock"),
+    ]),
+    ("S09", "kani", PACKED_REFS + "s09_target", {"check_old_target"}, [
+        ("check_old_target", REFS, "if referent == old_target {", "if referent.len() == old_target.len() {", "target equality"),
+    ]),
     ("S09", "kani", REF_NAMES + "s09_old_value", {"needs_old_oid", "compare_old_oid"}, [
         ("compare_old_oid", REFS, "if current == old {", "if current != old {", "only matching old value"),
     ]),
@@ -305,6 +324,9 @@ PROOFS = [
     ("E10", "kani", TREES + "e10_any_mode", {"append_octal", "parse_mode"}, [
         ("append_octal", TREE_WRITE, ".div_ceil(3)", " / 3", "round trip"),
     ]),
+    ("E20", "kani", PACKED_REFS + "e20_jumps", {"next_record", "parse_ref_line", "parse_peeled_line"}, [
+        ("next_record", PACKED, "                self.pos = end;\n                trace2::counter_add", "                self.pos = buf.len();\n                trace2::counter_add", "read after jump"),
+    ]),
     ("E20", "kani", PACKED_REFS + "e20_records_have_bounds", {"find_start_of_record", "find_end_of_record"}, [
         ("find_start_of_record", PACKED_RECORDS, "while first > start && (buf[first - 1]", "while (buf[first - 1]", "attempt to subtract with overflow|the record has the position"),
         ("find_end_of_record", PACKED_RECORDS, "let mut next = p + 1;", "let mut next = p;", "the record has the position"),
@@ -319,6 +341,9 @@ PROOFS = [
     ("E20", "kani", PACKED_REFS + "e20_ref_line_sha256_is_total", {"parse_ref_line"}, []),
     ("E20", "kani", PACKED_REFS + "e20_peeled_line_is_total", {"parse_peeled_line"}, [
         ("parse_peeled_line", PACKED, "Some((peeled, [b'\\n', ..])) => Some(peeled),", "Some((peeled, _)) => Some(peeled),", "the end of the line"),
+    ]),
+    ("E19", "kani", PACKED_REFS + "e19_sequence", PACKED_SEQUENCE, [
+        ("next_record", PACKED, "self.pos += 1 + snapshot.hexsz + 1;", "self.pos += snapshot.hexsz + 1;", "second start"),
     ]),
     ("E19", "kani", PACKED_REFS + "e19_record_sha1", {"write_packed_entry", "parse_ref_line", "parse_peeled_line"}, [
         ("parse_ref_line", PACKED, "Ok((oid, &p[..eol]))", "if eol + 1 == p.len() { return Err(BadLine::Invalid); } Ok((oid, &p[..eol]))", "it is read"),
@@ -734,6 +759,12 @@ PROOFS = [
         ("", PACKED_MERGE, "(Some(old), Some(new)) => old.cmp(new)", "(Some(old), Some(new)) => new.cmp(old)", "invariant not satisfied at end of loop body"),
         # The update behind a rejected one is left out.
         ("", PACKED_MERGE, "            continue;", "            i += 1;\n            continue;", "loop invariant not satisfied|possible arithmetic underflow/overflow"),
+    ]),
+    ("O09", "kani", PACKED_REFS + "o09_sequence_error", PACKED_SEQUENCE, []),
+    ("O09", "kani", PACKED_REFS + "o09_sequence_check", PACKED_SEQUENCE, []),
+    ("O09", "kani", PACKED_REFS + "o09_sequence_delete", PACKED_SEQUENCE, []),
+    ("O09", "kani", PACKED_REFS + "o09_sequence", PACKED_SEQUENCE, [
+        ("merge", PACKED_MERGE, "            continue;", "            if both { s.skip_old(); }\n            continue;", "merged length"),
     ]),
     ("O09", "kani", PACKED_REFS + "o09_old_record_is_kept", {"next_record", "keep_old", "skip_old", "find_start_of_record", "find_end_of_record", "parse_ref_line", "parse_peeled_line"}, [
         ("next_record", PACKED, "self.pos += 1 + snapshot.hexsz + 1;", "self.pos += snapshot.hexsz + 1;", "length|died"),

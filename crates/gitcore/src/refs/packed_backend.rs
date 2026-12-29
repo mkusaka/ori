@@ -719,9 +719,21 @@ impl Merge for Merging<'_> {
 /// Writes the current references with the updates.
 fn merge_updates(refs: Refs, transaction: &mut RefTransaction, out: &mut Tempfile, err: &mut Vec<u8>) -> RefResult {
     let path = out.path().to_vec();
-    let out = out.fdopen();
+    merge_stream(transaction, out.fdopen(), path, err, || {
+        packed_ref_iterator_begin(refs, b"", &[], REFS_FOR_EACH_INCLUDE_BROKEN)
+    })
+}
+
+/// Open the iterator only after writing the header, as in `merge_updates`.
+fn merge_stream(
+    transaction: &mut RefTransaction,
+    out: &mut Stream,
+    path: Vec<u8>,
+    err: &mut Vec<u8>,
+    begin: impl FnOnce() -> PackedRefIterator,
+) -> RefResult {
     out.write(PACKED_REFS_HEADER);
-    let mut iter = packed_ref_iterator_begin(refs, b"", &[], REFS_FOR_EACH_INCLUDE_BROKEN);
+    let mut iter = begin();
     let ok = iter.advance();
     let mut merging = Merging { iter, ok, transaction, out, path, err };
     merge(&mut merging)?;
@@ -1358,6 +1370,379 @@ mod proofs {
             #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
             fn $name() $body
         )*}};
+    }
+
+    // The complete-file sink includes the header and up to three records.
+    thread_local! {
+        static FILE_BYTES: RefCell<([u8; 256], usize)> = const { RefCell::new(([0; 256], 0)) };
+    }
+
+    fn write_file(_out: &mut Stream, data: &[u8]) {
+        FILE_BYTES.with_borrow_mut(|(buf, len)| {
+            buf[*len..*len + data.len()].copy_from_slice(data);
+            *len += data.len();
+        });
+    }
+
+    fn file_bytes() -> ([u8; 256], usize) {
+        FILE_BYTES.with_borrow(|file| *file)
+    }
+
+    fn valid_format(_name: &[u8], _flags: u32) -> bool {
+        true
+    }
+
+    // These inputs have valid names and complete records. Reaching a fatal
+    // diagnostic is a failure; do not unwind the formatting of its text.
+    fn unexpected_line(_path: &[u8], _p: &[u8]) -> ! {
+        panic!("unexpected packed line diagnostic")
+    }
+
+    fn unexpected_nul(_p: &[u8]) -> &[u8] {
+        panic!("unexpected embedded NUL")
+    }
+
+    macro_rules! sequence {
+        ($($tokens:tt)*) => { crate::proofs::reporting! {
+            #[kani::unwind(43)]
+            #[kani::stub(crate::repository::Repository::hash_algo, crate::proofs::sha1_of_repository)]
+            #[kani::stub(crate::refs::ref_resolves_to_object, resolves)]
+            #[kani::stub(crate::refs::check_refname_format, valid_format)]
+            #[kani::stub(crate::refs::refname_is_safe, safe)]
+            #[kani::stub(crate::strbuf::addf, crate::proofs::addf)]
+            #[kani::stub(crate::stdio::Stream::write, write_file)]
+            #[kani::stub(crate::stdio::Stream::error, no_error)]
+            #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+            #[kani::stub(die_invalid_line, unexpected_line)]
+            #[kani::stub(die_unterminated_line, unexpected_line)]
+            #[kani::stub(until_nul, unexpected_nul)]
+            $($tokens)*
+        } };
+    }
+
+    sequence! {
+        fn e19_sequence() {
+            let null = HashAlgo::Sha1.null_oid();
+            // The one-record proofs quantify the IDs. Here the first record gains
+            // a peeled line, so retaining the second must move its start by 42.
+            let new = ObjectId::from_raw(&[0x44; 20], HashAlgo::Sha1);
+            let peeled = ObjectId::from_raw(&[0x22; 20], HashAlgo::Sha1);
+            let mut tx = transaction(vec![update(b'a', REF_HAVE_NEW | REF_HAVE_PEELED, new, null, peeled)], 0);
+            let mut old = [0; 86];
+            old[..43].copy_from_slice(A);
+            old[43..].copy_from_slice(B);
+            assert!(merge_stream(&mut tx, &mut crate::stdio::stderr(), Vec::new(), &mut Vec::new(), || iterator(&old)).is_ok());
+            let (bytes, len) = file_bytes();
+            let start = PACKED_REFS_HEADER.len();
+            let i: usize = kani::any_where(|&i| i < start);
+            assert!(bytes[i] == PACKED_REFS_HEADER[i] && len == start + OLD.len());
+            let mut read = iterator(&bytes[..start + OLD.len()]);
+            read.pos = start;
+            Rc::get_mut(&mut read.snapshot).unwrap().start = start;
+            assert!(read.next_record() == IterStatus::Ok && read.record_start == start);
+            assert!(read.ref_flags & REF_KNOWS_PEELED != 0);
+            assert!(read.refname == b"a" && read.oid == new && read.peeled == peeled);
+            assert!(read.pos == start + FIRST, "second start");
+            assert!(read.next_record() == IterStatus::Ok && read.record_start == start + FIRST);
+            assert!(read.ref_flags & REF_KNOWS_PEELED != 0);
+            assert!(read.refname == b"b" && read.oid == ObjectId::from_raw(&[0x33; 20], HashAlgo::Sha1) && read.peeled == null);
+            assert!(read.pos == len && read.next_record() == IterStatus::Done);
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    thread_local! {
+        static HELD: Cell<bool> = const { Cell::new(false) };
+        static STAGED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn checked_store(_refs: Refs, _flags: u32, _caller: &str) -> &'static PackedRefStore {
+        crate::proofs::never_read()
+    }
+
+    fn held(_store: &PackedRefStore) -> bool {
+        HELD.get()
+    }
+
+    fn acquire(_refs: Refs, _flags: u32, _err: &mut Vec<u8>) -> RefResult {
+        assert!(!HELD.get());
+        if kani::any() {
+            HELD.set(true);
+            Ok(())
+        } else {
+            Err(RefTransactionError::Generic)
+        }
+    }
+
+    fn release(_store: &PackedRefStore) {
+        assert!(HELD.replace(false));
+    }
+
+    fn stage(_store: &PackedRefStore, _refs: Refs, tx: &mut RefTransaction, _err: &mut Vec<u8>) -> RefResult {
+        assert!(HELD.get() && matches!(tx.state, RefTransactionState::Open));
+        STAGED.set(true);
+        if kani::any() { Ok(()) } else { Err(RefTransactionError::Generic) }
+    }
+
+    crate::proofs::reporting! {
+        #[kani::unwind(4)]
+        #[kani::stub(packed_downcast, checked_store)]
+        #[kani::stub(PackedRefStore::is_locked, held)]
+        #[kani::stub(packed_refs_lock, acquire)]
+        #[kani::stub(PackedRefStore::unlock, release)]
+        #[kani::stub(PackedRefStore::delete_tempfile, no_tempfile)]
+        #[kani::stub(PackedRefStore::write_with_updates, stage)]
+        fn s05_packed_prepare_abort() {
+            let foreign: bool = kani::any();
+            HELD.set(foreign);
+            let store = checked_store(crate::proofs::never_read(), 0, "");
+            let mut tx = transaction(Vec::new(), 0);
+            let refs = tx.ref_store;
+            let mut err = Vec::new();
+            let ok = store.transaction_prepare(refs, &mut tx, &mut err).is_ok();
+            if ok {
+                assert!(matches!(tx.state, RefTransactionState::Prepared), "prepared on success");
+                assert!(HELD.get() && STAGED.get());
+                assert!(store.transaction_abort(refs, &mut tx, &mut err).is_ok());
+            }
+            assert!(matches!(tx.state, RefTransactionState::Closed) && tx.backend_data.is_none(), "cleanup closes");
+            assert!(HELD.get() == foreign, "release owned lock only");
+            packed_outcomes(ok, foreign, STAGED.get());
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    // Keep a single cover site for paths that return with and without staging.
+    #[inline(never)]
+    fn packed_outcomes(ok: bool, foreign: bool, staged: bool) {
+        kani::cover!(ok & foreign, "abort with foreign lock");
+        kani::cover!(ok & !foreign, "abort with owned lock");
+        kani::cover!(!ok & staged, "staging failed");
+        kani::cover!(!ok & !staged, "lock failed");
+    }
+
+    fn no_tempfile(_store: &PackedRefStore) {}
+
+    // Reuse the transaction builder; this is the shared comparator, not a packed operation.
+    crate::proofs::reporting! {
+        #[kani::unwind(8)]
+        #[kani::stub(crate::strbuf::addf, crate::proofs::addf)]
+        fn s09_target() {
+            let null = HashAlgo::Sha1.null_oid();
+            let expected: [u8; 3] = kani::any();
+            let actual: [u8; 3] = kani::any();
+            let len: usize = kani::any_where(|&n| n <= actual.len());
+            let mut u = update(b'a', REF_HAVE_OLD, null, null, null);
+            u.old_target = Some(expected.to_vec());
+            let tx = transaction(vec![u], 0);
+            let result = tx.check_old_target(&actual[..len], 0, &mut Vec::new());
+            let same = len == 3 && actual[0] == expected[0] && actual[1] == expected[1] && actual[2] == expected[2];
+            assert!(result.is_ok() == same, "target equality");
+            assert!(matches!(result, Err(RefTransactionError::NonexistentRef)) == (len == 0));
+            assert!(matches!(result, Err(RefTransactionError::IncorrectOldValue)) == (!same && len != 0));
+            kani::cover!(same, "matching target");
+            kani::cover!(!same & (len == 3), "different target");
+            kani::cover!(len == 0, "missing target");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    thread_local! {
+        static REPLACED: Cell<bool> = const { Cell::new(false) };
+        static UNLINKED: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn replace_file(temp: &mut Tempfile, _path: &[u8]) -> bool {
+        crate::tempfile::publication::deactivate(temp);
+        let success = kani::any();
+        REPLACED.set(success);
+        success
+    }
+
+    fn remove_shadow(path: &[u8]) -> i32 {
+        assert!(path == b"a" && REPLACED.get(), "packed before loose");
+        assert!(!UNLINKED.replace(true));
+        let (bytes, len) = file_bytes();
+        let start = PACKED_REFS_HEADER.len();
+        assert!(len == start + C.len(), "no packed fallback");
+        let i: usize = kani::any_where(|&i| i < C.len());
+        assert!(bytes[start + i] == C[i], "survivor unchanged");
+        0
+    }
+
+    fn no_message(_: i32) -> String {
+        String::new()
+    }
+
+    fn commit_packed(tx: &mut RefTransaction, err: &mut Vec<u8>) -> RefResult {
+        assert!(!UNLINKED.get());
+        // Only publication is in scope, not teardown of the store or registry.
+        let store = std::mem::ManuallyDrop::new(PackedRefStore {
+            store_flags: 0,
+            path: RefCell::default(),
+            snapshot: RefCell::default(),
+            lock: RefCell::default(),
+            tempfile: RefCell::default(),
+            notify: Cell::new(0),
+        });
+        let mut temp = std::mem::ManuallyDrop::new(crate::tempfile::publication::start(false, true, false));
+        publish::finish(&mut PackedPublication {
+            store: &store,
+            transaction: tx,
+            tempfile: &mut temp,
+            path: b"packed-refs",
+            err,
+        })
+    }
+
+    // Only fatal diagnostics are reachable here. Expanding all the reporting
+    // attributes as well as both backends exceeds the compiler recursion limit.
+    #[kani::proof]
+    #[kani::unwind(43)]
+    #[kani::stub(crate::usage::die_fl, crate::proofs::reports::die_fl)]
+    #[kani::stub(crate::usage::die_msg, crate::proofs::reports::die_msg)]
+    #[kani::stub(crate::usage::bug_fl, crate::proofs::reports::bug_fl)]
+    #[kani::stub(crate::gettext::tr_msg, crate::proofs::tr_msg)]
+    #[kani::stub(crate::repository::Repository::hash_algo, crate::proofs::sha1_of_repository)]
+    #[kani::stub(crate::refs::ref_resolves_to_object, resolves)]
+    #[kani::stub(crate::refs::check_refname_format, valid_format)]
+    #[kani::stub(crate::refs::refname_is_safe, safe)]
+    #[kani::stub(crate::strbuf::addf, crate::proofs::addf)]
+    #[kani::stub(crate::stdio::Stream::write, write_file)]
+    #[kani::stub(crate::stdio::Stream::error, no_error)]
+    #[kani::stub(std::str::from_utf8, crate::proofs::hex::from_utf8)]
+    #[kani::stub(die_invalid_line, unexpected_line)]
+    #[kani::stub(die_unterminated_line, unexpected_line)]
+    #[kani::stub(until_nul, unexpected_nul)]
+    #[kani::stub(RefTransaction::commit, commit_packed)]
+    #[kani::stub(Tempfile::rename, replace_file)]
+    #[kani::stub(crate::refs::files_backend::FilesRefStore::ref_path, crate::refs::files_backend::shadow_path)]
+    #[kani::stub(crate::wrapper::unlink, remove_shadow)]
+    #[kani::stub(crate::usage::errno, crate::tempfile::publication::errno)]
+    #[kani::stub(crate::usage::strerror, no_message)]
+    #[kani::stub(PackedRefStore::delete_tempfile, no_tempfile)]
+    #[kani::stub(PackedRefStore::unlock, release)]
+    fn s08_shadow() {
+        let null = HashAlgo::Sha1.null_oid();
+        let deletion = || transaction(vec![update(b'a', REF_HAVE_NEW, null, null, null)], 0);
+        let mut packed = deletion();
+        assert!(merge_stream(&mut packed, &mut crate::stdio::stderr(), Vec::new(), &mut Vec::new(), old_ac).is_ok());
+        packed.state = RefTransactionState::Prepared;
+        packed.backend_data = Some(Box::new(ForeignLock));
+        let mut files = deletion();
+        let result = super::super::files_backend::finish_shadowed(&mut files, packed);
+        assert!(result.is_ok() == REPLACED.get() && REPLACED.get() == UNLINKED.get(), "loose retained on failure");
+        kani::cover!(result.is_ok(), "replaced and unlinked");
+        kani::cover!(result.is_err(), "replace failed");
+        kani::cover!(true, "the end is reached");
+    }
+
+    fn count_jump(_counter: CounterId, _value: u64) {}
+
+    sequence! {
+        #[kani::stub(crate::trace2::counter_add, count_jump)]
+        fn e20_jumps() {
+            let mut it = iterator(&OLD);
+            it.jump = vec![(0, FIRST)];
+            let status = it.next_record();
+            assert!(status == IterStatus::Ok && it.record_start == FIRST && it.refname == b"b", "read after jump");
+            assert!(it.pos == OLD.len() && it.jump_cur == 1, "jump and advance");
+            kani::cover!(status == IterStatus::Ok, "read after jump");
+
+            // Two separated skips, with the first already behind the cursor.
+            let mut file = [0; 171];
+            file[..128].copy_from_slice(&OLD);
+            file[128..].copy_from_slice(b"4444444444444444444444444444444444444444 c\n");
+            let mut tail = iterator(&file);
+            tail.pos = OLD.len();
+            tail.jump = vec![(0, FIRST), (OLD.len(), file.len())];
+            let status = tail.next_record();
+            assert!(status == IterStatus::Done && tail.jump_cur == 2 && tail.pos == file.len(), "jump to EOF");
+            kani::cover!(status == IterStatus::Done, "pass an expired region and jump to EOF");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    const A: &[u8] = b"1111111111111111111111111111111111111111 a\n";
+    const B: &[u8] = b"3333333333333333333333333333333333333333 b\n";
+    const C: &[u8] = b"4444444444444444444444444444444444444444 c\n^5555555555555555555555555555555555555555\n";
+
+    fn old_ac() -> PackedRefIterator {
+        let mut bytes = [0; 128];
+        bytes[..43].copy_from_slice(A);
+        bytes[43..].copy_from_slice(C);
+        iterator(&bytes)
+    }
+
+    // Both the records and their order are fixed independently of the writer.
+    fn check_output(parts: &[&[u8]]) {
+        let (bytes, len) = file_bytes();
+        let mut pos = 0;
+        for part in parts {
+            let i: usize = kani::any();
+            assert!(i >= part.len() || bytes[pos + i] == part[i], "merged bytes");
+            pos += part.len();
+        }
+        assert!(pos == len, "merged length");
+    }
+
+    // Keep cursor changes and output lengths concrete in each run. The checked
+    // byte in each output part is arbitrary, including the retained peeled c.
+    fn merge_pair<const REJECT: bool, const BATCH: bool, const DELETE: bool>() -> RefResult {
+        let null = HashAlgo::Sha1.null_oid();
+        let new = ObjectId::from_raw(&[0x33; 20], HashAlgo::Sha1);
+        let flags = REF_HAVE_OLD | if DELETE { REF_HAVE_NEW } else { 0 };
+        let old = if REJECT { null } else { ObjectId::from_raw(&[0x11; 20], HashAlgo::Sha1) };
+        let mut tx = transaction(
+            vec![update(b'a', flags, null, old, null), update(b'b', REF_HAVE_NEW, new, null, null)],
+            if BATCH { super::super::REF_TRANSACTION_ALLOW_FAILURE } else { 0 },
+        );
+        let result = merge_stream(&mut tx, &mut crate::stdio::stderr(), Vec::new(), &mut Vec::new(), old_ac);
+        if REJECT && !BATCH {
+            assert!(matches!(result, Err(RefTransactionError::CreateExists)));
+            check_output(&[PACKED_REFS_HEADER]);
+        } else {
+            assert!(result.is_ok());
+            assert!(tx.rejections.len() == usize::from(REJECT));
+            if DELETE {
+                check_output(&[PACKED_REFS_HEADER, B, C]);
+            } else {
+                check_output(&[PACKED_REFS_HEADER, A, B, C]);
+            }
+        }
+        result
+    }
+
+    sequence! {
+        fn o09_sequence() {
+            let r = merge_pair::<true, true, false>();
+            kani::cover!(r.is_ok(), "rejected and continued");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    sequence! {
+        fn o09_sequence_error() {
+            let r = merge_pair::<true, false, false>();
+            kani::cover!(r.is_err(), "stopped on error");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    sequence! {
+        fn o09_sequence_check() {
+            let r = merge_pair::<false, false, false>();
+            kani::cover!(r.is_ok(), "check only");
+            kani::cover!(true, "the end is reached");
+        }
+    }
+
+    sequence! {
+        fn o09_sequence_delete() {
+            let r = merge_pair::<false, false, true>();
+            kani::cover!(r.is_ok(), "deleted");
+            kani::cover!(true, "the end is reached");
+        }
     }
 
     /// The old value of update `I` of two is checked, and a rejected update leaves the list, but no other.
