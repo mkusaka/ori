@@ -2,6 +2,10 @@ name: fori profile
 on:
   workflow_dispatch:
     inputs:
+      strace:
+        description: File traces and isolated perf for short read commands on small and linux
+        type: boolean
+        default: false
       operations:
         description: Space-separated bench labels
         type: string
@@ -23,7 +27,8 @@ jobs:
       - id: select
         env:
           OPS: ${{ inputs.operations }}
-        run: python3 crates/fori/bench/shards.py profile >> "$GITHUB_OUTPUT"
+          MODE: ${{ (inputs.strace || github.ref_name == 'fori-ci/profile-4' || startsWith(github.ref_name, 'fori-ci/profile-strace')) && 'strace' || 'profile' }}
+        run: python3 crates/fori/bench/shards.py "$MODE" >> "$GITHUB_OUTPUT"
   profile:
     needs: plan
     strategy:
@@ -38,6 +43,7 @@ jobs:
       CARGO_PROFILE_RELEASE_STRIP: 'none'
       RUSTFLAGS: -Cforce-frame-pointers=yes
       OPS: ${{ matrix.shard.ops }}
+      SIZE: ${{ matrix.shard.size }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -53,7 +59,9 @@ jobs:
           trap 'sudo sysctl -w kernel.perf_event_paranoid="$original"' EXIT
           sudo sysctl -w kernel.perf_event_paranoid=0
           read -ra names <<< "$OPS"
-          python3 crates/fori/bench/profile_ops.py --a "$FORI_GIT" --b crates/fori/target/release/fori --ops "${names[@]}" >> "$GITHUB_STEP_SUMMARY"
+          flags=()
+          if [[ "$SIZE" != both ]]; then flags+=(--strace --size "$SIZE"); fi
+          python3 crates/fori/bench/profile_ops.py --a "$FORI_GIT" --b crates/fori/target/release/fori "${flags[@]}" --ops "${names[@]}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         if: ${{ !cancelled() }}
         with:
@@ -62,7 +70,7 @@ jobs:
             profiles/
             crates/fori/target/release/fori
       - name: Check count repeatability on profile branches
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && matrix.shard.size == 'both' }}
         env:
           FORI_BENCH: tiny
         run: |
@@ -73,7 +81,7 @@ jobs:
           done
           python3 crates/fori/bench/test_measure.py repeat-1.json repeat-2.json >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        if: ${{ !cancelled() && github.event_name == 'push' }}
+        if: ${{ !cancelled() && github.event_name == 'push' && matrix.shard.size == 'both' }}
         with:
           name: repeatability-${{ matrix.shard.id }}
           path: repeat-*.json

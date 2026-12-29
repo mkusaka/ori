@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 import bench
+import file_trace
 
 
 def panel(label):
@@ -48,14 +49,18 @@ def kernel_panel(group, name):
 
 
 def plan(mode, text):
-    labels = text.replace(",", " ").split() or bench.LABELS
-    unknown = set(labels) - set(bench.LABELS)
+    allowed = file_trace.SHORT if mode == "strace" else bench.LABELS
+    labels = text.replace(",", " ").split() or allowed
+    unknown = set(labels) - set(allowed)
     if unknown:
         raise ValueError("unknown operations: " + ", ".join(sorted(unknown)))
     groups = {}
     for name in dict.fromkeys(labels):
         group = panel(name)
-        if mode == "bench":
+        if mode == "strace":
+            sizes = ["small", "linux"]
+            group = "strace"
+        elif mode == "bench":
             # 20 kernel checkouts exceed runner disk; transfer and checkout
             # panels use the synthetic and Go fixtures instead.
             sizes = ["small", "go", "linux"]
@@ -80,7 +85,7 @@ def plan(mode, text):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("mode", choices=["bench", "counts", "profile"])
+    parser.add_argument("mode", choices=["bench", "counts", "profile", "strace"])
     args = parser.parse_args()
     selected = os.getenv("OPS", "")
     selection = bench.HERE / "select.txt"

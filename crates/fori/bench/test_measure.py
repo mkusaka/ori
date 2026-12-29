@@ -31,6 +31,26 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_file_trace(self):
+        import file_trace
+
+        rows = shards.plan("strace", "")
+        self.assertEqual([r["size"] for r in rows], ["small", "linux"])
+        self.assertEqual(rows[0]["ops"].split(), list(file_trace.SHORT))
+        with self.assertRaises(ValueError):
+            shards.plan("strace", "commit")
+        trace = [
+            '37 123.456 openat(AT_FDCWD</repo>, ".git/index", O_RDONLY) = 3</repo/.git/index> <0.0001>',
+            '37 123.457 pread64(3</repo/.git/index>, "abcd", 4, 1024) = 4 <0.0001>',
+            "37 123.458 mmap(NULL, 8192, PROT_READ, MAP_PRIVATE, 3</repo/.git/index>, 0) = 0xabc <0.0001>",
+            "37 123.459 read(3</repo/.git/index>,  <unfinished ...>",
+            '37 123.460 <... read resumed>"def", 3) = 3 <0.0001>',
+            "37 123.461 close(3</repo/.git/index>) = 0 <0.0001>",
+        ]
+        self.assertEqual(
+            file_trace.files(trace, Path("/repo")), {".git/index": [5, 7, 8192]}
+        )
+
     def test_kernel_panels(self):
         rows = shards.plan("bench", "")
         self.assertLessEqual(len(rows) * 2 * 5, 256)

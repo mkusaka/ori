@@ -3,6 +3,7 @@
 import argparse, os, subprocess as sp, sys, tempfile
 from pathlib import Path
 import bench
+import file_trace
 
 
 def collect(args):
@@ -10,6 +11,8 @@ def collect(args):
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         bench.environment(root)
+        if args.strace:
+            return file_trace.collect(args, root)
         repo = bench.fixture("middle", root)
         for _, name, _, data, command, save in bench.workloads(repo, root, args.ops):
             restore = save("base")
@@ -38,7 +41,15 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--a", type=Path, required=True)
     parser.add_argument("--b", type=Path, required=True)
-    parser.add_argument("--ops", nargs="+", choices=bench.LABELS, default=bench.LABELS)
+    parser.add_argument("--ops", nargs="+", choices=bench.LABELS)
+    parser.add_argument(
+        "--strace",
+        action="store_true",
+        help="trace and profile both programs on read-only operations",
+    )
+    parser.add_argument("--size", choices=["small", "linux"], default="small")
+    parser.add_argument("--cache", type=Path, default=Path.home() / ".cache/fori-packs")
+    parser.add_argument("--starts", type=int, default=600)
     parser.add_argument("--out", type=Path, default=Path("profiles"))
     parser.add_argument("--collect", action="store_true")
     args = parser.parse_args()
@@ -46,7 +57,13 @@ def main():
     args.b = args.b.resolve()
     args.out = args.out.resolve()
     args.out.mkdir(exist_ok=True)
-    if args.collect:
+    args.ops = args.ops or (file_trace.SHORT if args.strace else bench.LABELS)
+    if args.strace and (set(args.ops) - set(file_trace.SHORT) or args.starts < 1):
+        parser.error(
+            "--strace requires positive starts and operations from: "
+            + " ".join(file_trace.SHORT)
+        )
+    if args.collect or args.strace:
         collect(args)
         return
     for name in args.ops:
