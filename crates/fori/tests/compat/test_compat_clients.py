@@ -58,8 +58,9 @@ fi
         self.assertEqual(result.returncode == 0, success, result.stderr)
 
     def test_all_consumers_restore_only_local_prefix_git(self):
-        layouts = {'upstream.tar': (), 'clients.tar': ('fori',), 'writers.tar': ('fori', 'stopped/fori'),
-                   'io.tar': ('fori', 'fori-http'), 'release.tar': ('fori', 'fori-http', 'fori-tls')}
+        layouts = {'upstream.tar': (), 'clients.tar': ('fori',), 'writers.tar': ('fori',),
+                   'legacy-writers.tar': ('fori', 'stopped/fori'), 'io.tar': ('fori', 'fori-http'),
+                   'release.tar': ('fori', 'fori-http', 'fori-tls')}
         for name, files in layouts.items():
             source = ('-C', self.client) if 'fori-http' in files else ()
             self.transfer('pack', name, *source, *files)
@@ -73,6 +74,8 @@ fi
                     work = home / 'fori-work'
                     self.calls.write_text('')
                     self.transfer(mode, name, home=home)
+                    if name == 'writers.tar':
+                        self.assertFalse((work / 'stopped').exists())
                     self.assertEqual((work / 'upstream-install/bin/git').read_text().strip(),
                                      'git' if home == self.home else 'local')
                     calls = [] if home == self.home else ['build']

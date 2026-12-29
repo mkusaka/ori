@@ -10,9 +10,17 @@ GNU/Linux builds are static PIE. `build.target = "host-tuple"` separates
 native target crates from build scripts and proc macros, which stay dynamic.
 Stable Cargo applies target rustflags to all profiles, including debug.
 macOS keeps its system loader. `RUSTFLAGS` replaces target rustflags; for
-Linux interposition tests use `RUSTFLAGS=-Ctarget-feature=-crt-static cargo
-build --locked --release --target-dir target-dynamic -p fori` (the CI
-composite action's `dynamic: true` input builds both).
+Linux interposition tests, use the same flags as the CI action. Disabling
+static linking alone can leave direct syscalls invisible to the checkpoints.
+
+```sh
+RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc' \
+  cargo build --locked --release --target-dir target-dynamic -p fori
+```
+
+The CI action's `mode: interpose` builds just this client. Use a separate
+release job when both can build in parallel; `dynamic: true` in release mode
+builds both serially.
 
 A static executable can still need local configuration files, locale data
 and matching glibc modules for non-default NSS providers. Test the target
