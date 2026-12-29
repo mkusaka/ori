@@ -213,6 +213,17 @@ pub(crate) async fn local<H: HashKind>() -> io::Result<()> {
     let peer = Negotiated::start(Upload::local(helper, &repo.0)?)?;
     peer.list::<H>(|_| Ok(()))?.finish()?;
     let tip = Id::<H>::from_hex(expected.trim_ascii()).unwrap();
+    // A wait-for-done probe without offers gets a pack section, not a NAK.
+    let mut helper = repo.command();
+    helper.arg("upload-pack");
+    let peer = Negotiated::start(Upload::local_version(helper, &repo.0, Version::V2)?)?;
+    let mut probe = peer.by_id::<H>()?;
+    let mut reply = Vec::new();
+    probe.probe(&[tip], &mut reply)?;
+    assert_eq!(reply, [tip]);
+    let err = probe.probe(&[], &mut reply).unwrap_err();
+    assert_eq!(err.to_string(), "expected 'acknowledgments', received 'packfile'");
+    drop(probe);
     use fori_net::session::Progress;
     let mut helper = repo.command();
     helper.arg("upload-pack");

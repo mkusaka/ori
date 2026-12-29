@@ -205,9 +205,6 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
                     caps.record(bytes)?;
                 }
             }
-            if !caps.list {
-                return Err(unsupported("server does not offer ls-refs"));
-            }
             return Ok((caps, Greeting::V2 { prefixes: Vec::new(), promisors }));
         }
         Some(b"version 1") => line(reader)?,
@@ -351,6 +348,13 @@ impl Negotiated {
             return Err(invalid("remote uses a different object format"));
         }
         if let Greeting::V2 { prefixes, .. } = &self.greeting {
+            // Direct negotiation and object-info do not issue ls-refs.
+            if !self.caps.list {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    fori_core::Error::invalid("server doesn't support 'ls-refs'"),
+                ));
+            }
             self.caps.request(&mut self.upload, protocol::ls_refs_with::<H>(self.caps.unborn, prefixes)?)?;
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));

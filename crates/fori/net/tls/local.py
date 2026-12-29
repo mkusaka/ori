@@ -1,6 +1,7 @@
 """Small local transport checks with an unwrapped Git upload-pack."""
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,58 @@ def run(*args, exe=None, data=None, trace=None, fail=False):
     result = subprocess.run([exe or git, *args], cwd=root, env=env, input=data, capture_output=True, timeout=20)
     assert result.returncode > 0 if fail else result.returncode == 0, (args[0], result.returncode)
     return result.stderr if fail else result.stdout.strip()
+
+
+def probe_peer():
+    # A fetch-only v2 server: listing is neither advertised nor needed for a probe.
+    def packet(data):
+        return f'{len(data)+4:04x}'.encode() + data
+
+    inp, out = sys.stdin.buffer, sys.stdout.buffer
+    out.write(packet(b'version 2\n') + packet(b'fetch=wait-for-done\n') + packet(b'object-format=sha1\n') + b'0000')
+    out.flush()
+    rows = []
+    while header := inp.read(4):
+        size = int(header, 16)
+        if not size:
+            break
+        if size > 4:
+            rows.append(inp.read(size-4).rstrip(b'\n'))
+    if os.environ['TEST_REPLY'] == 'listing':
+        assert not rows
+        return
+    assert rows[0] == b'command=fetch' and rows.count(b'wait-for-done') == 1
+    assert [row for row in rows if row.startswith(b'have ')] == [b'have '+os.environ['TEST_TIP'].encode()]
+    assert not any(row.startswith(b'want ') for row in rows)
+    reply = os.environ['TEST_REPLY'].encode()
+    if reply == b'valid':
+        out.write(packet(b'acknowledgments\n') + packet(b'ACK '+os.environ['TEST_TIP'].encode()+b'\n') + b'0000')
+        out.flush()
+        assert not inp.read(4)
+    else:
+        out.write(reply if reply.startswith(b'000') else packet(reply+b'\n'))
+
+
+def probe_sections():
+    tip = run('-C', 'src', 'rev-parse', 'HEAD')
+    env = dict(base, GIT_SSH_VARIANT='ssh', TEST_TIP=tip.decode(),
+               GIT_SSH_COMMAND=shlex.join([sys.executable, str(Path(__file__).resolve()), '--probe-peer']))
+    remote = 'test.invalid:source'
+    for reply in ('packfile', 'shallow-info', 'wanted-refs', 'packfile-uris', '0000', '0001', '0002', 'listing', 'valid'):
+        args = ['ls-remote'] if reply == 'listing' else ['fetch', '--negotiate-only', '--negotiation-tip=HEAD']
+        expected = "fatal: expected 'acknowledgments'"
+        if reply == 'listing':
+            expected = "fatal: server doesn't support 'ls-refs'"
+        elif not reply.startswith('000'):
+            expected += f", received '{reply}'"
+        for tool in (git, cli):
+            result = subprocess.run([tool, '-C', 'src', *args, remote], cwd=root, env=dict(env, TEST_REPLY=reply),
+                                    capture_output=True, timeout=10)
+            actual = result.returncode, result.stdout, result.stderr
+            want = (0, tip+b'\n', b'') if reply == 'valid' else (128, b'', expected.encode()+b'\n')
+            assert actual == want, (tool.name, reply, actual)
+            assert not (root / 'src/.git/FETCH_HEAD').exists()
+    print('fetch-only v2 peer: probe, listing refusal, four section names and three markers passed')
 
 
 def progress():
@@ -168,6 +221,8 @@ def partial():
 
 
 if __name__ == '__main__':
+    if sys.argv[1] == '--probe-peer':
+        sys.exit(probe_peer())
     git = Path(os.environ['FORI_GIT'])
     cli = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as tmp:
@@ -180,6 +235,7 @@ if __name__ == '__main__':
         (root / 'src/file').write_bytes(b'content')
         run('-C', 'src', 'add', 'file')
         run('-C', 'src', 'commit', '-qm', 'base')
+        probe_sections()
         progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')
         run('-C', 'src', 'checkout', '-q', '--detach')

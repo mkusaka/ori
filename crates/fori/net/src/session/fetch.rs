@@ -9,6 +9,7 @@ use crate::{
 };
 use fori_core::{HashKind, Id};
 use std::{
+    collections::HashSet,
     io::{self, Read},
     ops::Range,
 };
@@ -18,6 +19,35 @@ fn response<'a, H: HashKind>(section: &mut Section, packet: Packet<'a>) -> io::R
         Event::RemoteError(message) => Err(super::remote_error(message)),
         event => Ok(event),
     }
+}
+
+// Git fetch-pack.c:process_section_header. Only report recognized protocol names, never raw peer data.
+fn section_header<H: HashKind>(reader: &mut Reader<impl Read>, expected: &str) -> io::Result<Section> {
+    let packet = reader.read()?;
+    if !matches!(packet, Packet::Data(_)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            fori_core::Error::invalid(format!("expected '{expected}'")),
+        ));
+    }
+    let mut section = Section::Header;
+    response::<H>(&mut section, packet)?;
+    Ok(section)
+}
+
+fn wrong_section(expected: &str, received: Section) -> io::Error {
+    let name = match received {
+        Section::Acks => "acknowledgments",
+        Section::Shallow => "shallow-info",
+        Section::Wanted => "wanted-refs",
+        Section::Uris => "packfile-uris",
+        Section::Pack => "packfile",
+        Section::Header | Section::End => return invalid("unexpected fetch marker"),
+    };
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        fori_core::Error::invalid(format!("expected '{expected}', received '{name}'")),
+    )
 }
 
 #[test]
@@ -44,12 +74,8 @@ fn packfile_uri_origin_and_sideband() -> io::Result<()> {
         Packet::Data(b"\x01packfile\n").encode(&mut input)?;
         let mut options =
             protocol::PackOptions { uri_origin: Some(b"https://example.test/".to_vec()), ..Default::default() };
-        let result = Session::<fori_core::Sha1>::pack_section(
-            &mut Reader::new(&input[..]),
-            &mut Section::Header,
-            &mut options,
-            |_, _| Ok(()),
-        );
+        let result =
+            Session::<fori_core::Sha1>::pack_section(&mut Reader::new(&input[..]), &mut options, |_, _| Ok(()));
         assert_eq!(result.is_ok(), allowed);
         assert_eq!(options.uris.len(), usize::from(allowed));
     }
@@ -200,6 +226,9 @@ impl<H: HashKind> Session<H> {
         filter: Option<protocol::BlobFilter>,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<Pack> {
+        if !self.legacy && !self.caps.fetch {
+            return Err(unsupported("server lacks fetch"));
+        }
         if filter.is_some() && !self.supports_filter() {
             return Err(unsupported("server lacks filter support"));
         }
@@ -252,34 +281,33 @@ impl<H: HashKind> Session<H> {
         let request = protocol::fetch_with(wants, haves, Round::Done, shallow, depth, filter, &self.pack)?;
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
-        let mut section = Section::Header;
-        Self::pack_section(&mut reader, &mut section, &mut self.pack, change)?;
+        Self::pack_section(&mut reader, &mut self.pack, change)?;
         Ok(self.into_pack())
     }
 
     fn pack_section(
         reader: &mut Reader<impl Read>,
-        section: &mut Section,
         options: &mut protocol::PackOptions,
         mut change: impl FnMut(Id<H>, bool) -> io::Result<()>,
     ) -> io::Result<()> {
         reader.banded = options.uri_origin.is_some();
-        if matches!(response::<H>(section, reader.read()?)?, Event::Section(Section::Shallow)) {
+        let mut section = section_header::<H>(reader, "packfile")?;
+        if section == Section::Shallow {
             // A shallow server can send this section even to a full
             // clone. The caller decides which boundaries it can accept.
             loop {
-                match response::<H>(section, reader.read()?)? {
+                match response::<H>(&mut section, reader.read()?)? {
                     Event::Shallow(id) => change(id, true)?,
                     Event::Unshallow(id) => change(id, false)?,
                     Event::Section(Section::Header) => break,
                     _ => return Err(invalid("malformed shallow-info")),
                 }
             }
-            response::<H>(section, reader.read()?)?;
+            section = section_header::<H>(reader, "packfile")?;
         }
-        if *section == Section::Wanted {
+        if section == Section::Wanted {
             loop {
-                match response::<H>(section, reader.read()?)? {
+                match response::<H>(&mut section, reader.read()?)? {
                     Event::Wanted(id, name) => {
                         let value = options.wanted.get_mut(name).ok_or_else(|| invalid("unexpected wanted ref"))?;
                         if !value.is_empty() || id.is_null() {
@@ -291,14 +319,14 @@ impl<H: HashKind> Session<H> {
                     _ => return Err(invalid("malformed wanted-refs")),
                 }
             }
-            response::<H>(section, reader.read()?)?;
+            section = section_header::<H>(reader, "packfile")?;
         }
-        if *section == Section::Uris {
+        if section == Section::Uris {
             let origin = options.uri_origin.as_deref().ok_or_else(|| invalid("unexpected packfile URIs"))?;
             let _region = fori_core::trace::region("fetch-pack", "packfile-uris");
             let mut remaining = 1usize << 20;
             loop {
-                match response::<H>(section, reader.read()?)? {
+                match response::<H>(&mut section, reader.read()?)? {
                     Event::Uri(id, url) if options.uris.len() < 64 => {
                         remaining =
                             remaining.checked_sub(url.len()).ok_or_else(|| invalid("oversized packfile URI list"))?;
@@ -318,13 +346,13 @@ impl<H: HashKind> Session<H> {
                 }
             }
             fori_core::trace::number("fetch-pack", "packfile-uris/count", options.uris.len());
-            response::<H>(section, reader.read()?)?;
+            section = section_header::<H>(reader, "packfile")?;
         }
         if options.wanted.values().any(Vec::is_empty) {
             return Err(invalid("missing wanted ref"));
         }
-        if *section != Section::Pack {
-            return Err(invalid("missing shallow packfile"));
+        if section != Section::Pack {
+            return Err(wrong_section("packfile", section));
         }
         Ok(())
     }
@@ -400,6 +428,7 @@ impl<H: HashKind> Session<H> {
         self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(&mut self.upload);
         if Self::acknowledgments(&mut reader, haves, common)? {
+            common.clear();
             return Err(invalid("unexpected ready in negotiation-only response"));
         }
         Ok(())
@@ -428,29 +457,39 @@ impl<H: HashKind> Session<H> {
         if !Self::acknowledgments(&mut reader, haves, common)? {
             return Ok(Progress::Continue(self));
         }
-        Self::pack_section(&mut reader, &mut Section::Header, &mut self.pack, change)?;
+        Self::pack_section(&mut reader, &mut self.pack, change)?;
         Ok(Progress::Ready(self.into_pack()))
     }
 
     fn acknowledgments(reader: &mut Reader<impl Read>, haves: &[Id<H>], common: &mut Vec<Id<H>>) -> io::Result<bool> {
-        let mut section = Section::Header;
-        if !matches!(response::<H>(&mut section, reader.read()?)?, Event::Section(Section::Acks)) {
-            return Err(invalid("expected acknowledgments"));
+        // Reuse the previous round's buffer, but never expose a partial or stale ACK list on failure.
+        let mut confirmed = std::mem::take(common);
+        confirmed.clear();
+        let mut section = section_header::<H>(reader, "acknowledgments")?;
+        if section != Section::Acks {
+            return Err(wrong_section("acknowledgments", section));
         }
-        common.clear();
+        let mut offered = None;
         let mut nak = false;
         let mut ready = false;
         loop {
             match response::<H>(&mut section, reader.read()?)? {
-                Event::Ack(id) if !ready && !nak && common.len() < haves.len() && haves.contains(&id) => {
-                    common.push(id)
+                Event::Ack(id) if !ready && !nak && confirmed.len() < haves.len() => {
+                    // Most rounds have no ACK or only one. Index larger offers only on repeated lookups.
+                    let known = if confirmed.is_empty() || haves.len() <= 32 {
+                        haves.contains(&id)
+                    } else {
+                        offered.get_or_insert_with(|| haves.iter().collect::<HashSet<_>>()).contains(&id)
+                    };
+                    if !known {
+                        return Err(invalid("unexpected acknowledgment"));
+                    }
+                    confirmed.push(id);
                 }
-                Event::Nak if !ready && !nak && common.is_empty() => nak = true,
+                Event::Nak if !ready && !nak && confirmed.is_empty() => nak = true,
                 Event::Ready if !ready && !nak => ready = true,
-                Event::Section(Section::End) if !ready && (nak || !common.is_empty()) => {
-                    return Ok(false);
-                }
-                Event::Section(Section::Header) if ready => return Ok(true),
+                Event::Section(Section::End) if !ready && (nak || !confirmed.is_empty()) => break,
+                Event::Section(Section::Header) if ready => break,
                 Event::Section(Section::Header) => {
                     return Err(invalid("expected no other sections to be sent after no 'ready'"));
                 }
@@ -460,25 +499,15 @@ impl<H: HashKind> Session<H> {
                 _ => return Err(invalid("unexpected acknowledgment")),
             }
         }
+        *common = confirmed;
+        Ok(ready)
     }
 
-    pub fn fetch(mut self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
+    pub fn fetch(self, wants: &[Id<H>], haves: &[Id<H>]) -> io::Result<Pack> {
         if !self.shallow.is_empty() {
             return Err(unsupported("fetch from a shallow server"));
         }
-        if self.legacy {
-            return self.fetch_with(wants, haves, &[], None, None, |_, _| Ok(()));
-        }
-        if !self.caps.fetch {
-            return Err(unsupported("server lacks fetch"));
-        }
-        let request = protocol::fetch_with(wants, haves, Round::Done, &[], None, None, &self.pack)?;
-        self.caps.request(&mut self.upload, request)?;
-        let mut reader = Reader::new(&mut self.upload);
-        Self::pack_section(&mut reader, &mut Section::Header, &mut self.pack, |_, _| {
-            Err(unsupported("fetch from a shallow server"))
-        })?;
-        Ok(self.into_pack())
+        self.fetch_with(wants, haves, &[], None, None, |_, _| Err(unsupported("fetch from a shallow server")))
     }
 }
 
@@ -666,8 +695,122 @@ impl Read for Pack {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fori_core::{Sha1, Sha256};
     use std::path::Path;
     use std::process::Command;
+
+    #[test]
+    fn direct_fetch_still_requires_fetch_capability() -> io::Result<()> {
+        let mut helper = Command::new("/bin/sh");
+        helper.arg("-c").arg(r"printf '000eversion 2\n0000'");
+        let peer = crate::session::Negotiated::start(crate::process::Upload::local(helper, Path::new("."))?)?;
+        let session = peer.by_id::<Sha1>()?;
+        let tip = Id::from_hex(&[b'1'; 40]).unwrap();
+        let Err(err) = session.fetch_with(&[tip], &[], &[], None, None, |_, _| Ok(())) else {
+            panic!("sent fetch without capability");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(err.to_string().contains("server lacks fetch"));
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_ack_section_reports_only_known_headers() -> io::Result<()> {
+        for name in ["packfile", "packfile-uris", "wanted-refs", "shallow-info"] {
+            for banded in [false, true] {
+                let mut input = Vec::new();
+                let prefix = if banded { "\x01" } else { "" };
+                Packet::Data(format!("{prefix}{name}\n").as_bytes()).encode(&mut input)?;
+                let mut reader = Reader::new(input.as_slice());
+                reader.banded = banded;
+                let mut common = vec![Id::null()];
+                let err = Session::<Sha1>::acknowledgments(&mut reader, &[], &mut common).unwrap_err();
+                assert!(common.is_empty());
+                assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+                let diagnostic = err.downcast::<fori_core::Error>()?;
+                assert_eq!(diagnostic.to_string(), format!("expected 'acknowledgments', received '{name}'"));
+            }
+        }
+        let mut input = Vec::new();
+        Packet::Data(b"unknown private-value\n").encode(&mut input)?;
+        let err =
+            Session::<Sha1>::acknowledgments(&mut Reader::new(input.as_slice()), &[], &mut Vec::new()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+        assert!(!err.to_string().contains("private-value"));
+        Ok(())
+    }
+
+    #[test]
+    fn wrong_pack_section_after_optional_headers() -> io::Result<()> {
+        for (first, wrong) in [("shallow-info", "acknowledgments"), ("wanted-refs", "shallow-info")] {
+            let mut input = Vec::new();
+            Packet::Data(first.as_bytes()).encode(&mut input)?;
+            Packet::Delimiter.encode(&mut input)?;
+            Packet::Data(wrong.as_bytes()).encode(&mut input)?;
+            let err = Session::<Sha256>::pack_section(
+                &mut Reader::new(input.as_slice()),
+                &mut protocol::PackOptions::default(),
+                |_, _| Ok(()),
+            )
+            .unwrap_err();
+            assert_eq!(err.to_string(), format!("expected 'packfile', received '{wrong}'"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn large_ack_round_preserves_order_and_checks_every_offer() -> io::Result<()> {
+        let haves: Vec<_> = (1..=64).map(|n| Id::<Sha256>::from_hex(format!("{n:064x}").as_bytes()).unwrap()).collect();
+        let mut input = Vec::new();
+        Packet::Data(b"acknowledgments\n").encode(&mut input)?;
+        for id in haves.iter().rev() {
+            Packet::Data(format!("ACK {id}\n").as_bytes()).encode(&mut input)?;
+        }
+        Packet::Flush.encode(&mut input)?;
+        let mut common = Vec::new();
+        assert!(!Session::acknowledgments(&mut Reader::new(input.as_slice()), &haves, &mut common)?);
+        assert!(common.iter().eq(haves.iter().rev()));
+        let mut changed = haves;
+        changed[0] = Id::null();
+        let err = Session::acknowledgments(&mut Reader::new(input.as_slice()), &changed, &mut common).unwrap_err();
+        assert_eq!(err.to_string(), "unexpected acknowledgment");
+        assert!(common.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn ack_round_requires_the_correct_terminator() -> io::Result<()> {
+        let tip = Id::<Sha1>::from_hex(&[b'1'; 40]).unwrap();
+        let ack = format!("ACK {tip}");
+        let ack = ack.as_bytes();
+        for (rows, marker, expected) in [
+            (vec![ack], Packet::Flush, Some(false)),
+            (vec![ack, b"ready"], Packet::Delimiter, Some(true)),
+            (vec![b"NAK".as_slice()], Packet::Flush, Some(false)),
+            (vec![ack, b"ready"], Packet::Flush, None),
+            (vec![ack], Packet::Delimiter, None),
+            (vec![ack, ack], Packet::Flush, None),
+            (vec![ack, b"NAK"], Packet::Flush, None),
+            (vec![ack], Packet::ResponseEnd, None),
+            (vec![], Packet::Flush, None),
+        ] {
+            let mut input = Vec::new();
+            Packet::Data(b"acknowledgments").encode(&mut input)?;
+            for row in &rows {
+                Packet::Data(row).encode(&mut input)?;
+            }
+            marker.encode(&mut input)?;
+            let mut common = vec![Id::null()];
+            let result = Session::acknowledgments(&mut Reader::new(input.as_slice()), &[tip], &mut common);
+            assert_eq!(result.ok(), expected, "{rows:?} {marker:?}");
+            if expected.is_some() && rows.contains(&ack) {
+                assert_eq!(common, [tip]);
+            } else {
+                assert!(common.is_empty());
+            }
+        }
+        Ok(())
+    }
 
     fn fixture(tail: &str, code: u8) -> io::Result<Pack> {
         let mut helper = Command::new("/bin/sh");
