@@ -194,6 +194,9 @@ impl<H: HashKind> View<'_, H> {
                 hook.check_target(slot, name)?;
             }
             if !names.insert(name) {
+                if !aliases.is_empty() {
+                    return Err(crate::transaction::duplicate_via(name, original));
+                }
                 return Err(Error::invalid("duplicate reference target"));
             }
             hook_line(if aliases.is_empty() { &mut lines } else { &mut redirected }, edit, name);
@@ -268,6 +271,7 @@ impl<H: HashKind> View<'_, H> {
                 if matches!(self.current.refs.get(b"HEAD".as_slice()), Some((_,Target::Symbolic(s))) if s == name)
                     && !aliases.contains(&b"HEAD".as_slice())
                 {
+                    crate::transaction::check_implicit_head(tx.edits, name)?;
                     aliases.push(b"HEAD");
                 }
                 if !unchanged && (edit.change != Change::Delete || matches!(raw, Some(Target::Symbolic(_)))) {

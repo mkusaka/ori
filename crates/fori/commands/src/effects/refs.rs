@@ -280,11 +280,22 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
                     None => objects.insert(ctx.objects::<H>()?),
                 };
                 let kind = store.header(&id)?.0;
-                if kind == ObjectKind::Tag
-                    && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable
-                    && let Some(peeled) = cached_peel(store, id, &mut scratch)?
-                {
-                    hook.peeled.push((slot, peeled));
+                if kind == ObjectKind::Tag {
+                    let tables = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
+                    match cached_peel(store, id, &mut scratch) {
+                        Ok(Some(peeled)) if tables => hook.peeled.push((slot, peeled)),
+                        Ok(Some(_)) => (),
+                        Ok(None) => {
+                            // The last tag read declared a different type for its target.
+                            let tag = fori_history::Tag::<H>::parse(&scratch)?;
+                            let actual = store.header(&tag.target)?.0;
+                            eprintln!("error: object {} is a {}, not a {}", tag.target, tag.kind.name(), actual.name());
+                        }
+                        // The tag itself must exist, but a missing referent only precludes caching its peel.
+                        Err(e) if matches!(e.reason(), fori_core::Reason::Missing(target) if *target != id.to_string()) =>
+                            {}
+                        Err(e) => return Err(e),
+                    }
                 }
                 Some(kind)
             } else {

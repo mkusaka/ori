@@ -431,6 +431,37 @@ fn explicit_bare_only(config: &Config) -> Result<bool> {
     Ok(explicit)
 }
 impl Layout {
+    /// Configuration may select a dedicated local store, but only an explicit
+    /// environment override may grant writes outside the repository.
+    pub fn check_ref_writer(&self) -> Result<()> {
+        let Some(payload) = &self.ref_payload else { return Ok(()) };
+        let (_, root) = self.ref_dirs();
+        let common = real(&self.common_dir)?;
+        let explicit = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND")).is_some();
+        if self.git_dir != self.common_dir
+            || root == common
+            || common.join(payload) != root
+            || (!explicit && root.parent() != Some(common.as_path()))
+            || common.join("worktrees").try_exists().map_err(|e| Error::io("inspect", &common, e))?
+            || root.join("worktrees").try_exists().map_err(|e| Error::io("inspect", root, e))?
+        {
+            return Err(Error::unsupported("alternate reference writer location"));
+        }
+        let marker = match self.ref_storage {
+            RefStorage::Files => "HEAD",
+            RefStorage::Reftable => "reftable/tables.list",
+        };
+        if !root.join(marker).is_file()
+            || root.join("objects").try_exists().map_err(|e| Error::io("inspect", root, e))?
+            || (self.ref_storage == RefStorage::Files
+                && (!root.join("refs").is_dir() || root.join("reftable").exists()))
+            || ["HEAD", "refs", "logs", "packed-refs", "reftable", marker].iter().any(|p| root.join(p).is_symlink())
+        {
+            return Err(Error::unsupported("uninitialized or linked alternate reference store"));
+        }
+        Ok(())
+    }
+
     pub fn ref_dirs(&self) -> (&Path, &Path) {
         match &self.ref_dirs {
             Some((git, common)) => (git, common),
@@ -459,11 +490,11 @@ fn reference_backend(value: &[u8]) -> Result<(RefStorage, Option<&Path>)> {
 
 fn alternate_dirs(git: &Path, common: &Path, payload: &Path) -> Result<(PathBuf, PathBuf)> {
     let root = real(&common.join(payload))?;
-    // Only read-only discovery reaches here. Keep administrative subtrees off limits.
+    // Keep administrative subtrees off limits, including through symlinks.
     if let Ok(child) = root.strip_prefix(real(common)?)
         && let Some(first) = child.iter().next()
         && matches!(
-            first.as_bytes(),
+            first.as_bytes().to_ascii_lowercase().as_slice(),
             b"objects" | b"hooks" | b"refs" | b"logs" | b"worktrees" | b"info" | b"modules" | b"reftable"
         )
     {
@@ -599,7 +630,7 @@ impl Repository {
     pub fn discover_compat_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::CompatReader)
     }
-    /// Only for read-only commands which route all reference accesses through Layout::ref_dirs.
+    /// All reference accesses must use Layout::ref_dirs; writers must also pass Layout::check_ref_writer.
     pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default(), Extensions::RefDirs)
     }

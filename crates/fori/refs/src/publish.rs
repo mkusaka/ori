@@ -895,10 +895,7 @@ impl<H: HashKind> Files<H> {
             };
             if !valid {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
-                    let requested = String::from_utf8_lossy(edit.name.as_bytes());
-                    return Err(Error::invalid(format!(
-                        "cannot lock ref '{requested}': dangling symref already exists"
-                    )));
+                    return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
                 }
                 if raw.is_none() && matches!(edit.expected, Expected::Id(_)) && self.path(name, false)?.is_dir() {
                     return Err(unresolved(edit.name, name, ""));
@@ -997,12 +994,7 @@ impl<H: HashKind> Files<H> {
                 action,
             });
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
-                if tx.edits.iter().any(|other| other.name == head) {
-                    return Err(Error::invalid(format!(
-                        "multiple updates for 'HEAD' (including one via its referent '{}') are not allowed",
-                        String::from_utf8_lossy(&current)
-                    )));
-                }
+                crate::transaction::check_implicit_head(tx.edits, &current)?;
                 let path = self.path(head, false)?;
                 check_path(&self.path(head, true)?, head, true)?;
                 let held = self.loose_timeout.take(&path)?.close()?;

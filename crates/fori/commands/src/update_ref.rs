@@ -99,6 +99,9 @@ fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Re
     }) else {
         return Ok(None);
     };
+    if ctx.repo.layout.ref_payload.is_some() {
+        return Err(Error::unsupported("cross-worktree alternate reference transaction"));
+    }
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
         return Err(Error::unsupported("cross-worktree reftable transaction"));
     }
@@ -183,7 +186,7 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             eprintln!("error: {e}");
             Ok(ExitStatus::Failure)
         }
-        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "ref updates forbidden inside quarantine environment" || msg.starts_with("cannot lock ref '") || msg.contains("' exists; cannot create '")) =>
+        Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "ref updates forbidden inside quarantine environment" || msg == "cannot lock references" || msg.starts_with("cannot lock ref '") || msg.contains("' exists; cannot create '")) =>
         {
             let name = String::from_utf8_lossy(name.as_bytes());
             Err(Error::invalid(format!("update_ref failed for ref '{name}': {e}")))

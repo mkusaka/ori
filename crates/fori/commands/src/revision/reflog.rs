@@ -59,22 +59,15 @@ impl Selector {
         }
         let log = refs.reflog(reference)?;
         let full = reference.as_bytes();
-        let seconds = match self {
-            Self::Time(seconds) => seconds,
-            Self::Index(0) if log.entries().next().is_none() => return Ok(tip),
-            Self::Index(n) => {
-                return log.at_index(n).ok_or_else(|| {
-                    Error::invalid(format!(
-                        "log for '{}' only has {} entries",
-                        String::from_utf8_lossy(full),
-                        log.entries().count()
-                    ))
-                });
-            }
+        let (seconds, index) = match self {
+            Self::Time(seconds) => (seconds, None),
+            Self::Index(n) => (0, Some(n)),
         };
         let mut newer = None;
+        let mut count = 0;
         for entry in log.entries().rev() {
-            if entry.timestamp <= seconds {
+            if index == Some(count) || entry.timestamp <= seconds {
+                // A creation after a deletion breaks the chain; Git keeps the current tip.
                 if let Some(previous) = newer {
                     if entry.new != previous {
                         warn(full, "has gap after", &entry)?;
@@ -85,7 +78,20 @@ impl Selector {
                 }
                 return Ok(entry.new);
             }
-            newer = Some(entry.old);
+            newer = (!entry.old.is_null()).then_some(entry.old);
+            count += 1;
+        }
+        if let Some(n) = index {
+            if n == 0 {
+                return Ok(tip);
+            }
+            if n == count
+                && let Some(old) = newer
+            {
+                return Ok(old);
+            }
+            let label = String::from_utf8_lossy(if name.is_empty() { full } else { name });
+            return Err(Error::invalid(format!("log for '{label}' only has {count} entries")));
         }
         let oldest = log.entries().next().ok_or_else(missing)?;
         let _ = writeln!(

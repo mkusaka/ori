@@ -244,6 +244,9 @@ pub(crate) fn locked_mismatch<H: HashKind>(
         // The lock failure identifies the requested ref, while failed
         // resolution identifies the terminal name in the locked chain.
         let why = match (edit.expected, old) {
+            (Expected::Missing, None) if matches!(raw, Some(crate::Target::Symbolic(_))) => {
+                "dangling symref already exists".to_owned()
+            }
             (Expected::Missing, _) => "reference already exists".to_owned(),
             (Expected::Id(want), Some(actual)) => {
                 format!("is at {} but expected {}", actual.hex().as_str(), want.hex().as_str())
@@ -266,6 +269,16 @@ pub(crate) fn locked_mismatch<H: HashKind>(
         }
         None => format!("cannot lock ref '{label}': unable to resolve reference '{label}'"),
     })
+}
+
+pub(crate) fn check_implicit_head<H: HashKind>(edits: &[Edit<'_, H>], referent: &[u8]) -> Result<()> {
+    if edits.iter().any(|edit| edit.name.as_bytes() == b"HEAD") {
+        return Err(Error::invalid(format!(
+            "multiple updates for 'HEAD' (including one via its referent '{}') are not allowed",
+            String::from_utf8_lossy(referent)
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {

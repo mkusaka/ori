@@ -278,6 +278,7 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
 struct Node {
     ordinal: usize,
     kind: Option<ObjectKind>,
+    missing_kind: Option<ObjectKind>,
     present: bool,
     used: bool,
     reachable: bool,
@@ -522,7 +523,13 @@ impl<H: HashKind> Inventory<H> {
         if let Some(actual) = node.kind
             && actual != expected
         {
-            eprintln!("error: object {child} is a {}, not a {}", actual.name(), expected.name());
+            if actual == ObjectKind::Blob {
+                // Git records the incoming type before parsing the blob.
+                eprintln!("error: object {child} is a {}, not a blob", expected.name());
+                eprintln!("error: {child}: object corrupt or missing");
+            } else {
+                eprintln!("error: object {child} is a {}, not a {}", actual.name(), expected.name());
+            }
             self.errors |= 1;
         }
         node.kind.get_or_insert(expected);
@@ -681,6 +688,11 @@ impl<H: HashKind> Inventory<H> {
                 if node.promised {
                     node.reachable = true;
                     continue;
+                }
+                // A reachable edge of the wrong type also fails connectivity, even for a visited child.
+                if node.present && node.kind.is_some_and(|actual| actual != expected) {
+                    node.missing_kind = Some(expected);
+                    self.errors |= 2;
                 }
                 if lazy && !node.present && !node.reachable {
                     node.present = store.contains(&child)?;
@@ -893,8 +905,8 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let mut reports = Vec::new();
     #[allow(clippy::iter_over_hash_type)] // Sorted below, before any output or recovery.
     for (&id, node) in &inventory.nodes {
-        let Some(kind) = node.kind else { continue };
-        let label = if node.reachable && !node.present && !node.promised {
+        let Some(kind) = node.missing_kind.or(node.kind) else { continue };
+        let label = if node.reachable && (!node.present || node.missing_kind.is_some()) && !node.promised {
             "missing"
         } else if node.reachable || !node.present {
             continue;

@@ -425,7 +425,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
-    // Alternate roots can be outside the repository. Only opt in to read-only forms.
+    let ref_writer = matches!(name, b"update-ref" | b"branch" | b"tag" | b"symbolic-ref" | b"reflog");
     let reads_refs = || match (name, args.as_slice()) {
         (b"for-each-ref" | b"show-ref" | b"rev-parse", _) => true,
         (b"refs", [op, ..]) => op == "list" || op == "exists",
@@ -439,9 +439,13 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let discover = || match discover() {
         Err(e)
             if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "reference storage URI or backend")
-                && reads_refs() =>
+                && (ref_writer || reads_refs()) =>
         {
-            Repository::discover_with_ref_dirs(&cwd, &options)
+            let repo = Repository::discover_with_ref_dirs(&cwd, &options)?;
+            if ref_writer && !reads_refs() {
+                repo.layout.check_ref_writer()?;
+            }
+            Ok(repo)
         }
         result => result,
     };

@@ -198,6 +198,7 @@ def held_locks(r):
     r.setup('config', 'reftable.lockTimeout', '0')
     table = (r.cwd / '.git/reftable').is_dir()
     lock = r.write('.git/reftable/tables.list.lock' if table else '.git/refs/heads/topic.lock', b'held')
+    yield step('update-ref', 'refs/heads/topic', 'HEAD')
     yield step('branch', 'topic')
     lock.unlink()
     yield step('branch', 'topic')
@@ -467,6 +468,7 @@ def relocate(r):
     r.setup('config', 'other.key', 'after')
     yield step('branch', '-c', 'copied')
     yield step('branch', '-m', 'renamed')
+    yield step('rev-parse', 'renamed@{1}')
     r.setup('pack-refs', '--all')
     yield step('branch', '-m', 'copied', 'nested/name')
     yield step('branch', '-C', 'renamed', 'nested/name')
@@ -930,13 +932,65 @@ def head_target(r):
     yield step('fsck')
 
 
-def ref_uri(r):
+def symref_conflicts(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'target')
+    for name, dest in (('self', 'self'), ('dangling', 'absent'), ('alias', 'target')):
+        r.setup('symbolic-ref', 'refs/heads/' + name, 'refs/heads/' + dest)
+    yield step('update-ref', '--no-deref', '-d', 'refs/heads/self')
+    yield step('update-ref', '--no-deref', '--stdin', data=b'create refs/heads/dangling HEAD\n')
+    yield step('update-ref', '--stdin', data=b'update refs/heads/target HEAD~\nupdate refs/heads/alias HEAD\n')
+    yield step('update-ref', '--stdin', data=b'update refs/heads/main HEAD~\noption no-deref\nupdate HEAD HEAD\n')
+    yield step('symbolic-ref', 'HEAD')
+    yield step('update-ref', '--create-reflog', 'refs/heads/main', 'HEAD~')
+    yield step('rev-parse', 'HEAD@{1}')
+
+
+def broken_tag_links(r):
+    seed(r)
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'blob\n').strip()
+    for target in (b'f' * len(blob), blob):
+        data = (b'object ' + target + b'\ntype commit\ntag invalid\n'
+                b'tagger Test <test@example.com> 1234567890 -0000\n\ninvalid\n')
+        tag = r.setup('hash-object', '-t', 'tag', '-w', '--stdin', data=data).strip().decode()
+        yield step('update-ref', 'refs/tags/invalid', tag)
+        yield step('fsck', '--tags')
+        r.setup('update-ref', '-d', 'refs/tags/invalid')
+        (r.root / '.git/objects' / tag[:2] / tag[2:]).unlink()
+
+
+def alternate_store(r, alternate):
     seed(r)
     target = 'files' if (r.root / '.git/reftable').is_dir() else 'reftable'
     r.setup('refs', 'migrate', '--dry-run', '--ref-storage-format=' + target)
-    alternate = r.base / 'alternate' / '.git'
-    alternate.parent.mkdir()
+    alternate.parent.mkdir(exist_ok=True)
     next((r.root / '.git').glob('ref_migration.*')).rename(alternate)
+    return target
+
+
+def ref_uri_writers(r):
+    alternate = r.root / '.git/alternate'
+    target = alternate_store(r, alternate)
+    r.env['GIT_REF_STORAGE_FORMAT'] = target + '://' + str(alternate)
+    yield step('update-ref', '--create-reflog', '-m', 'first', 'refs/heads/side', 'HEAD')
+    yield step('branch', 'topic', 'side')
+    yield step('tag', 'v1', 'topic')
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    yield step('show-ref', '--verify', '--quiet', 'refs/heads/side')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://alternate')
+    yield step('symbolic-ref', '-m', 'move', 'HEAD', 'refs/heads/topic')
+    yield step('branch', '-m', 'renamed')
+    yield step('reflog', 'delete', 'side@{0}')
+    yield step('tag', '-d', 'v1')
+    yield step('update-ref', '-d', 'refs/heads/side')
+    yield step('show-ref', '--head')
+
+
+def ref_uri(r):
+    alternate = r.base / 'alternate' / '.git'
+    target = alternate_store(r, alternate)
     r.env['GIT_REF_STORAGE_FORMAT'] = target + '://' + str(alternate)
     r.setup('branch', 'alternate')
     yield step('refs', 'list', '--format=%(refname)')
@@ -1145,6 +1199,9 @@ def tags(r):
 cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.head-target': head_target,
          'names.ref-uri': ref_uri,
+         'names.ref-uri-writers': ref_uri_writers,
+         'names.broken-tag-links': broken_tag_links,
+         'names.symref-conflicts': symref_conflicts,
          'names.ref-fields': ref_fields,
          'names.reflog-bounds': reflog_bounds,
          'names.reflog-patch': reflog_patch,
