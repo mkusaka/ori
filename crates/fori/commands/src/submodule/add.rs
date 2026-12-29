@@ -138,18 +138,6 @@ pub(crate) fn move_link<H: HashKind>(
     let (before, mode) = mapping::contents(root)?.ok_or_else(|| Error::unsupported("missing .gitmodules"))?;
     let cfg = mapping::parse(&before)?;
     let modules = mapping::by_path(&cfg)?;
-    let module = modules.get(from).ok_or_else(|| Error::unsupported("unmapped gitlink"))?;
-    let dir = foreach::populated(&ctx.repo, root, from, module.name)?
-        .ok_or_else(|| Error::unsupported("unpopulated gitlink"))?;
-    let child = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
-    let admin = &child.layout.git_dir;
-    if ["modules", "worktrees", "config.worktree"]
-        .iter()
-        .any(|name| !admin.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-    {
-        return Err(Error::unsupported("nested or shared submodule move"));
-    }
-    let pointer = Pointer::pin(&child)?;
     let mut cursor = base.index.cursor();
     let manifest = cursor.get(b".gitmodules", 0)?.ok_or_else(|| Error::unsupported("untracked .gitmodules"))?;
     let link = cursor.get(from, 0)?.ok_or_else(|| Error::invalid("missing gitlink"))?;
@@ -162,18 +150,46 @@ pub(crate) fn move_link<H: HashKind>(
         return Err(Error::unsupported("modified or special submodule move"));
     }
     index::preflight_racy(&base, &mut cleaner)?;
-    let mut after = before.clone();
-    let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
-    pair(&mut after, name, "path", dest)?;
-    mapping::by_path(&mapping::parse(&after)?)?;
     let mut edits = Updates::for_image(&base);
-    let blob = hash_object::<H>(ObjectKind::Blob, &after)?;
-    edits.push(b".gitmodules", Action::Stage(0, blob, manifest.mode, Default::default(), Default::default()));
     edits.push(from, Action::Remove);
     let mut flags = link.flags;
     flags.fsmonitor_valid = false;
     edits.push(dest, Action::Stage(0, link.id, link.mode, link.stat, flags));
     let tree = Worktree::open(root, &ctx.repo.config)?;
+    let Some(module) = modules.get(from) else {
+        // A directory/file conflict can leave an empty gitlink at a temporary name.
+        let source = RepoPath::new(from)?;
+        if !modules.contains_key(dest) || !tree.inspect_removals(source, |_, _| false)? {
+            return Err(Error::unsupported("unmapped gitlink"));
+        }
+        let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
+        checked.publish_paths(ctx, || {
+            if !tree.inspect_removals(source, |_, _| false)? {
+                return Err(Error::invalid("gitlink directory changed"));
+            }
+            rename()?;
+            eprintln!("warning: Could not find section in .gitmodules where path={}", String::from_utf8_lossy(from));
+            Ok(Vec::new())
+        })?;
+        return Ok(ExitStatus::Success);
+    };
+    let dir = foreach::populated(&ctx.repo, root, from, module.name)?
+        .ok_or_else(|| Error::unsupported("unpopulated gitlink"))?;
+    let child = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
+    let admin = &child.layout.git_dir;
+    if ["modules", "worktrees", "config.worktree"]
+        .iter()
+        .any(|name| !admin.join(name).symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
+    {
+        return Err(Error::unsupported("nested or shared submodule move"));
+    }
+    let pointer = Pointer::pin(&child)?;
+    let mut after = before.clone();
+    let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
+    pair(&mut after, name, "path", dest)?;
+    mapping::by_path(&mapping::parse(&after)?)?;
+    let blob = hash_object::<H>(ObjectKind::Blob, &after)?;
+    edits.push(b".gitmodules", Action::Stage(0, blob, manifest.mode, Default::default(), Default::default()));
     let objects = ctx.objects::<H>()?;
     let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
     let manifest = Manifest::prepare(root, &before, mode, &after)?;

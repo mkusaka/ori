@@ -664,13 +664,12 @@ fn create_with<H: HashKind>(
     })?;
     for (slot, actual) in index.slots().zip(scan.tracked.iter().copied()) {
         let e = index.entry(slot)?;
-        // Autostash concerns the superproject only. An unchanged gitlink
-        // need not be read as a blob or inspect its nested dirty files.
-        if capture.is_some()
+        // Non-recursive stash records the indexed gitlink, not the child HEAD or dirty files.
+        if (capture.is_some() || !scoped && !staged && !keep && include.is_none())
             && e.mode == 0o160000
             && exact
             && e.flags == Default::default()
-            && actual.is_none_or(|file| file.mode & 0o170000 == 0o040000)
+            && actual.map_or(capture.is_some(), |file| file.mode & 0o170000 == 0o040000)
         {
             continue;
         }

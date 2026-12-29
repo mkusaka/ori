@@ -14,6 +14,29 @@ def init_branch(r):
     yield step('init', '-qb')
 
 
+def update_untracked(r):
+    r.write('tracked', b'base\n')
+    r.setup('add', 'tracked')
+    r.write('tracked', b'changed\n')
+    r.write('untracked', b'new\n')
+    yield step('add', '-u', 'untracked', 'tracked')
+    yield step('add', '-u', 'untracked', 'missing')
+    yield step('diff', '--cached', '--name-only')
+
+
+def interactive_path_file(r):
+    for mode in ('--interactive', '--patch', '--edit'):
+        yield step('add', '--pathspec-from-file=-', mode, data=b'file\n')
+
+
+def absolute_move(r):
+    r.write('sub/file', b'base\n')
+    r.setup('add', 'sub/file')
+    yield step('mv', 'sub', str(r.cwd.parent / 'outside'))
+    yield step('mv', 'sub', str(r.cwd / 'inside'))
+    yield step('ls-files', '--stage')
+
+
 def attached_switch(r):
     seed(r)
     yield step('switch', '--create=topic')
@@ -534,6 +557,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.filter-refs': filter_refs,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
+         'ordinary.update-untracked': update_untracked,
+         'ordinary.interactive-path-file': interactive_path_file,
+         'ordinary.absolute-move': absolute_move,
          'ordinary.filter-all': filter_all,
          'ordinary.mixed-notes': mixed_notes,
          'ordinary.convert-grafts': convert_grafts,

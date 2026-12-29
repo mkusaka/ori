@@ -57,17 +57,19 @@ exit 128
         mock.chmod(0o755)
         env = dict(PATH=str(dest)+':'+os.environ['PATH'], HOME=str(fixture),
                    GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null', GIT_EXEC_PATH=str(dest))
-        with subprocess.Popen(['git', 'commit', '-a'], env=dict(env, MODE='term'), cwd=fixture,
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
-            try:
-                assert p.wait(timeout=5) == -signal.SIGTERM
-            finally:
-                if p.poll() is None:
-                    p.kill()
-        assert (fixture/'.received').read_text() == 'received\n'
-        assert (fixture/'index.lock').read_text() == 'held\n', 'wrapper hid a leaked lock'
-        assert list(calls(root/'calls'))[-1][2] == 'signal'
-        print('commit forwarded TERM, waited for client and preserved leaked lock')
+        for args in [['commit', '-a'], ['fast-import']]:
+            with subprocess.Popen(['git', *args], env=dict(env, MODE='term'), cwd=fixture,
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE) as p:
+                try:
+                    assert p.wait(timeout=5) == -signal.SIGTERM
+                    assert (fixture/'.received').read_text() == 'received\n'
+                finally:
+                    if p.poll() is None:
+                        p.kill()
+            (fixture/'.received').unlink()
+            assert (fixture/'index.lock').read_text() == 'held\n', 'wrapper hid a leaked lock'
+            assert list(calls(root/'calls'))[-1][2] == 'signal'
+            print(args[0], 'forwarded TERM, waited for client and preserved leaked lock')
         for mode, argv, reason, code in [
                 ('clean', ['git', 'version'], 'unsupported', 0),
                 ('error', ['git', 'version'], 'unsupported', 0),

@@ -144,6 +144,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         opts.rules = crate::sparse_checkout::Rules::open(ctx)?;
     }
     if let Some(mode) = mode {
+        if from_file.is_some() {
+            let other = if mode == patch::Mode::Edit { "--edit" } else { "--interactive/--patch" };
+            return Err(Error::invalid(format!(
+                "options '--pathspec-from-file' and '{other}' cannot be used together"
+            )));
+        }
         if opts.sparse || opts.rules.is_some() {
             return Err(Error::unsupported("interactive sparse staging"));
         }
@@ -155,7 +161,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || opts.ignore_removal
             || opts.refresh
             || opts.renormalize
-            || from_file.is_some()
             || nul
             || opts.ignore_missing
             || opts.force
@@ -667,7 +672,8 @@ fn plan<H: HashKind>(
         }
     }
     let mut sparse = Vec::new();
-    for (spec, (found, mut skipped)) in specs.iter().zip(seen) {
+    let mut untracked_updates = Vec::new();
+    for (i, (spec, (found, mut skipped))) in specs.iter().zip(seen).enumerate() {
         if found || opts.removed.iter().any(|p| matches(spec, p)) {
             continue;
         }
@@ -689,6 +695,18 @@ fn plan<H: HashKind>(
         }
         if !spec.is_empty() {
             let name = String::from_utf8_lossy(spec);
+            // Missing paths take precedence over existing but untracked -u arguments.
+            if opts.update
+                && !opts.refresh
+                && !opts.renormalize
+                && let Some(original) = opts.paths.get(i)
+                && fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec))).is_ok()
+            {
+                if !opts.ignore_errors {
+                    untracked_updates.push(OsStr::from_bytes(original));
+                }
+                continue;
+            }
             if !opts.update
                 && let Ok(meta) = fs::symlink_metadata(ctx.root()?.join(OsStr::from_bytes(spec)))
             {
@@ -724,6 +742,12 @@ fn plan<H: HashKind>(
             }
             return Err(Error::invalid(format!("pathspec '{name}' did not match any files")));
         }
+    }
+    if !untracked_updates.is_empty() {
+        for path in untracked_updates {
+            crate::work_path::unmatched(path)?;
+        }
+        return Ok((working::LockedIndex::reserve(ctx, base)?, Updates::for_image(base), ExitStatus::Fatal));
     }
     if status == ExitStatus::Failure && ctx.repo.config.boolean("advice.addignoredfile", true)? {
         use std::io::Write;

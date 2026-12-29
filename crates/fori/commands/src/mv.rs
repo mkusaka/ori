@@ -7,7 +7,11 @@ use rustix::{
     fs::{self, AtFlags, FileType},
     io::Errno,
 };
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{
+    ffi::{OsStr, OsString},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+};
 
 #[derive(Default)]
 struct Options {
@@ -34,7 +38,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Flag(_) => return Err(Error::unsupported("mv option")),
             Operand(path) => {
                 opts.destination_dir = path.as_bytes().ends_with(b"/");
-                paths.push(add::normalize(&ctx.repo.layout.prefix, path.as_bytes())?);
+                let name = Path::new(path);
+                paths.push(if name.is_absolute() {
+                    let relative = crate::ls_files::within(ctx.root()?, name)?;
+                    add::normalize(
+                        b"",
+                        if relative.as_os_str().is_empty() { b"." } else { relative.as_os_str().as_bytes() },
+                    )?
+                } else {
+                    add::normalize(&ctx.repo.layout.prefix, path.as_bytes())?
+                });
             }
         }
     }
@@ -174,8 +187,22 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         Err(e) => return Err(Error::io("stat", dst.leaf, e.into())),
     }
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
-        return Err(Error::unsupported("move with sparse or unmerged index"));
+    if base.index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("move with sparse index"));
+    }
+    for slot in base.index.conflicts() {
+        let path = base.index.path(slot)?;
+        if path == from && !directory {
+            return Err(Error::invalid("conflicted"));
+        }
+        // Preserve all unrelated stages; never move a conflicted subtree as stage zero.
+        let conflict = Path::new(OsStr::from_bytes(path));
+        for name in [from, dest.as_slice()] {
+            let moved = Path::new(OsStr::from_bytes(name));
+            if conflict.starts_with(moved) || moved.starts_with(conflict) {
+                return Err(Error::unsupported("move overlaps an unmerged entry"));
+            }
+        }
     }
     if directory {
         let rename = || {

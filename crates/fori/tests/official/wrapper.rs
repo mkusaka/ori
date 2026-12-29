@@ -208,9 +208,10 @@ fn main() -> io::Result<()> {
         Some(file) => Stdio::from(file.try_clone()?),
         None => Stdio::piped(),
     };
-    // An editor can signal the exec'd commit PID. Relay before reaping so the
-    // PID cannot be reused, and wait for the client to clean up its own locks.
-    let signals = (cmd == "commit").then(|| Signals::new([SIGTERM, SIGCHLD])).transpose()?;
+    // Editors and checkpoint tests signal the wrapper PID. Relay before
+    // reaping so the PID cannot be reused or an importer left holding a pipe.
+    let signals =
+        matches!(cmd.as_bytes(), b"commit" | b"fast-import").then(|| Signals::new([SIGTERM, SIGCHLD])).transpose()?;
     let mut child = Command::new(root.join("fori")).args(&args).stdout(stdout).stderr(err.try_clone()?).spawn()?;
     let mut terminated = false;
     let (output, status) = if let Some(mut signals) = signals {

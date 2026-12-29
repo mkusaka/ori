@@ -166,6 +166,39 @@ def divergent_collision(r):
     yield step('-C', 'child', 'status', '-su')
 
 
+def stash_gitlink(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
+    r.write('file', b'base\n')
+    r.setup('add', 'file', 'sub', '.gitmodules')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'advanced')
+    r.write('sub/local', b'not stashed\n')
+    yield step('stash', 'create')
+    r.write('file', b'changed\n')
+    yield step('stash', 'push')
+    yield step('rev-parse', 'stash:sub', 'HEAD:sub')
+    yield step('-C', 'sub', 'status', '--porcelain')
+
+
+def move_gitlink(r):
+    r.setup('commit', '--allow-empty', '-qm', 'base')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.write('.gitmodules', b'[submodule "child"]\n path = sub\n')
+    r.write('sub/file', b'not a submodule\n')
+    r.setup('add', 'sub/file', '.gitmodules')
+    (r.cwd / 'sub~main').mkdir()
+    r.setup('update-index', '--add', '--cacheinfo', '160000', tip, 'sub~main')
+    blob = r.setup('rev-parse', ':sub/file').strip().decode()
+    r.write('conflict', b'unresolved\n')
+    r.setup('update-index', '--index-info', data=f'100644 {blob} 2\tconflict\n'.encode())
+    yield step('mv', 'conflict', 'new')
+    yield step('mv', 'sub', 'sub.orig')
+    yield step('mv', 'sub~main', 'sub')
+    yield step('ls-files', '--stage')
+
+
 def directory_collision(r, merge=None, absorb=False, replay=None):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('sub/f', b'child contents\n')
@@ -444,6 +477,8 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.pull-noff-collision': lambda r: directory_collision(r, '--no-ff', replay='pull'),
          'nested.replay-pick': lambda r: directory_collision(r, replay='cherry-pick'),
          'nested.replay-rebase': lambda r: directory_collision(r, replay='rebase'),
+         'nested.stash-gitlink': stash_gitlink,
+         'nested.move-gitlink': move_gitlink,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.recursive-update': recursive_update,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
