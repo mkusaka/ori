@@ -47,6 +47,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     };
     if storage == ctx.repo.layout.ref_storage {
+        existing_stages(&ctx.repo.layout.common_dir);
         eprintln!("error: repository already uses '{}' format", String::from_utf8_lossy(target));
         return Ok(ExitStatus::Negative);
     }
@@ -67,13 +68,25 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+// A retry may find a partially retired store. Never infer ownership or
+// remove a previous stage: it could also be a deliberate dry run.
+fn existing_stages(root: &std::path::Path) {
+    if let Ok(entries) = std::fs::read_dir(root) {
+        for entry in entries.flatten() {
+            if entry.file_name().as_bytes().starts_with(b"ref_migration.") {
+                eprintln!("warning: existing migration path: {}", entry.path().display());
+            }
+        }
+    }
+}
+
 fn migrate<H: HashKind>(ctx: &mut Context<'_>, storage: RefStorage, logs: bool, dry: bool) -> Result<ExitStatus> {
     let root = &ctx.repo.layout.common_dir;
     let tables = storage == RefStorage::Reftable;
-    let before = Snapshot::inspect(root, tables)?;
+    let before = Snapshot::inspect(root, tables).inspect_err(|_| existing_stages(root))?;
     let backend = refs::tables::<H>(ctx)?;
     let image = if tables { backend.from_files(&refs::files(ctx)?, logs)? } else { backend.to_files(logs)? };
-    match before.stage::<H>(ctx, image, dry)? {
+    match before.stage::<H>(ctx, image, dry).inspect_err(|_| existing_stages(root))? {
         Migration::Install(ready) => ready.install()?,
         Migration::DryRun(dir) => {
             let display = if ctx.repo.dot_git_here() { dir.strip_prefix(&ctx.cwd).unwrap_or(&dir) } else { &dir };

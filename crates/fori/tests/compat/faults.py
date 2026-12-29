@@ -274,13 +274,18 @@ def write_sites(trace, *, transport=False):
             continue
         op = match[1]
         counts[op] += 1
+        # ChildInput sends the pack to receive-pack over a Unix socket pair.
+        if transport and op == 'sendto':
+            sock = re.match(r'sendto\((\d+)<socket:\[\d+\]>', line)
+            if sock and int(sock[1]) > 2 and ' = -1 ' not in line:
+                yield op, counts[op]
+            continue
         if op not in EFFECT_CALLS or ' = -1 ' in line:
             continue
         if op.startswith('open') and not re.search('O_(CREAT|TRUNC|WRONLY|RDWR)', line):
             continue
         if op.startswith(('write', 'pwrite')) and not re.match(r'\w+\(\d+</', line):
-            # send-pack publishes over a pipe to receive-pack, not a local
-            # ref lock. Never include the stdout/stderr progress pipes.
+            # Never include the stdout/stderr progress pipes.
             pipe = re.match(r'\w+\((\d+)<pipe:\[\d+\]>', line)
             if not (transport and pipe and int(pipe[1]) > 2):
                 continue
@@ -294,7 +299,103 @@ def migration_state(r):
             {name: r.git(['reflog', 'show', '--date=raw', '--format=%gD:%H:%gn:%ge:%gs', name]) for name in logs})
 
 
-def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
+def migration_errors(trace, keys):
+    # Match strace's per-syscall numbering, including calls outside the store.
+    counts = Counter()
+    for line in trace.splitlines():
+        match = re.match(r'(\w+)\(', line)
+        if not match:
+            continue
+        op = match[1]
+        counts[op] += 1
+        if ' = -1 ' in line or '.git' not in line:
+            continue
+        site = (op, counts[op])
+        yield (site,), None
+        if op in ('rename', 'renameat') and 'config.lock' in line:
+            # The first reverse move follows the two exchange probes and installs.
+            for i, key in enumerate(reversed(keys), 1):
+                yield (site, ('renameat2', counts['renameat2'] + i)), key
+
+
+def mac_migration_error(r, args, key):
+    import overlap
+    import stat
+    if key in ('cleanup', 'rollback-cleanup'):
+        policy = r'(version 1)(allow default)(deny file-write-unlink (regex #"/ref_migration\.[0-9]+-[0-9]+$"))'
+        if key == 'rollback-cleanup':
+            policy += '(deny file-write-create (regex #"/config$"))'
+        return subprocess.run(['sandbox-exec', '-p', policy, *args], cwd=r.root, env=r.env,
+                              capture_output=True, timeout=60)
+    hit, go = r.base / 'hit', r.base / 'go'
+    env = dict(r.env, **overlap.build_trace(r.base), OV_OP='rename', OV_PATH='/config',
+               OV_HIT=str(hit), OV_GO=str(go))
+    with subprocess.Popen(args, cwd=r.root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        protected = []
+        try:
+            end = time.monotonic() + 30
+            while not hit.exists():
+                if proc.poll() is not None or time.monotonic() > end:
+                    raise RuntimeError('missed config publication')
+                time.sleep(.01)
+            for name in (['config', key] if key else ['config']):
+                path = r.dot / name
+                os.chflags(path, stat.UF_IMMUTABLE)
+                protected.append(path)
+            go.touch()
+            out, err = proc.communicate(timeout=30)
+            return subprocess.CompletedProcess(args, proc.returncode, out, err)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            for path in protected:
+                os.chflags(path, 0)
+
+
+def check_migration_error(r, cmd, p, before, keys, key, original):
+    stages = [path for path in r.dot.glob('ref_migration.*') if path.name != 'ref_migration.foreign']
+    current = r.git('rev-parse --show-ref-format')
+    if p.returncode < 0 or (not p.returncode and (stages or current == original)):
+        raise RuntimeError(('unexpected migration result', p.returncode, current, stages))
+    if key in ('cleanup', 'rollback-cleanup'):
+        if not stages or b'remove migration stage' not in p.stderr:
+            raise RuntimeError(('unreported cleanup failure', p.stderr))
+        if (current == original) != (key == 'rollback-cleanup'):
+            raise RuntimeError('wrong active store after cleanup failure')
+        if key == 'rollback-cleanup' and b'rename to' not in p.stderr:
+            raise RuntimeError('cleanup hid config failure')
+    elif key:
+        if not stages or b'rename to' not in p.stderr or b'cannot restore ' + key.encode() not in p.stderr:
+            raise RuntimeError(('missing original or undo error', key, p.stderr))
+        for name in keys:
+            if (stages[0] / name).exists() != (name != key or name in ('HEAD', 'refs')):
+                raise RuntimeError(('incomplete independent rollback', name))
+        if original == b'reftable':
+            if key != 'HEAD' and (r.dot / 'HEAD').read_bytes() != b'ref: refs/heads/.invalid\n':
+                raise RuntimeError('HEAD not restored')
+            if key != 'refs' and not (r.dot / 'refs/heads').is_file():
+                raise RuntimeError('refs not restored')
+    elif current == original and stages:
+        raise RuntimeError(('stage leaked after rollback', stages, p.stderr))
+    if any(os.fsencode(path.name) not in p.stderr for path in stages):
+        raise RuntimeError(('unnamed retained stage', p.stderr))
+    r.git('fsck --full --strict')
+    if current != original and not stages:
+        # An optional operation may fail without preventing publication.
+        cmd = 'refs migrate --ref-format=' + original.decode()
+    retry = r.run(cmd, exe=r.exe)
+    if retry.returncode:
+        if not stages or any(os.fsencode(path.name) not in retry.stderr for path in stages):
+            raise RuntimeError(('retry refused without stage', retry.stderr))
+    elif r.git('rev-parse --show-ref-format') == current:
+        raise RuntimeError('retry did not switch format')
+    if any(not path.is_dir() for path in stages):
+        raise RuntimeError('retry removed an earlier stage')
+    if migration_state(r) != before:
+        raise RuntimeError('retry changed references or logs')
+
+
+def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None):
     import overlap
     with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         base = Path(td).resolve()
@@ -316,6 +417,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
         if kind:
             r.git('symbolic-ref refs/remotes/origin/HEAD refs/heads/main')
             before = migration_state(r)
+            original = r.git('rev-parse --show-ref-format')
+            keys = ['reftable'] if original == b'files' else ['HEAD', 'logs', 'packed-refs', 'refs']
+            foreign = r.dot / 'ref_migration.foreign'
+            foreign.mkdir()
+            (foreign / 'HEAD').write_bytes(b'untouched')
         stage = r.git('ls-files -s -- one')
         work = (r.root / 'one').read_bytes()
         lock = r.dot / 'info/exclude.lock'
@@ -325,9 +431,18 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
         log = r.base / 'trace'
         args = overlap.argv(opts.fori, cmd)
         editor = writer == 'config-edit'
-        if not probe:
-            prefix = ['strace', '-y', '-o', str(log), '-e', 'trace=' + EFFECT_TRACE]
-            if site:
+        mac = kind and sys.platform == 'darwin' and not probe
+        if not probe and not mac:
+            calls = EFFECT_TRACE + (',%desc' if kind else '')
+            if writer == 'send-pack':
+                calls += ',sendto'
+            prefix = ['strace', '-y', '-o', str(log), '-e', 'trace=' + calls]
+            if kind:
+                prefix.extend(['-s', '4096'])
+            if fault:
+                for op, nth in fault[0]:
+                    prefix.extend(['-e', f'inject={op}:error=EIO:when={nth}'])
+            elif site:
                 prefix.extend(['-e', f'inject={site[0]}:signal=SIGKILL:when={site[1]}'])
             if editor:
                 # --edit delegates the actual writes to the editor, not the
@@ -339,14 +454,21 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
         if writer == 'backfill':
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
-        p = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
+        if mac and fault:
+            p = mac_migration_error(r, args, fault[1])
+        else:
+            p = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
-        trace = '' if probe else log.read_text(errors='replace')
+        trace = '' if probe or mac else log.read_text(errors='replace')
         if kind and migration_state(r) != before:
             raise RuntimeError('changed refs or reflogs during migration')
-        if site is None:
+        if fault:
+            if not mac and trace.count('(INJECTED)') != len(fault[0]):
+                raise RuntimeError(('missed operation error', fault, p.stderr))
+            check_migration_error(r, cmd, p, before, keys, fault[1], original)
+        elif site is None:
             if p.returncode:
                 raise RuntimeError(('baseline', p.returncode, p.stderr[:200]))
             if kind and r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
@@ -390,7 +512,19 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None):
             if actual not in ({'', tip} if site else {tip}):
                 raise RuntimeError(('unexpected remote tip', actual))
             r.git('fsck --full --strict', cwd=peer)
-        return list(write_sites(trace, transport=writer == 'send-pack'))
+        if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
+            raise RuntimeError('foreign stage changed')
+        sites = list(write_sites(trace, transport=writer == 'send-pack'))
+        if kind and not probe and not fault and not site:
+            if mac:
+                errors = [((), key) for key in [None, *keys, 'cleanup', 'rollback-cleanup']]
+            else:
+                errors = list(migration_errors(trace, keys))
+                if not sites or not any(key for _, key in errors):
+                    raise RuntimeError('missing migration kill or rollback sites')
+            print(kind, len(errors), 'operation error sites')
+            sites.extend(errors)
+        return sites
 
 
 def effects(opts):
@@ -414,7 +548,10 @@ def effects(opts):
         planned += len(sites)
         for site in sites:
             try:
-                effect_trial(opts, writer, site, kind=kind)
+                if isinstance(site[0], tuple):
+                    effect_trial(opts, writer, kind=kind, fault=site)
+                else:
+                    effect_trial(opts, writer, site, kind=kind)
                 recovered += 1
             except Exception as exc:
                 failures += 1
@@ -438,12 +575,14 @@ if __name__=='__main__':
     parser.add_argument('--sample', type=int, default=0, help='seeded kills across writers and file calls')
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--trials',type=int,default=3)
-    parser.add_argument('--effects', nargs='+', choices=writers.WRITERS, help='Linux: kill at every writer site')
+    parser.add_argument('--effects', nargs='+', choices=writers.WRITERS,
+                        help='Linux writer kills and migration errors; macOS migration errors')
     parser.add_argument('--probe', action='store_true', help='only run effects fixtures and upstream recovery')
     options = parser.parse_args()
     if options.effects:
-        if len(set(options.effects)) != len(options.effects) or (not options.probe and sys.platform != 'linux'):
-            parser.error('expected unique writer names and Linux or --probe')
+        mac = sys.platform == 'darwin' and options.effects == ['refs-migrate']
+        if len(set(options.effects)) != len(options.effects) or (not options.probe and sys.platform != 'linux' and not mac):
+            parser.error('expected unique writer names and Linux, macOS refs-migrate or --probe')
         sys.exit(effects(options))
     if options.probe:
         parser.error('--probe requires --effects')

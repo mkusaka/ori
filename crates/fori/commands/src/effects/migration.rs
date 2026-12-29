@@ -114,8 +114,19 @@ impl Prepared<'_> {
             lock.commit()
         })();
         if let Err(err) = result {
+            let mut restored = true;
             for (key, shared) in installed.into_iter().rev() {
-                rename(&root.join(key), &stage.dir.join(key), shared)?;
+                if let Err(undo) = rename(&root.join(key), &stage.dir.join(key), shared) {
+                    eprintln!("error: cannot restore {}: {undo}", key.display());
+                    restored = false;
+                }
+            }
+            if restored {
+                match inventory(root, !tables) {
+                    Ok(current) if current == old => stage.keep = false,
+                    Ok(_) => eprintln!("error: reference store changed during rollback"),
+                    Err(check) => eprintln!("error: cannot verify rollback: {check}"),
+                }
             }
             return Err(err);
         }
@@ -130,8 +141,7 @@ impl Prepared<'_> {
         if inventory(&stage.dir, !tables)? != old {
             return Err(Error::invalid("reference store changed during migration"));
         }
-        stage.keep = false;
-        Ok(())
+        stage.cleanup()
     }
 }
 fn mkdir(path: &Path) -> Result<()> {
@@ -235,11 +245,21 @@ impl Stage {
         }
         Err(Error::invalid("no available migration directory"))
     }
+
+    fn cleanup(&mut self) -> Result<()> {
+        fs::remove_dir_all(&self.dir).map_err(|e| Error::io("remove migration stage", &self.dir, e))?;
+        self.dir.clear();
+        Ok(())
+    }
 }
 impl Drop for Stage {
     fn drop(&mut self) {
         if !self.keep {
-            let _ = fs::remove_dir_all(&self.dir);
+            if let Err(err) = self.cleanup() {
+                eprintln!("error: {err}");
+            }
+        } else if !self.dir.as_os_str().is_empty() {
+            eprintln!("warning: retained migration stage: {}", self.dir.display());
         }
     }
 }

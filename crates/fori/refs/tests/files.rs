@@ -560,6 +560,28 @@ fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn expiry_keeps_symbolic_and_target_logs_separate() -> Test {
+    for tables in [false, true] {
+        let repo = fixture("sha1", tables, "alias-log")?;
+        repo.git(&["symbolic-ref", "-m", "symbolic", "refs/heads/alias", "refs/heads/main"]);
+        let dir = repo.0.join(".git");
+        let store: Box<dyn RefStore<Sha1>> =
+            if tables { Box::new(fori_refs::Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) };
+        let alias = RefName::new(b"refs/heads/alias")?;
+        let main = RefName::new(b"refs/heads/main")?;
+        let symbolic = store.reflog(alias)?;
+        let direct = store.reflog(main)?;
+        assert_eq!(symbolic.entries().next().map(|e| e.message), Some(b"symbolic".as_slice()));
+        store.prune_log(alias, fori_refs::LogCut::Before(0), false)?;
+        repo.git(&["pack-refs", "--all"]);
+        assert!(store.reflog(alias)?.entries().eq(symbolic.entries()));
+        assert!(store.reflog(main)?.entries().eq(direct.entries()));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn checked_log_roots() -> Test {
     for tables in [false, true] {
         let repo = fixture("sha1", tables, "log-roots")?;
