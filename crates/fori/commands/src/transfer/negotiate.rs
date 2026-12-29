@@ -18,9 +18,25 @@ pub(crate) enum Algorithm {
 }
 
 impl Algorithm {
-    pub(crate) fn parse(config: &fori_repo::Config) -> Result<Self> {
+    pub(crate) fn parse(ctx: &crate::Context<'_>) -> Result<Self> {
+        let config = &ctx.repo.config;
         if let Some(value) = config.raw("fetch.negotiationalgorithm") {
-            let value = value.ok_or_else(|| Error::invalid("missing value for 'fetch.negotiationalgorithm'"))?;
+            let value = value.ok_or_else(|| {
+                let key = "fetch.negotiationalgorithm";
+                let message = format!("missing value for '{key}'");
+                if let Some(line) = config.line(key.as_bytes())
+                    && let Some((source, _, _)) = config.entries().rfind(|(_, k, _)| *k == key.as_bytes())
+                    && let Some(path) = &source.file
+                {
+                    let file = path.strip_prefix(&ctx.cwd).unwrap_or(path);
+                    eprintln!("error: {message}");
+                    return Error::invalid(format!(
+                        "bad config variable '{key}' in file '{}' at line {line}",
+                        file.display()
+                    ));
+                }
+                Error::invalid(message)
+            })?;
             if value.eq_ignore_ascii_case(b"consecutive") {
                 return Ok(Self::Consecutive);
             }
@@ -147,45 +163,38 @@ pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>,
     Ok(output)
 }
 
-pub(crate) fn probe<H: HashKind>(
+pub(crate) fn resolve<'a, H: HashKind>(
     ctx: &crate::Context<'_>,
-    remote: &super::config::Remote<'_>,
-    tips: &[&[u8]],
-    include: &[&[u8]],
-    outgoing: &[Id<H>],
-) -> Result<std::collections::BTreeSet<Id<H>>> {
-    let config = &ctx.repo.config;
-    let layout = &ctx.repo.layout;
-    let algorithm = Algorithm::parse(config)?;
-    if algorithm == Algorithm::Noop || !super::shallow::read::<H>(&layout.common_dir.join("shallow"))?.is_empty() {
-        return Err(Error::unsupported("negotiation-only with noop or shallow history"));
-    }
-    let store = ctx.objects::<H>()?;
-    let mut history = History::new(&store, Default::default());
-    let mut queue = Queue::default();
-    for &id in outgoing {
-        let pos = history.position(id)?;
-        queue.enqueue(&mut history, pos, State::default())?;
-    }
+    store: &ObjectStore<H>,
+    tips: impl Iterator<Item = &'a [u8]>,
+    unconditional: bool,
+) -> Result<Vec<Id<H>>> {
     let mut buf = Vec::new();
-    let mut extra = std::collections::BTreeSet::new();
-    for (index, tip) in tips.iter().chain(include).enumerate() {
-        let unconditional = index >= tips.len();
+    let mut commits = Vec::new();
+    for tip in tips {
         let mut add = |id| -> Result<()> {
             if unconditional {
                 if store.header(&id)?.0 == fori_core::ObjectKind::Commit {
-                    extra.insert(id);
+                    commits.push(id);
                 } else {
                     eprintln!("error: Object {id} not a commit");
                 }
-            } else if let Some(commit) = crate::ranges::peel(&store, id, &mut buf)? {
-                let pos = history.position(commit)?;
-                queue.enqueue(&mut history, pos, State::default())?;
+            } else if let Some(commit) = crate::ranges::peel(store, id, &mut buf)? {
+                commits.push(commit);
             }
             Ok(())
         };
         if !tip.iter().any(|c| matches!(c, b'*' | b'?' | b'[')) {
-            add(crate::revision::resolve::<H>(ctx, tip)?.id)?;
+            // Missing names are ignored, but a resolved ID must exist locally.
+            let id = match crate::revision::resolve::<H>(ctx, tip) {
+                Ok(revision) => revision.id,
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => continue,
+                Err(e) => return Err(e),
+            };
+            if !store.stored(&id)? {
+                return Err(Error::invalid(format!("the object {} does not exist", String::from_utf8_lossy(tip))));
+            }
+            add(id)?;
             continue;
         }
         let refs = crate::effects::refs::store::<H>(ctx)?;
@@ -206,6 +215,35 @@ pub(crate) fn probe<H: HashKind>(
             );
         }
     }
+    Ok(commits)
+}
+
+pub(crate) fn probe<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    remote: &super::config::Remote<'_>,
+    tips: &[&[u8]],
+    include: &[&[u8]],
+    outgoing: &[Id<H>],
+) -> Result<std::collections::BTreeSet<Id<H>>> {
+    let config = &ctx.repo.config;
+    let layout = &ctx.repo.layout;
+    let algorithm = Algorithm::parse(ctx)?;
+    if algorithm == Algorithm::Noop || !super::shallow::read::<H>(&layout.common_dir.join("shallow"))?.is_empty() {
+        return Err(Error::unsupported("negotiation-only with noop or shallow history"));
+    }
+    let store = ctx.objects::<H>()?;
+    let mut history = History::new(&store, Default::default());
+    let mut queue = Queue::default();
+    for &id in outgoing {
+        let pos = history.position(id)?;
+        queue.enqueue(&mut history, pos, State::default())?;
+    }
+    for commit in resolve(ctx, &store, tips.iter().copied(), false)? {
+        let pos = history.position(commit)?;
+        queue.enqueue(&mut history, pos, State::default())?;
+    }
+    let extra: std::collections::BTreeSet<_> =
+        resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
     let options = super::server::Options::select(config, remote.name, &[])?;
     let peer = options.apply(super::open_remote(config, &ctx.cwd, remote)?)?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };

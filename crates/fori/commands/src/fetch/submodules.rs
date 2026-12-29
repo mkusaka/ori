@@ -406,7 +406,17 @@ pub(super) fn fetch<H: HashKind>(
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
-    let pending = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?;
+    let clear_head = !request.opts.no_head && !request.opts.dry_run && !request.opts.append;
+    let pending = match stage::try_prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? {
+        Ok(pending) => pending,
+        Err(id) => {
+            eprintln!("error: {}", receive::unadvertised(id));
+            if clear_head {
+                fetch_head::<H>(ctx, &[], b"", false)?;
+            }
+            return Ok(ExitStatus::Failure);
+        }
+    };
     pending.publish(ctx, out)?;
     Ok(ExitStatus::Success)
 }

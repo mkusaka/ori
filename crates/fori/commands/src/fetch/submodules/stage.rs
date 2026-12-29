@@ -73,8 +73,8 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             _ => (),
         }
     }
-    // A dangling lock symlink is still an occupied lock name. Check both
-    // backend transaction locks before installing any repository's packs.
+    // A dangling lock symlink is still an occupied lock name. Check
+    // the active backend's transaction locks before installing any packs.
     let unlocked = |path: &std::path::Path| -> Result<()> {
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -82,8 +82,12 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             Ok(_) => Err(Error::invalid("locked submodule fetch reference")),
         }
     };
-    if rows.iter().any(|row| row.action != Action::Same && row.dest.is_some()) {
-        unlocked(&layout.common_dir.join("reftable/tables.list.lock"))?;
+    if layout.ref_storage == fori_repo::RefStorage::Reftable {
+        // refs/heads is a sentinel file, not a directory for loose locks.
+        if rows.iter().any(|row| row.action != Action::Same && row.dest.is_some()) {
+            unlocked(&layout.common_dir.join("reftable/tables.list.lock"))?;
+        }
+        return Ok(());
     }
     for row in rows {
         if row.action == Action::Same {
@@ -103,10 +107,21 @@ pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_>,
     peer: transfer::source::Peer,
-    mut required: Vec<Id<H>>,
+    required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
 ) -> Result<Pending<H>> {
+    try_prepare(ctx, request, peer, required, fallback, depth)?.map_err(receive::unadvertised)
+}
+
+pub(super) fn try_prepare<H: HashKind>(
+    ctx: &Context<'_>,
+    request: Request<'_>,
+    peer: transfer::source::Peer,
+    mut required: Vec<Id<H>>,
+    fallback: Option<&[u8]>,
+    depth: usize,
+) -> Result<Result<Pending<H>, Id<H>>> {
     let Request { action, opts, remote, specs, configured } = request;
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
@@ -148,7 +163,8 @@ pub(super) fn prepare<H: HashKind>(
                 && !list.advertised().any(|(_, id)| id == r.new)
                 && !store.contains(&r.new)?
             {
-                return Err(Error::invalid("server does not allow request for unadvertised object"));
+                session.finish().map_err(transfer::transport_error)?;
+                return Ok(Err(r.new));
             }
         }
     }
@@ -184,9 +200,9 @@ pub(super) fn prepare<H: HashKind>(
         let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
         let (extra, session) = Listing::<H>::read(peer)?;
         if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
-            && required.iter().any(|want| !extra.advertised().any(|(_, id)| id == *want))
+            && let Some(&want) = required.iter().find(|&&want| !extra.advertised().any(|(_, id)| id == want))
         {
-            return Err(Error::invalid("server does not allow request for unadvertised submodule commit"));
+            return Err(receive::unadvertised(want));
         }
         packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
         tips.extend(required);
@@ -284,7 +300,7 @@ pub(super) fn prepare<H: HashKind>(
             &downloads,
         )?;
     }
-    Ok(Pending {
+    Ok(Ok(Pending {
         opts,
         scratch,
         packs,
@@ -295,7 +311,7 @@ pub(super) fn prepare<H: HashKind>(
         head,
         widths,
         children,
-    })
+    }))
 }
 
 // Parent-only replay is safe only if no replayed commit records a child

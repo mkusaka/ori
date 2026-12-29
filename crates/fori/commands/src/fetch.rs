@@ -39,6 +39,7 @@ struct Options {
     integrate: Integration,
     default_mode: Option<Mode>,
     jobs: Option<usize>,
+    restrict: Vec<Vec<u8>>,
     prefix: Vec<u8>,
     depth: Option<fori_net::protocol::Depth>,
     atomic: bool,
@@ -313,9 +314,6 @@ fn execute(
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         return Ok(ExitStatus::Success);
     }
-    if !tips.is_empty() {
-        return Err(Error::unsupported("negotiation tips with pack transfer"));
-    }
     if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
         return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
     }
@@ -331,7 +329,7 @@ fn execute(
         )));
     }
     // Even an empty remote group can truncate FETCH_HEAD before starting a transfer.
-    transfer::negotiate::Algorithm::parse(config)?;
+    transfer::negotiate::Algorithm::parse(ctx)?;
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
     let group = |name: &[u8]| -> Result<Vec<&[u8]>> {
         let mut members = Vec::new();
@@ -358,6 +356,9 @@ fn execute(
             selected_group = Some(members);
             many = true;
         }
+    }
+    if (all || many) && !tips.is_empty() {
+        return Err(Error::unsupported("negotiation tips with multiple remotes"));
     }
     if (all || many) && opts.upload.is_some() {
         return Err(Error::unsupported("custom upload-pack with multiple remotes"));
@@ -430,6 +431,10 @@ fn execute(
         // finds no default, e.g. detached HEAD with no origin or sole peer.
         return multiple(ctx, &opts, &[], inherited.then_some(action));
     };
+    if tips.is_empty() {
+        tips = remote.field(config, b".negotiationrestrict")?;
+    }
+    opts.restrict = tips.into_iter().map(<[u8]>::to_vec).collect();
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
     let configured_filter = configured_filter.filter(|_| !opts.no_filter).map(receive::blob_filter).transpose()?;
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
@@ -714,11 +719,17 @@ fn fetch<H: HashKind>(
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
     if submodules::needed::<H>(ctx, &request.opts)? {
+        if !request.opts.restrict.is_empty() {
+            return Err(Error::unsupported("negotiation tips with recursive fetch"));
+        }
         return submodules::fetch::<H>(ctx, request, peer, out);
     }
     let Request { action, opts, remote, specs, configured } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
+    let ids = (!opts.restrict.is_empty())
+        .then(|| transfer::negotiate::resolve(ctx, &store, opts.restrict.iter().map(Vec::as_slice), false))
+        .transpose()?;
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
         FollowHead::Never
     } else {
@@ -902,7 +913,7 @@ fn fetch<H: HashKind>(
         let mut refused = false;
         for (id, found) in raw.into_iter().zip(present) {
             if !found || opts.depth.is_some() {
-                eprintln!("error: Server does not allow request for unadvertised object {id}");
+                eprintln!("error: {}", receive::unadvertised(id));
                 refused = true;
             }
         }
@@ -922,7 +933,7 @@ fn fetch<H: HashKind>(
     }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
     let installed =
-        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, (ctx, empty_tree)) {
+        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, (ids, empty_tree)) {
             Ok(receive::Receipt::Success(pack)) => pack,
             Ok(receive::Receipt::Shallow(pack, rejected)) => {
                 rows.retain(|row| {
@@ -967,7 +978,9 @@ fn fetch<H: HashKind>(
             let ids: Vec<_> = extra.iter().map(|r| r.new).collect();
             let mut present = Vec::new();
             store.probe(&ids, &mut present)?;
-            if present.contains(&false) {
+            // Git keeps the deepen quick-fetch bypass for the tag exchange, not its depth.
+            options.deepen_backfill = opts.depth.is_some();
+            if options.deepen_backfill || present.contains(&false) {
                 let peer = match opts.upload.as_deref() {
                     Some(program) => {
                         transfer::open_upload(&ctx.repo.config, &ctx.cwd, &remote.url, Some(program), None)?
@@ -976,7 +989,14 @@ fn fetch<H: HashKind>(
                 };
                 let server = transfer::server::Options::select(&ctx.repo.config, remote.name, &opts.server)?;
                 let session = server.apply(peer)?.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
-                tag_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
+                // The first pack is verified, but its destination refs are not published yet.
+                let mut seeds = Vec::new();
+                for row in &rows {
+                    if !row.virtual_tree(empty_tree) && store.header(&row.new)?.0 == fori_core::ObjectKind::Commit {
+                        seeds.push(row.new);
+                    }
+                }
+                tag_pack = receive::fetch_seeded(&options, session, None, &*refs, &store, ids.into_iter(), seeds)?;
             }
             rows.extend(extra);
         }

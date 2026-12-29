@@ -1,4 +1,4 @@
-"""Count closure visits, not elapsed time, on a linear partial clone."""
+"""Check closure visit counts and publication after an incomplete transfer."""
 import json
 import os
 from pathlib import Path
@@ -28,6 +28,25 @@ def check(root, cli, count):
         visits = [int(e['value']) for e in events if e.get('key') == 'closure_objects']
         print(count, label, visits)
         yield sum(visits) if visits else None
+
+    # Git leaves three dangling objects; fori rejects the pack before installation.
+    ids = git('-C', 'source', 'rev-parse', 'HEAD', 'HEAD:', 'HEAD:a') + b'\n'
+    pack = subprocess.check_output([os.environ['FORI_GIT'], 'pack-objects', '--stdout'], cwd=root/'source', input=ids)
+    (root/'source/.git/child.pack').write_bytes(pack)
+    hook = root/'source/.git/send'
+    hook.write_text('#!/bin/sh\ncat >/dev/null\ncat child.pack\n')
+    hook.chmod(0o755)
+    for name, tool in [('reference', os.environ['FORI_GIT']), ('candidate', cli)]:
+        git('init', '-q', '-b', 'main', name)
+        result = subprocess.run([tool, '-C', name, 'fetch', '--depth=2',
+                                 '--upload-pack=git -c uploadpack.packObjectsHook=./send upload-pack',
+                                 '../source', 'main:refs/remotes/test/tip'], cwd=root, capture_output=True)
+        assert result.returncode == 1, result
+        assert not git('-C', name, 'for-each-ref')
+        assert not (root/name/'.git/shallow').exists()
+        assert not (root/name/'.git/FETCH_HEAD').read_bytes()
+        assert git('-C', name, 'count-objects').split()[0] == (b'3' if name == 'reference' else b'0')
+        print(name, 'missing parent: exit 1, no publication')
 
 
 if __name__ == '__main__':

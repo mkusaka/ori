@@ -143,7 +143,7 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
                 && !listing.advertised().any(|(_, tip)| tip == id)
                 && (opts.depth.is_some() || !store.stored(&id)?)
             {
-                eprintln!("error: Server does not allow request for unadvertised object {id}");
+                eprintln!("error: {}", receive::unadvertised(id));
                 failed = true;
                 continue;
             }

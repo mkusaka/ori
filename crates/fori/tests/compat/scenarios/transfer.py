@@ -556,6 +556,41 @@ def depth(r, ssh=False):
     r.setup('-C', '../short', 'fsck', '--full', '--strict')
 
 
+def shallow_date(r):
+    r.env['GIT_TEST_DATE_NOW'] = '1700000000'  # 22:13:20 UTC
+    r.env['GIT_COMMITTER_DATE'] = '2023-11-14 12:00:00 +0000'
+    seed(r)
+    r.env['GIT_COMMITTER_DATE'] = '2023-11-14 23:00:00 +0000'
+    r.setup('commit', '--allow-empty', '-qm', 'after cutoff')
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
+    yield step('-C', '../client', 'fetch', '--shallow-since=2023-11-14', '../repo', 'main')
+    assert r.setup('-C', '../client', 'rev-list', '--count', 'FETCH_HEAD').strip() == b'1'
+
+
+def hidden_parent(r):
+    seed(r)
+    blob = r.setup('rev-parse', 'HEAD:a').decode().strip()
+    r.write('a', b'new content\n')
+    r.setup('commit', '-qam', 'child')
+    for section in ('fetch', 'transfer'):
+        client = '../'+section
+        r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, client)
+        old = r.setup('rev-parse', 'HEAD^').decode().strip()
+        r.setup('-C', client, 'fetch', '-q', '../repo', old+':refs/heads/hidden')
+        (r.cwd/client/'.git/objects'/blob[:2]/blob[2:]).unlink()
+        yield step('-C', client, '-c', section+'.hideRefs=refs/heads/hidden', 'fetch', '../repo', 'main:refs/heads/visible')
+        assert not r.setup('-C', client, 'for-each-ref', 'refs/heads/visible')
+
+
+def recursive_branch(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '-b', 'main', '--ref-format='+refs, '--object-format='+r.algo, '../client')
+    (r.base/'client/.git/modules').mkdir()
+    yield step('-C', '../client', 'fetch', '--recurse-submodules', '../repo', 'main:refs/heads/topic')
+    assert r.setup('-C', '../client', 'rev-parse', 'topic') == r.setup('rev-parse', 'HEAD')
+
+
 def rounds(r, ssh=False):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -917,10 +952,68 @@ def negotiation_restrict(r):
     assert not (r.root/'.git/FETCH_HEAD').exists()
 
 
+def fetch_packets(r, *args):
+    import tempfile
+    from pathlib import Path
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve()/'packets'
+        r.env['GIT_TRACE_PACKET'] = str(path)
+        try:
+            yield step(*args)
+            return path.read_bytes()
+        finally:
+            del r.env['GIT_TRACE_PACKET']
+
+
+def fetch_want_order(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    ids = sorted(r.setup('rev-parse', 'HEAD', 'HEAD^').splitlines(), reverse=True)
+    for name, oid in zip(('alpha', 'beta'), ids):
+        r.setup('branch', name, oid.decode())
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
+    packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '../repo', 'beta', 'alpha')
+    assert [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line] == ids
+
+
+def fetch_backfill(r):
+    seed(r)
+    for i in range(3):
+        r.setup('commit', '-qm', str(i), '--allow-empty')
+    r.setup('tag', '-am', 'message', 'tag', 'HEAD^')
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
+    r.setup('-C', '../client', 'remote', 'add', 'origin', '../repo')
+    packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '--atomic', '--depth=3', 'origin')
+    assert b'fetch> have '+r.setup('rev-parse', 'HEAD').strip() in packets
+    assert r.setup('-C', '../client', 'rev-parse', 'refs/tags/tag') == r.setup('rev-parse', 'tag')
+
+
+def negotiation_transfer(r):
+    seed(r)
+    r.setup('clone', '--no-local', '-q', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('commit', '-qm', 'local', '--allow-empty')
+    for value in ('HEAD', '', 'HEAD^'):
+        r.setup('config', '--add', 'remote.origin.negotiationRestrict', value)
+    for i, args in enumerate(([], ['--negotiation-restrict=HEAD', '--negotiation-tip=missing'])):
+        r.setup('-C', '../source', 'commit', '-qm', 'remote'+str(i), '--allow-empty')
+        packets = yield from fetch_packets(r, 'fetch', '--no-tags', *args, 'origin')
+        local = r.setup('rev-parse', 'HEAD').strip()
+        assert (b'fetch> have '+local in packets) == bool(args)
+        if not args:
+            assert b'fetch> have '+r.setup('rev-parse', 'HEAD^').strip() in packets
+    zero = '0' * len(local)
+    yield step('fetch', '--negotiation-tip='+zero, 'origin')
+
+
 def negotiation_config(r):
     r.write('.git/FETCH_HEAD', b'old\n')
     yield step('-c', 'fetch.negotiationAlgorithm', 'fetch')
     yield step('-c', 'fetch.negotiationAlgorithm=SKIPPING', 'fetch', '.')
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../bad-config')
+    with (r.base/'bad-config/.git/config').open('ab') as file:
+        file.write(b'[fetch]\nnegotiationAlgorithm\n')
+    yield step('-C', '../bad-config', 'fetch')
 
 
 def fetch_no_default(r):
@@ -2441,6 +2534,11 @@ def legacy_unadvertised(r):
     r.setup('commit', '--allow-empty', '-qm', 'next')
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
     yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '../repo', old)
+    r.setup('tag', '-am', 'peeled', 'annotated', old)
+    modules = r.base/'client/.git/modules'
+    modules.mkdir()
+    yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '../repo', old)
+    modules.rmdir()
     r.setup('config', 'uploadpack.allowReachableSHA1InWant', 'true')
     yield step('-C', '../client', '-c', 'protocol.version=0', 'fetch', '-q', '../repo', old)
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
@@ -2590,6 +2688,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
          'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),
+         'fetch.shallow-date': shallow_date,
+         'fetch.hidden-parent': hidden_parent,
+         'fetch.recursive-branch': recursive_branch,
+         'fetch.negotiation-transfer': negotiation_transfer,
+         'fetch.want-order': fetch_want_order,
+         'fetch.backfill-haves': fetch_backfill,
          'fetch.depth-promised-blob': lambda r: partial_closure(r, True, shallow=True),
          'clone.missing-tip': missing_clone_tip,
          'fetch.negotiation-config': negotiation_config, 'fetch.negotiation-restrict': negotiation_restrict,

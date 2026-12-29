@@ -23,11 +23,25 @@ pub(crate) fn revision(key: &[u8], raw: &[u8]) -> Result<Depth> {
     // too large for a date component. Approxidate leaves the clock at now.
     let text = std::str::from_utf8(raw).map_err(|_| Error::invalid("invalid shallow date"))?;
     let compact = raw.len() == 8 && !raw.starts_with(b"0") && raw.iter().all(u8::is_ascii_digit);
-    if compact && let Some(now) = std::env::var("GIT_TEST_DATE_NOW").ok().and_then(|v| v.parse().ok()) {
+    let now = std::env::var("GIT_TEST_DATE_NOW").ok().and_then(|v| v.parse().ok());
+    if compact && let Some(now) = now {
         return Ok(Depth::Since(now));
     }
-    let date =
-        fori_repo::parse_date(if compact { "" } else { text }).map_err(|_| Error::unsupported("shallow date"))?;
+    // Approxidate keeps the current local time of day for a bare calendar date.
+    let dated;
+    let text = if raw.len() == 10 && raw[4] == b'-' && raw[7] == b'-' {
+        let clock = now
+            .and_then(|s| jiff::Timestamp::from_second(s.try_into().ok()?).ok())
+            .unwrap_or_else(jiff::Timestamp::now)
+            .to_zoned_datetime(jiff::tz::TimeZone::system());
+        dated = format!("{text} {}", clock.strftime("%H:%M:%S"));
+        &dated
+    } else if compact {
+        ""
+    } else {
+        text
+    };
+    let date = fori_repo::parse_date(text).map_err(|_| Error::unsupported("shallow date"))?;
     date.split_once(' ')
         .and_then(|(seconds, _)| seconds.parse().ok())
         .map(Depth::Since)
