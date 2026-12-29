@@ -47,7 +47,7 @@ Losses found by running fori and upstream at the same time, all repaired in `mai
 | Simultaneous writers, 2 x 10 minutes for each kind | `7760d779`: 4 of 8 combinations of kind and system ran, all passed; 22,863 acknowledged changes checked, none lost. The others were stopped for a newer commit |
 | Killed at a system call, then continued by upstream | `7760d779`: 250 kills for each of the four kinds on Linux, all recovered; macOS is running with a new way to stop at an exact place |
 | 59 pairs stopped at chosen places | run in CI on every change |
-| Simultaneous writers at `f38733aa`, SHA-256 with files, Linux | 10 minutes, 628 rounds passed; the rest of the run is under way |
+| Simultaneous writers at `f38733aa` ([mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762)) | Linux, SHA-256 with files: 628 rounds passed. **macOS, SHA-1 with reftable: failed in round 204**, a commit that had been reported as made was missing afterwards. fori's handling of unfinished packs of other programs is being tightened, then the run is repeated |
 
 Until the runs at a newer commit have passed: do not use fori and another Git at the same time in a repository that matters.
 
@@ -76,6 +76,7 @@ Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux ar
 
 | Problem | State |
 |---|---|
+| fori can take an object for stored that is only in an unfinished pack of another program, and not write it itself | Being repaired, first of all |
 | `https://` is refused | Waits for a decision, see [PLAN.md](PLAN.md) |
 | `add` with a sparse index was three times slower than Git at `e3983507` | Changed in `93426d43`, not measured again yet |
 | Beside a `repack` of another Git, `stash push` once stopped with "object is missing" although the object was there; nothing was lost | Being looked into |
@@ -92,8 +93,7 @@ Differences that are intended are listed with their reason in [COMMANDS.md](COMM
 |---|---|
 | Are the losses gone, for all kinds, on Linux and macOS? | [mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762) |
 | 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
-| All scenarios, tests and counts of system calls | [check-13](https://github.com/mkusaka/ori/actions/runs/52471699443) |
+| All scenarios, tests and counts of system calls | [check-nested-1](https://github.com/mkusaka/ori/actions/runs/52471781984) |
 | Upstream's test suite | branch `fori-ci/official-rest-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
-| Speed of the main operations on both systems | [ops-all-1](https://github.com/mkusaka/ori/actions/runs/52471845369) |
-| Speed of `gc` and `repack` after the rewrite, stress beside upstream | [upkeep-5](https://github.com/mkusaka/ori/actions/runs/52474003017) |
+| Speed of `gc` and `repack` after the rewrite, by phase | [profile-upkeep-deltas-1](https://github.com/mkusaka/ori/actions/runs/52474350594) |
 | The watcher against full scans, last run | [watch-5](https://github.com/mkusaka/ori/actions/runs/52463081920) |
