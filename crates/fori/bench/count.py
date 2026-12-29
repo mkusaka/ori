@@ -228,7 +228,7 @@ def stabilize_indexes(label):
     # as its index. The number of such files varies with checkout speed.
     # Only advance disposable indexes, never the tracked files themselves.
     indexes = [Path(".git/index")]
-    if label == "status-20":
+    if label in bench.cases.PARALLEL:
         linked = list(Path(".git/worktrees").glob("*/index"))
         if len(linked) != 20:
             raise RuntimeError(f"expected 20 linked indexes, found {len(linked)}")

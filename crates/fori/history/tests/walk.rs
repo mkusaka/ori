@@ -110,6 +110,26 @@ fn nested_tags() -> Test {
 }
 
 #[test]
+fn replay_only_reuses_the_verified_tip() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\n\n")?;
+    let tip = Id::parse(repo.git(&["rev-parse", "HEAD"], "")?.trim().as_bytes())?;
+    let store = repo.store::<Sha1>()?;
+    let mut history = History::new(&store, Overrides::default());
+    history.walk(&[tip], Options::default())?;
+    assert_eq!(history.into_verified_commit(tip), Some(repo.git(&["cat-file", "commit", "HEAD"], "")?.into_bytes()));
+    let mut display = History::new(&store, Overrides::default()).for_display();
+    display.walk(&[tip], Options::default())?;
+    assert!(display.into_verified_commit(tip).is_none());
+    let mut overrides = Overrides::default();
+    overrides.replace(Id::null(), tip);
+    let mut replaced = History::new(&store, overrides);
+    replaced.walk(&[Id::null()], Options::default())?;
+    assert!(replaced.into_verified_commit(Id::null()).is_none());
+    Ok(())
+}
+
+#[test]
 fn portable_changed_paths() -> Test {
     let repo = Repo::init::<Sha1>()?;
     repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\nM 100644 inline dir/café\ndata 1\na\n\n")?;

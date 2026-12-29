@@ -337,11 +337,15 @@ def run(row, commands, data, restore, args):
             if not result.returncode and "/pack-objects/" in row["name"]:
                 row.setdefault("pack_bytes", []).append(len(result.stdout))
                 result = pack_members(result)
-            if not result.returncode and row["name"].startswith("go-200/clone-"):
+            if (
+                not result.returncode
+                and row["name"].startswith("go-200/clone-")
+                and not row["name"].startswith("go-200/clone-ssh-depth/")
+            ):
                 # A quiet clone prints nothing even if it loses history. Verify
                 # the complete checkout before starting any timed pairs.
                 actual = sp.run(
-                    [A, "-C", "checkout", "rev-list", "--count", "HEAD"],
+                    [A, "--no-lazy-fetch", "-C", "checkout", "rev-list", "--count", "HEAD"],
                     capture_output=True,
                 )
                 if (
@@ -359,7 +363,7 @@ def run(row, commands, data, restore, args):
                     return
             if not result.returncode and "/" in row["name"]:
                 try:
-                    edits.append(cases.check_edit(git, row["name"].split("/")[1]))
+                    edits.append(cases.check_edit(git, row["name"].split("/")[1], cmd))
                 except (OSError, sp.CalledProcessError, ValueError) as error:
                     row.update(state="invalid", error=f"incorrect edit: {error}")
                     return
@@ -450,9 +454,9 @@ def main():
                     continue
             repo = fixture(size, root, cache)
             if not TINY and not args.ops:
-                skip = (
-                    {"pack"} if size == "small" else {"add-thousand-new", "status-20"}
-                )
+                skip = {"pack"} if size == "small" else {"add-thousand-new", *cases.PARALLEL}
+                if size in SOURCES:
+                    skip.update(cases.LIMITED_CLONES)
                 selected = [label for label in selected if label not in skip]
             for group, label, count, data, command, save in workloads(
                 repo, root, selected

@@ -10,7 +10,7 @@ import file_trace
 def panel(label):
     if label == "add-sparse":
         return "original"
-    if label == "status-20":
+    if label in bench.cases.PARALLEL:
         return "parallel"
     if label.startswith("worktree-"):
         return "linked"
@@ -132,6 +132,8 @@ def plan(mode, text):
                 "add-thousand-new", "cherry-pick-packed", "revert"
             ):
                 sizes = ["small"]
+            elif name in bench.cases.LIMITED_CLONES:
+                sizes = ["small", "go-200"]
             elif group == "clone":
                 sizes = ["small", "go", "go-200"]
             elif group in ("linked", "fetch"):

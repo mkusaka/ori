@@ -282,6 +282,12 @@ impl<'a, H: HashKind> History<'a, H> {
         true
     }
 
+    /// Hand a replay planner the last verified body, never display or replacement bytes.
+    pub fn into_verified_commit(self, id: Id<H>) -> Option<Vec<u8>> {
+        (self.buffered_commit == Some(id) && !self.display_only && !self.overrides.replacements.contains_key(&id))
+            .then_some(self.buffer)
+    }
+
     pub(crate) fn load_body(&mut self, id: Id<H>, into: &mut Vec<u8>) -> Result<()> {
         if !self.take_body(id, into) {
             self.reads = self.reads.saturating_add(1);

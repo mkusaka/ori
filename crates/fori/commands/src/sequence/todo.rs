@@ -8,6 +8,7 @@ use std::io::Write;
 
 pub(super) struct Todo<H: HashKind> {
     steps: Vec<(Id<H>, usize)>,
+    first_body: Option<(Id<H>, Vec<u8>)>,
     text: Vec<u8>,
     persist: bool,
 }
@@ -16,6 +17,7 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
     let range = names.iter().any(|name| name.windows(2).any(|s| s == b"..") || name.starts_with(b"^"));
     let mut ids = Vec::new();
     let objects = machine.objects;
+    let mut first_body = None;
     if range {
         let mut graph = ranges::history(ctx, objects)?;
         let mut range = ranges::Range::default();
@@ -30,6 +32,7 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
         if machine.action == Action::Pick {
             ids.reverse();
         }
+        first_body = ids.first().and_then(|&id| graph.into_verified_commit(id).map(|body| (id, body)));
     } else {
         for name in names {
             ids.push(ranges::commit(ctx, objects, name)?);
@@ -40,7 +43,7 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
     }
     let persist = range || ids.len() > 1;
     let steps = ids.into_iter().map(|id| (id, 0)).collect();
-    Ok(Todo { steps, text: Vec::new(), persist })
+    Ok(Todo { steps, first_body, text: Vec::new(), persist })
 }
 
 /// Only a direct parent edge skips commit creation. Otherwise --ff still
@@ -133,7 +136,8 @@ pub(super) fn execute<H: HashKind>(
     mut todo: Todo<H>,
 ) -> Result<ExitStatus> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let super::plan::Start::Ready(tree, pending) = super::plan::start(ctx, machine, tip, &image.index)? else {
+    let start = super::plan::start_with_body(ctx, machine, tip, &image.index, todo.first_body.as_ref())?;
+    let super::plan::Start::Ready(tree, pending) = start else {
         if todo.persist {
             todo.visit(machine, |_, _, _| Ok(()))?;
         }
@@ -187,7 +191,9 @@ impl<H: HashKind> Todo<H> {
         machine.objects.abbreviations(&ids, machine.minimum, &mut widths)?;
         let mut buf = Vec::new();
         for ((id, offset), width) in self.steps.iter_mut().zip(widths) {
-            if machine.objects.read(id, &mut buf)? != fori_core::ObjectKind::Commit {
+            if let Some((_, body)) = self.first_body.take().filter(|(cached, _)| cached == id) {
+                buf = body;
+            } else if machine.objects.read(id, &mut buf)? != fori_core::ObjectKind::Commit {
                 return Err(Error::invalid("expected commit"));
             }
             let commit = Commit::<H>::parse(&buf)?;
@@ -383,7 +389,7 @@ pub(super) fn remaining<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>,
     if !steps.is_empty() {
         steps.remove(0);
     }
-    Ok(Todo { steps, text, persist: true })
+    Ok(Todo { steps, first_body: None, text, persist: true })
 }
 
 pub(super) fn quit<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>) -> Result<ExitStatus> {

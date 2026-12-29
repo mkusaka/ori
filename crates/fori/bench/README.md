@@ -61,11 +61,20 @@ SSH daemon. Clone also runs on `--sizes go-200`: the latest 200 first-parent
 Go trees at the pinned revision, committed as a fresh linear history so the
 oldest snapshot is a real root. This is **not** a shallow clone or a history
 with the original commit IDs. The 128 synthetic changes are not added here.
-Both clone transports check the history length and absence of a shallow
+Both whole-clone transports check the history length and absence of a shallow
 boundary before timing. Tiny mode substitutes four synthetic snapshots.
-`status-20` launches all children before waiting; its timing
-panel uses small to limit disk space. For counters only, advance the 20
-linked indexes just like the primary index so that the fraction of entries
+`clone-ssh-depth` and `clone-ssh-filter` use small and Go-200, not the shallow
+Go source. Both require a clean checkout of the source tip. Depth one must
+stop at that tip. The blobless clone must fetch the checkout, retain the full
+history and still omit historical blobs. Verification disables lazy fetching.
+
+`status-20`, `add-20` and `commit-20` launch all children before waiting.
+The timing panel uses small to limit disk space. Each detached worktree gets
+a distinct edit for add or a staged edit for commit. Restoring the common
+repository resets all linked indexes, detached heads and new objects. The
+untimed checks compare every index tree or commit and check each edit.
+For counters only, advance the 20 linked indexes just like the primary
+index so that the fraction of entries
 requiring racy timestamp checks does not depend on checkout speed. This
 leaves tracked file timestamps and all timing runs unchanged.
 Network and linked checkout timing

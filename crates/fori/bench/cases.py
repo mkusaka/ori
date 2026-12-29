@@ -8,6 +8,9 @@ import subprocess as sp
 import tempfile
 
 
+PARALLEL = ("status-20", "add-20", "commit-20")
+LIMITED_CLONES = ("clone-ssh-depth", "clone-ssh-filter")
+
 EXTRA = [
     ("Looking", "diff", "diff", "hundred", 1),
     ("Looking", "diff-commits", "diff HEAD~24 HEAD", "history", 1),
@@ -42,6 +45,10 @@ EXTRA = [
     ("Worktrees", "worktree-list", "worktree list --porcelain -z", "linked", 5),
     ("Worktrees", "worktree-remove", "worktree remove", "linked", 1),
     ("Worktrees", "status-20", "status --porcelain=v2 -z", "linked", 1),
+    ("Worktrees", "add-20", "add -- bench-input", "linked", 1),
+    ("Worktrees", "commit-20", "commit -qm record", "linked", 1),
+    ("Network", "clone-ssh-depth", "clone -q --depth=1", "history", 1),
+    ("Network", "clone-ssh-filter", "clone -q --filter=blob:none", "history", 1),
     *[
         ("Network", f"fetch-{transport}-{volume}", "fetch origin", "history", 1)
         for transport in ("local", "ssh")
@@ -91,10 +98,15 @@ def transport(label, directory, source, service):
         url = "ssh://loopback" + url
         script = directory / "ssh"
         # Accept only the server and path of this private fixture.
+        config = ""
+        if label == "clone-ssh-filter":
+            # Checkout must fetch the tip blobs from this disposable server.
+            os.environ.pop("GIT_NO_LAZY_FETCH", None)
+            config = "-c uploadpack.allowFilter=true -c uploadpack.allowAnySHA1InWant=true "
         script.write_text(
             '#!/bin/sh\nwhile [ "$1" = -o ]; do shift 2; done\n'
             '[ "$1" = loopback ] || exit 2\n'
-            f'exec "$FORI_SERVER" {service} "$FORI_SOURCE"\n'
+            f'exec "$FORI_SERVER" {config}{service} "$FORI_SOURCE"\n'
         )
         script.chmod(0o700)
         os.environ.update(
@@ -244,7 +256,63 @@ def packed_replay(git, label, directory):
     git("switch", "-qf", "-c", "replay", start)
 
 
-def check_edit(git, label):
+def check_clone(git, label):
+    source = os.environ["FORI_SOURCE"]
+
+    def clone(*args):
+        return git("--no-lazy-fetch", "-C", "checkout", *args)
+
+    tip = git("-C", source, "rev-parse", "HEAD")
+    if (
+        clone("rev-parse", "HEAD") != tip
+        or clone("write-tree") != git("-C", source, "rev-parse", "HEAD:")
+        or clone("status", "--porcelain")
+    ):
+        raise ValueError("incorrect clone checkout")
+    if label == "clone-ssh-depth":
+        boundary = Path("checkout/.git/shallow").read_bytes()
+        if clone("rev-list", "HEAD") != tip or boundary != tip:
+            raise ValueError("wrong depth-one boundary")
+        return
+    objects = clone("rev-list", "--objects", "--missing=print", "HEAD")
+    missing = next((x[1:] for x in objects.splitlines() if x.startswith(b"?")), None)
+    if (
+        clone("rev-list", "--count", "HEAD")
+        != git("-C", source, "rev-list", "--count", "HEAD")
+        or clone("config", "--bool", "remote.origin.promisor").strip() != b"true"
+        or clone("config", "remote.origin.partialclonefilter").strip() != b"blob:none"
+        or not missing
+        or git("-C", source, "cat-file", "-t", missing) != b"blob\n"
+    ):
+        raise ValueError("expected complete history with omitted blobs")
+
+
+def check_parallel(git, label, directory):
+    base = git("rev-parse", "HEAD")
+    results = []
+    commit = label == "commit-20"
+    for i in range(20):
+        def linked(*args):
+            return git("-C", directory / str(i), *args)
+
+        if (
+            linked("rev-parse", "HEAD^" if commit else "HEAD") != base
+            or linked("diff", "--cached", "--name-only", base.strip()) != b"bench-input\n"
+            or linked("show", ":bench-input") != f"edit {i}\n".encode()
+            or linked("diff", "--name-only")
+        ):
+            raise ValueError(f"wrong {label} result in worktree {i}")
+        if commit:
+            linked("diff", "--cached", "--quiet")
+        results.append(linked("rev-parse", "HEAD") if commit else linked("write-tree"))
+    return results
+
+
+def check_edit(git, label, cmd):
+    if label in LIMITED_CLONES:
+        return check_clone(git, label)
+    if label in ("add-20", "commit-20"):
+        return check_parallel(git, label, cmd[1])
     if label == "reset":
         if (
             git("write-tree") != git("rev-parse", "HEAD:")
@@ -292,7 +360,7 @@ def setup(git, label, change, tracked, root, argv):
             if label.startswith(("fetch-", "clone-")):
                 network(git, label, directory, argv)
             if change == "linked":
-                if label == "status-20":
+                if label in PARALLEL:
                     sp.run(
                         [
                             "cc",
@@ -304,7 +372,12 @@ def setup(git, label, change, tracked, root, argv):
                         check=True,
                     )
                     for i in range(20):
-                        git("worktree", "add", "-q", "--detach", directory / str(i))
+                        tree = directory / str(i)
+                        git("worktree", "add", "-q", "--detach", tree)
+                        if label != "status-20":
+                            (tree / "bench-input").write_text(f"edit {i}\n")
+                            if label == "commit-20":
+                                git("-C", tree, "add", "--", "bench-input")
                 elif label == "worktree-list":
                     git("worktree", "add", "-q", "--detach", linked)
                 else:
@@ -349,6 +422,6 @@ def setup(git, label, change, tracked, root, argv):
 
 
 def command(binary, argv, label, directory):
-    if label == "status-20":
-        return [directory / "many", directory, binary]
+    if label in PARALLEL:
+        return [directory / "many", directory, binary, *argv]
     return [binary, *argv]

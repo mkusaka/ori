@@ -141,7 +141,39 @@ class Measurement(unittest.TestCase):
 
         for label in ("reset", "add-sparse", "cherry-pick-packed", "revert"):
             with self.subTest(label=label), self.assertRaises(ValueError):
-                bench.cases.check_edit(unchanged, label)
+                bench.cases.check_edit(unchanged, label, [])
+
+    def test_parallel_results(self):
+        def git(*args):
+            if args[0] != "-C":
+                return b"base\n"
+            i = int(args[1].name)
+            if args[2] == "show":
+                return f"edit {i if i != 19 else 0}\n".encode()
+            if args[2] == "diff":
+                return b"bench-input\n" if b"base" in args else b""
+            return b"base\n"
+
+        for label in ("add-20", "commit-20"):
+            self.assertEqual(shards.plan("bench", label)[0]["id"], "parallel-small")
+            with self.assertRaisesRegex(ValueError, "worktree 19"):
+                bench.cases.check_parallel(git, label, Path("linked"))
+
+    def test_limited_clones(self):
+        def full(*args):
+            if "status" in args:
+                return b""
+            if "config" in args:
+                return b"true" if "--bool" in args else b"blob:none"
+            return b"tip\n"
+
+        for label in ("clone-ssh-depth", "clone-ssh-filter"):
+            rows = shards.plan("bench", label)
+            self.assertEqual([r["size"] for r in rows], ["small", "go-200"])
+            with patch.dict(os.environ, FORI_SOURCE="source"), patch.object(
+                Path, "read_bytes", return_value=b"wrong boundary\n"
+            ), self.assertRaises(ValueError):
+                bench.cases.check_clone(full, label)
 
     def test_symbol_order(self):
         import symbol_order
@@ -212,7 +244,8 @@ class Measurement(unittest.TestCase):
             "for-each-ref ls-files merge-base commit-a restore reset stash "
             "switch-near switch-far merge rebase cherry-pick cherry-pick-packed revert add-sparse "
             "worktree-add worktree-list worktree-remove "
-            "status-20 fetch-local-none fetch-local-little fetch-local-much "
+            "status-20 add-20 commit-20 clone-ssh-depth clone-ssh-filter "
+            "fetch-local-none fetch-local-little fetch-local-much "
             "fetch-ssh-none fetch-ssh-little fetch-ssh-much clone-local clone-ssh "
             "pack-objects grep blame".split()
         )

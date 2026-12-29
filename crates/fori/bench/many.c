@@ -6,7 +6,7 @@
 #include <unistd.h>
 
 int main(int argc, char **argv) {
-    if (argc != 3 || chdir(argv[1])) return 2;
+    if (argc < 4 || chdir(argv[1])) return 2;
     int started = 0, failed = 0;
     for (; started < 20; ++started) {
         pid_t child = fork();
@@ -18,7 +18,7 @@ int main(int argc, char **argv) {
             char dir[8];
             snprintf(dir, sizeof dir, "%d", started);
             if (chdir(dir)) _exit(2);
-            execl(argv[2], argv[2], "status", "--porcelain=v2", "-z", (char *)NULL);
+            execv(argv[2], argv + 2);
             _exit(127);
         }
     }
