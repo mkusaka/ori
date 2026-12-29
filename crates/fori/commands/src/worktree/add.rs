@@ -309,6 +309,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         }
         orphan = true;
     }
+    let layout = &ctx.repo.layout;
+    if layout.ref_payload.is_some() {
+        if orphan || create.is_some() || force != 0 || relative.is_some() {
+            return Err(Error::unsupported("alternate worktree with branch creation, forced or relative registration"));
+        }
+        let destination = super::resolve_root(&path)?;
+        if destination.starts_with(layout.ref_dirs().1) || destination.starts_with(&layout.common_dir) {
+            return Err(Error::unsupported("worktree inside repository metadata"));
+        }
+    }
     let objects = ctx.objects::<H>()?;
     let id = if orphan {
         let label = create.take().unwrap_or(basename);
@@ -393,14 +403,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let (backlink, target) = links(ctx, relative, &root, pending.dir())?;
     pending.connect(link, &backlink, &target)?;
     let dir = pending.dir();
+    let (_, shared) = ctx.repo.layout.ref_dirs();
+    let private = ctx.repo.layout.ref_payload.as_deref().map(|path| pending.alternate(shared, path)).transpose()?;
+    let refs_dir = private.as_deref().unwrap_or(dir);
     let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
         RefStorage::Files => {
-            Box::new(fori_refs::Files::new(dir, common).with_lock_timeouts(loose, packed).with_fsync_method(sync))
+            Box::new(fori_refs::Files::new(refs_dir, shared).with_lock_timeouts(loose, packed).with_fsync_method(sync))
         }
         RefStorage::Reftable => {
-            pending.reftable()?;
+            Pending::reftable(refs_dir)?;
             Box::new(
-                fori_refs::Reftable::with_common_dir(dir, common)
+                fori_refs::Reftable::with_common_dir(refs_dir, shared)
                     .with_lock_timeout(table)
                     .with_geometric_factor(factor)
                     .with_fsync_method(sync),
@@ -442,7 +455,18 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         pending.config(&bytes)?;
     }
     if checkout {
-        let repo = Repository::discover(&root, &ctx.overrides)?;
+        let repo = if private.is_some() {
+            let repo = Repository::discover_with_ref_dirs(
+                &root,
+                &fori_repo::DiscoverOptions { overrides: &ctx.overrides, ..Default::default() },
+            )?;
+            if repo.layout.ref_dirs() != (refs_dir, shared) || repo.layout.ref_storage != ctx.repo.layout.ref_storage {
+                return Err(Error::invalid("new worktree reference store changed"));
+            }
+            repo
+        } else {
+            Repository::discover(&root, &ctx.overrides)?
+        };
         if repo.layout.git_dir != dir || repo.layout.worktree.as_ref() != Some(&root) {
             return Err(Error::invalid("new worktree registration changed"));
         }

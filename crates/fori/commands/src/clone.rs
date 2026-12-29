@@ -212,7 +212,7 @@ fn prepare<'a>(
             b"--server-option" => opts.server.push(required()?.to_vec()),
             b"--ref-storage-format" | b"--ref-format" => {
                 let value = required()?;
-                opts.init.refs = Some(init::storage(value).map_err(|e| storage_error("ref", value, e))?);
+                opts.init.set_storage(value).map_err(|e| storage_error("ref", value, e))?;
             }
             b"--object-storage-format" => {
                 let value = required()?;
@@ -270,8 +270,24 @@ fn prepare<'a>(
     opts.reject_shallow = reject_shallow.unwrap_or(config.boolean("clone.rejectshallow", false)?);
     let mut args = operands.into_iter().chain(args);
     let Some(raw) = args.next() else { return Ok(None) };
-    // Refuse unsupported storage URIs before even launching a service.
-    opts.init.refs = Some(init::clone_storage(config, opts.init.refs)?);
+    opts.init.storage_env()?;
+    if opts.init.refs.is_none() {
+        let (refs, uri) = init::default_storage(config)?;
+        opts.init.refs = Some(refs);
+        opts.init.ref_uri = uri;
+    }
+    if opts.init.ref_uri.is_some()
+        && (opts.recursive
+            || opts.sparse
+            || !opts.settings.is_empty()
+            || opts.bundle_uri.is_some()
+            || opts.init.separate.is_some()
+            || std::env::var_os("GIT_REF_STORAGE_FORMAT")
+                .or_else(|| std::env::var_os("GIT_REFERENCE_BACKEND"))
+                .is_some_and(|v| Some(v.as_bytes()) != opts.init.ref_uri.as_deref()))
+    {
+        return Err(Error::unsupported("combined alternate reference clone"));
+    }
     let bundle = transfer::source::is_bundle(&cwd.join(path(raw)));
     let display = match args.next() {
         Some(value) => path(value).to_owned(),
@@ -410,7 +426,18 @@ fn prepare<'a>(
                 }
             };
             let source_args = reference::protected(cwd, config, overrides);
-            let repo = Repository::discover(&source, &source_args)?;
+            let repo = if opts.init.ref_uri.is_some() {
+                let repo = Repository::discover_before_init(
+                    &source,
+                    &fori_repo::DiscoverOptions { overrides: &source_args, ..Default::default() },
+                )?;
+                if repo.layout.ref_payload.is_some() {
+                    return Err(Error::unsupported("alternate reference clone source"));
+                }
+                repo
+            } else {
+                Repository::discover(&source, &source_args)?
+            };
             let layout = &repo.layout;
             let root = source.canonicalize().map_err(|e| Error::io("resolve", &source, e))?;
             if layout.git_dir != root {
@@ -473,6 +500,9 @@ fn prepare<'a>(
                 }
             }
         }
+    }
+    if opts.init.ref_uri.is_some() && direct.is_none() {
+        return Err(Error::unsupported("alternate reference clone through a service"));
     }
     // Local object copying reports the same start/done messages at normal
     // and verbose levels. Wire verbosity also changes transport progress.
@@ -784,11 +814,21 @@ fn download<'a, H: HashKind>(
     // This is the private repository just initialized by this operation,
     // not a second discovery of an untrusted source directory.
     let worktree = (!bare).then(|| init.worktree.as_deref().unwrap_or(&dest));
+    let options = fori_repo::DiscoverOptions { git_dir: Some(&git), worktree, overrides };
+    let repo = if let Some(uri) = &init.ref_uri {
+        let repo = Repository::discover_with_ref_dirs(worktree.unwrap_or(&dest), &options)?;
+        if repo.config.get("extensions.refstorage") != Some(uri.as_slice())
+            || Some(repo.layout.ref_storage) != init.refs
+            || repo.layout.ref_payload.as_deref().is_none_or(|dir| git.join(dir) != repo.layout.ref_dirs().1)
+        {
+            return Err(Error::invalid("clone reference storage changed"));
+        }
+        repo
+    } else {
+        Repository::discover_with(worktree.unwrap_or(&dest), &options)?
+    };
     let mut ctx = Context {
-        repo: Repository::discover_with(
-            worktree.unwrap_or(&dest),
-            &fori_repo::DiscoverOptions { git_dir: Some(&git), worktree, overrides },
-        )?,
+        repo,
         cwd: init.worktree.clone().unwrap_or(dest),
         out,
         optional_locks: true,

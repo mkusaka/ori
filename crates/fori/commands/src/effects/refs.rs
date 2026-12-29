@@ -36,13 +36,12 @@ impl<'a, H: HashKind> Update<'a, H> {
 }
 
 pub(crate) fn files<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Files<H>> {
-    files_at(ctx, &ctx.repo.layout.git_dir)
+    files_at(ctx, ctx.repo.layout.ref_dirs().0)
 }
 
 fn files_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fori_refs::Files<H>> {
     let policy = ctx.repo.policies()?;
-    let (git, common) = ctx.repo.layout.ref_dirs();
-    let dir = if dir == ctx.repo.layout.git_dir { git } else { dir };
+    let (_, common) = ctx.repo.layout.ref_dirs();
     let files = fori_refs::Files::new(dir, common)
         .with_lock_timeouts(policy.loose_timeout, policy.packed_timeout)
         .with_shared_repository(policy.storage.shared_repository)
@@ -75,7 +74,7 @@ hint: Git will then use the textual symref format instead."
 }
 
 pub(crate) fn tables<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Reftable<H>> {
-    tables_at(ctx, &ctx.repo.layout.git_dir)
+    tables_at(ctx, ctx.repo.layout.ref_dirs().0)
 }
 
 fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fori_refs::Reftable<H>> {
@@ -87,8 +86,7 @@ fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fo
         return Err(Error::invalid("reftable lock timeout does not support negative values other than -1"));
     }
     let policy = ctx.repo.policies()?;
-    let (git, common) = ctx.repo.layout.ref_dirs();
-    let dir = if dir == ctx.repo.layout.git_dir { git } else { dir };
+    let (_, common) = ctx.repo.layout.ref_dirs();
     fori_refs::Reftable::with_common_dir(dir, common)
         .with_lock_timeout(policy.table_timeout)
         .with_geometric_factor(policy.geometric_factor)
@@ -112,6 +110,16 @@ pub(crate) fn store<H: HashKind>(ctx: &Context<'_>) -> Result<Box<dyn RefStore<H
 }
 
 pub(crate) fn worktree_store<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<Box<dyn RefStore<H>>> {
+    let layout = &ctx.repo.layout;
+    let alternate;
+    let dir = if layout.ref_payload.is_some() {
+        let relative =
+            dir.strip_prefix(&layout.common_dir).map_err(|_| Error::invalid("invalid worktree registration"))?;
+        alternate = layout.ref_dirs().1.join(relative);
+        alternate.as_path()
+    } else {
+        dir
+    };
     Ok(match ctx.repo.layout.ref_storage {
         fori_repo::RefStorage::Files => Box::new(files_at::<H>(ctx, dir)?),
         fori_repo::RefStorage::Reftable => Box::new(tables_at::<H>(ctx, dir)?),

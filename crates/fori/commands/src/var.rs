@@ -88,7 +88,10 @@ fn execute(config: &Config, out: &mut dyn Write, mut args: &[OsString]) -> Resul
     }
     out.write_all(&bytes).map_err(output_error)?;
     if status == ExitStatus::Usage {
-        let _ = writeln!(std::io::stderr(), "usage: git var [-z] (-l | <variable>...)");
+        crate::help::usage(&mut std::io::stderr(), b"var")?;
+        eprintln!(
+            "\n    -l                    list all variables\n    -z                    terminate entries with NUL\n"
+        );
     }
     Ok(status)
 }

@@ -425,7 +425,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
-    let ref_writer = matches!(name, b"update-ref" | b"branch" | b"tag" | b"symbolic-ref" | b"reflog");
+    let ref_writer = matches!(name, b"update-ref" | b"branch" | b"tag" | b"symbolic-ref" | b"reflog")
+        || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
     let reads_refs = || match (name, args.as_slice()) {
         (b"for-each-ref" | b"show-ref" | b"rev-parse", _) => true,
         (b"refs", [op, ..]) => op == "list" || op == "exists",

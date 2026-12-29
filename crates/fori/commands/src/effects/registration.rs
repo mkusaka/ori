@@ -74,7 +74,7 @@ fn mkdir(dir: &Path) -> Result<()> {
     fs::create_dir(dir).map_err(|e| Error::io("create worktree directory", dir, e))
 }
 
-fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
+fn registrations(common: &Path) -> Result<PathBuf> {
     let parent = common.join("worktrees");
     match fs::create_dir(&parent) {
         Ok(()) => (),
@@ -83,6 +83,11 @@ fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
         }
         Err(e) => return Err(Error::io("create worktrees", parent, e)),
     }
+    Ok(parent)
+}
+
+fn allocate(common: &Path, basename: &OsStr) -> Result<PathBuf> {
+    let parent = registrations(common)?;
     for serial in 0..10000 {
         let mut name = basename.to_owned();
         if serial != 0 {
@@ -136,8 +141,21 @@ impl Pending {
         self.link = Some((link, handle));
         Ok(())
     }
-    pub(crate) fn reftable(&self) -> Result<()> {
-        let dir = &self.dir;
+    pub(crate) fn alternate(&self, common: &Path, payload: &Path) -> Result<PathBuf> {
+        let id = self.dir.file_name().ok_or_else(|| Error::invalid("missing worktree id"))?;
+        let dir = registrations(common)?.join(id);
+        // Never adopt or remove an existing private stack, even after a failed checkout.
+        mkdir(&dir)?;
+        mkdir(&dir.join("refs"))?;
+        let location = payload.join("worktrees").join(id);
+        put(
+            &self.dir.join("refs/heads"),
+            &[b"this worktree stores references in ", location.as_os_str().as_bytes(), b"\n"].concat(),
+        )?;
+        put(&self.dir.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
+        Ok(dir)
+    }
+    pub(crate) fn reftable(dir: &Path) -> Result<()> {
         mkdir(&dir.join("reftable"))?;
         put(&dir.join("reftable/tables.list"), b"")?;
         put(&dir.join("refs/heads"), b"this repository uses the reftable format\n")?;

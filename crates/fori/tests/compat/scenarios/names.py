@@ -969,6 +969,51 @@ def alternate_store(r, alternate):
     return target
 
 
+def config_diagnostics(r):
+    for prefix in ('', '\n'):
+        yield step('-c', 'core.commentChar=' + prefix, 'stripspace', '-s', data=b'one\n')
+    yield step('var', '-z', 'GIT_AUTHOR_IDENT', 'GIT_EDITOR')
+    yield step('var', 'UNKNOWN')
+
+
+def ref_uri_init(r):
+    target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
+    r.env['GIT_REF_STORAGE_FORMAT'] = 'files' if target == 'reftable' else 'reftable'
+    yield step('init', '-q', '--template=')
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    option = '--ref-storage-format=' + target + '://alternate'
+    yield step('init', '-q', '--template=', '-b', 'main', '--object-format=' + r.algo, option, '../new')
+    yield step('-C', '../new', 'init', '-q', '--template=', option)
+    yield step('-C', '../new', 'symbolic-ref', 'HEAD')
+    yield step('-C', '../new', 'config', 'get', 'extensions.refstorage')
+    yield step('-C', '../new', 'init', '-q', '--template=', '--ref-storage-format=' + target)
+    r.env['GIT_DEFAULT_REF_STORAGE_FORMAT'] = target + '://other'
+    yield step('init', '-q', '--template=', '-b', 'main', '--object-format=' + r.algo, '../default')
+    yield step('-C', '../default', 'config', 'get', 'extensions.refstorage')
+
+
+def ref_uri_clone(r):
+    seed(r)
+    target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
+    r.env['GIT_REF_STORAGE_FORMAT'] = target + '://alternate'
+    yield step('clone', '-q', '--template=', '.', '../copy')
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    yield step('-C', '../copy', 'rev-parse', 'HEAD')
+    yield step('-C', '../copy', 'refs', 'list')
+
+
+def ref_uri_linked(r):
+    target = alternate_store(r, r.root / '.git/alternate')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://alternate')
+    r.setup('tag', 'tip')
+    yield step('worktree', 'add', '-q', '../linked', 'tip')
+    yield step('-C', '../linked', 'update-ref', 'refs/worktree/private', 'HEAD')
+    yield step('-C', '../linked', 'branch', 'shared', 'HEAD')
+    yield step('refs', 'list', '--include-root-refs')
+    yield step('-C', '../linked', 'refs', 'list', '--include-root-refs')
+
+
 def ref_uri_writers(r):
     alternate = r.root / '.git/alternate'
     target = alternate_store(r, alternate)
@@ -1200,6 +1245,10 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.head-target': head_target,
          'names.ref-uri': ref_uri,
          'names.ref-uri-writers': ref_uri_writers,
+         'names.config-diagnostics': config_diagnostics,
+         'names.ref-uri-init': ref_uri_init,
+         'names.ref-uri-clone': ref_uri_clone,
+         'names.ref-uri-linked': ref_uri_linked,
          'names.broken-tag-links': broken_tag_links,
          'names.symref-conflicts': symref_conflicts,
          'names.ref-fields': ref_fields,

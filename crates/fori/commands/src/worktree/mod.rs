@@ -45,7 +45,7 @@ pub(crate) fn read(path: &Path) -> Result<Option<Vec<u8>>> {
 
 // A registration outlives a missing worktree. Resolve the existing
 // prefix, including any .. components in a relative backlink.
-fn resolve_root(path: &Path) -> Result<PathBuf> {
+pub(crate) fn resolve_root(path: &Path) -> Result<PathBuf> {
     for ancestor in path.ancestors() {
         match ancestor.canonicalize() {
             Ok(base) => {

@@ -29,6 +29,7 @@ pub(crate) struct Options<'a> {
     pub branch: Option<&'a [u8]>,
     pub hash: Option<Format>,
     pub refs: Option<RefStorage>,
+    pub ref_uri: Option<Vec<u8>>,
     pub object_storage: Option<&'a [u8]>,
     pub template: Option<&'a Path>,
     pub separate: Option<&'a Path>,
@@ -67,23 +68,35 @@ pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
     }
 }
 
-fn required_storage(refs: Option<RefStorage>) -> Result<Option<RefStorage>> {
-    if refs.is_some() {
-        return Ok(refs);
-    }
-    env::var_os("GIT_REF_STORAGE_FORMAT")
-        .or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
-        .as_deref()
-        .map(|v| storage(v.as_bytes()))
-        .transpose()
+fn storage_spec(value: &[u8]) -> Result<(RefStorage, Option<Vec<u8>>)> {
+    let scheme = value.windows(3).position(|p| p == b"://");
+    Ok((storage(&value[..scheme.unwrap_or(value.len())])?, scheme.map(|_| value.to_vec())))
 }
 
-fn default_storage(config: &Config) -> Result<RefStorage> {
+impl Options<'_> {
+    pub(crate) fn set_storage(&mut self, value: &[u8]) -> Result<()> {
+        let (refs, uri) = storage_spec(value)?;
+        self.refs = Some(refs);
+        self.ref_uri = uri;
+        Ok(())
+    }
+
+    pub(crate) fn storage_env(&mut self) -> Result<()> {
+        if self.refs.is_none()
+            && let Some(value) = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
+        {
+            self.set_storage(value.as_bytes())?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn default_storage(config: &Config) -> Result<(RefStorage, Option<Vec<u8>>)> {
     let configured = config.get("init.defaultrefstorageformat").or_else(|| config.get("init.defaultrefformat"));
-    let configured = configured.filter(|v| valid_default(v, "ref storage format", storage));
+    let configured = configured.filter(|v| valid_default(v, "ref storage format", storage_spec));
     for key in ["GIT_DEFAULT_REF_STORAGE_FORMAT", "GIT_DEFAULT_REF_FORMAT"] {
         if let Some(value) = env::var_os(key) {
-            return storage(value.as_bytes()).map_err(|e| match e.reason() {
+            return storage_spec(value.as_bytes()).map_err(|e| match e.reason() {
                 fori_core::Reason::Invalid(_) => Error::invalid(format!(
                     "unknown ref storage format specified via {key}: '{}'",
                     value.to_string_lossy()
@@ -92,7 +105,11 @@ fn default_storage(config: &Config) -> Result<RefStorage> {
             });
         }
     }
-    storage(configured.unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }))
+    storage_spec(configured.unwrap_or(if config.boolean("feature.experimental", false)? {
+        b"reftable"
+    } else {
+        b"files"
+    }))
 }
 
 fn valid_default<'a, T>(value: &'a [u8], kind: &str, parse: impl FnOnce(&'a [u8]) -> Result<T>) -> bool {
@@ -103,10 +120,6 @@ fn valid_default<'a, T>(value: &'a [u8], kind: &str, parse: impl FnOnce(&'a [u8]
         return false;
     }
     true
-}
-
-pub(crate) fn clone_storage(config: &Config, refs: Option<RefStorage>) -> Result<RefStorage> {
-    required_storage(refs)?.map_or_else(|| default_storage(config), Ok)
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -170,7 +183,7 @@ pub(super) fn explicit(
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
             b"--initial-branch" => options.branch = Some(required()?),
             b"--object-format" => options.hash = Some(hash(required()?)?),
-            b"--ref-storage-format" | b"--ref-format" => options.refs = Some(storage(required()?)?),
+            b"--ref-storage-format" | b"--ref-format" => options.set_storage(required()?)?,
             b"--object-storage-format" => options.object_storage = Some(object_storage(required()?)?),
             b"--template" => options.template = Some(path(required()?)),
             b"--separate-git-dir" => options.separate = Some(path(required()?)),
@@ -203,6 +216,7 @@ pub(super) fn explicit(
             }
         }
     }
+    options.storage_env()?;
     let (git, existing, _) = options.create(cwd, &root, config)?;
     if !options.quiet {
         let description = if existing { "Reinitialized existing" } else { "Initialized empty" };
@@ -378,7 +392,7 @@ impl Options<'_> {
             existing_config(&git)?;
         }
         if self.origin.is_none() && !self.bare && (dot.is_file() || dot.join("HEAD").is_file()) {
-            let repo = fori_repo::Repository::discover_with(
+            let repo = fori_repo::Repository::discover_before_init(
                 root,
                 // Command-line includeIf.onbranch cannot be evaluated by
                 // standalone discovery until the destination HEAD is known.
@@ -436,7 +450,7 @@ impl Options<'_> {
         let hash_env = env::var_os("GIT_DEFAULT_HASH");
         // Git setup.c: explicit storage overrides apply even on reinit;
         // environment defaults only apply to newly created repositories.
-        let requested = required_storage(self.refs)?;
+        let requested = self.refs;
         let object_env = env::var_os("GIT_OBJECT_STORAGE_FORMAT");
         let object_default = env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT");
         let object_config = config
@@ -465,13 +479,17 @@ impl Options<'_> {
                 config.get("init.defaultobjectformat").filter(|v| valid_default(v, "hash algorithm", hash));
             hash(hash_env.as_deref().map(OsStrExt::as_bytes).or(configured).unwrap_or(b"sha1"))?
         };
-        let refs = if existing {
-            storage(old.get("extensions.refstorage").unwrap_or(b"files"))?
+        let (refs, uri) = if existing {
+            storage_spec(old.get("extensions.refstorage").unwrap_or(b"files"))?
         } else if let Some(refs) = requested {
-            refs
+            (refs, self.ref_uri.clone())
         } else {
             default_storage(config)?
         };
+        if existing && requested.is_some() && self.ref_uri != uri {
+            return Err(Error::invalid("attempt to reinitialize repository with different reference storage payload"));
+        }
+        let uri = uri.as_deref();
         if self.hash.is_some_and(|h| h != format) {
             return Err(Error::invalid("attempt to reinitialize repository with different hash"));
         }
@@ -524,6 +542,79 @@ impl Options<'_> {
             return Err(Error::unsupported("external object directory with empty path, sharing or storage payload"));
         }
         let mut pending = Vec::new();
+        let alternate = if let Some(value) = uri {
+            if shared != 0
+                || self.separate.is_some()
+                || payload.is_some()
+                || external.is_some()
+                || self.git_dir.is_some()
+            {
+                return Err(Error::unsupported("combined alternate reference initialization"));
+            }
+            let raw = value
+                .strip_prefix(b"files://")
+                .or_else(|| value.strip_prefix(b"reftable://"))
+                .ok_or_else(|| Error::invalid("invalid reference URI"))?;
+            let dir = path(raw);
+            if raw.is_empty()
+                || raw.iter().any(u8::is_ascii_control)
+                || dir.components().any(|p| matches!(p, std::path::Component::ParentDir))
+            {
+                return Err(Error::unsupported("unsafe reference storage payload"));
+            }
+            if !dir.is_absolute()
+                && (!raw.iter().all(|c| c.is_ascii_alphanumeric() || b"-_".contains(c))
+                    || matches!(
+                        raw.to_ascii_lowercase().as_slice(),
+                        b"objects"
+                            | b"refs"
+                            | b"logs"
+                            | b"hooks"
+                            | b"info"
+                            | b"worktrees"
+                            | b"modules"
+                            | b"reftable"
+                            | b"packed-refs"
+                            | b"shallow"
+                            | b"commondir"
+                            | b"gitdir"
+                            | b"config"
+                            | b"head"
+                            | b"index"
+                    ))
+            {
+                return Err(Error::unsupported("reserved reference storage path"));
+            }
+            let location = git.join(dir);
+            if !existing {
+                let root = crate::worktree::resolve_root(root)?;
+                if git.try_exists().map_err(|e| Error::io("inspect", &git, e))?
+                    || location.is_symlink()
+                    || (dir.is_absolute()
+                        && (crate::worktree::resolve_root(dir)? != dir
+                            || location.starts_with(&root)
+                            || root.starts_with(&location)))
+                {
+                    return Err(Error::unsupported("overlapping reference storage initialization"));
+                }
+                if location.try_exists().map_err(|e| Error::io("stat", &location, e))?
+                    && (self.origin.is_some()
+                        || fs::read_dir(&location).map_err(|e| Error::io("inspect", &location, e))?.next().is_some())
+                {
+                    return Err(Error::invalid("reference storage directory already exists or is not empty"));
+                }
+                if planned.as_ref().is_some_and(|(entries, _)| {
+                    entries.iter().any(|(name, _)| {
+                        name.starts_with(dir) || name == Path::new("HEAD") || name.starts_with("refs/heads")
+                    })
+                }) {
+                    return Err(Error::unsupported("template with reference storage"));
+                }
+            }
+            Some(location)
+        } else {
+            None
+        };
         if self.origin.is_some() {
             let fresh = !root.try_exists().map_err(|e| Error::io("stat", root, e))?;
             if fresh {
@@ -575,18 +666,30 @@ impl Options<'_> {
             directory(&name)?;
             adjust(&name, shared)?;
         }
+        let ref_dir = alternate.as_deref().unwrap_or(&git);
+        if alternate.is_some() && !existing {
+            if self.origin.is_some() {
+                pending.push(PendingClone::create(ref_dir)?);
+            } else {
+                directory(ref_dir)?;
+            }
+            write_new(&git.join("refs/heads"), b"repository uses alternate refs storage\n")?;
+        }
         match refs {
+            _ if alternate.is_some() && existing => (),
             RefStorage::Files => {
                 for dir in ["refs/heads", "refs/tags"] {
-                    let name = git.join(dir);
+                    let name = ref_dir.join(dir);
                     directory(&name)?;
                     adjust(&name, shared)?;
                 }
             }
             RefStorage::Reftable if !existing => {
-                directory(&git.join("reftable"))?;
-                write_new(&git.join("reftable/tables.list"), b"")?;
-                write_new(&git.join("refs/heads"), b"this repository uses the reftable format\n")?;
+                directory(&ref_dir.join("reftable"))?;
+                write_new(&ref_dir.join("reftable/tables.list"), b"")?;
+                if alternate.is_none() {
+                    write_new(&git.join("refs/heads"), b"this repository uses the reftable format\n")?;
+                }
             }
             RefStorage::Reftable => (),
         }
@@ -607,7 +710,7 @@ impl Options<'_> {
             let mut removed = false;
             for (key, default) in [
                 ("extensions.objectstorage", payload.is_none()),
-                ("extensions.refstorage", refs == RefStorage::Files),
+                ("extensions.refstorage", refs == RefStorage::Files && uri.is_none()),
                 ("extensions.objectformat", format == Format::Sha1),
             ] {
                 if default && old.raw(key).is_some() {
@@ -618,6 +721,7 @@ impl Options<'_> {
             if removed
                 && format == Format::Sha1
                 && refs == RefStorage::Files
+                && uri.is_none()
                 && payload.is_none()
                 && !existing_config(&git)?.entries().any(|(_, key, _)| {
                     key.strip_prefix(b"extensions.").is_some_and(|ext| {
@@ -631,7 +735,9 @@ impl Options<'_> {
             if format == Format::Sha256 && self.origin.is_none() {
                 set(b"extensions.objectformat", b"sha256")?;
             }
-            if refs == RefStorage::Reftable {
+            if let Some(uri) = uri {
+                set(b"extensions.refstorage", uri)?;
+            } else if refs == RefStorage::Reftable {
                 set(b"extensions.refstorage", b"reftable")?;
             }
             if let Some(format) = objects.filter(|_| payload.is_some()) {
@@ -639,7 +745,11 @@ impl Options<'_> {
             }
             set(
                 b"core.repositoryformatversion",
-                if format == Format::Sha1 && refs == RefStorage::Files && payload.is_none() { b"0" } else { b"1" },
+                if format == Format::Sha1 && refs == RefStorage::Files && payload.is_none() && uri.is_none() {
+                    b"0"
+                } else {
+                    b"1"
+                },
             )?;
             set(b"core.filemode", b"true")?;
             set(b"core.bare", if self.bare { b"true" } else { b"false" })?;
@@ -702,11 +812,11 @@ impl Options<'_> {
             // record until after the advertised refs and remote symref.
             if self.origin.is_none() || refs == RefStorage::Files {
                 match format {
-                    Format::Sha1 => effects::refs::initialize::<Sha1>(&git, refs, head)?,
-                    Format::Sha256 => effects::refs::initialize::<Sha256>(&git, refs, head)?,
+                    Format::Sha1 => effects::refs::initialize::<Sha1>(ref_dir, refs, head)?,
+                    Format::Sha256 => effects::refs::initialize::<Sha256>(ref_dir, refs, head)?,
                 }
             }
-            if refs == RefStorage::Reftable {
+            if refs == RefStorage::Reftable || alternate.is_some() {
                 // HEAD makes the repository discoverable. Publish it only once
                 // config selects the right backend and its initial transaction finished.
                 write_new(&git.join("HEAD"), b"ref: refs/heads/.invalid\n")?;

@@ -438,20 +438,48 @@ impl Layout {
         let (_, root) = self.ref_dirs();
         let common = real(&self.common_dir)?;
         let explicit = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND")).is_some();
-        if self.git_dir != self.common_dir
-            || root == common
+        if root == common
             || common.join(payload) != root
             || (!explicit && root.parent() != Some(common.as_path()))
-            || common.join("worktrees").try_exists().map_err(|e| Error::io("inspect", &common, e))?
-            || root.join("worktrees").try_exists().map_err(|e| Error::io("inspect", root, e))?
+            || root.join("worktrees").is_symlink()
+            || common.join("worktrees").is_symlink()
         {
             return Err(Error::unsupported("alternate reference writer location"));
         }
+        self.check_store(root)?;
+        let registrations = common.join("worktrees");
+        if registrations.try_exists().map_err(|e| Error::io("inspect", &registrations, e))? {
+            let list = |e| Error::io("list worktrees", &registrations, e);
+            for entry in fs::read_dir(&registrations).map_err(list)? {
+                let entry = entry.map_err(list)?;
+                if !entry.file_type().map_err(list)?.is_dir() {
+                    return Err(Error::unsupported("unexpected worktree registration"));
+                }
+                self.check_store(&root.join("worktrees").join(entry.file_name()))?;
+            }
+        }
+        let private = root.join("worktrees");
+        if private.try_exists().map_err(|e| Error::io("inspect", &private, e))? {
+            let list = |e| Error::io("list alternate worktrees", &private, e);
+            for entry in fs::read_dir(&private).map_err(list)? {
+                if !registrations.join(entry.map_err(list)?.file_name()).is_dir() {
+                    return Err(Error::unsupported("unregistered alternate worktree store"));
+                }
+            }
+        }
+        if self.git_dir != self.common_dir && self.git_dir.parent() != Some(&registrations) {
+            return Err(Error::unsupported("nonstandard alternate worktree registration"));
+        }
+        Ok(())
+    }
+
+    fn check_store(&self, root: &Path) -> Result<()> {
         let marker = match self.ref_storage {
             RefStorage::Files => "HEAD",
             RefStorage::Reftable => "reftable/tables.list",
         };
-        if !root.join(marker).is_file()
+        if root.is_symlink()
+            || !root.join(marker).is_file()
             || root.join("objects").try_exists().map_err(|e| Error::io("inspect", root, e))?
             || (self.ref_storage == RefStorage::Files
                 && (!root.join("refs").is_dir() || root.join("reftable").exists()))
@@ -535,6 +563,7 @@ fn files_payload_is_relative_to_common_directory() {
 enum Extensions {
     Standard,
     RefDirs,
+    Bootstrap,
     CompatReader,
 }
 
@@ -595,6 +624,10 @@ impl Repository {
     }
     pub fn discover(cwd: &Path, args: &[OsString]) -> Result<Self> {
         Self::discover_with(cwd, &DiscoverOptions { overrides: args, ..Default::default() })
+    }
+    /// Read the existing store before applying a requested init or clone destination format.
+    pub fn discover_before_init(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        Self::open(cwd, options, false, Selection::default(), Extensions::Bootstrap)
     }
     /// A submodule has its own .git or gitfile. Never search its parents or
     /// borrow the superproject's paths, even when supplied via environment.
@@ -779,6 +812,7 @@ impl Repository {
         }
         // Never publish to the default stack when an alternate backend was requested.
         if !nested
+            && extensions != Extensions::Bootstrap
             && let Some(value) = env::var_os("GIT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_REFERENCE_BACKEND"))
         {
             let (storage, dir) = reference_backend(value.as_bytes())?;
@@ -789,7 +823,9 @@ impl Repository {
             ref_payload = dir.map(Path::to_owned);
         }
         let ref_dirs = match ref_payload.as_deref() {
-            Some(dir) if extensions == Extensions::RefDirs => Some(alternate_dirs(&f.git, &f.common, dir)?),
+            Some(dir) if matches!(extensions, Extensions::RefDirs | Extensions::Bootstrap) => {
+                Some(alternate_dirs(&f.git, &f.common, dir)?)
+            }
             Some(_) => return Err(Error::unsupported("reference storage URI or backend")),
             None => None,
         };

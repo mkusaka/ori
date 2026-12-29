@@ -31,15 +31,18 @@ fn execute(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<Ex
     }
     let mut prefix: &[u8] = b"#";
     if mode != Mode::Strip {
-        for (_, key, value) in config.entries() {
+        for (source, key, value) in config.entries() {
             if matches!(key, b"core.commentchar" | b"core.commentstring") {
                 let key = String::from_utf8_lossy(key);
                 let value = value.ok_or_else(|| Error::invalid(format!("missing value for '{key}'")))?;
-                if value.is_empty() {
-                    return Err(Error::invalid(format!("{key} must have at least one character")));
-                }
-                if value.contains(&b'\n') {
-                    return Err(Error::invalid(format!("{key} cannot contain newline")));
+                if value.is_empty() || value.contains(&b'\n') {
+                    let reason =
+                        if value.is_empty() { "must have at least one character" } else { "cannot contain newline" };
+                    if source.scope == fori_repo::Scope::Command {
+                        eprintln!("error: {key} {reason}");
+                        return Err(Error::invalid(format!("unable to parse '{key}' from command-line config")));
+                    }
+                    return Err(Error::invalid(format!("{key} {reason}")));
                 }
                 if !value.eq_ignore_ascii_case(b"auto") {
                     prefix = value;
