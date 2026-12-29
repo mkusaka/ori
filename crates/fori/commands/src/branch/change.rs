@@ -335,6 +335,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
     let head = store.resolve(RefName::new(b"HEAD")?)?;
     let mut result = ExitStatus::Success;
     let mut names = Vec::new();
+    let mut observed = Vec::new();
     let mut messages = Vec::new();
     let mut sections = Vec::new();
     let prefix = if opts.remote { b"refs/remotes/".as_slice() } else { b"refs/heads/" };
@@ -438,8 +439,18 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             sections.push(section);
         }
         names.push(refs::UnconditionalDelete(full));
+        observed.push(target);
     }
-    refs::delete_names(ctx, store, &names)?;
+    // Keep the hook's null old ID, but recheck the tips and checkouts under the branch locks.
+    refs::delete_names(ctx, store, &names, || {
+        for (refs::UnconditionalDelete(name), target) in names.iter().zip(&observed) {
+            if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || in_use(ctx, store, name)?.is_some()
+            {
+                return Err(Error::invalid("branch changed or checked out during deletion"));
+            }
+        }
+        Ok(())
+    })?;
     for section in sections {
         config::remove_local(ctx, &section)?;
     }

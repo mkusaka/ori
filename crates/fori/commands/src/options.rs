@@ -440,7 +440,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         name == b"update-ref" || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
     let supports_ref_dirs = || match (name, args.as_slice()) {
         (b"for-each-ref" | b"show-ref" | b"rev-parse" | b"check-ref-format", _) => true,
-        (b"refs", [op, ..]) => op == "list" || op == "exists",
+        (b"refs", [op, ..]) => op == "list" || op == "exists" || op == "verify",
         (b"worktree", [op, ..]) => op == "list",
         (b"symbolic-ref" | b"branch" | b"tag" | b"reflog" | b"config", _) => true,
         _ => false,

@@ -194,11 +194,7 @@ impl<'a> Args<'a> {
                 b"--fixed-value" | b"--no-fixed-value" => opts.fixed = key == b"--fixed-value",
                 b"--all" if modern => opts.all = true,
                 b"--append" if modern => opts.append = true,
-                b"--regexp" if modern => {
-                    opts.regexp = true;
-                    opts.all = true;
-                    opts.names = true;
-                }
+                b"--regexp" if modern => opts.regexp = true,
                 _ if action.is_some() => return Err(Error::unsupported("config option")),
                 _ => {
                     action = Some(match key {

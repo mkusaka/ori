@@ -105,7 +105,19 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             message: &message,
         };
         let target = Edit { name: dest, expected, change: Change::Set(id), follow: Follow::NoDeref, message: &message };
-        refs::relocate(ctx, &[source, target]).map_err(|error| {
+        let check = || {
+            if opts.rename {
+                for wt in registrations(ctx)? {
+                    if !heads.iter().any(|(_, root)| *root == wt.root)
+                        && matches!(store.read(RefName::new(&wt.head)?)?, Some(Target::Symbolic(s)) if s == old)
+                    {
+                        return Err(Error::invalid("branch checked out during rename"));
+                    }
+                }
+            }
+            Ok(())
+        };
+        refs::transfer(ctx, &[source, target], fori_refs::Relocation::Branch, check).map_err(|error| {
             if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains("' exists; cannot create '")) {
                 eprintln!("error: {error}");
                 Error::invalid(if opts.copy { "branch copy failed" } else { "branch rename failed" })

@@ -103,15 +103,16 @@ pub(crate) fn verify<H: HashKind>(ctx: &Context<'_>, verbose: bool) -> Result<()
 }
 
 fn verify_with<H: HashKind>(ctx: &Context<'_>, verbose: bool, bad_name: Severity) -> Result<()> {
-    let root = &ctx.repo.layout.common_dir;
-    let mut stores = vec![root.clone()];
-    let worktrees = root.join("worktrees");
+    let (_, root) = ctx.repo.layout.ref_dirs();
+    let mut stores = vec![root.to_owned()];
+    // Registrations belong to the repository, even when references live elsewhere.
+    let worktrees = ctx.repo.layout.common_dir.join("worktrees");
     match fs::read_dir(&worktrees) {
         Ok(entries) => {
             for entry in entries {
                 let entry = entry.map_err(|e| Error::io("list worktrees", &worktrees, e))?;
                 if entry.file_type().map_err(|e| Error::io("stat worktree", entry.path(), e))?.is_dir() {
-                    stores.push(entry.path());
+                    stores.push(root.join("worktrees").join(entry.file_name()));
                 }
             }
         }

@@ -67,6 +67,7 @@ def config_failures(r):
     yield step('config', '--add', 'example.choice', 'one')
     yield step('config', '--add', 'example.choice', 'two')
     yield step('config', 'set', 'example.choice', 'three')
+    yield step('config', 'get', '--regexp', r'^example\.')
     yield step('config', '--get-regexp', r'^EXAMPLE\.', 'o|t')
     yield step('config', '--get', 'example.choice', '[')
     yield step('config', 'unset', '--all', '--value=^t.*', 'example.choice')
@@ -1029,6 +1030,16 @@ def ref_uri_linked(r):
     yield step('-C', '../linked', 'refs', 'list', '--include-root-refs')
 
 
+def ref_uri_verify(r):
+    target = alternate_store(r, r.base / 'other' / '.git')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://../../other/.git')
+    r.setup('worktree', 'add', '-q', '--detach', '../peer')
+    yield step('refs', 'verify')
+    r.setup('symbolic-ref', 'HEAD', 'refs/funny/main')
+    yield step('-C', '../peer', 'refs', 'verify')
+
+
 def ref_uri_readers(r):
     target = alternate_store(r, r.base / 'other' / '.git')
     r.setup('config', 'core.repositoryformatversion', '1')
@@ -1290,6 +1301,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri': ref_uri,
          'names.ref-uri-writers': ref_uri_writers,
          'names.ref-uri-readers': ref_uri_readers,
+         'names.ref-uri-verify': ref_uri_verify,
          'names.ref-spelling': ref_spelling,
          'names.config-bytes': config_bytes,
          'names.config-diagnostics': config_diagnostics,

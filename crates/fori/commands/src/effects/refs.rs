@@ -391,7 +391,7 @@ pub(crate) fn relocate_with<H: HashKind>(
     transfer(ctx, edits, fori_refs::Relocation::Transaction, between)
 }
 
-fn transfer<H: HashKind>(
+pub(crate) fn transfer<H: HashKind>(
     ctx: &Context<'_>,
     edits: &[Edit<'_, H>],
     mode: fori_refs::Relocation,
@@ -476,6 +476,7 @@ pub(crate) fn delete_names<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     names: &[UnconditionalDelete],
+    check: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     if names.is_empty() {
         return Ok(());
@@ -492,7 +493,7 @@ pub(crate) fn delete_names<H: HashKind>(
             })
         })
         .collect::<Result<Vec<_>>>()?;
-    publish(ctx, refs, &edits, false)
+    publish_with(ctx, refs, &edits, false, check)
 }
 
 // Preserve the porcelain hook's null old ID, but compare the raw target while its lock is held.
