@@ -137,8 +137,13 @@ ordinary fetch to a depth request with different connectivity boundaries.
 The transfer profile records the same list in its untimed receive probe.
 Its separate strace pass reports `receiver_pread`: successful `pread64`
 calls and returned bytes by `.pack` and `.idx` under the receiver's object
-directory. This excludes source reads, alternate stores and mappings; a
-zero is not evidence of no object access.
+directory. `repeated_bytes` is returned bytes minus the union of returned
+ranges per file, including partial overlaps, across all observed processes.
+It counts a byte read three times as two repeated bytes. This is a measure
+of repeated copy work, not physical I/O or a cache miss count. Paths refer
+to immutable pack names in the disposable receiver. Source reads, alternate
+stores and mappings are excluded; a zero is not evidence of no object access.
+The comparison table shows a dash when older archives lack range evidence.
 
 The paced panel repeats the SSH loopback operations with 20 ms setup delay per
 connection and a 16 MiB/s cap in the pack direction. This includes relay startup,

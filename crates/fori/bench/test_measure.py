@@ -147,8 +147,14 @@ class Measurement(unittest.TestCase):
             }))
             with contextlib.redirect_stdout(io.StringIO()) as out:
                 hour_compare.compare_transfer(old, new)
-            self.assertIn('|go/fetch-ssh-little|1.0000|0.5000|1.000 → 1.000|1.000 → 2.000|7 → 6|0 + 5|2/100|1/10|',
+            self.assertIn('|go/fetch-ssh-little|1.0000|0.5000|1.000 → 1.000|1.000 → 2.000|7 → 6|0 + 5|2/100|1/10|—/—|',
                           out.getvalue())
+            reads = new[name]['fori'][1]['receiver_pread']
+            reads['.pack']['repeated_bytes'] = 30
+            reads['.idx']['repeated_bytes'] = 0
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                hour_compare.compare_transfer(old, new)
+            self.assertIn('|2/100|1/10|30/0|', out.getvalue())
             data['go'].pop()
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
@@ -494,8 +500,26 @@ class Measurement(unittest.TestCase):
             '7 0.000005 read(3</client/.git/objects/pack/a.pack>, "x", 1) = 1',
         ]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
-            '.pack': dict(calls=1, bytes=2), '.idx': dict(calls=1, bytes=1),
+            '.pack': dict(calls=1, bytes=2, repeated_bytes=0), '.idx': dict(calls=1, bytes=1, repeated_bytes=0),
         })
+
+    def test_fetch_receiver_overlap(self):
+        import transfer_profile
+
+        def pread(name, offset, returned, text='...'):
+            return (f'7 0.01 pread64(3</client/.git/objects/pack/{name}>, "{text}", 4096, {offset}) '
+                    f'= {returned} <0.001>')
+
+        # Returned spans, not requested lengths. Reordered, nested and repeated reads
+        # count once per extra byte; equal offsets in other files are independent.
+        lines = [pread('a.pack', 5, 10), pread('a.pack', 0, 10), pread('a.pack', 1, 2),
+                 pread('a.pack', 5, 10, ') = 999'), pread('a.pack', 15, 4), pread('a.pack', 19, 0),
+                 pread('b.pack', 0, 8), pread('a.idx', 0, 5), pread('a.idx', 4, 3)]
+        self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
+            '.pack': dict(calls=7, bytes=44, repeated_bytes=17), '.idx': dict(calls=2, bytes=8, repeated_bytes=1),
+        })
+        with self.assertRaises(ValueError):
+            transfer_profile.fetch_reads([pread('a.pack', '?', 1)], Path('/client'))
 
     def test_fetch_closure_trace(self):
         client = dict(sid='client', event='cmd_name', name='fetch')

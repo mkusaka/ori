@@ -1,3 +1,4 @@
+mod headers;
 mod window;
 use super::{ObjectStore, delta, index::Index, loose::Decoder};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result, hash_object};
@@ -328,11 +329,19 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(catalog)
     }
     pub fn reader(&self) -> Reader<'_, H> {
-        Reader { store: self, catalog: None, last: None, scratch: Scratch::default(), pin: true }
+        Reader {
+            store: self,
+            catalog: None,
+            last: None,
+            scratch: Scratch::default(),
+            headers: Default::default(),
+            pin: true,
+        }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
         let scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
-        let mut reader = Reader { store: self, catalog: None, last: None, scratch, pin: false };
+        let mut reader =
+            Reader { store: self, catalog: None, last: None, scratch, headers: Default::default(), pin: false };
         let result = f(&mut reader);
         *self.packs.scratch.lock().map_err(|_| invalid())? = Some(reader.scratch);
         result
@@ -345,6 +354,7 @@ pub struct Reader<'a, H: HashKind> {
     catalog: Option<Catalog<H>>,
     last: Option<usize>,
     scratch: Scratch<H>,
+    headers: headers::Headers,
     pin: bool,
 }
 fn pack_end<H: HashKind>(file: &File, index: &Index<H>) -> Result<u64> {
@@ -409,6 +419,7 @@ impl<H: HashKind> Reader<'_, H> {
         if refresh || self.catalog.is_none() {
             self.catalog = Some(self.store.catalog(refresh)?);
             self.last = None;
+            self.headers = Default::default();
         }
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
         let preferred = catalog.preferred(id)?;
@@ -478,8 +489,8 @@ impl<H: HashKind> Reader<'_, H> {
             };
             let result = self.store.resolve::<VERIFY, false, _>(
                 (idx, opened, slot),
-                offset,
-                id,
+                (offset, id),
+                (self.pin && i < PINNED && output.is_none()).then_some(&mut self.headers),
                 output.as_deref_mut(),
                 &mut emit,
                 &mut self.scratch,
@@ -497,8 +508,8 @@ impl<H: HashKind> Reader<'_, H> {
             if excluded.is_none() && !self.scratch.seen.is_empty() {
                 let result = self.store.resolve::<true, true, _>(
                     (idx, opened, slot),
-                    offset,
-                    id,
+                    (offset, id),
+                    None,
                     output.as_deref_mut(),
                     |out, kind, size| {
                         started = true;
@@ -529,8 +540,8 @@ impl<H: HashKind> ObjectStore<H> {
     fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
         &self,
         (idx, opened, slot): (&Index<H>, &(File, u64), usize),
-        mut pos: u64,
-        id: &Id<H>,
+        (mut pos, id): (u64, &Id<H>),
+        headers: Option<&mut headers::Headers>,
         output: Option<&mut W>,
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
@@ -583,11 +594,19 @@ impl<H: HashKind> ObjectStore<H> {
             {
                 break (base.kind, base.data.clone());
             }
+            // Never shortcut a delta, body read or recovery. A shared base supplies
+            // the type, but the size still comes from this target's delta prefix.
+            if let Some((kind, size)) = headers.as_ref().and_then(|cache| cache.get(slot, pos)) {
+                return Ok((kind, target.unwrap_or(size)));
+            }
             let mut input = window.cursor(idx.checksum, Region { file, pos, end });
             let (entry, size) = header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
                     if output.is_none() {
+                        if let Some(cache) = headers {
+                            cache.remember(slot, pos, kind, size);
+                        }
                         return Ok((kind, target.unwrap_or(size)));
                     }
                     if stack.is_empty() {

@@ -120,8 +120,9 @@ def transfer(root):
 
 def compare_transfer(before, after):
     print('Full transfer medians, five starts per client, not paired. Counts below are fori diagnostics.\n')
-    print('|Operation|Old ×|New ×|Git ms old → new|fori ms old → new|pread64 old → new|New visits|New receiver pack calls/B|New index calls/B|')
-    print('|---|---:|---:|---:|---:|---:|---|---:|---:|')
+    print('|Operation|Old ×|New ×|Git ms old → new|fori ms old → new|pread64 old → new|New visits|'
+          'New receiver pack calls/B|New index calls/B|Repeated B (pack/index)|')
+    print('|---|---:|---:|---:|---:|---:|---|---:|---:|---:|')
     for name in sorted(before):
         a, b = before[name], after[name]
         old, new = a['fori'][1], b['fori'][1]
@@ -130,7 +131,8 @@ def compare_transfer(before, after):
         calls = ' → '.join(str(r['calls'].get('pread64', 0)) for r in (old, new))
         reads = new.get('receiver_pread')
         fields = '|'.join(f"{reads[k]['calls']}/{reads[k]['bytes']}" for k in ('.pack', '.idx')) if reads else '—|—'
-        print(f'|{name}|{ratios}|{times}|{calls}|{join.closure_visits(new)}|{fields}|')
+        repeated = '/'.join(str(reads[k].get('repeated_bytes', '—')) for k in ('.pack', '.idx')) if reads else '—'
+        print(f'|{name}|{ratios}|{times}|{calls}|{join.closure_visits(new)}|{fields}|{repeated}|')
 
 
 def main():

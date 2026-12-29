@@ -21,24 +21,21 @@ SHORT = (
 )
 
 
-def files(lines, repo):
-    # Keep byte counts from successful reads separate from mapped lengths:
-    # a mapping is not evidence that any particular page was faulted in.
-    rows = defaultdict(lambda: [0, 0, 0])
+def accesses(lines, repo):
     pending = {}
     for line in lines:
         m = re.match(r"(\d+)\s+\d+\.\d+\s+(.*)", line)
         if not m:
             continue
         pid, text = m.groups()
-        if "<unfinished ...>" in text:
-            pending[pid] = text.partition("<unfinished ...>")[0]
+        if text.endswith("<unfinished ...>"):
+            pending[pid] = text.removesuffix("<unfinished ...>")
             continue
         if text.startswith("<..."):
             text = pending.pop(pid, "") + text.partition("resumed>")[2]
         name, _, args = text.partition("(")
-        # strace aligns '=' to a column on short lines.
-        match = re.search(r"\)\s+=\s+(\S+)", text)
+        # A quoted buffer can itself contain ') = 123'. Use the final result.
+        match = re.match(r".*\)\s+=\s+(\S+)", text)
         if not match or match[1].startswith("-"):
             continue
         ret = match[1]
@@ -62,7 +59,14 @@ def files(lines, repo):
             fd = re.search(r"\d+<(/[^>]+)>", args)
         if not fd:
             continue
-        path = fd[1].removeprefix(str(repo) + "/")
+        yield fd[1].removeprefix(str(repo) + "/"), name, args, ret
+
+
+def files(lines, repo):
+    # Keep byte counts from successful reads separate from mapped lengths:
+    # a mapping is not evidence that any particular page was faulted in.
+    rows = defaultdict(lambda: [0, 0, 0])
+    for path, name, args, ret in accesses(lines, repo):
         row = rows[path]
         row[0] += 1
         if (

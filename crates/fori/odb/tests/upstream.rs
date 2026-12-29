@@ -272,6 +272,37 @@ fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
 }
 
 #[test]
+fn pinned_header_marks_do_not_cross_catalog_refresh() -> Test {
+    fn check<H: HashKind>() -> Test {
+        let repo = Repo::new::<H>("header-refresh")?;
+        let replace = |data: &[u8]| -> Result<Id<H>, Box<dyn std::error::Error>> {
+            let oid = repo.git(&["hash-object", "-w", "--stdin"], data);
+            repo.git(&["update-ref", "refs/tags/only", std::str::from_utf8(&oid)?.trim()], &[]);
+            repo.git(&["repack", "-adq"], &[]);
+            repo.git(&["prune-packed"], &[]);
+            Ok(Id::parse(oid.trim_ascii())?)
+        };
+        let old = replace(b"first")?;
+        let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+        let mut reader = store.reader();
+        for _ in 0..32 {
+            assert_eq!(reader.stored_header(&old)?, (ObjectKind::Blob, 5));
+        }
+        // Both single-object packs use slot zero and offset 12. The old descriptor
+        // remains readable until a miss forces the reader to take a new catalog.
+        let new = replace(b"replacement")?;
+        assert_eq!(reader.stored_header(&old)?, (ObjectKind::Blob, 5));
+        assert_eq!(reader.stored_header(&new)?, (ObjectKind::Blob, 11));
+        let mut bytes = Vec::new();
+        assert_eq!(reader.read(&new, &mut bytes)?, ObjectKind::Blob);
+        assert_eq!(bytes, b"replacement");
+        Ok(())
+    }
+    check::<Sha1>()?;
+    check::<Sha256>()
+}
+
+#[test]
 fn redundant_loose_base_recovers_pack() -> Test {
     recover::<Sha1>()?;
     recover::<Sha256>()
@@ -298,8 +329,15 @@ fn recover<H: HashKind>() -> Test {
         // A display walk can ask for a just-expanded delta base next.
         let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
         let mut reader = store.reader();
+        // A cached whole base must not supply the size of an OFS or REF delta.
+        let base_id = Id::parse(first.trim_ascii())?;
+        let child_id = Id::parse(second.trim_ascii())?;
+        for _ in 0..32 {
+            assert_eq!(reader.header(&base_id)?, (ObjectKind::Blob, base.len() as u64));
+        }
+        assert_eq!(reader.header(&child_id)?, (ObjectKind::Blob, child.len() as u64));
         let mut bytes = Vec::new();
-        reader.read_display(&Id::parse(second.trim_ascii())?, &mut bytes)?;
+        reader.read_display(&child_id, &mut bytes)?;
         assert_eq!(bytes, child);
         let id = Id::parse(first.trim_ascii())?;
         reader.read_display(&id, &mut bytes)?;
