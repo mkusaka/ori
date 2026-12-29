@@ -1,6 +1,6 @@
 # Status
 
-As of 2026-12-29, 16:30 JST, `main` at [`62a72132`](https://github.com/mkusaka/ori/commit/62a72132). Numbers name the commit they were measured at; most are older than `main`.
+As of 2026-12-29, 16:45 JST, `main` at [`93426d43`](https://github.com/mkusaka/ori/commit/93426d43). Numbers name the commit they were measured at; most are older than `main`.
 
 **In short:** the everyday commands work and are mostly faster than Git, `gc` and `repack` were 3 to 4 times slower when last measured. Several ways to lose data beside another Git were found and repaired today; the long runs that have to confirm the repairs are not finished. HTTPS is missing.
 
@@ -47,6 +47,7 @@ Losses found by running fori and upstream at the same time, all repaired in `mai
 | Simultaneous writers, 2 x 10 minutes for each kind | `7760d779`: 4 of 8 combinations of kind and system ran, all passed; 22,863 acknowledged changes checked, none lost. The others were stopped for a newer commit |
 | Killed at a system call, then continued by upstream | `7760d779`: 250 kills for each of the four kinds on Linux, all recovered; macOS is running with a new way to stop at an exact place |
 | 59 pairs stopped at chosen places | run in CI on every change |
+| Simultaneous writers at `f38733aa`, SHA-256 with files, Linux | 10 minutes, 628 rounds passed; the rest of the run is under way |
 
 Until the runs at a newer commit have passed: do not use fori and another Git at the same time in a repository that matters.
 
@@ -76,10 +77,10 @@ Time of Git divided by time of fori; above 1 fori is faster. Medians on Linux ar
 | Problem | State |
 |---|---|
 | `https://` is refused | Waits for a decision, see [PLAN.md](PLAN.md) |
-| `add` with a sparse index is three times slower than Git | Being repaired |
-| `add` of a path inside a submodule that is not checked out succeeds, upstream refuses it | Being repaired |
+| `add` with a sparse index was three times slower than Git at `e3983507` | Changed in `93426d43`, not measured again yet |
+| Beside a `repack` of another Git, `stash push` once stopped with "object is missing" although the object was there; nothing was lost | Being looked into |
 | `reflog show --all` and other options are refused | [COMMANDS.md](COMMANDS.md) |
-| A damaged pack index or multi-pack-index stops reading commands where upstream warns and goes on | Being repaired |
+| Damage in some files stops reading commands where upstream warns and goes on | Repaired for pack indexes in `93426d43`, the rest is being compared |
 | One test of the configuration fails on Linux x86-64 with the static program | Being looked for |
 | Random repositories: fori keeps a few more objects than upstream after `prune` | Partly intended (what a merge under way needs); the rest is being explained |
 
@@ -92,7 +93,7 @@ Differences that are intended are listed with their reason in [COMMANDS.md](COMM
 | Are the losses gone, for all kinds, on Linux and macOS? | [mixed-9](https://github.com/mkusaka/ori/actions/runs/52470274762) |
 | 170 random series of 100 steps for each kind, by upstream and fori in turn | [mixed-series-1](https://github.com/mkusaka/ori/actions/runs/52470695665) |
 | All scenarios, tests and counts of system calls | [check-13](https://github.com/mkusaka/ori/actions/runs/52471699443) |
-| Upstream's test suite | [official-mac-1](https://github.com/mkusaka/ori/actions/runs/52471808431) |
+| Upstream's test suite | branch `fori-ci/official-rest-1` in [fori official](https://github.com/mkusaka/ori/actions/workflows/fori-official.yml) |
 | Speed of the main operations on both systems | [ops-all-1](https://github.com/mkusaka/ori/actions/runs/52471845369) |
-| Import and export of 100,000 commits | [profile-streams-1](https://github.com/mkusaka/ori/actions/runs/52471956046) |
+| Speed of `gc` and `repack` after the rewrite, stress beside upstream | [upkeep-5](https://github.com/mkusaka/ori/actions/runs/52474003017) |
 | The watcher against full scans, last run | [watch-5](https://github.com/mkusaka/ori/actions/runs/52463081920) |
