@@ -6,7 +6,7 @@ use crate::{
     publish::creates,
     transaction::{hook_line, log_record, notify},
 };
-use fori_core::{Error, FileMode, HashKind, Id, Lock, Reason, Result, TempFile};
+use fori_core::{ClosedLock, Error, FileMode, HashKind, Id, Lock, Reason, Result, TempFile};
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
@@ -58,7 +58,11 @@ impl Publication {
         Ok(())
     }
 
-    pub(super) fn publish(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<()> {
+    pub(super) fn publish(self, list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<()> {
+        self.prepare(list, original, edit, settings)?.commit(original)
+    }
+
+    fn prepare(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<Installed> {
         let (prefix, suffix, deletion, validate) = match edit {
             ListEdit::Append(delete) => (original, &[][..], delete, None),
             ListEdit::Compact { prefix, suffix, check_inputs } => (prefix, suffix, None, Some(check_inputs)),
@@ -78,53 +82,76 @@ impl Publication {
         // A failed list write or close must not strand an unlisted immutable table.
         let owner = list.file().metadata().map_err(|e| Error::io("inspect list lock", list.path(), e))?;
         let lock_path = list.path().to_owned();
-        let list_path = lock_path.with_file_name("tables.list");
-        let list = list.close()?;
-        let mut installed = Vec::new();
-        // Only undo our successful links, while the same list lock still excludes other writers.
-        let rollback = |installed: &[(PathBuf, fs::Metadata)]| {
-            for (path, expected) in installed {
-                // Never roll back a link already adopted by another list.
-                let current = super::read_list(&list_path)?;
-                if super::list_names(&current, false)?.any(|name| path.file_name() == Some(name.as_ref())) {
-                    continue;
-                }
-                check_draft(&lock_path, &owner)?;
-                if let Err(error) = check_draft(path, expected) {
-                    eprintln!("warning: leaving unpublished table in place: {error}");
-                    continue;
-                }
-                fs::remove_file(path).map_err(|e| Error::io("remove unpublished table", path, e))?;
+        let mut installed = Installed { list: Some(list.close()?), lock_path, owner, tables: Vec::new() };
+        check_draft(&installed.lock_path, &installed.owner)?;
+        for draft in std::iter::once(self).chain(deletion) {
+            draft.install(&mut installed.tables)?;
+        }
+        if let Some(check_inputs) = validate {
+            check_inputs()?;
+        }
+        Ok(installed)
+    }
+}
+
+// Keep rollback responsibility until the list lock takes it over at rename.
+struct Installed {
+    list: Option<ClosedLock>,
+    lock_path: PathBuf,
+    owner: fs::Metadata,
+    tables: Vec<(PathBuf, fs::Metadata)>,
+}
+
+impl Drop for Installed {
+    fn drop(&mut self) {
+        if self.list.is_some()
+            && let Err(error) = self.rollback()
+        {
+            eprintln!("warning: rollback failed: {error}");
+        }
+    }
+}
+
+impl Installed {
+    fn rollback(&self) -> Result<()> {
+        for (path, expected) in &self.tables {
+            // Never roll back a link already adopted by another list.
+            let current = super::read_list(&self.lock_path.with_file_name("tables.list"))?;
+            if super::list_names(&current, false)?.any(|name| path.file_name() == Some(name.as_ref())) {
+                continue;
             }
-            Ok(())
-        };
-        let install = || {
-            for draft in std::iter::once(self).chain(deletion) {
-                draft.install(&mut installed)?;
+            check_draft(&self.lock_path, &self.owner)?;
+            if let Err(error) = check_draft(path, expected) {
+                eprintln!("warning: leaving unpublished table in place: {error}");
+                continue;
             }
-            if let Some(check_inputs) = validate {
-                check_inputs()?;
-            }
-            // Even an intact lock may have been displaced and put back during a peer update.
-            if super::read_list(&list_path)? != original {
-                return Err(Error::invalid("tables.list changed during reference publication"));
-            }
-            // A replaced table or list lock must never become the new visible stack.
-            for (path, expected) in &installed {
-                check_draft(path, expected)?;
-            }
-            Ok(())
-        };
+            fs::remove_file(path).map_err(|e| Error::io("remove unpublished table", path, e))?;
+        }
+        Ok(())
+    }
+
+    fn check_tables(&self, original: &[u8]) -> Result<()> {
+        if super::read_list(&self.lock_path.with_file_name("tables.list"))? != original {
+            return Err(Error::invalid("tables.list changed during reference publication"));
+        }
+        for (path, expected) in &self.tables {
+            check_draft(path, expected)?;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, original: &[u8]) -> Result<()> {
+        let list = self.list.take().ok_or_else(|| Error::invalid("missing table list lock"))?;
         publication::finish(
-            install(),
-            || check_draft(&lock_path, &owner),
+            self.check_tables(original),
+            || check_draft(&self.lock_path, &self.owner),
             |cause| {
-                if let Err(error) = rollback(&installed) {
+                if let Err(error) = self.rollback() {
                     eprintln!("warning: rollback failed: {error}");
                 }
                 cause
             },
-            || list.commit_or_rollback(|| rollback(&installed)),
+            || list.commit_or_rollback(|| self.rollback()),
         )?;
         crate::published();
         Ok(())
@@ -142,17 +169,30 @@ impl TablePrepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         let mut hook = self.hook.take();
-        // Finish every stack first: maintenance must not cut the update short.
-        let mut late = Ok(());
+        // A linked HEAD log and its shared branch must both be ready before either list moves.
+        let mut additions = Vec::new();
+        let mut guards = Vec::new();
         for pending in self.publications.drain(..) {
             match pending {
-                Pending::Verify(lock) => late = late.and(lock.close().map(drop)),
+                Pending::Verify(lock) => guards.push(lock.close()?),
                 Pending::Write { dir, list, prefix, min, index, bytes } => {
                     let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
-                    publication.publish(list, &prefix, ListEdit::Append(None), self.settings)?;
-                    late = late.and((self.auto_compact)(&dir, self.settings));
+                    let installed = publication.prepare(list, &prefix, ListEdit::Append(None), self.settings)?;
+                    additions.push((installed, prefix, dir));
                 }
             }
+        }
+        for (installed, prefix, _) in additions.iter().skip(1) {
+            installed.check_tables(prefix)?;
+            check_draft(&installed.lock_path, &installed.owner)?;
+        }
+        for (installed, prefix, _) in &mut additions {
+            installed.commit(prefix)?;
+        }
+        drop(guards);
+        let mut late = Ok(());
+        for (_, _, dir) in additions {
+            late = late.and((self.auto_compact)(&dir, self.settings));
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         late
@@ -281,13 +321,7 @@ impl<H: HashKind> View<'_, H> {
             }
             hook_line(if aliases.is_empty() { &mut lines } else { &mut redirected }, edit, name);
             let raw = self.stack(name).refs.get(name).map(|(_, t)| t);
-            let valid = match edit.expected {
-                Expected::Any => true,
-                Expected::Missing => raw.is_none(),
-                Expected::Id(id) => Some(id) == old,
-                Expected::Symbolic(dest) => matches!(raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
-            };
-            if !valid {
+            if !edit.expected.matches(raw, old) {
                 crate::transaction::mismatch(&mut tx.hook, slot, edit, name, old, raw)?;
                 continue;
             }
