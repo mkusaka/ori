@@ -1,82 +1,53 @@
 # Resume fori on a fresh clone
 
-Start at the repository root on macOS or Linux. [HANDOFF.md](HANDOFF.md) lists the open work. The previous machine’s `.work/` directory, Ohm toolchain, agent sessions and build caches are optional. Never copy PIDs, sockets or credentials.
+Start at the repository root on macOS or Linux. Read [HANDOFF.md](HANDOFF.md) before testing. Use a disposable repository for concurrent work.
 
 ## Build and smoke test
 
-Use Bash, Git, Python 3.9+, a native build toolchain and rustup. For the upstream build, install the platform dependencies listed in [ci/upstream.sh](ci/upstream.sh). That script expects an Actions runner. Use the commands below locally.
+Use Bash, Python, rustup and native build tools. Match the [CI toolchain](../../.github/workflows/fori.yml). Run Cargo inside `crates/fori` so it reads the [target configuration](.cargo/config.toml).
 
 ```bash
 set -e
 export RUSTUP_TOOLCHAIN=1.100.1
-rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
-(
-  cd crates/fori
-  python3 check_commands.py
-  python3 ci/check.py
-  cargo fmt --all --check
-  cargo build --locked -p fori
-)
+rustup toolchain install "$RUSTUP_TOOLCHAIN" --component rustfmt,clippy
+cd crates/fori
+python3 check_commands.py
+python3 ci/check.py
+cargo fmt --all --check
+cargo build --locked -p fori
 host=$(rustc -vV | awk '/^host:/ {print $2}')
-export FORI_BINARY="$PWD/crates/fori/target/$host/debug/fori"
+export FORI_BINARY="$PWD/target/$host/debug/fori"
 "$FORI_BINARY" version
 ```
 
-For comparisons use Git 2.98.0. Set `FORI_GIT` to an existing installation's absolute executable path or build it once outside the checkout. Keep the same shell. The [build script](../../compat/upstream/build.sh) verifies the tag against [BASE](../../compat/upstream/BASE).
-
-```bash
-export ORI_WORK=$(mktemp -d /tmp/fori-oracle.XXXXXXXX)
-export ORI_GIT_SRC="$ORI_WORK/git-src"
-. compat/upstream/BASE
-git clone --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
-bash compat/upstream/build.sh
-make -C "$ORI_WORK/upstream" -j2 install
-export FORI_GIT="$ORI_WORK/upstream-install/bin/git"
-```
+Set `FORI_GIT` to the absolute path of the [pinned Git executable](../../compat/upstream/BASE) (Git 2.98.0). For a source build see [dependencies](ci/upstream.sh) and the [build script](../../compat/upstream/build.sh). Keep the same shell.
 
 ```bash
 "$FORI_GIT" version
-python3 crates/fori/tests/compat/run.py --upstream "$FORI_GIT" \
-  --fori "$FORI_BINARY" --jobs 2 --filter '^first$'
+python3 tests/compat/run.py --upstream "$FORI_GIT" --fori "$FORI_BINARY" --filter '^first$'
 ```
 
-Expect four comparisons, one for each hash and reference backend. The temporary install lasts until cleanup. Save its path or install in a persistent writable directory. A shallow source clone cannot run the optional full-history tests. See [BUILD.md](BUILD.md) for release and dynamic builds.
-
-## Start new workers
-
-Claude Code coordinates from the root of the same checkout. Check `git status -sb` and `pi --help` first. Use the new machine’s configured model and authentication. Assign each worker a goal, owned paths, checks and a stop condition. Example for one read-only investigation with headless pi:
-
-```bash
-tasks=$(mktemp -d /tmp/fori-tasks.XXXXXXXX)
-pi -p --session-dir "$tasks/mixed" \
-  'Read crates/fori/HANDOFF.md and STATUS.md. Inspect tests/compat/overlap.py under crates/fori for the three missed control stops. Report evidence and a Linux reproduction plan. Do not edit, commit or push. Stop after reporting.' \
-  >"$tasks/mixed.log" 2>&1 &
-worker=$!
-wait "$worker" || tail -50 "$tasks/mixed.log"
-cat "$tasks/mixed.log"
-```
-
-For independent jobs use separate session directories and logs. With pi-aim and pi-steer-inbox installed, use `--goal-file` and a unique `PI_STEER_INBOX_DIR` per worker. Verify each worker received its instructions. Check the process and final log because an active goal can restart work. No extension is required for a one-shot task.
-
-Keep mixed tests, ref migration, pack maintenance, rebase and HTTP in separate lanes. Coordinate shared files before edits. Workers report changed paths, checks and remaining gaps. Only the lead edits shared manifests, commits or pushes. Review the diff and run the fast checks above, then from crates/fori run `cargo clippy --locked --workspace --all-targets -- -D warnings` and `cargo test --locked -p fori-odb` (select the affected packages). Check workflow changes with actionlint. Stage explicit paths and verify the final tree still matches what was tested.
+Check each [hash and reference combination](tests/compat/run.py). See [BUILD.md](BUILD.md) for the HTTP and TLS helpers and dynamic builds for Linux interposition. Run Clippy and focused tests for affected packages. Leave long mixed runs and benchmarks to CI.
 
 ## CI backlog
 
-These 18 request names were local notes on December 29, not evidence of runs. Check GitHub for newer results and deduplicate official runs on the same commit.
+Names below omit `fori-ci/`. Treat them as used even if the branch was deleted. These are lookup keys, not passing results. Check the head commit before comparing jobs. Do not repeat an older request if an integrated run already covers it.
 
-- Safety and compatibility: `mixed-effects-2`, `check-nested-2`, `upkeep-7`, `search-exact-7`.
-- Official suite: `official-patches-1`, `official-sequence-1`, `official-tools-1`.
-- Profiles: `profile-upkeep-deltas-2`, `profile-daily-1`, `profile-http-1`, `profile-look-diff-2`, `profile-names-1`, `profile-notes-graph-2`, `profile-sequence-3`, `profile-start-layout-arm-2`, `profile-start-order-1`, `profile-streams-3`, `profile-transfer-2`.
+| Check | Used or replaced names | Inspect next |
+|---|---|---|
+| [Integration](../../.github/workflows/fori-branches.yml) | `check-integrated-1` and `check-integrated-2` cancelled | `check-integrated-3` for overlap, helper and compatibility checks |
+| [Writer sites](../../.github/workflows/fori-mixed.yml) | `mixed-effects-1` through `mixed-effects-4`; the last was cancelled | `mixed-effects-5` for nonempty baselines and recovery |
+| [Concurrent writers and kills](../../.github/workflows/fori-mixed.yml) | `mixed-10` has the stash failure | `mixed-11` for receipts and object connectivity |
+| [Random series](tests/compat/mixed_jobs.py) | `mixed-series-1` | `mixed-series-2` for state differences and refusals |
+| [Upkeep](../../.github/workflows/fori-upkeep.yml) | `upkeep-6` failed the random check; `upkeep-7` cancelled | `upkeep-8` for retention and paired samples |
+| [Upstream tests](../../.github/workflows/fori-official.yml) | `official-daily-1` | `official-integrated-1` for comparable parts and native counts |
+| [Search](../../.github/workflows/fori-search.yml), [watcher](../../.github/workflows/fori-watch.yml) and [benchmarks](../../.github/workflows/fori-bench.yml) | Check existing runs before requesting more | `search-integrated-1`, `watch-6`, `bench-integrated-1` |
 
-For an authorized run inspect the matching [workflow](../../.github/workflows), fetch main and use an unused branch name matching its trigger. Example for the lead:
+Inspect the matching [workflows](../../.github/workflows) and run history before choosing a fresh trigger. The default mixed push does not include writer-site injection or random series. Those use `mixed-effects-` and `mixed-series-` respectively.
 
 ```bash
-git fetch origin main
-branch=fori-ci/mixed-effects-2
-git ls-remote origin "refs/heads/$branch"
-# Only if absent, with the intended changes already on origin/main
-git push origin "origin/main:refs/heads/$branch"
-gh run list --branch "$branch" --json databaseId,headSha,status,conclusion
+gh run list --branch fori-ci/mixed-11 --json databaseId,headSha,status,conclusion
+# Set RUN and JOB from the matching run and job list.
+gh run view "$RUN" --json headSha,jobs
+gh api --allow-escape-sequences "repos/{owner}/{repo}/actions/jobs/$JOB/logs"
 ```
-
-Check individual jobs and logs even while a run is queued. Record commit, platform, hash, backend, native passes, assisted passes and failures separately.

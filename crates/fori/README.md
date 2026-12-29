@@ -1,6 +1,10 @@
 # fori
 
-A fast Git client in Rust that shares the same `.git` with upstream Git 2.98.0. It is being built; it is **not ready for repositories you care about**.
+An independent Rust client for the same `.git` format as [Git 2.98.0](../../compat/upstream/BASE). Command support is partial. Use disposable repositories.
+
+**Do not run fori and another Git concurrently in a repository that matters.** An [acknowledged stash lost an object](STATUS.md#open-missing-stash-object). The cause is unknown.
+
+Direct `git://` connections are supported. HTTPS clone, fetch, ls-remote and push require [both transport helpers](BUILD.md#http-and-tls-siblings).
 
 | Document | What it says |
 |---|---|
@@ -14,8 +18,8 @@ A fast Git client in Rust that shares the same `.git` with upstream Git 2.98.0. 
 
 Rules that do not change:
 
-- What fori does not support is refused before anything is changed. It never runs upstream Git in place of itself.
+- Refuse unsupported operations before changing anything. Never substitute upstream Git for the client.
 - No `unsafe` in any crate (`#![forbid(unsafe_code)]`).
-- Every claim here names the commit and the run it comes from. "Passed" in the official tests counts apart what fori did alone.
+- Cite the commit and run for measurements. Count [passes by fori alone](tests/official/README.md) separately from assisted passes.
 
-Licence: GPL-2.0-only, except for the independent MIT-licensed `fori-tls` program. HTTPS clone, fetch, ls-remote and push require [both transport helpers](BUILD.md#http-and-tls-siblings). fori has its own workspace, lock file and workflows (`.github/workflows/fori*.yml`).
+Licence: GPL-2.0-only, except for the independent MIT-licensed `fori-tls` program. fori has its own workspace, lock file and [workflows](../../.github/workflows).
