@@ -624,7 +624,7 @@ impl Session {
                 let prepared = || std::iter::once(command.get_program()).chain(command.get_args());
                 let (words, argv) = match class {
                     "shell_alias" | "hook" if shell => self.argv(command.get_args().skip(2)),
-                    "subprocess" => self.argv(command.get_args().skip(1)),
+                    "subprocess" => self.argv(subprocess_argv(command)),
                     _ => self.argv(prepared()),
                 };
                 if self.legacy.on() {
@@ -775,6 +775,27 @@ impl Session {
             }
         }
     }
+}
+
+// A process filter is one configured command. The shell's extra $0 is not a filter argument.
+fn subprocess_argv(command: &std::process::Command) -> impl Iterator<Item = &OsStr> {
+    let args = command.get_args();
+    let skip = if command.get_program() == "/bin/sh" && command.get_args().next() == Some(OsStr::new("-c")) {
+        args.len()
+    } else {
+        0
+    };
+    std::iter::once(command.get_program()).chain(args).skip(skip)
+}
+
+#[test]
+fn filter_command_is_traced_once() {
+    use std::process::Command;
+    for args in [vec!["-c", "filter cmd"], vec!["-c", "filter cmd", "filter cmd"]] {
+        assert!(subprocess_argv(Command::new("/bin/sh").args(args)).eq(["filter cmd"]));
+    }
+    assert!(subprocess_argv(&Command::new("filter")).eq(["filter"]));
+    assert!(subprocess_argv(Command::new("filter").args(["-c", "a"])).eq(["filter", "-c", "a"]));
 }
 
 fn legacy_prefix(bare: bool) -> String {

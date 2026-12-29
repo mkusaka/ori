@@ -15,6 +15,43 @@ def init_branch(r):
     yield step('init', '-qb')
 
 
+def tracking_config(r):
+    seed(r)
+    r.setup('branch', 'Topic')
+    r.setup('config', 'branch.autoSetupRebase', 'always')
+    r.setup('config', 'branch.Topic.description', 'keep')
+    r.setup('config', 'branch.topic.remote', 'other')
+    r.setup('config', 'branch.Topic.merge', 'refs/heads/old')
+    r.setup('config', 'branch.Topic.remote', 'old')
+    config = r.root / '.git/config'
+    target = config.with_name('settings')
+    config.rename(target)
+    config.symlink_to(target.name)
+    target.chmod(0o640)
+    for duplicate in (False, True):
+        if duplicate:
+            for field in ('remote', 'merge', 'rebase'):
+                for value in ('true', 'false'):
+                    r.setup('config', '--add', 'branch.Topic.' + field, value)
+        yield step('branch', '--set-upstream-to=main', 'Topic')
+        yield step('config', '--local', '--get-regexp', '^branch[.]')
+        yield step('branch', '--unset-upstream', 'Topic')
+        yield step('config', '--local', '--get-regexp', '^branch[.]')
+        assert config.is_symlink() and target.stat().st_mode & 0o777 == 0o640
+        assert not target.with_name('settings.lock').exists()
+
+
+def merged_tracking(r):
+    seed(r)
+    for branch, parent in [('base', 'main'), ('middle', 'base'), ('leaf', 'middle')]:
+        r.setup('branch', '--track', branch, parent)
+    r.setup('config', 'branch.middle.description', 'keep')
+    r.setup('config', 'branch.leaf.deleteMerged', 'false')
+    yield step('branch', '--delete-merged=*')
+    yield step('config', '--get-regexp', '^branch[.]')
+    yield step('rev-parse', 'middle', 'leaf')
+
+
 def status_advice(r):
     r.env['GIT_ADVICE'] = 'false'
     yield step('status')
@@ -929,6 +966,8 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
          'ordinary.update-untracked': update_untracked,
+         'ordinary.tracking-config': tracking_config,
+         'ordinary.merged-tracking': merged_tracking,
          'ordinary.status-advice': status_advice,
          'ordinary.status-rename-score': status_rename_score,
          'ordinary.status-conflict-child': status_conflict_child,

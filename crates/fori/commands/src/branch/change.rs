@@ -514,7 +514,8 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
     let mut value = Vec::new();
     editor::strip(&raw, Some(c), &mut value);
     if !value.is_empty() || old.is_some() {
-        config::set_local(ctx, &key, (!value.is_empty()).then_some(value.as_slice()))?;
+        let edit = config::LocalPair::ReplaceAll(&key, (!value.is_empty()).then_some(value.as_slice()));
+        config::set_local_checked(ctx, &[edit])?;
     }
     Ok(ExitStatus::Success)
 }

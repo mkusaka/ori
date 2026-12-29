@@ -7,7 +7,7 @@ mod query;
 
 use crate::{Context, ExitStatus};
 use args::{Action, Args, Location};
-pub(crate) use edit::{Outcome, Request};
+pub(crate) use edit::{LocalPair, Outcome, Request};
 use fori_core::{Error, Result};
 use fori_repo::Scope;
 use std::{
@@ -255,6 +255,13 @@ pub(crate) fn edit_local(ctx: &Context<'_>, request: Request<'_>) -> Result<Outc
 
 pub(crate) fn set_local(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>) -> Result<()> {
     set_local_with(ctx, key, value, false)
+}
+
+/// Publish related edits together, provided their direct local values still match discovery.
+pub(crate) fn set_local_checked(ctx: &Context<'_>, pairs: &[LocalPair<'_>]) -> Result<()> {
+    let path = ctx.repo.layout.common_dir.join("config");
+    edit_local(ctx, Request::Batch { path: &path, expected: &ctx.repo.config, pairs })?;
+    Ok(())
 }
 
 /// Recheck direct local entries under config.lock when installing a default.

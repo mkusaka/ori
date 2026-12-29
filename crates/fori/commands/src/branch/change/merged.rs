@@ -113,9 +113,10 @@ pub(super) fn run<H: HashKind>(
         }
         for name in protected {
             if bases.get(name).is_some_and(|base| selected.contains_key(base)) {
-                for suffix in [b".merge".as_slice(), b".remote"] {
-                    config::set_local(ctx, &[b"branch.".as_slice(), name, suffix].concat(), None)?;
-                }
+                let merge = [b"branch.".as_slice(), name, b".merge"].concat();
+                let remote = [b"branch.".as_slice(), name, b".remote"].concat();
+                use config::LocalPair::Single;
+                config::set_local_checked(ctx, &[Single(&merge, None), Single(&remote, None)])?;
             }
         }
     }
