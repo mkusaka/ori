@@ -99,12 +99,16 @@ jobs:
           OPS: ${{ matrix.shard.ops }}
           SIZE: ${{ matrix.shard.size }}
           PAIRS: ${{ matrix.replica.pairs }}
+          REPLICA: ${{ matrix.replica.job }}
           PACED: ${{ matrix.shard.paced || false }}
           HOUR: ${{ matrix.shard.hour || false }}
           GIT_DEFAULT_HASH: ${{ matrix.shard.algo || 'sha1' }}
           GIT_DEFAULT_REF_FORMAT: ${{ matrix.shard.refs || 'files' }}
         run: |
-          if [[ $OPS == upkeep ]]; then
+          if [[ $GITHUB_REF_NAME == fori-ci/bench-age-* ]]; then
+            if [[ $RUNNER_OS == Linux ]]; then command -v strace || sudo apt-get install -y strace; fi
+            python3 crates/fori/bench/status_age.py --a "$FORI_GIT" --b "$FORI" --size "$SIZE" --replica "$REPLICA"
+          elif [[ $OPS == upkeep ]]; then
             python3 crates/fori/tests/compat/upkeep_bench.py --upstream "$FORI_GIT" --fori "$FORI" --size "$SIZE" --pairs "$PAIRS" --rss-limit 2147483648
           else
             read -ra names <<< "$OPS"

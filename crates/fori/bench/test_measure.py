@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess as sp
 import sys
 import tempfile
@@ -53,6 +54,99 @@ class Measurement(unittest.TestCase):
                 rows, _ = bench.prime_cache(root, 'git', ['status'], b'', save)
             self.assertEqual(restored, ['untrackedCache', 'untrackedCache'])
             self.assertEqual(rows['reuse']['opendir'], 1)
+
+    def test_status_index_entries(self):
+        import status_age
+
+        def entry(mode, path, second, width):
+            return (mode + b' ' + b'a' * width + b' 0\t' + path + b'\0  ctime: 1:3\n  mtime: '
+                    + str(second).encode() + b':2\n  dev: 1\tino: 2\n  uid: 3\tgid: 4\n  size: 7\tflags: 0\n')
+
+        for width in (40, 64):
+            raw = (entry(b'100644', b'a\n\tb', 8, width) + entry(b'100755', b'x', 10, width)
+                   + entry(b'120000', b'link', 11, width) + entry(b'160000', b'sub', 12, width))
+            files = status_age.entries(lambda *args: raw)
+            self.assertEqual(files, {'a\n\tb': (8, 7), 'x': (10, 7)})
+            with self.assertRaisesRegex(ValueError, 'unexpected index'):
+                status_age.entries(lambda *args: raw[:-1])
+            with tempfile.TemporaryDirectory() as tmp, patch.object(status_age, 'INDEX', Path(tmp) / 'index'):
+                status_age.INDEX.touch()
+                os.utime(status_age.INDEX, (10, 10.5))
+                self.assertEqual(status_age.observe(files), dict(files=2, racy=1, racy_bytes=7))
+
+    def test_status_age_controls(self):
+        import join
+        import status_age
+        from types import SimpleNamespace
+
+        git = Path(os.getenv('FORI_GIT', 'git'))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', git, create=True), patch.object(bench, 'TINY', True), \
+                patch.object(bench, 'LINUX', True), patch.object(bench, 'machine', return_value={'cpu': 'test'}):
+            root = Path.cwd()
+            bench.environment(root)
+            args = SimpleNamespace(size='small', cache=root, b=git, replica=2, pairs=2, exe=None)
+            observations = []
+
+            def measure(*args, **kwargs):
+                observations.append((status_age.INDEX.stat().st_mtime_ns, status_age.INDEX.read_bytes()))
+                return dict(wall_ns=1, cpu_s=1, rss_bytes=1)
+
+            def opens(cmd, trace, files):
+                self.assertEqual(len(observations), 12)
+                return status_age.observe(files)['racy']
+
+            with patch.object(bench, 'measure', side_effect=measure), \
+                    patch.object(status_age, 'tracked_opens', side_effect=opens):
+                rows = status_age.collect(args, root)
+            self.assertEqual([r['reference'] for r in rows], ['settled', 'racy', 'original'])
+            self.assertEqual(len({data for _, data in observations}), 1)
+            self.assertGreater(min(t for t, _ in observations[:4]), max(t for t, _ in observations[4:8]))
+            self.assertEqual(rows[0]['index_age']['racy'], 0)
+            self.assertEqual(rows[1]['tracked_opens'], dict(a=110, b=110))
+            with contextlib.redirect_stdout(io.StringIO()) as out:
+                join.age_report([{r['name']: r for r in rows}])
+            self.assertIn('|110/110|330|110/110|', out.getvalue())
+
+    def test_tracked_opens(self):
+        import status_age
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):
+            trace = Path('opens')
+            trace.write_text(''.join(f'  7 0.001 openat(AT_FDCWD, "x", O_RDONLY) = 3<{Path.cwd()}/{path}>\n'
+                                     for path in ['x', 'x', '.git/index', 'y']))
+            with patch.object(status_age.sp, 'check_output', return_value=b''):
+                self.assertEqual(status_age.tracked_opens(['git'], trace, {'x', 'z'}), 1)
+
+    def test_status_age_panel(self):
+        import join
+
+        ref = 'fori-ci/bench-age-1'
+        output = sp.check_output([sys.executable, bench.HERE / 'shards.py', 'bench', '--runners'],
+                                 env=dict(os.environ, GITHUB_REF_NAME=ref, OPS='show'), text=True)
+        plan = {k: json.loads(v) for k, v in (line.split('=', 1) for line in output.splitlines())}
+        self.assertEqual(plan['runners'], shards.runners('main'))
+        self.assertEqual([(s['size'], s['ops']) for s in plan['shards']],
+                         [('small', 'status-clean'), ('go', 'status-clean')])
+        runs = [dict(head_sha='x', head_branch=ref, path='fori-bench.yml')]
+        with patch.object(join.sp, 'check_output', return_value=json.dumps([dict(workflow_runs=runs)])) as api:
+            self.assertEqual(list(join.artifacts('x')), [])
+            self.assertEqual(api.call_count, 1)
+
+    def test_status_cache_does_not_replace_fixture_cache(self):
+        git = shutil.which(os.getenv('FORI_GIT', 'git'))
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(git), create=True), patch.object(bench, 'TINY', True), \
+                patch.object(bench, 'launcher'), patch.object(bench, 'machine', return_value={'cpu': 'test'}), \
+                patch.object(bench, 'fixture', wraps=bench.fixture) as fixture, \
+                patch.object(bench, 'measure', return_value=dict(wall_ns=1)), \
+                patch.object(bench, 'prime_cache', side_effect=lambda root, a, cmd, out, save: ({}, save('uc'))), \
+                patch.object(sys, 'argv', ['bench', '--a', git, '--b', git, '--json', 'samples.json',
+                                           '--ops', 'status-clean', '--sizes', 'small', 'go', '--cache', 'packs']):
+            bench.main()
+            self.assertEqual([call.args[2] for call in fixture.call_args_list], [Path.cwd() / 'packs'] * 2)
+            rows = json.loads(Path('samples.json').read_bytes())
+            self.assertEqual([row.get('index_age', {}).get('files') for row in rows], [110, None, 110, None])
 
     def test_linked_indexes(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp):

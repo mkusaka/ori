@@ -673,7 +673,7 @@ def main():
                         status = ['status', '--porcelain=v2', '-z']
                         expected = git('--no-optional-locks', *status)
                         git('config', 'core.untrackedCache', 'true')
-                        cache, restore = prime_cache(root, A, status, expected, save)
+                        cache_probe, restore = prime_cache(root, A, status, expected, save)
                         restores = (restore, plain)
                     elif ref == 'watcher':
                         restores = watcher(root)
@@ -696,13 +696,17 @@ def main():
                             state="ok",
                         )
                         if ref == 'untrackedCache':
-                            row['cache_probe'] = cache
+                            row['cache_probe'] = cache_probe
                         try:
                             run(row, commands, data, restores, args, faults=compare_cold)
                         finally:
                             if ref == 'watcher':
                                 git('-c', 'core.fsmonitor=true', 'fsmonitor--daemon', 'stop')
                         plain()
+                        if label == 'status-clean' and ref == 'plain' and not cold:
+                            import status_age
+
+                            row['index_age'] = status_age.observe(status_age.entries(git))
                         rows.append(row)
                         output.write_text(json.dumps(rows))
 

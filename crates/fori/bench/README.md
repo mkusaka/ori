@@ -197,6 +197,27 @@ with a 25-minute timeout. Immutable packs are cached by size, OS and Git base;
 bump the workflow cache version when changing fixture revisions. Use a
 case-sensitive volume for the kernel. `--cold` also drops Linux file caches
 on a disposable runner. It requires sudo; don't use it on a shared machine.
+Warm plain `status-clean` records `index_age` after restoring the original
+snapshot following the pairs. At the default whole-second precision, a
+regular entry whose stored mtime is at least the index mtime may need a
+content check. `files`, `racy` and `racy_bytes` count regular entries,
+eligible entries and their stored sizes, not actual reads. Neither client
+is given an artificially aged index in this row. The summary shows each
+job separately: even on the same CPU two checkouts can fall on opposite
+sides of a timestamp boundary. Older archives lack these counts.
+
+`fori-ci/bench-age-*` isolates this effect on small and Go. It rotates
+three warm clean-status controls across five jobs per OS (20 pairs each).
+`original` uses the checkout index unchanged. `settled` sets the disposable
+index mtime one second beyond the newest regular entry. `racy` sets it to
+the earliest regular entry's second. The tracked files and index contents
+are identical across controls. The shifted times are synthetic, not a
+model of how often an ordinary checkout is racy. On Linux a separate
+postflight counts distinct regular tracked paths opened under `strace -y`;
+Git must open more in the racy case. Paths not decoded by strace may be
+missed. macOS has no open count here. Compare controls within the same
+job; none of these diagnostic rows contributes to the DESIGN gate.
+
 For HEAD and clean status with a cold control, both warm and cold `samples.json`
 pairs include per-start `wait4` means: minor and major faults, system CPU seconds
 (part of total CPU), input blocks and voluntary and involuntary context switches.
