@@ -40,8 +40,8 @@ pub(crate) fn objects<H: HashKind>(
         overrides.shallow(id);
     }
     let history = &mut History::new(store, overrides);
-    // A negotiated common commit excludes its whole closure, including
-    // identical content at a different path that the linear diff would send.
+    // Negotiation excludes the whole common closure, not just objects
+    // visible in the changed directories of the boundary snapshot.
     if !negotiated
         && !by_path
         && let ([tip], [base]) = (tips, bases)
@@ -134,30 +134,60 @@ fn linear<H: HashKind>(
     }
     let mut reader = store.reader();
     let mut seen = HashSet::new();
+    let mut have = HashSet::from([boundary]);
+    let mut added = Vec::new();
+    let mut revisit = false;
     let (mut old, mut new) = (Vec::new(), Vec::new());
     let mut cached = None;
-    while let Some((id, prior)) = trees.pop() {
-        if Some(id) == prior || !seen.insert(id) {
+    // Finish paired directories first. A subtree under a new name may be
+    // present in a different changed directory, even in a partial clone.
+    while let Some((id, prior)) = trees.pop().or_else(|| if revisit { None } else { added.pop() }) {
+        if have.contains(&id) || !seen.insert(id) {
             continue;
         }
-        plan.ids.push(id);
-        if reader.read(&id, &mut new)? != ObjectKind::Tree {
-            return Err(Error::corrupt("expected tree"));
-        }
-        if let Some(other) = prior {
-            plan.bases.push(other);
-            if prior != cached {
-                if reader.read(&other, &mut old)? != ObjectKind::Tree {
-                    return Err(Error::corrupt("expected tree"));
+        if let Some(other) = prior
+            && prior != cached
+        {
+            cached = None;
+            match reader.read(&other, &mut old) {
+                Ok(ObjectKind::Tree) => {
+                    cached = prior;
+                    plan.bases.push(other);
+                    // Mark the whole level, including removed and trailing entries.
+                    // A gitlink names a commit in another repository, not a HAVE.
+                    for entry in TreeIter::<H>::new(&old) {
+                        let item = entry?.item;
+                        if item.mode == 0o160000 {
+                            continue;
+                        }
+                        have.insert(item.id);
+                        if item.mode == DIRECTORY && seen.contains(&item.id) {
+                            revisit = true;
+                        }
+                    }
                 }
-                cached = prior;
+                Ok(_) => return Err(Error::corrupt("expected tree")),
+                // Without the old tree, send this entire new directory instead.
+                Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => (),
+                Err(e) => return Err(e),
             }
         }
-        let mut before = TreeIter::<H>::new(if prior.is_some() { &old } else { &[] });
+        plan.ids.push(id);
+        match reader.read(&id, &mut new) {
+            Ok(ObjectKind::Tree) => (),
+            Ok(_) => return Err(Error::corrupt("expected tree")),
+            // A later directory may prove the missing subtree is already remote.
+            Err(e) if prior.is_some() && matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                revisit = true;
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let mut before = TreeIter::<H>::new(if prior.is_some() && prior == cached { &old } else { &[] });
         let mut left = before.next().transpose()?;
         for entry in TreeIter::<H>::new(&new) {
             let right = entry?;
-            if right.item.mode == 0o160000 {
+            if right.item.mode == 0o160000 || have.contains(&right.item.id) {
                 continue;
             }
             let compare =
@@ -166,16 +196,22 @@ fn linear<H: HashKind>(
                 left = before.next().transpose()?;
             }
             let other = left.filter(|e| compare(e).is_eq() && e.item.mode != 0o160000).map(|e| e.item.id);
-            if other == Some(right.item.id) {
-                continue;
-            }
             if right.item.mode == DIRECTORY {
-                trees.push((right.item.id, other));
+                let pending = if other.is_some() { &mut trees } else { &mut added };
+                pending.push((right.item.id, other));
             } else if seen.insert(right.item.id) {
                 plan.ids.push(right.item.id);
                 plan.bases.extend(other);
             }
         }
+    }
+    if revisit {
+        // A late tree mark can invalidate a whole branch of the walk. Recompute
+        // from the tip to retain shared children and require every remaining link.
+        have.insert(base);
+        plan.ids = closure_with_hints(store, history, &[tip], &mut have, None)?;
+    } else {
+        plan.ids.retain(|id| !have.contains(id));
     }
     plan.bases.sort_unstable();
     plan.bases.dedup();

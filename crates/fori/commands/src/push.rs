@@ -555,9 +555,26 @@ fn push_url<H: HashKind>(
     if opts.verbosity > 0 && !opts.preview {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
+    let mut patterns = send::Patterns::default();
+    if opts.tags {
+        patterns.parse::<H>(b"refs/tags/*", false)?;
+    }
+    let mut singles = Vec::new();
+    let mut args = specs.iter().copied();
+    while let Some(spec) = args.next() {
+        if explicit && spec == b"tag" {
+            singles.push(spec);
+            singles.push(args.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?);
+        } else if !patterns.parse::<H>(spec, opts.delete)? {
+            singles.push(spec);
+        }
+    }
+    if opts.prune {
+        patterns.check_prune()?;
+    }
     // A custom receiver may have effects even before it advertises refs.
     if receive.is_some() && !opts.delete && !opts.plumbing {
-        let mut sources = specs.iter().copied();
+        let mut sources = singles.iter().copied();
         while let Some(spec) = sources.next() {
             let tag;
             let src = if explicit && spec == b"tag" {
@@ -712,26 +729,28 @@ fn push_url<H: HashKind>(
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if opts.mirror {
         plan.mirror(&*refs, &advertised)?;
-    } else if let Some(spec) = default_spec {
-        plan.expand(ctx, &*refs, &advertised, spec, false, opts.prune)?;
+    } else if let Some(spec) = default_spec
+        && !patterns.parse::<H>(spec, false)?
+    {
+        plan.expand(ctx, &*refs, &advertised, spec, false)?;
     }
-    let child_specs = (opts.recursion != Recursion::No).then(|| specs.clone());
-    let mut specs = specs.into_iter();
+    let child_specs = (opts.recursion != Recursion::No).then_some(specs);
+    let mut specs = singles.into_iter();
     while let Some(spec) = specs.next() {
         if explicit && spec == b"tag" {
             let name = specs.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
             let full = [b"refs/tags/".as_slice(), name].concat();
-            plan.expand(ctx, &*refs, &advertised, &full, opts.delete, false)?;
+            plan.expand(ctx, &*refs, &advertised, &full, opts.delete)?;
             continue;
         }
         let index = plan.rows.len();
-        plan.expand(ctx, &*refs, &advertised, spec, opts.delete, opts.prune)?;
-        if explicit && !opts.delete && !spec.contains(&b':') && !spec.contains(&b'*') && !spec.starts_with(b"+") {
+        plan.expand(ctx, &*refs, &advertised, spec, opts.delete)?;
+        if explicit && !opts.delete && !spec.contains(&b':') && !spec.starts_with(b"+") {
             plan.remap(index, &configured, ctx)?;
         }
     }
-    if opts.tags {
-        plan.expand(ctx, &*refs, &advertised, b"refs/tags/*:refs/tags/*", false, opts.prune)?;
+    if !opts.mirror {
+        plan.patterns(&*refs, &advertised, &patterns, opts.prune)?;
     }
     // A receiver can block on advertisement while another writer advances HEAD.
     if let Some(tip) = selected.id {
@@ -745,12 +764,13 @@ fn push_url<H: HashKind>(
     if follow_tags && !opts.mirror {
         plan.follow_tags(ctx, &store, &*refs, &advertised)?;
     }
+    // Git filters the entire destination list, including unmatched advertisements.
+    plan.exclude(&patterns);
+    let destinations = || listing.advertised().filter(|(name, _)| !patterns.excluded(name));
     let mut order = HashMap::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
         let name = plan.name(&candidate.dest)?;
-        if order.insert(name, usize::MAX).is_some() {
-            eprintln!("error: dst ref {} receives from more than one src", String::from_utf8_lossy(name));
-        }
+        order.insert(name, usize::MAX);
     }
     if setup && !config::names(config).contains(remote.name) {
         return Err(Error::unsupported("setting upstream without a named remote"));
@@ -771,7 +791,7 @@ fn push_url<H: HashKind>(
         && matches!(plan.rows.as_slice(), [row] if !row.id.is_null()
             && advertised.get(plan.name(&row.dest)?) == Some(&row.id));
     if !unchanged {
-        bases.extend(listing.advertised().map(|(_, id)| id));
+        bases.extend(destinations().map(|(_, id)| id));
         bases.sort_unstable();
         bases.dedup();
         let mut present = Vec::new();
@@ -826,7 +846,7 @@ fn push_url<H: HashKind>(
     // Git remote.c:match_push_refs updates advertised refs in place and
     // appends new destinations in the order given on the command line.
     if rows.len() > 1 {
-        for (i, (name, _)) in listing.advertised().enumerate() {
+        for (i, (name, _)) in destinations().enumerate() {
             if let Some(slot) = order.get_mut(name) {
                 *slot = i;
             }
@@ -907,7 +927,7 @@ fn push_url<H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
-    if rows.is_empty() && advertised.is_empty() {
+    if rows.is_empty() && destinations().next().is_none() {
         session.finish().map_err(transfer::transport_error)?;
         eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
         return Ok(if opts.plumbing { ExitStatus::Fatal } else { ExitStatus::Failure });
@@ -963,21 +983,23 @@ fn push_url<H: HashKind>(
                     return selection_failure(error, partial);
                 }
             };
-        if partial {
+        // An advertised tree proves peer ownership, not local availability
+        // as a delta source. Drop missing candidates before starting the pack.
+        if opts.thin || partial {
             crate::pack_objects::available_bases(&store, &mut objects.bases)?;
-            if opts.depth == 0 {
-                match transfer::promisor::ensure(ctx, &store, objects.ids.clone()) {
-                    Ok(true) => refreshed = Some(ctx.objects::<H>()?),
-                    Ok(false) => (),
-                    Err(error) => {
-                        session.finish().map_err(transfer::transport_error)?;
-                        let status = selection_failure(error, partial)?;
-                        eprintln!(
-                            "error: failed to push some refs to '{}'",
-                            String::from_utf8_lossy(&transfer::anonymize(url))
-                        );
-                        return Ok(status);
-                    }
+        }
+        if partial && opts.depth == 0 {
+            match transfer::promisor::ensure(ctx, &store, objects.ids.clone()) {
+                Ok(true) => refreshed = Some(ctx.objects::<H>()?),
+                Ok(false) => (),
+                Err(error) => {
+                    session.finish().map_err(transfer::transport_error)?;
+                    let status = selection_failure(error, partial)?;
+                    eprintln!(
+                        "error: failed to push some refs to '{}'",
+                        String::from_utf8_lossy(&transfer::anonymize(url))
+                    );
+                    return Ok(status);
                 }
             }
         }
@@ -1133,7 +1155,7 @@ fn push_url<H: HashKind>(
         }
     }
     if opts.helper_status {
-        let status = helper_status(&listing, &rows, out);
+        let status = helper_status(destinations().map(|(name, _)| name), &rows, out);
         return Ok(if exit_failed { ExitStatus::Failure } else { status });
     }
     let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)?;
@@ -1254,7 +1276,11 @@ fn promised_tree_failure_is_not_a_fatal_command_error() {
     assert!(selection_failure(Error::unsupported("object selection"), true).is_err());
 }
 
-fn helper_status<H: HashKind>(listing: &Listing<H>, rows: &[Row<'_, H>], out: &mut Vec<u8>) -> ExitStatus {
+fn helper_status<'a, H: HashKind>(
+    destinations: impl Iterator<Item = &'a [u8]>,
+    rows: &[Row<'_, H>],
+    out: &mut Vec<u8>,
+) -> ExitStatus {
     let mut remaining: HashMap<_, _> = rows.iter().map(|r| (r.change.name, r)).collect();
     let mut failure = false;
     let mut emit = |name: &[u8], row: Option<&Row<'_, H>>| {
@@ -1280,7 +1306,7 @@ fn helper_status<H: HashKind>(listing: &Listing<H>, rows: &[Row<'_, H>], out: &m
         }
         out.push(b'\n');
     };
-    for (name, _) in listing.advertised() {
+    for name in destinations {
         emit(name, remaining.remove(name));
     }
     for row in rows {
