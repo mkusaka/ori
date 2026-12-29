@@ -51,7 +51,7 @@ pub(super) fn write<H: HashKind>(
             let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
             let mut output = BufWriter::new(&mut file);
             let (checksum, stats) =
-                match store.write_named_pack_stats(ids, &[], &selection.names, &encoding, &mut output) {
+                match store.write_named_pack_stats(ids, &[], &selection.hints.names, &encoding, &mut output) {
                     Ok(written) => written,
                     Err(err) if encoding.reuse_objects && matches!(err.reason(), fori_core::Reason::Corrupt(_)) => {
                         // Discard the entire unpublished attempt. Rebuild from verified

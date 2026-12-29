@@ -1,0 +1,184 @@
+use super::{Missing, Plan};
+use crate::{Context, count_objects, fsck, prune, prune_packed};
+use fori_core::{Error, HashKind, Id, ObjectKind, Reason, Result};
+use fori_odb::ObjectStore;
+use std::collections::{BTreeSet, HashSet};
+use std::io::BufRead;
+use std::os::unix::ffi::OsStrExt;
+use std::path::PathBuf;
+
+// Use the same worktree, ref/log and index readers as prune::mark_for_pack.
+pub(super) fn roots<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    plan: &Plan,
+    ids: &mut Vec<Id<H>>,
+) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let dirs = fsck::worktrees(layout)?;
+    if plan.all || plan.reflog {
+        fsck::reference_roots(ctx, &dirs, plan.reflog, |id, source| {
+            if plan.all || matches!(source, fsck::Root::Log(..)) {
+                ids.push(id);
+            }
+        })?;
+    }
+    if plan.indexed {
+        for dir in dirs {
+            let index = if dir == layout.git_dir { layout.index_file.clone() } else { dir.join("index") };
+            fsck::index_roots(store, &dir, &index, |id, _, _| ids.push(id))?;
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(super) struct Sources<H: HashKind> {
+    excluded: Vec<prune_packed::Pack<H>>,
+    pub(super) promised: HashSet<Id<H>>,
+}
+
+impl<H: HashKind> Sources<H> {
+    pub(super) fn load(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        plan: &Plan,
+        input: &mut impl BufRead,
+        ids: &mut Vec<Id<H>>,
+    ) -> Result<Self> {
+        let mut sources = Self::default();
+        let promises = (plan.exclude_promisor || plan.missing == Missing::Promisor) && fsck::has_promisor(ctx)?;
+        let mut positive = BTreeSet::new();
+        let mut negative = BTreeSet::new();
+        if plan.stdin_packs {
+            for line in input.split(b'\n') {
+                let line = line.map_err(|e| Error::io("read pack list", "stdin", e))?;
+                let name = line.strip_suffix(b"\r").unwrap_or(&line);
+                if let Some(name) = name.strip_prefix(b"^") {
+                    negative.insert(name.to_vec());
+                } else if !name.is_empty() {
+                    positive.insert(name.to_vec());
+                }
+            }
+        }
+        let mut found = HashSet::new();
+        let mut bytes = Vec::new();
+        let mut links = BTreeSet::new();
+        for (i, dir) in store.dirs().enumerate() {
+            let borrowed = plan.local && i != 0;
+            if !borrowed && !plan.honor_keep && plan.keep.is_empty() && !plan.stdin_packs && !promises {
+                continue;
+            }
+            for mut pack in prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
+                let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?;
+                let include = positive.contains(name.as_bytes());
+                let exclude = negative.contains(name.as_bytes());
+                if include || exclude {
+                    found.insert(name.as_bytes().to_vec());
+                }
+                let marker = |ext| prune_packed::Stamp::get(&pack.path.with_extension(ext)).map(|s| s.is_some());
+                let omit = borrowed || exclude || plan.keep.contains(name) || (plan.honor_keep && marker("keep")?);
+                if (promises || (include && plan.exclude_promisor)) && marker("promisor")? {
+                    if include && plan.exclude_promisor {
+                        return Err(Error::invalid(format!(
+                            "packfile {} is a promisor but --exclude-promisor-objects was given",
+                            pack.path.display()
+                        )));
+                    }
+                    // Only verified pack members and their direct links are promised.
+                    pack.verify()?;
+                    for row in 0..pack.catalog.count() {
+                        let id = pack.catalog.id(row)?;
+                        sources.promised.insert(id);
+                        if store.header(&id)?.0 != ObjectKind::Blob {
+                            let kind = store.read(&id, &mut bytes)?;
+                            fsck::links(kind, &bytes, false, |child, _| {
+                                links.insert(child);
+                            })?;
+                        }
+                    }
+                }
+                if omit {
+                    sources.excluded.push(pack);
+                } else if include && !plan.incremental {
+                    for row in 0..pack.catalog.count() {
+                        ids.push(pack.catalog.id(row)?);
+                    }
+                }
+            }
+        }
+        // A direct link is a promise if absent, not a reason to hide a
+        // present local object reached independently of the promisor pack.
+        for id in links {
+            if plan.exclude_promisor && !sources.promised.contains(&id) {
+                match store.header(&id) {
+                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),
+                    Err(e) => return Err(e),
+                    Ok(_) => continue,
+                }
+            }
+            sources.promised.insert(id);
+        }
+        if let Some(name) = positive.union(&negative).find(|name| !found.contains(*name)) {
+            return Err(Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name))));
+        }
+        if plan.stdin_packs && plan.unpacked {
+            let packed = plan.incremental.then(|| store.pack_membership()).transpose()?;
+            count_objects::loose_files::<H>(&ctx.repo.layout.objects_dir, |_, id| {
+                if let Some(id) = id {
+                    if let Some(contains) = &packed
+                        && contains(&id)?
+                    {
+                        return Ok(());
+                    }
+                    ids.push(id);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(sources)
+    }
+
+    // Exclusions affect output membership, not traversal. A local copy does
+    // not override a duplicate in a kept pack or an alternate.
+    pub(super) fn filter(&self, store: &ObjectStore<H>, plan: &Plan, ids: &mut Vec<Id<H>>) -> Result<()> {
+        let missing = plan.revs && plan.missing != Missing::Error;
+        if !missing && self.excluded.is_empty() && !plan.local {
+            return Ok(());
+        }
+        let mut path = PathBuf::new();
+        let mut reader = store.reader();
+        let mut kept = 0;
+        'objects: for i in 0..ids.len() {
+            let id = ids[i];
+            if plan.local {
+                for dir in store.dirs().skip(1) {
+                    prune::loose_path(dir, id, &mut path)?;
+                    if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+                        continue 'objects;
+                    }
+                }
+            }
+            for pack in &self.excluded {
+                if pack.catalog.find(&id)?.is_some() {
+                    continue 'objects;
+                }
+            }
+            if missing && (plan.missing == Missing::Any || self.promised.contains(&id)) {
+                match reader.header(&id) {
+                    Err(e) if matches!(e.reason(), Reason::Missing(_)) => continue,
+                    result => {
+                        result?;
+                    }
+                }
+            }
+            ids[kept] = id;
+            kept += 1;
+        }
+        ids.truncate(kept);
+        if !self.excluded.iter().all(|p| p.unchanged()) {
+            return Err(Error::invalid("excluded pack changed during selection"));
+        }
+        Ok(())
+    }
+}

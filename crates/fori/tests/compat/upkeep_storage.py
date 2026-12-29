@@ -944,6 +944,97 @@ def check_filter_preflight(repo, tool):
             assert repo.state(raw=True) == before
 
 
+def pack_members(repo, tool, *flags, data=b''):
+    results = []
+    for binary in (repo.git, tool):
+        code, pack, err = repo.call(binary, ['pack-objects', '--stdout', *flags], data)
+        assert code == 0, (flags, code, err)
+        path = repo.write('result.pack', pack)
+        repo.setup('index-pack', path.name)
+        index = path.with_suffix('.idx')
+        results.append(sorted(line.split()[1] for line in repo.setup('show-index', data=index.read_bytes()).splitlines()))
+        index.unlink()
+        path.unlink()
+    assert results[0] == results[1], (flags, results)
+    return results[1]
+
+
+def check_pack_sources(repo, tool):
+    seed(repo)
+    repo.setup('commit', '--allow-empty', '-qm', 'reflog only')
+    graft = repo.write('.git/info/grafts', repo.setup('rev-parse', 'HEAD'))
+    pack_members(repo, tool, '--revs', '--keep-true-parents', data=b'HEAD\n')
+    graft.unlink()
+    repo.setup('reset', '--hard', 'HEAD^')
+    repo.write('staged', b'staged')
+    repo.setup('add', 'staged')
+    pack_members(repo, tool, '--all', '--reflog', '--indexed-objects', '--keep-true-parents', '--non-empty')
+    pack_members(repo, tool, '--indexed-objects')
+    pack_members(repo, tool, '--reflog')
+    for binary in (repo.git, tool):
+        code, out, err = repo.call(binary, ['pack-objects', '--non-empty', 'empty'])
+        assert not code and not out and not list(repo.root.glob('empty-*')), err
+
+    ids = [repo.setup('hash-object', '-w', '--stdin', data=bytes([i])) for i in range(4)]
+    stem = '.git/objects/pack/pack'
+    a, b = [repo.setup('pack-objects', stem, data=data).strip().decode() for data in (b''.join(ids), ids[0])]
+    repo.write(f'{stem}-{b}.keep', b'')
+    pack_members(repo, tool, '--honor-pack-keep', data=b''.join(ids))
+    lines = f'pack-{a}.pack\n^pack-{b}.pack\n'.encode()
+    pack_members(repo, tool, '--stdin-packs', data=lines)
+    pack_members(repo, tool, '--stdin-packs', '--unpacked', data=lines)
+    repo.setup('init', '-q', '--bare', '--object-format='+repo.algo, '../alternate')
+    for i in (1, 2):
+        repo.setup('-C', '../alternate', 'hash-object', '-w', '--stdin', data=bytes([i]))
+    repo.setup('-C', '../alternate', 'pack-objects', 'objects/pack/pack', data=ids[1])
+    repo.setup('-C', '../alternate', 'prune-packed')
+    repo.write('.git/objects/info/alternates', b'../../../alternate/objects\n')
+    assert pack_members(repo, tool, '--local', '--honor-pack-keep', data=b''.join(ids)) == [ids[3].strip()]
+
+
+def check_pack_filters(repo, tool):
+    seed(repo)
+    repo.write('left/shared', b'same')
+    repo.write('right/shared', b'same')
+    repo.write('deep/right/shared', b'same')
+    repo.write('pattern', b'/right/\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'shared trees')
+    for spec in ('tree:0', 'tree:1', 'tree:2', 'object:type=tree', 'object:type=blob',
+                 'sparse:oid=HEAD:pattern', 'combine:tree:2+blob:none'):
+        pack_members(repo, tool, '--revs', '--filter='+spec, data=b'HEAD\n')
+    pack_members(repo, tool, '--revs', '--filter=tree:0', data=repo.setup('rev-parse', 'HEAD^{tree}'))
+    pack_members(repo, tool, '--all', '--filter=tree:2', '--filter=blob:limit=7')
+    pack_members(repo, tool, '--revs', '--path-walk', '--filter=sparse:oid=HEAD:pattern', data=b'HEAD\n')
+    pack_members(repo, tool, '--all', '--path-walk', '--use-bitmap-index')
+
+
+def check_pack_missing(repo, tool):
+    missing = repo.setup('hash-object', '--stdin', data=b'absent').strip()
+    tree = repo.setup('mktree', '--missing', data=b'100644 blob '+missing+b'\tfile\n')
+    pack_members(repo, tool, '--revs', '--missing=allow-any', data=tree)
+    pack_members(repo, tool, '--revs', '--missing=allow-any', '--filter=blob:limit=20', data=tree)
+    for mode in ('print', 'error', 'allow-promisor'):
+        for binary in (repo.git, tool):
+            status, _, err = repo.call(binary, ['pack-objects', '--revs', '--stdout', '--missing='+mode], tree)
+            assert status == 128 and b'not supported by fori' not in err, (mode, status, err)
+    digest = repo.setup('pack-objects', '.git/objects/pack/pack', data=tree).strip().decode()
+    repo.write(f'.git/objects/pack/pack-{digest}.promisor', b'')
+    repo.setup('config', 'remote.origin.promisor', 'true')
+    pack_members(repo, tool, '--revs', '--missing=allow-promisor', data=tree)
+    assert not pack_members(repo, tool, '--revs', '--exclude-promisor-objects', data=tree)
+    seed(repo)
+    digest = repo.setup('pack-objects', '.git/objects/pack/pack', data=repo.setup('rev-parse', 'HEAD')).strip().decode()
+    repo.write(f'.git/objects/pack/pack-{digest}.promisor', b'')
+    repo.setup('commit', '--allow-empty', '-qm', 'local')
+    # The same tree is linked from both a local and a promised commit.
+    assert len(pack_members(repo, tool, '--revs', '--exclude-promisor-objects', data=b'HEAD\n')) == 3
+    name = missing.decode()
+    repo.write(f'.git/objects/{name[:2]}/{name[2:]}', b'corrupt')
+    status, _, err = repo.call(tool, ['pack-objects', '--revs', '--stdout', '--missing=allow-promisor'], tree)
+    assert status == 128 and b'not supported by fori' not in err, err
+
+
 def check_empty_midx(repo, tool):
     refs = repo.setup('rev-parse', '--show-ref-format').strip().decode()
     repo.setup('init', '-q', '--bare', '--object-format=' + repo.algo, '--ref-format=' + refs, '../empty.git')
@@ -1219,7 +1310,8 @@ def main():
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
-    cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag'])
+    cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
+                  'pack-sources', 'pack-missing', 'pack-filters'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1234,6 +1326,12 @@ def main():
                 check_local_tag(repo, args.fori.resolve())
             elif case == 'filter-options':
                 check_filter_options(repo, args.fori.resolve())
+            elif case == 'pack-sources':
+                check_pack_sources(repo, args.fori.resolve())
+            elif case == 'pack-missing':
+                check_pack_missing(repo, args.fori.resolve())
+            elif case == 'pack-filters':
+                check_pack_filters(repo, args.fori.resolve())
             elif case == 'cruft-geometry':
                 check_cruft_geometry(repo, args.fori.resolve())
             elif case == 'local-cruft':

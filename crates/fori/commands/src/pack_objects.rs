@@ -1,9 +1,9 @@
 use crate::{Context, ExitStatus, ranges, revision};
+use filter::Filters;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{History, Tag};
-use fori_net::protocol::BlobFilter;
 use fori_odb::{ObjectStore, PackOptions};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io::{self, BufRead};
 use std::os::unix::ffi::OsStrExt;
@@ -16,10 +16,21 @@ struct Plan {
     shallow: bool,
     ignore_shallow_file: bool,
     all: bool,
+    reflog: bool,
+    indexed: bool,
+    keep_parents: bool,
+    non_empty: bool,
+    local: bool,
+    honor_keep: bool,
+    keep: HashSet<OsString>,
+    stdin_packs: bool,
+    path_walk: bool,
+    missing: Missing,
+    exclude_promisor: bool,
     unpacked: bool,
     incremental: bool,
     include_tag: bool,
-    filter: Option<BlobFilter>,
+    filter: Option<Filters>,
     index_v1: bool,
     index_offset_limit: Option<u32>,
     bitmaps: bool,
@@ -28,7 +39,17 @@ struct Plan {
     limit: u64,
 }
 mod coverage;
+mod filter;
 mod named;
+mod sources;
+
+#[derive(Default, PartialEq)]
+enum Missing {
+    #[default]
+    Error,
+    Any,
+    Promisor,
+}
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     run_with_boundary(ctx, args, false)
@@ -62,6 +83,7 @@ pub(super) fn run_with_boundary(
         },
         ..Default::default()
     };
+    let mut write_bitmap = false;
     let opts = &mut plan.opts;
     opts.compression = storage.pack_compression;
     opts.threads = storage.pack_threads.unwrap_or(0);
@@ -74,15 +96,27 @@ pub(super) fn run_with_boundary(
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
             b"--shallow" => plan.shallow = true,
+            b"--use-bitmap-index" => plan.bitmaps = true,
             b"--no-use-bitmap-index" => plan.bitmaps = false,
-            b"--all" => {
-                plan.all = true;
-                plan.revs = true;
+            b"--write-bitmap-index" | b"--write-bitmap-index-quiet" => write_bitmap = true,
+            b"--no-write-bitmap-index" => write_bitmap = false,
+            b"--all" => plan.all = true,
+            b"--reflog" => plan.reflog = true,
+            b"--indexed-objects" => plan.indexed = true,
+            b"--keep-true-parents" => plan.keep_parents = true,
+            b"--non-empty" => plan.non_empty = true,
+            b"--local" => plan.local = true,
+            b"--honor-pack-keep" => plan.honor_keep = true,
+            bytes if let Some(name) = bytes.strip_prefix(b"--keep-pack=") => {
+                plan.keep.insert(std::ffi::OsStr::from_bytes(name).to_owned());
             }
-            b"--unpacked" => {
-                plan.unpacked = true;
-                plan.revs = true;
-            }
+            b"--stdin-packs" => plan.stdin_packs = true,
+            b"--missing=error" => plan.missing = Missing::Error,
+            b"--missing=allow-any" => plan.missing = Missing::Any,
+            b"--missing=allow-promisor" => plan.missing = Missing::Promisor,
+            bytes if bytes.starts_with(b"--missing=") => return Err(Error::invalid("invalid value for --missing")),
+            b"--exclude-promisor-objects" => plan.exclude_promisor = true,
+            b"--unpacked" => plan.unpacked = true,
             b"--incremental" => plan.incremental = true,
             b"--thin" => {
                 opts.thin = true;
@@ -101,10 +135,7 @@ pub(super) fn run_with_boundary(
             b"--no-include-tag" => plan.include_tag = false,
             b"--no-filter" => plan.filter = None,
             bytes if let Some(raw) = bytes.strip_prefix(b"--filter=") => {
-                if plan.filter.is_some() {
-                    return Err(Error::unsupported("combined pack filters"));
-                }
-                plan.filter = Some(crate::transfer::receive::blob_filter(raw)?);
+                plan.filter.get_or_insert_default().add(ctx, raw)?;
             }
             bytes if let Some(raw) = bytes.strip_prefix(b"--max-pack-size=") => {
                 plan.limit = u64::try_from(revision::number(raw)?).map_err(|_| Error::invalid("invalid pack size"))?;
@@ -112,7 +143,8 @@ pub(super) fn run_with_boundary(
             bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
                 plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
             }
-            b"--no-path-walk" => (), // This traversal already walks revisions, not path groups.
+            b"--path-walk" => plan.path_walk = true,
+            b"--no-path-walk" => plan.path_walk = false,
             bytes if let Some(value) = bytes.strip_prefix(b"--window=") => opts.window = nonnegative(value)?,
             bytes if let Some(value) = bytes.strip_prefix(b"--depth=") => opts.depth = nonnegative(value)?,
             bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
@@ -127,9 +159,26 @@ pub(super) fn run_with_boundary(
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if plan.filter.is_some() {
-        if !plan.stdout || !plan.revs || plan.incremental || plan.unpacked || plan.all {
-            return Err(Error::unsupported("pack filter outside protocol revisions"));
+    if write_bitmap && !plan.stdout {
+        return Err(Error::unsupported("named pack bitmap output"));
+    }
+    plan.revs |=
+        plan.all || plan.reflog || plan.indexed || (!plan.stdin_packs && (plan.unpacked || plan.exclude_promisor));
+    if plan.path_walk && !plan.revs {
+        return Err(Error::unsupported("path walk without revisions"));
+    }
+    if plan.stdin_packs && plan.filter.is_some() {
+        return Err(Error::invalid("options '--stdin-packs' and '--filter' cannot be used together"));
+    }
+    if plan.stdin_packs && plan.revs {
+        return Err(Error::invalid("cannot use internal rev list with --stdin-packs"));
+    }
+    if let Some(filters) = &mut plan.filter {
+        if plan.path_walk {
+            filters.path_walk()?;
+        }
+        if !plan.revs || plan.unpacked || (!plan.stdout && opts.thin) {
+            return Err(Error::unsupported("pack filter outside revision traversal"));
         }
         // A partial receiver may not have the blobs below its common
         // commits. Keep this pack independent of external delta bases.
@@ -167,7 +216,26 @@ pub(super) fn run_with_boundary(
 struct Selection<H: HashKind> {
     ids: Vec<Id<H>>,
     bases: Vec<Id<H>>,
+    hints: Hints<H>,
+}
+
+#[derive(Default)]
+struct Hints<H: HashKind> {
     names: HashMap<Id<H>, u32>,
+    paths: Option<HashMap<(u32, Vec<u8>), u32>>,
+}
+
+impl<H: HashKind> Hints<H> {
+    // Nonzero IDs keep whole path groups in the same compression window
+    // even when different directories collide under the rolling name hash.
+    fn child(&mut self, prefix: u32, name: &[u8], tree: bool) -> Result<u32> {
+        if let Some(paths) = &mut self.paths {
+            let next = u32::try_from(paths.len() + 1).map_err(|_| Error::invalid("too many pack paths"))?;
+            return Ok(*paths.entry((prefix, name.to_vec())).or_insert(next));
+        }
+        let hash = name_hash(prefix, name);
+        Ok(if tree { name_hash(hash, b"/") } else { hash })
+    }
 }
 
 // Git pack-objects.h, pack_name_hash v1. Carry the prefix through the
@@ -197,6 +265,9 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         let _enumerate = fori_core::trace::region("pack-objects", "enumerate-objects");
         select(ctx, &store, &plan, io::stdin().lock())?
     };
+    if plan.non_empty && selection.ids.is_empty() {
+        return Ok(ExitStatus::Success);
+    }
     if plan.progress && !selection.ids.is_empty() {
         let count = selection.ids.iter().collect::<HashSet<_>>().len();
         eprintln!("Enumerating objects: {}, done.", selection.ids.len());
@@ -206,7 +277,9 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
     let stats = if let Some(name) = &plan.prefix {
         named::write(ctx, &store, &plan, name, selection)?
     } else {
-        store.write_named_pack_stats(&selection.ids, &selection.bases, &selection.names, &plan.opts, &mut ctx.out)?.1
+        store
+            .write_named_pack_stats(&selection.ids, &selection.bases, &selection.hints.names, &plan.opts, &mut ctx.out)?
+            .1
     };
     fori_core::trace::number("pack-objects", "write_pack_file/wrote", stats.objects);
     drop(write);
@@ -255,7 +328,12 @@ fn select<H: HashKind>(
     mut input: impl BufRead,
 ) -> Result<Selection<H>> {
     let mut selection = Selection::default();
-    let packed = (plan.unpacked || plan.incremental).then(|| store.pack_membership()).transpose()?;
+    if plan.path_walk {
+        selection.hints.paths = Some(HashMap::new());
+    }
+    let mut sources = sources::Sources::load(ctx, store, plan, &mut input, &mut selection.ids)?;
+    let packed =
+        ((plan.unpacked && !plan.stdin_packs) || plan.incremental).then(|| store.pack_membership()).transpose()?;
     let include = |id: &Id<H>| -> Result<bool> {
         match &packed {
             Some(in_pack) => Ok(!in_pack(id)?),
@@ -264,6 +342,7 @@ fn select<H: HashKind>(
     };
     let mut shallow = if plan.shallow {
         let mut overrides = fori_history::Overrides::default();
+        overrides.keep_true_parents = plan.keep_parents;
         ranges::read_grafts(ctx, &mut overrides)?;
         if !plan.ignore_shallow_file {
             overrides.read_shallow(&ranges::optional(&ctx.repo.layout.common_dir.join("shallow"))?)?;
@@ -272,22 +351,24 @@ fn select<H: HashKind>(
     } else {
         None
     };
-    let mut history = if plan.revs && !plan.shallow { Some(ranges::history(ctx, store)?) } else { None };
+    let mut history = if plan.revs && !plan.shallow {
+        let mut overrides = ranges::replacements(ctx)?;
+        overrides.keep_true_parents = plan.keep_parents;
+        Some(ranges::history_with(ctx, store, overrides)?)
+    } else {
+        None
+    };
     let mut range = ranges::Range::default();
-    if plan.all {
-        ranges::ref_pages(revision::refs::<H>(&ctx.repo.layout)?.as_ref(), b"refs/", |page| {
-            selection.ids.extend(page.rows().map(|row| row.id));
-            Ok(())
-        })?;
-        if let Some(head) = revision::head(&ctx.repo.layout)?.id {
-            selection.ids.push(head);
-        }
+    if plan.all || plan.reflog || plan.indexed {
+        sources::roots(ctx, store, plan, &mut selection.ids)?;
     }
     let mut line = Vec::new();
     let mut inverted = false;
     loop {
         line.clear();
-        if input.read_until(b'\n', &mut line).map_err(|e| Error::io("read pack list", "stdin", e))? == 0 {
+        if plan.stdin_packs
+            || input.read_until(b'\n', &mut line).map_err(|e| Error::io("read pack list", "stdin", e))? == 0
+        {
             break;
         }
         let raw = line.as_slice();
@@ -353,7 +434,7 @@ fn select<H: HashKind>(
                 continue;
             }
             if !name.is_empty() {
-                selection.names.entry(id).or_insert_with(|| name_hash(0, name));
+                selection.hints.names.entry(id).or_insert_with(|| name_hash(0, name));
             }
             if base.is_some() {
                 selection.bases.push(id);
@@ -394,14 +475,14 @@ fn select<H: HashKind>(
                 selection.bases.truncate(kept);
             }
         }
-        let mut seen = HashSet::new();
+        let mut seen = if plan.exclude_promisor { std::mem::take(&mut sources.promised) } else { HashSet::new() };
         let haves = std::mem::take(&mut selection.bases);
         let excluded = walk(
             store,
             &mut history,
             &haves,
             &mut seen,
-            (plan.opts.thin && plan.bitmaps).then_some(&mut selection.names),
+            (plan.opts.thin && plan.bitmaps).then_some(&mut selection.hints),
             |_| Ok(true),
             Walk::Have,
         )?;
@@ -415,24 +496,25 @@ fn select<H: HashKind>(
                 &mut history,
                 &haves,
                 &mut HashSet::new(),
-                Some(&mut selection.names),
+                Some(&mut selection.hints),
                 |_| Ok(true),
                 Walk::Boundary,
             )?
         } else {
             excluded
         };
-        let mode = match plan.filter {
+        let mode = match &plan.filter {
             Some(filter) => Walk::Filtered(filter),
             None if plan.unpacked => Walk::Unpacked,
             None => Walk::Required,
         };
         selection.ids =
-            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names), include, mode)?;
+            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.hints), include, mode)?;
     }
     if plan.include_tag && !selection.ids.is_empty() {
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;
     }
+    sources.filter(store, plan, &mut selection.ids)?;
     Ok(selection)
 }
 
@@ -505,14 +587,14 @@ pub(crate) fn closure<H: HashKind>(
     walk(store, history, roots, seen, None, |_| Ok(true), Walk::Required)
 }
 
-enum Walk {
+enum Walk<'a> {
     Required,
-    Filtered(BlobFilter),
+    Filtered(&'a Filters),
     Unpacked,
     Have,
     Boundary,
 }
-impl Walk {
+impl Walk<'_> {
     // A peer's negative tip need not have a complete local closure. Do
     // not nominate an absent ancestor as a thin base, or suppress errors
     // if the same object is required by a positive traversal.
@@ -526,12 +608,18 @@ fn walk<H: HashKind>(
     history: &mut History<'_, H>,
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
-    mut names: Option<&mut HashMap<Id<H>, u32>>,
+    mut names: Option<&mut Hints<H>>,
     include: impl Fn(&Id<H>) -> Result<bool>,
-    mode: Walk,
+    mode: Walk<'_>,
 ) -> Result<Vec<Id<H>>> {
+    let filter = match mode {
+        Walk::Filtered(f) => Some(f),
+        _ => None,
+    };
+    let sparse = filter.is_some_and(Filters::sparse);
+    let mut explicit = HashSet::new();
     let mut result = Vec::new();
-    let mut trees = Vec::new();
+    let mut trees = VecDeque::new();
     let mut commits = Vec::new();
     let mut bytes = Vec::new();
     let mut reader = store.reader();
@@ -540,11 +628,14 @@ fn walk<H: HashKind>(
         while !seen.contains(&id) {
             match reader.header(&id)?.0 {
                 ObjectKind::Commit => {
+                    if filter.is_some_and(|f| !f.accepts(ObjectKind::Commit, 0)) {
+                        explicit.insert(id);
+                    }
                     commits.push(history.position(id)?);
                     break;
                 }
                 ObjectKind::Tree => {
-                    trees.push((id, 0));
+                    trees.push_back((id, 0, None, Vec::new()));
                     break;
                 }
                 ObjectKind::Blob => {
@@ -578,25 +669,39 @@ fn walk<H: HashKind>(
             result => result?,
         };
         let show = include(&id)?;
-        if show {
+        if show && (explicit.contains(&id) || filter.is_none_or(|f| f.accepts(ObjectKind::Commit, 0))) {
             result.push(id);
         }
         // --unpacked skips a packed commit's tree, but not its parents.
         // --incremental filters the output without pruning the walk.
         if show || !matches!(mode, Walk::Unpacked) {
-            trees.push((commit.tree, 0));
+            trees.push_back((commit.tree, 0, Some(0usize), Vec::new()));
         }
         if !matches!(mode, Walk::Boundary) {
             commits.extend(commit.parents.iter().copied());
         }
     }
-    if names.is_some() {
-        trees.reverse();
+    if names.is_none() {
+        trees.make_contiguous().reverse();
     }
-    while let Some((tree, prefix)) = trees.pop() {
-        if !seen.insert(tree) {
+    // Breadth first for depth filters: the shortest path to a shared tree
+    // determines membership. Sparse patterns must consider each path.
+    let mut sparse_trees = HashMap::<Id<H>, HashSet<Vec<u8>>>::new();
+    let first_path = filter.is_some_and(Filters::first_path);
+    let mut children = Vec::new();
+    while let Some((tree, prefix, depth, mut path)) = trees.pop_front() {
+        let visible = depth.is_none_or(|level| filter.is_none_or(|f| f.within(level)));
+        if !visible && !first_path {
             continue;
         }
+        let first = seen.insert(tree);
+        if !first && !sparse_trees.contains_key(&tree) {
+            continue;
+        }
+        if sparse && !sparse_trees.entry(tree).or_default().insert(path.clone()) {
+            continue;
+        }
+        let next = depth.map_or(0, |d| d + 1);
         match reader.read(&tree, &mut bytes) {
             Err(error) if mode.unavailable(&error) => {
                 seen.remove(&tree);
@@ -609,38 +714,78 @@ fn walk<H: HashKind>(
             Ok(ObjectKind::Tree) => (),
             Ok(_) => return Err(Error::corrupt("expected tree")),
         }
-        if include(&tree)? {
+        if first
+            && visible
+            && include(&tree)?
+            && (depth.is_none() || filter.is_none_or(|f| f.accepts(ObjectKind::Tree, 0)))
+        {
             result.push(tree);
             if prefix != 0
                 && let Some(hints) = &mut names
             {
-                hints.insert(tree, prefix);
+                hints.names.insert(tree, prefix);
             }
         }
+        let omit_children = filter.is_some_and(|f| !f.within(next));
+        if omit_children && !first_path {
+            continue;
+        }
+        let base = path.len();
         for entry in fori_diff::TreeIter::<H>::new(&bytes) {
             let entry = entry?;
             let item = entry.item;
+            if sparse {
+                path.truncate(base);
+                path.extend_from_slice(entry.name);
+            }
             match item.mode {
                 0o040000 => {
-                    let path = if names.is_some() { name_hash(name_hash(prefix, entry.name), b"/") } else { 0 };
-                    trees.push((item.id, path));
+                    let hash = match &mut names {
+                        Some(hints) => hints.child(prefix, entry.name, true)?,
+                        None => 0,
+                    };
+                    if sparse {
+                        path.push(b'/');
+                    }
+                    let child = (item.id, hash, Some(next), path.clone());
+                    if first_path {
+                        children.push(child);
+                    } else if filter.is_some() {
+                        trees.push_back(child);
+                    } else {
+                        trees.push_front(child);
+                    }
                 }
                 0o160000 => (),
-                _ if seen.insert(item.id) && include(&item.id)? => {
-                    // Only tree edges are filtered. Explicit wants (including
-                    // targets of annotated tags) were emitted above.
-                    match mode {
-                        Walk::Filtered(BlobFilter::Omit) => continue,
-                        Walk::Filtered(BlobFilter::Limit(limit)) if reader.header(&item.id)?.1 >= limit => continue,
-                        _ => (),
+                _ if omit_children => {
+                    seen.insert(item.id);
+                }
+                _ if !seen.contains(&item.id) && include(&item.id)? => {
+                    if let Some(f) = filter {
+                        if !f.accepts(ObjectKind::Blob, 0) || !f.matches(&path) {
+                            continue;
+                        }
+                        if f.needs_size() {
+                            match reader.header(&item.id) {
+                                Ok((_, size)) if !f.accepts(ObjectKind::Blob, size) => continue,
+                                // Leave absent objects to the selected --missing policy.
+                                Err(e) if !matches!(e.reason(), fori_core::Reason::Missing(_)) => return Err(e),
+                                _ => (),
+                            }
+                        }
                     }
+                    seen.insert(item.id);
                     result.push(item.id);
                     if let Some(hints) = &mut names {
-                        hints.insert(item.id, name_hash(prefix, entry.name));
+                        let group = hints.child(prefix, entry.name, false)?;
+                        hints.names.insert(item.id, group);
                     }
                 }
                 _ => (),
             }
+        }
+        for child in children.drain(..).rev() {
+            trees.push_front(child);
         }
     }
     Ok(result)
