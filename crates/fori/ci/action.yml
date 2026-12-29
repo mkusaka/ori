@@ -50,12 +50,14 @@ runs:
       shell: bash
       working-directory: crates/fori
       env:
-        RUSTFLAGS: -C target-feature=-crt-static
+        # Raw linkat syscalls bypass the LD_PRELOAD loose-object checkpoints.
+        RUSTFLAGS: -C target-feature=-crt-static --cfg rustix_use_libc
       run: |
         host=$(rustc -vV | awk '/^host:/ {print $2}')
         cargo build --locked --release --target-dir target-dynamic -p fori
         exe="$PWD/target-dynamic/$host/release/fori"
         readelf -lW "$exe" | grep INTERP || { echo 'needs a dynamic build' >&2; exit 1; }
+        readelf -Ws "$exe" | grep -E ' UND linkat(@|$)' || { echo 'needs interposable linkat' >&2; exit 1; }
         echo "FORI=$exe" >> "$GITHUB_ENV"
     - if: inputs.mode == 'release' && inputs.http == 'true'
       shell: bash
@@ -67,7 +69,7 @@ runs:
         target=target
         if [[ "$RUNNER_OS" == Linux && "$DYNAMIC" == true ]]; then
           target=target-dynamic
-          export RUSTFLAGS='-C target-feature=-crt-static'
+          export RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc'
         fi
         cargo build --locked --release --target-dir "$target" -p fori-net --features plain-http --bin fori-http
         cargo build --locked --release --target-dir "$target" --manifest-path net/tls/Cargo.toml -p fori-tls

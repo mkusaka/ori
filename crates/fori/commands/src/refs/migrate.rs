@@ -71,11 +71,13 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 // A retry may find a partially retired store. Never infer ownership or
 // remove a previous stage: it could also be a deliberate dry run.
 fn existing_stages(root: &std::path::Path) {
-    if let Ok(entries) = std::fs::read_dir(root) {
-        for entry in entries.flatten() {
-            if entry.file_name().as_bytes().starts_with(b"ref_migration.") {
-                eprintln!("warning: existing migration path: {}", entry.path().display());
-            }
+    let entries = match fori_core::directory_names(root) {
+        Ok(entries) => entries,
+        Err(e) => return eprintln!("warning: cannot list migration paths: {e}"),
+    };
+    for name in entries {
+        if name.as_bytes().starts_with(b"ref_migration.") {
+            eprintln!("warning: existing migration path: {}", root.join(name).display());
         }
     }
 }

@@ -208,6 +208,7 @@ fn main() -> io::Result<()> {
     let status = child.wait()?;
     let stdout_end = merged.as_mut().map(Seek::stream_position).transpose()?.unwrap_or(0);
     let output = output.unwrap_or(Ok(stdout_end != 0));
+    let broken_pipe = matches!(&output, Err(e) if e.kind() == io::ErrorKind::BrokenPipe);
     let stderr_end = err.stream_position()?;
     err.rewind()?;
     let mut first = Vec::new();
@@ -248,5 +249,9 @@ fn main() -> io::Result<()> {
     }
     err.rewind()?;
     io::copy(&mut err, &mut io::stderr().lock())?;
+    // A small reply may fit in the inner pipe before the outer reader disappears.
+    if broken_pipe {
+        std::process::exit(141);
+    }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
 }

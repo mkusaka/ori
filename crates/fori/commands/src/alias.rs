@@ -120,8 +120,23 @@ fn run(cmd: &mut Command, class: &str) -> Result<Option<Resolution>> {
             Ok(Some(Resolution::Done(ExitStatus::Code(u8::try_from(child::exit_code(status)).unwrap_or(128)))))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        // execvp also reports EACCES for an inaccessible PATH directory.
+        Err(e) if class == "dashed" && e.kind() == io::ErrorKind::PermissionDenied && !has_helper(cmd) => Ok(None),
         Err(e) => Err(Error::io("run", cmd.get_program(), e)),
     }
+}
+
+fn has_helper(cmd: &Command) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    let path = cmd.get_envs().find_map(|(k, v)| (k == "PATH").then_some(v).flatten());
+    let inherited = std::env::var_os("PATH");
+    let cwd = cmd.get_current_dir().unwrap_or(Path::new("."));
+    std::env::split_paths(path.or(inherited.as_deref()).unwrap_or(OsStr::new("/usr/bin:/bin"))).any(|dir| {
+        cwd.join(dir)
+            .join(cmd.get_program())
+            .metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    })
 }
 
 #[derive(Clone, Copy)]

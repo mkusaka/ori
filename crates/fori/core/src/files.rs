@@ -11,6 +11,33 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
+/// Finish the directory read before a migration can publish its next step.
+/// On Linux, ReadDir's destructor asserts on closedir EIO instead of returning it.
+#[cfg(target_os = "linux")]
+pub fn directory_names(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    use rustix::fs::{Mode, OFlags, RawDir, open};
+    use std::os::unix::ffi::OsStrExt;
+
+    let file = File::from(open(path, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?);
+    let mut buffer = [std::mem::MaybeUninit::uninit(); 8192];
+    let mut entries = RawDir::new(&file, &mut buffer);
+    let mut names = Vec::new();
+    while let Some(entry) = entries.next() {
+        let entry = entry?;
+        let bytes = entry.file_name().to_bytes();
+        if !matches!(bytes, b"." | b"..") {
+            names.push(std::ffi::OsStr::from_bytes(bytes).to_owned());
+        }
+    }
+    crate::close(file)?;
+    Ok(names)
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn directory_names(path: &Path) -> io::Result<Vec<std::ffi::OsString>> {
+    fs::read_dir(path)?.map(|entry| entry.map(|e| e.file_name())).collect()
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum FileMode {
     Normal,

@@ -434,6 +434,47 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"remote-https", remote_http::run, RepositoryIfThere(remote_http::standalone)),
 ];
 
+fn lock_holder(path: &std::path::Path) -> Option<String> {
+    use rustix::{
+        fs::{Mode, OFlags, open},
+        io::Errno,
+        process::{Pid, test_kill_process},
+    };
+    use std::io::Read;
+
+    // The PID file is advisory, including when this invocation did not enable it.
+    let mut name = path.file_stem()?.to_owned();
+    name.push("~pid.lock");
+    let fd = open(
+        path.with_file_name(name),
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NONBLOCK | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = std::fs::File::from(fd);
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(64).read_to_string(&mut text).ok()?;
+    if text.len() == 64 {
+        return None;
+    }
+    let id = text.trim_end().strip_prefix("pid ")?.parse::<i32>().ok()?;
+    if id <= 0 {
+        return None;
+    }
+    match test_kill_process(Pid::from_raw(id)?) {
+        Ok(()) | Err(Errno::PERM) => Some(format!(
+            "Lock may be held by process {id}; if no git process is running, the lock file may be stale (PIDs can be reused)"
+        )),
+        Err(Errno::SRCH) => Some(format!(
+            "Lock was held by process {id}, which is no longer running; the lock file appears to be stale"
+        )),
+        Err(_) => None,
+    }
+}
+
 pub fn run(args: &[OsString]) -> ExitStatus {
     let stdout = io::stdout();
     let mut out = io::BufWriter::new(stdout.lock());
@@ -460,8 +501,11 @@ pub fn run(args: &[OsString]) -> ExitStatus {
                 // Git lockfile.c:unable_to_lock_message.
                 let _ = writeln!(
                     io::stderr().lock(),
-                    "fatal: Unable to create '{}': File exists.\n\nAnother git process seems to be running in this repository, or the lock file may be stale",
-                    path.display()
+                    "fatal: Unable to create '{}': File exists.\n\n{}",
+                    path.display(),
+                    lock_holder(path).as_deref().unwrap_or(
+                        "Another git process seems to be running in this repository, or the lock file may be stale"
+                    )
                 );
             } else {
                 let _ = writeln!(io::stderr().lock(), "fatal: {e}");

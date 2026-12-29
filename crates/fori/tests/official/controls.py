@@ -33,6 +33,7 @@ case "$MODE" in
     replace) cp .hidden other && mv other .hidden ;;
     output) echo visible ;;
     ordered) echo before >&2; echo middle; echo after >&2; exit 1 ;;
+    reply) echo small; exit 0 ;;
     late) echo 'fatal: not supported by fori yet: control' >&2; echo visible; exit 128 ;;
     fail) exit 1 ;;
     error) echo 'error: not supported by fori yet: control' >&2; exit 1 ;;
@@ -86,6 +87,13 @@ exit 128
             subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='ordered'), stdout=out, stderr=err)
             assert (out.tell(), err.tell()) == (len(b'middle\n'), len(b'before\nafter\n'))
         print('shared output preserves order; separate streams, refusal and stdout guard OK')
+
+        reader, writer = os.pipe()
+        os.close(reader)
+        with os.fdopen(writer, 'wb') as pipe:
+            p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='reply'), stdout=pipe)
+        assert p.returncode == 141, p
+        print('closed outer pipe returns SIGPIPE status even for a small reply')
 
         clone = ['git', 'submodule--helper', 'clone']
         for writer, peer in [

@@ -3,7 +3,7 @@
 use super::{Reftable, encode::Delta};
 use crate::{Files, PackedRefs, Peel, RefName, RefStore, Target, files::os};
 use fori_core::{Error, HashKind, Result};
-use std::{cmp::Reverse, collections::BTreeMap, fs, io::Write, path::PathBuf};
+use std::{cmp::Reverse, collections::BTreeMap, io::Write, path::PathBuf};
 
 /// Relative paths to materialize in a new, empty reference directory.
 pub type Migration = BTreeMap<PathBuf, Vec<u8>>;
@@ -84,9 +84,9 @@ impl<H: HashKind> Reftable<H> {
         if !broken.is_empty() {
             return Err(Error::corrupt("broken reference in migration"));
         }
-        for entry in fs::read_dir(&source.common).map_err(|e| Error::io("list root references", &source.common, e))? {
-            let entry = entry.map_err(|e| Error::io("list root references", &source.common, e))?;
-            let file = entry.file_name();
+        for file in fori_core::directory_names(&source.common)
+            .map_err(|e| Error::io("list root references", &source.common, e))?
+        {
             if let Ok(key) = RefName::new(file.as_encoded_bytes())
                 && key.is_root()
                 && let Some(value) = source.read(key)?

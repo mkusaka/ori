@@ -85,13 +85,12 @@ impl<H: HashKind> Files<H> {
         };
         if prefix.is_empty() && after.is_none_or(|last| last < b"refs/".as_slice()) {
             // Root refs are private to this worktree, even with shared packed refs.
-            let list = || Error::invalid("cannot list root references");
-            for entry in std::fs::read_dir(&self.git).map_err(|e| Error::io("list root references", &self.git, e))? {
-                let entry = entry.map_err(|_| list())?;
-                let file = entry.file_name();
+            for file in
+                fori_core::directory_names(&self.git).map_err(|e| Error::io("list root references", &self.git, e))?
+            {
                 let raw = file.as_encoded_bytes();
                 if RefName::new(raw).is_ok_and(RefName::is_root) {
-                    match loose(&entry.path()) {
+                    match loose(&self.git.join(&file)) {
                         Ok(Some(value)) => add(raw, Some(value)),
                         Ok(None) => (),
                         Err(e) if matches!(e.reason(), Reason::Corrupt(_)) => add(raw, None),

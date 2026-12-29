@@ -33,9 +33,14 @@ fn execute(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<Ex
     if mode != Mode::Strip {
         for (_, key, value) in config.entries() {
             if matches!(key, b"core.commentchar" | b"core.commentstring") {
-                let value = value
-                    .filter(|v| !v.is_empty() && !v.contains(&b'\n'))
-                    .ok_or_else(|| Error::invalid("invalid comment prefix"))?;
+                let key = String::from_utf8_lossy(key);
+                let value = value.ok_or_else(|| Error::invalid(format!("missing value for '{key}'")))?;
+                if value.is_empty() {
+                    return Err(Error::invalid(format!("{key} must have at least one character")));
+                }
+                if value.contains(&b'\n') {
+                    return Err(Error::invalid(format!("{key} cannot contain newline")));
+                }
                 if !value.eq_ignore_ascii_case(b"auto") {
                     prefix = value;
                 }

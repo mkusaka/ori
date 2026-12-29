@@ -160,8 +160,8 @@ fn inventory_with_stubs(root: &Path, tables: bool, stubs: &Path) -> Result<BTree
     let mut result = BTreeMap::new();
     let mut dirs = vec![(root, root.to_owned())];
     while let Some((base, dir)) = dirs.pop() {
-        for entry in fs::read_dir(&dir).map_err(|e| Error::io("list reference storage", &dir, e))? {
-            let path = entry.map_err(|e| Error::io("list reference storage", &dir, e))?.path();
+        for name in fori_core::directory_names(&dir).map_err(|e| Error::io("list reference storage", &dir, e))? {
+            let path = dir.join(name);
             let rel = path.strip_prefix(base).map_err(|_| Error::invalid("reference outside repository"))?;
             let bytes = rel.as_os_str().as_bytes();
             if dir == root
