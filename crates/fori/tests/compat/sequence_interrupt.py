@@ -140,6 +140,21 @@ def check_retry(base, trace, kind):
     assert code and b'git stash list' in err and r.state() == before, err
     assert r.setup('show', 'stash:file') == b'local edit\n'
 
+    # A failed pop can restore only the tracked half. Recovery must survive a newer stash.
+    r.setup('reset', '-q', '--hard', 'HEAD')
+    r.write('file', b'saved\n')
+    r.write('extra', b'untracked edit\n')
+    r.setup('stash', 'push', '-qu')
+    oid = r.setup('rev-parse', 'stash').strip()
+    r.write('extra', b'peer\n')
+    code, _, err = r.call(TOOLS[1], ['stash', 'pop', '-q'])
+    assert code and b'stash@{0} (entry kept)' in err and b'git stash apply ' + oid in err, err
+    assert (r.root/'extra').read_bytes() == b'peer\n' and (r.root/'file').read_bytes() == b'saved\n'
+    r.setup('stash', 'push', '-qu')
+    assert r.setup('rev-parse', 'stash@{1}').strip() == oid
+    assert not r.call(TOOLS[1], ['stash', 'apply', oid.decode()])[0]
+    assert (r.root/'file').read_bytes() == b'saved\n' and (r.root/'extra').read_bytes() == b'untracked edit\n'
+
 
 def writes(log, root):
     # Git's unpublished table carries both a salt and a temporary suffix.
