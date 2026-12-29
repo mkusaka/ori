@@ -35,6 +35,7 @@ pub(crate) struct Update<'a, H: HashKind> {
     pub new: Id<H>,
     pub entry: Entry,
     pub action: Action,
+    pub failed: bool,
     force: bool,
 }
 
@@ -72,9 +73,10 @@ pub(crate) fn prepare<'a, H: HashKind>(
                 {
                     return Err(Error::invalid("refusing to fetch into checked out branch"));
                 }
-            } else if !bytes.starts_with(b"refs/remotes/")
-                && !bytes.starts_with(b"refs/tags/")
-                && !bytes.starts_with(b"refs/prefetch/")
+            } else if !bytes.starts_with(b"refs/")
+                || bytes.starts_with(b"refs/bisect/")
+                || bytes.starts_with(b"refs/rewritten/")
+                || bytes.starts_with(b"refs/worktree/")
             {
                 return Err(Error::unsupported("fetch destination namespace"));
             }
@@ -87,6 +89,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
             new: row.id,
             entry: row.entry,
             action: Action::New,
+            failed: false,
             force: force || row.force,
         });
     }
@@ -182,7 +185,7 @@ pub(crate) fn publish<H: HashKind>(
     deletions: &[Edit<'_, H>],
     dry_run: bool,
     atomic: bool,
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<fori_refs::Rejection>> {
     let message = |detail: &[u8]| [prefix, b": ", detail].concat();
     let head = message(b"storing head");
     let tag = message(b"storing tag");

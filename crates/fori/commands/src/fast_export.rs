@@ -5,7 +5,7 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Item, quote_path, tree_to_tree};
 use fori_history::{Commit, Order, Tag};
 use fori_odb::{ObjectStore, Reader};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{BufWriter, Write};
 use std::ops::Range;
@@ -146,24 +146,17 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     let mut history = ranges::history(ctx, &store)?;
     let order = fori_history::Options { order: Order::Topo, ..Default::default() };
     let commits = history.excluding(&sources.tips, &sources.excluded, order)?.collect::<Result<Vec<_>>>()?;
-    let mut excluded = HashSet::new();
-    if opts.reference {
-        excluded = history.ancestors(&sources.excluded, None)?;
-    }
-    let mut trees = HashMap::new();
-    let mut parents = Vec::new();
-    for &id in &commits {
-        let index = *sources.source.get(&id).ok_or_else(invalid)?;
-        let pos = history.position(id)?;
-        let row = history.get(pos)?;
-        trees.insert(id, row.tree);
-        parents.clear();
-        parents.extend_from_slice(row.parents);
-        for &parent in &parents {
-            let base = history.id(parent)?;
-            sources.source.entry(base).or_insert(index);
-            if excluded.contains(&parent) {
-                trees.insert(base, history.get(parent)?.tree);
+    // A single source needs no per-commit decoration table. For several
+    // sources, propagate only the source ordinal, not a copy of each name.
+    if sources.names.len() > 1 {
+        let mut parents = Vec::new();
+        for &id in &commits {
+            let index = *sources.source.get(&id).ok_or_else(invalid)?;
+            let pos = history.position(id)?;
+            parents.clear();
+            parents.extend_from_slice(history.get(pos)?.parents);
+            for &parent in &parents {
+                sources.source.entry(history.id(parent)?).or_insert(index);
             }
         }
     }
@@ -185,12 +178,29 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         stream.blob(id)?;
     }
     let mut raw = Vec::new();
+    let mut previous = None;
     for id in commits.into_iter().rev() {
-        let name = sources.names.get(*sources.source.get(&id).ok_or_else(invalid)?).ok_or_else(invalid)?;
+        let index = if sources.names.len() == 1 { 0 } else { *sources.source.get(&id).ok_or_else(invalid)? };
+        let name = sources.names.get(index).ok_or_else(invalid)?;
         sources.extra.remove(name);
         stream.reader.read(&id, &mut raw)?;
         let commit = Commit::<H>::parse(&raw)?;
-        let base = commit.parents().next().and_then(|p| trees.get(&p)).copied();
+        let base = match commit.parents().next() {
+            Some(parent) if !stream.opts.full => {
+                if let Some((last, tree)) = previous
+                    && parent == last
+                {
+                    Some(tree)
+                } else if stream.opts.reference || stream.marks.contains_key(&parent) {
+                    let pos = history.position(parent)?;
+                    Some(history.get(pos)?.tree)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        previous = Some((id, commit.tree));
         stream.commit(id, name, &commit, base)?;
     }
     for (name, id) in sources.extra.into_iter().rev() {

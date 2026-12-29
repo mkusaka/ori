@@ -948,6 +948,21 @@ def read_three(r):
     yield step('read-tree', '-mi', 'topic', 'side', 'main')
 
 
+def checkout_overlay_shape(r):
+    r.write('shape/sub/one', b'one\n')
+    r.write('shape/two', b'two\n')
+    r.write('shape.txt', b'sibling\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'directory')
+    r.setup('branch', 'directory')
+    r.setup('rm', '-qr', 'shape')
+    r.write('shape', b'file\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'file')
+    yield step('checkout', 'directory', '--', '.')
+    yield step('checkout', 'main', '--', '.')
+
+
 def checkout_paths(r):
     branches(r)
     r.write('a', b'unstaged')
@@ -1420,6 +1435,16 @@ def worktree_bad_head(r):
         assert not (r.base / 'foo').exists()
 
 
+def worktree_bare_common(r):
+    seed(r)
+    r.setup('worktree', 'add', '../secondary')
+    r.setup('config', 'core.bare', 'true')
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    r.cwd = r.base / 'secondary'
+    yield step('worktree', 'list', '--porcelain', '-z')
+    r.cwd = r.root
+
+
 def worktree_bare_config(r):
     seed(r)
     r.setup('config', 'extensions.worktreeConfig', 'true')
@@ -1578,6 +1603,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.staged': stash_staged, 'stash.staged-paths': stash_staged_paths, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
          'stash.branch': stash_branch, 'stash.status': stash_status,
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
+         'checkout.overlay-shape': checkout_overlay_shape,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
          'stash.patch': lambda r: patch_hunks(r, 'stash'),
          'stash.patch-context': lambda r: patch_repeated_context(r, 'stash'),
@@ -1595,7 +1621,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
-         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config, 'worktree.bad-head': worktree_bad_head,
+         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bare-config': worktree_bare_config,
+    'worktree.bare-common': worktree_bare_common, 'worktree.bad-head': worktree_bad_head,
          'update-ref.linked': linked_transaction,
          'update-ref.eof': ref_eof, 'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
          'stash.missing-parent': missing_parent, 'stash.missing': stash_missing, 'stash.obstructed-extras': stash_obstructed_extras, 'stash.dirty-refresh': stash_dirty_refresh,

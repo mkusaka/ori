@@ -35,15 +35,111 @@ def reports(r):
     yield step('bugreport', '--diagnose=all', '-s', 'check')
 
 
+def diagnostic_output(r, args, data):
+    if '--diagnose=all' not in args:
+        return data
+    # Build flags and free space are host observations. Keep the version,
+    # location and the presence of each required field for comparison.
+    lines = data.splitlines()
+    markers = (b'Collecting diagnostic info', b'git version 2.98.0', b'shell-path: /bin/sh', b'Available space')
+    for marker in markers:
+        if not any(line.startswith(marker) for line in lines):
+            raise AssertionError(f'missing diagnostic field: {marker}')
+    return next(line for line in lines if line.startswith(b'Repository root: '))
+
+
+reports.observe = diagnostic_output
+
+
 def diff_paths(r):
     r.write('dir/with spaces.txt', b'first\n')
     r.setup('add', 'dir')
     r.setup('commit', '-qm', 'base')
     r.write('dir/with spaces.txt', b'second\n')
     r.setup('config', 'difftool.probe.cmd',
-            'printf "%s\\n" "${LOCAL##*/}" "$REMOTE" "$MERGED" >seen; cat "$LOCAL" "$REMOTE" >>seen')
+            'printf "%s\\n" "${LOCAL##*/}" "$REMOTE" "$MERGED" "$GIT_PREFIX" "$GIT_DIFF_TOOL" '
+            '"$GIT_EXTERNAL_DIFF" "$GIT_WORK_TREE" "$GIT_DIFFTOOL_NO_PROMPT" "$GIT_DIFFTOOL_TRUST_EXIT_CODE" >seen; '
+            'env | grep -E "^(LOCAL|BASE|MERGED|REMOTE)=" >>seen; cat "$LOCAL" "$REMOTE" >>seen')
     yield step('difftool', '-y', '-t', 'probe')
+    r.write('a', b'new a\n')
+    r.write('z', b'new z\n')
+    r.setup('add', 'a', 'z', 'dir')
+    yield step('difftool', '-y', '--extcmd=cat', '--cached', '--rotate-to=dir/with spaces.txt')
+    yield step('difftool', '-y', '--extcmd=cat', '--cached', '--skip-to=z')
+    r.write('../left', b'left\n')
+    r.write('../right', b'right\n')
+    outside = ('-C', '..', '-c', 'diff.tool=probe', '-c',
+               'difftool.probe.cmd=echo "$LOCAL $REMOTE $BASE $MERGED" >>seen',
+               'difftool', '--no-prompt', '--no-index')
+    yield step(*outside, 'left', 'right')
+    yield step(*outside, 'left', 'left')
+
+
+def merge_command(r):
+    name = 'both sides.txt'
+    lines = []
+    for i, text in enumerate((b'base\n', b'ours\n', b'theirs\n'), 1):
+        oid = r.setup('hash-object', '-w', '--stdin', data=text).strip().decode()
+        lines.append(f'100644 {oid} {i}\t{name}\n')
+    r.setup('update-index', '--index-info', data=''.join(lines).encode())
+    r.write(name, b'unresolved\n')
+    r.setup('config', 'mergetool.guiDefault', 'auto')
+    r.setup('config', 'merge.tool', 'choose')
+    r.setup('config', 'mergetool.choose.trustExitCode', 'true')
+    r.setup('config', 'mergetool.choose.cmd', 'echo discarded >"$MERGED"; false')
+    yield step('mergetool', '--no-prompt', '--', name)
+    r.setup('config', 'mergetool.choose.cmd',
+            'cat "$BASE" "$LOCAL" "$REMOTE" >"$MERGED"; printf "%s\\n" "$1" "$GIT_PREFIX" >seen')
+    yield step('mergetool', '--no-prompt', '--', name)
+    yield step('ls-files', '--stage')
+
+
+def clone_options(r):
+    r.write('source', b'payload\n')
+    r.setup('add', 'source')
+    r.setup('commit', '-qm', 'source')
+    yield step('clone', '--template=', '.', '-n', '../client')
+    yield step('-C', '../client', 'rev-parse', 'HEAD')
+
+
+def object_filters(r):
+    r.write('file', b'blob\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'first')
+    r.setup('tag', '-am', 'annotated tag', 'tip')
+    for spec in ('blob:none', 'blob:limit=5', 'blob:limit=1k', 'object:type=tree',
+                 'object:type=commit', 'object:type=tag', 'object:type=blob'):
+        yield step('rev-list', '--objects', '--no-object-names', '--all', '--filter=' + spec,
+                   '--filter-provided-objects')
+        yield step('cat-file', '--batch-check', '--filter=' + spec, data=b'HEAD\nHEAD:file\nmissing\n')
+        yield step('cat-file', '--batch-all-objects', '--batch-check', '--filter=' + spec)
+    yield step('cat-file', '--batch-command', '--filter=blob:none', '-Z', data=b'contents HEAD:file\0info HEAD\0')
+    yield step('cat-file', '--batch', '--filter=blob:none', '--no-filter', data=b'HEAD:file\n')
+
+
+def remote_metadata(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'server repo')
+    r.setup('-C', 'server repo', 'config', 'transfer.advertiseObjectInfo', 'true')
+    oid = r.setup('-C', 'server repo', 'hash-object', '-w', '--stdin', data=b'only on server').strip()
+    query = b'remote-object-info "server repo" ' + oid + b' ' + b'0' * len(oid)
+    yield step('cat-file', '--batch-command', data=query + b'\ninfo ' + oid + b'\n')
+    yield step('cat-file', '--batch-command=%(objectname) %(objectsize)', '--buffer', '-Z',
+               data=query + b'\0flush\0')
+    yield step('cat-file', '-e', oid.decode())
+
+
+def request(r):
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'first')
+    r.write('file', b'base\nmore\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('tag', '-a', 'release', '-m', 'release notes')
+    yield step('request-pull', 'HEAD^', '.', 'tags/release')
+    yield step('request-pull', 'HEAD^', '.', 'main:missing')
 
 
 cases = {'tools.browser': browser, 'tools.substitution': substitution, 'tools.correction': correction,
-         'tools.reports': reports, 'tools.diff-paths': diff_paths}
+         'tools.reports': reports, 'tools.diff-paths': diff_paths, 'tools.merge-command': merge_command,
+         'tools.request': request, 'tools.remote-metadata': remote_metadata,
+         'tools.clone-options': clone_options, 'tools.object-filters': object_filters}

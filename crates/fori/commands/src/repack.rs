@@ -28,6 +28,7 @@ enum Selection {
 }
 pub(super) enum BasePacks {
     None,
+    Named(HashSet<OsString>),
     Largest,
     Threshold { bytes: u64, auto_limit: Option<usize> },
 }
@@ -42,6 +43,12 @@ impl BasePacks {
         }
         let mut largest: Option<&Pack<H>> = None;
         for pack in packs {
+            if let Self::Named(names) = self {
+                if pack.path.file_name().is_some_and(|name| names.contains(name)) {
+                    keep.insert(pack.path.clone());
+                }
+                continue;
+            }
             if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
                 continue;
             }
@@ -114,6 +121,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
     let mut cruft = false;
     let mut keep = false;
+    let mut keep_names = HashSet::new();
     let mut geometry = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -122,6 +130,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-quiet" => opts.quiet = false,
             b"--no-write-bitmap-index" => bitmap = false,
             b"--write-bitmap-index" => bitmap = true,
+            b"--keep-pack" => {
+                let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
+                keep_names.insert(name.clone());
+            }
+            b"--no-keep-pack" => keep_names.clear(),
+            raw if raw.starts_with(b"--keep-pack=") => {
+                let name = raw.strip_prefix(b"--keep-pack=").unwrap_or_default();
+                keep_names.insert(std::ffi::OsStr::from_bytes(name).to_owned());
+            }
             b"--keep-unreachable" => keep = true,
             b"--no-keep-unreachable" => keep = false,
             b"--cruft" => cruft = true,
@@ -204,6 +221,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("incompatible geometric repack"));
         }
         opts.selection = Selection::Geometric(factor);
+    }
+    if !keep_names.is_empty() {
+        if geometry.is_some() {
+            return Err(Error::unsupported("geometric repack with named base packs"));
+        }
+        opts.bases = BasePacks::Named(keep_names);
     }
     opts.bitmap = bitmap;
     match ctx.repo.layout.format {
@@ -336,6 +359,9 @@ pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Resul
 fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>> {
     let cfg = &ctx.repo.config;
     let storage = ctx.storage()?;
+    if cfg.boolean("repack.usedeltaislands", false)? {
+        return Err(Error::unsupported("delta islands"));
+    }
     if opts.bitmap
         && ((opts.midx && (!opts.delete || opts.selection == Selection::Cruft))
             || matches!(opts.selection, Selection::Incremental | Selection::Geometric(_))
@@ -410,7 +436,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let existing = if retire && !opts.midx { Existing::inspect(store, root)? } else { None };
     if opts.server {
         // Check support now, but never publish this pre-repack snapshot.
-        server_refs(ctx, store)?;
+        visit_server_refs(ctx, store, |_, _, _| ())?;
     }
     if let Selection::Geometric(factor) = opts.selection {
         if !opts.local && store.dirs().nth(1).is_some() {
@@ -915,25 +941,38 @@ impl<H: HashKind> Old<H> {
     }
 }
 
-pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<u8>> {
+fn visit_server_refs<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    mut emit: impl FnMut(&[u8], Id<H>, Id<H>),
+) -> Result<()> {
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
-    let mut data = Vec::new();
     let mut scratch = Vec::new();
     ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
         for row in page.rows() {
-            let (target, _) = peel(store, row.id, Peel::Tags, &mut scratch)?;
-            data.extend_from_slice(row.id.hex().as_bytes());
-            data.push(b'\t');
-            data.extend_from_slice(row.name);
-            data.push(b'\n');
-            if target != row.id {
-                data.extend_from_slice(target.hex().as_bytes());
-                data.push(b'\t');
-                data.extend_from_slice(row.name);
-                data.extend_from_slice(b"^{}\n");
-            }
+            let (target, _) = peel(store, row.id, Peel::Tags, &mut scratch).map_err(|err| match err.reason() {
+                Reason::Missing(_) => Error::invalid(format!("bad object {}", String::from_utf8_lossy(row.name))),
+                _ => err,
+            })?;
+            emit(row.name, row.id, target);
         }
         Ok(())
+    })
+}
+
+pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<u8>> {
+    let mut data = Vec::new();
+    visit_server_refs(ctx, store, |name, id, target| {
+        data.extend_from_slice(id.hex().as_bytes());
+        data.push(b'\t');
+        data.extend_from_slice(name);
+        data.push(b'\n');
+        if target != id {
+            data.extend_from_slice(target.hex().as_bytes());
+            data.push(b'\t');
+            data.extend_from_slice(name);
+            data.extend_from_slice(b"^{}\n");
+        }
     })?;
     Ok(data)
 }

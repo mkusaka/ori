@@ -151,7 +151,7 @@ impl<H: HashKind> Import<'_, H> {
             None
         };
         let msg = input.data(message)?;
-        let mut base = self.branches.get(&name).copied().flatten();
+        let mut base = self.branches.get(&name).and_then(|branch| branch.tip);
         let mut merges = Vec::new();
         let mut from = false;
         while let Some(line) = input.next()? {
@@ -175,13 +175,19 @@ impl<H: HashKind> Import<'_, H> {
                 break;
             }
         }
-        let mut tree = base.map_or_else(Tree::empty, |tip| Tree::Stored(tip.tree));
+        self.notes = self.notes.filter(|(root, _)| base.is_some_and(|tip| tip.tree == *root));
+        let mut tree = match (base, self.hot.take()) {
+            (Some(tip), Some((previous, tree))) if tip.tree == previous.tree => tree,
+            (Some(tip), _) => Tree::Stored(tip.tree),
+            (None, _) => Tree::empty(),
+        };
         while let Some(line) = input.next()? {
             if line.is_empty() {
                 break;
             }
             if line == b"deleteall" {
                 tree = Tree::empty();
+                self.notes = None;
                 continue;
             }
             if !line.starts_with(b"get-mark ") && self.query(ctx, line, Some(&mut tree))? {
@@ -194,9 +200,15 @@ impl<H: HashKind> Import<'_, H> {
             let line = line.to_vec();
             self.change(ctx, input, &mut tree, &line)?;
         }
-        let tree = tree.write(&mut self.objects)?;
+        if let Some((_, notes)) = &mut self.notes {
+            notes.finish(&mut tree, &mut self.objects)?;
+        }
+        let root = tree.write(&mut self.objects)?;
+        if let Some((id, _)) = &mut self.notes {
+            *id = root;
+        }
         let mut bytes = Vec::new();
-        writeln!(bytes, "tree {tree}").map_err(output_error)?;
+        writeln!(bytes, "tree {root}").map_err(output_error)?;
         for parent in base.map(|tip| tip.id).into_iter().chain(merges) {
             writeln!(bytes, "parent {parent}").map_err(output_error)?;
         }
@@ -226,7 +238,9 @@ impl<H: HashKind> Import<'_, H> {
         if let Some(mark) = mark {
             self.marks.define(&mark, id)?;
         }
-        self.branches.insert(name, Some(Tip { id, tree }));
+        let tip = Tip { id, tree: root };
+        self.hot = Some((tip, tree));
+        self.update(name, Some(tip));
         Ok(())
     }
     fn change(
@@ -274,13 +288,8 @@ impl<H: HashKind> Import<'_, H> {
                     }
                     return Err(Error::invalid("invalid dataref"));
                 }
-                let note;
-                let name = if op == b"N" {
-                    note = self.tip(ctx, name)?.id.hex();
-                    note.as_bytes()
-                } else {
-                    path(name, &mut decoded)?
-                };
+                let target = if op == b"N" { Some(self.tip(ctx, name)?.id) } else { None };
+                let name = if target.is_none() { path(name, &mut decoded)? } else { name };
                 let id = if data == b"inline" {
                     if matches!(mode, 0o040000 | 0o160000) {
                         return Err(Error::invalid("expected object id"));
@@ -288,10 +297,10 @@ impl<H: HashKind> Import<'_, H> {
                     self.blob(input)?
                 } else {
                     let id = self.resolve(ctx, data)?;
-                    if id.is_null() {
+                    if id.is_null() && target.is_none() {
                         return tree.set(&mut self.objects, name, None);
                     }
-                    if mode != 0o160000 || data.starts_with(b":") {
+                    if !id.is_null() && (mode != 0o160000 || data.starts_with(b":")) {
                         let kind = match mode {
                             0o040000 => ObjectKind::Tree,
                             0o160000 => ObjectKind::Commit,
@@ -303,7 +312,17 @@ impl<H: HashKind> Import<'_, H> {
                     }
                     id
                 };
-                tree.set(&mut self.objects, name, Some(Item { mode, id }))
+                if let Some(target) = target {
+                    let notes = match &mut self.notes {
+                        Some((_, notes)) => notes,
+                        missing => {
+                            &mut missing.insert((Id::null(), super::tree::Notes::load(tree, &mut self.objects)?)).1
+                        }
+                    };
+                    notes.set(tree, &mut self.objects, target, id)
+                } else {
+                    tree.set(&mut self.objects, name, Some(Item { mode, id }))
+                }
             }
             _ => Err(invalid()),
         }

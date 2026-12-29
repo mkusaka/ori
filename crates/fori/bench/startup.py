@@ -4,6 +4,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import re
 import statistics
 import subprocess as sp
 import tempfile
@@ -23,10 +24,23 @@ COMMANDS = {
     "for-each-ref": "for-each-ref",
     "config-get": "config --get core.bare",
     "status-clean": "status --porcelain=v2 -z",
+    "symbolic-ref": "symbolic-ref HEAD",
+    "show-ref": "show-ref",
+    "branch": "branch",
+    "tag": "tag",
 }
 
 
-def probe(cmd, prefix, root):
+def config_opens(lines):
+    # Count attempts like the Darwin wrappers. Include failed opens; they
+    # still cost a syscall but have no descriptor in the per-file table.
+    opened = re.compile(
+        r"\bopen(?:at2?)?\([^\"]*\"(?:[^\"]*/)?(?:config(?:\.worktree)?|\.gitconfig)\""
+    )
+    return sum(bool(opened.search(line)) for line in lines)
+
+
+def probe(cmd, prefix, root, counts_only):
     # Loader diagnostics, allocations, instructions and file probes must not
     # perturb each other or the timed process. Never dump the environment.
     data = Path(os.devnull)
@@ -49,11 +63,20 @@ def probe(cmd, prefix, root):
         ).check_returncode()
         with trace.open(errors="replace") as lines:
             row["files"] = file_trace.files(lines, Path.cwd())
+            lines.seek(0)
+            row["config_opens"] = config_opens(lines)
         env = {"LD_DEBUG": "statistics"}
     else:
         row = count.darwin(
-            cmd, data, reset, root, startup_names=prefix.with_suffix(".env-names")
+            cmd,
+            data,
+            reset,
+            root,
+            startup_names=prefix.with_suffix(".env-names"),
+            calls_only=counts_only,
         )
+        if counts_only:
+            return row
         env = {"DYLD_PRINT_STATISTICS": "1", "DYLD_PRINT_LIBRARIES": "1"}
     info = count.invoke(cmd, data, reset, **env)
     info.check_returncode()
@@ -77,7 +100,7 @@ def summarize(row):
         row["bytes_read"],
         row.get("getenv"),
         row.get("config_opens"),
-        round(row["wall_ns"] / 1000, 1),
+        round(row["wall_ns"] / 1000, 1) if "wall_ns" in row else None,
     ]
 
 
@@ -87,7 +110,8 @@ def collect(args, root):
     os.chdir(repo)
     cases.history(bench.git, bench.TINY)
     bench.git("update-index", "--refresh")
-    exe = bench.launcher(root)
+    if not args.counts_only:
+        exe = bench.launcher(root)
     if not bench.LINUX:
         sp.run(
             [
@@ -109,30 +133,33 @@ def collect(args, root):
             s: [b, *COMMANDS[name].split()]
             for s, b in [("git", bench.A), ("fori", args.b)]
         }
-        outputs = [
-            sp.run(cmd, capture_output=True, check=True) for cmd in commands.values()
-        ]
-        if (outputs[0].stdout, outputs[0].stderr) != (
-            outputs[1].stdout,
-            outputs[1].stderr,
-        ):
-            raise RuntimeError(f"{name}: output differs")
+        if not args.counts_only:
+            outputs = [
+                sp.run(cmd, capture_output=True, check=True)
+                for cmd in commands.values()
+            ]
+            if (outputs[0].stdout, outputs[0].stderr) != (
+                outputs[1].stdout,
+                outputs[1].stderr,
+            ):
+                raise RuntimeError(f"{name}: output differs")
         arms = {
-            side: probe(cmd, args.out / f"{name}-{side}", root)
+            side: probe(cmd, args.out / f"{name}-{side}", root, args.counts_only)
             for side, cmd in commands.items()
         }
         if bench.LINUX:
             file_trace.report(
                 args.out / f"{name}.tsv", [arm["files"] for arm in arms.values()]
             )
-        for i in range(1 if bench.TINY else 20):
+        for i in range(0 if args.counts_only else 1 if bench.TINY else 20):
             for side in ("git", "fori") if i % 2 == 0 else ("fori", "git"):
                 elapsed = bench.measure(
                     exe, commands[side], Path(os.devnull), 1, False
                 )["wall_ns"]
                 arms[side].setdefault("samples_ns", []).append(elapsed)
         for side, row in arms.items():
-            row["wall_ns"] = statistics.median(row["samples_ns"])
+            if not args.counts_only:
+                row["wall_ns"] = statistics.median(row["samples_ns"])
             print(
                 "|"
                 + "|".join(
@@ -152,6 +179,11 @@ def main():
     parser.add_argument("--b", type=Path, required=True)
     parser.add_argument("--ops", nargs="+", choices=COMMANDS, default=list(COMMANDS))
     parser.add_argument("--out", type=Path, default=Path("startup"))
+    parser.add_argument(
+        "--counts-only",
+        action="store_true",
+        help="skip timing and output checks; on Darwin use only the syscall probe",
+    )
     args = parser.parse_args()
     bench.A = args.a.resolve()
     args.b = args.b.resolve()

@@ -102,6 +102,7 @@ struct Found {
     head: Vec<u8>,
     common: PathBuf,
     common_override: bool,
+    objects_override: Option<OsString>,
     root: Option<PathBuf>,
     link: Option<PathBuf>,
 }
@@ -112,7 +113,22 @@ fn probe(cwd: &Path, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
     probe_from(Some(cwd), dir, root)
 }
 fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Result<Option<Found>> {
-    let meta = match dir.metadata() {
+    // The ordinary probe is a single .git component under a canonical
+    // ancestor. Resolve symlinks as before, but don't rewalk its ancestors.
+    let mut direct = env_base.is_some() && root.is_some();
+    let stat = if direct {
+        dir.symlink_metadata().and_then(|meta| {
+            if meta.is_symlink() {
+                direct = false;
+                dir.metadata()
+            } else {
+                Ok(meta)
+            }
+        })
+    } else {
+        dir.metadata()
+    };
+    let meta = match stat {
         Ok(m) => m,
         Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
             return Ok(None);
@@ -130,7 +146,7 @@ fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Resul
             .ok_or_else(|| Error::invalid(format!("invalid gitfile format: {}", dir.display())))?;
         (real(&dir.with_file_name(path(dest))).map_err(|_| invalid_destination(dir))?, Some(dir.to_owned()))
     } else if meta.is_dir() {
-        (real(dir)?, None)
+        (if direct { dir.to_owned() } else { real(dir)? }, None)
     } else {
         return Err(Error::invalid(format!("not a regular file: '{}'", dir.display())));
     };
@@ -150,12 +166,13 @@ fn probe_from(env_base: Option<&Path>, dir: &Path, root: Option<&Path>) -> Resul
     } else {
         (git.clone(), false)
     };
+    let objects_override = env_base.and_then(|_| env::var_os("GIT_OBJECT_DIRECTORY"));
     let objects =
-        env_base.and_then(|cwd| setting(cwd, "GIT_OBJECT_DIRECTORY")).unwrap_or_else(|| common.join("objects"));
+        env_base.zip(objects_override.as_ref()).map_or_else(|| common.join("objects"), |(cwd, p)| cwd.join(p));
     if !objects.is_dir() || !common.join("refs").is_dir() {
         return invalid();
     }
-    Ok(Some(Found { git, head: data, common, common_override, root: root.map(Path::to_owned), link }))
+    Ok(Some(Found { git, head: data, common, common_override, objects_override, root: root.map(Path::to_owned), link }))
 }
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DiscoverOptions<'a> {
@@ -525,18 +542,19 @@ impl Repository {
         // includes, -c and the rest of the command's configuration.
         let use_local = !f.common_override || per_tree;
         let env_path = |base: &Path, key: &str| if nested { None } else { setting(base, key) };
-        let worktree =
-            if let Some(p) = options.worktree.map(|p| cwd.join(p)).or_else(|| env_path(&cwd, "GIT_WORK_TREE")) {
-                Some(worktree_path(&p)?)
-            } else if use_local && local.boolean("core.bare", false)? {
-                None
-            } else if use_local && let Some(v) = local.get("core.worktree") {
-                Some(real(&f.git.join(path(v)))?)
-            } else if explicit {
-                env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
-            } else {
-                f.root
-            };
+        let requested_tree = options.worktree.map(|p| cwd.join(p)).or_else(|| env_path(&cwd, "GIT_WORK_TREE"));
+        let child_worktree = requested_tree.is_some();
+        let worktree = if let Some(p) = requested_tree {
+            Some(worktree_path(&p)?)
+        } else if use_local && local.boolean("core.bare", false)? {
+            None
+        } else if use_local && let Some(v) = local.get("core.worktree") {
+            Some(real(&f.git.join(path(v)))?)
+        } else if explicit {
+            env_bool("GIT_IMPLICIT_WORK_TREE", true)?.then(|| cwd.clone())
+        } else {
+            f.root
+        };
         let mut prefix = worktree
             .as_ref()
             .and_then(|p| cwd.strip_prefix(p).ok())
@@ -565,8 +583,8 @@ impl Repository {
         }
         let base = worktree.as_deref().filter(|p| cwd.starts_with(p)).unwrap_or(&cwd);
         let index_file = env_path(base, "GIT_INDEX_FILE").unwrap_or_else(|| f.git.join("index"));
-        let objects_dir = if let Some(dir) = env_path(base, "GIT_OBJECT_DIRECTORY") {
-            dir
+        let objects_dir = if let Some(dir) = f.objects_override {
+            base.join(dir)
         } else if let Some(payload) = payload {
             let mut dir = f.common.clone();
             for part in &payload {
@@ -580,7 +598,6 @@ impl Repository {
             f.common.join("objects")
         };
         let alternates = if nested { Vec::new() } else { alternates(base)? };
-        let child_worktree = options.worktree.is_some() || (!nested && env::var_os("GIT_WORK_TREE").is_some());
         let child_git_dir = if nested && f.link.is_none() {
             Some(PathBuf::from(".git"))
         } else if explicit || child_worktree || f.link.is_some() || f.git != base.join(".git") {

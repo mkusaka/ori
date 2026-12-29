@@ -1,5 +1,5 @@
 use super::{Listing, output_error, ranges, revision};
-use crate::Context;
+use crate::{Context, cat_file::Filter};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::{Commit, History, Need, Page, Tag};
@@ -15,6 +15,7 @@ struct Pending<H: HashKind> {
 
 pub(super) struct Objects<H: HashKind> {
     max_depth: usize,
+    selection: Option<Filter>,
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
     seen: HashSet<Id<H>>,
@@ -42,6 +43,7 @@ impl<H: HashKind> Objects<H> {
         let mut result = Self {
             max_depth: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
+            selection: list.selection,
             pending: Vec::new(),
             names_buf: Vec::new(),
             seen: HashSet::new(),
@@ -134,7 +136,10 @@ impl<H: HashKind> Objects<H> {
         }
         Ok(())
     }
-    fn record(&mut self, id: Id<H>) {
+    fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) {
+        if self.selection.is_some_and(|filter| filter.excludes(kind, size)) {
+            return;
+        }
         self.total = self.total.saturating_add(1);
         if !self.count {
             self.bytes.extend_from_slice(id.hex().as_bytes());
@@ -152,7 +157,7 @@ impl<H: HashKind> Objects<H> {
         if depth > self.max_depth {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
         }
-        self.record(id);
+        self.record(id, ObjectKind::Tree, 0);
         if store.read(&id, buf)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
         }
@@ -210,10 +215,14 @@ impl<H: HashKind> Objects<H> {
                 self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
                 continue;
             } else if self.seen.insert(e.item.id) {
-                if !store.contains(&e.item.id)? {
-                    return Err(Error::corrupt("missing blob"));
-                }
-                self.record(e.item.id);
+                let size = match self.selection {
+                    Some(Filter::BlobLimit(0)) => continue,
+                    Some(Filter::BlobLimit(_)) => store.header(&e.item.id)?.1,
+                    Some(Filter::Type(kind)) if kind != ObjectKind::Blob => continue,
+                    _ if !store.contains(&e.item.id)? => return Err(Error::corrupt("missing blob")),
+                    _ => 0,
+                };
+                self.record(e.item.id, ObjectKind::Blob, size);
             }
             self.path.truncate(base);
         }
@@ -227,7 +236,7 @@ impl<H: HashKind> Objects<H> {
                 store.read(&id, &mut buf)?;
                 let tag = Tag::<H>::parse(&buf)?;
                 self.path.extend_from_slice(tag.name);
-                self.record(id);
+                self.record(id, ObjectKind::Tag, 0);
                 self.path.clear();
                 id = tag.target;
             }

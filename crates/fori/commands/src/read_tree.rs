@@ -24,6 +24,7 @@ struct Options<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
+    let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut empty = false;
     let mut index_only = false;
     let mut literal = false;
@@ -33,6 +34,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             match arg {
                 b"--" => literal = true,
                 b"--empty" => empty = true,
+                b"--no-recurse-submodules" => recurse = false,
+                b"--recurse-submodules" => recurse = true,
                 b"--reset" => opts.reset = true,
                 b"-i" => index_only = true,
                 b"-m" => opts.merge = true,
@@ -55,6 +58,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if empty && opts.tree.is_some() {
         return Err(Error::invalid("passing trees as arguments contradicts --empty"));
+    }
+    if opts.update && recurse {
+        return Err(Error::unsupported("recursive read-tree worktree update"));
     }
     if opts.update && (index_only || !(opts.merge || opts.reset)) {
         return Err(Error::invalid("invalid read-tree -u combination"));

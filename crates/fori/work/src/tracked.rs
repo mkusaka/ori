@@ -97,10 +97,12 @@ pub(crate) fn tracked_only<H: HashKind>(
     let mut cursor = index.cursor();
     cursor.seek(start)?;
     let mut stack = Parents::default();
+    let sparse = index.extension(b"sdir").is_some();
     for slot in out {
-        let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("short index"))?;
-        if entry.mode != 0o040000 {
-            *slot = stack.stat(root, entry.path)?;
+        let name = cursor.advance_path()?.ok_or_else(|| Error::corrupt("short index"))?;
+        // sparse() validated collapsed directories before starting workers.
+        if !sparse || !name.ends_with(b"/") {
+            *slot = stack.stat(root, name)?;
         }
     }
     Ok(())

@@ -49,7 +49,7 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
         && !args.regexp
         && !args.color_raw
         && let Some(key) = args.operands.first()
-        && canonical(key).is_err()
+        && validate_key(key).is_err()
     {
         let missing = !key.contains(&b'.');
         let reason = if missing { "key does not contain a section" } else { "invalid key" };
@@ -198,28 +198,40 @@ fn identifier(name: &[u8]) -> bool {
     !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-')
 }
 
-fn section_name(section: &[u8]) -> Result<Vec<u8>> {
-    let mut parts = section.splitn(2, |&b| b == b'.');
-    let base = parts.next().unwrap_or_default();
+fn validate_section(section: &[u8]) -> Result<()> {
+    let base = section.split(|&b| b == b'.').next().unwrap_or_default();
     if !identifier(base) || section.iter().any(|b| matches!(b, 0 | b'\n')) {
         return Err(Error::invalid("invalid config section"));
     }
-    let mut result = base.to_ascii_lowercase();
-    if let Some(sub) = parts.next() {
-        result.push(b'.');
-        result.extend_from_slice(sub);
+    Ok(())
+}
+
+fn section_name(section: &[u8]) -> Result<Vec<u8>> {
+    validate_section(section)?;
+    let mut result = section.to_vec();
+    for b in result.iter_mut().take_while(|b| **b != b'.') {
+        b.make_ascii_lowercase();
     }
     Ok(result)
 }
 
-pub(crate) fn canonical(key: &[u8]) -> Result<Vec<u8>> {
+fn validate_key(key: &[u8]) -> Result<()> {
     let (section, field) = edit::split(key)?;
     if !identifier(field) || !field.first().is_some_and(u8::is_ascii_alphabetic) {
         return Err(Error::invalid("invalid config key"));
     }
-    let mut result = section_name(section)?;
-    result.push(b'.');
-    result.extend(field.iter().map(u8::to_ascii_lowercase));
+    validate_section(section)
+}
+
+pub(crate) fn canonical(key: &[u8]) -> Result<Vec<u8>> {
+    validate_key(key)?;
+    let mut result = key.to_vec();
+    for b in result.iter_mut().take_while(|b| **b != b'.') {
+        b.make_ascii_lowercase();
+    }
+    for b in result.iter_mut().rev().take_while(|b| **b != b'.') {
+        b.make_ascii_lowercase();
+    }
     Ok(result)
 }
 

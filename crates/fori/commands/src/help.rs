@@ -105,6 +105,22 @@ pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     writeln!(out, "usage: git {} {args}", String::from_utf8_lossy(name)).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }
+// Git 2.98 config-list.h vocabulary, with advice, color and fsck names
+// expanded as in builtin/help.c. These are documented keys, not defaults.
+const CONFIG_KEYS: &str = include_str!("help/config-keys.txt");
+
+fn completions(out: &mut dyn Write, sections: bool) -> Result<()> {
+    let mut names = std::collections::BTreeSet::new();
+    for key in CONFIG_KEYS.lines() {
+        let split = if sections { key.find('.') } else { key.find(['*', '<']) };
+        names.insert(split.map_or(key, |at| &key[..at]));
+    }
+    for name in names {
+        writeln!(out, "{name}").map_err(output_error)?;
+    }
+    Ok(())
+}
+
 fn entries(out: &mut dyn Write, names: &str) -> Result<()> {
     for word in names.split_ascii_whitespace() {
         let about = match word {
@@ -242,6 +258,11 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
             b"--user-interfaces" => entries(out, INTERFACES)?,
             b"--developer-interfaces" => entries(out, DEVELOPER)?,
+            b"-c" | b"--config" => {
+                writeln!(out, "{CONFIG_KEYS}\n'git help config' for more information").map_err(output_error)?;
+            }
+            b"--config-for-completion" => completions(out, false)?,
+            b"--config-sections-for-completion" => completions(out, true)?,
             _ => return Err(Error::unsupported("help reference catalog")),
         }
         return Ok(ExitStatus::Success);

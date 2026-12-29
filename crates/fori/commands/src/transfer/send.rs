@@ -218,7 +218,7 @@ impl<'a, H: HashKind> Leases<'a, H> {
         refs: &dyn RefStore<H>,
         name: &[u8],
         tracking: Option<RefName<'_>>,
-    ) -> Result<Option<Id<H>>> {
+    ) -> Result<(Option<Id<H>>, bool)> {
         let selected = self.named.iter().find(|(key, _)| {
             *key == name
                 || [b"refs/".as_slice(), b"refs/heads/", b"refs/tags/", b"refs/remotes/"]
@@ -226,14 +226,51 @@ impl<'a, H: HashKind> Leases<'a, H> {
                     .any(|prefix| name.strip_prefix(*prefix) == Some(*key))
         });
         match selected {
-            Some((_, Lease::Exact(id))) => Ok(Some(*id)),
-            None if !self.all => Ok(None),
-            _ => Ok(Some(match tracking {
-                Some(local) => refs.resolve(local)?.id.unwrap_or_else(Id::null),
-                None => Id::null(),
-            })),
+            Some((_, Lease::Exact(id))) => Ok((Some(*id), false)),
+            None if !self.all => Ok((None, false)),
+            _ => {
+                let current = tracking.map(|local| refs.resolve(local)).transpose()?.and_then(|r| r.id);
+                Ok((Some(current.unwrap_or_else(Id::null)), current.is_some()))
+            }
         }
     }
+}
+
+/// remote.c:is_reachable_in_reflog. Check a tracking lease against local
+/// history through the first entry predating the remote-tracking update.
+pub(crate) fn includes<H: HashKind>(
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    name: &[u8],
+    tracking: RefName<'_>,
+    old: Id<H>,
+) -> Result<bool> {
+    let local = RefName::qualified(name)?;
+    if refs.resolve(local)?.id.is_none() {
+        return Ok(true);
+    }
+    if !refs.reflog_exists(local)? {
+        return Ok(false);
+    }
+    let since = if refs.reflog_exists(tracking)? {
+        refs.reflog(tracking)?.entries().next_back().map_or(0, |e| e.timestamp)
+    } else {
+        0
+    };
+    for entry in refs.reflog(local)?.entries().rev() {
+        if entry.new == old
+            || (!entry.new.is_null()
+                && matches!(store.header(&entry.new), Ok((ObjectKind::Commit, _)))
+                && history.is_ancestor(old, entry.new)?)
+        {
+            return Ok(true);
+        }
+        if entry.timestamp < since {
+            break;
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn decide<H: HashKind>(
@@ -249,7 +286,15 @@ pub(crate) fn decide<H: HashKind>(
         return Ok(Decision::Same);
     }
     if expected.is_some_and(|id| id != old) {
-        return Ok(Decision::Reject(b"stale info"));
+        return Ok(if !force {
+            Decision::Reject(b"stale info")
+        } else if new.is_null() {
+            Decision::Delete
+        } else if old.is_null() {
+            Decision::Create
+        } else {
+            Decision::Force
+        });
     }
     if new.is_null() {
         return Ok(Decision::Delete);

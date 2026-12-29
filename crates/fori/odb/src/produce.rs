@@ -89,8 +89,9 @@ fn prepare<H: HashKind>(
     reader: &mut Reader<'_, H>,
     request: Request<'_, H>,
     options: &PackOptions,
+    mut data: Vec<u8>,
 ) -> Result<Prepared<H>> {
-    let mut data = Vec::new();
+    data.clear();
     let mut reuse = None;
     if let Some(bytes) = request.data {
         data.extend_from_slice(bytes);
@@ -116,8 +117,14 @@ struct Base<H: HashKind> {
     id: Id<H>,
     location: Location,
     size: usize,
+    whole_cost: usize,
     data: Vec<u8>,
     seeds: Seeds,
+}
+impl<H: HashKind> Base<H> {
+    fn bytes(&self) -> usize {
+        self.size.max(self.data.capacity()) + self.seeds.bytes()
+    }
 }
 struct Window<H: HashKind> {
     bases: VecDeque<Base<H>>,
@@ -126,6 +133,7 @@ struct Window<H: HashKind> {
     delta: Vec<u8>,
     winner: Vec<u8>,
     encoded: Vec<u8>,
+    spare: Vec<u8>,
     z: Deflate,
 }
 impl<H: HashKind> Window<H> {
@@ -137,6 +145,7 @@ impl<H: HashKind> Window<H> {
             delta: Vec::new(),
             winner: Vec::new(),
             encoded: Vec::new(),
+            spare: Vec::new(),
             z: Deflate::new(opts.compression, true, 15),
         }
     }
@@ -159,6 +168,7 @@ impl<H: HashKind> Window<H> {
     ) -> Result<()> {
         let Prepared { data, reuse, mut whole, mut copied } = ready;
         let mut location = Location { pos: None, depth: 0 };
+        let mut whole_cost = usize::MAX;
         if !req.external {
             let mut base = None;
             let mut size = data.len();
@@ -208,27 +218,34 @@ impl<H: HashKind> Window<H> {
                     }
                     // Preferred bases have no output entry. Inflate only
                     // on their first surviving comparison, never on arrival.
+                    let before = other.bytes();
                     if other.data.is_empty() {
                         let reader = reader.as_deref_mut().ok_or_else(invalid)?;
                         if reader.read(&other.id, &mut other.data)? != other.kind || other.data.len() != other.size {
                             return Err(invalid());
                         }
                     }
-                    let before = other.seeds.bytes();
                     let matched = other.seeds.delta(&other.data, &data, &mut self.delta, limit);
-                    self.bytes += other.seeds.bytes() - before;
+                    self.bytes += other.bytes() - before;
                     if !matched || candidate.is_some() && self.delta.len() == budget && loc.depth + 1 >= reference_depth
                     {
                         continue;
                     }
                     budget = self.delta.len();
                     reference_depth = loc.depth + 1;
-                    candidate = Some((other.id, loc));
+                    candidate = Some((other.id, loc, other.whole_cost));
                     std::mem::swap(&mut self.winner, &mut self.delta);
                 }
-                if let Some((id, loc)) = candidate {
+                if let Some((id, loc, base_cost)) = candidate {
                     deflate(&mut self.z, &self.winner, &mut self.encoded)?;
                     let cost = self.encoded.len() + overhead(loc);
+                    // On repetitive data a reference alone can cost more
+                    // than the whole blob. Only try both encodings when
+                    // the base's compressed size suggests that risk.
+                    if whole.is_empty() && base_cost <= cost {
+                        deflate(&mut self.z, &data, &mut whole)?;
+                        best = whole.len();
+                    }
                     if cost < best {
                         size = self.winner.len();
                         base = Some((id, loc.pos));
@@ -239,7 +256,8 @@ impl<H: HashKind> Window<H> {
                 }
             }
             if whole.is_empty() {
-                deflate(&mut self.z, &data, &mut whole)?;
+                deflate(&mut self.z, &data, &mut self.encoded)?;
+                std::mem::swap(&mut self.encoded, &mut whole);
             }
             let offset = out.pos;
             if out.rows.is_some() && hash_object(req.kind, &data)? != req.id {
@@ -249,24 +267,55 @@ impl<H: HashKind> Window<H> {
             out.entry(req.kind, base, size, &whole, options)?;
             out.encoded_row(req.id, offset, &whole);
             out.stats.record(base.is_some(), copied);
+            if base.is_none() {
+                whole_cost = whole.len();
+            }
+            // Keep a single compressed output buffer for the next entry,
+            // not a high-water allocation from an oversized object.
+            if !copied && whole.capacity() <= 1 << 20 {
+                self.encoded = whole;
+            }
         }
-        if options.reuse_deltas {
+        if options.reuse_deltas && req.data.is_none() {
             self.written.insert(req.id, location);
         }
         if (50..=32 << 20).contains(&req.size) && options.window > 0 && location.depth < options.depth {
             let size = req.size as usize;
-            self.bytes += size;
-            self.bases.push_back(Base { kind: req.kind, id: req.id, location, size, data, seeds: Seeds::default() });
+            let base = Base { kind: req.kind, id: req.id, location, size, whole_cost, data, seeds: Seeds::default() };
+            self.bytes += base.bytes();
+            self.bases.push_back(base);
+        } else if reader.is_some() && data.capacity() <= 65536 {
+            self.spare = data;
         }
         while self.bases.len() > options.window || self.bytes > 64 << 20 {
             let old = self.bases.pop_front().ok_or_else(invalid)?;
-            self.bytes -= old.size + old.seeds.bytes();
+            self.bytes -= old.bytes();
+            if reader.is_some() && old.data.capacity() <= 65536 {
+                self.spare = old.data;
+            }
         }
         Ok(())
     }
 }
 
 impl<H: HashKind> ObjectStore<H> {
+    /// Test membership in one pack catalog snapshot, including alternates.
+    /// For selection only: an index hit is not proof of a readable object.
+    pub fn pack_membership(&self) -> Result<impl Fn(&Id<H>) -> Result<bool>> {
+        let catalog = self.indexes(false)?;
+        Ok(move |id: &Id<H>| {
+            if catalog.preferred(id)?.is_some() {
+                return Ok(true);
+            }
+            for index in catalog.iter() {
+                if index.find(id)?.is_some() {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
+    }
+
     /// Pack exactly these IDs. External bases are never emitted.
     pub fn write_pack(&self, ids: &[Id<H>], bases: &[Id<H>], options: &PackOptions, out: impl Write) -> Result<Id<H>> {
         self.write_pack_stats(ids, bases, options, out).map(|(id, _)| id)
@@ -325,12 +374,18 @@ impl<H: HashKind> ObjectStore<H> {
                 }
             }
         }
-        let mut reader = self.reader();
+        // A wholly reusable selection needs neither a decompression
+        // window nor another lookup of each ID in the wanted set.
+        let mut reader = None;
+        let mut header = |id: &Id<H>| reader.get_or_insert_with(|| self.reader()).header(id);
         let mut plan = Vec::new();
         let mut tips = Vec::new();
         for &id in ids {
+            if wanted.is_empty() {
+                break;
+            }
             if wanted.remove(&id) {
-                let (kind, size) = reader.header(&id)?;
+                let (kind, size) = header(&id)?;
                 let req = Request { id, kind, size, external: false, data: None };
                 if !sources.is_empty() && matches!(kind, ObjectKind::Commit | ObjectKind::Tag) {
                     tips.push(req);
@@ -369,7 +424,7 @@ impl<H: HashKind> ObjectStore<H> {
                 source.copy(options, &mut out, &mut fallback, &mut buf)?;
             }
             for id in fallback.roots {
-                let (kind, size) = reader.header(&id)?;
+                let (kind, size) = header(&id)?;
                 plan.push(Request { id, kind, size, external: false, data: None });
             }
         }
@@ -388,7 +443,7 @@ impl<H: HashKind> ObjectStore<H> {
                     if !seen.insert(id) {
                         continue;
                     }
-                    let (kind, size) = reader.header(&id)?;
+                    let (kind, size) = header(&id)?;
                     if (50..=32 << 20).contains(&size)
                         && (trees && kind == ObjectKind::Tree || blobs && kind == ObjectKind::Blob)
                     {
@@ -413,6 +468,7 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
+        drop(seen);
         let mut out = Output::start(out, plan.len())?;
         self.produce(plan, &HashMap::new(), &HashMap::new(), options, &mut out)?;
         Ok(out.finish()?.checksum)

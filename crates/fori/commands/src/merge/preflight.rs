@@ -27,9 +27,9 @@ pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>
 }
 
 /// Look up attributes in the proposed tree without installing any objects.
-struct Proposed<'a, H: HashKind> {
-    objects: &'a ObjectStore<H>,
-    plan: Option<&'a Plan<H>>,
+pub(super) struct Proposed<'a, H: HashKind> {
+    pub(super) objects: &'a ObjectStore<H>,
+    pub(super) plan: Option<&'a Plan<H>>,
 }
 impl<H: HashKind> ReadTrees<H> for Proposed<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
@@ -114,7 +114,13 @@ fn inspect_with<H: HashKind>(
     })?;
     let conversion = &ctx.repo.policies()?.conversion;
     let mut work = None;
+    let mut removed_links = std::collections::BTreeSet::new();
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        // The tree walk emits a gitlink deletion before the new directory's
+        // leaves. Check the old directory before merge publishes any state.
+        if change.after.is_none() && change.before.is_some_and(|old| old.mode == 0o160000) {
+            removed_links.insert(change.path.to_vec());
+        }
         if let Some(item) = change.after {
             if change.before.is_none() {
                 added(change.path)?;
@@ -122,8 +128,17 @@ fn inspect_with<H: HashKind>(
             plain &= change.before.is_some_and(|old| old.mode == item.mode)
                 && item.mode & 0o170000 == 0o100000
                 && change.path.rsplit(|b| *b == b'/').next() != Some(b".gitattributes");
-            if item.mode != 0o160000 && change.before.is_some_and(|old| old.mode == 0o160000) {
-                let path = fori_core::RepoPath::new(change.path)?;
+            let replaced = if item.mode != 0o160000 && change.before.is_some_and(|old| old.mode == 0o160000) {
+                Some(change.path)
+            } else if !removed_links.is_empty() {
+                memchr::memchr_iter(b'/', change.path)
+                    .filter_map(|i| change.path.get(..i))
+                    .find(|parent| removed_links.contains(*parent))
+            } else {
+                None
+            };
+            if let Some(replaced) = replaced {
+                let path = fori_core::RepoPath::new(replaced)?;
                 let work = match &work {
                     Some(tree) => tree,
                     None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),

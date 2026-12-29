@@ -1,7 +1,7 @@
 use fori_core::{Error, Result};
 use std::borrow::Cow;
 
-pub(super) struct Encoding {
+pub(crate) struct Encoding {
     label: Vec<u8>,
     codec: Codec,
 }
@@ -90,14 +90,14 @@ fn western_fallback(codec: Codec, text: &str) -> Option<Vec<u8>> {
 }
 
 impl Encoding {
-    pub(super) fn parse(value: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(value: &[u8]) -> Result<Self> {
         if value.contains(&0) {
             return Err(Error::invalid("invalid encoding name"));
         }
         Ok(Self { label: value.to_vec(), codec: Codec::named(value) })
     }
 
-    pub(super) fn convert<'a>(&self, source: Option<&[u8]>, raw: &'a [u8], buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {
+    pub(crate) fn convert<'a>(&self, source: Option<&[u8]>, raw: &'a [u8], buf: &'a mut Vec<u8>) -> Result<&'a [u8]> {
         if matches!(self.codec, Codec::Original) || source.is_none() && matches!(self.codec, Codec::Utf8) {
             return Ok(raw);
         }

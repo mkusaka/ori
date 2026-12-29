@@ -28,6 +28,7 @@ struct Move<H: HashKind> {
 struct Plan<H: HashKind> {
     opts: Options,
     change: Option<Move<H>>,
+    register: bool,
     warnings: Vec<u8>,
 }
 
@@ -58,8 +59,15 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]) -> Result<ExitStatus> {
-    let mut plan = Plan::<H> { opts, change: None, warnings: Vec::new() };
+    let mut plan = Plan::<H> { opts, change: None, register: false, warnings: Vec::new() };
     plan.visit(ctx, paths, 0)?;
+    if plan.register {
+        if plan.change.is_some() {
+            return Err(Error::unsupported("submodule registration with checkout"));
+        }
+        let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
+        super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)?;
+    }
     if let Some(change) = plan.change {
         let Move { repo, dir, target, display } = change;
         let mut child = Context {
@@ -113,7 +121,7 @@ impl<H: HashKind> Plan<H> {
         let mut selection = Selection::new(ctx, paths)?;
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
-            if entry.mode != 0o160000 || !selection.selected(entry.path)? {
+            if !selection.selected(entry.path)? || entry.mode != 0o160000 {
                 continue;
             }
             if entry.stage != 0 {
@@ -134,14 +142,24 @@ impl<H: HashKind> Plan<H> {
             let name = std::str::from_utf8(module.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
             let key = format!("submodule.{name}");
             let config = &ctx.repo.config;
-            let active = selection.active(ctx, module.name, entry.path)?;
+            let mut active = selection.active(ctx, module.name, entry.path)?;
             let known = config.get(&format!("{key}.url"));
             let update = config.get(&format!("{key}.update"));
             if self.opts.init
                 && (!paths.is_empty() || selection.active_paths.is_none() || active)
                 && (!active || known.is_none() || (module.update.is_some() && update.is_none()))
             {
-                return Err(Error::unsupported("submodule update requires registration"));
+                if depth != 0 {
+                    return Err(Error::unsupported("nested submodule registration"));
+                }
+                if known.is_none() && module.url.is_none() {
+                    return Err(Error::invalid(format!(
+                        "No url found for submodule path '{}' in .gitmodules",
+                        String::from_utf8_lossy(&display)
+                    )));
+                }
+                self.register = true;
+                active = true;
             }
             if !self.opts.checkout {
                 match update.or(module.update) {

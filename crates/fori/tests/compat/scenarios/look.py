@@ -373,6 +373,23 @@ def files(r):
     yield step('ls-files', '--', '../binary', '../odd\tfile', 'crlf')
 
 
+def materialized(r):
+    seed(r)
+    for path in ['inside/f', 'folder1/a', 'folder1/b', 'folder2/a']:
+        r.write(path, b'contents\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'tree')
+    for mode in ['--no-sparse-index', '--sparse-index']:
+        r.setup('sparse-checkout', 'set', mode, 'inside')
+        r.write('folder1/a', b'contents\n')
+        yield step('ls-files', '-tcm', '--sparse')
+        r.write('folder1/a', b'different\n')
+        for flags in [('--modified',), ('--sparse', '--modified'), ('-tcm', '--sparse'), ('-v',), ('-d',)]:
+            yield step('ls-files', *flags)
+        (r.root / 'folder1/a').unlink()
+        (r.root / 'folder1').rmdir()
+
+
 def sparse(r):
     seed(r)
     r.write('inside/f', b'present\n')
@@ -473,6 +490,29 @@ def diff_config(r):
     r.setup('commit', '-qm', 'renamed')
     yield step('-c', 'log.follow=true', 'log', '--oneline', '--', 'renamed')
     yield step('-c', 'log.follow=true', 'log', '--oneline', '--no-follow', '--', 'renamed')
+
+
+def notes_fanout(r):
+    seed(r)
+    yield step('-c', 'notes.displayRef', 'log', '-0', '--notes')
+    yield step('log', '--default', 'totally-bogus')
+    yield step('log', '--default', 'HEAD', '-1')
+    oid = r.setup('rev-parse', 'HEAD').strip()
+    data = b'commit refs/notes/commits\ncommitter A <a@b> 1234 +0000\ndata 1\nx\n'
+    r.setup('fast-import', '--quiet', data=data + b'M 100644 inline ' + oid + b'\ndata 0\n\n\n')
+    yield step('log', '-1')
+    yield step('log', '--format=%H%n%N')
+    data += b'from refs/notes/commits^0\n'
+    for path, note in [(oid, b'last'), (oid[:2]+b'/'+oid[2:], b'middle'),
+                       (oid[:2]+b'/'+oid[2:4]+b'/'+oid[4:], b'first')]:
+        data += b'M 100644 inline ' + path + b'\ndata <<END\n' + note + b'\nEND\n'
+    r.setup('fast-import', '--quiet', data=data+b'\n')
+    yield step('log', '-1')
+    yield step('log', '--format=%H%n%N')
+    r.setup('switch', '--detach', '-q')
+    r.write('.git/rebase-merge/head-name', b'detached HEAD\n')
+    r.write('.git/rebase-merge/orig-head', oid+b'\n')
+    yield step('branch', '--list')
 
 
 def note_refs(r):
@@ -805,7 +845,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

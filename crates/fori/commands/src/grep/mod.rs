@@ -4,7 +4,7 @@ mod lines;
 mod nested;
 pub(crate) use directory::standalone;
 mod options;
-mod pattern;
+pub(crate) mod pattern;
 mod trees;
 
 use crate::{Context, ExitStatus, output_error, revision, stage::Snapshot};
@@ -66,7 +66,12 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
         opts.revisions.extend(opts.paths.drain(..count));
     }
     if opts.source != Source::Work && !opts.revisions.is_empty() {
-        return Err(Error::invalid("conflicting grep sources"));
+        // Diagnostics from Git builtin/grep.c.
+        return Err(Error::invalid(if opts.source == Source::Cached {
+            "both --cached and trees are given"
+        } else {
+            "--no-index or --untracked cannot be used with revs"
+        }));
     }
     let repo = &ctx.repo;
     let paths = Pathspec::parse(&repo.layout.prefix, &opts.paths)?;

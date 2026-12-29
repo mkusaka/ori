@@ -1,3 +1,4 @@
+pub(crate) use crate::for_each_ref::format::VerifiedFormat;
 use crate::{Context, ExitStatus, output_error, revision, signature};
 use fori_core::{Error, Format, HashKind, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_history::{Commit, Tag};
@@ -17,17 +18,24 @@ pub(crate) fn tag(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn run(ctx: &mut Context<'_>, args: &[OsString], kind: ObjectKind) -> Result<ExitStatus> {
     let mut verbose = false;
+    let mut raw_status = false;
     let mut names = Vec::new();
     let mut flags = true;
-    for arg in args {
+    let mut spec = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--" if flags => flags = false,
             b"-v" | b"--verbose" if flags => verbose = true,
             b"--no-verbose" if flags => verbose = false,
-            b"--no-raw" if flags => (),
-            b"--raw" if flags => return Err(Error::unsupported("raw signature status")),
+            b"--no-raw" if flags => raw_status = false,
+            b"--raw" if flags => raw_status = true,
             arg if flags && kind == ObjectKind::Tag && (arg == b"--format" || arg.starts_with(b"--format=")) => {
-                return Err(Error::unsupported("verify-tag --format"));
+                spec = Some(
+                    arg.strip_prefix(b"--format=")
+                        .or_else(|| args.next().map(|s| s.as_bytes()))
+                        .ok_or_else(|| Error::invalid("missing format"))?,
+                );
             }
             arg if flags && arg.starts_with(b"-") => return Ok(ExitStatus::Usage),
             name => names.push(name),
@@ -36,14 +44,22 @@ fn run(ctx: &mut Context<'_>, args: &[OsString], kind: ObjectKind) -> Result<Exi
     if names.is_empty() {
         return Ok(ExitStatus::Usage);
     }
+    let mut format = spec.map(VerifiedFormat::parse).transpose()?;
     signature::check_verification(ctx)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => verify::<Sha1>(ctx, &names, kind, verbose),
-        Format::Sha256 => verify::<Sha256>(ctx, &names, kind, verbose),
+        Format::Sha1 => verify::<Sha1>(ctx, &names, kind, verbose, raw_status, format.as_mut()),
+        Format::Sha256 => verify::<Sha256>(ctx, &names, kind, verbose, raw_status, format.as_mut()),
     }
 }
 
-fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]], kind: ObjectKind, verbose: bool) -> Result<ExitStatus> {
+fn verify<H: HashKind>(
+    ctx: &mut Context<'_>,
+    names: &[&[u8]],
+    kind: ObjectKind,
+    verbose: bool,
+    raw_status: bool,
+    mut format: Option<&mut VerifiedFormat<'_>>,
+) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     // Resolve unsupported revision syntax before any verifier runs.
     let mut ids = Vec::with_capacity(names.len());
@@ -56,8 +72,8 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]], kind: ObjectKind,
     }
     let mut raw = Vec::new();
     let mut status = ExitStatus::Success;
-    for (name, id) in names.iter().zip(ids) {
-        let name = String::from_utf8_lossy(name);
+    for (&input, id) in names.iter().zip(ids) {
+        let name = String::from_utf8_lossy(input);
         let Some(id) = id else {
             let _ = writeln!(io::stderr(), "error: {} '{name}' not found.", kind.name());
             status = ExitStatus::Failure;
@@ -79,9 +95,9 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]], kind: ObjectKind,
             continue;
         }
         let valid = if kind == ObjectKind::Tag {
-            verify_tag::<H>(ctx, &raw, verbose)
+            verify_tag(ctx, &raw, verbose, raw_status, input, id, format.as_deref_mut())
         } else {
-            verify_commit::<H>(ctx, &raw, verbose)
+            verify_commit::<H>(ctx, &raw, verbose, raw_status)
         };
         match valid {
             Ok(true) => (),
@@ -96,10 +112,37 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]], kind: ObjectKind,
     Ok(status)
 }
 
-fn verify_tag<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool) -> Result<bool> {
+pub(crate) fn verify_tag<H: HashKind>(
+    ctx: &mut Context<'_>,
+    raw: &[u8],
+    verbose: bool,
+    raw_status: bool,
+    name: &[u8],
+    id: fori_core::Id<H>,
+    format: Option<&mut VerifiedFormat<'_>>,
+) -> Result<bool> {
     let tag = Tag::<H>::parse(raw)?;
-    let offset = tag.signatures().find(|(_, span)| span.end == raw.len()).map_or(raw.len(), |(_, span)| span.start);
-    let (payload, armor) = raw.split_at_checked(offset).ok_or_else(|| Error::corrupt("tag signature range"))?;
+    // A compatibility-hash signature is a folded header, not part of the
+    // detached signature's payload (Git parse_signature/remove_signature).
+    let invalid = || Error::corrupt("tag signature range");
+    let mut offset = raw.len();
+    let mut unsigned = Vec::new();
+    let mut start = 0;
+    for (_, span) in tag.signatures() {
+        if span.end == raw.len() {
+            offset = span.start;
+            break;
+        }
+        unsigned.extend_from_slice(raw.get(start..span.start).ok_or_else(invalid)?);
+        start = span.end;
+    }
+    let (body, armor) = raw.split_at_checked(offset).ok_or_else(invalid)?;
+    let payload = if start == 0 {
+        body
+    } else {
+        unsigned.extend_from_slice(body.get(start..).ok_or_else(invalid)?);
+        unsigned.as_slice()
+    };
     if verbose {
         ctx.out.write_all(payload).map_err(output_error)?;
     }
@@ -107,10 +150,20 @@ fn verify_tag<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool) -> 
         let _ = writeln!(io::stderr(), "error: no signature found");
         return Ok(false);
     }
-    signature::verify(ctx, payload, armor, tag.time)
+    if let Some(format) = format {
+        if !signature::verify_to(ctx, payload, armor, tag.time, &mut io::sink())? {
+            return Ok(false);
+        }
+        ctx.line(&format.render(name, id, &tag)?)?;
+        Ok(true)
+    } else if raw_status {
+        signature::verify_status(ctx, payload, armor, tag.time, true, &mut io::stderr())
+    } else {
+        signature::verify(ctx, payload, armor, tag.time)
+    }
 }
 
-fn verify_commit<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool) -> Result<bool> {
+fn verify_commit<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool, raw_status: bool) -> Result<bool> {
     let commit = Commit::<H>::parse(raw)?;
     let mut payload = Vec::new();
     let mut armor = Vec::new();
@@ -121,7 +174,7 @@ fn verify_commit<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], verbose: bool) 
     if verbose {
         ctx.out.write_all(&payload).map_err(output_error)?;
     }
-    signature::verify(ctx, &payload, &armor, commit.time)
+    signature::verify_status(ctx, &payload, &armor, commit.time, raw_status, &mut io::stderr())
 }
 
 fn split_commit<H: HashKind>(

@@ -6,9 +6,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::path::Path;
 
-/// Mark numbers are sparse and need not fit the host's address space.
+/// A normal export assigns consecutive marks. Keep that prefix compact,
+/// but never allocate a gap based on a producer-supplied mark number.
 #[derive(Default)]
-pub(super) struct Marks<H: HashKind>(BTreeMap<u64, Id<H>>);
+pub(super) struct Marks<H: HashKind> {
+    dense: Vec<Id<H>>,
+    sparse: BTreeMap<u64, Id<H>>,
+}
 
 fn number(token: &[u8]) -> Result<u64> {
     let bad = || Error::invalid("expected non-zero mark");
@@ -25,12 +29,29 @@ fn number(token: &[u8]) -> Result<u64> {
 
 impl<H: HashKind> Marks<H> {
     pub(super) fn define(&mut self, token: &[u8], id: Id<H>) -> Result<()> {
-        self.0.insert(number(token)?, id);
+        let n = number(token)?;
+        if let Ok(index) = usize::try_from(n - 1) {
+            if let Some(previous) = self.dense.get_mut(index) {
+                *previous = id;
+                return Ok(());
+            }
+            if index == self.dense.len() {
+                self.dense.push(id);
+                self.sparse.remove(&n);
+                return Ok(());
+            }
+        }
+        self.sparse.insert(n, id);
         Ok(())
     }
     pub(super) fn get(&self, token: &[u8]) -> Result<Id<H>> {
         let n = number(token)?;
-        self.0.get(&n).copied().ok_or_else(|| Error::invalid(format!("mark :{n} not declared")))
+        usize::try_from(n - 1)
+            .ok()
+            .and_then(|i| self.dense.get(i))
+            .or_else(|| self.sparse.get(&n))
+            .copied()
+            .ok_or_else(|| Error::invalid(format!("mark :{n} not declared")))
     }
     pub(super) fn load(&mut self, store: &ObjectStore<H>, path: &Path, optional: bool) -> Result<()> {
         let file = match File::open(path) {
@@ -62,7 +83,10 @@ impl<H: HashKind> Marks<H> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
         {
             let mut writer = BufWriter::new(&mut lock);
-            for (mark, id) in &self.0 {
+            for (index, id) in self.dense.iter().enumerate() {
+                writeln!(writer, ":{} {id}", index + 1).map_err(fail)?;
+            }
+            for (mark, id) in &self.sparse {
                 writeln!(writer, ":{mark} {id}").map_err(fail)?;
             }
             writer.flush().map_err(fail)?;

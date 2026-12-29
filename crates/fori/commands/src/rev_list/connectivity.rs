@@ -50,8 +50,16 @@ pub(super) fn check<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result
             }
             b"--all" => {
                 collect(&*revision::refs(&ctx.repo.layout)?, &rules, target)?;
-                if let Some(id) = revision::head(&ctx.repo.layout)?.id {
-                    target.push(id);
+                // builtin/clone.c deliberately installs an invalid HEAD while
+                // checking connectivity, before it creates the initial refs.
+                match revision::head(&ctx.repo.layout) {
+                    Ok(head) => target.extend(head.id),
+                    Err(e)
+                        if matches!(e.reason(), fori_core::Reason::Corrupt(_))
+                            && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files
+                            && ranges::optional(&ctx.repo.layout.git_dir.join("HEAD"))?
+                                == b"ref: refs/heads/.invalid\n" => {}
+                    Err(e) => return Err(e),
                 }
                 rules.clear();
             }

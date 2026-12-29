@@ -1,8 +1,10 @@
 //! A branch starts with just its root ID. Open directories on the edited
-//! path, and collapse them back to IDs when writing the new root.
+//! path, and collapse children back to IDs when writing the new root.
+mod notes;
 use super::Objects;
 use fori_core::{Error, HashKind, Id, ObjectKind, RepoPath, Result};
 use fori_diff::{Item, TreeEntry, TreeIter, append_entry, base_name_compare};
+pub(super) use notes::Notes;
 use std::collections::BTreeMap;
 
 const DIR: u32 = 0o040000;
@@ -81,7 +83,11 @@ impl<H: HashKind> Tree<H> {
         let dir = &mut self.directory(objects)?.0;
         let Some(tail) = tail else {
             if let Some(value) = item {
-                dir.insert(name.to_vec(), Node::Stored(value));
+                if let Some(node) = dir.get_mut(name) {
+                    *node = Node::Stored(value);
+                } else {
+                    dir.insert(name.to_vec(), Node::Stored(value));
+                }
             } else {
                 dir.remove(name);
             }
@@ -138,7 +144,11 @@ impl<H: HashKind> Tree<H> {
         for (name, node) in &mut dir.0 {
             let item = match node {
                 Node::Stored(item) => *item,
-                Node::Changed(child) => Item { mode: DIR, id: child.write(objects)? },
+                Node::Changed(child) => {
+                    let item = Item { mode: DIR, id: child.write(objects)? };
+                    *node = Node::Stored(item);
+                    item
+                }
             };
             sorted.push(TreeEntry { name, item });
         }
@@ -147,8 +157,6 @@ impl<H: HashKind> Tree<H> {
         for entry in sorted {
             append_entry(&mut data, entry)?;
         }
-        let id = objects.pack.append(ObjectKind::Tree, &data)?;
-        *self = Self::Stored(id);
-        Ok(id)
+        objects.pack.append(ObjectKind::Tree, &data)
     }
 }

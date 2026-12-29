@@ -90,7 +90,7 @@ fn create<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     let objects = ctx.objects::<H>()?;
     let mut parents = Vec::new();
     for name in opts.parents {
-        let id = revision::resolve::<H>(ctx, name)?.id;
+        let id = revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, true)?.id;
         if objects.header(&id)?.0 != ObjectKind::Commit {
             return Err(Error::invalid(format!("{id} is not a valid 'commit' object")));
         }
@@ -101,7 +101,7 @@ fn create<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         }
     }
     let tree = opts.tree.ok_or_else(|| Error::invalid("must give exactly one tree"))?;
-    let tree = revision::resolve::<H>(ctx, tree)?.id;
+    let tree = revision::resolve_as::<H>(ctx, tree, revision::ambiguity::Hint::Tree, true)?.id;
     if objects.header(&tree)?.0 != ObjectKind::Tree {
         return Err(Error::invalid(format!("{tree} is not a valid 'tree' object")));
     }

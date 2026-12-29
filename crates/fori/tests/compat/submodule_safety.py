@@ -125,10 +125,14 @@ def check(kind, git, fori):
             else:
                 lock.write_bytes(b'held')
             content = tracked.read_bytes()
+            watched = [root / '.git', config_path.parent, tracked.parent]
+            times = [d.stat().st_mtime_ns for d in watched]
             p = subprocess.run([fori, 'submodule', 'deinit', 'first'], cwd=root, env=env,
                                capture_output=True, timeout=10)
             assert p.returncode and not p.stdout and b'panic' not in p.stderr, (kind, obstacle, p)
             assert recorded_unchanged(config, before, config_path, saved_config, gitfile, saved)
+            if b'not supported by fori yet' in p.stderr:
+                assert times == [d.stat().st_mtime_ns for d in watched], (kind, obstacle, p)
             assert tracked.read_bytes() == content and outside.read_bytes() == manifest()
             if obstacle == 'locked':
                 assert lock.read_bytes() == b'held'

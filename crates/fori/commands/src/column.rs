@@ -14,7 +14,7 @@ enum Layout {
     Rows,
     Plain,
 }
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 pub(crate) struct Mode {
     enabled: bool,
     dense: bool,
@@ -38,9 +38,9 @@ impl Mode {
         }
         Ok(mode.enabled.then_some(mode))
     }
-    pub(crate) fn print(self, lines: &[Vec<u8>], out: &mut dyn Write) -> Result<()> {
+    pub(crate) fn print(self, lines: &[Vec<u8>], out: &mut dyn Write, padding: usize) -> Result<()> {
         let lines: Vec<_> = lines.iter().map(|line| (line.as_slice(), visible(line))).collect();
-        Table { lines: &lines, mode: self, indent: b"", nl: b"\n", padding: 1, width: terminal_width() }
+        Table { lines: &lines, mode: self, indent: b"", nl: b"\n", padding, width: terminal_width() }
             .write(out)
             .map_err(output_error)
     }

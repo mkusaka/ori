@@ -24,6 +24,9 @@ All three scripts accept `--ops` followed by operation names, e.g.
 panels, or `python3 shards.py counts` for the complete label set. For bench,
 profile and work-count (`fori`) dispatches use the `operations` input. On branches put labels in
 `select.txt` here (spaces, commas or newlines). Unknown names fail planning.
+Branches `fori-ci/bench-apfs-*` check just the Linux kernel panels on
+case-sensitive macOS, with one replica and the usual 20 pairs and cold run.
+Use them to verify shard duration, not for the five-replica comparison.
 An empty selection means all. Nonempty panels alone enter the matrix.
 
 History panels add 128 linear revisions (24 for tiny) above each fixture,
@@ -112,7 +115,8 @@ only syscall traces, combine `--strace` with `--collect`.
 Dispatch **fori profile** with `startup` checked, or push `fori-ci/profile-start**`.
 `startup.py --a "$FORI_GIT" --b "$FORI"` compares fresh processes on one small
 fixture. `--ops` accepts `version`, `discover`, `head`, `log-1`, `show`,
-`merge-base`, `for-each-ref`, `config-get`, `status-clean`. Version and repository
+`merge-base`, `for-each-ref`, `config-get`, `status-clean`, `symbolic-ref`,
+`show-ref`, `branch`, `tag`. Version and repository
 discovery are controls, not quantities subtracted from command times. The panel
 checks output equality, takes 20 alternating pairs (one for tiny), and counts
 work in separate passes. Linux retains Cachegrind function reports, loader
@@ -120,4 +124,6 @@ statistics and per-file traces. Darwin reports dyld images, public `getenv`
 calls, up to 128 Git variable names (no values), and attempts to open config
 files via open/openat/fopen. Missing hosted Darwin instruction counters are
 shown as a dash. The macOS call total is Unix plus Mach, not the sum of libc
-calls. Tiny/debug timings are for validation only.
+calls. Tiny/debug timings are for validation only. `--counts-only` skips output
+comparison and timing. On Darwin it invokes just one interposed process per
+command and binary (no retired instruction or loader passes).

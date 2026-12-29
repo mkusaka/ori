@@ -1,4 +1,4 @@
-mod format;
+pub(crate) mod format;
 pub(crate) mod object;
 pub(crate) mod tracking;
 
@@ -232,7 +232,12 @@ impl<H: HashKind> Reader<'_, H> {
                 let id = if atom.peel {
                     let id = match row.peeled {
                         Some(id) => id,
-                        None => self.objects.peel(row.id, &[])?.0,
+                        None => self.objects.peel(row.id, &[]).map_err(|e| {
+                            if matches!(e.reason(), fori_core::Reason::Corrupt(reason) if reason == "tag target has the wrong type") {
+                                return Error::invalid(format!("bad tag pointer in {}", row.id));
+                            }
+                            e
+                        })?.0,
                     };
                     row.peeled = Some(id);
                     if id == row.id {
@@ -290,7 +295,13 @@ fn list<H: HashKind>(
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let refs = revision::refs::<H>(&ctx.repo.layout)?;
-    let head = refs.resolve(RefName::new(b"HEAD")?)?;
+    // A plain listing never needs HEAD. In particular, do not reopen HEAD
+    // and follow its branch before enumerating the same refs a second time.
+    let head = if branches.is_some() || q.format.has(b"HEAD") || q.sorts.iter().any(|s| s.atom.key == b"HEAD") {
+        Some(refs.resolve(RefName::new(b"HEAD")?)?)
+    } else {
+        None
+    };
     let mut pages = Vec::new();
     ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
         pages.push(std::mem::take(page));
@@ -320,15 +331,22 @@ fn list<H: HashKind>(
             if wt.bare {
                 continue;
             }
-            let name = refs.resolve(RefName::new(&wt.head)?)?.name;
+            let name = if wt.head == b"HEAD"
+                && let Some(head) = &head
+            {
+                head.name.clone()
+            } else {
+                refs.resolve(RefName::new(&wt.head)?)?.name
+            };
             if name.starts_with(b"refs/heads/") {
                 worktrees.insert(name, wt.root);
             }
         }
     }
     let detached = if branches.is_some_and(|b| b.accepts(b"HEAD"))
-        && head.name == b"HEAD"
-        && let Some(id) = head.id
+        && let Some(current) = &head
+        && current.name == b"HEAD"
+        && let Some(id) = current.id
     {
         Some((id, crate::branch::detached(ctx, refs.as_ref(), &store, id)?))
     } else {
@@ -337,7 +355,9 @@ fn list<H: HashKind>(
     let mut reader = Reader {
         strict: ctx.repo.config.boolean("core.warnambiguousrefs", true)?,
         refs: &names,
-        head: detached.as_ref().map_or(head.name.as_slice(), |(_, label)| label.as_slice()),
+        head: detached
+            .as_ref()
+            .map_or_else(|| head.as_ref().map_or(&[][..], |h| h.name.as_slice()), |(_, label)| label.as_slice()),
         objects,
         scratch: Vec::new(),
         tracking: &tracking,
@@ -356,9 +376,14 @@ fn list<H: HashKind>(
             Ok(id) if test == Test::Point => points.push(id),
             Ok(id) => tests.push((test, id)),
             Err(e)
-                if q.tags.is_some()
-                    && matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") =>
+                if matches!(test, Test::Merged | Test::Unmerged)
+                    && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
             {
+                let option = if test == Test::Merged { "merged" } else { "no-merged" };
+                eprintln!("error: option `{option}' must point to a commit");
+                return Ok(ExitStatus::Usage);
+            }
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
                 let name = String::from_utf8_lossy(name);
                 match test {
                     Test::Merged | Test::Unmerged => {
@@ -424,7 +449,7 @@ fn list<H: HashKind>(
             }
             if let Some(history) = &mut reader.history
                 && !tests.is_empty()
-                && (kind != ObjectKind::Commit || !matches_history(history, tip, &tests)?)
+                && (kind != ObjectKind::Commit || !matches_history(history, tip, &tests, q.tags.is_some())?)
             {
                 continue;
             }
@@ -468,7 +493,7 @@ fn list<H: HashKind>(
         });
     }
     let mut line = Vec::new();
-    let mut columns = branches.filter(|b| b.columns).map(|_| Vec::new());
+    let mut columns = branches.and_then(|b| b.columns).map(|mode| (mode, Vec::new()));
     let mut shown = 0usize;
     let width = branches.and_then(|b| rows.iter().map(|r| b.width(r.name)).max()).unwrap_or_default();
     for mut row in rows {
@@ -501,7 +526,7 @@ fn list<H: HashKind>(
         if q.omit_empty && line.is_empty() {
             continue;
         }
-        if let Some(lines) = &mut columns {
+        if let Some((_, lines)) = &mut columns {
             lines.push(std::mem::take(&mut line));
         } else {
             line.push(b'\n');
@@ -513,8 +538,8 @@ fn list<H: HashKind>(
         }
     }
     drop(reader);
-    if let Some(lines) = columns {
-        crate::branch::print_columns(ctx, &lines)?;
+    if let Some((mode, lines)) = columns {
+        mode.print(&lines, ctx.out, 1)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -523,12 +548,15 @@ fn matches_history<H: HashKind>(
     history: &mut fori_history::History<'_, H>,
     tip: Id<H>,
     tests: &[(Test, Id<H>)],
+    tags: bool,
 ) -> Result<bool> {
     for mode in [Test::Merged, Test::Unmerged, Test::Contains, Test::Missing] {
         let mut any = None;
         for &(_, id) in tests.iter().filter(|(test, _)| *test == mode) {
             let hit = if matches!(mode, Test::Merged | Test::Unmerged) {
                 history.is_ancestor(tip, id)
+            } else if tags {
+                crate::tag::contains(history, tip, id)
             } else {
                 history.is_ancestor(id, tip)
             };

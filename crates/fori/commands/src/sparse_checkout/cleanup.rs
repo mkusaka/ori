@@ -8,7 +8,16 @@ use std::io::{self, Write};
 #[derive(Default)]
 pub(super) struct Cleanup {
     pub(super) names: Vec<Vec<u8>>,
-    before: Vec<FileStat>,
+    pub(super) before: Vec<FileStat>,
+}
+
+pub(super) fn excluded<'a>(cone: &super::Cone, path: &'a [u8]) -> Option<&'a [u8]> {
+    path.split_inclusive(|&b| b == b'/')
+        .scan(0usize, |end, part| {
+            *end = end.checked_add(part.len())?;
+            path.get(..*end)
+        })
+        .find(|name| name.ends_with(b"/") && !cone.includes(name))
 }
 
 impl Cleanup {
@@ -31,14 +40,7 @@ impl Cleanup {
             }
             // Only the outermost excluded directory is relevant. An untracked
             // file anywhere below it protects all of its ignored siblings too.
-            let Some(dir) = path
-                .split_inclusive(|&b| b == b'/')
-                .scan(0usize, |end, part| {
-                    *end = end.checked_add(part.len())?;
-                    path.get(..*end)
-                })
-                .find(|name| name.ends_with(b"/") && !cone.includes(name))
-            else {
+            let Some(dir) = excluded(cone, path) else {
                 continue;
             };
             previous = dir;

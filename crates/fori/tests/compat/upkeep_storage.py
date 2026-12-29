@@ -360,6 +360,28 @@ def blocked_gc(repo, tool, git, go):
         os.close(read)
 
 
+def check_gc_trace(repo, tool):
+    seed(repo)
+    path = repo.root / 'trace.out'
+    repo.env['GIT_TRACE'] = str(path)
+    for existing in (False, True):
+        if existing:
+            path.write_bytes(b'prior\n')
+        code, _, err = repo.call(tool, ['gc', '--unsupported-option'])
+        assert code != 0 and b'not supported' in err
+        assert path.read_bytes() == b'prior\n' if existing else not path.exists()
+    for disable in (True, False):
+        args = ['-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=never'] if disable else []
+        path.write_bytes(b'prior\n')
+        candidate(repo, tool, *args, 'gc', '--no-detach')
+        lines = path.read_bytes().splitlines()
+        assert lines[:2] == [b'prior', b'trace: built-in: git gc --no-detach'], lines
+        assert lines[2] == b'trace: built-in: git pack-refs --all --prune', lines
+        assert (b'trace: built-in: git reflog expire --all' in lines) != disable, lines
+    del repo.env['GIT_TRACE']
+    repo.setup('fsck', '--full')
+
+
 def check_filter_preflight(repo, tool):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -382,6 +404,46 @@ def check_empty_midx(repo, tool):
         for binary in (repo.git, tool):
             candidate(repo, binary, '-C', '../empty.git', 'multi-pack-index', 'write', *extra)
             assert set(directory.iterdir()) == before
+
+
+def check_kept_overlap(repo, tool):
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    a, b, c = [repo.setup('hash-object', '-w', '--stdin', data=x).strip() for x in (b'a', b'b', b'c')]
+    files = []
+    for i, rows in enumerate(([a], [a, b], [c])):
+        stem = f'test-{i}'
+        digest = repo.setup('pack-objects', '.git/objects/pack/' + stem, data=b'\n'.join(rows)+b'\n').strip().decode()
+        files.append(directory / f'{stem}-{digest}.pack')
+    # Only b and c are in the batch. Choosing the newest copy of a during
+    # the rewrite would accidentally keep the second pack in use.
+    repo.setup('multi-pack-index', 'write', '--preferred-pack=' + files[0].name)
+    repo.setup('prune-packed')
+    keep = files[0].with_suffix('.keep')
+    keep.write_bytes(b'foreign\n')
+    for i, path in enumerate(files):
+        os.utime(path, (1000000000+i, 1000000000+i))
+    before = objects(repo)
+    for action in ('repack', 'expire'):
+        candidate(repo, tool, 'multi-pack-index', action)
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('fsck', '--full')
+        assert objects(repo) == before
+        assert keep.read_bytes() == b'foreign\n'
+        assert [f.exists() for f in files] == [True, action == 'repack', action == 'repack']
+    # A newly added pack wins over an older index even if its mtime ties
+    # and its filename sorts last. The foreign keep still prevents expiry.
+    for pack in directory.glob('*.pack'):
+        os.utime(pack, (1000000000, 1000000000))
+    digest = repo.setup('pack-objects', '.git/objects/pack/z', data=b'\n'.join([a, b, c])+b'\n').strip().decode()
+    combined = directory / f'z-{digest}.pack'
+    os.utime(combined, (1000000000, 1000000000))
+    candidate(repo, tool, 'multi-pack-index', 'write')
+    candidate(repo, tool, 'multi-pack-index', 'expire')
+    assert set(directory.glob('*.pack')) == {files[0], combined}
+    assert objects(repo) == before and keep.read_bytes() == b'foreign\n'
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('fsck', '--full')
 
 
 def check_batches(repo, tool):
@@ -460,6 +522,46 @@ def check_bases(repo, tool):
                 assert groups == expected, (threshold, extra, groups, expected)
 
 
+def check_named_bases(repo, tool):
+    seed(repo)
+    directory = repo.root / '.git/objects/pack'
+    packs = set()
+    names = []
+    for i in range(4):
+        if i:
+            repo.write('a', f'new version {i}\n'.encode())
+            repo.setup('commit', '-qam', f'commit {i}')
+        repo.setup('tag', f't{i}')
+        repo.setup('repack', '-dn')
+        current = set(directory.glob('*.pack'))
+        new, = current - packs
+        names.append(new)
+        packs = current
+    before = objects(repo)
+    saved = repo.base / 'saved'
+    shutil.copytree(repo.root, saved)
+    for action in [('-ad',), ('--cruft', '-d')]:
+        for binary in (repo.git, tool):
+            shutil.rmtree(repo.root)
+            shutil.copytree(saved, repo.root)
+            kept = [names[0], names[-1]]
+            inodes = [p.stat().st_ino for p in kept]
+            candidate(repo, binary, 'repack', *action, '--keep-pack', kept[0].name, '--keep-pack='+kept[1].name)
+            assert [p.stat().st_ino for p in kept] == inodes
+            assert not list(directory.glob('*.keep'))
+            assert len(list(directory.glob('*.pack'))) == 3
+            assert objects(repo) == before
+            repo.setup('fsck', '--full')
+    shutil.rmtree(repo.root)
+    shutil.copytree(saved, repo.root)
+    names[1].unlink()
+    snapshot = {p.name: p.read_bytes() for p in directory.iterdir()}
+    for binary in (repo.git, tool):
+        code, out, err = repo.call(binary, ['repack', '--cruft', '-d'])
+        assert (code, out, err) == (128, b'', b'fatal: bad object refs/tags/t1\n'), (binary, code, out, err)
+        assert {p.name: p.read_bytes() for p in directory.iterdir()} == snapshot
+
+
 def check_packs(repo, tool, case):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -501,17 +603,23 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'bases':
+            if case == 'named-bases':
+                check_named_bases(repo, args.fori.resolve())
+            elif case == 'bases':
                 check_bases(repo, args.fori.resolve())
+            elif case == 'gc-trace':
+                check_gc_trace(repo, args.fori.resolve())
             elif case == 'filter-preflight':
                 check_filter_preflight(repo, args.fori.resolve())
+            elif case == 'kept-overlap':
+                check_kept_overlap(repo, args.fori.resolve())
             elif case == 'empty-midx':
                 check_empty_midx(repo, args.fori.resolve())
             elif case == 'retention':

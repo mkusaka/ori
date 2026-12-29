@@ -16,11 +16,12 @@ struct Session<'a> {
     config: &'a Config,
     repo: Option<&'a fori_repo::Repository>,
     cwd: &'a std::path::Path,
+    direct: bool,
     out: &'a mut dyn Write,
 }
 impl<'a> From<&'a mut Context<'_>> for Session<'a> {
     fn from(ctx: &'a mut Context<'_>) -> Self {
-        Self { config: &ctx.repo.config, repo: Some(&ctx.repo), cwd: &ctx.cwd, out: ctx.out }
+        Self { config: &ctx.repo.config, repo: Some(&ctx.repo), cwd: &ctx.cwd, direct: false, out: ctx.out }
     }
 }
 
@@ -33,6 +34,9 @@ pub(crate) struct Tool {
     name: OsString,
     launch: Launcher,
     prompt: bool,
+    explicit_prompt: Option<bool>,
+    explicit_tool: bool,
+    gui: Option<bool>,
     trust: bool,
 }
 fn variable(key: &str) -> Option<OsString> {
@@ -66,6 +70,8 @@ impl Tool {
         prompt: Option<bool>,
         trust: bool,
     ) -> Result<Self> {
+        let explicit_prompt = prompt;
+        let explicit_tool = name.is_some();
         let prompt = match prompt {
             Some(value) => value,
             None => {
@@ -83,7 +89,15 @@ impl Tool {
         };
         let ext = variable("GIT_DIFFTOOL_EXTCMD");
         if let Some(cmd) = extcmd.or(ext.as_deref()).filter(|s| !s.is_empty()) {
-            return Ok(Self { name: cmd.to_owned(), launch: Launcher::External, prompt, trust });
+            return Ok(Self {
+                name: cmd.to_owned(),
+                launch: Launcher::External,
+                prompt,
+                explicit_prompt,
+                explicit_tool,
+                gui,
+                trust,
+            });
         }
         let env_name = variable("GIT_DIFF_TOOL");
         let name = if let Some(name) = name.or(env_name.as_deref()) {
@@ -114,7 +128,7 @@ impl Tool {
         } else {
             return Err(Error::unsupported("unconfigured diff tool"));
         };
-        Ok(Self { name: name.to_owned(), launch, prompt, trust })
+        Ok(Self { name: name.to_owned(), launch, prompt, explicit_prompt, explicit_tool, gui, trust })
     }
     pub(crate) fn launch(
         &self,
@@ -126,6 +140,7 @@ impl Tool {
         total: &OsStr,
     ) -> Result<ExitStatus> {
         let mut session = Session::from(ctx);
+        session.direct = true;
         if let Some(root) = session.repo.and_then(|repo| repo.layout.worktree.as_deref()) {
             session.cwd = root;
         }
@@ -190,11 +205,26 @@ impl Tool {
             }
             Launcher::Custom(script) => {
                 let mut c = Command::new("/bin/sh");
-                c.arg("-c").arg(script).arg("git-difftool--helper").arg(&self.name);
+                // The helper sets shell variables, not environment entries. Bind
+                // path bytes as positional arguments and restore the tool's $1.
+                let mut body = OsString::from("LOCAL=$1; REMOTE=$2; ");
+                if merged.is_some() {
+                    body.push("BASE=$3; MERGED=$3; ");
+                }
+                body.push("shift 3; ");
+                body.push(script);
+                c.arg("-c")
+                    .arg(body)
+                    .arg("git-difftool--helper")
+                    .arg(local)
+                    .arg(remote)
+                    .arg(merged.unwrap_or_default())
+                    .arg(&self.name);
                 c
             }
             Launcher::External => {
-                let mut script = self.name.clone();
+                let mut script = OsString::from("MERGED=$1; LOCAL=$2; REMOTE=$3; ");
+                script.push(&self.name);
                 script.push(" \"$LOCAL\" \"$REMOTE\"");
                 let mut c = Command::new("/bin/sh");
                 c.arg("-c")
@@ -206,16 +236,36 @@ impl Tool {
                 c
             }
         };
-        if let Some(repo) = ctx.repo {
-            repo.child_env(&mut cmd);
+        if ctx.direct {
+            if let Some(repo) = ctx.repo {
+                repo.child_env(&mut cmd);
+                cmd.env("GIT_DIR", &repo.layout.git_dir).env("GIT_WORK_TREE", ".");
+            }
+            cmd.env("GIT_EXTERNAL_DIFF", "git-difftool--helper")
+                .env("GIT_PAGER", "")
+                .env("GIT_DIFFTOOL_TRUST_EXIT_CODE", if self.trust { "true" } else { "false" })
+                .env("GIT_DIFF_PATH_COUNTER", counter)
+                .env("GIT_DIFF_PATH_TOTAL", total);
+            if let Some(prompt) = self.explicit_prompt {
+                cmd.env(if prompt { "GIT_DIFFTOOL_PROMPT" } else { "GIT_DIFFTOOL_NO_PROMPT" }, "true");
+            }
+            if let Some(gui) = self.gui {
+                cmd.env("GIT_MERGETOOL_GUI", if gui { "true" } else { "false" });
+            }
+            if self.explicit_tool {
+                cmd.env("GIT_DIFF_TOOL", &self.name);
+            }
+            if matches!(self.launch, Launcher::External) {
+                cmd.env("GIT_DIFFTOOL_EXTCMD", &self.name);
+            }
         }
-        cmd.current_dir(ctx.cwd)
-            .env("LOCAL", local)
-            .env("REMOTE", remote)
-            .env("GIT_DIFF_PATH_COUNTER", counter)
-            .env("GIT_DIFF_PATH_TOTAL", total);
-        if let Some(path) = merged {
-            cmd.env("MERGED", path).env("BASE", path);
+        cmd.current_dir(ctx.cwd);
+        if matches!(self.launch, Launcher::External) {
+            if let Some(path) = merged {
+                cmd.env("BASE", path);
+            }
+        } else {
+            cmd.env("GIT_PREFIX", ".");
         }
         ctx.out.flush().map_err(output_error)?;
         let code = match cmd.status() {
@@ -228,11 +278,69 @@ impl Tool {
     }
 }
 
+pub(super) fn no_index(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut prompt = None;
+    let mut no_index = false;
+    let mut args = args.iter().peekable();
+    while let Some(arg) = args.next_if(|arg| arg.as_bytes().starts_with(b"-")) {
+        match arg.as_bytes() {
+            b"--no-index" => no_index = true,
+            b"--no-prompt" | b"-y" => prompt = Some(false),
+            b"--prompt" => prompt = Some(true),
+            b"--" => break,
+            _ => return Err(Error::unsupported("standalone difftool option")),
+        }
+    }
+    let (Some(left), Some(right), None) = (args.next(), args.next(), args.next()) else {
+        return Err(Error::unsupported("standalone difftool operands"));
+    };
+    if !no_index || left == "-" || right == "-" {
+        return Err(Error::unsupported("standalone difftool needs two files and --no-index"));
+    }
+    let open = |name: &OsStr| {
+        let path = ctx.cwd.join(name);
+        let meta = path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?;
+        if !meta.is_file() {
+            return Err(Error::unsupported("nonregular no-index operand"));
+        }
+        let file = std::fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
+        Ok((file, meta.len(), meta.permissions().mode() & 0o100))
+    };
+    let (mut a, len, mode) = open(left)?;
+    let (mut b, size, other_mode) = open(right)?;
+    if len == size && mode == other_mode {
+        let mut remaining = len;
+        let mut first = [0; 8192];
+        let mut second = [0; 8192];
+        while remaining != 0 {
+            let n = remaining.min(8192) as usize;
+            a.read_exact(&mut first[..n]).map_err(|e| Error::io("read", left, e))?;
+            b.read_exact(&mut second[..n]).map_err(|e| Error::io("read", right, e))?;
+            if first[..n] != second[..n] {
+                break;
+            }
+            remaining -= n as u64;
+        }
+        if remaining == 0 {
+            return Ok(ExitStatus::Success);
+        }
+    }
+    let trust = ctx.config.boolean("difftool.trustexitcode", false)?;
+    let tool = Tool::prepare(&ctx.config, None, None, None, prompt, trust)?;
+    let mut session = Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: true, out: ctx.out };
+    let one = OsStr::new("1");
+    match tool.invoke(&mut session, Some(left), left, right, one, one)? {
+        ExitStatus::Success => Ok(ExitStatus::Failure),
+        status => Ok(status),
+    }
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     dispatch(&mut Session::from(ctx), args)
 }
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(&mut Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, out: ctx.out }, args)
+    dispatch(&mut Session { config: &ctx.config, repo: None, cwd: &ctx.cwd, direct: false, out: ctx.out }, args)
 }
 fn dispatch(ctx: &mut Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let dir = variable("GIT_DIFFTOOL_DIRDIFF").is_some();

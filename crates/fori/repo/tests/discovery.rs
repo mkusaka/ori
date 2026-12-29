@@ -52,7 +52,7 @@ fn layouts() {
         let bare = root.join("bare");
         let repo = Repository::discover(&bare, &[]).unwrap();
         assert_eq!(repo.config.get("probe.value"), Some(git(&bare, &["config", "probe.value"]).trim_ascii_end()));
-        for name in ["normal/sub", "bare", "linked", "relative", "separate/sub", "sym"] {
+        for name in ["normal/sub", "bare", "linked", "relative", "separate/sub", "sym", "symlink-dir/sub"] {
             let cwd = root.join(name);
             let l = Repository::discover(&cwd, &[]).unwrap().layout;
             for (flag, p) in [("--git-dir", &l.git_dir), ("--git-common-dir", &l.common_dir)] {
@@ -94,7 +94,10 @@ fn layouts() {
     git(&root, &["init", "--separate-git-dir=meta", "separate"]);
     git(&root, &["-C", "normal", "worktree", "add", "--orphan", "-b", "other", "../linked"]);
     git(&root, &["-C", "normal", "worktree", "add", "--relative-paths", "--orphan", "-b", "relative", "../relative"]);
-    for p in ["normal/sub", "separate/sub"] {
+    git(&root, &["init", "symlink-dir"]);
+    fs::rename(root.join("symlink-dir/.git"), root.join("symlink-meta")).unwrap();
+    std::os::unix::fs::symlink("../symlink-meta", root.join("symlink-dir/.git")).unwrap();
+    for p in ["normal/sub", "separate/sub", "symlink-dir/sub"] {
         fs::create_dir(root.join(p)).unwrap()
     }
     let status = Command::new(env::current_exe().unwrap())

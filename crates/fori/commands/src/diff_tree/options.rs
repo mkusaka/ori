@@ -21,6 +21,14 @@ pub(crate) enum Detection {
     Copies,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) enum Submodule {
+    #[default]
+    Short,
+    Log,
+    Diff,
+}
+
 #[derive(Default)]
 pub(super) struct Options {
     pub colour: crate::colour::Palette,
@@ -33,6 +41,9 @@ pub(super) struct Options {
     pub merge_summary: Option<bool>,
     pub numstat: bool,
     pub shortstat: bool,
+    pub dirstat: Option<super::dirstat::Settings>,
+    pub pickaxe: Option<super::pickaxe::Search>,
+    pub words: Option<Box<super::words::Words>>,
     pub z: bool,
     pub exit: bool,
     pub quiet: bool,
@@ -42,7 +53,8 @@ pub(super) struct Options {
     pub no_id: bool,
     pub cached: bool,
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
-    pub submodule_log: bool,
+    pub submodule: Submodule,
+    pub submodule_prefix: Vec<u8>,
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_index: bool,
@@ -96,10 +108,11 @@ fn score(bytes: &[u8]) -> Result<u16> {
 
 impl Options {
     pub(super) fn summary(&self) -> bool {
-        self.stat || self.numstat || self.shortstat
+        self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
     }
     pub(super) fn bodies(&self) -> bool {
         self.patch
+            || self.pickaxe.is_some()
             || self.summary()
             || self.unified.diff.whitespace != Whitespace::Exact
             || self.unified.diff.ignore_blank_lines
@@ -131,7 +144,11 @@ impl Options {
             ..Default::default()
         };
         if porcelain {
-            options.submodule_log = config.get("diff.submodule") == Some(b"log");
+            options.submodule = match config.get("diff.submodule") {
+                Some(b"log") => Submodule::Log,
+                Some(b"diff") => Submodule::Diff,
+                _ => Submodule::Short,
+            };
             options.detection = if config.get("diff.renames") == Some(b"copies") {
                 Detection::Copies
             } else if config.boolean("diff.renames", true)? {
@@ -148,12 +165,35 @@ impl Options {
         let mut mnemonic = command == Command::Diff && config.boolean("diff.mnemonicprefix", false)?;
         let mut revs = Vec::new();
         let explicit = args.iter().any(|a| a == "--");
+        let mut directories = super::dirstat::Settings::default();
+        let mut copies = false;
+        let mut search = super::pickaxe::Request::default();
+        let mut words = super::words::Request::default();
+        let warning = config.get("diff.dirstat").filter(|_| porcelain).and_then(|value| directories.parse(value));
         let mut implicit = None;
         let mut iter = args.iter();
         while let Some(arg) = iter.next() {
             let arg = arg.as_bytes();
+            // Repeated -C includes unchanged sources, not just changed files.
+            if arg.starts_with(b"-C") || arg == b"--find-copies" || arg.starts_with(b"--find-copies=") {
+                if copies {
+                    return Err(Error::unsupported("copy detection from unchanged sources"));
+                }
+                copies = true;
+            }
             match arg {
                 b"--" => break,
+                [b'-', flag @ (b'S' | b'G'), pattern @ ..] => {
+                    let value = if pattern.is_empty() {
+                        iter.next().ok_or_else(|| Error::invalid("missing pickaxe value"))?.as_bytes()
+                    } else {
+                        pattern
+                    };
+                    search.set(*flag, value)?;
+                }
+                b"--pickaxe-regex" => search.regex = true,
+                b"--regexp-ignore-case" | b"-i" if command == Command::Log => search.fold = true,
+                b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
                 b"--no-prefix" => no_prefix = true,
                 b"--default-prefix" => {
                     no_prefix = false;
@@ -163,8 +203,10 @@ impl Options {
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
                 b"--stat" => options.stat = true,
+                b"--summary" => options.merge_summary = Some(config.boolean("core.quotepath", true)?),
                 b"--numstat" => options.numstat = true,
                 b"--shortstat" => options.shortstat = true,
+                _ if directories.option(arg)? => options.dirstat = Some(directories),
                 b"--patch" | b"-p" | b"-u" => options.patch = true,
                 b"--patch-with-stat" => {
                     options.patch = true;
@@ -207,12 +249,14 @@ impl Options {
                 _ if let Some(value) = arg.strip_prefix(b"--ignore-submodules=") => {
                     options.ignore_submodules = Some(crate::status::submodules::Ignore::parse(value)?);
                 }
-                b"--submodule" | b"--submodule=log" => options.submodule_log = true,
-                b"--submodule=short" => options.submodule_log = false,
+                b"--submodule" | b"--submodule=log" => options.submodule = Submodule::Log,
+                b"--submodule=short" => options.submodule = Submodule::Short,
+                b"--submodule=diff" => options.submodule = Submodule::Diff,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
                 b"--minimal" => options.unified.diff.minimal = true,
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
+                _ if command == Command::Diff && words.option(arg)? => (),
                 b"--no-color" | b"--color=never" => options.colour = options.colour.force(false),
                 b"--color" | b"--color=always" => options.colour = options.colour.force(true),
                 b"--color=auto" => options.colour = options.colour.auto(),
@@ -268,6 +312,11 @@ impl Options {
                 }
                 _ => revs.push(arg),
             }
+        }
+        words.compile(ctx, &mut options)?;
+        options.pickaxe = search.compile()?;
+        if options.pickaxe.is_some() && options.merge_summary.is_some() {
+            return Err(Error::unsupported("pickaxe summary"));
         }
         if options.names == Names::None && !options.patch && !options.summary() {
             if porcelain {
@@ -331,6 +380,9 @@ impl Options {
         } else {
             None
         };
+        if let Some(details) = warning {
+            eprintln!("warning: Found errors in 'diff.dirstat' config variable: {details}");
+        }
         Ok((options, revs, paths))
     }
 }

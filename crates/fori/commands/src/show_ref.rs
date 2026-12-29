@@ -124,6 +124,8 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
         (false, true) => &[b"refs/tags/"],
         (false, false) => &[b"refs/"],
     };
+    let mut ids = Vec::new();
+    let mut present = Vec::new();
     for prefix in prefixes {
         ranges::ref_pages(&*refs, prefix, |page| {
             let matches = |name: &[u8]| {
@@ -134,11 +136,26 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitSt
                         .any(|&p| name.strip_suffix(p).is_some_and(|s| s.is_empty() || s.ends_with(b"/")))
             };
             let broken = page.broken().find(|name| matches(name));
+            // Probe all packed tips against one catalog snapshot per page.
+            // Recheck misses individually (including the implicit empty tree)
+            // and report errors in output order, not in probe order.
+            present.clear();
+            if opts.patterns.is_empty() && !opts.dereference && page.rows().nth(1).is_some() {
+                ids.clear();
+                ids.extend(page.rows().take_while(|row| broken.is_none_or(|key| row.name < key)).map(|row| row.id));
+                printer.objects.probe(&ids, &mut present)?;
+            }
+            let mut hits = present.iter();
             for row in page.rows() {
                 if broken.is_some_and(|key| key <= row.name) {
                     break;
                 }
-                if matches(row.name) {
+                if hits.next() == Some(&true) {
+                    printer.found = true;
+                    if !opts.quiet {
+                        printer.line(row.name, row.id, false)?;
+                    }
+                } else if matches(row.name) {
                     printer.show(row.name, row.id, row.peel)?;
                 }
             }
@@ -167,11 +184,21 @@ struct Printer<'a, H: HashKind> {
 impl<H: HashKind> Printer<'_, H> {
     fn show(&mut self, name: &[u8], id: Id<H>, peel: Peel<H>) -> Result<()> {
         self.found = true;
-        let kind = self
-            .objects
-            .header(&id)
-            .map_err(|e| if matches!(e.reason(), fori_core::Reason::Missing(_)) { bad_ref(name, id) } else { e })?
-            .0;
+        // Like odb_has_object, listing only needs existence. Avoid opening
+        // and inflating pack data unless peeling needs the actual type.
+        let inspect = self.opts.dereference && !self.opts.quiet && matches!(peel, Peel::Unknown);
+        let is_tag = if inspect {
+            self.objects
+                .header(&id)
+                .map_err(|e| if matches!(e.reason(), fori_core::Reason::Missing(_)) { bad_ref(name, id) } else { e })?
+                .0
+                == fori_core::ObjectKind::Tag
+        } else {
+            if !self.objects.contains(&id)? {
+                return Err(bad_ref(name, id));
+            }
+            false
+        };
         if self.opts.quiet {
             return Ok(());
         }
@@ -179,7 +206,7 @@ impl<H: HashKind> Printer<'_, H> {
         if self.opts.dereference {
             let target = match peel {
                 Peel::Peeled(id) => id,
-                Peel::Unknown if kind == fori_core::ObjectKind::Tag => {
+                Peel::Unknown if is_tag => {
                     fori_history::peel(&self.objects, id, fori_history::Peel::Tags, &mut self.scratch)?.0
                 }
                 _ => return Ok(()),

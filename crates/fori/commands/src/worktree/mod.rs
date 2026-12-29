@@ -73,15 +73,16 @@ fn per_tree_config(dir: &Path) -> Result<Option<(fori_repo::Config, Vec<u8>)>> {
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
-    let bare = if layout.git_dir != dir && ctx.repo.config.boolean("extensions.worktreeconfig", false)? {
-        // Only the main worktree's private config describes its bare HEAD.
-        match per_tree_config(&dir)? {
-            Some((config, _)) => config.boolean("core.bare", false)?,
-            None => false,
-        }
-    } else {
-        ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?
-    };
+    // A linked worktree sees the shared config, but not the main worktree's
+    // private core.bare setting. Either can make the main HEAD unoccupied.
+    let mut bare = ctx.repo.config.boolean("core.bare", layout.worktree.is_none())?;
+    if !bare
+        && layout.git_dir != dir
+        && ctx.repo.config.boolean("extensions.worktreeconfig", false)?
+        && let Some((config, _)) = per_tree_config(&dir)?
+    {
+        bare = config.boolean("core.bare", false)?;
+    }
     let mut root = dir.clone();
     if root.file_name() == Some(OsStr::new(".git")) {
         root.pop();

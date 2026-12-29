@@ -192,7 +192,10 @@ impl Display {
         }
         let order = if self.date { Order::Date } else { Order::Topo };
         let mut common = false;
-        for next in history.walk(&tips, Options { order, ..Default::default() })? {
+        // The seen list prepends tips, so equal timestamps prefer the last argument.
+        let mut walk_tips = tips;
+        walk_tips.reverse();
+        for next in history.walk(&walk_tips, Options { order, ..Default::default() })? {
             let id = next?;
             let paint = active.remove(&id).ok_or_else(|| Error::corrupt("unpainted show-branch row"))?;
             store.read(&id, &mut raw)?;
@@ -209,16 +212,16 @@ impl Display {
                 }
             }
             let count = paint.bits.count_ones() as usize;
-            common |= count == tips.len();
+            common |= count == walk_tips.len();
             if columns
                 && ((!self.sparse && merge && count == 1 && paint.depth != 0)
-                    || (self.topics && count != tips.len() && paint.bits & 1 != 0))
+                    || (self.topics && count != walk_tips.len() && paint.bits & 1 != 0))
             {
                 continue;
             }
             line.clear();
             if columns {
-                for i in 0..tips.len() {
+                for i in 0..walk_tips.len() {
                     let ch = if paint.bits & (1 << i) == 0 {
                         b' '
                     } else if merge {

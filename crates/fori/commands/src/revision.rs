@@ -5,6 +5,8 @@ use fori_odb::{ObjectStore, Prefix};
 use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
 
+pub(super) mod ambiguity;
+use ambiguity::Hint;
 pub(super) mod push;
 mod reflog;
 
@@ -71,7 +73,13 @@ pub(super) fn number(digits: &[u8]) -> Result<usize> {
     std::str::from_utf8(digits).ok().and_then(|s| s.parse().ok()).ok_or_else(missing)
 }
 
-fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
+pub(crate) fn upstream_selector(name: &[u8]) -> bool {
+    name.rsplit(|&c| c == b'@').next().is_some_and(|s| {
+        name.contains(&b'@') && (s.eq_ignore_ascii_case(b"{u}") || s.eq_ignore_ascii_case(b"{upstream}"))
+    })
+}
+
+fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
@@ -138,7 +146,7 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
             if branch.iter().filter(|&&c| c == b'{').count() != 1 {
                 return Err(missing());
             }
-            let prior = base::<H>(ctx, branch)?;
+            let prior = base::<H>(ctx, branch, Hint::Any, false)?;
             let full = prior.name.ok_or_else(missing)?;
             let id = selector.select(&store.reflog(RefName::new(&full)?)?, prior.id, branch, &full)?;
             return Ok(Revision { id, name: None, mode: None });
@@ -196,10 +204,17 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
-    if log.is_none()
-        && key.iter().all(u8::is_ascii_hexdigit)
-        && let Prefix::One(id) = ctx.objects()?.find_prefix(key)?
-    {
+    if log.is_none() {
+        let (digits, kind) = if key.iter().all(u8::is_ascii_hexdigit) {
+            (key, hint)
+        } else if let Some((before, hash)) = key.windows(2).rposition(|p| p == b"-g").map(|i| key.split_at(i))
+            && before.rsplit(|&b| b == b'-').next().is_some_and(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+        {
+            (hash.strip_prefix(b"-g").ok_or_else(missing)?, Hint::Commit)
+        } else {
+            return Err(missing());
+        };
+        let id = ambiguity::lookup(ctx, digits, kind, report)?;
         return Ok(Revision { id, name: None, mode: None });
     }
     Err(missing())
@@ -295,11 +310,31 @@ fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>
     };
     let path = revision_path(ctx, path)?;
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let entry = image.index.cursor().get(&path, stage)?.ok_or_else(missing)?;
-    if entry.mode == fori_diff::DIRECTORY {
-        return Err(missing());
+    if let Some(entry) = image.index.cursor().get(&path, stage)? {
+        if entry.mode == fori_diff::DIRECTORY {
+            return Err(missing());
+        }
+        return Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None });
     }
-    Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None })
+    // A sparse directory is a storage detail, not a :path result. Descend
+    // only the relevant tree, without expanding the whole index on disk.
+    if stage == 0 && image.index.extension(b"sdir").is_some() && !path.ends_with(b"/") {
+        let mut cursor = image.index.cursor();
+        for (i, _) in path.iter().enumerate().filter(|(_, c)| **c == b'/') {
+            let (dir, tail) = path.split_at(i.saturating_add(1));
+            let Some(entry) = cursor.get(dir, 0)? else { continue };
+            if entry.mode != fori_diff::DIRECTORY {
+                continue;
+            }
+            let spec = [entry.id.hex().as_bytes(), b":", tail].concat();
+            let rev = resolve::<H>(ctx, &spec)?;
+            if rev.mode != Some(fori_diff::DIRECTORY) {
+                return Ok(rev);
+            }
+            break;
+        }
+    }
+    Err(missing())
 }
 
 fn search<H: HashKind>(
@@ -342,6 +377,9 @@ fn search<H: HashKind>(
 }
 
 pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
+    resolve_as(ctx, arg, Hint::Any, false)
+}
+pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
     // Colons within a reflog clock or a subject search are not tree paths.
     let mut braced = false;
     let mut parts = arg.splitn(2, |&b| match b {
@@ -363,7 +401,7 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     }
     let boundary = spec.iter().position(|b| matches!(b, b'^' | b'~')).unwrap_or(spec.len());
     let (name, mut suffix) = spec.split_at(boundary);
-    let mut rev = base(ctx, name)?;
+    let mut rev = base(ctx, name, hint.context(suffix, path.is_some()), report)?;
     if suffix.is_empty() && path.is_none() {
         return Ok(rev);
     }

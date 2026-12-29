@@ -342,8 +342,22 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         return Err(changed_graph());
     }
     let target = if split { &chain } else { &single };
+    // A whole rewrite derives its closure from the objects, not from the
+    // old cache. Never reuse corrupt rows for --append or a chain update.
+    let rebuild = old_single.is_some() && !split && !opts.append;
     let mut base = if old_single.is_some() || old_chain.is_some() {
-        Some(Graph::<H>::open(dir).ok_or_else(|| Error::corrupt("invalid commit-graph"))?)
+        match Graph::<H>::open(dir) {
+            Some(graph) if graph.verify_checksums() => Some(graph),
+            Some(_) if rebuild => None,
+            None if rebuild => {
+                if let Err(err) = Graph::<H>::check_files(&store, dir, false) {
+                    graph_error(&err);
+                }
+                None
+            }
+            Some(_) => return Err(Error::corrupt("invalid prior commit-graph checksum")),
+            None => return Err(Error::corrupt("invalid commit-graph")),
+        }
     } else {
         None
     };
@@ -375,16 +389,13 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         tips.extend(graph.commit_ids());
     }
     let mut previous = Vec::new();
-    if let Some(graph) = &base {
-        if !graph.verify_checksums() {
-            return Err(Error::corrupt("invalid prior commit-graph checksum"));
-        }
-        if old_chain.is_some() {
-            for id in graph.layer_ids() {
-                let path = layer_path(&split_dir, id);
-                let stamp = Stamp::get(&path)?.ok_or_else(changed_graph)?;
-                previous.push((id, path, stamp));
-            }
+    if let Some(graph) = &base
+        && old_chain.is_some()
+    {
+        for id in graph.layer_ids() {
+            let path = layer_path(&split_dir, id);
+            let stamp = Stamp::get(&path)?.ok_or_else(changed_graph)?;
+            previous.push((id, path, stamp));
         }
     }
     // A prior expiration grace period may have left unreferenced layers.
@@ -427,6 +438,9 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let new_commits = layer.count;
     if opts.progress {
         eprintln!("Computing commit graph generation numbers: 100% ({new_commits}/{new_commits}), done.");
+        if filters.is_some() {
+            eprintln!("Computing commit changed paths Bloom filters: 100% ({new_commits}/{new_commits}), done.");
+        }
     }
     if opts.shape == Shape::Split {
         let mut count = layer.count;
@@ -467,6 +481,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let _old_lock = retiring.map(|(path, _)| Lock::take(path, FileMode::ReadOnly)).transpose()?;
     if old_single != Stamp::get(&single)?
         || old_chain != Stamp::get(&chain)?
+        || (old_single.is_some() && marked(&single))
         || retiring.is_some_and(|(path, _)| marked(path))
     {
         return Err(changed_graph());
@@ -609,6 +624,14 @@ pub(super) enum Check {
     Fsck { progress: bool },
 }
 
+fn graph_error(err: &Error) {
+    if let fori_core::Reason::Io { path, source, .. } = err.reason() {
+        eprintln!("error: Could not open '{}': {source}", path.display());
+    } else {
+        eprintln!("error: {err}");
+    }
+}
+
 pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Check) -> Result<ExitStatus> {
     let shallow = matches!(check, Check::Command { shallow: true, .. });
     if !store.dirs().any(|d| d == dir) {
@@ -617,7 +640,7 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, check: Che
     let report = match Graph::<H>::check_files(store, dir, shallow) {
         Ok(report) => report,
         Err(err) => {
-            eprintln!("error: {err}");
+            graph_error(&err);
             return Ok(ExitStatus::Failure);
         }
     };

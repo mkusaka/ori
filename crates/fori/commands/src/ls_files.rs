@@ -284,11 +284,27 @@ pub(super) fn within<'a>(root: &std::path::Path, path: &'a std::path::Path) -> R
 }
 
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
-    let base = snapshot::<H>(&ctx.repo)?;
-    if !opts.sparse
-        && base.index.extension(b"sdir").is_some()
-        && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?
-    {
+    let mut base = snapshot::<H>(&ctx.repo)?;
+    let collapsed = base.index.extension(b"sdir").is_some();
+    let mut materialized = false;
+    if collapsed && let Some(root) = &ctx.repo.layout.worktree {
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.mode == 0o040000
+                && root
+                    .join(std::ffi::OsStr::from_bytes(entry.path.strip_suffix(b"/").unwrap_or(entry.path)))
+                    .symlink_metadata()
+                    .is_ok()
+            {
+                materialized = true;
+                break;
+            }
+        }
+    }
+    if materialized {
+        base = crate::sparse_checkout::read_expanded(ctx)?.0;
+    }
+    if (!opts.sparse || materialized) && collapsed && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
         writeln!(
             std::io::stderr().lock(),
             "hint: Expanding sparse index for ls-files. Use --sparse to list collapsed directories."
@@ -413,7 +429,12 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             if opts.cached && (!opts.unmerged || entry.stage != 0) {
                 let tag = if entry.stage != 0 {
                     b'M'
-                } else if entry.flags.skip_worktree {
+                } else if entry.flags.skip_worktree
+                    && !matches!(
+                        dirty.get(slot.index()),
+                        Some(worktree::Change::Materialized | worktree::Change::Modified)
+                    )
+                {
                     b'S'
                 } else {
                     b'H'
@@ -424,7 +445,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
                 if opts.deleted && *change == worktree::Change::Missing {
                     output.tracked(&entry, b'R', width)?;
                 }
-                if opts.modified && *change != worktree::Change::Clean {
+                if opts.modified && matches!(change, worktree::Change::Missing | worktree::Change::Modified) {
                     output.tracked(&entry, b'C', width)?;
                 }
             }

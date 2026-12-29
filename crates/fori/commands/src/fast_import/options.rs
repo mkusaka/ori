@@ -94,14 +94,17 @@ impl Options {
         match (key, value) {
             (b"force", None) => self.force = true,
             (b"done", None) => self.done = true,
-            (b"quiet", None) => self.quiet = true,
-            (b"stats", None) => self.quiet = false,
+            (b"quiet" | b"no-stats", None) => self.quiet = true,
             (b"relative-marks", None) => self.relative = true,
             (b"no-relative-marks", None) => self.relative = false,
             (b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
             (b"date-format", Some(format)) => {
                 if !matches!(format, b"raw" | b"raw-permissive" | b"now") {
-                    return Err(Error::unsupported("fast-import date format"));
+                    return Err(if trusted {
+                        Error::unsupported("fast-import date format")
+                    } else {
+                        Error::invalid("unsupported fast-import date format")
+                    });
                 }
                 self.now = format == b"now";
                 self.raw_permissive = format == b"raw-permissive";
@@ -110,7 +113,10 @@ impl Options {
                 self.fd = u32::try_from(decimal(fd)?).map_err(|_| Error::invalid("invalid cat-blob fd"))?
             }
             (b"depth", Some(depth)) => {
-                self.pack.depth = usize::try_from(decimal(depth)?).map_err(|_| Error::invalid("invalid depth"))?
+                self.pack.depth = usize::try_from(decimal(depth)?).map_err(|_| Error::invalid("invalid depth"))?;
+                if self.pack.depth > 8191 {
+                    return Err(Error::invalid("--depth cannot exceed 8191"));
+                }
             }
             (b"big-file-threshold", Some(value)) => self.threshold = decimal(value)?,
             (b"import-marks" | b"import-marks-if-exists" | b"export-marks", Some(value)) => {

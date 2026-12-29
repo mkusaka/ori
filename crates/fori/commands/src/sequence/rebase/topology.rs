@@ -27,6 +27,15 @@ pub(super) fn links<H: HashKind>(
     if !journal.has_labels() {
         return Ok(Vec::new());
     }
+    // A graph command after an edit belongs to a later invocation. Its
+    // labels may not exist yet and its parents can change during the stop.
+    for i in journal.completed..journal.count() {
+        match journal.line(i)?.split(u8::is_ascii_whitespace).next() {
+            Some(b"edit" | b"e") => return Ok(Vec::new()),
+            Some(b"label" | b"l" | b"reset" | b"t" | b"merge" | b"m") => break,
+            _ => (),
+        }
+    }
     let mut labels = BTreeMap::new();
     let mut links: Vec<Link> = Vec::new();
     let mut point: usize = 0;

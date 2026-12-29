@@ -96,6 +96,12 @@ impl Journal {
                 ends.push(text.len());
             }
         }
+        // An empty range still offers the editor a command. Only an
+        // empty list returned by the editor means the user cancelled.
+        if ends.is_empty() {
+            text.extend_from_slice(b"noop\n");
+            ends.push(text.len());
+        }
         Self { text, ends, completed: 0 }.help(objects, before, onto, minimum)
     }
     pub(super) fn help<H: HashKind>(
@@ -133,6 +139,7 @@ impl Journal {
         let completed = ends.len();
         let mut text = done;
         let mut ids = Vec::new();
+        let mut paused = false;
         for line in todo.split_inclusive(|b| *b == b'\n') {
             let mut fields = line.split(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
             match fields.next() {
@@ -140,9 +147,14 @@ impl Journal {
                     text.extend_from_slice(line);
                     continue;
                 }
-                Some(b"pick" | b"p" | b"edit" | b"e") => {
+                // An edit stops the current invocation. Keep the entire
+                // remaining program durable, but only plan it after the
+                // user has chosen the replacement HEAD and edited todo.
+                _ if paused => (),
+                Some(op @ (b"pick" | b"p" | b"edit" | b"e")) => {
                     let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
                     ids.push(Step { id, mode: Mode::Pick });
+                    paused = matches!(op, b"edit" | b"e");
                 }
                 Some(op @ (b"squash" | b"s" | b"reword" | b"r")) => {
                     let mode = if matches!(op, b"squash" | b"s") { Mode::Squash } else { Mode::Reword };

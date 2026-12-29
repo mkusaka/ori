@@ -1,4 +1,7 @@
+mod filter;
+mod remote;
 use crate::{Context, ExitStatus, output_error, revision};
+pub(crate) use filter::Filter;
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, Prefix};
 use std::ffi::OsString;
@@ -11,9 +14,14 @@ enum Mode {
     Check,
     Command,
 }
+enum Request {
+    Local { contents: bool },
+    Remote,
+}
 struct Batch<'a> {
     mode: Mode,
     format: Vec<Field<'a>>,
+    filter: Option<Filter>,
     all: bool,
     buffer: bool,
     input: u8,
@@ -134,9 +142,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     | b"--allow-unknown-type"
                     | b"--textconv"
                     | b"--filters"
-                    | b"--filter"
                     | b"--follow-symlinks"
-                    | b"--unordered"
                     | b"--path"
             )
         ) {
@@ -156,8 +162,15 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     {
         return single(ctx, &store, op.as_bytes(), name.as_bytes());
     }
-    let mut opts =
-        Batch { mode: Mode::Check, format: Vec::new(), all: false, buffer: false, input: b'\n', output: b'\n' };
+    let mut opts = Batch {
+        mode: Mode::Check,
+        format: Vec::new(),
+        filter: None,
+        all: false,
+        buffer: false,
+        input: b'\n',
+        output: b'\n',
+    };
     let mut selected = false;
     for arg in args {
         let mut pieces = arg.as_bytes().splitn(2, |b| *b == b'=');
@@ -176,10 +189,22 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 };
                 opts.format = parse_format(value.unwrap_or(DEFAULT))?;
             }
+            b"--filter" => {
+                let Some(value) = value else { return Err(Error::unsupported("separate cat-file filter operand")) };
+                if opts.filter.is_some() {
+                    return Err(Error::unsupported("multiple cat-file filters"));
+                }
+                let Some(filter) = Filter::parse(value)? else { return Ok(ExitStatus::Usage) };
+                opts.filter = Some(filter);
+            }
             _ if value.is_some() => return Ok(ExitStatus::Usage),
             b"--batch-all-objects" => opts.all = true,
             b"--buffer" => opts.buffer = true,
             b"--no-buffer" => opts.buffer = false,
+            b"--no-filter" => opts.filter = None,
+            // Unordered permits any enumeration order, including the store's
+            // existing deduplicated order across packs and alternates.
+            b"--unordered" | b"--no-unordered" => (),
             b"-z" => opts.input = 0,
             b"-Z" => {
                 opts.input = 0;
@@ -189,6 +214,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
     }
     if !selected {
+        if opts.filter.is_some() {
+            eprintln!("usage: objects filter only supported in batch mode");
+        }
         return Ok(ExitStatus::Usage);
     }
     opts.process(ctx, &store)?;
@@ -260,7 +288,7 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
 }
 struct Answers<'a, H: HashKind> {
     reader: fori_odb::Reader<'a, H>,
-    replacements: fori_history::Overrides<H>,
+    replacements: &'a fori_history::Overrides<H>,
     bytes: Vec<u8>,
 }
 
@@ -287,10 +315,10 @@ impl Write for Answer<'_> {
 impl Batch<'_> {
     fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
-        let mut answers = Answers { reader: store.reader(), replacements, bytes: Vec::new() };
+        let mut answers = Answers { reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
         if self.all {
             for id in store.all_ids()? {
-                self.emit(ctx, store, (id, None), b"", self.mode == Mode::Contents, &mut answers)?;
+                self.emit(ctx, store, (id, None, b""), b"", self.mode == Mode::Contents, &mut answers)?;
             }
             return Ok(());
         }
@@ -309,9 +337,9 @@ impl Batch<'_> {
             }
             // Buffered commands are resolved at flush, not when the request arrives.
             if eof || (self.mode == Mode::Command && self.buffer && input == b"flush") {
-                for (contents, range) in queued.drain(..) {
+                for (request, range) in queued.drain(..) {
                     let spec = specs.get(range).ok_or_else(|| Error::invalid("invalid batch request"))?;
-                    self.request(ctx, store, spec, contents, &mut answers)?;
+                    self.request(ctx, store, spec, request, &mut answers)?;
                 }
                 specs.clear();
                 if eof {
@@ -320,14 +348,16 @@ impl Batch<'_> {
                 ctx.out.flush().map_err(output_error)?;
                 continue;
             }
-            let (contents, spec) = match self.mode {
-                Mode::Contents => (true, input.as_slice()),
-                Mode::Check => (false, input.as_slice()),
+            let (request, spec) = match self.mode {
+                Mode::Contents => (Request::Local { contents: true }, input.as_slice()),
+                Mode::Check => (Request::Local { contents: false }, input.as_slice()),
                 Mode::Command => {
                     if let Some(s) = input.strip_prefix(b"contents ") {
-                        (true, s)
+                        (Request::Local { contents: true }, s)
                     } else if let Some(s) = input.strip_prefix(b"info ") {
-                        (false, s)
+                        (Request::Local { contents: false }, s)
+                    } else if let Some(s) = input.strip_prefix(b"remote-object-info ") {
+                        (Request::Remote, s)
                     } else {
                         let text = String::from_utf8_lossy(&input);
                         let reason = match input.as_slice() {
@@ -346,9 +376,9 @@ impl Batch<'_> {
             if self.mode == Mode::Command && self.buffer {
                 let start = specs.len();
                 specs.extend_from_slice(spec);
-                queued.push((contents, start..specs.len()));
+                queued.push((request, start..specs.len()));
             } else {
-                self.request(ctx, store, spec, contents, &mut answers)?;
+                self.request(ctx, store, spec, request, &mut answers)?;
                 if !self.buffer {
                     ctx.out.flush().map_err(output_error)?;
                 }
@@ -361,9 +391,10 @@ impl Batch<'_> {
         ctx: &mut Context<'_>,
         store: &ObjectStore<H>,
         spec: &[u8],
-        contents: bool,
+        request: Request,
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
+        let Request::Local { contents } = request else { return self.remote::<H>(ctx, spec) };
         let (spec, rest) = if self.mode != Mode::Command && self.format.contains(&Field::Rest) {
             let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
             let (name, rest) = spec.split_at(n);
@@ -378,7 +409,7 @@ impl Batch<'_> {
         } else if let Some(id) = Id::from_hex(spec) {
             Some(id)
         } else {
-            match revision::resolve::<H>(ctx, spec) {
+            match revision::resolve_as::<H>(ctx, spec, revision::ambiguity::Hint::Any, true) {
                 Ok(r) => {
                     mode = r.mode;
                     Some(r.id)
@@ -392,9 +423,28 @@ impl Batch<'_> {
         };
         let missing = match id {
             None => true,
-            Some(id) => match self.emit(ctx, store, (id, mode), rest, contents, answers) {
+            Some(id) => match self.emit(ctx, store, (id, mode, spec), rest, contents, answers) {
                 Ok(()) => false,
-                Err(e) if matches!(e.reason(), Reason::Missing(_)) => true,
+                Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
+                    // Another process may have added an alternate since this long-running
+                    // batch opened its reader. Only rescan on a miss.
+                    if store.dirs().any(|dir| dir.join("info/alternates").is_file()) {
+                        let fresh = ctx.objects::<H>()?;
+                        if fresh.dirs().ne(store.dirs()) {
+                            let mut retry = Answers {
+                                reader: fresh.reader(),
+                                replacements: answers.replacements,
+                                bytes: Vec::new(),
+                            };
+                            match self.emit(ctx, &fresh, (id, mode, spec), rest, contents, &mut retry) {
+                                Ok(()) => return Ok(()),
+                                Err(e) if matches!(e.reason(), Reason::Missing(_)) => (),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    true
+                }
                 Err(e) => return Err(e),
             },
         };
@@ -409,13 +459,28 @@ impl Batch<'_> {
         &self,
         ctx: &mut Context<'_>,
         store: &ObjectStore<H>,
-        (id, mode): (Id<H>, Option<u32>),
+        (id, mode, spec): (Id<H>, Option<u32>, &[u8]),
         rest: &[u8],
         contents: bool,
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
         let Answers { reader, replacements, bytes } = answers;
         let actual = replacements.resolve(id)?;
+        let mut header = None;
+        if let Some(filter) = &self.filter {
+            let (kind, size) = reader.header(&actual)?;
+            if filter.excludes(kind, size) {
+                if !self.all {
+                    ctx.out
+                        .write_all(spec)
+                        .and_then(|()| ctx.out.write_all(b" excluded"))
+                        .and_then(|()| ctx.out.write_all(&[self.output]))
+                        .map_err(output_error)?;
+                }
+                return Ok(());
+            }
+            header = Some((kind, size));
+        }
         bytes.clear();
         let mut answer = Answer { bytes, out: ctx.out };
         let prefix = |out: &mut Answer<'_>, kind: ObjectKind, size: u64| -> Result<()> {
@@ -448,7 +513,10 @@ impl Batch<'_> {
             reader.display(&actual, &mut answer, prefix)?;
             answer.bytes.push(self.output);
         } else {
-            let (kind, size) = reader.header(&actual)?;
+            let (kind, size) = match header {
+                Some(info) => info,
+                None => reader.header(&actual)?,
+            };
             prefix(&mut answer, kind, size)?;
         }
         answer.flush().map_err(output_error)

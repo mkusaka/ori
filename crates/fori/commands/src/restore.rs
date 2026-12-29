@@ -18,6 +18,7 @@ struct Options<'a> {
     source: Option<&'a [u8]>,
     staged: bool,
     work: bool,
+    recurse: bool,
     stage: u8,
     overlay: bool,
     count: bool,
@@ -30,7 +31,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return patch::run(ctx, patch::Target::Restore, rest);
     }
-    let mut opts = Options::default();
+    let mut opts = Options { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Options::default() };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -40,6 +41,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--worktree" | b"-W" => opts.work = true,
             b"--staged" | b"-S" => opts.staged = true,
+            b"--no-recurse-submodules" => opts.recurse = false,
+            b"--recurse-submodules" => opts.recurse = true,
             b"-SW" | b"-WS" => {
                 opts.staged = true;
                 opts.work = true;
@@ -69,13 +72,22 @@ pub(super) fn checkout_selected(
     paths: &[OsString],
     count: bool,
 ) -> Result<ExitStatus> {
-    let mut opts = Options { work: true, overlay: true, count, paths: paths.to_vec(), ..Options::default() };
+    let mut opts = Options {
+        work: true,
+        overlay: true,
+        count,
+        paths: paths.to_vec(),
+        recurse: ctx.repo.config.boolean("submodule.recurse", false)?,
+        ..Options::default()
+    };
     for arg in before {
         match arg.as_bytes() {
             b"--ours" | b"-2" => opts.stage = 2,
             b"--theirs" | b"-3" => opts.stage = 3,
             b"--quiet" | b"-q" => opts.count = false,
             b"--no-overlay" => opts.overlay = false,
+            b"--no-recurse-submodules" => opts.recurse = false,
+            b"--recurse-submodules" => opts.recurse = true,
             name if !name.starts_with(b"-") && opts.source.is_none() => {
                 opts.source = Some(name);
                 opts.staged = true;
@@ -117,7 +129,7 @@ pub(super) struct Leaves<H: HashKind> {
     items: Vec<(Range<usize>, Item<H>)>,
 }
 impl<H: HashKind> Leaves<H> {
-    pub(super) fn read(store: &Store<'_, H>, tree: Option<Id<H>>) -> Result<Self> {
+    pub(super) fn read(store: &impl fori_diff::ReadTrees<H>, tree: Option<Id<H>>) -> Result<Self> {
         let mut leaves = Self::default();
         leaves.cache = read_tree::unpack(store, tree, |path, item| {
             leaves.push(path, item);
@@ -129,6 +141,41 @@ impl<H: HashKind> Leaves<H> {
         let start = self.names.len();
         self.names.extend_from_slice(path);
         self.items.push((start..self.names.len(), item));
+    }
+    pub(super) fn first_descendant(&self, path: &[u8]) -> Result<Option<&[u8]>> {
+        // A sibling such as sub.txt may sort between sub and sub/file.
+        let mut prefix = path.to_vec();
+        prefix.push(b'/');
+        let position = self
+            .items
+            .partition_point(|(range, _)| self.names.get(range.clone()).is_some_and(|p| p < prefix.as_slice()));
+        Ok(self.get(position)?.map(|(p, _)| p).filter(|p| p.starts_with(&prefix)))
+    }
+    // Overlay retains unrelated index entries, but a selected incoming
+    // file and an existing descendant (or the reverse) cannot coexist.
+    fn conflicts_with_selection(&self, path: &[u8], spec: &Pathspec) -> Result<bool> {
+        for (i, _) in path.iter().enumerate().filter(|(_, byte)| **byte == b'/') {
+            let Some(parent) = path.get(..i) else { continue };
+            let position = self
+                .items
+                .partition_point(|(range, _)| self.names.get(range.clone()).is_some_and(|name| name < parent));
+            if self.get(position)?.is_some_and(|(name, _)| name == parent) {
+                return spec.matches(parent, None);
+            }
+        }
+        let Some(first) = self.first_descendant(path)? else { return Ok(false) };
+        let mut position =
+            self.items.partition_point(|(range, _)| self.names.get(range.clone()).is_some_and(|name| name < first));
+        while let Some((name, _)) = self.get(position)? {
+            if !name.strip_prefix(path).is_some_and(|tail| tail.starts_with(b"/")) {
+                break;
+            }
+            if spec.matches(name, None)? {
+                return Ok(true);
+            }
+            position = position.saturating_add(1);
+        }
+        Ok(false)
     }
     pub(super) fn get(&self, position: usize) -> Result<Option<(&[u8], Item<H>)>> {
         let Some((range, item)) = self.items.get(position) else { return Ok(None) };
@@ -179,7 +226,14 @@ fn select<'a, H: HashKind>(
             position = position.checked_add(1).ok_or_else(|| Error::corrupt("tree path count"))?;
             next = source.get(position)?;
         }
-        if (opts.overlay && opts.source.is_some() && target.is_none()) || !spec.matches(path, None)? {
+        if opts.work && cached.is_some_and(|e| e.mode == 0o160000) && source.first_descendant(path)?.is_some() {
+            return Err(Error::unsupported("restore over submodule directory"));
+        }
+        if opts.overlay && opts.source.is_some() && target.is_none() {
+            if !opts.staged || !source.conflicts_with_selection(path, &spec)? {
+                continue;
+            }
+        } else if !spec.matches(path, None)? {
             continue;
         }
         for (check, matched) in &mut checks {
@@ -276,6 +330,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     if entry.flags.skip_worktree {
                         return Err(Error::unsupported("restore skip-worktree"));
                     }
+                    if entry.mode == 0o160000 {
+                        if opts.recurse {
+                            return Err(Error::unsupported("recursive restore"));
+                        }
+                        if matches!(observed, Observation::Present(f) if f.mode & 0o170000 == 0o040000) {
+                            continue;
+                        }
+                    }
                     let file = match observed {
                         Observation::Missing => None,
                         Observation::Present(f) => Some(f),
@@ -295,8 +357,32 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 Ok(())
             })?;
         } else {
-            for state in &mut paths {
-                state.disk = disk(cursor.get(state.path.as_bytes(), 0)?, tree.stat(state.path)?)?;
+            for pos in 0..paths.len() {
+                let (earlier, rest) = paths.split_at_mut(pos);
+                let state = rest.first_mut().ok_or_else(|| Error::invalid("restore path"))?;
+                let entry = cursor.get(state.path.as_bytes(), 0)?;
+                let file = if crate::switch::below_removal(state.path.as_bytes(), earlier) {
+                    None
+                } else {
+                    tree.stat(state.path)?
+                };
+                let gitlink = state.target.is_some_and(|item| item.mode == 0o160000);
+                let old_link = entry.is_some_and(|e| e.mode == 0o160000);
+                if opts.recurse && (gitlink || old_link) {
+                    return Err(Error::unsupported("recursive restore"));
+                }
+                let directory = file.is_some_and(|f| f.mode & 0o170000 == 0o040000);
+                state.disk = if directory && gitlink {
+                    // Leave the directory in place; only update the superproject index.
+                    Disk::Missing
+                } else if old_link && directory && !tree.vacant_after(state.path, |_| false)? {
+                    if state.target.is_some() {
+                        return Err(Error::unsupported("restore over populated submodule"));
+                    }
+                    Disk::Missing
+                } else {
+                    disk(entry, file)?
+                };
             }
         }
     }

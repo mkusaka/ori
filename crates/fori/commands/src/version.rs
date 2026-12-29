@@ -21,6 +21,10 @@ pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitSta
         // fsmonitor--daemon management interface. Do not claim that feature.
         return Err(Error::unsupported("version --build-options backend inventory"));
     }
-    ctx.out.write_all(b"git version 2.98.0\n").map_err(output_error)?;
+    print(ctx.out)
+}
+
+pub(super) fn print(out: &mut dyn std::io::Write) -> Result<ExitStatus> {
+    out.write_all(b"git version 2.98.0\n").map_err(output_error)?;
     Ok(ExitStatus::Success)
 }

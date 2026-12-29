@@ -179,9 +179,44 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     }
     let name = opts.name;
     let objects = ctx.objects::<H>()?;
-    let before = resolved.id.ok_or_else(|| Error::unsupported("merge into unborn branch"))?;
+    if resolved.id.is_none() {
+        if opts.squash {
+            return Err(Error::invalid("Squash commit into empty head not supported yet"));
+        }
+        if opts.ff == FastForward::Never {
+            return Err(Error::invalid("Non-fast-forward commit does not make sense into an empty head"));
+        }
+    }
     let next = ranges::commit(ctx, &objects, name)?;
     let snapshot = check_index::<H>(ctx, action.is_some())?;
+    let Some(before) = resolved.id else {
+        // builtin/merge.c:read_empty uses read-tree -m -u from the empty
+        // tree. It does not write ORIG_HEAD or run the post-merge hook.
+        let tree = revision::tree(&objects, next, &mut Vec::new())?;
+        let empty = fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?;
+        let mut plan = fori_diff::merge::Plan::default();
+        plan.trees.insert(empty, Vec::new());
+        super::preflight::target(ctx, &objects, empty, tree, Some(&plan))?;
+        if !switch::transition(
+            ctx,
+            &objects,
+            None,
+            tree,
+            (switch::Operation::ReadTree, switch::Ignored::Overwrite),
+            true,
+        )? {
+            return Err(Error::invalid("read-tree failed"));
+        }
+        let edit = Edit {
+            name: head,
+            expected: Expected::Missing,
+            follow: Follow::Dereference,
+            change: Change::Set(next),
+            message: b"initial pull",
+        };
+        refs::publish(ctx, &*store, &[edit], false)?;
+        return Ok(ExitStatus::Success);
+    };
     let mut graph = ranges::history(ctx, &objects)?;
     if graph.is_ancestor(next, before)? {
         original(ctx, &*store, before)?;

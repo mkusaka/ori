@@ -311,6 +311,17 @@ esac
     yield step('tag', '-v', 'three')
 
 
+def verified_tags(r):
+    yield from signatures(r)
+    yield step('tag', '-s', '-m', '-----BEGIN PGP MESSAGE-----\nexample\n-----END PGP MESSAGE-----', 'embedded')
+    yield step('tag', '-v', '--format=%(tag)%09%(objectname) %(type) %(object)', 'one', 'embedded')
+    yield step('verify-tag', '--format=%(tag) %(objecttype)', 'two', 'embedded')
+    yield step('tag', '-n9', 'one', 'embedded')
+    yield step('tag', '-l', '--column=row')
+    yield step('-c', 'column.ui=dense', '-c', 'column.tag=row', 'tag', '-l')
+    yield step('tag', '--contains', '--no-contains')
+
+
 def ssh_signatures(r):
     seed(r)
     r.write('allowed', b'test@example.org ssh-ed25519 fixture\n')
@@ -507,6 +518,21 @@ def gateway(r):
     yield step('show-ref', '--head')
 
 
+def quarantine(r):
+    seed(r)
+    r.write('.git/hooks/reference-transaction',
+            b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n').chmod(0o755)
+    r.env['GIT_QUARANTINE_PATH'] = '.git/objects/incoming'
+    yield step('update-ref', 'refs/heads/direct', 'HEAD')
+    yield step('update-ref', '--stdin', data=b'create refs/heads/stream HEAD\n')
+    yield step('branch', 'rejected')
+    yield step('tag', 'rejected')
+    r.env['GIT_QUARANTINE_PATH'] = ''
+    yield step('update-ref', '-d', 'refs/heads/main')
+    del r.env['GIT_QUARANTINE_PATH']
+    yield step('show-ref', '--head')
+
+
 def veto(r):
     seed(r)
     r.setup('branch', 'x')
@@ -652,6 +678,13 @@ def repairs(r):
     yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', 'main-worktree/HEAD')
     r.setup('update-ref', '-d', 'refs/heads/main-worktree/HEAD')
     if not (r.cwd / '.git/reftable').is_dir():
+        for end in (b'abort\n', b''):
+            yield step('update-ref', '--stdin', data=b'create refs/heads/nested/something HEAD\nprepare\n' + end)
+            assert not (r.cwd / '.git/refs/heads/nested').exists()
+        yield step('update-ref', '--stdin', data=b'update refs/heads/main HEAD\noption no-deref\nupdate HEAD HEAD\n')
+        r.setup('symbolic-ref', 'refs/heads/dangling', 'refs/heads/missing')
+        yield step('update-ref', '--no-deref', '--stdin', data=b'create refs/heads/dangling HEAD\n')
+        r.setup('symbolic-ref', '--delete', 'refs/heads/dangling')
         r.setup('branch', 'shadow')
         broken = r.write('.git/refs/tags/shadow', b'ref: refs/heads/broken...ref\n')
         yield step('rev-parse', '--verify', 'shadow')
@@ -659,6 +692,8 @@ def repairs(r):
         bad = r.write('.git/refs/heads/bad', b'broken\n')
         yield step('show-ref')
         yield step('show-ref', 'main')
+        yield step('symbolic-ref', 'refs/heads/ref-to-bad', 'refs/heads/bad')
+        yield step('update-ref', '--no-deref', '-d', 'refs/heads/ref-to-bad')
         bad.unlink()
         r.write('.git/refs/heads/broken...ref', (r.cwd / '.git/refs/heads/main').read_bytes())
         r.write('.git/refs/heads/alias', b'ref: refs/heads/broken...ref\n')
@@ -730,12 +765,12 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+cases = {'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,
-         'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
+         'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

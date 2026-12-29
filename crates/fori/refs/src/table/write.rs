@@ -198,7 +198,7 @@ impl<H: HashKind> View<'_, H> {
                 Expected::Symbolic(dest) => matches!(raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
-                return Err(crate::transaction::mismatch(name, edit.expected, old));
+                return Err(crate::transaction::locked_mismatch(edit, name, old, raw));
             }
             let (target, new) = match edit.change {
                 Change::Verify => continue,

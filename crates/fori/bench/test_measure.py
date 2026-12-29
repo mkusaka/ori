@@ -32,6 +32,25 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_apfs_queue(self):
+        rows = shards.plan("bench", "")
+        self.assertLessEqual(len(rows) * 2 * 5, 256)
+        raw = sp.check_output(
+            [sys.executable, shards.__file__, "bench"],
+            env={
+                **os.environ,
+                "GITHUB_REF_NAME": "fori-ci/bench-apfs-check",
+                "OPS": " ".join(bench.LABELS),
+            },
+            text=True,
+        )
+        panels = json.loads(raw.removeprefix("shards="))
+        self.assertEqual(panels, [row for row in rows if row["size"] == "linux"])
+        by_id = {row["id"]: set(row["ops"].split()) for row in panels}
+        self.assertEqual(by_id["edits-linux"], {"commit-a", "restore", "reset"})
+        self.assertEqual(by_id["switch-linux"], {"switch-near", "switch-far"})
+        self.assertEqual(by_id["stash-linux"], {"stash"})
+
     def test_requested_operations(self):
         requested = set(
             "diff diff-commits log-20 log log-path show rev-list-count branch "
@@ -47,6 +66,18 @@ class Measurement(unittest.TestCase):
                     rows = shards.plan(mode, name)
                     self.assertTrue(rows)
                     self.assertTrue(all(row["ops"] == name for row in rows))
+
+    def test_startup_calls(self):
+        import startup
+
+        lines = [
+            '123 1.2 openat(AT_FDCWD</r>, ".git/config", O_RDONLY) = 3</r/.git/config>',
+            '123 1.3 open("/home/test/.gitconfig", O_RDONLY) = -1 ENOENT',
+            '123 1.4 openat(4</r/.git>, "config.worktree", O_RDONLY) = -1 ENOENT',
+            '123 1.5 access(".git/config", R_OK) = 0',
+            '123 1.6 openat(AT_FDCWD, "otherconfig", O_RDONLY) = 3',
+        ]
+        self.assertEqual(startup.config_opens(lines), 3)
 
     def test_file_trace(self):
         import file_trace

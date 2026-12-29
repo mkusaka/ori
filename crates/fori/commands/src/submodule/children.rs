@@ -7,6 +7,28 @@ use std::{collections::HashMap, io::Write};
 
 pub(crate) struct Children(HashMap<Vec<u8>, Vec<u8>>);
 
+// Fetch publishes tracking refs before pull's integration driver can check
+// the worktree. Check the same precondition before either operation starts.
+pub(crate) fn require_unpopulated<H: HashKind>(ctx: &Context<'_>, reason: &'static str) -> Result<()> {
+    let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut work = None;
+    for slot in image.index.slots() {
+        let entry = image.index.entry(slot)?;
+        if entry.mode != 0o160000 {
+            continue;
+        }
+        let tree = match &work {
+            Some(tree) => tree,
+            None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
+        };
+        let path = fori_core::RepoPath::new(entry.path)?;
+        if tree.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000) && !tree.vacant_after(path, |_| false)? {
+            return Err(Error::unsupported(reason));
+        }
+    }
+    Ok(())
+}
+
 impl Children {
     pub(crate) fn active<H: HashKind>(ctx: &Context<'_>, snapshot: &Snapshot<H>) -> Result<Self> {
         let config = mapping::load(ctx, snapshot)?;

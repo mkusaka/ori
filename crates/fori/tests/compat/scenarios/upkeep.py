@@ -166,6 +166,25 @@ def missing(r):
     (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
     yield step('fsck', '--full')
     yield step('fsck', '--connectivity-only')
+    yield step('fsck', '--name-objects')
+    yield step('fsck', '--name-objects', 'HEAD')
+
+
+def named(r):
+    r.setup('config', 'core.logAllRefUpdates', 'false')
+    r.write('dir/a', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'first')
+    blob = r.setup('rev-parse', 'HEAD:dir/a').strip().decode()
+    for msg in ('second', 'third', 'fourth'):
+        r.write('dir/a', msg.encode())
+        r.setup('commit', '-qam', msg)
+        if msg == 'second':
+            r.setup('tag', 'early')
+    (r.root / '.git/objects' / blob[:2] / blob[2:]).unlink()
+    yield step('fsck', '--name-objects')
+    yield step('fsck', '--name-objects', 'HEAD')
+    yield step('fsck', '--connectivity-only', '--name-objects', 'HEAD')
 
 
 def strict(r):
@@ -201,6 +220,11 @@ def worktree_roots(r):
     r.setup('-C', '../linked', 'reset', '--hard', 'HEAD^')
     yield step('fsck', '--full')
     yield step('fsck', '--no-reflogs')
+    r.write('../linked/extra', b'linked only\n')
+    r.setup('-C', '../linked', 'add', 'extra')
+    blob = r.setup('-C', '../linked', 'rev-parse', ':extra').strip().decode()
+    (r.root / '.git/objects' / blob[:2] / blob[2:]).unlink()
+    yield step('fsck', '--name-objects')
 
 
 def write_graph(r):
@@ -311,6 +335,17 @@ def midx(r):
         assert set(directory.iterdir()) == before
     seed(r)
     digest = r.setup('pack-objects', '--all', stem).strip().decode()
+    stale = r.write('.git/objects/pack/multi-pack-index-abc.rev', b'')
+    yield step('multi-pack-index', '--object-dir=.git/objects', 'write')
+    assert not stale.exists()
+    path = directory / 'multi-pack-index'
+    os.utime(path, (1000000000, 1000000000))
+    previous = path.stat()
+    yield step('multi-pack-index', 'write')
+    assert path.stat().st_ino == previous.st_ino and path.stat().st_mtime_ns == previous.st_mtime_ns
+    broken = bytearray(path.read_bytes())
+    broken[-1] ^= 1
+    path.write_bytes(broken)
     yield step('multi-pack-index', 'write')
     r.setup('multi-pack-index', 'verify')
     yield step('multi-pack-index', 'verify')
@@ -323,7 +358,6 @@ def midx(r):
     r.setup('fsck', '--full')
     yield step('multi-pack-index', '--object-dir=.git/objects', 'verify')
     yield step('fsck', '--full')
-    path = directory / 'multi-pack-index'
     original = path.read_bytes()
     for offset in (0, 4, 5, 6, 12, 24, 36, 48, -1):
         broken = bytearray(original)
@@ -480,7 +514,14 @@ def graph_check(r):
     parent = record + width
     graph.write_bytes(data[:parent] + (42).to_bytes(4, 'big') + data[parent + 4:])
     yield step('commit-graph', 'verify')
-    graph.write_bytes(data)
+    for position in (0, -1):
+        damaged = bytearray(data)
+        damaged[position] ^= 32
+        graph.unlink()
+        graph.write_bytes(damaged)
+        yield step('commit-graph', 'write', '--reachable', '--changed-paths')
+        r.setup('commit-graph', 'verify')
+        assert graph.read_bytes() == data
     yield step('fsck', '--full')
     r.write('a', b'second\n')
     r.setup('commit', '-qam', 'second')
@@ -499,7 +540,7 @@ def graph_check(r):
 
 cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.graph-check': graph_check, 'upkeep.strict': strict,
-         'upkeep.worktrees': worktree_roots,
+         'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.midx': midx, 'upkeep.repack': repack, 'upkeep.prune': prune,

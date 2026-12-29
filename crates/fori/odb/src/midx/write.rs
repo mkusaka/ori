@@ -119,7 +119,18 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None)
+        Self::encode_index(indexes, version, preferred, None, |_| false)
+    }
+
+    /// Prefer fresh copies over rows inherited from the last index, even
+    /// when the packs have identical timestamps. An explicit preference wins.
+    pub fn encode_updated_multi_pack_index<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: Option<&[u8]>,
+        inherited: impl Fn(Id<H>) -> bool,
+    ) -> Result<Vec<u8>> {
+        Self::encode_index(indexes, version, preferred, None, inherited)
     }
 
     /// Return the exact pseudo-pack permutation encoded in RIDX alongside
@@ -130,7 +141,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: &[u8],
     ) -> Result<(Vec<u8>, Vec<usize>)> {
         let mut inverse = Vec::new();
-        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse))?;
+        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse), |_| false)?;
         Ok((bytes, inverse))
     }
 
@@ -139,6 +150,7 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
         inverse: Option<&mut Vec<usize>>,
+        inherited: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
@@ -167,7 +179,8 @@ impl<H: HashKind> PackIndex<H> {
             found |= chosen;
             if pack.count() != 0 {
                 let mtime = path.metadata().map_err(|e| Error::io("stat", path, e))?.mtime();
-                queue.push(Reverse((pack.id(0)?, !chosen, Reverse(mtime), slot, 0usize)));
+                let priority = (!chosen, inherited(pack.checksum()));
+                queue.push(Reverse((pack.id(0)?, priority, Reverse(mtime), slot, 0usize)));
             } else if chosen {
                 return Err(Error::invalid("preferred pack is empty"));
             }

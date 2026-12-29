@@ -118,6 +118,9 @@ fn implicit<H: HashKind>(
         }
         Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) && name != b"HEAD" => {
             if paths.len() == 1 {
+                if name.windows(3).any(|w| w == b"...") && !ctx.cwd.join(OsStr::from_bytes(name)).exists() {
+                    return parse(ctx, args, true);
+                }
                 let store = refs::store::<H>(ctx)?;
                 let opts = Options { name: Some(name), checkout: true, ..Default::default() };
                 if guess(ctx, &*store, &opts)?.is_some() {
@@ -142,6 +145,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     // implicit-HEAD shortcut; even an extra -q makes checkout write.
     let plain_create = !checkout || matches!(args, [flag, _] if flag == "-b");
     let mut opts = Options { checkout, plain_create, ..Options::default() };
+    let mut recurse = ctx.repo.config.boolean("submodule.recurse", false)?;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -150,6 +154,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
             b"-l" if checkout => opts.create_log = true,
             b"--guess" => opts.guess = Some(true),
             b"--no-guess" => opts.guess = Some(false),
+            b"--no-recurse-submodules" => recurse = false,
+            b"--recurse-submodules" => recurse = true,
             b"--track" | b"--track=direct" | b"-t" => opts.track = tracking::Mode::Direct,
             b"--no-track" => opts.track = tracking::Mode::None,
             b"--track=inherit" => opts.track = tracking::Mode::Inherit,
@@ -212,7 +218,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
         return Err(Error::invalid("missing branch or commit argument"));
     }
     let config = &ctx.repo.config;
-    if config.boolean("core.sparsecheckout", false)? || config.boolean("submodule.recurse", false)? {
+    if config.boolean("core.sparsecheckout", false)? || recurse {
         return Err(Error::unsupported("sparse or recursive branch checkout"));
     }
     for file in [
@@ -271,6 +277,19 @@ fn resolve<H: HashKind>(
 ) -> Result<Destination<H>> {
     let start = match opts.name {
         Some(b"-") => previous(store)?,
+        Some(name) if name.starts_with(b"@{-") && name.ends_with(b"}") => {
+            let count = name
+                .strip_prefix(b"@{-")
+                .and_then(|n| n.strip_suffix(b"}"))
+                .ok_or_else(|| Error::invalid("invalid checkout selector"))?;
+            let ordinal =
+                revision::number(count)?.checked_sub(1).ok_or_else(|| Error::invalid("invalid checkout selector"))?;
+            crate::refs::previous::<H>(ctx, ordinal)?.ok_or_else(|| Error::invalid("no previous branch"))?
+        }
+        Some(name) if opts.create.is_none() && !opts.detach && revision::upstream_selector(name) => {
+            let upstream = revision::resolve::<H>(ctx, name)?;
+            upstream.name.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")).unwrap_or(name).to_vec()
+        }
         name => name.unwrap_or(b"HEAD").to_vec(),
     };
     let label = opts.create.unwrap_or(&start).to_vec();
@@ -303,9 +322,27 @@ fn resolve<H: HashKind>(
     }
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
+        _ if start.windows(3).any(|w| w == b"...") => checkout_base::<H>(ctx, &start)?,
         _ => revision::resolve::<H>(ctx, &start)?.id,
     };
     Ok(Destination { id, branch, label, start, existing })
+}
+
+fn checkout_base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Id<H>> {
+    let invalid = || Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(name)));
+    let pos = name.windows(3).position(|w| w == b"...").ok_or_else(invalid)?;
+    let (a, rest) = name.split_at(pos);
+    let b = rest.strip_prefix(b"...").ok_or_else(invalid)?;
+    let objects = ctx.objects::<H>()?;
+    let tip = |arg: &[u8]| {
+        let id = revision::resolve::<H>(ctx, if arg.is_empty() { b"HEAD" } else { arg })?.id;
+        fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut Vec::new()).map(|r| r.0)
+    };
+    let bases = crate::ranges::history(ctx, &objects)?.merge_bases(tip(a)?, &[tip(b)?])?;
+    match bases.as_slice() {
+        [id] => Ok(*id),
+        _ => Err(invalid()),
+    }
 }
 
 fn guess<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &Options<'_>) -> Result<Option<Vec<u8>>> {
@@ -370,6 +407,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else if opts.track == tracking::Mode::Direct && opts.create.is_none() {
         let short = opts
             .name
+            .map(|s| s.strip_prefix(b"refs/remotes/").or_else(|| s.strip_prefix(b"remotes/")).unwrap_or(s))
             .and_then(|s| s.splitn(2, |b| *b == b'/').nth(1))
             .ok_or_else(|| Error::invalid("missing branch name"))?;
         Options { create: Some(short), ..opts }
@@ -486,6 +524,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     if !messages.previous.is_empty() {
         let _ = std::io::Write::write_all(&mut std::io::stderr(), &messages.previous);
     }
+    if conflict && !opts.quiet {
+        eprintln!();
+    }
     let old_hex = old.id.unwrap_or_else(Id::null).hex();
     let old_label = old.name.strip_prefix(b"refs/heads/").unwrap_or(old_hex.as_bytes());
     if opts.create.is_some() && !opts.orphan {
@@ -535,6 +576,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
     }
     ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
+    if retry && !opts.quiet {
+        ctx.line(b"The following paths have local changes:")?;
+        // The original scan predates autostash application. Report the new
+        // worktree, including conflict paths, against the published target.
+        let args = [OsString::from("--name-status"), target.id.hex().as_str().into(), "--".into()];
+        crate::diff_tree::index(ctx, &args).map_err(|e| match e.reason() {
+            fori_core::Reason::Unsupported(reason) => Error::invalid(format!("cannot report local changes: {reason}")),
+            _ => e,
+        })?;
+    }
     post_checkout(ctx, old.id, target.id, true)
 }
 
@@ -754,7 +805,10 @@ fn install<H: HashKind>(
     } else {
         (
             Leaves::read(&Store(objects), from.filter(|id| *id != empty_tree))?,
-            Leaves::read(&Store(objects), destination)?,
+            match &overlay {
+                Some(overlay) => overlay.target(objects, destination)?,
+                None => Leaves::read(&Store(objects), destination)?,
+            },
         )
     };
     let scan = match observed {
@@ -951,6 +1005,23 @@ fn install<H: HashKind>(
             } else if file.mode & 0o170000 == 0o040000 && entry.is_some_and(|e| e.mode == 0o160000) {
                 if work.vacant_after(state.path, |_| false)? {
                     Disk::Clean
+                } else if let Some(child) = target.first_descendant(path)? {
+                    // A populated gitlink stays on disk. Do not let below_removal
+                    // hide its files, or publish earlier edits before a collision.
+                    let child = RepoPath::checked(child, hfs, ntfs)?;
+                    if !discard
+                        && work.stat(child)?.is_some()
+                        && (preserve_ignored || !work.ignored(&fori_repo::Ignore::open(&ctx.repo)?, child, false)?)
+                    {
+                        report(
+                            &[(child, Refusal::Untracked)],
+                            operation == Operation::Integrate,
+                            &directories,
+                            &parents,
+                        );
+                        return Ok(false);
+                    }
+                    return Err(Error::unsupported("checkout into populated submodule"));
                 } else if next.is_none() {
                     eprintln!("warning: unable to rmdir '{}': Directory not empty", String::from_utf8_lossy(path));
                     Disk::Missing
@@ -1078,11 +1149,36 @@ fn install<H: HashKind>(
         Some(overlay) if prime => overlay.cache(&target.cache, right)?,
         _ => None,
     };
-    let mut prepared = checkout_index::prepare(ctx, objects, base, destination, &plan)?;
+    // Clone and worktree add normally start without any attribute files. Confirm
+    // that this still holds after the reference hooks: a hook can populate
+    // the worktree. Use the empty index as the directory-rule source rather
+    // than opening each not-yet-created parent once per file. Global and
+    // info/attributes rules, filters and the source treeish still apply.
+    let fresh = matches!(operation, Operation::Clone | Operation::Discard)
+        && base.index.is_empty()
+        && plan.removals.is_empty()
+        && !plan.files.is_empty()
+        && std::fs::read_dir(ctx.root()?)
+            .is_ok_and(|mut dir| dir.all(|entry| entry.is_ok_and(|e| e.file_name() == ".git")));
+    let mut prepared = if fresh
+        && !plan.files.iter().any(|(path, _)| {
+            path.as_bytes()
+                .rsplit(|&b| b == b'/')
+                .next()
+                .is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitattributes"))
+        }) {
+        let mut incoming = checkout_index::prepare_paths(ctx, objects, base, None, &plan, false)?;
+        incoming.source = destination;
+        incoming
+    } else {
+        let source = overlay.as_ref().map_or(destination, |o| o.attributes(destination));
+        checkout_index::prepare(ctx, objects, base, source, &plan)?
+    };
     if let Some(dest) = branch {
         prepared.source = Some(dest.id);
         prepared.reference = dest.branch.clone();
     }
+    let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     let lock = LockedIndex::reserve(ctx, base)?;
     let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
     // Switching to an existing branch writes even an unchanged index. A
@@ -1166,7 +1262,7 @@ fn checkout_cache<H: HashKind>(
     Ok(payload)
 }
 
-fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool {
+pub(super) fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool {
     name.iter().enumerate().filter(|(_, byte)| **byte == b'/').any(|(i, _)| {
         let Some(parent) = name.get(..i) else { return false };
         earlier

@@ -216,12 +216,15 @@ impl<'a, H: HashKind> Tag<'a, H> {
             b"-----BEGIN SIGNED MESSAGE-----",
             b"-----BEGIN SSH SIGNATURE-----",
         ];
-        let mut tail = self.raw;
-        while !tail.is_empty() {
-            if MARKERS.iter().any(|m| tail.starts_with(m)) {
-                return Some(self.raw.len().checked_sub(tail.len())?..self.raw.len());
+        // parse_signed_buffer chooses the last armor line. A tag message
+        // may itself contain an example PGP message or an older signature.
+        let mut end = self.raw.len();
+        for line in self.raw.rsplit(|&b| b == b'\n') {
+            let start = end.checked_sub(line.len())?;
+            if MARKERS.iter().any(|m| line.starts_with(m)) {
+                return Some(start..self.raw.len());
             }
-            tail = line(tail)?.1;
+            end = start.saturating_sub(1);
         }
         None
     }

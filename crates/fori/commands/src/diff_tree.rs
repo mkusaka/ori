@@ -4,11 +4,15 @@ mod batch;
 pub(crate) mod colour;
 mod combined;
 pub(crate) mod diff_pairs;
+mod dirstat;
 mod gitlinks;
+pub(crate) mod no_index;
 pub(crate) mod options;
+mod pickaxe;
 pub(crate) mod queue;
 mod render;
 pub(crate) mod stats;
+mod words;
 mod worktree;
 
 use crate::{Context, ExitStatus, output_error, revision, stage};
@@ -62,6 +66,46 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             status => Ok(status),
         };
     }
+    if let Some(pos) =
+        flags.clone().position(|arg| matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline"))
+    {
+        let mut plain = args.to_vec();
+        let format = plain.remove(pos);
+        let (mut options, revs, paths) = Options::parse(ctx, &plain, Command::Tree)?;
+        let [name] = revs.as_slice() else {
+            return Err(Error::unsupported("pretty diff-tree requires a single commit"));
+        };
+        if name.windows(2).any(|s| s == b"..") || options.z {
+            return Err(Error::unsupported("pretty diff-tree range or NUL separator"));
+        }
+        let header = !options.no_id && !options.quiet;
+        options.no_id = true;
+        let mut changes = Vec::new();
+        let status = match ctx.repo.layout.format {
+            Format::Sha1 => compare::<Sha1>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
+            Format::Sha256 => compare::<Sha256>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
+        }?;
+        // Only emit the heading for a commit whose path-limited diff survived.
+        if header && !changes.is_empty() {
+            let oneline = format == "--pretty=oneline";
+            let show = [
+                OsString::from("-s"),
+                OsString::from("--no-notes"),
+                OsString::from("--no-abbrev-commit"),
+                format,
+                std::ffi::OsStr::from_bytes(name).to_owned(),
+            ];
+            let result = crate::log::show(ctx, &show)?;
+            if !matches!(result, ExitStatus::Success) {
+                return Ok(result);
+            }
+            if !oneline {
+                ctx.line(if options.patch && options.stat { b"---" } else { b"" })?;
+            }
+        }
+        ctx.out.write_all(&changes).map_err(output_error)?;
+        return Ok(status);
+    }
     dispatch(ctx, args, Command::Tree)
 }
 pub(crate) fn files(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -72,6 +116,9 @@ pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
 }
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let Some(status) = no_index::repository(ctx, args)? {
+        return Ok(status);
+    }
     if args.iter().any(|a| matches!(a.as_bytes(), b"--cached" | b"--staged"))
         && args.iter().all(|a| {
             matches!(
@@ -110,10 +157,17 @@ pub(crate) fn capture_diff(ctx: &mut Context<'_>, args: &[OsString], dest: &mut 
 
 fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Result<ExitStatus> {
     let (opts, revs, paths) = Options::parse(ctx, args, command)?;
-    match ctx.repo.layout.format {
-        Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, None),
-        Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, None),
+    // A later child can refuse. Keep recursive output private and skip the
+    // optional index refresh until every nested comparison has succeeded.
+    let mut buffered = (opts.patch && opts.submodule == options::Submodule::Diff).then(Vec::new);
+    let status = match ctx.repo.layout.format {
+        Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
+        Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
+    }?;
+    if let Some(bytes) = buffered {
+        ctx.out.write_all(&bytes).map_err(output_error)?;
     }
+    Ok(status)
 }
 
 struct Output<'a, H: HashKind> {
@@ -165,16 +219,22 @@ impl<H: HashKind> Output<'_, H> {
         }
         let opts = self.opts;
         self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
-        if let Some(id) = self.header.take() {
+        let changed = self.batches.render(&self.queue, opts, &mut self.render, self.links.as_ref())?;
+        if (changed || opts.pickaxe.is_none())
+            && let Some(id) = self.header.take()
+        {
             self.out
                 .write_all(id.hex().as_bytes())
                 .and_then(|()| self.out.write_all(&[opts.term()]))
                 .map_err(output_error)?;
         }
-        self.changed |= self.batches.render(&self.queue, opts, &mut self.render, self.links.as_ref())?;
+        self.changed |= changed;
         if !opts.quiet {
             if opts.summary() {
                 self.render.stats.render(opts, &mut self.render.raw)?;
+                if let Some(settings) = opts.dirstat {
+                    self.render.directories.render(settings, &mut self.render.raw)?;
+                }
                 if let Some(quote) = opts.merge_summary {
                     crate::merge::stat::summary(&self.queue, &mut self.render.raw, quote)?;
                 }
@@ -441,7 +501,15 @@ impl LogDiff {
             }
         }
         if self.opts.summary() {
-            let opts = Options { patch: false, names: Names::None, colour: self.opts.colour.clone(), ..self.opts };
+            let opts = Options {
+                patch: false,
+                names: Names::None,
+                pickaxe: None,
+                words: None,
+                colour: self.opts.colour.clone(),
+                submodule_prefix: self.opts.submodule_prefix.clone(),
+                ..self.opts
+            };
             let base = commit.parents().next().map(|id| revision::tree(store, id, &mut data)).transpose()?;
             let mut output = Output {
                 store,

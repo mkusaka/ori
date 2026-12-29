@@ -117,3 +117,37 @@ fn idle_exit_after_bad_request() -> io::Result<()> {
     drop(UnixStream::connect(&socket)?);
     serve(&listener, Duration::from_millis(10))
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn service_restart_forces_full_scan() -> io::Result<()> {
+    use std::process::{Command, Stdio};
+    // Substitute only the identity registered with NOTE_EXIT. Leave the
+    // actual FSEvents stream and delivery barriers running throughout.
+    let start = || Command::new("/bin/sh").args(["-c", "read line"]).stdin(Stdio::piped()).spawn();
+    let dir = Scratch::new("service")?;
+    fs::create_dir(dir.0.join(".git"))?;
+    let mut original = start()?;
+    let mut roots = Roots::new()?;
+    roots.observe_service(original.id())?;
+    let (old, paths) = ask(&mut roots, &dir.0, None)?;
+    assert!(paths.is_none());
+    assert_eq!(ask(&mut roots, &dir.0, Some(old))?, (old, Some(Vec::new())));
+    original.wait()?;
+    let mut replacement = start()?;
+    // The cookie can still arrive. Even a completely empty interval must
+    // not be returned from the generation whose service exited.
+    let failure = ask(&mut roots, &dir.0, Some(old)).unwrap_err();
+    assert!(failure.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    drop(roots);
+    let mut fresh = Roots::new()?;
+    fresh.observe_service(replacement.id())?;
+    let (new, paths) = ask(&mut fresh, &dir.0, Some(old))?;
+    assert!(paths.is_none());
+    assert_ne!(old.epoch, new.epoch);
+    fs::write(dir.0.join("after"), b"changed")?;
+    let (_, paths) = ask(&mut fresh, &dir.0, Some(new))?;
+    assert!(paths.unwrap().split(|&c| c == 0).any(|p| p == b"after"));
+    replacement.wait()?;
+    Ok(())
+}

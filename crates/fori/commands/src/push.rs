@@ -38,6 +38,7 @@ struct Options<'a> {
     quiet: bool,
     no_verify: bool,
     lease_all: bool,
+    includes: Option<bool>,
     leases: Vec<&'a [u8]>,
     push_options: Option<Vec<&'a [u8]>>,
 }
@@ -50,7 +51,26 @@ pub(crate) fn send_pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     run_mode(ctx, args, true)
 }
 
+fn push_recursion(value: Option<&[u8]>) -> Result<bool> {
+    match value {
+        Some(b"on-demand" | b"check" | b"only") => Ok(true),
+        Some(b"only-is-on-demand") => Err(Error::unsupported("recursive push child")),
+        _ if matches!(fori_repo::config_boolean(value), Ok(false)) => Ok(false),
+        _ => Err(Error::invalid("bad push recursion argument")),
+    }
+}
+
 fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
+    let mut recurse = false;
+    if !plumbing {
+        for (_, key, value) in ctx.repo.config.entries() {
+            match key {
+                b"push.recursesubmodules" => recurse = push_recursion(value)?,
+                b"submodule.recurse" => recurse = fori_repo::config_boolean(value)?,
+                _ => (),
+            }
+        }
+    }
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
     let mut stdin = false;
     let mut positional = Vec::new();
@@ -72,12 +92,23 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--force" | b"-f" => opts.force = true,
             b"--no-force" => opts.force = false,
             b"--force-with-lease" => opts.lease_all = true,
+            b"--no-force-with-lease" => {
+                opts.lease_all = false;
+                opts.leases.clear();
+            }
+            b"--force-if-includes" => opts.includes = Some(true),
+            b"--no-force-if-includes" => opts.includes = Some(false),
             b"--dry-run" | b"-n" => opts.dry = true,
             b"--tags" => opts.tags = true,
             b"--delete" | b"-d" => opts.delete = true,
             b"--porcelain" => opts.porcelain = true,
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--no-verify" => opts.no_verify = true,
+            b"--no-recurse-submodules" if !plumbing => recurse = false,
+            b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.next())?,
+            _ if !plumbing && let Some(value) = arg.strip_prefix(b"--recurse-submodules=") => {
+                recurse = push_recursion(Some(value))?;
+            }
             b"--no-push-option" => opts.push_options = Some(Vec::new()),
             b"--push-option" | b"-o" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -89,6 +120,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
             _ => return Err(Error::unsupported("push option")),
         }
+    }
+    if recurse {
+        return Err(Error::unsupported("recursive push"));
     }
     let mut rest = positional.into_iter();
     let requested = rest.next();
@@ -247,6 +281,14 @@ fn push<'a, H: HashKind>(
     let specs = if specs.is_empty() && !opts.tags { configured.clone() } else { specs };
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
+    for lease in &opts.leases {
+        let name = lease.split(|&b| b == b':').next().unwrap_or_default();
+        if RefName::new(name).is_err() {
+            eprintln!("error: '{}' is not a valid refname", String::from_utf8_lossy(name));
+            return Ok(ExitStatus::Code(129));
+        }
+    }
+    let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
     let peer = transfer::open_push(config, &ctx.cwd, url)?;
@@ -329,15 +371,28 @@ fn push<'a, H: HashKind>(
         let local = tracking_name(&fetch, name, &mut scratch)?;
         let old = advertised.get(name).copied().unwrap_or_else(Id::null);
         let change = Update { old, new: candidate.id, name };
-        let expected = leases.expected(&*refs, name, local)?;
-        let decision = send::decide(
-            &mut history,
-            &store,
-            &change,
-            bases.binary_search(&old).is_ok(),
-            opts.force || candidate.force,
-            expected,
-        )?;
+        let (expected, tracked) = leases.expected(&*refs, name, local)?;
+        let decision = if includes
+            && tracked
+            && expected == Some(old)
+            && !opts.force
+            && !candidate.force
+            && !change.new.is_null()
+            && change.new != old
+            && let Some(local) = local
+            && !send::includes(&*refs, &store, &mut history, name, local, old)?
+        {
+            Decision::Reject(b"remote ref updated since checkout")
+        } else {
+            send::decide(
+                &mut history,
+                &store,
+                &change,
+                bases.binary_search(&old).is_ok(),
+                opts.force || candidate.force,
+                expected,
+            )?
+        };
         rows.push(Row { source: plan.name(&candidate.source)?, change, decision, refusal: None });
     }
     // Git remote.c:match_push_refs updates advertised refs in place and
@@ -390,6 +445,7 @@ fn push<'a, H: HashKind>(
             Decision::Reject(b"fetch first") => 5,
             Decision::Reject(b"needs force") => 6,
             Decision::Reject(b"stale info") => 7,
+            Decision::Reject(b"remote ref updated since checkout") => 8,
             _ => return Err(Error::invalid("unknown push rejection")),
         };
         eprintln!(
@@ -584,7 +640,11 @@ fn report<H: HashKind>(
             if opts.porcelain {
                 data.push(flag);
                 data.push(b'\t');
-                data.extend_from_slice(row.source);
+                data.extend_from_slice(if row.source.is_empty() && matches!(row.decision, Decision::Reject(_)) {
+                    b"(delete)"
+                } else {
+                    row.source
+                });
                 data.push(b':');
                 data.extend_from_slice(row.change.name);
                 data.push(b'\t');

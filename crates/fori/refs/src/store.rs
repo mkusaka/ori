@@ -15,6 +15,13 @@ pub struct Resolved<H: HashKind> {
     pub peel: Peel<H>,
 }
 
+/// A rejected row in a non-atomic fetch. Other rows retain their locks.
+#[derive(Debug, Eq, PartialEq)]
+pub enum Rejection {
+    Locked(std::path::PathBuf),
+    NameConflict(Vec<u8>),
+}
+
 #[must_use = "dropping the transaction aborts it"]
 pub enum PreparedUpdate<'a> {
     Files(crate::Prepared<'a>),
@@ -37,10 +44,7 @@ pub trait RefStore<H: HashKind> {
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<PreparedUpdate<'a>>;
     /// Non-atomic fetch may reject individual locked direct destinations.
     /// A stack-wide lock failure still rejects the whole transaction.
-    fn prepare_partial<'a>(
-        &self,
-        tx: crate::Transaction<'a, H>,
-    ) -> Result<(PreparedUpdate<'a>, Vec<std::path::PathBuf>)> {
+    fn prepare_partial<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<(PreparedUpdate<'a>, Vec<Rejection>)> {
         Ok((self.prepare(tx)?, Vec::new()))
     }
     /// Sorted log names for this worktree and the shared store, independent of live refs.

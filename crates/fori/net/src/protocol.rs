@@ -63,7 +63,7 @@ pub fn advertise<H: HashKind>(bytes: &[u8]) -> io::Result<Advertisement<'_, H>> 
     }
 }
 
-fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
+pub(crate) fn begin<H: HashKind>(command: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     Packet::Data(command).encode(&mut out)?;
     Packet::Data(format!("object-format={}\n", H::FORMAT.name()).as_bytes()).encode(&mut out)?;

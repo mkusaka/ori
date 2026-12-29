@@ -174,3 +174,10 @@ impl Roots {
         reply(out, answer.through, answer.suffix)
     }
 }
+
+#[cfg(all(test, target_os = "macos"))]
+impl Roots {
+    pub(crate) fn observe_service(&mut self, pid: u32) -> io::Result<()> {
+        self.stream.observe_service(pid)
+    }
+}

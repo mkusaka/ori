@@ -67,9 +67,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
         eprintln!("Applied autostash.");
     } else {
         save(ctx, store, id, &message)?;
-        eprintln!(
-            "Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\"."
-        );
+        super::autostash_conflict();
     }
     refs::publish(
         ctx,

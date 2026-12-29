@@ -177,6 +177,12 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if opts.delete {
         return delete(ctx, &*store, opts);
     }
+    // Do not publish only the superproject when propagation is implicit.
+    if ctx.repo.config.boolean("submodule.recurse", false)?
+        && ctx.repo.config.boolean("submodule.propagatebranches", false)?
+    {
+        return Err(Error::unsupported("recursive branch propagation"));
+    }
     let [short, rest @ ..] = opts.names.as_slice() else { return Ok(ExitStatus::Usage) };
     if rest.len() > 1 {
         return Ok(ExitStatus::Usage);
@@ -329,7 +335,11 @@ fn description<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts: &O
     let short =
         full.strip_prefix(b"refs/heads/").ok_or_else(|| Error::invalid("cannot give description to detached HEAD"))?;
     if store.resolve(RefName::new(&full)?)?.id.is_none() {
-        eprintln!("error: no branch named '{}'", String::from_utf8_lossy(short));
+        if opts.names.is_empty() || in_use(ctx, store, &full)?.is_some() {
+            eprintln!("error: no commit on branch '{}' yet", String::from_utf8_lossy(short));
+        } else {
+            eprintln!("error: no branch named '{}'", String::from_utf8_lossy(short));
+        }
         return Ok(ExitStatus::Failure);
     }
     let key = [b"branch.".as_slice(), short, b".description"].concat();

@@ -131,7 +131,7 @@ pub(crate) fn open_upload(
     }
     .map(Peer::Wire)
     .map_err(|error| {
-        if upload.is_some() && error.kind() == io::ErrorKind::UnexpectedEof {
+        if error.kind() == io::ErrorKind::UnexpectedEof {
             // Git connect.c:die_initial_contact before the first advertisement.
             Error::invalid("Could not read from remote repository.\n\nPlease make sure you have the correct access rights\nand the repository exists.")
         } else {

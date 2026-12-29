@@ -20,6 +20,19 @@ fn reply(out: &mut impl Write, command: &str) -> Result<()> {
     writeln!(out, "{command}: ok").and_then(|()| out.flush()).map_err(crate::output_error)
 }
 
+fn object_error<H: HashKind>(err: Error, edits: &[Edit<'_, H>]) -> Error {
+    if let fori_core::Reason::Missing(hex) = err.reason()
+        && let Some(edit) =
+            edits.iter().find(|e| matches!(e.change, super::Change::Set(id) if id.hex().as_str() == hex))
+    {
+        return Error::invalid(format!(
+            "trying to write ref '{}' with nonexistent object {hex}",
+            String::from_utf8_lossy(edit.name.as_bytes())
+        ));
+    }
+    err
+}
+
 fn abort<H: HashKind>(ctx: &Context<'_>, edits: &[Edit<'_, H>]) -> Result<()> {
     let mut lines = Vec::new();
     for edit in edits {
@@ -80,7 +93,11 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     }
                     let unknown =
                         || Error::invalid(format!("unknown command: {}{suffix}", String::from_utf8_lossy(&line)));
-                    let split = line.iter().position(|&b| b == b' ').ok_or_else(unknown)?;
+                    let Some(split) = line.iter().position(|&b| b == b' ') else {
+                        // An extra NUL field must not mask an earlier malformed edit.
+                        parse::<H>(ctx, &options, &data, &decoded)?;
+                        return Err(unknown());
+                    };
                     let count = extra(line.get(..split).ok_or_else(unknown)?).map_err(|_| unknown())?;
                     if !options.nul && line.contains(&b'"') {
                         decoded.push(super::quoted(&line, suffix)?);
@@ -111,7 +128,8 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     reply(&mut output, "abort")?;
                 }
             } else if line == b"prepare" {
-                let mut proposal = refs::Move::checked(ctx, &edits, &committer, logs)?;
+                let mut proposal =
+                    refs::Move::checked(ctx, &edits, &committer, logs).map_err(|e| object_error(e, &edits))?;
                 let held = proposal.prepare(store)?;
                 reply(&mut output, "prepare")?;
                 if record(&mut input, end, &mut line)?.is_none() {
@@ -130,7 +148,7 @@ pub(in crate::update_ref) fn run<H: HashKind>(ctx: &Context<'_>, options: Option
                     _ => return Err(Error::invalid("prepared transactions can only be closed")),
                 }
             } else {
-                publish(ctx, store, &edits, options.create_log)?;
+                publish(ctx, store, &edits, options.create_log).map_err(|e| object_error(e, &edits))?;
                 if !eof {
                     reply(&mut output, "commit")?;
                 }

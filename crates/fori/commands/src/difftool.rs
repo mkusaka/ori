@@ -13,7 +13,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+enum Start<'a> {
+    Rotate(&'a [u8]),
+    Skip(&'a [u8]),
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut start = None;
     let mut gui = None;
     let mut name = None;
     let mut extcmd = None;
@@ -33,6 +39,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 diff.extend(args.cloned());
                 break;
             }
+            b"--tool-help" => return crate::mergetool::help(ctx, "difftool"),
+            key @ (b"--rotate-to" | b"--skip-to") => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                start = Some(if key == b"--rotate-to" {
+                    Start::Rotate(value.as_bytes())
+                } else {
+                    Start::Skip(value.as_bytes())
+                });
+            }
+            v if v.starts_with(b"--rotate-to=") => start = v.strip_prefix(b"--rotate-to=").map(Start::Rotate),
+            v if v.starts_with(b"--skip-to=") => start = v.strip_prefix(b"--skip-to=").map(Start::Skip),
             b"-y" | b"--no-prompt" => prompt = Some(false),
             b"--prompt" => prompt = Some(true),
             b"-g" | b"--gui" => gui = Some(true),
@@ -75,8 +92,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let tool = Tool::prepare(&ctx.repo.config, name, extcmd, gui, prompt, trust)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => launch::<Sha1>(ctx, &raw, &tool),
-        Format::Sha256 => launch::<Sha256>(ctx, &raw, &tool),
+        Format::Sha1 => launch::<Sha1>(ctx, &raw, &tool, start),
+        Format::Sha256 => launch::<Sha256>(ctx, &raw, &tool, start),
     }
 }
 
@@ -156,7 +173,7 @@ fn side<'a, H: HashKind>(root: &Path, name: &'a [u8], mode: &[u8], id: Id<H>) ->
     Ok(Side::Blob(base, id))
 }
 
-fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool) -> Result<ExitStatus> {
+fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool, start: Option<Start<'_>>) -> Result<ExitStatus> {
     let root = ctx.root()?;
     let objects = ctx.objects::<H>()?;
     let mut fields = raw.split(|&b| b == 0);
@@ -180,6 +197,22 @@ fn launch<H: HashKind>(ctx: &mut Context<'_>, raw: &[u8], tool: &Tool) -> Result
             _ => return Err(Error::unsupported("difftool unmerged or type change")),
         };
         pairs.push((OsStr::from_bytes(first), side(root, first, old, a)?, side(root, second, new, b)?));
+    }
+    if let Some(start) = start {
+        let value = match start {
+            Start::Rotate(v) | Start::Skip(v) => v,
+        };
+        let name = crate::add::normalize(&ctx.repo.layout.prefix, value)?;
+        let at = pairs
+            .iter()
+            .position(|(p, _, _)| p.as_bytes() == name)
+            .ok_or_else(|| Error::invalid(format!("No such path '{}', in the diff", String::from_utf8_lossy(value))))?;
+        match start {
+            Start::Rotate(_) => pairs.rotate_left(at),
+            Start::Skip(_) => {
+                pairs.drain(..at);
+            }
+        }
     }
     let count = OsString::from(pairs.len().to_string());
     for (number, (path, old, new)) in (1usize..).zip(pairs) {

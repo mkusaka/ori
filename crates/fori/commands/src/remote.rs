@@ -126,6 +126,7 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
         mappings.push(spec);
     }
     if fetch {
+        crate::fetch::preflight_recursion(ctx, None)?;
         let url = crate::transfer::config::fetch_url(&ctx.repo.config, None, Some(url))?;
         crate::transfer::check_url(&ctx.repo.config, &url)?;
         if ctx.repo.config.boolean("fetch.writecommitgraph", false)? {

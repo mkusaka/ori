@@ -315,7 +315,7 @@ pub(crate) fn publish_partial<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     edits: &[Edit<'_, H>],
-) -> Result<Vec<std::path::PathBuf>> {
+) -> Result<Vec<fori_refs::Rejection>> {
     let committer = ctx.repo.config.committer()?;
     let mut proposal = Move::checked(ctx, edits, &committer, log_policy(ctx)?)?;
     let (prepared, locked) = refs.prepare_partial(proposal.transaction())?;

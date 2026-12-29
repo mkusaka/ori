@@ -1,7 +1,7 @@
 use crate::prune_packed::{Pack, Stamp, midx_catalogs as catalogs};
 use crate::repack::bitmap::{self, Bitmaps};
 use crate::{Context, ExitStatus, repack};
-use fori_core::{Error, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
+use fori_core::{Error, FileDigest, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackOptions};
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -96,7 +96,9 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         let batch = if let Action::Repack(size) = action { Some(size) } else { None };
         return maintain(ctx, &store, dir, writer, batch, progress);
     };
-    let mut writer = Writer::prepare(ctx, dir, bitmap)?;
+    // A standalone write can replace a bitmapped MIDX with a plain one.
+    // Expiration and repack must not discard a bitmap implicitly.
+    let mut writer = Writer::prepare(ctx, dir, true)?;
     let mut packs = catalogs::<H>(&dir.join("pack"))?;
     if stdin_packs {
         select_packs(&mut packs)?;
@@ -117,6 +119,9 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         }
     });
     if packs.is_empty() {
+        if writer.prior.is_some() && !stdin_packs {
+            return Err(Error::invalid("could not load pack referenced by multi-pack-index"));
+        }
         eprintln!("error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
@@ -151,8 +156,69 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progr
         ids.dedup();
         writer.bitmap = Some(Bitmaps::prepare(ctx, &store, &ids)?);
     }
-    writer.publish(&packs, preferred)?;
+    let prior = writer.prior;
+    // A corrupt prior index is not a source of rows. Rebuild independently
+    // from the pack indexes; same_index will diagnose checksum damage.
+    let inherited = if prior.is_some() && !stdin_packs && !bitmap && packs.len() > 1 {
+        Existing::inspect(&store, dir).ok().flatten().filter(|old| Some(old.stamp) == prior)
+    } else {
+        None
+    };
+    let obsolete = sidecars(&dir.join("pack"))?;
+    let installed = writer.publish_index(&packs, preferred, inherited.as_ref().map(|old| &old.members))?;
+    if prior != Some(installed) {
+        cleanup_sidecars::<H>(&dir.join("pack"), installed, obsolete);
+    }
     Ok(ExitStatus::Success)
+}
+
+fn sidecars(dir: &Path) -> Result<Vec<(std::path::PathBuf, Stamp)>> {
+    let mut files = Vec::new();
+    for entry in fs::read_dir(dir).map_err(|e| Error::io("list pack directory", dir, e))? {
+        let path = entry.map_err(|e| Error::io("list pack directory", dir, e))?.path();
+        if matches!(path.extension().map(OsStr::as_bytes), Some(b"rev" | b"bitmap"))
+            && let Some(hash) = path.file_stem().and_then(|name| name.as_bytes().strip_prefix(b"multi-pack-index-"))
+            && !hash.is_empty()
+            && hash.iter().all(u8::is_ascii_hexdigit)
+            && let Ok(Some(stamp)) = Stamp::get(&path)
+        {
+            files.push((path, stamp));
+        }
+    }
+    Ok(files)
+}
+
+// Snapshot before writing, then reacquire after publication. A new sidecar,
+// a changed MIDX or an incremental writer ends permission to clean up.
+fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files: Vec<(std::path::PathBuf, Stamp)>) {
+    use std::io::{Seek, SeekFrom};
+    if files.is_empty() {
+        return;
+    }
+    let path = dir.join("multi-pack-index");
+    let Ok(_guard) = Lock::take(&path, FileMode::Normal) else { return };
+    let Ok(mut file) = fs::File::open(&path) else { return };
+    let mut bytes = H::Bytes::default();
+    if file.seek(SeekFrom::End(-(H::LEN as i64))).and_then(|_| file.read_exact(bytes.as_mut())).is_err() {
+        return;
+    }
+    let Some(sum) = fori_core::Id::<H>::from_bytes(bytes.as_ref()) else { return };
+    let active = format!("multi-pack-index-{sum}");
+    let chain = dir.join("multi-pack-index.d/multi-pack-index-chain");
+    for (old, stamp) in files {
+        if old.file_stem().is_some_and(|stem| stem == OsStr::new(&active)) {
+            continue;
+        }
+        if !installed.matches(&path)
+            || !matches!(Stamp::get(&chain), Ok(None))
+            || !matches!(Stamp::get(&chain.with_extension("lock")), Ok(None))
+        {
+            return;
+        }
+        if stamp.matches(&old) {
+            let _ = fs::remove_file(old);
+        }
+    }
 }
 
 pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, progress: bool) -> Result<ExitStatus> {
@@ -283,6 +349,40 @@ impl<H: HashKind> Existing<H> {
     }
 }
 
+// Compare against the complete image, not just a trailer which may be stale
+// after damage. Keep memory bounded even for a very large previous index.
+fn same_index<H: HashKind>(path: &Path, prior: Stamp, bytes: &[u8]) -> Result<bool> {
+    let Some(body) = prior.len.checked_sub(H::LEN as u64) else { return Ok(false) };
+    let io = |e| Error::io("read multi-pack-index", path, e);
+    let mut file = fs::File::open(path).map_err(io)?;
+    let mut hash = H::File::default();
+    let mut buf = [0; 32768];
+    let mut expected = bytes;
+    let mut identical = prior.len == bytes.len() as u64;
+    let mut remaining = body;
+    while remaining != 0 {
+        let n = remaining.min(buf.len() as u64) as usize;
+        let chunk = buf.get_mut(..n).ok_or_else(|| Error::invalid("invalid MIDX block"))?;
+        file.read_exact(chunk).map_err(io)?;
+        hash.update(chunk);
+        if identical {
+            if let Some(tail) = expected.strip_prefix(chunk) {
+                expected = tail;
+            } else {
+                identical = false;
+            }
+        }
+        remaining -= n as u64;
+    }
+    let mut trailer = H::Bytes::default();
+    file.read_exact(trailer.as_mut()).map_err(io)?;
+    if hash.finish().as_bytes() != trailer.as_ref() {
+        eprintln!("warning: ignoring existing multi-pack-index; checksum mismatch");
+        return Ok(false);
+    }
+    Ok(identical && expected == trailer.as_ref())
+}
+
 pub(super) struct Writer {
     path: std::path::PathBuf,
     chain: std::path::PathBuf,
@@ -365,6 +465,14 @@ impl Writer {
         Ok(Self { path, chain, prior, version, bitmap: None, old_bitmap: None, sync: storage.fsync_pack_metadata })
     }
     pub(super) fn publish<H: HashKind>(self, packs: &[Pack<H>], preferred: Option<&[u8]>) -> Result<Stamp> {
+        self.publish_index(packs, preferred, None)
+    }
+    fn publish_index<H: HashKind>(
+        self,
+        packs: &[Pack<H>],
+        preferred: Option<&[u8]>,
+        batch: Option<&HashSet<fori_core::Id<H>>>,
+    ) -> Result<Stamp> {
         let Self { path, chain, prior, version, sync, bitmap, mut old_bitmap } = self;
         let indexes = packs.iter().map(|p| &p.catalog);
         let (bytes, sidecar) = if let Some(bitmaps) = bitmap {
@@ -385,10 +493,21 @@ impl Writer {
             let file = path.with_file_name(format!("multi-pack-index-{checksum}.bitmap"));
             let data = bitmaps.encode(checksum, order.into_iter())?;
             (bytes, Some((file, data)))
+        } else if let Some(batch) = batch {
+            (PackIndex::encode_updated_multi_pack_index(indexes, version, preferred, |id| batch.contains(&id))?, None)
         } else {
             (PackIndex::encode_multi_pack_index(indexes, version, preferred)?, None)
         };
         let mut lock = Lock::take(&path, FileMode::Normal)?;
+        if let Some(stamp) = prior
+            && sidecar.is_none()
+            && same_index::<H>(&path, stamp, &bytes)?
+        {
+            if !stamp.matches(&path) || Stamp::get(&chain)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
+                return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
+            }
+            return Ok(stamp);
+        }
         lock.write_all(&bytes).map_err(|e| Error::io("write", &path, e))?;
         if sync {
             fori_core::fsync(lock.file()).map_err(|e| Error::io("sync", &path, e))?;
@@ -598,7 +717,9 @@ fn maintain<H: HashKind>(
         if progress {
             eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
         }
-        writer.publish(&packs, Some(preferred.as_bytes()))?;
+        // Only rows pointing into the batch were copied. Keep other rows
+        // outside the batch so expire can still retire the old packs.
+        writer.publish_index(&packs, Some(preferred.as_bytes()), Some(&selected))?;
         drop(installed);
         return Ok(ExitStatus::Success);
     }

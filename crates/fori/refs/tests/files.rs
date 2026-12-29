@@ -461,8 +461,9 @@ fn empty_reftable_transaction_runs_hooks_without_locking_the_stack() -> Test {
 #[cfg(unix)]
 #[test]
 fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
-    for both in [false, true] {
-        let repo = fixture("sha1", false, if both { "all-locked" } else { "one-locked" })?;
+    for case in ["one-locked", "all-locked", "name-conflict"] {
+        let both = case == "all-locked";
+        let repo = fixture("sha1", false, case)?;
         let root = repo.0.join(".git");
         let store = Files::<Sha1>::new(&root, &root);
         let dir = root.join("refs/remotes/o");
@@ -470,7 +471,13 @@ fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
         let main = RefName::new(b"refs/remotes/o/main")?;
         let topic = RefName::new(b"refs/remotes/o/topic")?;
         let id = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing test ref")?;
-        let mut held = vec![dir.join("main.lock")];
+        let mut held = if case == "name-conflict" {
+            fs::create_dir(dir.join("main"))?;
+            fs::write(dir.join("main/file"), format!("{id}\n"))?;
+            Vec::new()
+        } else {
+            vec![dir.join("main.lock")]
+        };
         if both {
             held.push(dir.join("topic.lock"));
         }
@@ -492,7 +499,12 @@ fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
             hook: Some(&mut hook),
         };
         let (prepared, locked) = store.prepare_partial(tx)?;
-        assert_eq!(locked, held);
+        if case == "name-conflict" {
+            assert_eq!(locked, [fori_refs::Rejection::NameConflict(main.as_bytes().to_vec())]);
+            assert_eq!(fs::read_to_string(dir.join("main/file"))?, format!("{id}\n"));
+        } else {
+            assert_eq!(locked, held.iter().cloned().map(fori_refs::Rejection::Locked).collect::<Vec<_>>());
+        }
         assert!(dir.join("topic.lock").is_file());
         assert!(store.read(topic)?.is_none());
         prepared.commit()?;

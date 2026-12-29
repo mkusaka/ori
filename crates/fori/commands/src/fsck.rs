@@ -1,4 +1,5 @@
 mod diagnose;
+mod labels;
 use crate::{Context, ExitStatus, count_objects, ranges, revision, verify_pack};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_core::{FileMode, Format, Sha1, Sha256, TempFile};
@@ -30,6 +31,7 @@ struct Options {
     tags: bool,
     root: bool,
     verbose: bool,
+    name_objects: bool,
     progress: bool,
 }
 
@@ -65,8 +67,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"tags" => opts.tags = on,
             b"root" => opts.root = on,
             b"verbose" => opts.verbose = on,
-            b"name-objects" if on => return Err(Error::unsupported("fsck --name-objects")),
-            b"name-objects" => (),
+            b"name-objects" => opts.name_objects = on,
             _ => return Ok(ExitStatus::Usage),
         }
     }
@@ -164,16 +165,16 @@ fn optional(path: &Path) -> Result<Option<Vec<u8>>> {
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum IndexSource {
-    Entry,
-    Undo,
+pub(super) enum IndexSource<'a> {
+    Entry(&'a [u8]),
+    Undo(usize, &'a [u8]),
     CacheTree,
 }
 
 pub(super) fn index_roots<H: HashKind>(
     dir: &Path,
     path: &Path,
-    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource),
+    mut visit: impl FnMut(Id<H>, ObjectKind, IndexSource<'_>),
 ) -> Result<()> {
     let Some(bytes) = optional(path)? else { return Ok(()) };
     let image = Image::<H>::open_with(bytes, Default::default(), false, |id| {
@@ -184,13 +185,16 @@ pub(super) fn index_roots<H: HashKind>(
     for slot in image.slots() {
         let entry = image.entry(slot)?;
         if let Some(kind) = stored_kind(entry.mode) {
-            visit(entry.id, kind, IndexSource::Entry);
+            visit(entry.id, kind, IndexSource::Entry(entry.path));
         }
     }
     for row in image.resolve_undo() {
-        for (mode, id) in row?.stages.into_iter().flatten() {
-            if let Some(kind) = stored_kind(mode) {
-                visit(id, kind, IndexSource::Undo);
+        let row = row?;
+        for (stage, item) in row.stages.into_iter().enumerate() {
+            if let Some((mode, id)) = item
+                && let Some(kind) = stored_kind(mode)
+            {
+                visit(id, kind, IndexSource::Undo(stage, row.path));
             }
         }
     }
@@ -233,6 +237,7 @@ pub(super) fn worktrees(layout: &Layout) -> Result<Vec<PathBuf>> {
 
 #[derive(Default)]
 struct Node {
+    ordinal: usize,
     kind: Option<ObjectKind>,
     present: bool,
     used: bool,
@@ -241,10 +246,46 @@ struct Node {
     promised: bool,
 }
 
+fn lookup<H: HashKind>(nodes: &mut HashMap<Id<H>, Node>, id: Id<H>) -> &mut Node {
+    let ordinal = nodes.len();
+    nodes.entry(id).or_insert_with(|| Node { ordinal, ..Node::default() })
+}
+
+// Git object.c:hash_obj and insert_obj_hash. Non-reported objects also
+// occupy slots; sorting just the reported hashes can put a missing object
+// ahead of an earlier object that occupies the next slot.
+fn report_positions<H: HashKind>(nodes: &HashMap<Id<H>, Node>) -> Result<Vec<usize>> {
+    let buckets = nodes
+        .len()
+        .saturating_mul(2)
+        .max(32)
+        .checked_next_power_of_two()
+        .ok_or_else(|| Error::invalid("too many objects"))?;
+    let mut positions = vec![0; nodes.len()];
+    #[allow(clippy::iter_over_hash_type)] // Ordinals restore discovery order.
+    for (id, node) in nodes {
+        let hash = id.as_bytes().first_chunk().map_or(0, |word| u32::from_ne_bytes(*word));
+        let position = positions.get_mut(node.ordinal).ok_or_else(|| Error::invalid("missing fsck ordinal"))?;
+        *position = hash as usize % buckets;
+    }
+    let mut occupied = vec![false; buckets];
+    for position in &mut positions {
+        while let Some(slot) = occupied.get_mut(*position) {
+            if !*slot {
+                *slot = true;
+                break;
+            }
+            *position = (*position + 1) % buckets;
+        }
+    }
+    Ok(positions)
+}
+
 #[derive(Default)]
 struct Inventory<H: HashKind> {
     nodes: HashMap<Id<H>, Node>,
     inspect_order: Vec<Id<H>>,
+    labels: Option<labels::Labels<H>>,
     errors: u8,
 }
 
@@ -291,13 +332,20 @@ fn diagnose_loose<H: HashKind>(path: &Path, display: &Path, id: Id<H>) {
 }
 
 impl<H: HashKind> Inventory<H> {
+    fn describe(labels: Option<&labels::Labels<H>>, id: Id<H>, buf: &mut Vec<u8>) {
+        buf.extend_from_slice(id.hex().as_str().as_bytes());
+        if let Some(labels) = labels {
+            labels.append(id, buf);
+        }
+    }
+
     fn corrupt(&mut self, err: Error) {
         eprintln!("error: {err}");
         self.errors |= 1;
     }
 
     fn found(&mut self, id: Id<H>, kind: Option<ObjectKind>) {
-        let node = self.nodes.entry(id).or_default();
+        let node = lookup(&mut self.nodes, id);
         if !node.present && kind != Some(ObjectKind::Blob) {
             self.inspect_order.push(id);
         }
@@ -377,12 +425,10 @@ impl<H: HashKind> Inventory<H> {
                         // No full inspection follows in these modes. Only a
                         // member's direct links are promised, never their closure.
                         if promisor {
-                            self.nodes.entry(id).or_default().promised = true;
+                            lookup(&mut self.nodes, id).promised = true;
                             if reader.header(&id)?.0 != ObjectKind::Blob {
                                 let kind = reader.read(&id, &mut bytes)?;
-                                links(kind, &bytes, false, |child, _| {
-                                    self.nodes.entry(child).or_default().promised = true
-                                })?;
+                                links(kind, &bytes, false, |child, _| lookup(&mut self.nodes, child).promised = true)?;
                             }
                         }
                     }
@@ -407,7 +453,7 @@ impl<H: HashKind> Inventory<H> {
                             for row in rows {
                                 self.found(row.id, Some(row.kind));
                                 if promisor {
-                                    let node = self.nodes.entry(row.id).or_default();
+                                    let node = lookup(&mut self.nodes, row.id);
                                     node.promisor_pack = true;
                                     node.promised = true;
                                 }
@@ -426,7 +472,7 @@ impl<H: HashKind> Inventory<H> {
     }
 
     fn used(&mut self, child: Id<H>, expected: ObjectKind) {
-        let node = self.nodes.entry(child).or_default();
+        let node = lookup(&mut self.nodes, child);
         node.used = true;
         if let Some(actual) = node.kind
             && actual != expected
@@ -480,7 +526,7 @@ impl<H: HashKind> Inventory<H> {
                 let promisor = self.nodes.get(&id).is_some_and(|node| node.promisor_pack);
                 match policy.check(&id, kind, &bytes, |child, expected| {
                     if promisor {
-                        self.nodes.entry(child).or_default().promised = true;
+                        lookup(&mut self.nodes, child).promised = true;
                     }
                     if !boundary || expected != ObjectKind::Commit {
                         self.used(child, expected);
@@ -542,7 +588,7 @@ impl<H: HashKind> Inventory<H> {
         let mut data = Vec::new();
         let mut children = Vec::new();
         while let Some(id) = pending.pop() {
-            let node = self.nodes.entry(id).or_default();
+            let node = lookup(&mut self.nodes, id);
             if node.reachable {
                 continue;
             }
@@ -580,8 +626,12 @@ impl<H: HashKind> Inventory<H> {
                     self.corrupt(err);
                 }
             }
+            if let Some(labels) = self.labels.as_mut() {
+                // Invalid trees were already diagnosed by links above.
+                let _ = labels.children(id, kind, &data, &children);
+            }
             for &(child, expected) in &children {
-                let node = self.nodes.entry(child).or_default();
+                let node = lookup(&mut self.nodes, child);
                 if node.promised {
                     node.reachable = true;
                     continue;
@@ -590,14 +640,11 @@ impl<H: HashKind> Inventory<H> {
                     node.present = store.contains(&child)?;
                 }
                 if !node.present && !node.reachable {
-                    ctx.line(
-                        format!(
-                            "broken link from {:>7} {id}\n              to {:>7} {child}",
-                            kind.name(),
-                            expected.name()
-                        )
-                        .as_bytes(),
-                    )?;
+                    let mut line = format!("broken link from {:>7} ", kind.name()).into_bytes();
+                    Self::describe(self.labels.as_ref(), id, &mut line);
+                    write!(line, "\n              to {:>7} ", expected.name()).map_err(crate::output_error)?;
+                    Self::describe(self.labels.as_ref(), child, &mut line);
+                    ctx.line(&line)?;
                     node.kind = Some(expected);
                     node.reachable = true;
                     self.errors |= 2;
@@ -624,7 +671,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     }
     let dirs = worktrees(&ctx.repo.layout)?;
     let mut snapshot = Vec::new();
-    let mut inventory = Inventory::default();
+    let mut inventory = Inventory { labels: opts.name_objects.then(labels::Labels::default), ..Inventory::default() };
     if opts.references
         && let Err(err) = crate::refs::verify_stores::<H>(ctx, false)
     {
@@ -637,7 +684,12 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     } else {
         for arg in tips {
             match revision::resolve::<H>(ctx, arg) {
-                Ok(tip) => snapshot.push((tip.id, Root::Argument)),
+                Ok(tip) => {
+                    if let Some(labels) = &mut inventory.labels {
+                        labels.root(tip.id, arg, 0);
+                    }
+                    snapshot.push((tip.id, Root::Argument));
+                }
                 Err(err) => inventory.corrupt(err),
             }
         }
@@ -671,7 +723,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         // Reflogs require HAS_OBJ from the physical scan. Unlike ordinary
         // refs they cannot be satisfied by a later lookup in an unscanned pack.
         snapshot.retain(|(id, source)| {
-            if let Root::Log(slot) = source
+            if let Root::Log(slot, _) = source
                 && !inventory.nodes.get(id).is_some_and(|node| node.present || node.promised)
             {
                 eprintln!("error: {}: invalid reflog entry {id}", names.get(*slot));
@@ -681,13 +733,33 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             true
         });
     }
+    if let Some(labels) = &mut inventory.labels {
+        // Git takes its snapshot in ref, HEAD, reflog order. The first
+        // name of an object wins, regardless of later traversal order.
+        for heads in [false, true] {
+            for &(id, source) in &snapshot {
+                if let Root::Reference(slot) = source
+                    && names.raw(slot).starts_with(b"refs/") != heads
+                {
+                    labels.root(id, names.raw(slot), 0);
+                }
+            }
+        }
+        for &(id, source) in &snapshot {
+            if let Root::Log(slot, time) = source
+                && time != 0
+            {
+                labels.root(id, names.raw(slot), time);
+            }
+        }
+    }
     let mut have_refs = false;
     let mut roots = Vec::with_capacity(snapshot.len());
     let mut reader = store.reader();
     for (id, source) in snapshot {
-        let node = inventory.nodes.entry(id).or_default();
+        let node = lookup(&mut inventory.nodes, id);
         if !node.present && node.promised {
-            have_refs |= !matches!(source, Root::Log(_));
+            have_refs |= !matches!(source, Root::Log(..));
             continue;
         }
         if lazy && !node.present {
@@ -696,7 +768,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         if !node.present {
             match source {
                 Root::Argument => eprintln!("error: invalid reference to {id}"),
-                Root::Log(slot) => eprintln!("error: {}: invalid reflog entry {id}", names.get(slot)),
+                Root::Log(slot, _) => eprintln!("error: {}: invalid reflog entry {id}", names.get(slot)),
                 Root::Reference(slot) => eprintln!("error: {}: invalid sha1 pointer {id}", names.get(slot)),
             }
             inventory.errors |= 2;
@@ -719,7 +791,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             eprintln!("error: {}: not a commit", names.get(slot));
             inventory.errors |= 8;
         }
-        have_refs |= !matches!(source, Root::Log(_));
+        have_refs |= !matches!(source, Root::Log(..));
         roots.push(id);
     }
     if tips.is_empty() && !have_refs {
@@ -729,8 +801,16 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         let layout = &ctx.repo.layout;
         for dir in &dirs {
             let index = if dir == &layout.git_dir { layout.index_file.clone() } else { dir.join("index") };
+            let prefix = if dir == &layout.git_dir {
+                b"".as_slice()
+            } else {
+                index.strip_prefix(&ctx.cwd).unwrap_or(&index).as_os_str().as_bytes()
+            };
             index_roots::<H>(dir, &index, |id, expected, source| {
-                let node = inventory.nodes.entry(id).or_default();
+                if let Some(labels) = &mut inventory.labels {
+                    labels.index(id, prefix, source);
+                }
+                let node = lookup(&mut inventory.nodes, id);
                 if lazy
                     && !node.present
                     && let Ok((kind, _)) = reader.header(&id)
@@ -741,7 +821,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                 if !node.present && node.promised {
                     return;
                 }
-                if !node.present && matches!(source, IndexSource::Entry) {
+                if !node.present && matches!(source, IndexSource::Entry(_)) {
                     // The index marks the blob reachable before any tree walks.
                     node.reachable = true;
                     node.kind = Some(expected);
@@ -778,23 +858,17 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         } else {
             continue;
         };
-        reports.push((id, kind, label));
+        reports.push((id, kind, label, node.ordinal));
     }
-    // Git object.c:hash_obj scans buckets in native word order.
-    let buckets = inventory
-        .nodes
-        .len()
-        .saturating_mul(2)
-        .max(32)
-        .checked_next_power_of_two()
-        .ok_or_else(|| Error::invalid("too many objects"))?;
-    reports.sort_unstable_by_key(|(id, _, _)| {
-        let hash = id.as_bytes().first_chunk().map_or(0, |word| u32::from_ne_bytes(*word));
-        (hash as usize % buckets, *id)
-    });
-    for (id, kind, label) in reports {
+    if reports.len() > 1 {
+        let positions = report_positions(&inventory.nodes)?;
+        reports.sort_unstable_by_key(|(_, _, _, ordinal)| positions.get(*ordinal).copied());
+    }
+    for (id, kind, label, _) in reports {
         if label != "dangling" || opts.dangling {
-            ctx.line(format!("{label} {} {id}", kind.name()).as_bytes())?;
+            let mut line = format!("{label} {} ", kind.name()).into_bytes();
+            Inventory::describe(inventory.labels.as_ref(), id, &mut line);
+            ctx.line(&line)?;
         }
         if label == "dangling" && opts.lost_found {
             recover(&ctx.repo.layout.git_dir, &store, id, kind)?;
@@ -835,7 +909,7 @@ pub(super) fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn
 pub(super) enum Root {
     Argument,
     Reference(usize),
-    Log(usize),
+    Log(usize, u64),
 }
 
 // Keep diagnostic names in one buffer, shared by all entries of each log.
@@ -862,9 +936,12 @@ impl Names {
         self.0.extend_from_slice(b"HEAD\0");
         slot
     }
-    fn get(&self, slot: usize) -> std::borrow::Cow<'_, str> {
+    fn raw(&self, slot: usize) -> &[u8] {
         let tail = self.0.get(slot..).unwrap_or_default();
-        String::from_utf8_lossy(tail.split(|b| *b == 0).next().unwrap_or_default())
+        tail.split(|b| *b == 0).next().unwrap_or_default()
+    }
+    fn get(&self, slot: usize) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(self.raw(slot))
     }
 }
 
@@ -897,9 +974,9 @@ fn collect_roots<H: HashKind>(
                 let slot = record(&name);
                 for row in log.checked_entries() {
                     let row = row?;
-                    for id in [row.old, row.new] {
+                    for (id, time) in [(row.old, 0), (row.new, row.timestamp)] {
                         if !id.is_null() {
-                            visit(id, Root::Log(slot));
+                            visit(id, Root::Log(slot, time));
                         }
                     }
                 }

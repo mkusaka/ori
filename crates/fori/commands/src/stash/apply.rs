@@ -68,6 +68,7 @@ pub(super) fn run<H: HashKind>(
         }
         crate::effects::index::policy(ctx)?;
         merge::preflight::index(ctx, &local.index)?;
+        let rerere = crate::rerere::enabled(ctx)?;
         let mut options = merge::settings(&ctx.repo.config)?;
         for tree in [Some(commit.tree), Some(staged), extra].into_iter().flatten() {
             crate::checkout_index::preflight_tree(ctx, &objects, tree)?;
@@ -122,6 +123,9 @@ pub(super) fn run<H: HashKind>(
             if !installed {
                 outcome = ExitStatus::Fatal;
             } else if !result.plan.clean() {
+                if rerere {
+                    crate::rerere::record::<H>(ctx)?;
+                }
                 outcome = ExitStatus::Failure;
             }
         }

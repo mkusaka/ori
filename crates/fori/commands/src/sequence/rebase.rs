@@ -865,10 +865,10 @@ impl<H: HashKind> Chain<H> {
                 state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
             }
             journal.advance(ctx, number)?;
-            if !request.quiet {
+            let line = journal.line(pos)?;
+            if !request.quiet && line != b"noop" {
                 eprint!("Rebasing ({number}/{count})\r");
             }
-            let line = journal.line(pos)?;
             let mut fields = line.splitn(2, u8::is_ascii_whitespace);
             match fields.next() {
                 Some(b"noop" | b"drop" | b"d") => continue,

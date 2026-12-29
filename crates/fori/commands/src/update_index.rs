@@ -176,6 +176,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
         }
         return Err(Error::unsupported("combined index version query"));
     }
+    // A trailing slash is invalid regardless of the physical index layout.
+    if let [(_, _, path)] = opts.cache.as_slice()
+        && path.ends_with(b"/")
+    {
+        let name = String::from_utf8_lossy(path);
+        eprintln!("error: Invalid path '{name}'");
+        return Err(Error::invalid(format!("git update-index: --cacheinfo cannot add {name}")));
+    }
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("update-index sparse index"));
     }
@@ -416,6 +424,16 @@ fn work<H: HashKind>(
             return Err(Error::unsupported("chmod on skipped entry"));
         }
         if entry.is_some_and(|e| e.flags.skip_worktree) {
+            if ctx.repo.config.boolean("core.sparsecheckout", false)?
+                && let fori_work::Literal::Tracked { stat: Some(file), .. } =
+                    fori_work::literal(&ctx.repo, &base.index, &path, fori_work::Untracked::No)?
+            {
+                if !matches!(file.mode & 0o170000, 0o100000 | 0o120000) {
+                    return Err(Error::unsupported("update-index materialized directory"));
+                }
+                selected.push(path);
+                continue;
+            }
             if opts.remove && !opts.ignore_skipped {
                 skip_removals.push(path);
             }

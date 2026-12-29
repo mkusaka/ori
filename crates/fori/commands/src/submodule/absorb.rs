@@ -19,7 +19,6 @@ use std::{
 struct Migration {
     source: PathBuf,
     target: PathBuf,
-    gitfile: TempFile,
     config: Vec<u8>,
     replacement: Vec<u8>,
     display: Vec<u8>,
@@ -38,8 +37,9 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         Format::Sha1 => visit::<Sha1>(ctx, paths, ctx.root()?, &mut plan, 0)?,
         Format::Sha256 => visit::<Sha256>(ctx, paths, ctx.root()?, &mut plan, 0)?,
     }
-    for migration in plan {
-        migration.apply()?;
+    let ready = plan.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
+    for (migration, gitfile, guard) in ready {
+        migration.apply(gitfile, guard)?;
     }
     Ok(ExitStatus::Success)
 }
@@ -66,7 +66,7 @@ fn visit<H: HashKind>(
     let mut selection = Selection::new(ctx, paths)?;
     for slot in snapshot.index.slots() {
         let entry = snapshot.index.entry(slot)?;
-        if entry.mode != 0o160000 || !selection.selected(entry.path)? {
+        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
             continue;
         }
         if entry.stage != 0 {
@@ -142,7 +142,6 @@ fn visit<H: HashKind>(
             return Err(Error::unsupported("configured submodule gitdir"));
         }
         let file = source.join("config");
-        let _guard = Lock::take(&file, FileMode::Private)?;
         let (config, _) = sync::read(&file)?;
         let worktree = rev_parse::relative(&target, &dir);
         let request = Request::Pair {
@@ -156,19 +155,29 @@ fn visit<H: HashKind>(
         if config::edit::rewrite(&config, request, &mut replacement)? != Outcome::Changed {
             return Err(Error::invalid("multiple core.worktree values"));
         }
-        let mut gitfile = TempFile::new(&dir, FileMode::Normal)?;
-        gitfile
-            .write_all(b"gitdir: ")
-            .and_then(|()| gitfile.write_all(&rev_parse::relative(&dir, &target)))
-            .and_then(|()| gitfile.write_all(b"\n"))
-            .map_err(|e| Error::io("write", &source, e))?;
-        plan.push(Migration { source, target, gitfile, config, replacement, display: rev_parse::relative(top, &dir) });
+        plan.push(Migration { source, target, config, replacement, display: rev_parse::relative(top, &dir) });
     }
     selection.finish()
 }
 
 impl Migration {
-    fn apply(self) -> Result<()> {
+    fn prepare(self) -> Result<(Self, TempFile, Lock)> {
+        let file = self.source.join("config");
+        let guard = Lock::take(&file, FileMode::Private)?;
+        if sync::read(&file)?.0 != self.config {
+            return Err(Error::invalid("submodule config changed before migration"));
+        }
+        let dir = self.source.parent().ok_or_else(|| Error::invalid("missing submodule parent"))?;
+        let mut gitfile = TempFile::new(dir, FileMode::Normal)?;
+        gitfile
+            .write_all(b"gitdir: ")
+            .and_then(|()| gitfile.write_all(&rev_parse::relative(dir, &self.target)))
+            .and_then(|()| gitfile.write_all(b"\n"))
+            .map_err(|e| Error::io("write", &self.source, e))?;
+        Ok((self, gitfile, guard))
+    }
+
+    fn apply(self, gitfile: TempFile, guard: Lock) -> Result<()> {
         let parent = self.target.parent().ok_or_else(|| Error::invalid("missing modules parent"))?;
         fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
         let mut stderr = io::stderr().lock();
@@ -183,9 +192,11 @@ impl Migration {
         ] {
             stderr.write_all(part).map_err(output_error)?;
         }
+        // The source lock owns a path inside the directory being moved.
+        drop(guard);
         renameat_with(CWD, &self.source, CWD, &self.target, RenameFlags::NOREPLACE)
             .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
-        self.gitfile.persist_new(&self.source)?;
+        gitfile.persist_new(&self.source)?;
         let file = self.target.join("config");
         let mut lock = Lock::take(&file, FileMode::Private)?;
         let (bytes, mode) = sync::read(&file)?;

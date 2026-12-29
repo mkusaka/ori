@@ -7,6 +7,7 @@ use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt};
 
 pub(crate) mod autostash;
 mod fork;
+mod missing;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ff {
@@ -147,7 +148,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn target<H: HashKind>(ctx: &Context<'_>) -> Result<Id<H>> {
+fn target<H: HashKind>(ctx: &Context<'_>, opts: &Options, unborn: bool) -> Result<Option<Id<H>>> {
     let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
     let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
     let mut heads = data.split(|&b| b == b'\n').filter_map(|line| {
@@ -155,33 +156,20 @@ fn target<H: HashKind>(ctx: &Context<'_>) -> Result<Id<H>> {
         let hex = fields.next()?;
         fields.next()?.is_empty().then_some(hex)
     });
-    let id = heads.next().and_then(Id::from_hex).ok_or_else(|| Error::invalid("no merge candidate in FETCH_HEAD"))?;
+    let Some(hex) = heads.next() else { return Ok(None) };
+    let id = Id::from_hex(hex).ok_or_else(|| Error::invalid("invalid merge candidate in FETCH_HEAD"))?;
     if heads.next().is_some() {
-        return Err(Error::invalid("cannot integrate multiple heads"));
+        return Err(Error::invalid(if unborn {
+            "Cannot merge multiple branches into empty head."
+        } else if opts.rebase == Some(true) {
+            "Cannot rebase onto multiple branches."
+        } else if opts.ff == Some(Ff::Only) {
+            "Cannot fast-forward to multiple branches."
+        } else {
+            "cannot integrate multiple heads"
+        }));
     }
-    Ok(id)
-}
-
-// The integration drivers normally inspect the target tree and replay
-// range. Pull cannot wait for those checks: fetch publishes tracking refs.
-fn preflight_local<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
-    let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let mut work = None;
-    for slot in image.index.slots() {
-        let entry = image.index.entry(slot)?;
-        if entry.mode != 0o160000 {
-            continue;
-        }
-        let tree = match &work {
-            Some(tree) => tree,
-            None => work.insert(fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?),
-        };
-        let path = fori_core::RepoPath::new(entry.path)?;
-        if tree.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000) && !tree.vacant_after(path, |_| false)? {
-            return Err(Error::unsupported("pull with populated submodule"));
-        }
-    }
-    Ok(())
+    Ok(Some(id))
 }
 
 fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostash: bool) -> Result<bool> {
@@ -223,7 +211,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     merge::preflight_pull(ctx, &opts.merge)?;
     if !opts.dry {
-        preflight_local::<H>(ctx)?;
+        crate::submodule::children::require_unpopulated::<H>(ctx, "pull with populated submodule")?;
     }
     let mut fork = None;
     if opts.rebase == Some(true) {
@@ -238,7 +226,13 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Ok(ExitStatus::Fatal);
         }
     }
-    if head.id.is_none() {
+    // A single explicit src:current is both a fetch destination and the
+    // merge candidate. Do not relax protection for unrelated worktrees.
+    let mut words = opts.fetch.iter().map(|s| s.as_bytes()).filter(|s| !s.starts_with(b"-"));
+    let update_current = words.nth(1).and_then(|spec| spec.splitn(2, |&b| b == b':').nth(1)).is_some_and(|dst| {
+        head.name.strip_prefix(b"refs/heads/").is_some_and(|short| dst == short || dst == head.name)
+    }) && words.next().is_none();
+    if head.id.is_none() || update_current {
         opts.fetch.insert(0, "--update-head-ok".into());
     }
     // Git builtin/pull.c: run_fetch is a child whose failures collapse
@@ -253,7 +247,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Ok(ExitStatus::Failure);
         }
     }
-    let next = target::<H>(ctx)?;
+    let Some(next) = target::<H>(ctx, &opts, head.id.is_none())? else {
+        missing::explain(ctx, &opts, head.name.strip_prefix(b"refs/heads/"));
+        return Ok(ExitStatus::Failure);
+    };
     let objects = ctx.objects::<H>()?;
     let Some(before) = head.id else {
         // An explicit src:dst may already have created the unborn branch.
@@ -275,6 +272,33 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         };
         refs::publish(ctx, &*refs::store::<H>(ctx)?, &[edit], false)?;
         return Ok(ExitStatus::Success);
+    };
+    let before = if update_current && before != next {
+        let current = refs::store::<H>(ctx)?.resolve(RefName::new(b"HEAD")?)?;
+        if current.name != head.name || current.id != Some(next) {
+            return Err(Error::invalid("HEAD changed during pull"));
+        }
+        eprintln!(
+            "warning: fetch updated the current branch head.\nfast-forwarding your working tree from\ncommit {}.",
+            before.hex().as_str()
+        );
+        let mut scratch = Vec::new();
+        let from = revision::tree(&objects, before, &mut scratch)?;
+        let to = revision::tree(&objects, next, &mut scratch)?;
+        match switch::fast_forward(ctx, &objects, Some(from), to, true) {
+            Ok(true) => next,
+            result => {
+                if let Err(error) = result {
+                    eprintln!("error: {error}");
+                }
+                return Err(Error::invalid(format!(
+                    "Cannot fast-forward your working tree.\nAfter making sure that you saved anything precious from\n$ git diff {}\noutput, run\n$ git reset --hard\nto recover.",
+                    before.hex().as_str()
+                )));
+            }
+        }
+    } else {
+        before
     };
     let mut graph = ranges::history(ctx, &objects)?;
     let forward = graph.is_ancestor(before, next)?;

@@ -282,13 +282,41 @@ def pack_members(result):
     # Different compression and delta choices are legal. Verify each pack and
     # compare the objects in it, not its compressed representation.
     with tempfile.TemporaryDirectory() as tmp:
-        pack = Path(tmp) / "probe.pack"
-        pack.write_bytes(result.stdout)
-        checked = sp.run([A, "index-pack", pack], capture_output=True)
+        # Read back without access to the original bases. This is outside
+        # the timed pairs, including the chain-depth and integrity checks.
+        fmt = git("rev-parse", "--show-object-format").strip().decode()
+        git("init", "-q", "--bare", "--object-format=" + fmt, tmp)
+        command = [A, "-C", tmp]
+        checked = sp.run(
+            [*command, "index-pack", "--strict", "--stdin"],
+            input=result.stdout,
+            capture_output=True,
+        )
         if checked.returncode:
             return checked
-        with pack.with_suffix(".idx").open("rb") as index:
-            rows = sp.check_output([A, "show-index"], stdin=index).splitlines()
+        checksum = checked.stdout.split()[-1].decode()
+        idx = f"objects/pack/pack-{checksum}.idx"
+        verified = sp.run([*command, "verify-pack", "-v", idx], capture_output=True)
+        if verified.returncode:
+            return verified
+        for line in verified.stdout.splitlines():
+            fields = line.split()
+            if (
+                len(fields) == 7
+                and len(fields[0]) == len(checksum)
+                and int(fields[5]) > 50
+            ):
+                return sp.CompletedProcess(
+                    command, 1, b"", b"pack exceeds default depth"
+                )
+        fsck = sp.run(
+            [*command, "fsck", "--strict", "--full", "--no-dangling"],
+            capture_output=True,
+        )
+        if fsck.returncode:
+            return fsck
+        with (Path(tmp) / idx).open("rb") as index:
+            rows = sp.check_output([*command, "show-index"], stdin=index).splitlines()
         result.stdout = b"".join(row.split()[1] + b"\n" for row in rows)
         return result
 
@@ -300,6 +328,7 @@ def run(row, commands, data, restore, args):
         with data.open("rb") as f:
             result = sp.run(cmd, stdin=f, capture_output=True)
             if not result.returncode and "/pack-objects/" in row["name"]:
+                row.setdefault("pack_bytes", []).append(len(result.stdout))
                 result = pack_members(result)
             if not result.returncode and row["name"].startswith("go-200/clone-"):
                 # A quiet clone prints nothing even if it loses history. Verify

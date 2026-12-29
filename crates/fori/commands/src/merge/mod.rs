@@ -262,7 +262,13 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
     index: &'a fori_index::Image<H>,
     disk: Id<H>,
 ) -> Result<impl FnMut([Id<H>; 3], &Options<'_>, &merge::Plan<H>) -> Result<Merged<H>> + 'a> {
-    let mut cleaner = fori_work::Cleaner::with_blobs(repo, index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+    let mut cleaner = repo
+        .layout
+        .worktree
+        .as_ref()
+        .map(|_| fori_work::Cleaner::with_blobs(repo, index, |id, buf| objects.read(id, buf).map(|_| ())))
+        .transpose()?;
+    let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(repo)?) } else { None };
     let mut renames = merge::RenameCache::default();
     Ok(move |trees: [Id<H>; 3], options: &Options<'_>, pending: &merge::Plan<H>| {
         let mut rules = rules::Rules::new(disk, trees[1]);
@@ -270,6 +276,12 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
             objects,
             pending: Some(pending),
             attrs: RefCell::new(|path: &[u8]| {
+                // Bare replay has no worktree cursor or disk tree. Honor
+                // the repository attribute stack just as integrate does.
+                if let Some(attrs) = &mut bare {
+                    return select(&attrs.query(path, false), &repo.config);
+                }
+                let cleaner = cleaner.as_mut().ok_or_else(|| Error::invalid("missing attribute source"))?;
                 if disk == trees[1] {
                     return select(&cleaner.checkout_attributes(path)?, &repo.config);
                 }

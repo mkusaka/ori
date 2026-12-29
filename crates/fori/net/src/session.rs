@@ -11,6 +11,7 @@ use std::io;
 use std::io::{BufReader, Read, Write};
 
 mod fetch;
+mod object_info;
 pub mod push;
 pub use fetch::{Pack, Progress};
 
@@ -18,6 +19,7 @@ pub use fetch::{Pack, Progress};
 struct Capabilities {
     format: Option<Format>,
     list: bool,
+    object_info: bool,
     fetch: bool,
     depth: bool,
     filter: bool,
@@ -27,6 +29,7 @@ struct Capabilities {
     report_v2: bool,
     push_options: bool,
     quiet: bool,
+    unadvertised: bool,
     atomic: bool,
     delete: bool,
     unborn: bool,
@@ -44,6 +47,7 @@ impl Capabilities {
                     return Err(invalid("duplicate object format"));
                 }
             }
+            b"object-info" => self.object_info = true,
             b"fetch" => {
                 self.fetch = true;
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
@@ -53,6 +57,7 @@ impl Capabilities {
             b"report-status-v2" => self.report_v2 = true,
             b"push-options" => self.push_options = true,
             b"quiet" => self.quiet = true,
+            b"allow-tip-sha1-in-want" | b"allow-reachable-sha1-in-want" => self.unadvertised = true,
             b"atomic" => self.atomic = true,
             b"delete-refs" => self.delete = true,
             b"side-band-64k" => self.sideband = true,
@@ -192,6 +197,10 @@ pub struct Session<H: HashKind> {
 }
 
 impl<H: HashKind> Session<H> {
+    pub fn allows_unadvertised(&self) -> bool {
+        !self.legacy || self.caps.unadvertised
+    }
+
     pub fn finish(mut self) -> io::Result<()> {
         if self.legacy {
             self.upload.input.write_all(b"0000")?;

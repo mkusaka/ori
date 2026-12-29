@@ -66,7 +66,17 @@ pub(crate) fn object<H: HashKind>(
     Err(Error::corrupt("tag chain too deep"))
 }
 
-pub(crate) fn note<H: HashKind>(store: &ObjectStore<H>, root: Id<H>, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+pub(crate) fn note<H: HashKind>(
+    store: &ObjectStore<H>,
+    root: Id<H>,
+    id: Id<H>,
+    out: &mut Vec<u8>,
+    combined: &mut Vec<Vec<u8>>,
+) -> Result<bool> {
+    // A single target can be present at several fanout levels. In tree
+    // order the directory precedes the flat name, so visit deepest first.
+    let mut flat = None;
+    let mut parents = Vec::new();
     let mut tree = root;
     let hex = id.hex();
     let mut key = hex.as_bytes();
@@ -78,11 +88,8 @@ pub(crate) fn note<H: HashKind>(store: &ObjectStore<H>, root: Id<H>, id: Id<H>, 
         for row in TreeIter::<H>::new(out) {
             let e = row?;
             if e.name == key {
-                let blob = e.item.id;
-                if store.read(&blob, out)? != ObjectKind::Blob {
-                    return Err(Error::corrupt("note blob"));
-                }
-                return Ok(());
+                flat = Some(e.item.id);
+                break;
             }
             if e.name.len() == 2
                 && e.item.mode == 0o040000
@@ -91,11 +98,43 @@ pub(crate) fn note<H: HashKind>(store: &ObjectStore<H>, root: Id<H>, id: Id<H>, 
                 next = Some((e.item.id, suffix));
             }
         }
-        if let Some(pair) = next {
-            (tree, key) = pair;
-        } else {
-            out.clear();
-            return Ok(());
+        let Some(pair) = next else { break };
+        if let Some(blob) = flat.take() {
+            parents.push(blob);
         }
+        (tree, key) = pair;
     }
+    let Some(blob) = flat.or_else(|| parents.pop()) else {
+        out.clear();
+        return Ok(false);
+    };
+    if store.read(&blob, out)? != ObjectKind::Blob {
+        return Err(Error::corrupt("note blob"));
+    }
+    let mut suffix = Vec::new();
+    let mut current = blob;
+    for blob in parents.into_iter().rev() {
+        if current == blob {
+            continue;
+        }
+        if store.read(&blob, &mut suffix)? != ObjectKind::Blob {
+            return Err(Error::corrupt("note blob"));
+        }
+        if suffix.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            std::mem::swap(out, &mut suffix);
+            current = blob;
+            continue;
+        }
+        if !out.ends_with(b"\n") {
+            out.push(b'\n');
+        }
+        out.push(b'\n');
+        out.extend_from_slice(&suffix);
+        current = fori_core::hash_object(ObjectKind::Blob, out)?;
+        combined.push(out.clone());
+    }
+    Ok(true)
 }

@@ -55,6 +55,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     ] {
         let path = ctx.repo.layout.git_dir.join(state);
         if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            // An interactive edit/break pauses between picks. An ordinary
+            // commit or amend there neither consumes nor advances the todo.
+            if state == "rebase-merge" && path.join("interactive").is_file() {
+                let msg = ctx.repo.layout.git_dir.join("MERGE_MSG");
+                if !msg.try_exists().map_err(|e| Error::io("stat", &msg, e))? {
+                    continue;
+                }
+            }
             return Err(Error::unsupported("in-progress operation"));
         }
     }

@@ -203,8 +203,10 @@ def ref_image(snapshot):
     return dict(refs=refs, records=records)
 
 
-def record_step(history, item, states, repos):
+def record_step(history, item, states, repos, tips):
     row = dict(step=item, oracle=ref_image(states[0]), mixed=ref_image(states[1]))
+    if tips:
+        row['prune_tips'] = tips
     for repo in repos:
         row[repo.base.name]['index_times'] = dict(before=repo.index_before, after=index_times(repo))
     history.append(json.dumps(row, default=os.fsdecode, separators=(',', ':')).encode()+b'\n')
@@ -237,6 +239,20 @@ def compare_bundles(repos, item, results, verified):
             for result in results:
                 mode, _ = result['state'][key]
                 result['state'][key] = mode, 'verified bundle'
+
+
+def conflict_tips(repo):
+    # Prune protects in-progress merges across the shared object store.
+    # Make those roots explicit for both clients, including linked trees.
+    tips = set()
+    for tree in ('repo', 'linked', 'resolve'):
+        args = ['-C', str(repo.base/tree), 'rev-parse', '--verify', '-q', 'AUTO_MERGE']
+        code, out, err = repo.call(repo.git, args)
+        if code == 0:
+            tips.add(out.strip().decode('ascii'))
+        elif code != 1 or out or err:
+            raise Loss(('AUTO_MERGE lookup', tree, code, out, err))
+    return sorted(tips)
 
 
 def popped_commits(before, after):
@@ -272,11 +288,18 @@ def replay(opts, steps, refused, history):
         previous = None
         for item in steps:
             pair_clock(repos, item)
-            left, right = [perform(r, data, item, i and opts.fori, refused)
+            tips = []
+            if item['args'] == ['prune', '-n']:
+                tips = conflict_tips(repos[0])
+                if tips != conflict_tips(repos[1]):
+                    failure = item['n'], 'prune roots', 'different AUTO_MERGE tips'
+                    break
+            command = dict(item, args=item['args']+tips) if tips else item
+            left, right = [perform(r, data, command, i and opts.fori, refused)
                            for i, (r, data) in enumerate(zip(repos, inputs))]
             compare_bundles(repos, item, (left, right), verified)
             record_step(history, item, [result['state'] if 'state' in result else state(repo)
-                                        for repo, result in zip(repos, (left, right))], repos)
+                                        for repo, result in zip(repos, (left, right))], repos, tips)
             for field in ('refusal changed state', 'state', 'status', 'stdout'):
                 delta = difference(left.get(field), right.get(field))
                 if delta:

@@ -28,7 +28,7 @@ mod page;
 pub use page::{Next, Query, RefPage, RefRow};
 mod store;
 pub use files::{Files, parse_loose};
-pub use store::{PreparedUpdate, RefStore, Resolved, Target};
+pub use store::{PreparedUpdate, RefStore, Rejection, Resolved, Target};
 mod name;
 mod pack;
 mod packed;

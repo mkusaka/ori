@@ -125,6 +125,54 @@ def annotate(r):
     yield step('blame', '-ce', 'file')
 
 
+def replay(r):
+    r.setup('commit', '--allow-empty', '-qm', 'root')
+    r.setup('tag', 'base')
+    r.setup('switch', '-qc', 'topic')
+    for path in ['first', 'second']:
+        r.write(path, path.encode())
+        r.setup('add', path)
+        r.setup('commit', '-qm', path)
+    r.setup('branch', 'partial', 'HEAD^')
+    r.setup('switch', '-q', 'main')
+    r.write('other', b'other')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'main')
+    yield step('replay', '--ref-action=print', '--onto=main', '--contained', 'base..topic')
+    yield step('replay', '--ref-action=print', '--advance', 'main', 'topic^!')
+    yield step('replay', '--onto', 'main', '--ref=refs/heads/result', 'base..topic')
+    yield step('replay', '--revert=result', 'result^!')
+
+
+def notes(r):
+    # Cross both sides of Git's 256-note directory fanout transition.
+    data = bytearray(b'blob\nmark :1\ndata 4\nnote\n')
+    for n in range(2, 258):
+        data.extend(f'commit refs/heads/topic\nmark :{n}\n'.encode())
+        data.extend(b'committer Test <test@example.org> 1234567800 +0000\ndata 1\nx\n\n')
+    header = (b'commit refs/notes/commits\ncommitter Test <test@example.org> '
+              b'1234567801 +0000\ndata 5\nnotes\n')
+    data.extend(header)
+    for n in range(2, 258):
+        data.extend(f'N :1 :{n}\n'.encode())
+    data.extend(b'\ncheckpoint\n' + header + b'N ' + b'0' * len(r.setup('hash-object', '--stdin').strip()) + b' :2\n\ndone\n')
+    yield step('fast-import', '--quiet', data=bytes(data))
+
+
+def bisect(r):
+    for n in range(1, 8):
+        r.write('file', f'{n}\n'.encode())
+        r.setup('add', 'file')
+        r.setup('commit', '-qm', f'subject {n}')
+        r.setup('tag', f'c{n}')
+    yield step('bisect', 'start', '--no-checkout', 'c7', 'c1')
+    yield step('bisect', 'terms')
+    yield step('bisect', 'bad')
+    yield step('bisect', 'good')
+    yield step('bisect', 'log')
+    yield step('bisect', 'reset')
+
+
 def branches(r):
     yield step('show-branch', '-r')
     r.setup('commit', '--allow-empty', '-qm', 'initial')
@@ -171,4 +219,5 @@ def pairs(r):
 
 cases = {'streams.modified': modified, 'streams.ingest': ingest,
          'streams.annotate': annotate, 'streams.pairs': pairs,
-         'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches}
+         'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,
+         'streams.replay': replay, 'streams.bisect': bisect, 'streams.notes': notes}

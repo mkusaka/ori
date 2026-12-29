@@ -1,6 +1,8 @@
 //! Standalone strategy: install the ort result, never move HEAD or create
 //! MERGE_HEAD. The historical -ours and -theirs spellings have no implicit
 //! favor; only the explicit strategy options select a side.
+mod automatic;
+pub(crate) mod octopus;
 use crate::{Context, ExitStatus, merge, output_error, ranges, revision, stage};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_diff::text::merge::Favor;
@@ -11,17 +13,53 @@ use std::{
 };
 
 pub(crate) fn recursive(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    run(ctx, args, false)
+    run(ctx, args, Strategy::Recursive)
+}
+pub(crate) fn resolve(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run(ctx, args, Strategy::Resolve)
 }
 pub(crate) fn subtree(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    run(ctx, args, true)
+    run(ctx, args, Strategy::Subtree)
 }
 
-fn run(ctx: &mut Context<'_>, args: &[OsString], subtree: bool) -> Result<ExitStatus> {
+#[derive(PartialEq)]
+enum Strategy {
+    Recursive,
+    Subtree,
+    Resolve,
+}
+
+fn run(ctx: &mut Context<'_>, args: &[OsString], strategy: Strategy) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, subtree),
-        Format::Sha256 => execute::<Sha256>(ctx, args, subtree),
+        Format::Sha1 => execute::<Sha1>(ctx, args, strategy),
+        Format::Sha256 => execute::<Sha256>(ctx, args, strategy),
     }
+}
+
+// The read-tree based strategies never publish ort's AUTO_MERGE ref.
+fn publish_clean<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    ours: fori_core::Id<H>,
+    merged: &fori_diff::merge::Merged<H>,
+) -> Result<bool> {
+    merge::preflight::target(ctx, objects, ours, merged.root, Some(&merged.plan))?;
+    merge::install(objects, &merged.plan)?;
+    crate::switch::fast_forward(ctx, objects, Some(ours), merged.root, false)
+}
+
+fn local_changes(ctx: &mut Context<'_>, staged: Vec<Vec<u8>>) -> Result<ExitStatus> {
+    let mut output = b"Error: Your local changes to the following files would be overwritten by merge\n".to_vec();
+    for path in staged {
+        if !path.iter().all(|b| matches!(b, b' '..=b'~') && !matches!(b, b'"' | b'\\')) {
+            return Err(Error::unsupported("merge strategy quoted path"));
+        }
+        output.extend_from_slice(b"    ");
+        output.extend_from_slice(&path);
+        output.push(b'\n');
+    }
+    ctx.out.write_all(&output).map_err(output_error)?;
+    Ok(ExitStatus::Code(2))
 }
 
 fn label(name: &[u8], width: usize) -> Vec<u8> {
@@ -34,13 +72,26 @@ fn label(name: &[u8], width: usize) -> Vec<u8> {
     name.to_vec()
 }
 
-fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool) -> Result<ExitStatus> {
+fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], strategy: Strategy) -> Result<ExitStatus> {
+    let resolve = strategy == Strategy::Resolve;
+    if resolve {
+        match args {
+            [base, sep, _, _] if sep == "--" && !base.as_bytes().starts_with(b"-") => (),
+            [_, _, _, _, ..] if args.iter().position(|arg| arg == "--").is_some_and(|i| i > 1) => {
+                return Err(Error::unsupported("multi-base merge-resolve"));
+            }
+            _ => return Ok(ExitStatus::Code(2)),
+        }
+    }
     let [before @ .., sep, left, right] = args else { return Ok(ExitStatus::Usage) };
     if sep != "--" || before.iter().any(|v| v == "--") {
         return Err(Error::invalid("not handling anything other than two heads merge."));
     }
     let mut settings = merge::settings(&ctx.repo.config)?;
-    let mut shift = subtree.then_some(b"".as_slice());
+    if resolve {
+        settings.renames = None;
+    }
+    let mut shift = (strategy == Strategy::Subtree).then_some(b"".as_slice());
     let mut bases = Vec::new();
     for arg in before {
         match arg.as_bytes() {
@@ -75,7 +126,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
     let left = label(left.as_bytes(), a.hex().as_str().len());
     let right = label(right.as_bytes(), b.hex().as_str().len());
     let mut output = Vec::new();
-    if verbosity >= 3 {
+    if resolve && revision::head::<H>(&ctx.repo.layout)?.id != Some(a) {
+        return Err(Error::unsupported("merge-resolve with a different first head"));
+    }
+    if !resolve && verbosity >= 3 {
         output.extend_from_slice(b"Merging ");
         output.extend_from_slice(&left);
         output.extend_from_slice(b" with ");
@@ -84,6 +138,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
     }
     let staged = fori_diff::merge::staged_paths(&stage::Store(&objects), ours, &snapshot.index)?;
     if !staged.is_empty() {
+        if resolve {
+            return local_changes(ctx, staged);
+        }
         ctx.out.write_all(&output).map_err(output_error)?;
         eprintln!(
             "error: Your local changes to the following files would be overwritten by merge:\n  {}",
@@ -100,13 +157,36 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], subtree: bool)
     if verbosity == 5 && ids.len() > 1 {
         return Err(Error::unsupported("verbose recursive base messages"));
     }
+    let ancestor = ids.first().copied();
     let (merged, base) = merge::integrate(ctx, &objects, merge::Input::Resolved(heads, ids), &opts)?;
-    if verbosity != 0 {
+    if resolve {
+        // Only the clean subset has the same worktree and stage layout as
+        // read-tree --aggressive followed by merge-index -o.
+        if !merged.plan.clean() || merged.plan.messages.iter().any(|m| m.kind != fori_diff::merge::Kind::AutoMerging) {
+            return Err(Error::unsupported("merge-resolve conflict or special path"));
+        }
+        output.extend_from_slice(b"Trying simple merge.\n");
+        if !merged.plan.messages.is_empty() {
+            output.extend_from_slice(b"Simple merge failed, trying Automatic merge.\n");
+        }
+    }
+    if resolve || verbosity != 0 {
         merge::display(&mut output, &merged.plan, [&left, &right], false)?;
     }
-    if !merge::checkout::publish(ctx, &objects, ours, &merged, [&base, &left, &right])? {
-        return Ok(ExitStatus::Fatal);
+    let clean = merged.plan.clean();
+    let applied = if resolve && !merged.plan.messages.is_empty() {
+        let id = ancestor.ok_or_else(|| Error::invalid("missing merge base"))?;
+        let mut buf = Vec::new();
+        let trees = [revision::tree(&objects, id, &mut buf)?, ours, revision::tree(&objects, b, &mut buf)?];
+        automatic::apply(ctx, &objects, trees, merged)?
+    } else if resolve {
+        publish_clean(ctx, &objects, ours, &merged)?
+    } else {
+        merge::checkout::publish(ctx, &objects, ours, &merged, [&base, &left, &right])?
+    };
+    if !applied {
+        return Ok(if resolve { ExitStatus::Code(2) } else { ExitStatus::Fatal });
     }
     ctx.out.write_all(&output).map_err(output_error)?;
-    Ok(if merged.plan.clean() { ExitStatus::Success } else { ExitStatus::Failure })
+    Ok(if clean { ExitStatus::Success } else { ExitStatus::Failure })
 }

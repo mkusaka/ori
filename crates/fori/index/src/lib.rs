@@ -211,6 +211,20 @@ impl<'a, H: HashKind> Cursor<'a, H> {
         }
         self.raw_advance()
     }
+    /// Advance without decoding the stat fields and object name. The validated
+    /// layout supplies the full pathname even after seeking into a v4 prefix run.
+    pub fn advance_path(&mut self) -> Result<Option<&'a [u8]>> {
+        if self.index.extension(b"link").is_some() {
+            return Err(Error::unsupported("iteration requires shared index"));
+        }
+        if self.position == self.index.len() {
+            return Ok(None);
+        }
+        let span = self.index.layout.rows.get(self.position).ok_or_else(bad)?;
+        let path = span.path(self.index.names())?;
+        self.position += 1;
+        Ok(Some(path))
+    }
     fn raw_advance(&mut self) -> Result<Option<Entry<'a, H>>> {
         if self.position == self.index.len() {
             return Ok(None);

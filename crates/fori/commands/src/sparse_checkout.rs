@@ -1,3 +1,4 @@
+mod clean;
 mod cleanup;
 mod cone;
 mod convert;
@@ -108,6 +109,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         b"list" if args.is_empty() => list(ctx),
         b"reapply" => modify::run(ctx, Operation::Reapply, args),
         b"check-rules" => check(ctx, args),
+        b"clean" => clean::run(ctx, args),
         _ => Err(Error::unsupported("sparse-checkout subcommand or option")),
     }
 }

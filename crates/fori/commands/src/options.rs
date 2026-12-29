@@ -35,6 +35,25 @@ fn config_env(pair: &[u8]) -> Result<OsString> {
     Ok(setting)
 }
 
+// Internal calls share the outer command's trace. Defer every file write
+// until dispatch knows that the command did not refuse the operation.
+pub(super) enum Trace<'a> {
+    Off,
+    Stderr,
+    Deferred(&'a mut Vec<u8>),
+}
+
+impl Trace<'_> {
+    pub(super) fn builtin(&mut self, name: &str, args: &[OsString]) {
+        let words = [OsStr::new("git"), OsStr::new(name)].into_iter().chain(args.iter().map(OsString::as_os_str));
+        match self {
+            Self::Off => (),
+            Self::Stderr => crate::alias::trace("built-in", words),
+            Self::Deferred(buf) => buf.extend_from_slice(&crate::alias::trace_line("built-in", words)),
+        }
+    }
+}
+
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
     // Do not create or append a trace file on a refusal. In particular an
     // in-tree trace must not change the set of paths seen by the fallback.
@@ -91,7 +110,15 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
     let mut expanded;
     let mut seen = Vec::new();
     let mut args = args.iter();
-    let mut cwd = env::current_dir().map_err(|e| Error::io("get working directory", ".", e))?;
+    // A plain version query needs neither discovery nor an absolute cwd.
+    // Keep dispatch (including tracing) intact even if cwd has been unlinked.
+    let mut cwd = match env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(_) if matches!(args.as_slice(), [arg] if matches!(arg.as_bytes(), b"version" | b"-v" | b"--version")) => {
+            ".".into()
+        }
+        Err(e) => return Err(Error::io("get working directory", ".", e)),
+    };
     let mut overrides = Vec::new();
     let mut git_dir = env::var_os("GIT_DIR");
     let mut worktree = None;
@@ -247,6 +274,10 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             crate::alias::trace("built-in", words);
         }
     }
+    // Config discovery also canonicalizes cwd, which cannot work after unlink.
+    if name == b"version" && cwd == Path::new(".") && args.as_slice().is_empty() {
+        return crate::version::print(out);
+    }
     if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
         return Err(Error::unsupported("global attribute source"));
     }
@@ -365,6 +396,16 @@ fn execute(args: &[OsString], out: &mut dyn Write, deferred: &mut Option<(OsStri
             author_env: None,
             paging,
         };
-        driver(&mut ctx, &args)
+        match driver {
+            crate::Driver::Plain(run) => run(&mut ctx, &args),
+            crate::Driver::Traced(run) => {
+                let inner = match deferred {
+                    Some((_, buf)) => Trace::Deferred(buf),
+                    None if trace => Trace::Stderr,
+                    None => Trace::Off,
+                };
+                run(&mut ctx, &args, inner)
+            }
+        }
     })
 }

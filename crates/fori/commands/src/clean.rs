@@ -16,13 +16,36 @@ struct Options {
     ignored: bool,
     force: bool,
     specs: Vec<Vec<u8>>,
+    excludes: Vec<Vec<u8>>,
+    fold: bool,
+    patterns: Option<fori_repo::Pathspec>,
+}
+
+impl Options {
+    fn implicit(&self) -> bool {
+        self.patterns.is_none() && self.specs.is_empty()
+    }
+    fn selected(&self, name: &[u8]) -> Result<bool> {
+        if self.specs.iter().any(|spec| add::matches(spec, name)) {
+            return Ok(true);
+        }
+        self.patterns.as_ref().map_or(Ok(false), |set| set.matches(name, None))
+    }
+    fn excluded(&self, path: &[u8]) -> bool {
+        !self.excludes.is_empty()
+            && path.split(|&b| b == b'/').any(|part| {
+                self.excludes.iter().any(|name| if self.fold { part.eq_ignore_ascii_case(name) } else { part == name })
+            })
+    }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut literal = false;
     let mut protected = false;
-    for arg in args {
+    let mut patterns = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let word = arg.as_bytes();
         if !literal && word.starts_with(b"-") {
             match word {
@@ -30,6 +53,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--force" if !opts.force => opts.force = true,
                 b"--dry-run" => opts.dry = true,
                 b"--quiet" => opts.quiet = true,
+                b"-e" | b"--exclude" => {
+                    let pattern = args.next().ok_or_else(|| Error::invalid("missing clean exclude"))?.as_bytes();
+                    // Only literal basenames. Never silently weaken a wildcard
+                    // or negated exclusion when planning destructive work.
+                    if pattern.is_empty() || !pattern.iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) {
+                        return Err(Error::unsupported("clean exclude pattern"));
+                    }
+                    opts.fold = ctx.repo.config.boolean("core.ignorecase", false)?;
+                    opts.excludes.push(pattern.to_vec());
+                }
                 _ => {
                     for ch in word.strip_prefix(b"-").unwrap_or_default() {
                         match ch {
@@ -51,8 +84,23 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 protected = true;
                 continue;
             }
-            opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+            if word.starts_with(b"/") {
+                let tail = std::path::Path::new(arg)
+                    .strip_prefix(ctx.root()?)
+                    .map_err(|_| Error::invalid("path outside repository"))?;
+                opts.specs.push(add::normalize(
+                    b"",
+                    if tail.as_os_str().is_empty() { b"." } else { tail.as_os_str().as_bytes() },
+                )?);
+            } else if !word.starts_with(b":") && word.contains(&b'*') {
+                patterns.push(arg.clone());
+            } else {
+                opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+            }
         }
+    }
+    if !patterns.is_empty() {
+        opts.patterns = Some(fori_repo::Pathspec::parse(&ctx.repo.layout.prefix, &patterns)?);
     }
     if opts.all && opts.ignored {
         return Err(Error::invalid("-x and -X cannot be used together"));
@@ -60,7 +108,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if !opts.dry && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
         return Err(Error::invalid("clean requires -f, -n or -i"));
     }
-    if protected && opts.specs.is_empty() {
+    if protected && opts.implicit() {
         return Ok(ExitStatus::Success);
     }
     match ctx.repo.layout.format {
@@ -80,6 +128,8 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     // explicit root with ignores disabled, rmdir can still prove emptiness
     // atomically. Never infer that descendants are safe to remove.
     if opts.all
+        && opts.excludes.is_empty()
+        && opts.patterns.is_none()
         && !opts.dry
         && let [name] = opts.specs.as_slice()
         && !name.is_empty()
@@ -134,17 +184,17 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let prefix = ctx.repo.layout.prefix.as_slice();
     let mut plan = Vec::new();
     for name in list.untracked.iter() {
-        if (opts.specs.is_empty() && !name.starts_with(prefix))
+        if (opts.implicit() && !name.starts_with(prefix))
             || name.ends_with(b"/")
-            || visible.binary_search(&name).is_ok()
+            || (if opts.excluded(name) { !opts.ignored } else { visible.binary_search(&name).is_ok() })
         {
             continue;
         }
-        if !opts.specs.is_empty() && !opts.specs.iter().any(|spec| add::matches(spec, name)) {
+        if !opts.implicit() && !opts.selected(name)? {
             continue;
         }
         if !opts.dirs
-            && opts.specs.is_empty()
+            && opts.implicit()
             && let Some(i) = name.iter().rposition(|&b| b == b'/')
             && let Some(dir) = name.get(..=i)
             && dir != prefix

@@ -19,6 +19,7 @@ pub struct Worktree {
     symlinks: bool,
     ignore_case: bool,
     cloning: bool,
+    bulk: bool,
     precompose: fori_repo::Precompose,
     workers: usize,
     threshold: usize,
@@ -77,11 +78,25 @@ pub struct BatchWriter<'a, H: HashKind> {
     files: &'a WriteSet<'a, H>,
     stats: &'a mut [StatData],
     workers: usize,
+    failure: Option<Error>,
 }
 
 pub struct Written(Option<Error>);
 
 impl<H: HashKind> BatchWriter<'_, H> {
+    /// Flush an oversized prefix without retaining all streamed blobs until
+    /// the end of a page. Return the writer for the remaining suffix only.
+    pub fn write_prefix(mut self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Self> {
+        let bad = || Error::invalid("checkout batch length");
+        let (files, rest) = self.files.split_at_checked(bodies.len()).ok_or_else(bad)?;
+        let (stats, remaining) = self.stats.split_at_mut_checked(bodies.len()).ok_or_else(bad)?;
+        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.workers > 1)?;
+        self.failure = self.failure.or(error);
+        self.files = rest;
+        self.stats = remaining;
+        Ok(self)
+    }
+
     /// Keep delayed slots empty until the process reports them available.
     pub fn write_ready(self, bodies: &[impl AsRef<[u8]> + Sync], delayed: &[usize]) -> Result<Written> {
         if delayed.is_empty() {
@@ -91,7 +106,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
             return Err(Error::invalid("checkout batch length"));
         }
         let mut start = 0;
-        let mut failure = None;
+        let mut failure = self.failure;
         for end in delayed.iter().copied().chain(std::iter::once(bodies.len())) {
             let range = start..end;
             let bad = || Error::invalid("delayed checkout slot");
@@ -108,7 +123,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
         if bodies.len() != self.files.len() {
             return Err(Error::invalid("checkout batch length"));
         }
-        self.tree.write_batch(self.files, bodies, self.stats, self.workers, self.workers > 1).map(Written)
+        Ok(Written(self.write_prefix(bodies)?.failure))
     }
 }
 
@@ -117,6 +132,16 @@ impl Worktree {
     /// reports collisions only after checking actual disk identities.
     pub fn for_clone(mut self) -> Self {
         self.cloning = true;
+        self
+    }
+
+    /// Initial population has no removals or already-installed files. Amortize
+    /// worker startup across larger contiguous runs, respecting explicit limits.
+    pub fn initial_population(mut self, config: &Config) -> Self {
+        self.bulk = true;
+        if config.get("checkout.workers").is_none() {
+            self.workers = 4;
+        }
         self
     }
 
@@ -133,6 +158,7 @@ impl Worktree {
             symlinks: config.boolean("core.symlinks", true)?,
             ignore_case: config.boolean("core.ignorecase", false)?,
             cloning: false,
+            bulk: false,
             precompose: fori_repo::Precompose::new(config)?,
             workers,
             threshold,
@@ -316,19 +342,23 @@ impl Worktree {
     }
 
     fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
-        let result = self.at(name, |dir, leaf| match fs::unlinkat(dir, leaf, AtFlags::empty()) {
-            Err(Errno::ISDIR | Errno::PERM) => self.rmdir(dir, leaf),
-            other => other,
-        });
-        match result {
-            Ok(()) => (),
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
-            Err(e) => return Err(Error::io("remove", path(name), e.into())),
-        }
-        if prune {
+        if self.remove_cached(name, &mut None)? && prune {
             self.prune_parents(name);
         }
         Ok(())
+    }
+
+    fn remove_cached<'a>(&self, name: &'a [u8], parent: &mut Option<(&'a [u8], OwnedFd)>) -> Result<bool> {
+        let result =
+            self.sibling(name, parent).and_then(|(dir, leaf)| match fs::unlinkat(dir, leaf, AtFlags::empty()) {
+                Err(Errno::ISDIR | Errno::PERM) => self.rmdir(dir, leaf),
+                other => other,
+            });
+        match result {
+            Ok(()) => Ok(true),
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(false),
+            Err(e) => Err(Error::io("remove", path(name), e.into())),
+        }
     }
 
     fn prune_parents(&self, name: &[u8]) {
@@ -416,8 +446,26 @@ impl Worktree {
         self.regular(name, mode, data, parallel, &mut None)
     }
 
-    // Hold at most one directory per worker, only within the borrowed page.
-    // Never carry a parent across a filter callback or delayed response.
+    // Share one no-follow parent among adjacent siblings. Never carry it
+    // across pruning, a filter callback or a delayed response.
+    fn sibling<'a, 'fd>(
+        &'fd self,
+        name: &'a [u8],
+        parent: &'fd mut Option<(&'a [u8], OwnedFd)>,
+    ) -> rustix::io::Result<(BorrowedFd<'fd>, &'a [u8])> {
+        let Some(split) = name.iter().rposition(|&b| b == b'/') else {
+            return Ok((self.root.as_fd(), name));
+        };
+        let (prefix, tail) = name.split_at(split);
+        let leaf = tail.strip_prefix(b"/").ok_or(Errno::INVAL)?;
+        if parent.as_ref().is_none_or(|(p, _)| *p != prefix) {
+            let fd = self.at(prefix, |dir, part| fs::openat(dir, part, flags() | OFlags::DIRECTORY, Mode::empty()))?;
+            *parent = Some((prefix, fd));
+        }
+        let (_, fd) = parent.as_ref().ok_or(Errno::INVAL)?;
+        Ok((fd.as_fd(), leaf))
+    }
+
     fn regular<'a>(
         &self,
         name: &'a [u8],
@@ -428,20 +476,7 @@ impl Worktree {
     ) -> Result<StatData> {
         let perms = Mode::from_raw_mode(if mode == 0o100755 { 0o777 } else { 0o666 });
         let create = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let (dir, leaf) = if let Some(split) = name.iter().rposition(|&b| b == b'/') {
-            let (prefix, tail) = name.split_at(split);
-            let leaf = tail.strip_prefix(b"/").ok_or_else(|| Error::invalid("checkout file name"))?;
-            if parent.as_ref().is_none_or(|(p, _)| *p != prefix) {
-                let fd = self
-                    .at(prefix, |dir, part| fs::openat(dir, part, flags() | OFlags::DIRECTORY, Mode::empty()))
-                    .map_err(|e| Error::io("create file", path(name), e.into()))?;
-                *parent = Some((prefix, fd));
-            }
-            let (_, fd) = parent.as_ref().ok_or_else(|| Error::invalid("missing checkout parent"))?;
-            (fd.as_fd(), leaf)
-        } else {
-            (self.root.as_fd(), name)
-        };
+        let (dir, leaf) = self.sibling(name, parent).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let fd = fs::openat(dir, leaf, create, perms).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let mut file = File::from(fd);
         if let Err(error) = file.write_all(data) {
@@ -589,9 +624,24 @@ impl Worktree {
         for name in plan.prune_only.iter().rev() {
             self.prune_parents(name.as_bytes());
         }
-        for name in &plan.removals {
-            let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
-            self.remove(name.as_bytes(), deleted)?;
+        // A nonempty parent cannot be pruned until its last child is gone.
+        // Keep depth order, opening and pruning each sibling run just once.
+        fn directory(name: &[u8]) -> &[u8] {
+            name.iter().rposition(|&b| b == b'/').and_then(|i| name.get(..i)).unwrap_or_default()
+        }
+        for siblings in plan.removals.chunk_by(|a, b| directory(a.as_bytes()) == directory(b.as_bytes())) {
+            let mut parent = None;
+            let mut prune = None;
+            for name in siblings {
+                if self.remove_cached(name.as_bytes(), &mut parent)? {
+                    let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
+                    prune = deleted.then_some(name.as_bytes());
+                }
+            }
+            drop(parent);
+            if let Some(name) = prune {
+                self.prune_parents(name);
+            }
         }
         for name in &plan.directories {
             self.mkdir(name.as_bytes())?;
@@ -605,16 +655,17 @@ impl Worktree {
         if self.ignore_case {
             directories.extend(plan.directories.iter().map(|p| self.fold(*p)));
         }
+        let page_size = if self.bulk { 1024 } else { 128 };
         let mut begin = 0;
         for (i, (name, item)) in plan.files.iter().enumerate() {
             let key = self.ignore_case.then(|| self.fold(*name));
             let directory = key.as_ref().is_some_and(|k| directories.contains(k));
             let prior = key.and_then(|k| folded.insert(k, i));
-            if begin < i && (i - begin == 128 || prior.is_some() || directory) {
+            if begin < i && (i - begin == page_size || prior.is_some() || directory) {
                 let files = plan.files.get(begin..i).ok_or_else(|| Error::invalid("checkout batch"))?;
                 let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
-                let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
-                failure = failure.or(error);
+                let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers, failure })?;
+                failure = error;
                 begin = i;
             }
             if directory {
@@ -648,8 +699,8 @@ impl Worktree {
         if begin < plan.files.len() {
             let files = plan.files.get(begin..).ok_or_else(|| Error::invalid("checkout batch"))?;
             let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
-            let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers })?;
-            failure = failure.or(error);
+            let Written(error) = load(files, BatchWriter { tree: self, files, stats: out, workers, failure })?;
+            failure = error;
         }
         if !collisions.is_empty() {
             collisions.sort_by_cached_key(|p| (self.fold(*p), *p));

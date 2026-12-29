@@ -1,4 +1,45 @@
-use fori_core::{Error, Result};
+use fori_core::{Error, HashKind, Id, Result};
+
+/// Verify commands must render the object just authenticated; looking the
+/// name up again would allow a concurrent ref update to change the output.
+pub(crate) struct VerifiedFormat<'a>(Format<'a>);
+
+impl<'a> VerifiedFormat<'a> {
+    pub(crate) fn parse(input: &'a [u8]) -> Result<Self> {
+        let format = Format::parse(input)?;
+        for atom in format.atoms() {
+            if atom.peel
+                || !atom.arg.is_empty()
+                || !matches!(atom.key, b"tag" | b"refname" | b"objectname" | b"object" | b"type" | b"objecttype")
+            {
+                return Err(Error::unsupported("verified tag format atom"));
+            }
+        }
+        Ok(Self(format))
+    }
+
+    pub(crate) fn render<H: HashKind>(
+        &mut self,
+        name: &[u8],
+        id: Id<H>,
+        tag: &fori_history::Tag<'_, H>,
+    ) -> Result<Vec<u8>> {
+        let mut line = Vec::new();
+        self.0.render(&mut line, |atom, out| {
+            match atom.key {
+                b"tag" => out.extend_from_slice(tag.name),
+                b"refname" => out.extend_from_slice(name),
+                b"objectname" => out.extend_from_slice(id.hex().as_bytes()),
+                b"object" => out.extend_from_slice(tag.target.hex().as_bytes()),
+                b"type" => out.extend_from_slice(tag.kind.name().as_bytes()),
+                b"objecttype" => out.extend_from_slice(b"tag"),
+                _ => return Err(Error::invalid("invalid verified tag field")),
+            }
+            Ok(())
+        })?;
+        Ok(line)
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct Atom<'a> {
@@ -55,6 +96,9 @@ impl<'a> Atom<'a> {
             _ => false,
         };
         if !valid {
+            if key == b"rest" {
+                return Err(Error::invalid("this command reject atom %(rest)"));
+            }
             return Err(Error::unsupported("reference format atom"));
         }
         Ok(Self { peel, key, arg })

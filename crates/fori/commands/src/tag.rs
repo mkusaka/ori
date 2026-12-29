@@ -49,6 +49,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-m" | b"--message" => opt.messages.push(required()?),
             b"-F" | b"--file" => opt.file = Some(required()?),
             b"--cleanup" => opt.cleanup = Some(required()?),
+            [b'-', b'u', _, ..] => {
+                opt.signing_key = arg.strip_prefix(b"-u");
+                opt.sign = Some(true);
+            }
             b"-u" | b"--local-user" => {
                 opt.signing_key = Some(required()?);
                 opt.sign = Some(true);
@@ -95,12 +99,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let explicit_annotate = opt.annotate;
     opt.annotate |= opt.edit || opt.file.is_some() || !opt.messages.is_empty() || opt.sign == Some(true);
     if opt.verify {
-        if opt.names.is_empty() || opt.delete || opt.list || opt.annotate || opt.force || !opt.filters.is_empty() {
+        if opt.names.is_empty() || opt.delete || opt.list || opt.annotate || opt.force {
             return Ok(ExitStatus::Usage);
         }
+        let mut spec = None;
+        for pair in opt.filters.chunks(2) {
+            match pair {
+                [key, value] if key == "--format" => spec = Some(value.as_bytes()),
+                _ => return Ok(ExitStatus::Usage),
+            }
+        }
+        let mut format = spec.map(crate::verify_signature::VerifiedFormat::parse).transpose()?;
         return match ctx.repo.layout.format {
-            Format::Sha1 => verify::<Sha1>(ctx, &opt.names),
-            Format::Sha256 => verify::<Sha256>(ctx, &opt.names),
+            Format::Sha1 => verify::<Sha1>(ctx, &opt.names, format.as_mut()),
+            Format::Sha256 => verify::<Sha256>(ctx, &opt.names, format.as_mut()),
         };
     }
     if !matches!(opt.cleanup, None | Some(b"strip" | b"verbatim" | b"whitespace")) {
@@ -134,7 +146,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]]) -> Result<ExitStatus> {
+fn verify<H: HashKind>(
+    ctx: &mut Context<'_>,
+    names: &[&[u8]],
+    mut format: Option<&mut crate::verify_signature::VerifiedFormat<'_>>,
+) -> Result<ExitStatus> {
     crate::signature::check_verification(ctx)?;
     let store = revision::refs::<H>(&ctx.repo.layout)?;
     let objects = ctx.objects::<H>()?;
@@ -157,19 +173,46 @@ fn verify<H: HashKind>(ctx: &mut Context<'_>, names: &[&[u8]]) -> Result<ExitSta
             result = ExitStatus::Failure;
             continue;
         }
-        let tag = fori_history::Tag::<H>::parse(&raw)?;
-        let offset =
-            tag.signatures().find(|(format, _)| *format == H::FORMAT).map_or(raw.len(), |(_, span)| span.start);
-        let (payload, armor) = raw.split_at_checked(offset).ok_or_else(|| Error::corrupt("tag signature range"))?;
-        ctx.out.write_all(payload).map_err(crate::output_error)?;
-        if armor.is_empty() {
-            eprintln!("error: no signature found");
-            result = ExitStatus::Failure;
-        } else if !crate::signature::verify(ctx, payload, armor, tag.time)? {
+        if !crate::verify_signature::verify_tag(ctx, &raw, format.is_none(), false, name, id, format.as_deref_mut())? {
             result = ExitStatus::Failure;
         }
     }
     Ok(result)
+}
+
+/// Replacement objects can turn a DAG into a cycle. A tag containment
+/// walk must distinguish a shared, completed ancestor from a back edge.
+pub(crate) fn contains<H: HashKind>(
+    history: &mut fori_history::History<'_, H>,
+    tip: Id<H>,
+    target: Id<H>,
+) -> Result<bool> {
+    let target = history.position(target)?;
+    let floor = history.get(target)?.generation;
+    let mut stack = vec![(history.position(tip)?, false)];
+    let mut finished = std::collections::HashMap::new();
+    while let Some((pos, leaving)) = stack.pop() {
+        if pos == target {
+            return Ok(true);
+        }
+        if leaving {
+            finished.insert(pos, true);
+            continue;
+        }
+        match finished.get(&pos) {
+            Some(true) => continue,
+            Some(false) => return Err(Error::invalid("commit ancestry contains a cycle")),
+            None => (),
+        }
+        let node = history.get(pos)?;
+        if node.generation < floor {
+            continue;
+        }
+        finished.insert(pos, false);
+        stack.push((pos, true));
+        stack.extend(node.parents.iter().rev().map(|&parent| (parent, false)));
+    }
+    Ok(false)
 }
 
 fn list(ctx: &mut Context<'_>, opt: Options<'_>) -> Result<ExitStatus> {
@@ -274,7 +317,7 @@ fn plain<H: HashKind>(ctx: &mut Context<'_>, opt: &Options<'_>) -> Result<ExitSt
         Ok(())
     })?;
     if let Some(mode) = mode {
-        mode.print(&columns, ctx.out)?;
+        mode.print(&columns, ctx.out, 2)?;
     }
     Ok(ExitStatus::Success)
 }

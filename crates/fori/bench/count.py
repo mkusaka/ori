@@ -14,9 +14,9 @@ def invoke(cmd, data, reset, **env):
         )
 
 
-def darwin(cmd, data, reset, root, *, startup_names=None):
+def darwin(cmd, data, reset, root, *, startup_names=None, calls_only=False):
     samples = []
-    for _ in range(9):
+    for _ in range(0 if calls_only else 9):
         result = invoke(["/usr/bin/time", "-l", *cmd], data, reset)
         if result.returncode:
             return {

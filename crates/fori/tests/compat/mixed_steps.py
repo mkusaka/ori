@@ -172,6 +172,8 @@ request-pull initial ../origin main
 replay --onto initial initial..main
 mergetool --tool=mixed --no-prompt -- a
 history fixup --dry-run HEAD
+merge-resolve initial -- HEAD initial
+merge-octopus initial -- HEAD other
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'

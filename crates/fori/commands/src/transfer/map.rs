@@ -202,19 +202,35 @@ impl<'a, H: HashKind> Plan<'a, H> {
 
     fn dedup(&mut self) -> Result<()> {
         let mut seen = HashMap::new();
-        let mut conflict = false;
+        let mut conflict = None;
         let arena = &self.destinations;
         self.rows.retain(|row| {
             let Some(dst) = row.destination(arena) else { return true };
-            if let Some(source) = seen.insert(dst, row.source) {
-                conflict |= source != row.source;
-                false
-            } else {
-                true
+            let tracking = row.entry == Entry::Tracking;
+            let first = match seen.entry(dst) {
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert((row.source, tracking));
+                    return true;
+                }
+                std::collections::hash_map::Entry::Occupied(slot) => *slot.get(),
+            };
+            if first.0 != row.source && conflict.is_none() {
+                // Explicit destinations precede incidental tracking mappings.
+                let dst = String::from_utf8_lossy(dst);
+                let old = String::from_utf8_lossy(first.0);
+                let new = String::from_utf8_lossy(row.source);
+                if first.1 {
+                    conflict = Some(format!("{dst} tracks both {old} and {new}"));
+                } else if tracking {
+                    eprintln!("warning: {dst} usually tracks {new}, not {old}");
+                } else {
+                    conflict = Some(format!("Cannot fetch both {old} and {new} to {dst}"));
+                }
             }
+            false
         });
-        if conflict {
-            return Err(Error::invalid("multiple sources for the same fetch destination"));
+        if let Some(message) = conflict {
+            return Err(Error::invalid(message));
         }
         Ok(())
     }

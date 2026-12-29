@@ -34,7 +34,16 @@ pub(super) fn describe<H: HashKind>(
         let mut title = if let Some(description) = &opts.fetched {
             [b"Merge ".as_slice(), description].concat()
         } else {
-            [b"Merge ".as_slice(), kind, b" '", opts.name, b"'"].concat()
+            let name = if revision::upstream_selector(opts.name) {
+                source
+                    .name
+                    .as_deref()
+                    .and_then(|s| s.strip_prefix(b"refs/heads/").or_else(|| s.strip_prefix(b"refs/remotes/")))
+                    .unwrap_or(opts.name)
+            } else {
+                opts.name
+            };
+            [b"Merge ".as_slice(), kind, b" '", name, b"'"].concat()
         };
         // A detached HEAD is itself the destination name.
         let dest = opts.into.unwrap_or_else(|| branch.strip_prefix(b"refs/heads/").unwrap_or(branch));

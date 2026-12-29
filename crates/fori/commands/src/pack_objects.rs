@@ -13,6 +13,8 @@ struct Plan {
     stdout: bool,
     revs: bool,
     all: bool,
+    unpacked: bool,
+    incremental: bool,
     include_tag: bool,
     progress: bool,
     prefix: Option<OsString>,
@@ -35,6 +37,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 plan.all = true;
                 plan.revs = true;
             }
+            b"--unpacked" => {
+                plan.unpacked = true;
+                plan.revs = true;
+            }
+            b"--incremental" => plan.incremental = true,
             b"--thin" => opts.thin = true,
             b"--delta-base-offset" => opts.delta_base_offset = true,
             b"--no-delta-base-offset" => opts.delta_base_offset = false,
@@ -140,6 +147,13 @@ fn select<H: HashKind>(
     mut input: impl BufRead,
 ) -> Result<Selection<H>> {
     let mut selection = Selection::default();
+    let packed = (plan.unpacked || plan.incremental).then(|| store.pack_membership()).transpose()?;
+    let include = |id: &Id<H>| -> Result<bool> {
+        match &packed {
+            Some(in_pack) => Ok(!in_pack(id)?),
+            None => Ok(true),
+        }
+    };
     let mut history = if plan.revs { Some(ranges::history(ctx, store)?) } else { None };
     let mut range = ranges::Range::default();
     if plan.all {
@@ -187,14 +201,23 @@ fn select<H: HashKind>(
                 }
             }
         } else {
-            let token = line.split(|b| b.is_ascii_whitespace()).next().unwrap_or_default();
+            // An ID has fixed width. Validate its separator without
+            // scanning the same hexadecimal digits twice.
+            let base = line.strip_prefix(b"-");
             let garbage =
-                |_| Error::invalid(format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(raw)));
-            let id = Id::parse(token.strip_prefix(b"-").unwrap_or(token)).map_err(garbage)?;
-            if let Some(name) = line.get(token.len()..).filter(|path| !path.is_empty()) {
+                || Error::invalid(format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(raw)));
+            let (hex, name) = base.unwrap_or(line).split_at_checked(2 * H::LEN).ok_or_else(garbage)?;
+            let id = Id::from_hex(hex).ok_or_else(garbage)?;
+            if name.first().is_some_and(|b| !b.is_ascii_whitespace()) {
+                return Err(garbage());
+            }
+            if base.is_none() && plan.incremental && !include(&id)? {
+                continue;
+            }
+            if !name.is_empty() {
                 selection.names.entry(id).or_insert_with(|| name_hash(0, name));
             }
-            if token.starts_with(b"-") {
+            if base.is_some() {
                 selection.bases.push(id);
             } else {
                 selection.ids.push(id);
@@ -205,12 +228,20 @@ fn select<H: HashKind>(
         selection.ids.extend(range.tips);
         selection.bases.extend(range.negative);
         let mut seen = HashSet::new();
-        selection.bases =
-            walk(store, &mut history, &selection.bases, &mut seen, plan.opts.thin.then_some(&mut selection.names))?;
-        selection.ids = walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names))?;
+        selection.bases = walk(
+            store,
+            &mut history,
+            &selection.bases,
+            &mut seen,
+            plan.opts.thin.then_some(&mut selection.names),
+            |_| Ok(true),
+            false,
+        )?;
+        selection.ids =
+            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names), include, plan.unpacked)?;
     }
     if plan.include_tag && !selection.ids.is_empty() {
-        include_tags(ctx, store, &mut selection.ids)?;
+        include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;
     }
     Ok(selection)
 }
@@ -233,7 +264,12 @@ fn progress(phase: &str, count: usize) {
 
 // Only the peeled target decides membership. A nested tag can name an
 // intermediate tag that has no ref of its own.
-fn include_tags<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids: &mut Vec<Id<H>>) -> Result<()> {
+fn include_tags<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    ids: &mut Vec<Id<H>>,
+    include: impl Fn(&Id<H>) -> Result<bool>,
+) -> Result<()> {
     let mut selected: HashSet<_> = ids.iter().copied().collect();
     let mut reader = store.reader();
     let mut bytes = Vec::new();
@@ -259,7 +295,11 @@ fn include_tags<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids: &mu
                 }
             }
             if selected.contains(&id) {
-                ids.extend(chain.iter().copied().filter(|id| selected.insert(*id)));
+                for &tag in &chain {
+                    if include(&tag)? && selected.insert(tag) {
+                        ids.push(tag);
+                    }
+                }
             }
         }
         Ok(())
@@ -272,7 +312,7 @@ pub(crate) fn closure<H: HashKind>(
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    walk(store, history, roots, seen, None)
+    walk(store, history, roots, seen, None, |_| Ok(true), false)
 }
 
 fn walk<H: HashKind>(
@@ -281,6 +321,8 @@ fn walk<H: HashKind>(
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
     mut names: Option<&mut HashMap<Id<H>, u32>>,
+    include: impl Fn(&Id<H>) -> Result<bool>,
+    unpacked: bool,
 ) -> Result<Vec<Id<H>>> {
     let mut result = Vec::new();
     let mut trees = Vec::new();
@@ -301,12 +343,16 @@ fn walk<H: HashKind>(
                 }
                 ObjectKind::Blob => {
                     seen.insert(id);
-                    result.push(id);
+                    if include(&id)? {
+                        result.push(id);
+                    }
                     break;
                 }
                 ObjectKind::Tag => {
                     seen.insert(id);
-                    result.push(id);
+                    if include(&id)? {
+                        result.push(id);
+                    }
                     reader.read(&id, &mut bytes)?;
                     id = Tag::<H>::parse(&bytes)?.target;
                 }
@@ -318,9 +364,16 @@ fn walk<H: HashKind>(
         if !seen.insert(id) {
             continue;
         }
-        result.push(id);
         let commit = history.get(pos)?;
-        trees.push((commit.tree, 0));
+        let show = include(&id)?;
+        if show {
+            result.push(id);
+        }
+        // --unpacked skips a packed commit's tree, but not its parents.
+        // --incremental filters the output without pruning the walk.
+        if show || !unpacked {
+            trees.push((commit.tree, 0));
+        }
         commits.extend(commit.parents.iter().copied());
     }
     if names.is_some() {
@@ -330,11 +383,13 @@ fn walk<H: HashKind>(
         if !seen.insert(tree) {
             continue;
         }
-        result.push(tree);
-        if prefix != 0
-            && let Some(hints) = &mut names
-        {
-            hints.insert(tree, prefix);
+        if include(&tree)? {
+            result.push(tree);
+            if prefix != 0
+                && let Some(hints) = &mut names
+            {
+                hints.insert(tree, prefix);
+            }
         }
         if reader.read(&tree, &mut bytes)? != ObjectKind::Tree {
             return Err(Error::corrupt("expected tree"));
@@ -348,7 +403,7 @@ fn walk<H: HashKind>(
                     trees.push((item.id, path));
                 }
                 0o160000 => (),
-                _ if seen.insert(item.id) => {
+                _ if seen.insert(item.id) && include(&item.id)? => {
                     result.push(item.id);
                     if let Some(hints) = &mut names {
                         hints.insert(item.id, name_hash(prefix, entry.name));

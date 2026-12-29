@@ -61,12 +61,39 @@ def tree_control(r, compare):
     print('caught wrong valid TREE ID, missing tree and reverse invalidation')
 
 
+def prune_control(r, fori):
+    # The plain dry run must protect exactly the conflict snapshot, not
+    # every unreachable object left in the repository.
+    seed(r)
+    r.setup('switch', '-qc', 'other')
+    r.write('a', b'theirs\n')
+    r.setup('commit', '-qam', 'theirs')
+    r.setup('switch', '-q', 'main')
+    r.write('a', b'ours\n')
+    r.setup('commit', '-qam', 'ours')
+    assert r.call(r.git, ['merge', '--no-edit', 'other'])[0] == 1
+    tree = r.setup('rev-parse', '--verify', 'AUTO_MERGE^{tree}').strip()
+    blob = r.setup('rev-parse', 'AUTO_MERGE:a').strip()
+    orphan = r.setup('hash-object', '-w', '--stdin', data=b'unrelated\n').strip()
+    before = r.state(raw=True)
+    plain = r.setup('prune', '-n')
+    assert sorted(plain.splitlines()) == sorted([tree+b' tree', blob+b' blob', orphan+b' blob'])
+    expected = r.setup('prune', '-n', tree.decode())
+    assert expected == orphan+b' blob\n'
+    assert r.call(fori, ['prune', '-n']) == (0, expected, b'')
+    assert before == r.state(raw=True)
+    check(r, {}, {}, [tree, blob, orphan])
+    print('plain prune -n protects exactly AUTO_MERGE tree and conflict blob')
+
+
 def controls(opts, verify, compare=None):
     if compare:
         with tempfile.TemporaryDirectory() as tmp:
             r = Repo(Path(tmp).resolve(), opts.upstream, opts.kind)
             seed(r)
             tree_control(r, compare)
+        with tempfile.TemporaryDirectory() as tmp:
+            prune_control(Repo(Path(tmp).resolve(), opts.upstream, opts.kind), opts.fori)
     for fault, expected in [('lost', 'index'), ('rollback', 'reference'), ('stale', 'index'),
                             ('leftover', 'lock'), ('missing', 'object')]:
         with tempfile.TemporaryDirectory() as tmp:

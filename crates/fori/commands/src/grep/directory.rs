@@ -99,8 +99,24 @@ fn read(root: &OwnedFd, path: &[u8], data: &mut Vec<u8>) -> Result<bool> {
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = options::parse(&ctx.config, &ctx.cwd, args)?;
     opts.colours = opts.colour.resolve(crate::colour::Palette::default());
+    if opts.source != Source::Directory && ctx.config.boolean("grep.fallbacktonoindex", false)? {
+        opts.source = match opts.source {
+            Source::Cached => {
+                return Err(Error::invalid("options '--no-index' and '--cached' cannot be used together"));
+            }
+            Source::Untracked => {
+                return Err(Error::invalid("options '--no-index' and '--untracked' cannot be used together"));
+            }
+            _ => Source::Directory,
+        };
+    }
     if opts.source != Source::Directory || !opts.revisions.is_empty() {
         return Err(Error::invalid("not a git repository"));
+    }
+    if let Some(path) = opts.paths.iter().find(|path| {
+        path.as_bytes().split(|&b| b == b'/').find(|part| !part.is_empty() && *part != b".") == Some(b"..")
+    }) {
+        return Err(Error::invalid(format!("'{}' is outside the directory tree", path.to_string_lossy())));
     }
     if opts.max == Some(0) {
         return Ok(ExitStatus::Failure);

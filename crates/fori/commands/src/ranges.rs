@@ -137,7 +137,12 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
         }
         return Err(Error::invalid("no matching commit"));
     }
-    let rev = revision::resolve(ctx, if arg.is_empty() { b"HEAD" } else { arg })?;
+    let rev = revision::resolve_as(
+        ctx,
+        if arg.is_empty() { b"HEAD" } else { arg },
+        revision::ambiguity::Hint::Committish,
+        false,
+    )?;
     peel(store, rev.id, &mut buf)?.ok_or_else(|| Error::invalid("expected commit"))
 }
 

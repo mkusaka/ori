@@ -124,8 +124,18 @@ pub(super) fn compare<H: HashKind>(
                         let parents = [ours, theirs].map(|side| Item { mode: side.mode, id: side.id });
                         bytes.clear();
                         let mode = if let Observation::Present(f) = obs {
-                            cleaner.read(path, &f, &mut bytes)?;
-                            working::mode(&f, Some(e.mode), policy)?
+                            if f.mode & 0o170000 == 0o040000 && parents.iter().any(|p| p.mode == 0o160000) {
+                                // The worktree side of a combined patch has a null
+                                // header ID, even when its payload names a child HEAD.
+                                let id = crate::ls_files::gitlink::<H>(repo, overrides, path)?.unwrap_or_else(Id::null);
+                                bytes.extend_from_slice(b"Subproject commit ");
+                                bytes.extend_from_slice(id.hex().as_bytes());
+                                bytes.push(b'\n');
+                                0o160000
+                            } else {
+                                cleaner.read(path, &f, &mut bytes)?;
+                                working::mode(&f, Some(e.mode), policy)?
+                            }
                         } else {
                             0
                         };
@@ -153,7 +163,12 @@ pub(super) fn compare<H: HashKind>(
                     if first {
                         let after = match obs {
                             Observation::Present(f) => {
-                                Some(Item { mode: working::mode(&f, Some(e.mode), policy)?, id: Id::null() })
+                                let mode = if f.mode & 0o170000 == 0o040000 && e.mode == 0o160000 {
+                                    e.mode
+                                } else {
+                                    working::mode(&f, Some(e.mode), policy)?
+                                };
+                                Some(Item { mode, id: Id::null() })
                             }
                             Observation::Missing => None,
                         };

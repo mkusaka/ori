@@ -106,9 +106,7 @@ impl<H: HashKind> Saved<H> {
             eprintln!("Applied autostash.");
         } else {
             stash::save(ctx, &*refs::store::<H>(ctx)?, self.id, b"autostash")?;
-            eprintln!(
-                "Applying autostash resulted in conflicts.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-            );
+            stash::autostash_conflict();
         }
         Ok(())
     }

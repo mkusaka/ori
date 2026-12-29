@@ -17,6 +17,12 @@ use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 pub(crate) mod apply;
 mod autosave;
 pub(super) use autosave::switch_with_local;
+
+pub(crate) fn autostash_conflict() {
+    eprintln!(
+        "Your local changes are stashed, however applying them\nresulted in conflicts.  You can either resolve the conflicts\nand then discard the stash with \"git stash drop\", or, if you\ndo not want to resolve them now, run \"git reset --hard\" and\napply the local changes later by running \"git stash pop\"."
+    );
+}
 mod staged;
 mod untracked;
 
@@ -47,12 +53,39 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
     }
     match op {
-        b"apply" | b"pop" | b"drop" | b"branch" => return apply::run(ctx, &*store, op, args),
-        b"list" if args.is_empty() => {
+        b"branch" if args.is_empty() => {
+            eprintln!("No branch name specified");
+            return Ok(ExitStatus::Fatal);
+        }
+        b"apply" | b"pop" | b"drop" | b"branch" => {
+            let result = apply::run(ctx, &*store, op, args);
+            if let Err(error) = &result
+                && let fori_core::Reason::Locked(path) = error.reason()
+                && path.as_os_str().as_bytes().strip_suffix(b".lock")
+                    == Some(ctx.repo.layout.index_file.as_os_str().as_bytes())
+            {
+                eprintln!("error: {}\nerror: could not write index", reset::lock_message(path));
+                return Ok(ExitStatus::Fatal);
+            }
+            return result;
+        }
+        b"list" => {
+            let limit = match args {
+                [] => usize::MAX,
+                [arg] => {
+                    let digits = arg
+                        .as_bytes()
+                        .strip_prefix(b"-")
+                        .filter(|n| !n.is_empty() && n.iter().all(u8::is_ascii_digit))
+                        .ok_or_else(|| Error::unsupported("stash list options"))?;
+                    revision::number(digits)?
+                }
+                _ => return Err(Error::unsupported("stash list options")),
+            };
             if store.resolve(name)?.id.is_none() {
                 return Ok(ExitStatus::Success);
             }
-            for (n, entry) in store.reflog(name)?.entries().rev().enumerate() {
+            for (n, entry) in store.reflog(name)?.entries().rev().take(limit).enumerate() {
                 ctx.line(&[format!("stash@{{{n}}}: ").as_bytes(), entry.message].concat())?;
             }
         }
@@ -65,6 +98,11 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             let (id, msg) = match args {
                 [id] => (id, b"Created via \"git stash store\".".as_slice()),
                 [flag, msg, id] if flag == "-m" || flag == "--message" => (id, msg.as_bytes()),
+                [flag, msg, quiet, id] | [quiet, flag, msg, id]
+                    if (flag == "-m" || flag == "--message") && (quiet == "-q" || quiet == "--quiet") =>
+                {
+                    (id, msg.as_bytes())
+                }
                 _ => return Err(Error::unsupported("stash store arguments")),
             };
             let id = revision::resolve::<H>(ctx, id.as_bytes())?.id;
@@ -217,6 +255,9 @@ pub(crate) fn create<H: HashKind>(
                     let Some(msg) = args.next() else { return Ok(ExitStatus::Usage) };
                     message = msg.as_bytes().to_vec();
                 }
+                [b'-', b'm', msg @ ..] | [b'-', b'-', b'm', b'e', b's', b's', b'a', b'g', b'e', b'=', msg @ ..] => {
+                    message = msg.to_vec();
+                }
                 b"-p" | b"--patch" => patch = true,
                 option if settings.option(option, &mut args)? => (),
                 b"-k" | b"--keep-index" => keep = true,
@@ -284,7 +325,12 @@ pub(crate) fn create<H: HashKind>(
         && hooks.find("reference-transaction").is_none()
         && hooks.configured("reference-transaction")?.next().is_none();
     let head = store.resolve(RefName::new(b"HEAD")?)?;
-    let id = head.id.ok_or_else(|| Error::invalid("You do not have the initial commit yet"))?;
+    let Some(id) = head.id else {
+        if quiet {
+            return Ok(ExitStatus::Fatal);
+        }
+        return Err(Error::invalid("You do not have the initial commit yet"));
+    };
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     objects.read(&id, &mut buf)?;

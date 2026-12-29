@@ -87,7 +87,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let onto = Id::<H>::parse(required("onto")?.trim_ascii_end())?;
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
-    if head.name != b"HEAD"
+    // A user can check out a temporary branch while stopped (for
+    // example, during bisect). Abort reattaches the original branch;
+    // it must not move the temporary branch or discard a moved tip.
+    let reattach = command == b"--abort" && target.is_some() && head.name.starts_with(b"refs/heads/");
+    if (head.name != b"HEAD" && !reattach)
         || (if let Some(target) = target { refs.resolve(target)?.id != Some(original) } else { false })
     {
         return Err(Error::invalid("branch changed during rebase"));
@@ -114,7 +118,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let dest = if target.is_some() { branch } else { hex.as_bytes() };
         let log = [b"rebase (abort): returning to ".as_slice(), dest].concat();
         if let Some(target) = target {
-            update(ctx, &*refs, branch, Expected::Any, Change::Set(original), &log)?;
+            update(ctx, &*refs, branch, Expected::Id(original), Change::Set(original), &log)?;
             update(ctx, &*refs, b"HEAD", Expected::Any, Change::Symbolic(target), &log)?;
         } else {
             update(ctx, &*refs, b"HEAD", Expected::Id(tip), Change::Set(original), &log)?;

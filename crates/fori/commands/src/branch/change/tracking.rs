@@ -224,6 +224,9 @@ pub(super) fn update<H: HashKind>(
     if let Some(target) = opts.upstream {
         let advice = ctx.repo.config.boolean("advice.setupstreamfailure", true)?;
         if store.read(RefName::new(&full)?)?.is_none() {
+            if opts.names.is_empty() || super::in_use(ctx, store, &full)?.is_some() {
+                return Err(Error::invalid(format!("no commit on branch '{}' yet", String::from_utf8_lossy(short))));
+            }
             let remote = [b"refs/remotes/".as_slice(), target, b"/", short].concat();
             if let Ok(remote) = RefName::new(&remote)
                 && store.read(remote)?.is_some()

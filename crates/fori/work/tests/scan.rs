@@ -174,6 +174,21 @@ fn porcelain() {
         assert!(porcelain.split(|b| *b == 0).any(|r| r == b"? nested/"));
         eprintln!("{flag}: nested repository matched Git as nested/ without nested/child");
     }
+    // t7300.33: a gitfile we cannot inspect might protect an entire
+    // submodule. Do not hand its individual files to recursive clean.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::create_dir("possible_sub").unwrap();
+        fs::write("possible_sub/.git", b"gitdir: foo\n").unwrap();
+        fs::write("possible_sub/keep", []).unwrap();
+        fs::set_permissions("possible_sub/.git", fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read("possible_sub/.git").is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) {
+            let out = scan(&repo, &index, Untracked::All).unwrap();
+            let paths = out.untracked.iter().filter(|p| p.starts_with(b"possible_sub/")).collect::<Vec<_>>();
+            assert_eq!(paths, [b"possible_sub/".as_slice()]);
+        }
+        fs::remove_dir_all("possible_sub").unwrap();
+    }
     random_ignores(&repo, &index, run, seed);
     // The same repository first appeared as an untracked directory. Once
     // represented by a gitlink its untracked child belongs to the submodule.

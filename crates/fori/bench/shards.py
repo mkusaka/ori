@@ -92,4 +92,11 @@ if __name__ == "__main__":
     selection = bench.HERE / "select.txt"
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
-    print("shards=" + json.dumps(plan(args.mode, selected), separators=(",", ":")))
+    rows = plan(args.mode, selected)
+    if args.mode == "bench" and os.getenv("GITHUB_REF_NAME", "").startswith(
+        "fori-ci/bench-apfs-"
+    ):
+        rows = [row for row in rows if row["size"] == "linux"]
+        if not rows:
+            parser.error("APFS check requires operations with a Linux kernel fixture")
+    print("shards=" + json.dumps(rows, separators=(",", ":")))

@@ -37,8 +37,9 @@ jobs:
       max-parallel: 8
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04-arm, macos-26]
-        job: [1, 2, 3, 4, 5]
+        # Verify the kernel split independently of the full replica queue.
+        os: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/bench-apfs-') && '["macos-26"]' || '["ubuntu-24.04-arm","macos-26"]') }}
+        job: ${{ fromJSON(startsWith(github.ref_name, 'fori-ci/bench-apfs-') && '[1]' || '[1,2,3,4,5]') }}
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     runs-on: ${{ matrix.os }}
     steps:

@@ -106,6 +106,10 @@ impl Options {
                     let value = bytes.strip_prefix(b"--contents=").unwrap_or_default();
                     opts.contents = Some(std::ffi::OsStr::from_bytes(value).to_owned());
                 }
+                b"--since" => {
+                    let value = args.next().ok_or_else(|| Error::invalid("missing since date"))?;
+                    opts.since = Some(since(value.as_bytes())?);
+                }
                 bytes if bytes.starts_with(b"--since=") => {
                     let value = bytes.strip_prefix(b"--since=").unwrap_or_default();
                     opts.since = Some(since(value)?);
@@ -385,7 +389,10 @@ fn worktree<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, path: &[u8])
         }
         Ok(())
     })?;
-    let stat = cleaner.stat(path)?.ok_or_else(|| Error::invalid("missing blame file"))?;
+    // Diagnostic from Git blame.c:fake_working_tree_commit.
+    let stat = cleaner.stat(path)?.ok_or_else(|| {
+        Error::invalid(format!("Cannot lstat '{}': No such file or directory", String::from_utf8_lossy(path)))
+    })?;
     // A clean filter can publish effects even in a read-only command. Do not
     // run one until every later stage can finish without a refusal.
     if matches!(cleaner.attributes(path, false)?.get(b"filter"), fori_repo::Attribute::Value(_)) {

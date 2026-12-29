@@ -1,7 +1,9 @@
 mod connectivity;
 mod objects;
 use crate::{
-    Context, ExitStatus, output_error, ranges,
+    Context, ExitStatus,
+    cat_file::Filter,
+    output_error, ranges,
     revision::{self, number},
 };
 use fori_core::{Error, Format, HashKind, RepoPath, Result, Sha1, Sha256};
@@ -19,6 +21,7 @@ pub(crate) struct Listing<'a> {
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
+    selection: Option<Filter>,
     no_names: bool,
     quiet: bool,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
@@ -157,7 +160,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut quiet = false;
     let mut stdin = false;
     let mut expanded = Vec::new();
-    let special = flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
+    // Without --filter-provided-objects explicit tips must be exempt; do not
+    // change the ordinary walk (or consume stdin) for that case yet.
+    let filtered = flags.clone().any(|a| a == "--filter-provided-objects");
+    let mut selection = None;
+    if filtered && (flags.clone().any(|a| a == "--stdin") || !flags.clone().any(|a| a == "--objects")) {
+        return Err(Error::unsupported("filtered revision input"));
+    }
+    let special = filtered
+        || flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
     let args = if special {
         for arg in flags.clone() {
             match arg.as_bytes() {
@@ -185,6 +196,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         expanded.push("--not".into());
                     }
                 }
+                b"--filter-provided-objects" => (),
+                arg if filtered && arg.starts_with(b"--filter=") => {
+                    let spec = arg.strip_prefix(b"--filter=").unwrap_or_default();
+                    if selection.is_some()
+                        || !(spec == b"blob:none"
+                            || spec.starts_with(b"blob:limit=")
+                            || spec.starts_with(b"object:type="))
+                    {
+                        return Err(Error::unsupported("rev-list object filter"));
+                    }
+                    selection = Filter::parse(spec)?;
+                }
                 b"--quiet" => quiet = true,
                 b"--connectivity-check=full" => (),
                 _ => expanded.push(arg.clone()),
@@ -197,6 +220,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     };
     let mut list = Listing::parse(ctx, args)?;
     list.quiet = quiet;
+    list.selection = selection;
     if list.revs.is_empty() && !stdin {
         return Ok(ExitStatus::Usage);
     }
@@ -236,6 +260,7 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
     let mut bytes = Vec::new();
     let mut limit = if list.count { 256 } else { 1 };
     let need = if list.objects { fori_history::Need::Bodies } else { fori_history::Need::Ids };
+    let omit_commits = list.selection.is_some_and(|f| f.excludes(fori_core::ObjectKind::Commit, 0));
     while walk.read_page(need, limit, &mut page)? {
         if let Some(o) = &mut objects {
             for (_, raw) in page.bodies() {
@@ -243,7 +268,7 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>) -> Result<ExitSta
             }
         }
         limit = 256;
-        if list.quiet {
+        if list.quiet || omit_commits {
             continue;
         }
         if list.count {

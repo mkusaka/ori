@@ -158,8 +158,17 @@ pub(super) fn populate<H: HashKind>(ctx: &mut Context<'_>, base: &[u8], quiet: b
         lock.write_all(&[b"gitdir: ".as_slice(), relative(&dest, &admin).as_os_str().as_bytes(), b"\n"].concat())
             .map_err(|e| Error::io("write", &dot, e))?;
         lock.commit()?;
-        if switch::checkout(&mut child, &["-q".into(), "-f".into(), "--detach".into(), link.id.to_string().into()])?
-            != ExitStatus::Success
+        // This driver populates grandchildren after the child is checked out.
+        if switch::checkout(
+            &mut child,
+            &[
+                "-q".into(),
+                "-f".into(),
+                "--no-recurse-submodules".into(),
+                "--detach".into(),
+                link.id.to_string().into(),
+            ],
+        )? != ExitStatus::Success
         {
             return Err(Error::invalid("submodule checkout failed"));
         }

@@ -19,7 +19,7 @@ fn encode<H: HashKind>(
     let mut window = Window::new(options);
     let mut reader = store.reader();
     for &req in plan {
-        let ready = prepare(&mut reader, req, options)?;
+        let ready = prepare(&mut reader, req, options, std::mem::take(&mut window.spare))?;
         if let Some(family) = families.get(&req.id) {
             let start = out.pos;
             let mut root = options.clone();

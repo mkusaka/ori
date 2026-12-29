@@ -28,6 +28,12 @@ impl Fixture {
         assert_eq!(self.setup(&["show", ":b"])?.stdout, b"one\n");
         assert_eq!(fs::read(self.dir.join("b"))?, b"unstaged\n");
         self.write("loose", b"untracked")?;
+        self.write("remove.tmp", b"untracked")?;
+        self.compare(&["clean", "-n", "*.tmp"])?;
+        self.compare(&["clean", "-nx", "-e", "loose"])?;
+        self.driver(&["clean", "-fx", "-e", "loose"])?;
+        assert!(self.dir.join("loose").is_file());
+        assert!(!self.dir.join("remove.tmp").exists());
         self.compare(&["clean", "-n"])?;
         self.driver(&["clean", "-f"])?;
         assert!(!self.dir.join("loose").exists());

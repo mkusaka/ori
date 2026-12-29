@@ -163,6 +163,20 @@ impl Report {
     }
 }
 
+pub(super) fn request<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: fori_core::Id<H>,
+    tip: fori_core::Id<H>,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let args = [OsString::from(format!("^{base}")), OsString::from(tip.hex().as_str())];
+    let mut report = Report { author: true, ..Default::default() };
+    report.fmt.style = b"format:%s".to_vec();
+    report.fmt.map.load(ctx)?;
+    report.collect::<H>(ctx, Listing::parse(ctx, &args)?)?;
+    report.print(out).map_err(output_error)
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut report = Report::default();
     report.fmt.style = b"format:%s".to_vec();

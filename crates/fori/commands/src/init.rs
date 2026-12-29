@@ -108,14 +108,22 @@ pub(super) fn explicit(
 ) -> Result<ExitStatus> {
     let (cwd, config, out) = (&ctx.cwd, &ctx.config, &mut ctx.out);
     let mut options = Options::default();
-    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
-    while let Some(arg) = args.next_if(|s| s.starts_with(b"-")) {
+    let mut args = args.iter().map(|s| s.as_bytes());
+    let mut destination = None;
+    let mut parse = true;
+    while let Some(arg) = args.next() {
+        if !parse || !arg.starts_with(b"-") || arg == b"-" {
+            if destination.replace(arg).is_some() {
+                return Ok(ExitStatus::Usage);
+            }
+            continue;
+        }
         let mut parts = arg.splitn(2, |b| *b == b'=');
         let key = parts.next().unwrap_or_default();
         let value = parts.next();
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("option needs a value"));
         match key {
-            b"--" if value.is_none() => break,
+            b"--" if value.is_none() => parse = false,
             b"-q" | b"--quiet" if value.is_none() => options.quiet = true,
             b"--bare" if value.is_none() => options.bare = true,
             b"--shared" => options.shared = Some(value.unwrap_or(b"group")),
@@ -128,11 +136,7 @@ pub(super) fn explicit(
             _ => return Err(Error::unsupported("init option")),
         }
     }
-    let destination = args.next();
     let mut root = destination.map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
-    if args.next().is_some() {
-        return Ok(ExitStatus::Usage);
-    }
     if options.bare && tree.is_some() {
         return Err(invalid_worktree());
     }

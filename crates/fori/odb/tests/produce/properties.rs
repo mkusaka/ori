@@ -61,6 +61,32 @@ fn round_trip<H: HashKind>() -> Test {
     Ok(())
 }
 
+fn repetitive_cost<H: HashKind>() -> Test {
+    let source = Repo::new::<H>("repetitive-cost")?;
+    let store = ObjectStore::<H>::open(source.objects(), &Default::default())?;
+    let mut ids = Vec::new();
+    for suffix in *b"abc" {
+        let mut data = b"abc".repeat(512);
+        data.push(suffix);
+        ids.push(store.write(ObjectKind::Blob, &data)?);
+    }
+    let mut whole = Vec::new();
+    let no_search = PackOptions { window: 0, ..Default::default() };
+    let sum = store.write_pack(&ids, &[], &no_search, &mut whole)?;
+    validate(&whole, sum, &ids, 0)?;
+    let mut actual = Vec::new();
+    let sum = store.write_pack(&ids, &[], &PackOptions::default(), &mut actual)?;
+    validate(&actual, sum, &ids, 50)?;
+    assert!(actual.len() <= whole.len(), "a reference can cost more than a whole object");
+    Ok(())
+}
+
+#[test]
+fn compare_whole_cost_on_repetitive_data() -> Test {
+    repetitive_cost::<Sha1>()?;
+    repetitive_cost::<Sha256>()
+}
+
 fn hostile_size<H: HashKind>() -> Test {
     use zlib_rs::{Deflate, DeflateFlush, Status};
     let source = Repo::new::<H>("hostile-size")?;

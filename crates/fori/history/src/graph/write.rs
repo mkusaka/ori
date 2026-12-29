@@ -124,8 +124,13 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let mut buf = Vec::new();
         let mut cursor = 0;
         while let Some(row) = plan.rows.get(cursor) {
-            if reader.read(&row.id, &mut buf)? != ObjectKind::Commit {
-                return Err(invalid());
+            let id = row.id;
+            let parse_error = || Error::invalid(format!("unable to parse commit {id}"));
+            match reader.read(&id, &mut buf) {
+                Ok(ObjectKind::Commit) => (),
+                Ok(_) => return Err(parse_error()),
+                Err(err) if matches!(err.reason(), fori_core::Reason::Missing(_)) => return Err(parse_error()),
+                Err(err) => return Err(err),
             }
             let first = plan.edges.len();
             let commit = Commit::<H>::collect(&buf, |parent| {
@@ -135,7 +140,8 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 let slot = plan.intern(&mut slots, parent)?;
                 plan.edges.push(slot);
                 Ok(())
-            })?;
+            })
+            .map_err(|err| if matches!(err.reason(), fori_core::Reason::Corrupt(_)) { parse_error() } else { err })?;
             if plan.rows.len() >= limit {
                 return Ok(plan);
             }
@@ -636,6 +642,14 @@ fn rejected<H: HashKind>(store: &ObjectStore<H>, data: &[u8]) -> Result<GraphChe
     let ids = data.get(chunks.ids).ok_or_else(invalid)?;
     let records = data.get(chunks.data).ok_or_else(invalid)?;
     let count = ids.len() / H::LEN;
+    let extra = data.get(chunks.extra).ok_or_else(invalid)?;
+    for bytes in extra.as_chunks::<4>().0 {
+        let pos = u32::from_be_bytes(*bytes) & !HIGH;
+        if pos as usize >= count {
+            result.invalid_parent = Some(pos);
+            return Ok(result);
+        }
+    }
     let mut previous = None;
     for (i, (oid, row)) in ids.chunks_exact(H::LEN).zip(records.chunks_exact(H::LEN + 16)).enumerate() {
         let id = Id::<H>::from_bytes(oid).ok_or_else(invalid)?;
@@ -749,6 +763,7 @@ impl<H: HashKind> Graph<H> {
         for layer in self.layers.iter().rev().take(if shallow { 1 } else { self.layers.len() }) {
             let mut zero = None;
             let mut nonzero = None;
+            let mut date_error = None;
             for i in 0..layer.end.checked_sub(layer.start).ok_or_else(invalid)? {
                 let id = layer.id(i).and_then(Id::<H>::from_bytes).ok_or_else(invalid)?;
                 let entry = layer.entry(i, self.corrected).ok_or_else(invalid)?;
@@ -764,8 +779,10 @@ impl<H: HashKind> Graph<H> {
                         entry.tree, commit.tree
                     )));
                 }
-                if entry.time != commit.time {
-                    return Err(Error::invalid(format!(
+                // The timestamp shares a word with the topological level.
+                // Check for mixed zero levels before reporting a bad date.
+                if entry.time != commit.time && date_error.is_none() {
+                    date_error = Some(Error::invalid(format!(
                         "commit date for commit {id} in commit-graph is {} != {}",
                         entry.time, commit.time
                     )));
@@ -785,6 +802,11 @@ impl<H: HashKind> Graph<H> {
                     })?;
                     let actual = base.id(local).and_then(Id::<H>::from_bytes).ok_or_else(invalid)?;
                     if actual != parent {
+                        if !store.contains(&actual)? {
+                            return Err(Error::invalid(format!(
+                                "error: Could not read {actual}\nfailed to parse commit {actual} from object database for commit-graph"
+                            )));
+                        }
                         return Err(Error::invalid(format!("commit-graph parent for {id} is {actual} != {parent}")));
                     }
                     maximum = maximum.max(base.entry(local, self.corrected).ok_or_else(invalid)?.generation);
@@ -805,6 +827,9 @@ impl<H: HashKind> Graph<H> {
                 return Err(Error::invalid(format!(
                     "commit-graph has both zero and non-zero generations (e.g., commits '{a}' and '{b}')"
                 )));
+            }
+            if let Some(err) = date_error {
+                return Err(err);
             }
         }
         Ok(())

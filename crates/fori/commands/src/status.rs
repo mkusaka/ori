@@ -2,6 +2,7 @@
 //! never recomputed: a filter may already have observed the first scan.
 mod columns;
 pub(crate) mod long;
+mod progress;
 mod renames;
 pub(crate) mod submodules;
 use crate::{
@@ -17,6 +18,7 @@ use std::{ffi::OsString, io::Write, ops::Range, os::unix::ffi::OsStrExt};
 use submodules::Ignore;
 
 struct Options {
+    progress: progress::Progress,
     short_submodules: bool,
     v2: bool,
     long: bool,
@@ -100,6 +102,7 @@ fn report(
         paths: None,
         stage_all,
         verbose: 0,
+        progress: Default::default(),
         short_submodules: false,
         v2: false,
         long: false,
@@ -130,6 +133,14 @@ fn report(
     let mut literal = false;
     for arg in args {
         match arg.as_bytes() {
+            word if word.starts_with(b"/") => {
+                let path = std::path::Path::new(arg)
+                    .strip_prefix(ctx.root()?)
+                    .map_err(|_| Error::invalid("path outside repository"))?;
+                let mut spec = OsString::from(":(top)");
+                spec.push(path);
+                paths.push(spec);
+            }
             word if literal || !word.starts_with(b"-") || word == b"-" => paths.push(arg.clone()),
             b"--" => literal = true,
             b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => {
@@ -211,12 +222,7 @@ fn report(
     opts.short_submodules = short && !porcelain && !opts.nul;
     if opts.long {
         opts.hints = hints && ctx.repo.config.boolean("advice.statushints", true)?;
-        for state in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"] {
-            let path = ctx.repo.layout.git_dir.join(state);
-            if path.try_exists().map_err(|e| Error::io("inspect status state", &path, e))? {
-                return Err(Error::unsupported("long status during operation"));
-            }
-        }
+        opts.progress = progress::Progress::detect(&ctx.repo.layout.git_dir)?;
     }
     if draft.is_none() && !porcelain && !opts.nul {
         opts.colours = ctx.colour("status")?;
@@ -515,7 +521,7 @@ fn collect<H: HashKind>(
     }
     let mut header = Vec::new();
     if opts.long {
-        long::heading(ctx, &store, opts, &head, &mut header)?;
+        progress::heading(ctx, &store, opts, &head, &records, &mut header)?;
         if !base.index.is_empty() && ctx.repo.config.boolean("core.sparsecheckout", false)? {
             if base.index.extension(b"sdir").is_some() {
                 header.extend_from_slice(b"You are in a sparse checkout.\n\n");
@@ -524,7 +530,9 @@ fn collect<H: HashKind>(
                 let mut skipped = 0u64;
                 let mut cursor = base.index.cursor();
                 while let Some(entry) = cursor.advance()? {
-                    skipped += u64::from(entry.flags.skip_worktree);
+                    let present =
+                        observed.tracked.get(cursor.position().saturating_sub(1)).is_some_and(Option::is_some);
+                    skipped += u64::from(entry.flags.skip_worktree && !present);
                 }
                 let percent = 100 - skipped.saturating_mul(100) / (base.index.len() as u64);
                 writeln!(header, "You are in a sparse checkout with {percent}% of tracked files present.\n")
@@ -638,6 +646,8 @@ pub(super) fn refresh_after<H: HashKind, T>(
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
+    let sparse =
+        matches!(refresh, Some(Refresh::Status(..))) && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     for (slot, actual) in base.index.slots().zip(&scan.tracked) {
@@ -652,19 +662,28 @@ pub(super) fn refresh_after<H: HashKind, T>(
             changed(slot, b'U', disk, *b"N...");
             continue;
         }
-        if entry.flags.skip_worktree || (entry.flags.assume_valid && !matches!(refresh, Some(Refresh::Really))) {
+        if entry.flags.skip_worktree && (!sparse || actual.is_none() || entry.mode == fori_diff::DIRECTORY)
+            || (entry.flags.assume_valid && !matches!(refresh, Some(Refresh::Really)))
+        {
             continue;
         }
         if entry.mode == 0o160000
             && let Some(file) = actual
             && file.mode & 0o170000 == 0o040000
         {
+            materialize(&mut updates, &entry, entry.stat);
             let Some(Refresh::Status(untracked, explicit)) = refresh else { continue };
             let ignore = submodules::policy(ctx, &base.index, entry.path, explicit)?;
             if ignore == Ignore::All {
                 continue;
             }
-            let listing = if ignore == Ignore::Untracked { Untracked::No } else { untracked };
+            // -uno suppresses untracked files in the parent, but an explicit
+            // --ignore-submodules=none still requests the child's dirtiness.
+            let listing = match (explicit, ignore) {
+                (_, Ignore::Untracked) => Untracked::No,
+                (Some(Ignore::None), _) => Untracked::Normal,
+                _ => untracked,
+            };
             let sub = submodule(ctx, entry.path, entry.id, listing, ignore == Ignore::Dirty)?;
             if sub != *b"S..." {
                 changed(slot, b'M', entry.mode, sub);
@@ -677,6 +696,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
                 let cmp = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false);
                 let racy = entry.stat.is_racy(entry.mode, timestamp, policy.nanoseconds);
                 if cmp == Comparison::Clean && !racy && !entry.flags.intent_to_add {
+                    materialize(&mut updates, &entry, entry.stat);
                     continue;
                 }
                 disk = working::mode(file, Some(entry.mode), policy)?;
@@ -696,6 +716,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
                             && entry.stat.size != file.stat.size
                             && !cleaner.would_convert(entry.path)?
                         {
+                            materialize(&mut updates, &entry, entry.stat);
                             changed(slot, b'M', disk, *b"N...");
                             continue;
                         }
@@ -709,6 +730,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
             }
             _ => b'D',
         };
+        materialize(&mut updates, &entry, entry.stat);
         changed(slot, y, disk, *b"N...");
     }
     let held = reserve()?;
@@ -725,17 +747,30 @@ pub(super) fn refresh_after<H: HashKind, T>(
             updates.compared(slot);
         }
         if hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
-            if cmp != Comparison::Clean {
+            if entry.flags.skip_worktree {
+                materialize(&mut updates, &entry, read.stat.stat);
+            } else if cmp != Comparison::Clean {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));
             }
             continue;
         }
+        materialize(&mut updates, &entry, entry.stat);
         if racy && cmp == Comparison::Clean {
             updates.push(entry.path, Action::Racy);
         }
         changed(slot, b'M', disk, *b"N...");
     }
     Ok((held, updates))
+}
+
+// Git clears skip-worktree on materialized files in sparse checkouts.
+// A dirty file retains its indexed blob and original stat data.
+fn materialize<H: HashKind>(updates: &mut Updates<H>, entry: &fori_index::Entry<'_, H>, stat: fori_index::StatData) {
+    if entry.flags.skip_worktree {
+        let flags = fori_index::Flags { skip_worktree: false, ..entry.flags };
+        updates.push(entry.path, Action::Stage(0, entry.id, entry.mode, stat, flags));
+        updates.updated_skipworktree = true;
+    }
 }
 
 fn submodule<H: HashKind>(

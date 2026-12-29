@@ -30,7 +30,13 @@ impl Context<'_> {
         };
         let mut slots = Vec::new();
         for (_, name, value) in config.entries() {
-            let Some(slot) = name.strip_prefix(key.as_bytes()).and_then(|v| v.strip_prefix(b".")) else { continue };
+            let Some(slot) = name
+                .strip_prefix(key.as_bytes())
+                .and_then(|v| v.strip_prefix(b"."))
+                .or_else(|| if group == "diff" { name.strip_prefix(b"diff.color.") } else { None })
+            else {
+                continue;
+            };
             let value = value
                 .ok_or_else(|| Error::invalid(format!("missing value for '{}'", String::from_utf8_lossy(name))))?;
             slots.push((slot.to_vec(), parse(value)?));

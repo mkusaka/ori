@@ -106,7 +106,17 @@ pub(crate) fn nested_repo(fd: &OwnedFd) -> Result<bool> {
         let Some(git) = child(fd, b".git")? else { return Ok(false) };
         git
     } else if kind == FileType::RegularFile {
-        let Some(data) = marker(fd, ".git", (1 << 20) + 1)? else { return Ok(false) };
+        // An unreadable gitfile may point to a live submodule. Do not
+        // expose its contents as untracked paths to a recursive clean.
+        let data = match marker(fd, ".git", (1 << 20) + 1) {
+            Ok(Some(data)) => data,
+            Ok(None) => return Ok(false),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Io { source, .. } if source.kind()==std::io::ErrorKind::PermissionDenied) =>
+            {
+                return Ok(true);
+            }
+            Err(e) => return Err(e),
+        };
         let Some(target) = data.strip_prefix(b"gitdir: ").filter(|_| data.len() <= 1 << 20) else { return Ok(false) };
         let Some(git) = child(fd, target)? else { return Ok(false) };
         git

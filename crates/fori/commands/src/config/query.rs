@@ -39,6 +39,27 @@ pub(super) fn run(
         }
         return Ok(ExitStatus::Success);
     }
+    // The parser already indexed the last value for every normalized key.
+    // Keep the full scan for typed values (earlier matches can fail), filters,
+    // source metadata, and multi-value or non-UTF-8 queries.
+    if let Some(name) = key.and_then(|k| std::str::from_utf8(k).ok())
+        && !args.regexp
+        && !args.all
+        && !args.names
+        && !args.only_names
+        && !args.scope
+        && !args.origin
+        && args.kind.is_none()
+        && !args.color
+        && matches!(matcher, Matcher::Any)
+        && let Some(value) = config.raw(name)
+    {
+        if let Some(value) = value {
+            ctx.out.write_all(value).map_err(output_error)?;
+        }
+        ctx.out.write_all(if args.null { b"\0" } else { b"\n" }).map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     let pattern = if args.regexp {
         let mut expression = key.unwrap_or_default().to_vec();
         for b in expression.iter_mut().take_while(|c| **c != b'.') {

@@ -497,12 +497,12 @@ impl<H: HashKind> Files<H> {
             let mut children = std::collections::BTreeMap::new();
             self.overlay(&prefix, false, &mut children, &mut BTreeSet::new())?;
             if let Some(child) = children.keys().find(|name| name.as_slice() != source.name.as_bytes()) {
-                return Err(conflict(dest.name.as_bytes(), child, false));
+                return Err(conflict(dest.name.as_bytes(), child, None));
             }
             if let Some(child) =
                 PackedRefs::<H>::parse(&self.packed()?)?.scan(&prefix).find(|entry| entry.name != source.name)
             {
-                return Err(conflict(dest.name.as_bytes(), child.name.as_bytes(), false));
+                return Err(conflict(dest.name.as_bytes(), child.name.as_bytes(), None));
             }
             if self.read(dest.name)?.is_some() {
                 return Err(Error::invalid("reference has unexpected old value"));
@@ -576,7 +576,7 @@ impl<H: HashKind> Files<H> {
         &self,
         mut tx: Transaction<'a, H>,
         hook_count: usize,
-        mut rejected: Option<&mut Vec<PathBuf>>,
+        mut rejected: Option<&mut Vec<crate::Rejection>>,
         recreate: Option<Id<H>>,
     ) -> Result<Prepared<'a>> {
         tx.validate()?;
@@ -617,11 +617,12 @@ impl<H: HashKind> Files<H> {
                 } else {
                     RefName::new(&current)?
                 };
-                if !(name.is_root() || current.starts_with(b"refs/")) {
+                if !crate::transaction::writable(name) {
                     return Err(Error::invalid("invalid symbolic reference destination"));
                 }
-                check_path(&self.path(name, false)?, name, false).map_err(|e| self.ancestor_error(name, e))?;
-                check_path(&self.path(name, true)?, name, true).map_err(|e| self.ancestor_error(name, e))?;
+                let ancestor_error = |e| self.ancestor_error(edit.name, name, e);
+                check_path(&self.path(name, false)?, name, false).map_err(ancestor_error)?;
+                check_path(&self.path(name, true)?, name, true).map_err(ancestor_error)?;
                 if !names.insert(current.clone()) {
                     if !chain.is_empty() {
                         return Err(crate::transaction::duplicate_via(&current, edit.name.as_bytes()));
@@ -629,7 +630,8 @@ impl<H: HashKind> Files<H> {
                     return Err(Error::invalid("duplicate reference target"));
                 }
                 let path = self.path(name, false)?;
-                parents(&path).map_err(|e| self.ancestor_error(name, e))?;
+                prepared.created.remember(&path, name).map_err(ancestor_error)?;
+                parents(&path).map_err(ancestor_error)?;
                 let lock = match self.loose_timeout.take(&path) {
                     Ok(lock) => lock,
                     Err(error) => {
@@ -640,7 +642,7 @@ impl<H: HashKind> Files<H> {
                             && matches!(edit.change, Change::Set(_))
                             && let fori_core::Reason::Locked(path) = error.reason()
                         {
-                            locked.push(path.clone());
+                            locked.push(crate::Rejection::Locked(path.clone()));
                             hook_line(&mut prepared.lines, edit, &current);
                             continue 'edits;
                         }
@@ -669,6 +671,11 @@ impl<H: HashKind> Files<H> {
             let old = match &raw {
                 Some(Target::Direct(id, _)) => Some(*id),
                 Some(Target::Symbolic(_)) if edit.change == Change::Delete && edit.expected == Expected::Any => None,
+                Some(Target::Symbolic(_))
+                    if matches!(edit.change, Change::Symbolic(_)) && edit.expected == Expected::Any =>
+                {
+                    self.symbolic_log_id(name)?
+                }
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,
                 None => None,
             };
@@ -679,10 +686,16 @@ impl<H: HashKind> Files<H> {
                 Expected::Symbolic(dest) => matches!(&raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
             };
             if !valid {
+                if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
+                    let requested = String::from_utf8_lossy(edit.name.as_bytes());
+                    return Err(Error::invalid(format!(
+                        "cannot lock ref '{requested}': dangling symref already exists"
+                    )));
+                }
                 if raw.is_none() && matches!(edit.expected, Expected::Id(_)) && self.path(name, false)?.is_dir() {
                     return Err(unresolved(edit.name, name, ""));
                 }
-                return Err(crate::transaction::mismatch(&current, edit.expected, old));
+                return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
             }
             let path = self.path(name, false)?;
             let mut write_id = recreate;
@@ -690,7 +703,7 @@ impl<H: HashKind> Files<H> {
                 // Split log-only updates carry the null new OID even on verification.
                 Change::Verify => (Action::Hold, Some(Id::null())),
                 Change::Delete => {
-                    if !name.is_root() {
+                    if current.starts_with(b"refs/") {
                         deletes.push(current.clone());
                     }
                     (Action::Delete(prune_depth(name)), Some(Id::null()))
@@ -707,7 +720,7 @@ impl<H: HashKind> Files<H> {
                         .and_then(|()| lock.write_all(target.as_bytes()))
                         .and_then(|()| lock.write_all(b"\n"))
                         .map_err(|e| Error::io("write symbolic reference", &path, e))?;
-                    (Action::Publish, self.resolve(target)?.id)
+                    (Action::Publish, self.symbolic_log_id(target)?)
                 }
             };
             if let Some(id) = write_id {
@@ -718,7 +731,7 @@ impl<H: HashKind> Files<H> {
             }
             if matches!(action, Action::Publish) || recreate.is_some() {
                 adjust(lock.file(), &path, self.shared)?;
-                self.check_conflicts(name, &names).map_err(|error| {
+                let conflict = self.check_conflicts(edit.name, name, &names).map_err(|error| {
                     if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg == "reference has descendants") {
                         let requested = String::from_utf8_lossy(edit.name.as_bytes());
                         let target = String::from_utf8_lossy(&current);
@@ -727,6 +740,18 @@ impl<H: HashKind> Files<H> {
                     }
                     error
                 })?;
+                if let Some(error) = conflict {
+                    if let Some(rows) = rejected.as_deref_mut()
+                        && edit.follow == Follow::NoDeref
+                        && matches!(edit.change, Change::Set(_))
+                    {
+                        hook_line(&mut prepared.lines, edit, &current);
+                        names.remove(&current);
+                        rows.push(crate::Rejection::NameConflict(current));
+                        continue 'edits;
+                    }
+                    return Err(error);
+                }
             }
             let record = |n: &[u8]| {
                 new.map(|id| {
@@ -756,6 +781,12 @@ impl<H: HashKind> Files<H> {
                 action,
             });
             if !via_head && matches!(&head_target, Some(Target::Symbolic(s)) if s == &current) {
+                if tx.edits.iter().any(|other| other.name == head) {
+                    return Err(Error::invalid(format!(
+                        "multiple updates for 'HEAD' (including one via its referent '{}') are not allowed",
+                        String::from_utf8_lossy(&current)
+                    )));
+                }
                 let path = self.path(head, false)?;
                 check_path(&self.path(head, true)?, head, true)?;
                 let held = self.loose_timeout.take(&path)?.close()?;
@@ -780,7 +811,22 @@ impl<H: HashKind> Files<H> {
         Ok(prepared)
     }
 
-    fn ancestor_error(&self, name: RefName<'_>, error: Error) -> Error {
+    // A symbolic write does not require its referent to resolve. Broken or
+    // cyclic targets supply no log ID, but I/O and storage errors still fail.
+    fn symbolic_log_id(&self, name: RefName<'_>) -> Result<Option<Id<H>>> {
+        match self.resolve(name) {
+            Ok(resolved) => Ok(resolved.id),
+            Err(e)
+                if matches!(e.reason(), fori_core::Reason::Corrupt(msg)
+                if matches!(msg.as_ref(), "broken loose reference" | "too many symbolic reference levels")) =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn ancestor_error(&self, requested: RefName<'_>, name: RefName<'_>, error: Error) -> Error {
         if matches!(error.reason(), fori_core::Reason::Io {source, ..} if matches!(source.kind(), io::ErrorKind::AlreadyExists | io::ErrorKind::NotADirectory))
         {
             let bytes = name.as_bytes();
@@ -789,41 +835,56 @@ impl<H: HashKind> Files<H> {
                     && matches!(self.read(parent), Ok(Some(_)))
                 {
                     let loose = self.path(parent, false).is_ok_and(|p| p.is_file());
-                    return conflict(bytes, parent.as_bytes(), loose);
+                    return conflict(bytes, parent.as_bytes(), loose.then_some(requested));
                 }
             }
         }
         error
     }
 
-    fn check_conflicts(&self, name: RefName<'_>, names: &BTreeSet<Vec<u8>>) -> Result<()> {
+    // Only a proven reference collision is a row-level rejection. Other
+    // failures (including an obstructing non-ref file) abort the transaction.
+    fn check_conflicts(
+        &self,
+        requested: RefName<'_>,
+        name: RefName<'_>,
+        names: &BTreeSet<Vec<u8>>,
+    ) -> Result<Option<Error>> {
         let bytes = name.as_bytes();
         let mut prefix = bytes.to_vec();
         prefix.push(b'/');
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
         if let Some(child) = packed.scan(&prefix).next() {
-            return Err(conflict(bytes, child.name.as_bytes(), false));
+            return Ok(Some(conflict(bytes, child.name.as_bytes(), None)));
         }
         if let Some(child) = names.iter().find(|n| n.starts_with(&prefix)) {
-            return Err(conflict(bytes, child, false));
+            return Ok(Some(if self.read(RefName::for_deletion(child)?)?.is_some() {
+                conflict(bytes, child, None)
+            } else {
+                pending_conflict(bytes, child)
+            }));
         }
         for i in memchr::memchr_iter(b'/', bytes) {
-            if let Some(parent) = bytes.get(..i)
-                && (names.contains(parent) || packed.get(RefName::new(parent)?).is_some())
-            {
-                return Err(conflict(bytes, parent, false));
+            if let Some(parent) = bytes.get(..i) {
+                if packed.get(RefName::new(parent)?).is_some() {
+                    return Ok(Some(conflict(bytes, parent, None)));
+                }
+                if names.contains(parent) {
+                    return Ok(Some(pending_conflict(parent, bytes)));
+                }
             }
         }
-        remove_empty_tree(&self.path(name, false)?).map_err(|e| {
+        if let Err(e) = remove_empty_tree(&self.path(name, false)?) {
             let mut refs = std::collections::BTreeMap::new();
             if self.overlay(&prefix, false, &mut refs, &mut BTreeSet::new()).is_ok()
                 && let Some((child, _)) = refs.first_key_value()
             {
-                return conflict(bytes, child, true);
+                return Ok(Some(conflict(bytes, child, Some(requested))));
             }
-            e
-        })
+            return Err(e);
+        }
+        Ok(None)
     }
 }
 
@@ -833,11 +894,23 @@ fn unresolved(requested: RefName<'_>, target: RefName<'_>, suffix: &str) -> Erro
     Error::invalid(format!("cannot lock ref '{requested}': unable to resolve reference '{target}'{suffix}"))
 }
 
-fn conflict(name: &[u8], existing: &[u8], loose: bool) -> Error {
+fn pending_conflict(parent: &[u8], child: &[u8]) -> Error {
+    Error::invalid(format!(
+        "cannot process '{}' and '{}' at the same time",
+        String::from_utf8_lossy(parent),
+        String::from_utf8_lossy(child)
+    ))
+}
+
+fn conflict(name: &[u8], existing: &[u8], requested: Option<RefName<'_>>) -> Error {
     let name = String::from_utf8_lossy(name);
     let existing = String::from_utf8_lossy(existing);
     let reason = format!("'{existing}' exists; cannot create '{name}'");
-    if loose { Error::invalid(format!("cannot lock ref '{name}': {reason}")) } else { Error::invalid(reason) }
+    if let Some(requested) = requested {
+        Error::invalid(format!("cannot lock ref '{}': {reason}", String::from_utf8_lossy(requested.as_bytes())))
+    } else {
+        Error::invalid(reason)
+    }
 }
 
 fn remove_empty_tree(path: &Path) -> Result<()> {

@@ -1,6 +1,30 @@
 from . import seed, step
 
 
+def history_fixup(r):
+    seed(r)
+    yield step('history', 'fixup')
+    yield step('history', 'fixup', 'HEAD')
+    r.write('a', b'rewritten base\n')
+    r.setup('add', 'a')
+    yield step('history', 'fixup', '--dry-run', 'HEAD')
+    yield step('history', 'fixup', 'HEAD')
+    assert r.setup('show', 'HEAD:a') == b'rewritten base\n'
+    r.setup('branch', 'other')
+    r.write('b', b'next\n')
+    r.setup('add', 'b')
+    r.setup('-c', 'maintenance.auto=false', 'commit', '-qm', 'next')
+    r.write('a', b'changed again\n')
+    r.setup('add', 'a')
+    yield step('history', 'fixup', '--update-refs=head', '-n', 'HEAD~1')
+    yield step('history', 'fixup', 'HEAD~1')
+    assert r.setup('show', 'HEAD~1:a') == b'changed again\n'
+    assert r.setup('rev-parse', 'other') == r.setup('rev-parse', 'HEAD~1')
+    r.setup('rm', 'b')
+    yield step('history', 'fixup', '--empty=abort', 'HEAD')
+    yield step('history', 'fixup', '--empty=drop', 'HEAD')
+
+
 def aliases(r):
     seed(r)
     yield step('version')
@@ -74,6 +98,29 @@ def sparse_rules(r):
     r.setup('sparse-checkout', 'set', '--no-cone', '/deep/', '!/deep/one/')
     yield step('sparse-checkout', 'list')
     yield step('sparse-checkout', 'check-rules', data=paths)
+
+
+def sparse_clean(r):
+    for path in ('keep/file', 'other/a', 'sibling/deeper/b', 'sibling/inside/c'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    yield step('sparse-checkout', 'clean', '-n')
+    for mode in ('--no-sparse-index', '--sparse-index'):
+        r.setup('sparse-checkout', 'set', '--cone', mode, 'keep', 'sibling/inside')
+        r.write('other/extra/sub/file', b'remove\n')
+        r.write('sibling/deeper/new', b'remove\n')
+        yield step('sparse-checkout', 'clean')
+        yield step('sparse-checkout', 'clean', '--dry-run')
+        yield step('sparse-checkout', 'clean', '-nv')
+        r.write('other/a', b'local\n')
+        yield step('sparse-checkout', 'clean', '--force')
+        assert (r.root / 'other/a').read_bytes() == b'local\n'
+        assert (r.root / 'other/extra/sub/file').exists()
+        assert not (r.root / 'sibling/deeper').exists()
+        (r.root / 'other/a').unlink()
+        yield step('-c', 'clean.requireForce=false', 'sparse-checkout', 'clean', '-v')
+        assert not (r.root / 'other').exists()
 
 
 def sparse_cleanup(r):
@@ -414,6 +461,49 @@ def merge_index(r):
     assert (r.root / 'attempts').read_bytes() == b'one\ntwo\n'
 
 
+def merge_octopus(r):
+    seed(r)
+    r.setup('tag', 'base')
+    for name in ('left', 'right', 'third'):
+        r.setup('checkout', '-q', '--detach', 'base')
+        r.write(name, name.encode() + b'\n')
+        r.setup('add', name)
+        r.setup('commit', '-qm', name)
+        r.setup('tag', name)
+    r.setup('reset', '--hard', 'left')
+    yield step('merge-octopus', 'base', '--', 'HEAD', 'right')
+    yield step('merge-octopus', 'base', '--', 'HEAD', 'right', 'third')
+    assert r.setup('ls-files') == b'a\nleft\nright\nthird\n'
+    yield step('merge-octopus', 'base', '--', 'HEAD', 'right', 'third')
+    r.setup('reset', '--hard', 'base')
+    yield step('merge-octopus', 'base', '--', 'HEAD', 'left', 'right', 'third')
+
+
+def merge_resolve(r):
+    r.write('a', b'one\ntwo\nthree\nfour\nfive\nsix\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'initial')
+    r.setup('tag', 'base')
+    r.write('a', b'ours\ntwo\nthree\nfour\nfive\nsix\n')
+    r.setup('commit', '-qam', 'left')
+    r.setup('tag', 'left')
+    r.setup('checkout', '-q', '--detach', 'base')
+    r.write('b', b'theirs\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'add')
+    r.setup('tag', 'simple')
+    r.write('a', b'one\ntwo\nthree\nfour\nfive\ntheirs\n')
+    r.setup('commit', '-qam', 'right')
+    r.setup('tag', 'right')
+    r.setup('reset', '--hard', 'left')
+    yield step('merge-resolve', '--', 'HEAD', 'simple')
+    yield step('merge-resolve', 'base', '--', 'HEAD', 'simple')
+    yield step('merge-resolve', 'base', '--', 'HEAD', 'simple')
+    r.setup('reset', '--hard', 'left')
+    yield step('merge-resolve', 'base', '--', 'HEAD', 'right')
+    assert (r.root / 'a').read_bytes() == b'ours\ntwo\nthree\nfour\nfive\ntheirs\n'
+
+
 def merge_recursive(r):
     base = b'one\ntwo\nthree\nfour\nfive\nsix\n'
     def commit(data, name):
@@ -546,7 +636,8 @@ def submodule_update(r):
     r.write('.gitmodules', b'[submodule "child"]\n path = lib/one\n url = https://example.org/child\n')
     r.setup('add', '.gitmodules', 'lib/one')
     yield step('submodule', 'update', 'lib/one')
-    r.setup('submodule', 'init')
+    yield step('submodule', 'update', '--init', 'lib/one')
+    assert r.setup('config', 'submodule.child.url') == b'https://example.org/child\n'
     r.setup('submodule', 'absorbgitdirs')
     yield step('submodule', 'update', '--init', '--recursive')
     r.write('lib/one/tracked', b'next\n')
@@ -737,10 +828,10 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.history-fixup': history_fixup, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info,
          'rest.credential': credential, 'rest.credential-store': credential_store,
-         'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive,
+         'rest.url-parse': url_parse, 'rest.fmt-merge-msg': fmt_merge_msg, 'rest.merge-one-file': merge_one_file, 'rest.format-rev': format_rev, 'rest.graft': graft, 'rest.replace': replace, 'rest.merge-index': merge_index, 'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours, 'rest.merge-recursive': merge_recursive, 'rest.merge-resolve': merge_resolve, 'rest.merge-octopus': merge_octopus,
          'rest.sparse-index': sparse_index, 'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,
-         'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup}
+         'rest.sparse-modify': sparse_modify, 'rest.sparse-cleanup': sparse_cleanup, 'rest.sparse-clean': sparse_clean}

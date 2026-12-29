@@ -55,17 +55,16 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let modules = mapping::by_path(&manifest)?;
     let mut selection = Selection::new(ctx, paths)?;
     let mut work = Vec::new();
-    let mut locks = Vec::new();
+    let mut edits = Vec::new();
     let mut messages = Vec::new();
     let mut warnings = Vec::new();
     let config_path = ctx.repo.layout.common_dir.join("config");
-    let mut lock = Lock::take(&config_path, FileMode::Private)?;
-    let (mut config, mode) = sync::read(&config_path)?;
-    let mut changed = false;
+    let (original, _) = sync::read(&config_path)?;
+    let mut config = original.clone();
     let mut new = Vec::new();
     for slot in snapshot.index.slots() {
         let entry = snapshot.index.entry(slot)?;
-        if entry.mode != 0o160000 || !selection.selected(entry.path)? {
+        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
             continue;
         }
         if entry.stage != 0 {
@@ -90,13 +89,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 return Err(Error::invalid("unexpected submodule repository"));
             }
             let file = repo.layout.git_dir.join("config");
-            let mut child_lock = Lock::take(&file, FileMode::Private)?;
-            let (old, mode) = sync::read(&file)?;
+            let (old, _) = sync::read(&file)?;
             new.clear();
             if config::edit::rewrite(&old, request, &mut new)? == Outcome::Changed {
-                child_lock.write_all(&new).map_err(|e| Error::io("write", &file, e))?;
-                child_lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &file, e))?;
-                locks.push(child_lock);
+                edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
             Removal::check(&dir, repo, entry.id, force)?
@@ -135,7 +131,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
         let key = [b"submodule.".as_slice(), module.name].concat();
         new.clear();
         if config::edit::rewrite(&config, Request::Section { old: &key, new: None }, &mut new)? == Outcome::Changed {
-            changed = true;
             std::mem::swap(&mut config, &mut new);
             if !quiet {
                 for s in [
@@ -153,9 +148,20 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
         }
     }
     selection.finish()?;
-    if changed {
-        lock.write_all(&config).map_err(|e| Error::io("write", &config_path, e))?;
-        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &config_path, e))?;
+    // Even creating and dropping a lock changes directory timestamps. All
+    // unsupported cases must be resolved before acquiring the first one.
+    if config != original {
+        edits.push((config_path, original, config));
+    }
+    let mut locks = Vec::new();
+    for (path, before, after) in edits {
+        let mut lock = Lock::take(&path, FileMode::Private)?;
+        let (current, mode) = sync::read(&path)?;
+        if current != before {
+            return Err(Error::invalid("configuration changed during deinit"));
+        }
+        lock.write_all(&after).map_err(|e| Error::io("write", &path, e))?;
+        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &path, e))?;
         locks.push(lock);
     }
     for action in work {

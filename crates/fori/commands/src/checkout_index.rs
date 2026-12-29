@@ -284,6 +284,12 @@ pub(super) struct Prepared<H: HashKind> {
     recipes: Vec<Recipe>,
 }
 
+impl<H: HashKind> Prepared<H> {
+    pub(super) fn has_filters(&self) -> bool {
+        self.recipes.iter().any(|(_, driver)| driver.is_some())
+    }
+}
+
 pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
@@ -371,7 +377,8 @@ pub(super) fn materialize<H: HashKind>(
     let mut page = Batch::new(8 * 1024 * 1024);
     let mut ids = Vec::new();
     let mut scratch = Vec::new();
-    let mut stats = tree.execute_pages(plan, |files, writer| {
+    let mut stats = tree.execute_pages(plan, |files, mut writer| {
+        let mut retained = 0usize;
         let mut delayed = Vec::new();
         ids.clear();
         ids.extend(files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id));
@@ -414,7 +421,15 @@ pub(super) fn materialize<H: HashKind>(
                 }
             }
             slot += 1;
+            if matches!(data, Cow::Owned(_)) {
+                retained = retained.saturating_add(data.len());
+            }
             bodies.push(data);
+            if retained >= 8 * 1024 * 1024 && delayed.is_empty() {
+                writer = writer.write_prefix(&bodies)?;
+                bodies.clear();
+                retained = 0;
+            }
         }
         writer.write_ready(&bodies, &delayed)
     })?;

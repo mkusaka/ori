@@ -167,3 +167,11 @@ fn check_directories(path: &Path, dev: u64, depth: u8, deadline: Instant) -> io:
     }
     Ok(())
 }
+
+#[cfg(test)]
+impl Stream {
+    pub(crate) fn observe_service(&mut self, pid: u32) -> io::Result<()> {
+        self.service = Service::watch(pid)?;
+        Ok(())
+    }
+}

@@ -1,6 +1,9 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
 pub(super) mod parseopt;
-use crate::{Context, ExitStatus, revision};
+use crate::{
+    Context, ExitStatus,
+    revision::{self, ambiguity::Hint},
+};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
 
@@ -313,6 +316,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let inside = layout.worktree.as_ref().is_some_and(|p| ctx.cwd.starts_with(p));
                 line(if inside { b"true" } else { b"false" });
             }
+            bytes if bytes.starts_with(b"--disambiguate=") => {
+                let prefix = bytes.strip_prefix(b"--disambiguate=").unwrap_or_default();
+                match layout.format {
+                    Format::Sha1 => matching::<Sha1>(ctx, prefix, &mut line)?,
+                    Format::Sha256 => matching::<Sha256>(ctx, prefix, &mut line)?,
+                }
+            }
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("rev-parse option")),
             spec => {
                 if !verify
@@ -327,7 +337,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     let left = if left.is_empty() { b"HEAD" } else { left };
                     let right = if right.is_empty() { b"HEAD" } else { right };
                     for (name, exclude) in [(right, negate), (left, negate == symmetric)] {
-                        let mut value = resolve(ctx, name, short, names)?;
+                        let mut value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
                         if !value.is_empty() {
                             if exclude {
                                 value.insert(0, b'^');
@@ -343,10 +353,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     continue;
                 }
-                let mut value = match resolve(ctx, spec.strip_prefix(b"^").unwrap_or(spec), short, names) {
+                let mut value = match resolve(
+                    ctx,
+                    spec.strip_prefix(b"^").unwrap_or(spec),
+                    short,
+                    names,
+                    Hint::Any,
+                    !quiet,
+                ) {
                     Ok(value) => value,
-                    Err(e) if quiet && verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
-                        return Ok(ExitStatus::Failure);
+                    Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                        // Prompt clients need the preceding repository facts even
+                        // when HEAD is unborn. Never flush on an unsupported query.
+                        ctx.out.write_all(&output).map_err(crate::output_error)?;
+                        return if quiet { Ok(ExitStatus::Failure) } else { Err(e) };
                     }
                     Err(e)
                         if !verify
@@ -364,16 +384,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             line(spec);
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
                             return Err(Error::invalid(format!(
-                                "ambiguous argument '{}': unknown revision or path not in the working tree.",
+                                "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
                                 arg.to_string_lossy()
                             )));
                         }
                         let mut parts = spec.splitn(2, |&b| b == b':');
                         if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
-                            match ctx.repo.layout.format {
-                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path)?,
-                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path)?,
+                            let diagnosis = match ctx.repo.layout.format {
+                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path),
+                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path),
+                            };
+                            if diagnosis
+                                .as_ref()
+                                .is_err_and(|err| matches!(err.reason(), fori_core::Reason::Invalid(_)))
+                            {
+                                line(spec);
+                                ctx.out.write_all(&output).map_err(crate::output_error)?;
                             }
+                            diagnosis?;
                         }
                         return Err(e);
                     }
@@ -421,7 +449,7 @@ fn group_refs<H: HashKind>(
                 let mut value = match names {
                     Names::Id => row.id.hex().as_bytes().to_vec(),
                     Names::Full | Names::Symbolic => row.name.to_vec(),
-                    Names::Abbrev => render::<H>(ctx, row.name, None, names)?,
+                    Names::Abbrev => render::<H>(ctx, row.name, None, names, Hint::Any, false)?,
                 };
                 if exclude != negate {
                     value.insert(0, b'^');
@@ -497,7 +525,7 @@ fn diagnose<H: HashKind>(ctx: &Context<'_>, name: &[u8], raw: &[u8]) -> Result<(
         let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         for candidate in [&*path, relative.as_slice()] {
             for n in 0..=3 {
-                if snapshot.index.cursor().get(candidate, n)?.is_none() {
+                if snapshot.index.cursor().get(candidate, n)?.is_none_or(|e| e.mode == fori_diff::DIRECTORY) {
                     continue;
                 }
                 if candidate == path.as_ref() {
@@ -569,15 +597,57 @@ fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], negate: bool, line:
     Ok(())
 }
 
-fn resolve(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: Names) -> Result<Vec<u8>> {
+fn matching<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], line: &mut impl FnMut(&[u8])) -> Result<()> {
+    for id in revision::ambiguity::candidates(&ctx.objects::<H>()?, prefix)? {
+        line(id.hex().as_bytes());
+    }
+    Ok(())
+}
+fn resolve(
+    ctx: &Context<'_>,
+    spec: &[u8],
+    short: Option<Option<usize>>,
+    names: Names,
+    hint: Hint,
+    report: bool,
+) -> Result<Vec<u8>> {
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, spec, short, names),
-        Format::Sha256 => render::<Sha256>(ctx, spec, short, names),
+        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report),
+        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report),
     }
 }
 
-fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: Names) -> Result<Vec<u8>> {
-    let rev = revision::resolve::<H>(ctx, spec)?;
+fn render<H: HashKind>(
+    ctx: &Context<'_>,
+    spec: &[u8],
+    short: Option<Option<usize>>,
+    names: Names,
+    hint: Hint,
+    report: bool,
+) -> Result<Vec<u8>> {
+    let rev = revision::resolve_as::<H>(ctx, spec, hint, report)?;
+    if report
+        && spec.len() >= 4
+        && spec.iter().all(u8::is_ascii_hexdigit)
+        && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
+    {
+        let ambiguous = if spec.len() == 2 * H::LEN {
+            let refs = revision::refs::<H>(&ctx.repo.layout)?;
+            let mut found = false;
+            for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/", b"refs/"] {
+                if refs.read(fori_refs::RefName::new(&[prefix, spec].concat())?)?.is_some() {
+                    found = true;
+                    break;
+                }
+            }
+            found
+        } else {
+            rev.name.is_some() && !matches!(ctx.objects::<H>()?.find_prefix(spec)?, fori_odb::Prefix::None)
+        };
+        if ambiguous {
+            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
+        }
+    }
     if (spec.starts_with(b"main-worktree/") || spec.starts_with(b"worktrees/"))
         && let Ok(reference) = fori_refs::RefName::new(spec)
         && matches!(reference.split_scope().0, fori_refs::Scope::Main | fori_refs::Scope::Linked(_))

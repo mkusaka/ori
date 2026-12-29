@@ -4,7 +4,7 @@ use regex::bytes::{Regex, RegexBuilder};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Default, PartialEq)]
-pub(super) enum Syntax {
+pub(crate) enum Syntax {
     #[default]
     Basic,
     Extended,
@@ -13,14 +13,14 @@ pub(super) enum Syntax {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     pub syntax: Syntax,
     pub word: bool,
     pub fold: bool,
     pub utf: bool,
 }
 
-pub(super) struct Pattern {
+pub(crate) struct Pattern {
     engine: Engine,
     word: bool,
     ascii_only: bool,
@@ -43,7 +43,7 @@ fn word(byte: &u8) -> bool {
 }
 
 impl Pattern {
-    pub(super) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
+    pub(crate) fn compile(bytes: &[u8], settings: Settings) -> Result<Self> {
         let literal = settings.syntax == Syntax::Fixed || !bytes.iter().any(|b| b".*+?()[]{}\\^$|".contains(b));
         if bytes.contains(&0) && settings.syntax != Syntax::Perl {
             // Diagnostic from Git grep.c:compile_regexp.
@@ -83,7 +83,7 @@ impl Pattern {
         }
     }
 
-    pub(super) fn find(&self, line: &[u8], mut start: usize) -> Result<Option<Range<usize>>> {
+    pub(crate) fn find(&self, line: &[u8], mut start: usize) -> Result<Option<Range<usize>>> {
         if self.ascii_only && !line.is_ascii() {
             return Err(Error::unsupported("locale-dependent pattern on non-ASCII input"));
         }
@@ -148,7 +148,7 @@ fn perl(bytes: &[u8], settings: Settings) -> Result<Engine> {
 
 // Keep only operators whose byte semantics agree. Escapes such as \d are
 // not interchangeable between POSIX, GNU BRE and Rust's regex syntax.
-fn translate(text: &str, settings: Settings) -> Result<String> {
+pub(crate) fn translate(text: &str, settings: Settings) -> Result<String> {
     if !text.is_ascii() {
         return Err(Error::unsupported("locale-dependent regular expression"));
     }

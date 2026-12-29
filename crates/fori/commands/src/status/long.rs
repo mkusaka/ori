@@ -262,7 +262,7 @@ pub(super) fn display<H: HashKind>(
                     _ => b"Changes not staged for commit:\n",
                 });
                 if opts.hints {
-                    if section != b'Y' {
+                    if section != b'Y' && !opts.progress.suppress_unstage() {
                         buf.extend_from_slice(if initial {
                             b"  (use \"git rm --cached <file>...\" to unstage)\n"
                         } else if opts.amend {

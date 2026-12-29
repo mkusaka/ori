@@ -94,8 +94,17 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     let (cwd, config, out, overrides) = (ctx.cwd.as_path(), &ctx.config, &mut *ctx.out, ctx.overrides.as_slice());
     let mut opts = Options { reject_shallow: config.boolean("clone.rejectshallow", false)?, ..Options::default() };
     let mut single = None;
-    let mut args = args.iter().map(|s| s.as_bytes()).peekable();
-    while let Some(arg) = args.next_if(|s| s.starts_with(b"-")) {
+    let mut args = args.iter().map(|s| s.as_bytes());
+    // Options can follow the source URL. Only -- ends option parsing.
+    let mut operands = Vec::with_capacity(2);
+    while let Some(arg) = args.next() {
+        if !arg.starts_with(b"-") || arg == b"-" {
+            if operands.len() == 2 {
+                return Ok(ExitStatus::Usage);
+            }
+            operands.push(arg);
+            continue;
+        }
         let mut split = arg.splitn(2, |&b| b == b'=');
         let key = split.next().unwrap_or_default();
         let value = split.next();
@@ -137,6 +146,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             _ => return Err(Error::unsupported("clone option")),
         }
     }
+    let mut args = operands.into_iter().chain(args);
     let Some(raw) = args.next() else { return Ok(ExitStatus::Usage) };
     // Refuse unsupported storage URIs before even launching a service.
     opts.init.refs = Some(init::clone_storage(config, opts.init.refs)?);
@@ -162,6 +172,17 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             && (!dest.is_dir() || fs::read_dir(&dest).map_err(|e| Error::io("inspect", &dest, e))?.next().is_some())
     {
         return Err(Error::invalid("destination already exists and is not an empty directory"));
+    }
+    // A recursive clone initializes child repositories in-process, before
+    // discover_child can isolate their paths. Never reuse a caller's index,
+    // object directory or other repository-local overrides at that stage.
+    if opts.recursive
+        && crate::rev_parse::LOCAL_ENV.split(|&b| b == b'\n').any(|name| {
+            !matches!(name, b"" | b"GIT_CONFIG_PARAMETERS" | b"GIT_CONFIG_COUNT" | b"GIT_PREFIX")
+                && std::env::var_os(OsStr::from_bytes(name)).is_some()
+        })
+    {
+        return Err(Error::unsupported("recursive clone with repository-local environment"));
     }
     // Git builtin/clone.c: GIT_WORK_TREE makes the destination the
     // administrative directory, without installing a .git pointer file.

@@ -57,6 +57,14 @@ impl<'a> Links<'a> {
     fn child<'b>(&self, path: &[u8], sink: &'b mut std::io::Sink) -> Result<Option<crate::Context<'b>>> {
         let Some(root) = self.repo.layout.worktree.as_deref() else { return Ok(None) };
         let cwd = root.join(std::ffi::OsStr::from_bytes(path));
+        match cwd.symlink_metadata() {
+            Ok(meta) if !meta.is_dir() => return Ok(None),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => {
+                return Ok(None);
+            }
+            Err(e) => return Err(Error::io("inspect submodule", &cwd, e)),
+            _ => (),
+        }
         if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
             return Ok(None);
         }
@@ -108,7 +116,50 @@ impl<'a> Links<'a> {
         Ok(Some((head, [modified, untracked])))
     }
 
-    pub(super) fn patch<H: HashKind>(&self, path: &[u8], pair: &Pair<H>, out: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn patch<H: HashKind>(
+        &self,
+        path: &[u8],
+        pair: &Pair<H>,
+        opts: &Options,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
+        let inline = opts.submodule == super::options::Submodule::Diff;
+        let mut sink = std::io::sink();
+        let child = self.child(path, &mut sink)?;
+        let available = self.header(path, pair, inline, child.as_ref(), out)?;
+        if !inline || !available || pair.old.id == pair.new.id && !pair.dirty.contains(&b'M') {
+            return Ok(());
+        }
+        if opts.colour.enabled() || opts.submodule_prefix.iter().filter(|&&b| b == b'/').count() >= 32 {
+            return Err(Error::unsupported("coloured or deep inline submodule diff"));
+        }
+        let Some(mut child) = child else {
+            return Err(Error::unsupported("inline diff of absent submodule"));
+        };
+        let (mut nested, _, paths) = Options::parse(&child, &[], Command::Diff)?;
+        nested.submodule = super::options::Submodule::Diff;
+        nested.submodule_prefix.extend_from_slice(&opts.submodule_prefix);
+        nested.submodule_prefix.extend_from_slice(path);
+        nested.submodule_prefix.push(b'/');
+        let (a, b) = opts.prefixes.unwrap_or((b"a/", b"b/"));
+        nested.prefixes = Some(if opts.reverse { (b, a) } else { (a, b) });
+        let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
+        let ids = [pair.old.id, pair.new.id].map(|id| if id.is_null() { empty.hex() } else { id.hex() });
+        let [old, new] = ids.each_ref().map(|id| id.as_bytes());
+        let both = [old, new];
+        let args = if pair.dirty.contains(&b'M') { std::slice::from_ref(&old) } else { &both };
+        super::compare::<H>(&mut child, Command::Diff, &nested, args, &paths, Some(out))?;
+        Ok(())
+    }
+
+    fn header<H: HashKind>(
+        &self,
+        path: &[u8],
+        pair: &Pair<H>,
+        inline: bool,
+        child: Option<&crate::Context<'_>>,
+        out: &mut Vec<u8>,
+    ) -> Result<bool> {
         for (flag, label) in [(b'U', b"untracked".as_slice()), (b'M', b"modified")] {
             if pair.dirty.contains(&flag) {
                 out.extend_from_slice(b"Submodule ");
@@ -120,14 +171,17 @@ impl<'a> Links<'a> {
         }
         let (old, new) = (pair.old.id, pair.new.id);
         if old == new {
-            return Ok(());
+            return Ok(true);
         }
         out.extend_from_slice(b"Submodule ");
         out.extend_from_slice(path);
         out.push(b' ');
-        let mut sink = std::io::sink();
-        let child = self.child(path, &mut sink)?;
-        let store = child.as_ref().map(|ctx| ctx.objects::<H>()).transpose()?;
+        let store = child.map(|ctx| ctx.objects::<H>()).transpose()?;
+        let available = store.as_ref().is_some_and(|store| {
+            [old, new]
+                .into_iter()
+                .all(|id| id.is_null() || matches!(store.header(&id), Ok((fori_core::ObjectKind::Commit, _))))
+        });
         let mut widths = [7; 2];
         if let Some(store) = &store {
             let minimum = crate::revision::minimum(&self.repo.config, store)?;
@@ -139,15 +193,20 @@ impl<'a> Links<'a> {
             b" (new submodule)\n".as_slice()
         } else if new.is_null() {
             b" (submodule deleted)\n"
-        } else if let (Some(ctx), Some(store)) = (&child, &store)
-            && store.header(&old).is_ok()
-            && store.header(&new).is_ok()
+        } else if let (Some(ctx), Some(store)) = (child, &store)
+            && available
         {
             let mut history = crate::ranges::history(ctx, store)?;
             ff = history.is_ancestor(old, new)?;
             rewind = !ff && history.is_ancestor(new, old)?;
+            let config = &self.repo.config;
+            let encoding = crate::log::Encoding::parse(
+                config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
+            )?;
+            let mut converted = Vec::new();
+            let mut rows = Vec::new();
             for (tip, exclude, marker) in [(old, new, b'<'), (new, old, b'>')] {
-                if marker == b'<' && ff || marker == b'>' && rewind {
+                if inline || marker == b'<' && ff || marker == b'>' && rewind {
                     continue;
                 }
                 let mut walk = history.excluding(
@@ -158,12 +217,27 @@ impl<'a> Links<'a> {
                 let mut page = fori_history::Page::default();
                 while walk.read_page(fori_history::Need::Bodies, 32, &mut page)? {
                     for (_, bytes) in page.bodies() {
+                        let commit = fori_history::Commit::<H>::parse(bytes)?;
+                        let bytes = encoding.convert(commit.encoding(), bytes, &mut converted)?;
                         let msg = fori_history::Commit::<H>::parse(bytes)?.message();
+                        let start = messages.len();
                         messages.extend_from_slice(&[b' ', b' ', marker, b' ']);
                         messages.extend_from_slice(msg.split(|&c| c == b'\n').next().unwrap_or_default());
                         messages.push(b'\n');
+                        if !ff && !rewind {
+                            rows.push((std::cmp::Reverse(commit.time), start..messages.len()));
+                        }
                     }
                 }
+            }
+            if !rows.is_empty() {
+                rows.sort_by_key(|(time, _)| *time);
+                let mut ordered = Vec::with_capacity(messages.len());
+                for (_, range) in rows {
+                    ordered
+                        .extend_from_slice(messages.get(range).ok_or_else(|| Error::corrupt("submodule log range"))?);
+                }
+                messages = ordered;
             }
             if rewind { b" (rewind):\n" } else { b":\n" }
         } else {
@@ -175,6 +249,6 @@ impl<'a> Links<'a> {
         out.extend_from_slice(new.hex().as_bytes().get(..right).ok_or_else(|| Error::invalid("gitlink width"))?);
         out.extend_from_slice(description);
         out.extend_from_slice(&messages);
-        Ok(())
+        Ok(available)
     }
 }

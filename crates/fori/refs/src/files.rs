@@ -339,7 +339,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     fn prepare_partial<'a>(
         &self,
         tx: crate::Transaction<'a, H>,
-    ) -> Result<(crate::PreparedUpdate<'a>, Vec<std::path::PathBuf>)> {
+    ) -> Result<(crate::PreparedUpdate<'a>, Vec<crate::Rejection>)> {
         let count = tx.edits.len();
         let mut locked = Vec::new();
         let prepared = self.prepare_inner(tx, count, Some(&mut locked), None)?;

@@ -8,6 +8,7 @@ mod annotate;
 mod apply;
 mod archive;
 mod backfill;
+mod bisect;
 mod blame;
 mod branch;
 mod bugreport;
@@ -51,6 +52,7 @@ mod get_tar_commit_id;
 mod grep;
 mod hash_object;
 mod help;
+mod history;
 mod hook;
 mod index_pack;
 mod init;
@@ -69,6 +71,7 @@ mod merge_one_file;
 mod merge_ours;
 mod merge_recursive;
 mod merge_tree;
+mod mergetool;
 mod mktag;
 mod mktree;
 mod monitor;
@@ -94,7 +97,9 @@ mod remote;
 mod remote_ext;
 mod repack;
 mod replace;
+mod replay;
 mod repo;
+mod request_pull;
 mod rerere;
 mod reset;
 mod restore;
@@ -224,7 +229,11 @@ fn output_error(e: io::Error) -> Error {
     Error::io("write", "stdout", e)
 }
 
-type Driver = fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>;
+#[derive(Clone, Copy)]
+enum Driver {
+    Plain(fn(&mut Context<'_>, &[OsString]) -> Result<ExitStatus>),
+    Traced(fn(&mut Context<'_>, &[OsString], options::Trace<'_>) -> Result<ExitStatus>),
+}
 
 pub(crate) struct Standalone<'a> {
     pub config: fori_repo::Config,
@@ -245,9 +254,10 @@ enum Needs {
 // Rows with no setup column require a repository. Carry the appropriate
 // driver in each variant so that a missing repository cannot reach Context.
 macro_rules! commands {
-    (@row $driver:path) => { Needs::Repository($driver) };
+    (@row $driver:path) => { Needs::Repository(Driver::Plain($driver)) };
+    (@row $driver:path, Traced) => { Needs::Repository(Driver::Traced($driver)) };
     (@row $driver:path, Nothing) => { Needs::Nothing($driver) };
-    (@row $driver:path, RepositoryIfThere($fallback:path)) => { Needs::RepositoryIfThere($driver, $fallback) };
+    (@row $driver:path, RepositoryIfThere($fallback:path)) => { Needs::RepositoryIfThere(Driver::Plain($driver), $fallback) };
     ($(($name:literal, $driver:path $(, $setup:ident $(($fallback:path))?)?)),* $(,)?) => {
         &[$(($name,commands!(@row $driver $(, $setup $(($fallback))?)?))),*]
     };
@@ -274,12 +284,15 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"merge-file", merge_file::run, RepositoryIfThere(merge_file::standalone)),
     (b"merge-index", merge_index::run),
     (b"merge-one-file", merge_one_file::run),
+    (b"merge-octopus", merge_recursive::octopus::run),
     (b"merge-ours", merge_ours::run),
     (b"merge-recursive", merge_recursive::recursive),
     (b"merge-recursive-ours", merge_recursive::recursive),
     (b"merge-recursive-theirs", merge_recursive::recursive),
+    (b"merge-resolve", merge_recursive::resolve),
     (b"merge-subtree", merge_recursive::subtree),
     (b"merge-tree", merge_tree::run),
+    (b"mergetool", mergetool::run),
     (b"merge", merge::run),
     (b"cherry-pick", sequence::cherry_pick),
     (b"revert", sequence::revert),
@@ -292,13 +305,14 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"credential-store", credential::store::run, RepositoryIfThere(credential::store::standalone)),
     (b"credential-cache", credential::cache::run, Nothing),
     (b"credential-cache--daemon", credential::cache::serve, Nothing),
-    (b"gc", gc::run),
+    (b"gc", gc::run, Traced),
     (b"get-tar-commit-id", get_tar_commit_id::run, RepositoryIfThere(get_tar_commit_id::standalone)),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
     (b"fsck-objects", fsck::run),
     (b"annotate", annotate::run),
     (b"backfill", backfill::run),
+    (b"bisect", bisect::run),
     (b"blame", blame::run),
     (b"pickaxe", blame::run),
     (b"branch", branch::run),
@@ -337,15 +351,16 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"mktag", mktag::run),
     (b"mktree", mktree::run),
     (b"shortlog", shortlog::run),
+    (b"request-pull", request_pull::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
     (b"tag", tag::run),
     (b"update-index", update_index::run),
     (b"update-ref", update_ref::run),
     (b"symbolic-ref", update_ref::symbolic),
-    (b"diff", diff_tree::diff, RepositoryIfThere(unsupported_standalone)),
+    (b"diff", diff_tree::diff, RepositoryIfThere(diff_tree::no_index::standalone)),
     (b"describe", describe::run),
     (b"name-rev", name_rev::run),
-    (b"difftool", difftool::run, RepositoryIfThere(unsupported_standalone)),
+    (b"difftool", difftool::run, RepositoryIfThere(difftool_helper::no_index)),
     (b"difftool--helper", difftool_helper::run, RepositoryIfThere(difftool_helper::standalone)),
     (b"diff-pairs", diff_tree::diff_pairs::run),
     (b"diff-tree", diff_tree::run),
@@ -355,6 +370,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"commit-graph", commit_graph::run),
     (b"update-server-info", update_server_info::run),
     (b"url-parse", url_parse::run, Nothing),
+    (b"history", history::run),
     (b"hook", hook::run),
     (b"commit-tree", commit_tree::run),
     (b"count-objects", count_objects::run),
@@ -385,6 +401,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"repack", repack::run),
     (b"repo", repo::run),
     (b"replace", replace::run),
+    (b"replay", replay::run),
     (b"ls-files", ls_files::run),
     (b"last-modified", last_modified::run),
     (b"ls-tree", ls_tree::run),

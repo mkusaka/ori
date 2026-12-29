@@ -31,6 +31,9 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
     let id = match store.read(src)? {
         Some(Target::Direct(id, _)) => Some(id),
         None if opts.rename => None,
+        None if head.name == old || in_use(ctx, store, &old)?.is_some() => {
+            return Err(Error::invalid(format!("no commit on branch '{}' yet", String::from_utf8_lossy(from))));
+        }
         None => return Err(Error::invalid(format!("no branch named '{}'", String::from_utf8_lossy(from)))),
         Some(Target::Symbolic(_)) => {
             let copying = opts.copy || ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;

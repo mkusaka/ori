@@ -38,7 +38,7 @@ impl Selection {
                 return Ok(());
             }
             let tree = revision::tree(store, id, &mut data)?;
-            result.push(Source { tree, name: name.to_vec() });
+            result.push(Source { tree, name: name.to_vec(), combined: Vec::new() });
             Ok(())
         };
         let mut select = |name: &[u8]| -> Result<()> {
@@ -70,8 +70,8 @@ impl Selection {
                     select(name)?;
                 }
             } else {
-                for name in ctx.repo.config.all("notes.displayref").flatten() {
-                    select(name)?;
+                for name in ctx.repo.config.all("notes.displayref") {
+                    select(name.ok_or_else(|| fori_core::Error::invalid("missing value for 'notes.displayref'"))?)?;
                 }
             }
         }
@@ -85,23 +85,32 @@ impl Selection {
 pub(super) struct Source<H: HashKind> {
     tree: Id<H>,
     name: Vec<u8>,
+    combined: Vec<Vec<u8>>,
 }
 impl<H: HashKind> Source<H> {
+    // Git creates a blob for each intermediate fanout concatenation, even
+    // on display. Defer these rare writes until all rendering has succeeded.
+    pub(super) fn publish(self, store: &ObjectStore<H>) -> Result<()> {
+        for bytes in self.combined {
+            store.write(fori_core::ObjectKind::Blob, &bytes)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn append(
-        &self,
+        &mut self,
         store: &ObjectStore<H>,
         id: Id<H>,
         custom: bool,
         buf: &mut Vec<u8>,
         out: &mut Vec<u8>,
     ) -> Result<()> {
-        crate::show::note(store, self.tree, id, buf)?;
-        if buf.is_empty() {
+        if !crate::show::note(store, self.tree, id, buf, &mut self.combined)? {
             return Ok(());
         }
         if custom {
             out.extend_from_slice(buf);
-            if !buf.ends_with(b"\n") {
+            if !buf.is_empty() && !buf.ends_with(b"\n") {
                 out.push(b'\n');
             }
         } else {
@@ -112,7 +121,9 @@ impl<H: HashKind> Source<H> {
                 out.push(b')');
             }
             out.extend_from_slice(b":\n");
-            crate::pretty::indent(buf, 0, out);
+            if !buf.is_empty() {
+                crate::pretty::indent(buf, 0, out);
+            }
         }
         Ok(())
     }

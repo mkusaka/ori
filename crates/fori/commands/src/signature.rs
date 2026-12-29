@@ -137,11 +137,32 @@ fn ssh_sign(ctx: &Context<'_>, payload: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     data.map_err(|e| Error::io("read signature", path, e))
 }
 
-pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
-    if ctx.repo.config.raw("gpg.mintrustlevel").is_some() {
-        return Err(Error::unsupported("signature trust threshold"));
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Trust {
+    Undefined,
+    Never,
+    Marginal,
+    Fully,
+    Ultimate,
+}
+
+impl Trust {
+    fn parse(value: &[u8]) -> Option<Self> {
+        [Self::Undefined, Self::Never, Self::Marginal, Self::Fully, Self::Ultimate]
+            .into_iter()
+            .zip([b"undefined".as_slice(), b"never", b"marginal", b"fully", b"ultimate"])
+            .find_map(|(level, name)| value.eq_ignore_ascii_case(name).then_some(level))
     }
-    Ok(())
+    fn minimum(ctx: &Context<'_>) -> Result<Self> {
+        match ctx.repo.config.raw("gpg.mintrustlevel") {
+            None => Ok(Self::Undefined),
+            Some(value) => value.and_then(Self::parse).ok_or_else(|| Error::invalid("invalid gpg.minTrustLevel")),
+        }
+    }
+}
+
+pub(crate) fn check_verification(ctx: &Context<'_>) -> Result<()> {
+    Trust::minimum(ctx).map(|_| ())
 }
 
 pub(crate) fn verify(ctx: &Context<'_>, payload: &[u8], armor: &[u8], time: u64) -> Result<bool> {
@@ -155,10 +176,21 @@ pub(crate) fn verify_to(
     time: u64,
     diagnostics: &mut dyn Write,
 ) -> Result<bool> {
-    check_verification(ctx)?;
+    verify_status(ctx, payload, armor, time, false, diagnostics)
+}
+
+pub(crate) fn verify_status(
+    ctx: &Context<'_>,
+    payload: &[u8],
+    armor: &[u8],
+    time: u64,
+    raw: bool,
+    diagnostics: &mut dyn Write,
+) -> Result<bool> {
+    let minimum = Trust::minimum(ctx)?;
     let signature = temporary(ctx, armor)?;
     if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
-        return ssh_verify(ctx, payload, signature.path(), time, diagnostics);
+        return Ok(ssh_verify(ctx, payload, signature.path(), time, diagnostics)? && minimum <= Trust::Fully);
     }
     let provider =
         if armor.starts_with(b"-----BEGIN SIGNED MESSAGE-----") { Provider::X509 } else { Provider::OpenPgp };
@@ -168,19 +200,29 @@ pub(crate) fn verify_to(
     }
     command.args(["--status-fd=1", "--verify"]).arg(signature.path()).arg("-");
     let output = child::capture(command, payload)?;
-    diagnostics.write_all(&output.stderr).map_err(|e| Error::io("write", "signature diagnostics", e))?;
+    diagnostics
+        .write_all(if raw { &output.stdout } else { &output.stderr })
+        .map_err(|e| Error::io("write", "signature diagnostics", e))?;
     let mut good = false;
+    let mut trust = Trust::Undefined;
     for line in output.stdout.split(|&b| b == b'\n') {
         let Some(status) = line.strip_prefix(b"[GNUPG:] ") else { continue };
         match status.split(|&b| b == b' ').next() {
             Some(b"GOODSIG") if !good => good = true,
+            Some(level) if level.starts_with(b"TRUST_") => {
+                let Some(level) = level.strip_prefix(b"TRUST_").and_then(Trust::parse) else { return Ok(false) };
+                if level == Trust::Never {
+                    return Ok(false);
+                }
+                trust = level;
+            }
             Some(b"GOODSIG" | b"BADSIG" | b"ERRSIG" | b"EXPSIG" | b"EXPKEYSIG" | b"REVKEYSIG" | b"TRUST_NEVER") => {
                 return Ok(false);
             }
             _ => (),
         }
     }
-    Ok(good && output.status.success())
+    Ok(good && output.status.success() && trust >= minimum)
 }
 
 fn ssh_verify(

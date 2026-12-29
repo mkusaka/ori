@@ -115,7 +115,7 @@ impl Plan {
         let mut selection = super::Selection::new(ctx, paths)?;
         for slot in snapshot.index.slots() {
             let e = snapshot.index.entry(slot)?;
-            if e.mode != 0o160000 || !selection.selected(e.path)? {
+            if !selection.selected(e.path)? || e.mode != 0o160000 {
                 continue;
             }
             if e.stage != 0 {

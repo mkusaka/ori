@@ -8,6 +8,7 @@ use std::{ffi::OsStr, os::unix::ffi::OsStrExt};
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Change {
     Clean,
+    Materialized,
     Missing,
     Modified,
 }
@@ -58,7 +59,8 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             Ok(())
         })?;
     }
-    if !opts.deleted && !opts.modified {
+    let sparse = ctx.repo.layout.worktree.is_some() && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    if !(opts.deleted || opts.modified || sparse && opts.cached && (opts.tags || opts.valid)) {
         return Ok(dirty);
     }
     dirty.resize(base.index.len(), Change::Clean);
@@ -75,7 +77,9 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
     scan_pages(&ctx.repo, &base.index, Selection::All(Untracked::No), |page| {
         for (slot, observation) in page.tracked() {
             let entry = base.index.entry(slot)?;
-            if entry.flags.skip_worktree || !output.selected(entry.path)? {
+            if entry.flags.skip_worktree && (!sparse || !matches!(observation, Observation::Present(_)))
+                || !output.selected(entry.path)?
+            {
                 continue;
             }
             let change = dirty.get_mut(slot.index()).ok_or_else(|| Error::corrupt("missing scan slot"))?;
@@ -83,6 +87,9 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
                 *change = Change::Missing;
                 continue;
             };
+            if entry.flags.skip_worktree {
+                *change = Change::Materialized;
+            }
             if !opts.modified || entry.flags.assume_valid {
                 continue;
             }

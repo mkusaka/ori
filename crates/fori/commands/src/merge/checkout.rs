@@ -13,7 +13,7 @@ pub(crate) struct Overlay<'a, H: HashKind> {
     ours: Id<H>,
     plan: &'a Plan<H>,
     root: Id<H>,
-    labels: [&'a [u8]; 3],
+    labels: Option<[&'a [u8]; 3]>,
 }
 impl<H: HashKind> Overlay<'_, H> {
     pub(crate) fn check(&self, objects: &ObjectStore<H>, image: &fori_index::Image<H>) -> Result<()> {
@@ -22,6 +22,13 @@ impl<H: HashKind> Overlay<'_, H> {
         }
         Ok(())
     }
+    pub(crate) fn target(&self, objects: &ObjectStore<H>, tree: Option<Id<H>>) -> Result<crate::restore::Leaves<H>> {
+        let source = super::preflight::Proposed { objects, plan: self.labels.is_none().then_some(self.plan) };
+        crate::restore::Leaves::read(&source, tree)
+    }
+    pub(crate) fn attributes(&self, destination: Option<Id<H>>) -> Option<Id<H>> {
+        if self.labels.is_none() { Some(self.ours) } else { destination }
+    }
     pub(crate) fn replaces(&self, path: &[u8]) -> bool {
         self.plan.conflicts.contains_key(path)
     }
@@ -29,7 +36,7 @@ impl<H: HashKind> Overlay<'_, H> {
     /// clean directories may have been added by the other side. Checkout
     /// only offers it when all other entries match the materialized tree.
     pub(crate) fn cache(&self, payload: &[u8], count: usize) -> Result<Option<Vec<u8>>> {
-        if self.plan.conflicts.is_empty() {
+        if self.labels.is_none() || self.plan.conflicts.is_empty() {
             return Ok(None);
         }
         let mut tree = fori_index::Index::<H>::checkout_cache(payload, count, self.root)?;
@@ -49,7 +56,10 @@ impl<H: HashKind> Overlay<'_, H> {
                 }
             }
         }
-        crate::effects::sequence::auto_merge(ctx, self.root, (!self.plan.clean()).then_some(self.labels))?;
+        // An automatic merge-resolve leaves the merged blobs in the index,
+        // not a persisted tree or an AUTO_MERGE reference.
+        let Some(labels) = self.labels else { return Ok(false) };
+        crate::effects::sequence::auto_merge(ctx, self.root, (!self.plan.clean()).then_some(labels))?;
         Ok(self.plan.conflicts.is_empty())
     }
 }
@@ -66,6 +76,44 @@ pub(crate) fn publish<H: HashKind>(
     installed(ctx, objects, ours, merged, labels)
 }
 
+pub(crate) fn automatic<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    ours: Id<H>,
+    merged: &mut Merged<H>,
+    stages: std::collections::BTreeMap<Vec<u8>, fori_diff::merge::Stages<H>>,
+) -> Result<bool> {
+    if !merged.plan.clean() {
+        return Err(Error::unsupported("automatic merge with conflicts"));
+    }
+    super::preflight::target(ctx, objects, ours, merged.root, Some(&merged.plan))?;
+    // Attribute loading normally opens the destination tree from disk.
+    // Use the old tree only when all its attribute files are unchanged.
+    let source = super::preflight::Proposed { objects, plan: Some(&merged.plan) };
+    fori_diff::tree_to_tree(&source, Some(ours), Some(merged.root), |change| {
+        if change.path.rsplit(|b| *b == b'/').next() == Some(b".gitattributes") {
+            return Err(Error::unsupported("automatic merge changes attributes"));
+        }
+        Ok(())
+    })?;
+    for (id, bytes) in &merged.plan.blobs {
+        if objects.write(fori_core::ObjectKind::Blob, bytes)? != *id {
+            return Err(Error::corrupt("merge blob id mismatch"));
+        }
+    }
+    merged.plan.conflicts = stages;
+    let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels: None };
+    switch::transition_with(
+        ctx,
+        objects,
+        Some(ours),
+        merged.root,
+        (switch::Operation::Integrate, switch::Ignored::Overwrite),
+        true,
+        Some(overlay),
+    )
+}
+
 pub(crate) fn installed<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -73,7 +121,7 @@ pub(crate) fn installed<H: HashKind>(
     merged: &Merged<H>,
     labels: [&[u8]; 3],
 ) -> Result<bool> {
-    let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels };
+    let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels: Some(labels) };
     switch::transition_with(
         ctx,
         objects,

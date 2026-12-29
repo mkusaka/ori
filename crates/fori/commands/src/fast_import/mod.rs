@@ -56,10 +56,20 @@ struct Tip<H: HashKind> {
     tree: Id<H>,
 }
 
+struct Branch<H: HashKind> {
+    tip: Option<Tip<H>>,
+    order: (u32, std::cmp::Reverse<usize>),
+}
+
 struct Import<'a, H: HashKind> {
     opts: Options,
     objects: Objects<'a, H>,
-    branches: BTreeMap<Vec<u8>, Option<Tip<H>>>,
+    branches: BTreeMap<Vec<u8>, Branch<H>>,
+    serial: usize,
+    // The next commit normally edits the same tree. Retain just one open
+    // root so that it need not flush and inflate the pack on every edit.
+    hot: Option<(Tip<H>, Tree<H>)>,
+    notes: Option<(Id<H>, tree::Notes)>,
     tags: Vec<(Vec<u8>, Id<H>)>,
     marks: Marks<H>,
     reply: Box<dyn Write>,
@@ -92,6 +102,9 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
         opts,
         objects: Objects { store: &store, pack },
         branches: BTreeMap::new(),
+        serial: 0,
+        hot: None,
+        notes: None,
         tags: Vec::new(),
         marks,
         reply,
@@ -154,7 +167,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
                     state.tags.retain(|(tag, _)| *tag != name);
                 }
                 if tip.is_some() || delete {
-                    state.branches.insert(name, tip);
+                    state.update(name, tip);
                 } else {
                     state.branches.remove(&name);
                 }
@@ -195,6 +208,18 @@ fn optional_mark(input: &mut Input<impl BufRead>) -> Result<Option<Vec<u8>>> {
 }
 
 impl<H: HashKind> Import<'_, H> {
+    fn update(&mut self, name: Vec<u8>, tip: Option<Tip<H>>) {
+        if let Some(branch) = self.branches.get_mut(&name) {
+            branch.tip = tip;
+            return;
+        }
+        // Git builtin/fast-import.c:hc_str and dump_branches. Ref publication
+        // order is observable in reftable indices, including bucket collisions.
+        let hash = name.iter().fold(0u32, |h, &c| h.wrapping_mul(31).wrapping_add_signed(i32::from(c as i8)));
+        let order = (hash % 1039, std::cmp::Reverse(self.serial));
+        self.serial = self.serial.saturating_add(1);
+        self.branches.insert(name, Branch { tip, order });
+    }
     fn blob(&mut self, input: &mut Input<impl BufRead>) -> Result<Id<H>> {
         input.data(|size, body| self.objects.pack.append_reader(ObjectKind::Blob, size, body))
     }
@@ -205,16 +230,21 @@ impl<H: HashKind> Import<'_, H> {
         if let Some(id) = Id::from_hex(token) {
             return Ok(id);
         }
-        if let Some(Some(tip)) = self.branches.get(token) {
+        if let Some(tip) = self.branches.get(token).and_then(|branch| branch.tip) {
             return Ok(tip.id);
         }
         Ok(revision::resolve::<H>(ctx, token)?.id)
     }
     fn tip(&mut self, ctx: &Context<'_>, token: &[u8]) -> Result<Tip<H>> {
-        if let Some(Some(tip)) = self.branches.get(token) {
-            return Ok(*tip);
+        if let Some(tip) = self.branches.get(token).and_then(|branch| branch.tip) {
+            return Ok(tip);
         }
         let mut id = self.resolve(ctx, token)?;
+        if let Some((tip, _)) = &self.hot
+            && tip.id == id
+        {
+            return Ok(*tip);
+        }
         let mut data = Vec::new();
         for _ in 0..128 {
             let (kind, size) = self.objects.header(&id)?;
@@ -235,8 +265,10 @@ impl<H: HashKind> Import<'_, H> {
         let _installed = if pack.is_empty() { None } else { Some(pack.finish(&self.opts.install)?) };
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
-        for (name, tip) in &self.branches {
-            let tip = tip.filter(|tip| {
+        let mut branches: Vec<_> = self.branches.iter().collect();
+        branches.sort_unstable_by_key(|(_, branch)| branch.order);
+        for (name, branch) in branches {
+            let tip = branch.tip.filter(|tip| {
                 let keep = name.strip_prefix(b"refs/replace/") != Some(tip.id.hex().as_bytes());
                 if !keep && !self.opts.quiet {
                     eprintln!("warning: dropping {} since it would point to itself", String::from_utf8_lossy(name));

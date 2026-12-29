@@ -520,6 +520,12 @@ echo post >>.git/seen"#,
         self.compare(&["status", "--porcelain=v2", "--ignored", "-uall", "-z"])?;
         self.compare(&["-c", "status.displayCommentPrefix=true", "status", "--ignored"])?;
         self.compare(&["-c", "color.ui=always", "status", "-sb"])?;
+        let head = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        self.write(".git/MERGE_HEAD", &head)?;
+        self.compare(&["status"])?;
+        fs::remove_file(self.dir.join(".git/MERGE_HEAD"))?;
+        self.write(".git/CHERRY_PICK_HEAD", &head)?;
+        self.compare(&["status"])?;
         Ok(())
     }
 
@@ -738,6 +744,15 @@ echo post >>.git/seen"#,
         self.setup(&["add", "bench-input"])?;
         self.compare(&["diff", "--cached", "--raw", "-z"])?;
         self.compare(&["rev-parse", "--short", "HEAD"])?;
+        // Exercise an ambiguous packed prefix without assuming a hash algorithm.
+        let ids = self.setup(&["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"])?.stdout;
+        let mut prefixes = std::collections::BTreeSet::new();
+        let prefix = ids
+            .split(|&b| b == b'\n')
+            .filter_map(|id| id.get(..4))
+            .find(|p| !prefixes.insert(*p))
+            .ok_or("no ambiguous packed id")?;
+        self.compare(&["rev-parse", &format!("--disambiguate={}", std::str::from_utf8(prefix)?)])?;
         Ok(())
     }
 

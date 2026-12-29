@@ -16,7 +16,9 @@ pub(super) struct Render {
     pub raw: Vec<u8>,
     pub patch: Vec<u8>,
     pub stats: Stats,
+    pub directories: super::dirstat::Directories,
     text: Workspace,
+    words: super::words::Buffer,
     hunks: Vec<u8>,
     a: Vec<u8>,
     b: Vec<u8>,
@@ -84,9 +86,10 @@ impl<H: HashKind> File<'_, H> {
     }
 }
 
-fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], name: &[u8], high: bool) {
+fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], base: &[u8], name: &[u8], high: bool) {
     scratch.clear();
     scratch.extend_from_slice(prefix);
+    scratch.extend_from_slice(base);
     scratch.extend_from_slice(name);
     out.clear();
     quote_path(out, scratch, high);
@@ -101,6 +104,11 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let p = file.pair;
+        if let Some(search) = &opts.pickaxe
+            && !search.matches(&mut self.text, file.old, file.new, opts.unified.diff, opts.unified.force_text)?
+        {
+            return Ok(false);
+        }
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
                 self.stats.record(opts, None, None, file.path, file.high, false)?;
@@ -139,27 +147,63 @@ impl Render {
                 // recorded gitlink. Diffstat counts only commit movement.
                 let counts =
                     if p.old.id == p.new.id && p.dirty != *b".." { Stat::Text { added: 0, deleted: 0 } } else { stat };
-                self.stats.record(opts, Some(counts), file.from, file.path, file.high, unchanged_blob)?;
+                if let Some(settings) = opts.dirstat {
+                    self.directories.record(settings, file.path, counts, file.old, file.new);
+                }
+                if opts.stat || opts.shortstat || opts.numstat {
+                    self.stats.record(opts, Some(counts), file.from, file.path, file.high, unchanged_blob)?;
+                }
             }
             if opts.patch {
                 let start = self.patch.len();
-                if opts.submodule_log
+                if opts.submodule != super::options::Submodule::Short
                     && (p.old.mode == 0o160000 || p.new.mode == 0o160000)
                     && let Some(links) = links
                 {
-                    links.patch(file.path, p, &mut self.patch)?;
+                    if p.old.mode != 0 && p.new.mode != 0 && p.old.mode != p.new.mode {
+                        self.split_gitlink(&file, opts, links)?;
+                    } else {
+                        links.patch(file.path, p, opts, &mut self.patch)?;
+                    }
                 } else {
                     self.patch(&file, opts, stat)?;
                 }
-                if opts.colour.enabled() {
+                if opts.colour.enabled() || opts.words.is_some() {
                     self.scratch.clear();
                     self.scratch.extend_from_slice(self.patch.get(start..).unwrap_or_default());
                     self.patch.truncate(start);
-                    super::colour::patch(&opts.colour, &self.scratch, &mut self.patch);
+                    if let Some(words) = &opts.words {
+                        words.render(&mut self.words, &opts.colour, file.path, &self.scratch, &mut self.patch)?;
+                    } else {
+                        super::colour::patch(&opts.colour, &self.scratch, &mut self.patch);
+                    }
                 }
             }
         }
         Ok(true)
+    }
+
+    // A type change is one raw/stat record, but a deletion and an addition
+    // in patch output. Only the gitlink half belongs to the submodule log.
+    fn split_gitlink<H: HashKind>(
+        &mut self,
+        file: &File<'_, H>,
+        opts: &Options,
+        links: &super::gitlinks::Links<'_>,
+    ) -> Result<()> {
+        let empty = fori_diff::Item { mode: 0, id: Id::null() };
+        let deleted = Pair { new: empty, status: b'D', ..file.pair.clone() };
+        let added = Pair { old: empty, status: b'A', ..file.pair.clone() };
+        for part in [File { pair: &deleted, new: b"", ..*file }, File { pair: &added, old: b"", ..*file }] {
+            if part.pair.old.mode == 0o160000 || part.pair.new.mode == 0o160000 {
+                links.patch(part.path, part.pair, opts, &mut self.patch)?;
+            } else {
+                self.hunks.clear();
+                let stat = self.text.unified(part.old, part.new, opts.unified, &mut self.hunks)?;
+                self.patch(&part, opts, stat)?;
+            }
+        }
+        Ok(())
     }
 
     fn patch<H: HashKind>(&mut self, file: &File<'_, H>, opts: &Options, stat: Stat) -> Result<()> {
@@ -167,8 +211,8 @@ impl Render {
         let out = &mut self.patch;
         let (a, b) = opts.prefixes.unwrap_or((b"a/", b"b/"));
         let (a, b) = if opts.reverse { (b, a) } else { (a, b) };
-        label(&mut self.a, &mut self.scratch, a, file.from.unwrap_or(file.path), file.high);
-        label(&mut self.b, &mut self.scratch, b, file.path, file.high);
+        label(&mut self.a, &mut self.scratch, a, &opts.submodule_prefix, file.from.unwrap_or(file.path), file.high);
+        label(&mut self.b, &mut self.scratch, b, &opts.submodule_prefix, file.path, file.high);
         out.extend_from_slice(b"diff --git ");
         out.extend_from_slice(&self.a);
         out.push(b' ');
@@ -192,7 +236,8 @@ impl Render {
             out.push(b'\n');
         }
         if p.old.id == p.new.id {
-            if p.dirty == *b".." {
+            // Stdin and pipe operands have null object IDs even for distinct contents.
+            if p.dirty == *b".." && !p.old.id.is_null() {
                 return Ok(());
             }
         } else {

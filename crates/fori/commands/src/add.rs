@@ -510,7 +510,13 @@ fn plan<H: HashKind>(
     let mut status = ExitStatus::Success;
     // A materialized path can be outside the sparse definition even when
     // its skip-worktree bit is clear. Apply the same rule to new files.
-    let included = |name: &[u8]| opts.rules.as_ref().is_none_or(|rules| rules.includes(name));
+    let included = |name: &[u8]| opts.refresh || opts.rules.as_ref().is_none_or(|rules| rules.includes(name));
+    // In sparse checkouts Git treats a materialized regular file as no
+    // longer skipped. update-index and explicit --sparse may stage it.
+    let materialized = (opts.update_index || opts.sparse) && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let skipped = |file: &Option<FileStat>| {
+        !materialized || !file.is_some_and(|f| matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+    };
     let selected = |name: &[u8]| {
         if !included(name) {
             return Ok(false);
@@ -554,14 +560,15 @@ fn plan<H: HashKind>(
     cursor.seek(start)?;
     let mut seen = vec![(false, false); specs.len()];
     if !specs.is_empty() {
-        for _ in &scan.tracked {
+        for actual in &scan.tracked {
             let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
+            let skip = entry.flags.skip_worktree && skipped(actual);
             for (spec, (normal, skipped)) in specs.iter().zip(&mut seen) {
                 if matches(spec, entry.path) {
-                    if entry.flags.skip_worktree && opts.sparse {
+                    if skip && opts.sparse {
                         return Err(Error::unsupported("staging a skipped index entry"));
                     }
-                    if entry.flags.skip_worktree || !included(entry.path) {
+                    if skip || !included(entry.path) {
                         *skipped = true;
                     } else {
                         *normal = true;
@@ -668,12 +675,17 @@ fn plan<H: HashKind>(
     let mut cleaner = if opts.refresh { cleaner } else { cleaner.for_add() };
     let mut preflight = base.index.cursor();
     preflight.seek(start)?;
-    for file in &scan.tracked {
+    // The scan is immutable across reservation. Decide once which entries
+    // need work so `commit -a` doesn't walk attributes for every clean file
+    // or decode the entire index again while holding the lock.
+    let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
+    let mut pending = Vec::new();
+    for (offset, file) in scan.tracked.iter().enumerate() {
         let entry = preflight.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
         if !selected(entry.path)? || entry.flags.assume_valid {
             continue;
         }
-        if entry.flags.skip_worktree {
+        if entry.flags.skip_worktree && skipped(file) {
             if opts.sparse {
                 return Err(Error::unsupported("staging a skipped index entry"));
             }
@@ -684,7 +696,25 @@ fn plan<H: HashKind>(
         }
         if let Some(file) = file {
             match file.mode & 0o170000 {
-                0o100000 if opts.intent => (),
+                0o100000 if opts.intent => continue,
+                0o100000
+                    if !entry.flags.skip_worktree
+                        && entry.stage == 0
+                        && !opts.renormalize
+                        && opts.mode(entry.mode) == entry.mode
+                        && !entry.flags.intent_to_add
+                        && entry.stat.compare(
+                            entry.mode,
+                            &file.stat,
+                            file.mode,
+                            policy,
+                            entry.id == empty_blob,
+                            false,
+                        ) == Comparison::Clean
+                        && !entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) =>
+                {
+                    continue;
+                }
                 0o100000 => cleaner.preflight(entry.path)?,
                 0o040000 => {
                     if entry.stage != 0 {
@@ -698,6 +728,7 @@ fn plan<H: HashKind>(
                 _ => return Err(Error::unsupported("non-regular worktree entry")),
             }
         }
+        pending.push(offset);
     }
     for path in untracked() {
         if !selected(path)? {
@@ -776,16 +807,13 @@ fn plan<H: HashKind>(
     }
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
-    cursor.seek(start)?;
-    let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut previous_conflict = Vec::new();
     let mut tracked_links = tracked_links.into_iter().peekable();
-    for actual in &scan.tracked {
-        let position = cursor.position();
+    for offset in pending {
+        let actual = scan.tracked.get(offset).ok_or_else(|| Error::corrupt("scan length"))?;
+        let position = start.checked_add(offset).ok_or_else(|| Error::corrupt("scan position"))?;
+        cursor.seek(position)?;
         let entry = cursor.advance()?.ok_or_else(|| Error::corrupt("scan length"))?;
-        if !selected(entry.path)? || entry.flags.assume_valid || entry.flags.skip_worktree {
-            continue;
-        }
         if entry.stage != 0 {
             if previous_conflict == entry.path {
                 continue;
@@ -832,9 +860,10 @@ fn plan<H: HashKind>(
         if file.mode & 0o170000 != 0o100000 {
             opts.check_chmod(entry.path, &mut status);
         }
-        if entry.stage == 0
+        if file.mode & 0o170000 == 0o120000
+            && !entry.flags.skip_worktree
+            && entry.stage == 0
             && !opts.renormalize
-            && opts.mode(entry.mode) == entry.mode
             && !entry.flags.intent_to_add
             && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false)
                 == Comparison::Clean
@@ -876,9 +905,9 @@ fn plan<H: HashKind>(
             let replace_racy = racy
                 && !opts.update_index
                 && !watch.still_valid(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
-            if !opts.refresh && (changed || replace_racy || opts.renormalize) {
+            if !opts.refresh && (changed || replace_racy || opts.renormalize || entry.flags.skip_worktree) {
                 // Git invalidates the replacement even when the old slot was valid.
-                let flags = fori_index::Flags { fsmonitor_valid: false, ..entry.flags };
+                let flags = fori_index::Flags { fsmonitor_valid: false, skip_worktree: false, ..entry.flags };
                 updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, flags));
             } else if changed {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));

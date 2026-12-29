@@ -39,6 +39,9 @@ def sources(r):
 
 
 def directory(r):
+    # TMPDIR may itself be below a checkout; this case tests standalone grep.
+    prior = r.env.get('GIT_CEILING_DIRECTORIES')
+    r.env['GIT_CEILING_DIRECTORIES'] = str(r.base.resolve())
     r.cwd = r.base / 'outside'
     r.write('file', b'needle\nmiss\nneedle\n')
     r.write('dir/file', b'prefix needle\n')
@@ -49,7 +52,14 @@ def directory(r):
     yield step('grep', '--no-index', '--threads=2', '-nC1', 'needle')
     yield step('grep', '--no-index', '--max-depth=0', 'needle', '--', 'dir')
     yield step('grep', '--no-index', '-lz', 'needle')
+    yield step('-c', 'grep.fallbackToNoIndex=true', 'grep', 'needle')
+    yield step('-c', 'grep.fallbackToNoIndex=true', 'grep', '--cached', 'needle')
+    yield step('grep', '--no-index', 'needle', '..')
     r.cwd = r.root
+    if prior is None:
+        r.env.pop('GIT_CEILING_DIRECTORIES')
+    else:
+        r.env['GIT_CEILING_DIRECTORIES'] = prior
 
 
 def patterns(r):
@@ -94,6 +104,8 @@ def functions(r):
     yield step('blame', '-s', '--contents', '-', '--', 'file', data=b'new\nfirst()\n{\n')
     r.write('file', b'first()\n{\n  another;\n}\n')
     yield step('blame', '-s', 'file')
+    (r.root / 'file').unlink()
+    yield step('blame', '--', 'file')
 
 
 def drivers(r):
@@ -210,6 +222,7 @@ def attribution(r):
     yield step('blame', '--ignore-rev', 'HEAD', '--', 'file')
     yield step('blame', '--ignore-revs-file', 'ignore', '--', 'file')
     yield step('blame', '--since=@1699999999', 'HEAD', '--', 'file')
+    yield step('blame', '--since', '2020-01-01', 'HEAD', '--', 'file')
     yield step('blame', '--since=2001-02-03T04:05:06Z', 'HEAD', '--', 'file')
 
     # One commit can be responsible for lines from two distinct paths.

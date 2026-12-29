@@ -128,7 +128,9 @@ impl Stats {
             let available = width.saturating_sub(6).saturating_sub(digits);
             let max_graph = if opts.stat_graph == 0 { self.largest } else { self.largest.min(opts.stat_graph) };
             let max_name = if opts.stat_name == 0 { self.longest } else { self.longest.min(opts.stat_name) };
-            let reserved = max_graph.min(available.saturating_sub(width.saturating_mul(5) / 8).max(6));
+            // Round down the graph's share, not the name's complementary share.
+            let graph = (width.saturating_mul(3) / 8).saturating_sub(digits).saturating_sub(6);
+            let reserved = max_graph.min(graph.max(6));
             let longest = max_name.min(available.saturating_sub(reserved));
             let bars = max_graph.min(available.saturating_sub(longest));
             let red = opts.colour.slot("old", b"\x1b[31m");

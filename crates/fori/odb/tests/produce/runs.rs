@@ -43,6 +43,15 @@ fn check_pack<H: HashKind>(bytes: &[u8], ids: &[Id<H>]) -> Test {
 fn runs<H: HashKind>() -> Test {
     let (repo, original, mut ids) = fixture::<H>("reuse-runs")?;
     let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let other = Repo::new::<H>("incremental-alternate")?;
+    let opts = fori_odb::StoreOptions { alternates: vec![repo.objects()], ..Default::default() };
+    let alternate = ObjectStore::<H>::open(other.objects(), &opts)?;
+    let loose = alternate.write(ObjectKind::Blob, b"loose")?;
+    let packed = alternate.pack_membership()?;
+    assert!(!packed(&loose)?);
+    for id in &ids {
+        assert!(packed(id)?);
+    }
     let mut opts = PackOptions { delta_base_offset: true, compression: 0, ..Default::default() };
     let mut pack = Vec::new();
     ids.reverse();

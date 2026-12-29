@@ -118,6 +118,11 @@ impl<'a, H: HashKind> Transaction<'a, H> {
         Ok(pairs)
     }
     pub(crate) fn validate(&self) -> Result<()> {
+        // Receive hooks can see objects that disappear on rejection. Even an
+        // empty marker disables publication; never let a wrapper replay this.
+        if std::env::var_os("GIT_QUARANTINE_PATH").is_some() {
+            return Err(Error::invalid("ref updates forbidden inside quarantine environment"));
+        }
         if self.committer.is_empty() || self.committer.iter().any(|b| matches!(b, b'\n' | b'\r' | 0)) {
             return Err(Error::invalid("invalid committer"));
         }
@@ -135,7 +140,7 @@ impl<'a, H: HashKind> Transaction<'a, H> {
                     String::from_utf8_lossy(edit.name.as_bytes())
                 )));
             }
-            if edit.name.is_pseudo() || !(edit.name.is_root() || edit.name.as_bytes().starts_with(b"refs/")) {
+            if !writable(edit.name) {
                 return Err(Error::unsupported("updating special reference"));
             }
             if matches!(edit.change, Change::Set(id) if id.is_null()) {
@@ -149,17 +154,49 @@ impl<'a, H: HashKind> Transaction<'a, H> {
     }
 }
 
-pub(crate) fn mismatch<H: HashKind>(name: &[u8], expected: Expected<'_, H>, old: Option<Id<H>>) -> Error {
-    let name = String::from_utf8_lossy(name);
-    let why = match (expected, old) {
-        (Expected::Missing, _) => "reference already exists".to_owned(),
-        (Expected::Id(want), Some(actual)) => {
-            format!("is at {} but expected {}", actual.hex().as_str(), want.hex().as_str())
-        }
-        (Expected::Id(_), None) => format!("unable to resolve reference '{name}'"),
-        _ => "reference has unexpected old value".to_owned(),
+// A one-level symbolic reference need not be enumerated as a root ref.
+// Restrict extra names to the uppercase REF namespace; arbitrary one-level
+// writes could alias repository metadata on a case-insensitive volume.
+pub(crate) fn writable(name: RefName<'_>) -> bool {
+    let bytes = name.as_bytes();
+    name.is_root()
+        || bytes.starts_with(b"refs/")
+        || (bytes != b"REFS" && bytes.iter().all(u8::is_ascii_uppercase) && bytes.windows(3).any(|w| w == b"REF"))
+}
+
+pub(crate) fn locked_mismatch<H: HashKind>(
+    edit: &Edit<'_, H>,
+    name: &[u8],
+    old: Option<Id<H>>,
+    raw: Option<&crate::Target<H>>,
+) -> Error {
+    let label = String::from_utf8_lossy(edit.name.as_bytes());
+    let Expected::Symbolic(target) = edit.expected else {
+        // The lock failure identifies the requested ref, while failed
+        // resolution identifies the terminal name in the locked chain.
+        let why = match (edit.expected, old) {
+            (Expected::Missing, _) => "reference already exists".to_owned(),
+            (Expected::Id(want), Some(actual)) => {
+                format!("is at {} but expected {}", actual.hex().as_str(), want.hex().as_str())
+            }
+            (Expected::Id(want), None) if raw.is_some() => {
+                format!("reference is missing but expected {}", want.hex().as_str())
+            }
+            (Expected::Id(_), None) => format!("unable to resolve reference '{}'", String::from_utf8_lossy(name)),
+            _ => "reference has unexpected old value".to_owned(),
+        };
+        return Error::invalid(format!("cannot lock ref '{label}': {why}"));
     };
-    Error::invalid(format!("cannot lock ref '{name}': {why}"))
+    let want = String::from_utf8_lossy(target.as_bytes());
+    Error::invalid(match raw {
+        Some(crate::Target::Symbolic(actual)) => {
+            format!("verifying symref target: '{label}': is at {} but expected {want}", String::from_utf8_lossy(actual))
+        }
+        Some(crate::Target::Direct(..)) => {
+            format!("cannot lock ref '{label}': expected symref with target '{want}': but is a regular ref")
+        }
+        None => format!("cannot lock ref '{label}': unable to resolve reference '{label}'"),
+    })
 }
 
 pub(crate) fn duplicate_via(name: &[u8], alias: &[u8]) -> Error {

@@ -24,7 +24,7 @@ pub(crate) struct List {
     custom: bool,
     abbrev: Option<usize>,
     forked: Option<Vec<Vec<u8>>>,
-    pub(crate) columns: bool,
+    pub(crate) columns: Option<crate::column::Mode>,
 }
 
 impl List {
@@ -171,6 +171,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return change::run(ctx, args);
     }
     let mut opts = List { colour: ctx.colour("branch")?, ..Default::default() };
+    let mut columns = None;
     let mut list = false;
     let mut current = false;
     let mut forwarded = Vec::new();
@@ -195,14 +196,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-sort" => forwarded.push(arg.clone()),
             b"--abbrev" => opts.abbrev = None,
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
-            b"--column" | b"--column=column" | b"--column=always" => opts.columns = true,
-            b"--no-column" | b"--column=never" => opts.columns = false,
+            b"--column" => columns = Some(b"always".as_slice()),
+            b"--no-column" => columns = Some(b"never".as_slice()),
+            _ if bytes.starts_with(b"--column=") => columns = bytes.strip_prefix(b"--column="),
             _ if bytes.starts_with(b"--abbrev=") => {
                 let n = revision::number(bytes.strip_prefix(b"--abbrev=").unwrap_or_default())?;
                 opts.abbrev = Some(if n == 0 { usize::MAX } else { n.clamp(4, 64) });
             }
             _ if bytes == b"--forked" || bytes.starts_with(b"--forked=") => {
                 let Some(value) = bytes.strip_prefix(b"--forked=").or_else(|| args.next().map(|a| a.as_bytes())) else {
+                    eprintln!("error: option `forked' requires a value");
                     return Ok(ExitStatus::Usage);
                 };
                 opts.fork(ctx, value)?;
@@ -257,32 +260,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         return Ok(ExitStatus::Success);
     }
-    if opts.columns && opts.verbose != 0 {
-        return Err(Error::invalid("cannot combine verbose and column"));
+    opts.columns = crate::column::Mode::listing(&ctx.repo.config, b"branch", columns)?;
+    if opts.verbose != 0 {
+        if columns.is_some() && opts.columns.is_some() {
+            return Err(Error::invalid("options '--column' and '--verbose' cannot be used together"));
+        }
+        opts.columns = None;
     }
     for_each_ref::branches(ctx, &forwarded, &opts)
-}
-
-pub(crate) fn print_columns(ctx: &mut Context<'_>, lines: &[Vec<u8>]) -> Result<()> {
-    if lines.is_empty() {
-        return Ok(());
-    }
-    let columns = std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(80);
-    let width = lines.iter().map(Vec::len).max().unwrap_or_default().saturating_add(1);
-    let count = (columns.saturating_sub(1) / width).max(1).min(lines.len());
-    let rows = lines.len().div_ceil(count);
-    let mut line = Vec::new();
-    for start in 0..rows {
-        line.clear();
-        let mut padding = 0;
-        for cell in lines.iter().skip(start).step_by(rows) {
-            line.extend(std::iter::repeat_n(b' ', padding));
-            line.extend_from_slice(cell);
-            padding = width.saturating_sub(cell.len());
-        }
-        ctx.line(&line)?;
-    }
-    Ok(())
 }
 
 pub(crate) fn detached<H: HashKind>(
@@ -309,7 +294,16 @@ pub(crate) fn detached<H: HashKind>(
         let name = bytes.trim_ascii_end();
         let mut label = b"(no branch, ".to_vec();
         label.extend_from_slice(action);
-        if let Some(id) = Id::<H>::from_hex(name) {
+        let original = if name == b"detached HEAD" && marker.starts_with("rebase-") {
+            crate::ranges::optional(&git.join(marker).join("orig-head"))?
+        } else {
+            Vec::new()
+        };
+        let original = Id::<H>::from_hex(original.trim_ascii_end());
+        if let Some(id) = original.or_else(|| Id::<H>::from_hex(name)) {
+            if original.is_some() {
+                label.extend_from_slice(b"detached HEAD ");
+            }
             label.extend_from_slice(revision::abbreviated(
                 store,
                 id,

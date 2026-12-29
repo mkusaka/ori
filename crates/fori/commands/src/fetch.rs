@@ -22,6 +22,9 @@ struct Options {
     depth: Option<fori_net::protocol::Depth>,
     atomic: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
+    no_filter: bool,
+    existing_promises: bool,
+    refetch: bool,
     register: bool,
     keep: bool,
     dry_run: bool,
@@ -57,9 +60,37 @@ pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
     action
 }
 
+pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) -> Result<()> {
+    let mut enabled = true; // On-demand unless disabled by configuration or options.
+    for (_, key, value) in ctx.repo.config.entries() {
+        match key {
+            b"fetch.recursesubmodules" if value == Some(b"on-demand") => enabled = true,
+            b"fetch.recursesubmodules" | b"submodule.recurse" => enabled = fori_repo::config_boolean(value)?,
+            _ => (),
+        }
+    }
+    if !requested.unwrap_or(enabled) || ctx.repo.layout.worktree.is_none() {
+        return Ok(());
+    }
+    // A fetched commit can name a child absent from today's index. The
+    // retained repository can still need an on-demand fetch in that case.
+    let modules = ctx.repo.layout.common_dir.join("modules");
+    if modules.try_exists().map_err(|e| Error::io("inspect", &modules, e))? {
+        return Err(Error::unsupported("fetch with retained submodule repositories"));
+    }
+    use crate::submodule::children::require_unpopulated;
+    let reason = "fetch with populated submodule";
+    match ctx.repo.layout.format {
+        Format::Sha1 => require_unpopulated::<Sha1>(ctx, reason),
+        Format::Sha256 => require_unpopulated::<Sha256>(ctx, reason),
+    }
+}
+
 pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
+    let mut recurse = None;
     let mut opts = Options::default();
     let mut all = None;
+    let mut many = false;
     let mut write_graph = None;
     let mut stdin = false;
     let mut positional = Vec::new();
@@ -91,6 +122,11 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
         }
         match opt {
             b"--" => options = false,
+            b"--refetch" => opts.refetch = true,
+            b"--no-filter" => {
+                opts.filter = None;
+                opts.no_filter = true;
+            }
             b"--filter" => {
                 opts.filter = Some(receive::blob_filter(argv.next().ok_or_else(|| Error::invalid("missing filter"))?)?)
             }
@@ -118,11 +154,17 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             b"--write-fetch-head" => opts.no_head = false,
             b"--no-write-fetch-head" => opts.no_head = true,
             b"--all" => all = Some(true),
+            b"-m" | b"--multiple" => many = true,
+            b"--no-multiple" => many = false,
             b"--no-all" => all = Some(false),
             b"--write-commit-graph" => write_graph = Some(true),
             b"--no-write-commit-graph" => write_graph = Some(false),
             b"--no-auto-maintenance" | b"--no-auto-gc" => (),
-            b"--no-recurse-submodules" | b"--recurse-submodules=no" => opts.no_recurse = true,
+            b"--no-recurse-submodules" => recurse = Some(false),
+            b"--recurse-submodules" | b"--recurse-submodules=on-demand" => recurse = Some(true),
+            _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
+                recurse = Some(fori_repo::config_boolean(Some(value))?);
+            }
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--verbose" | b"-v" => opts.verbose = true,
             _ => return Err(Error::unsupported("fetch option")),
@@ -130,6 +172,11 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     }
     let layout = &ctx.repo.layout;
     let config = &ctx.repo.config;
+    if opts.porcelain && recurse == Some(true) {
+        return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
+    }
+    opts.no_recurse = recurse == Some(false) || opts.porcelain;
+    preflight_recursion(ctx, if opts.no_recurse { Some(false) } else { recurse })?;
     if write_graph.unwrap_or(config.boolean("fetch.writecommitgraph", false)?) {
         return Err(Error::unsupported("fetch.writeCommitGraph"));
     }
@@ -141,19 +188,39 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             String::from_utf8_lossy(raw.unwrap_or_default())
         )));
     }
-    if all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?) {
-        if !positional.is_empty() || stdin {
+    let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
+    if all || many && !positional.is_empty() {
+        if all && !positional.is_empty() || stdin {
             return Err(Error::invalid("fetch --all does not take a repository or refspecs"));
         }
+        let mut selected = if all {
+            config::ordered_names(config).collect::<Vec<_>>()
+        } else {
+            let known = config::names(config);
+            for &name in &positional {
+                let group = [b"remotes.".as_slice(), name].concat();
+                if config.entries().any(|(_, key, _)| key.eq_ignore_ascii_case(&group)) {
+                    return Err(Error::unsupported("fetch remote group"));
+                }
+                if !known.contains(name) {
+                    return Err(Error::invalid(format!(
+                        "no such remote or remote group: {}",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+            }
+            std::mem::take(&mut positional)
+        };
+        selected.dedup();
         let mut remotes = Vec::new();
-        for name in config::ordered_names(config) {
+        for name in selected {
             let remote = config::fetch_remote(config, Some(layout), Some(name))?;
             let skip = remote
                 .field(config, b".skipfetchall")?
                 .last()
                 .copied()
                 .or(remote.field(config, b".skipdefaultupdate")?.last().copied());
-            if skip.map(|v| fori_repo::config_boolean(Some(v))).transpose()?.unwrap_or(false) {
+            if all && skip.map(|v| fori_repo::config_boolean(Some(v))).transpose()?.unwrap_or(false) {
                 continue;
             }
             if name.starts_with(b"-") {
@@ -168,7 +235,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
             }
             remotes.push(name);
         }
-        if let [name] = remotes.as_slice() {
+        if all && let [name] = remotes.as_slice() {
             positional.push(*name);
         } else {
             let names: Vec<OsString> =
@@ -179,7 +246,7 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     let mut rest = positional.into_iter();
     let remote = config::fetch_remote(config, Some(layout), rest.next())?;
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
-    let configured_filter = configured_filter.map(receive::blob_filter).transpose()?;
+    let configured_filter = configured_filter.filter(|_| !opts.no_filter).map(receive::blob_filter).transpose()?;
     let promisor = layout.partial_clone.as_deref() == Some(remote.name)
         || std::str::from_utf8(remote.name)
             .ok()
@@ -189,11 +256,12 @@ pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) ->
     if opts.filter.is_some() && !promisor && !config::names(config).contains(remote.name) {
         return Err(Error::unsupported("filtered fetch without named remote"));
     }
+    opts.existing_promises = opts.no_filter && (promisor || layout.partial_clone.is_some());
     opts.register = opts.filter.is_some() && (!promisor || configured_filter.is_none());
     if promisor {
         opts.filter = opts.filter.or(configured_filter);
     }
-    if layout.partial_clone.is_some() && opts.filter.is_none() {
+    if layout.partial_clone.is_some() && opts.filter.is_none() && !opts.no_filter {
         return Err(Error::unsupported("partial fetch without blob:none"));
     }
     if opts.prune_tags.is_none() {
@@ -396,6 +464,8 @@ fn fetch<H: HashKind>(
         }
     };
     let mut options = receive::options::<H>(ctx, opts.keep)?;
+    options.refetch = opts.refetch;
+    options.existing_promises = opts.existing_promises;
     options.explicit_keep(opts.keep);
     if opts.update_shallow {
         options.update_shallow();
@@ -407,7 +477,17 @@ fn fetch<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
+    let plan = match Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store)) {
+        Ok(plan) => plan,
+        Err(err) => {
+            // Git opens FETCH_HEAD before constructing its ref map. Defer
+            // that truncation until we know this isn't a preflight refusal.
+            if matches!(err.reason(), fori_core::Reason::Invalid(_)) && !opts.append && !opts.dry_run && !opts.no_head {
+                fetch_head::<H>(ctx, &[], &remote.url, false)?;
+            }
+            return Err(err);
+        }
+    };
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
@@ -418,6 +498,7 @@ fn fetch<H: HashKind>(
         Vec::new()
     };
     let mut deletions = Vec::with_capacity(stale.len());
+    let mut displayed = false;
     for (name, id) in &stale {
         let name = RefName::qualified(name)?;
         deletions.push(Edit {
@@ -432,7 +513,20 @@ fn fetch<H: HashKind>(
             if opts.porcelain {
                 porcelain(out, b'-', *id, Id::null(), name.as_bytes());
             } else {
-                let _ = writeln!(io::stderr().lock(), " - [deleted] {}", String::from_utf8_lossy(name.as_bytes()));
+                let mut err = io::stderr().lock();
+                if !displayed {
+                    let _ = writeln!(
+                        err,
+                        "From {}",
+                        String::from_utf8_lossy(display_url(&transfer::anonymize(&remote.url)))
+                    );
+                    displayed = true;
+                }
+                let _ = writeln!(
+                    err,
+                    " - [deleted]         (none)     -> {}",
+                    String::from_utf8_lossy(pretty_ref(name.as_bytes()))
+                );
             }
         }
     }
@@ -447,6 +541,35 @@ fn fetch<H: HashKind>(
         }
         effects::refs::publish(ctx, &*refs, &deletions, false)?;
         deletions.clear();
+    }
+    // Legacy servers must explicitly allow requests by object ID. Only
+    // advertised tips count; a peeled tag line is not a ref in its own right.
+    if matches!(&session, transfer::source::Download::Wire(peer) if !peer.allows_unadvertised()) {
+        let mut raw: Vec<_> = rows
+            .iter()
+            .filter(|row| Id::<H>::from_hex(row.source) == Some(row.new) && !row.virtual_tree(empty_tree))
+            .map(|row| row.new)
+            .collect();
+        if !raw.is_empty() {
+            let advertised: std::collections::HashSet<_> = list.advertised().map(|(_, id)| id).collect();
+            raw.retain(|id| !advertised.contains(id));
+        }
+        let mut present = Vec::new();
+        store.probe(&raw, &mut present)?;
+        let mut refused = false;
+        for (id, found) in raw.into_iter().zip(present) {
+            if !found || opts.depth.is_some() {
+                eprintln!("error: Server does not allow request for unadvertised object {id}");
+                refused = true;
+            }
+        }
+        if refused {
+            session.finish().map_err(transfer::transport_error)?;
+            if write_head && !opts.append {
+                fetch_head::<H>(ctx, &[], &remote.url, false)?;
+            }
+            return Ok(ExitStatus::Failure);
+        }
     }
     let wants = rows.iter().filter(|row| !row.virtual_tree(empty_tree)).map(|row| row.new);
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
@@ -489,6 +612,22 @@ fn fetch<H: HashKind>(
         }
     }
     let mut rejected = updates::decide(ctx, &store, &mut rows, empty_tree)?;
+    let mut widths = Vec::new();
+    if !opts.quiet && !opts.porcelain && rows.iter().any(|row| matches!(row.action, Action::Advance | Action::Replace))
+    {
+        let ids: Vec<_> = rows
+            .iter()
+            .flat_map(|row| {
+                if matches!(row.action, Action::Advance | Action::Replace) {
+                    [row.old.unwrap_or_else(Id::null), row.new]
+                } else {
+                    [Id::null(); 2]
+                }
+            })
+            .collect();
+        widths.resize(ids.len(), 0);
+        store.abbreviations(&ids, crate::revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
+    }
     // Git builtin/fetch.c:fetch_and_consume_refs unlocks its own packs
     // before commit_ref_transaction invokes the reference hooks.
     drop((installed, tag_pack));
@@ -502,11 +641,31 @@ fn fetch<H: HashKind>(
             Ok(paths) => paths,
             Err(error) if opts.atomic => {
                 let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
-                vec![path.clone()]
+                vec![fori_refs::Rejection::Locked(path.clone())]
             }
             Err(error) => return Err(error),
         };
-        for path in locked {
+        let mut advised = false;
+        for failure in locked {
+            let path = match failure {
+                fori_refs::Rejection::NameConflict(name) => {
+                    if !advised {
+                        eprintln!(
+                            "error: some local refs could not be updated; try running\n 'git remote prune {}' to remove any old, conflicting branches",
+                            String::from_utf8_lossy(&transfer::anonymize(remote.name))
+                        );
+                        advised = true;
+                    }
+                    let row = rows
+                        .iter_mut()
+                        .find(|r| r.dest.is_some_and(|d| d.as_bytes() == name))
+                        .ok_or_else(|| Error::invalid("unexpected rejected reference"))?;
+                    row.failed = true;
+                    rejected = true;
+                    continue;
+                }
+                fori_refs::Rejection::Locked(path) => path,
+            };
             let name = path
                 .strip_prefix(&ctx.repo.layout.common_dir)
                 .ok()
@@ -521,7 +680,7 @@ fn fetch<H: HashKind>(
             if opts.atomic {
                 // REF_TRANSACTION_ERROR_CREATE_EXISTS: report planned rows,
                 // even though FETCH_HEAD remains empty.
-                report(out, &opts, &rows, &remote.url);
+                report(out, &opts, &rows, &remote.url, displayed, &widths);
                 return Ok(ExitStatus::Code(253));
             }
             let row = rows
@@ -553,7 +712,7 @@ fn fetch<H: HashKind>(
             crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.source))?;
         }
     }
-    report(out, &opts, &rows, &remote.url);
+    report(out, &opts, &rows, &remote.url, displayed, &widths);
     Ok(if rejected { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
@@ -577,11 +736,19 @@ fn display_url(mut url: &[u8]) -> &[u8] {
     if url.len() > 5 { url.strip_suffix(b".git").unwrap_or(url) } else { url }
 }
 
-fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>], url: &[u8]) {
+fn report<H: HashKind>(
+    out: &mut Vec<u8>,
+    opts: &Options,
+    rows: &[Update<'_, H>],
+    url: &[u8],
+    mut displayed: bool,
+    widths: &[usize],
+) {
     if opts.quiet {
         return;
     }
-    let mut displayed = false;
+    let mut widths = widths.as_chunks::<2>().0.iter();
+    let mut hash_range = String::new();
     // Git builtin/fetch.c:refcol_width excludes long lines and updates
     // without a destination from the width estimate.
     let mut width = 10;
@@ -600,11 +767,12 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
         }
     }
     for row in rows {
+        let abbrev = widths.next();
         if row.action == Action::Same && !opts.verbose || row.dest.is_none() && opts.no_head && !opts.dry_run {
             continue;
         }
         let dst = row.dest.map_or(b"FETCH_HEAD".as_slice(), |name| name.as_bytes());
-        let flag = row.action.flag();
+        let flag = if row.failed { b'!' } else { row.action.flag() };
         if opts.porcelain {
             porcelain(out, flag, row.old.unwrap_or_else(Id::null), row.new, dst);
         } else {
@@ -620,6 +788,8 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
             } else {
                 ("branch", row.source)
             };
+            let mut detail = "";
+            hash_range.clear();
             let summary = match row.action {
                 Action::New if row.dest.is_none() => kind,
                 Action::New if kind == "branch" => "[new branch]",
@@ -627,13 +797,35 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
                 Action::New => "[new ref]",
                 Action::Tag => "[tag update]",
                 Action::Same => "[up to date]",
-                Action::Reject => "[rejected]",
-                Action::Advance | Action::Replace => "",
+                Action::Reject => {
+                    detail = if dst.starts_with(b"refs/tags/") {
+                        "  (would clobber existing tag)"
+                    } else {
+                        "  (non-fast-forward)"
+                    };
+                    "[rejected]"
+                }
+                Action::Advance | Action::Replace => {
+                    let sep = if row.action == Action::Replace {
+                        detail = "  (forced update)";
+                        "..."
+                    } else {
+                        ".."
+                    };
+                    if let (Some(old), Some([a, b])) = (row.old, abbrev) {
+                        use std::fmt::Write;
+                        let _ = write!(hash_range, "{:.a$}{sep}{:.b$}", old.hex().as_str(), row.new.hex().as_str());
+                    }
+                    &hash_range
+                }
             };
+            if row.failed {
+                detail = "  (unable to update local ref)";
+            }
             let dst = pretty_ref(dst);
             let _ = writeln!(
                 err,
-                " {} {summary:<17} {:<width$} -> {}",
+                " {} {summary:<17} {:<width$} -> {}{detail}",
                 char::from(flag),
                 String::from_utf8_lossy(source),
                 String::from_utf8_lossy(dst)

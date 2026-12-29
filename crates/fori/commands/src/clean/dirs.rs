@@ -1,7 +1,7 @@
 //! Clean is the one consumer that needs even leafless subtrees. Determine
 //! which directories will be empty before unlinking anything, so -n and -f
 //! report the same roots. Never recursively delete an unexamined subtree.
-use super::{Context, FileStat, HashKind, Options, Snapshot, add, work_path};
+use super::{Context, FileStat, HashKind, Options, Snapshot, work_path};
 use fori_core::{Error, Result};
 use rustix::{
     fd::OwnedFd,
@@ -85,7 +85,7 @@ impl<H: HashKind> Walk<'_, H> {
                 continue;
             }
             let prefix = &self.repo.layout.prefix;
-            if self.opts.specs.is_empty() && !self.path.starts_with(prefix) && !prefix.starts_with(&self.path) {
+            if self.opts.implicit() && !self.path.starts_with(prefix) && !prefix.starts_with(&self.path) {
                 empty = false;
                 continue;
             }
@@ -98,14 +98,12 @@ impl<H: HashKind> Walk<'_, H> {
                 empty = false;
                 continue;
             }
-            let selected = if self.opts.specs.is_empty() {
-                self.path.starts_with(prefix)
-            } else {
-                self.opts.specs.iter().any(|s| add::matches(s, &self.path))
-            };
-            let ignored = !self.opts.all
-                && (self.rules.check(&self.path, true).is_some_and(|m| m.ignored)
-                    || fori_work::ignored_directory(self.repo, &self.path)?);
+            let selected =
+                if self.opts.implicit() { self.path.starts_with(prefix) } else { self.opts.selected(&self.path)? };
+            let ignored = self.opts.excluded(&self.path)
+                || !self.opts.all
+                    && (self.rules.check(&self.path, true).is_some_and(|m| m.ignored)
+                        || fori_work::ignored_directory(self.repo, &self.path)?);
             if ignored && !self.opts.ignored {
                 empty = false;
                 continue;
@@ -146,7 +144,7 @@ pub(super) fn plan<H: HashKind>(
     files: &[(&[u8], FileStat)],
     rules: &fori_repo::Ignore,
 ) -> Result<Vec<Directory>> {
-    if !opts.dirs && opts.specs.is_empty() {
+    if !opts.dirs && opts.implicit() {
         return Ok(Vec::new());
     }
     let root = ctx.root()?;

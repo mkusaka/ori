@@ -15,6 +15,8 @@ pub(crate) struct Options<'a> {
     receive: ReceiveOptions,
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
+    pub(crate) refetch: bool,
+    pub(crate) existing_promises: bool,
     keep: Keep,
     source: Source,
 }
@@ -77,6 +79,8 @@ impl Options<'_> {
     }
 }
 
+mod promises;
+
 pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
     if value == b"blob:none" {
         return Ok(BlobFilter::Omit);
@@ -137,6 +141,8 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
         receive: options,
         algorithm: Algorithm::parse(config)?,
         filter: BlobFilter::Omit,
+        refetch: false,
+        existing_promises: false,
         keep,
         source: Source::Fetch,
     })
@@ -181,7 +187,9 @@ pub(crate) fn try_fetch<H: HashKind>(
         wants.dedup();
     }
     let mut boundary = Boundary::<H>::open(options.dir, depth)?;
-    if depth.is_none() {
+    // --refetch applies a new filter to existing history: neither a local
+    // tip nor a negotiated common commit implies that its blobs are present.
+    if depth.is_none() && !options.refetch {
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
         let mut present = present.into_iter();
@@ -210,7 +218,7 @@ pub(crate) fn try_fetch<H: HashKind>(
     let mut haves = Vec::new();
     // Promisor retrieval uses noop: an existing commit does not imply
     // that its referenced blobs are present in a partial repository.
-    if options.algorithm != Algorithm::Noop {
+    if !options.refetch && options.algorithm != Algorithm::Noop {
         for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
             ranges::ref_pages(refs, prefix, |page| {
                 haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
@@ -283,7 +291,11 @@ pub(crate) fn try_fetch<H: HashKind>(
     };
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
-    let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
+    let verified = if options.existing_promises {
+        incoming.verify_tips(&mut promises::Promises::new(store, boundary.links(store)), &wants)?
+    } else {
+        incoming.verify_tips(&mut boundary.links(store), &wants)?
+    };
     let installed = if loose {
         verified.install_loose()?;
         None

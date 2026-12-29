@@ -173,7 +173,7 @@ fn execute<H: HashKind>(
         if entry.mode == 0o040000 {
             return Err(Error::unsupported("sparse submodule index"));
         }
-        if entry.mode != 0o160000 || !selection.selected(entry.path)? {
+        if !selection.selected(entry.path)? || entry.mode != 0o160000 {
             continue;
         }
         if entry.stage != 0 {
