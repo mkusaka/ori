@@ -8,6 +8,7 @@ pub(super) fn union<H: HashKind>(
     pending: &mut crate::apply::SparseTrees<'_, H>,
     old: Id<H>,
     source: Id<H>,
+    checkout: bool,
     depth: u8,
     budget: &mut usize,
 ) -> Result<Id<H>> {
@@ -39,11 +40,11 @@ pub(super) fn union<H: HashKind>(
                 if seen == incoming {
                     return Err(Error::corrupt("duplicate sparse overlay name"));
                 }
-                if (prior.mode == DIRECTORY) != (item.mode == DIRECTORY) {
+                if !checkout && (prior.mode == DIRECTORY) != (item.mode == DIRECTORY) {
                     return Err(Error::unsupported("sparse overlay directory/file conflict"));
                 }
-                if item.mode == DIRECTORY && prior.id != item.id {
-                    item.id = union(store, pending, prior.id, item.id, depth + 1, budget)?;
+                if item.mode == DIRECTORY && prior.mode == DIRECTORY && prior.id != item.id {
+                    item.id = union(store, pending, prior.id, item.id, checkout, depth + 1, budget)?;
                 }
             }
             entries.insert(name, (item, incoming));

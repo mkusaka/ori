@@ -341,7 +341,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         if opts.recurse || update_current || head.id.is_none() || opts.autostash == Some(true) {
             return Err(Error::unsupported("sparse pull requires ordinary fast-forward"));
         }
-        fetch::Integration::MergeGitlinks
+        if opts.rebase == Some(true) && opts.rebase_args.first().is_some_and(|s| s == "--no-autostash") && !apply {
+            fetch::Integration::Rebase
+        } else {
+            fetch::Integration::MergeGitlinks
+        }
     } else if apply {
         if update_current || opts.recurse || head.id.is_none() || opts.autostash == Some(true) {
             return Err(Error::unsupported("combined apply-backend pull"));

@@ -309,7 +309,7 @@ impl<H: HashKind> fori_diff::PublishTrees<H> for SparseTrees<'_, H> {
 
 pub(super) fn publish_sparse<H: HashKind>(
     ctx: &Context<'_>,
-    mut base: Snapshot<H>,
+    base: Snapshot<H>,
     store: &ObjectStore<H>,
     opts: &Options,
     changes: &[Change],
@@ -323,23 +323,38 @@ pub(super) fn publish_sparse<H: HashKind>(
         let id = trees.leaf(ObjectKind::Blob, bytes)?;
         updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
     }
-    let image = updates.project(ctx, &base)?;
-    let plan = image.splice(&[], &Default::default())?.discard_tree();
-    let (_, payload) = fori_diff::trees_for_splice(&trees, &plan)?;
-    let mut bytes = Vec::new();
-    plan.write(Some(&payload), &mut bytes)?;
-    let collapsed = fori_index::Index::<H>::parse(bytes)?.collapse_sparse(|dir| !rules.includes(dir))?;
-    let reservation = LockedIndex::reserve(ctx, &base)?;
-    base.index = fori_index::Image::open(collapsed, base.timestamp(), false)?;
-    // Replaying the same stages on this projection only fills in stat data.
-    let checked = reservation.bind(base)?.check(ctx, updates)?;
-    checked.publish_sparse(ctx, None, || {
-        trees.commit()?;
+    trees.publish(ctx, base, updates, rules, || {
         if advise {
             crate::sparse_checkout::expansion_advice(ctx);
         }
         if opts.target == Target::Both { worktree(ctx.root()?, changes, &opts.prefix, true) } else { Ok(Vec::new()) }
     })
+}
+
+impl<H: HashKind> SparseTrees<'_, H> {
+    pub(crate) fn publish(
+        self,
+        ctx: &Context<'_>,
+        mut base: Snapshot<H>,
+        updates: Updates<H>,
+        rules: &crate::sparse_checkout::Rules,
+        apply: impl FnOnce() -> Result<Vec<(Vec<u8>, fori_index::StatData)>>,
+    ) -> Result<()> {
+        let image = updates.project(ctx, &base)?;
+        let plan = image.splice(&[], &Default::default())?.discard_tree();
+        let (_, payload) = fori_diff::trees_for_splice(&self, &plan)?;
+        let mut bytes = Vec::new();
+        plan.write(Some(&payload), &mut bytes)?;
+        let collapsed = fori_index::Index::<H>::parse(bytes)?.collapse_sparse(|dir| !rules.includes(dir))?;
+        let reservation = LockedIndex::reserve(ctx, &base)?;
+        base.index = fori_index::Image::open(collapsed, base.timestamp(), false)?;
+        // Replaying the same stages on this projection only fills in stat data.
+        let checked = reservation.bind(base)?.check(ctx, updates)?;
+        checked.publish_sparse(ctx, None, || {
+            self.commit()?;
+            apply()
+        })
+    }
 }
 
 pub(super) fn publish<H: HashKind>(

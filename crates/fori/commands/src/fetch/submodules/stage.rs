@@ -233,6 +233,8 @@ pub(super) fn prepare<H: HashKind>(
         inherit_action(&mut children, action);
     }
     use crate::fetch::Integration;
+    let sparse_rebase =
+        opts.integrate == Integration::Rebase && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     if opts.integrate == Integration::ApplyForward {
         // A fast-forward bypasses rebase. Never publish a fetch and only then
         // discover that replay needs an unsupported mail or conflict shape.
@@ -246,14 +248,15 @@ pub(super) fn prepare<H: HashKind>(
         let from = revision::tree(&store, before, &mut buf)?;
         let to = revision::tree(&store, next, &mut buf)?;
         crate::merge::preflight::incoming(ctx, &store, from, to, None)?;
-    } else if matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
+    } else if sparse_rebase || matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
         // Ordinary pull does not update children. Only let a known
         // obstruction through when merge will diagnose it after fetch.
         if let Some(before) = revision::head::<H>(layout)?.id {
             let mut scratch = Vec::new();
             let from = revision::tree(&store, before, &mut scratch)?;
             let candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
-            let single = opts.integrate == Integration::MergeGitlinks && candidates.clone().count() == 1;
+            let single =
+                (sparse_rebase || opts.integrate == Integration::MergeGitlinks) && candidates.clone().count() == 1;
             if let Some(rules) = crate::sparse_checkout::Rules::open(ctx)? {
                 let row = candidates
                     .clone()
@@ -261,7 +264,10 @@ pub(super) fn prepare<H: HashKind>(
                     .filter(|_| single)
                     .ok_or_else(|| Error::unsupported("sparse pull needs one head"))?;
                 if !crate::ranges::history(ctx, &store)?.is_ancestor(before, row.new)? {
-                    return Err(Error::unsupported("non-fast-forward sparse pull"));
+                    if !sparse_rebase {
+                        return Err(Error::unsupported("non-fast-forward sparse pull"));
+                    }
+                    crate::merge::preflight::sparse_rebase(ctx, &store, before, row.new, &rules)?;
                 }
                 let to = revision::tree(&store, row.new, &mut scratch)?;
                 crate::merge::preflight::sparse_pull(ctx, &store, from, to, &rules)?;

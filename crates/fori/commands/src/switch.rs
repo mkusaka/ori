@@ -1329,6 +1329,7 @@ fn install_checked<H: HashKind>(
     let mut expanded_on_disk = false;
     let mut keep_expanded = Vec::new();
     let mut warn_removed = Vec::new();
+    let mut already_present = Vec::new();
     let mut retained_gitlinks = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
@@ -1491,7 +1492,30 @@ fn install_checked<H: HashKind>(
                 }
                 continue;
             }
+            // A sparse checkout may encounter an already populated new path.
+            // Only adopt identical plain files; never overwrite untracked bytes.
+            if !excluded
+                && !collapsed
+                && operation == Operation::Switch
+                && prior.is_none()
+                && entry.is_none()
+                && !ctx.repo.config.boolean("core.sparsecheckoutcone", false)?
+                && let Some(item) = next.filter(|i| i.mode & 0o170000 == 0o100000)
+                && work.blocker(state.path)?.is_none()
+                && let Some(file) = probe(state.path)?
+                && file.mode & 0o170000 == 0o100000
+                && crate::effects::index::mode(&file, Some(item.mode), policy)? == item.mode
+                && content_id(path, &file, true)? == Some(item.id)
+            {
+                already_present.push(path.to_vec());
+                updates.push(path, Action::Stage(0, item.id, item.mode, file.stat, Default::default()));
+                continue;
+            }
             if !excluded && entry.is_some_and(|e| e.flags.skip_worktree) {
+                if force && !gitlink && next.is_none() && work.stat(state.path)?.is_none() {
+                    updates.push(path, Action::Remove);
+                    continue;
+                }
                 if gitlink || !conflict && index != next || work.stat(state.path)?.is_some() {
                     return Err(Error::unsupported("sparse checkout with stale skip bits"));
                 }
@@ -2007,6 +2031,15 @@ fn install_checked<H: HashKind>(
     let work = if fresh && !prepared.has_filters() { work.initial_population(&ctx.repo.config) } else { work };
     // A hard reset still removes these paths after the sparse check warns.
     let warn_removed = || {
+        if !already_present.is_empty() {
+            eprintln!(
+                "warning: The following paths were already present and thus not updated despite sparse patterns:"
+            );
+            for path in &already_present {
+                eprintln!("\t{}", String::from_utf8_lossy(path));
+            }
+            eprintln!("\nAfter fixing the above paths, you may want to run `git sparse-checkout reapply`.");
+        }
         for path in &warn_removed {
             eprintln!(
                 "error: Path '{}' not uptodate; will not remove from working tree.",

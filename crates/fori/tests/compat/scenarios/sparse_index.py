@@ -1079,6 +1079,50 @@ def cached_sparse_attributes(r):
     assert not (r.root / 'out').exists()
 
 
+def outside_patch(r):
+    for path in ('in/a', 'out/b', 'out/keep'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('out/b', b'changed\n')
+    r.setup('add', '.')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('reset', '--patch', data=b'y\n')
+    assert r.setup('show', ':out/b') == b'base\n'
+    assert not (r.root / 'out').exists()
+    r.write('out/b', b'changed\n')
+    r.setup('add', '--sparse', 'out/b')
+    r.setup('commit', '-qm', 'changed')
+    r.setup('sparse-checkout', 'reapply')
+    yield step('checkout', 'HEAD^', '--patch', data=b'y\n')
+    assert not (r.root / 'out').exists()
+    assert r.setup('show', ':out/b') == b'changed\n'
+
+
+def sparse_present(r):
+    r.write('root', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('sub/added', b'present\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'added')
+    r.setup('sparse-checkout', 'set', '--no-cone', 'sub')
+    r.setup('checkout', '-q', 'HEAD^')
+    r.write('sub/added', b'present\n')
+    yield step('checkout', '-q', 'main')
+    assert (r.root / 'sub/added').read_bytes() == b'present\n'
+    yield step('ls-files', '-t')
+
+
+def resolve_path(r):
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('merge', 'topic')
+    yield step('checkout', 'HEAD^', '--', 'inside/file')
+    assert (r.root / 'inside/file').read_bytes() == b'base\n'
+    yield step('ls-files', '--resolve-undo')
+
+
 def sparse_patch_source(r):
     merge_branches(r)
     r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
@@ -1106,6 +1150,26 @@ def sparse_pull_paths(collapsed, option):
         assert not (r.root / 'in/drop').exists() and not (r.root / 'out').exists()
         yield step('ls-files', '--sparse', '-t')
     return scenario
+
+
+def divergent_pull(r):
+    for name in ('in/local', 'in/remote', 'out/skip'):
+        r.write(name, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'topic')
+    r.write('in/remote', b'remote\n')
+    r.setup('commit', '-qam', 'upstream')
+    r.setup('checkout', '-q', 'main')
+    r.write('in/local', b'local\n')
+    r.setup('commit', '-qam', 'local')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('pull', '--rebase', '.', 'topic')
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
+    assert (r.root / 'in/remote').read_bytes() == b'remote\n'
+    assert (r.root / 'in/local').read_bytes() == b'local\n'
+    assert not (r.root / 'out').exists()
+    yield step('ls-files', '--sparse', '-t')
 
 
 def pull_sparse(r):
@@ -1279,6 +1343,10 @@ cases['sparse.pull-paths'] = sparse_pull_paths(False, '--ff-only')
 cases['sparse.pull-collapsed'] = sparse_pull_paths(True, '--ff-only')
 cases['sparse.pull-rebase'] = sparse_pull_paths(True, '--rebase')
 cases['sparse.patch-source'] = sparse_patch_source
+cases['sparse.patch-excluded'] = outside_patch
+cases['sparse.already-present'] = sparse_present
+cases['sparse.pull-divergent'] = divergent_pull
+cases['sparse.resolve-path'] = resolve_path
 cases['sparse.delta'] = sparse_delta
 cases['sparse.cone-change'] = sparse_cone_change
 cases['sparse.cached-attributes'] = cached_sparse_attributes

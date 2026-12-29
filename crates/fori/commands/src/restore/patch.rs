@@ -320,12 +320,66 @@ fn select<H: HashKind>(
     } else {
         Some(Worktree::open(ctx.root()?, &ctx.repo.config)?)
     };
+    let tree = if tree.is_some() || matches!(destination, Destination::Work | Destination::Apply) {
+        tree
+    } else {
+        revision::head::<H>(&ctx.repo.layout)?.id.map(|id| revision::tree(&objects, id, &mut Vec::new())).transpose()?
+    };
+    let mut expand = false;
+    let rules = snapshot.sparse_rules(ctx, true)?;
+    if let Some(rules) = &rules
+        && matches!(destination, Destination::Index | Destination::ApplyBoth | Destination::Both)
+    {
+        crate::merge::preflight::index(ctx, &snapshot.index)?;
+        fori_diff::staged(&Store(&objects), tree, &snapshot.index, fori_diff::Intent::Show, |change| {
+            if !rules.includes(change.path) {
+                if !matches!((change.before, change.after), (Some(a),Some(b)) if a.mode == b.mode && a.mode & 0o170000 == 0o100000)
+                {
+                    return Err(Error::unsupported("interactive structural sparse patch"));
+                }
+                expand = true;
+            }
+            Ok(())
+        })?;
+    } else {
+        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+    }
+    let snapshot = if expand { crate::sparse_checkout::expand_snapshot(ctx, snapshot)?.0 } else { snapshot };
     let files = collect(ctx, &objects, &snapshot, work.as_ref(), destination, spec, tree)?;
+    if expand
+        && let Some(rules) = &rules
+        && files.iter().any(|file| rules.includes(&file.name))
+    {
+        return Err(Error::unsupported("mixed interactive sparse patch"));
+    }
+    if expand && work.is_some() && (files.len() > 1 || files.iter().any(|file| file.stat.is_some())) {
+        return Err(Error::unsupported("multiple or populated excluded worktree patches"));
+    }
+    let advise = expand && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
     if files.is_empty() {
         ctx.line(b"No changes.")?;
         return Ok(ExitStatus::Success);
     }
     let choices = interact(ctx, &objects, files, destination, unified).map_err(after_input)?;
+    if expand
+        && !choices.is_empty()
+        && let Some(rules) = &rules
+    {
+        if advise {
+            crate::sparse_checkout::expansion_advice(ctx);
+        }
+        let mut trees = crate::apply::SparseTrees::new(&objects);
+        let mut updates = Updates::for_image(&snapshot);
+        for choice in choices {
+            if choice.mode == 0 || choice.work_only || work.is_some() {
+                return Err(Error::invalid("unexpected sparse patch selection"));
+            }
+            let id = trees.leaf(ObjectKind::Blob, &choice.data)?;
+            updates.push(&choice.name, Action::Stage(0, id, choice.mode, Default::default(), Default::default()));
+        }
+        trees.publish(ctx, snapshot, updates, rules, || Ok(Vec::new())).map_err(after_input)?;
+        return Ok(ExitStatus::Success);
+    }
     install(
         ctx,
         &objects,
@@ -367,6 +421,7 @@ pub(crate) fn stash<H: HashKind>(
         originals.insert(change.path.to_vec(), change.before);
         Ok(())
     })?;
+    crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
     let files = collect(ctx, objects, &snapshot, Some(&work), Destination::Stash, spec, Some(base))?;
     if files.is_empty() {
         ctx.line(b"No local changes to save")?;
@@ -444,29 +499,10 @@ fn collect<H: HashKind>(
     work: Option<&Worktree>,
     destination: Destination,
     spec: Pathspec,
-    source: Option<Id<H>>,
+    tree: Option<Id<H>>,
 ) -> Result<Vec<File<H>>> {
     working::check_write_config(ctx)?;
-    let sparse = snapshot.sparse_rules(ctx, true)?;
-    if sparse.is_some() && matches!(destination, Destination::Index | Destination::ApplyBoth | Destination::Both) {
-        crate::merge::preflight::index(ctx, &snapshot.index)?;
-    } else {
-        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
-    }
-    let tree = if source.is_some() || matches!(destination, Destination::Stash | Destination::Apply) {
-        source
-    } else if destination == Destination::Work {
-        None
-    } else {
-        revision::head::<H>(&ctx.repo.layout)?.id.map(|id| revision::tree(objects, id, &mut Vec::new())).transpose()?
-    };
-    let leaves = if let Some(rules) = &sparse {
-        fori_diff::staged(&Store(objects), tree, &snapshot.index, fori_diff::Intent::Show, |change| {
-            if !rules.includes(change.path) {
-                return Err(Error::unsupported("interactive patch changes sparse directory"));
-            }
-            Ok(())
-        })?;
+    let leaves = if snapshot.index.extension(b"sdir").is_some() {
         Leaves::explicit(&Store(objects), tree, &snapshot.index)?
     } else {
         Leaves::read(&Store(objects), tree)?
@@ -494,13 +530,16 @@ fn collect<H: HashKind>(
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });
-        if destination == Destination::Work && source.is_none() {
+        if destination == Destination::Work && tree.is_none() {
             old = index;
         }
         let mut new = index;
         let mut after = Vec::new();
         let mut stat = None;
-        if let Some(work) = &work {
+        let skipped = e.is_some_and(|entry| entry.flags.skip_worktree);
+        if let Some(work) = &work
+            && !skipped
+        {
             let path = RepoPath::new(name)?;
             stat = work.stat(path)?;
             if old == index
@@ -526,6 +565,12 @@ fn collect<H: HashKind>(
         if old == new {
             continue;
         }
+        if skipped
+            && let Some(work) = &work
+            && work.stat(RepoPath::new(name)?)?.is_some()
+        {
+            return Err(Error::unsupported("materialized interactive sparse path"));
+        }
         if old.into_iter().chain(new).any(|v| !matches!(v.mode, 0o100644 | 0o100755))
             || old.zip(new).is_some_and(|(a, b)| a.mode != b.mode)
         {
@@ -535,7 +580,7 @@ fn collect<H: HashKind>(
         if let Some(old) = old {
             objects.read(&old.id, &mut before)?;
         }
-        if work.is_none()
+        if (work.is_none() || skipped)
             && let Some(new) = new
         {
             objects.read(&new.id, &mut after)?;
@@ -630,6 +675,20 @@ fn interact<H: HashKind>(
             pieces.assemble_reverse()?
         };
         if !hunks.is_empty() {
+            if matches!(destination, Destination::ApplyBoth | Destination::Both)
+                && file.stat.is_none()
+                && file.old.is_some()
+                && file.new.is_some()
+            {
+                if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                    crate::sparse_checkout::expansion_advice(ctx);
+                }
+                eprintln!("error: {}: No such file or directory", String::from_utf8_lossy(path));
+                ctx.out.write_all(&header).map_err(output_error)?;
+                ctx.out.write_all(&hunks).map_err(output_error)?;
+                ctx.line(b"")?;
+                break;
+            }
             let image = if forward { &file.before } else { &file.after };
             let data = crate::apply::selected(image, &hunks, !forward, true)?
                 .ok_or_else(|| Error::invalid("patch does not apply"))?;

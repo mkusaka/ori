@@ -304,7 +304,18 @@ fn select<'a, H: HashKind>(
             if probe(RepoPath::new(name)?)?.is_some() {
                 return Err(Error::unsupported("materialized sparse restore"));
             }
-            if target.is_none_or(|item| item == value(entry)) || !spec.matches(path, None)? {
+            // An incoming file displaces its skipped descendants (and vice versa)
+            // only in the checked logical worktree overlay, never by a row splice.
+            if target.is_none() {
+                if !opts.overlay
+                    || !opts.staged
+                    || !opts.work
+                    || index.extension(b"sdir").is_some()
+                    || !source.conflicts_with_selection(path, &spec)?
+                {
+                    continue;
+                }
+            } else if target == Some(value(entry)) || !spec.matches(path, None)? {
                 continue;
             }
             // Replacing a skipped leaf from a tree clears its skip bit. A
@@ -327,10 +338,12 @@ fn select<'a, H: HashKind>(
         if let Some(rules) = &rules
             && cached.is_none()
         {
-            if !rules.includes(path) || conflict {
+            if !rules.includes(path) {
                 return Err(Error::unsupported("restore excluded sparse addition or conflict"));
             }
-            index.check_sparse_addition(path)?;
+            if !conflict {
+                index.check_sparse_addition(path)?;
+            }
         }
         if target.is_some_and(|item| item.id.is_null()) {
             return Err(Error::unsupported("restore null object id"));
@@ -350,7 +363,10 @@ fn select<'a, H: HashKind>(
             // A missing side in no-overlay mode removes only the worktree file.
             cached = cached.or(first);
         }
-        if conflict && opts.staged {
+        if conflict
+            && opts.staged
+            && (!opts.work || opts.source.is_none() || target.is_none_or(|item| item.mode & 0o170000 != 0o100000))
+        {
             return Err(Error::unsupported("restore conflicted index"));
         }
         paths.push(PathState {
@@ -390,7 +406,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let mut budget = 256usize * 1024 * 1024;
     let trees = Store(&objects).materialize(ctx)?;
     let source = if base.index.extension(b"sdir").is_some() {
-        if !sparse || base.index.conflicts().len() != 0 {
+        if !sparse || base.index.conflicts().len() != 0 && !(opts.work && opts.staged && opts.source.is_some()) {
             return Err(Error::unsupported("restore inactive or unmerged sparse index"));
         }
         let mut leaves = Leaves::default();
@@ -436,7 +452,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                             if !trees.can_skip_subtrees() {
                                 return Err(Error::unsupported("sparse overlay with replacements"));
                             }
-                            overlay::union(&Store(&objects), &mut pending, entry.id, id, 0, &mut budget)?
+                            overlay::union(&Store(&objects), &mut pending, entry.id, id, opts.work, 0, &mut budget)?
                         } else {
                             id
                         };

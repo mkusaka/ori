@@ -43,6 +43,8 @@ fn main() -> Test {
         Fixture::new(hash)?.menu()?;
         Fixture::new(hash)?.racy_cache_tree()?;
         Fixture::new(hash)?.sparse_overlay()?;
+        Fixture::new(hash)?.sparse_trees()?;
+        Fixture::new(hash)?.sparse_file_overlay()?;
         println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
@@ -762,6 +764,56 @@ echo post >>.git/seen"#,
         assert_eq!(self.setup(&["show", ":out/sub/keep"])?.stdout, b"destination\n");
         assert_eq!(self.setup(&["show", ":out/sub/new"])?.stdout, b"source\n");
         self.setup(&["write-tree"])?;
+        self.setup(&["fsck", "--strict", "--no-dangling"])?;
+        Ok(())
+    }
+
+    fn sparse_trees(&self) -> Test {
+        for dir in ["in", "out/sub"] {
+            fs::create_dir_all(self.dir.join(dir))?;
+        }
+        for name in ["in/a", "out/b", "out/sub/keep"] {
+            self.write(name, b"base\n")?;
+        }
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "base"])?;
+        self.setup(&["checkout", "-qb", "other"])?;
+        self.write("in/new", b"new\n")?;
+        self.write("out/new", b"new\n")?;
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "incoming"])?;
+        self.setup(&["checkout", "-q", "main"])?;
+        self.write("out/b", b"local\n")?;
+        self.setup(&["commit", "-qam", "local"])?;
+        self.setup(&["sparse-checkout", "set", "--sparse-index", "in"])?;
+        self.driver(&["read-tree", "-mu", "HEAD^", "HEAD", "other"])?;
+        assert_eq!(fs::read(self.dir.join("in/new"))?, b"new\n");
+        assert_eq!(self.setup(&["show", ":out/b"])?.stdout, b"local\n");
+        assert_eq!(self.setup(&["show", ":out/new"])?.stdout, b"new\n");
+        self.setup(&["fsck", "--strict", "--no-dangling"])?;
+        self.setup(&["commit", "-qm", "combined"])?;
+        self.driver(&["read-tree", "--prefix=in/sub", "-u", "HEAD:out"])?;
+        assert_eq!(fs::read(self.dir.join("in/sub/b"))?, b"local\n");
+        assert!(!self.dir.join("out").exists());
+        self.setup(&["fsck", "--strict", "--no-dangling"])?;
+        Ok(())
+    }
+
+    fn sparse_file_overlay(&self) -> Test {
+        fs::create_dir_all(self.dir.join("in"))?;
+        fs::create_dir_all(self.dir.join("out"))?;
+        self.write("in/a", b"base\n")?;
+        self.write("out/name", b"file\n")?;
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "file"])?;
+        self.setup(&["rm", "-q", "out/name"])?;
+        fs::create_dir_all(self.dir.join("out/name"))?;
+        self.write("out/name/child", b"child\n")?;
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "directory"])?;
+        self.setup(&["sparse-checkout", "set", "--sparse-index", "in"])?;
+        self.driver(&["checkout", "HEAD^", "--", "."])?;
+        assert_eq!(fs::read(self.dir.join("out/name"))?, b"file\n");
         self.setup(&["fsck", "--strict", "--no-dangling"])?;
         Ok(())
     }

@@ -118,6 +118,47 @@ pub(crate) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::
     check(ctx, image, pull, false)
 }
 
+// Rehearse the sole local pick against the private fetch store. Longer series
+// need a checked pending tree for each intermediate checkout.
+pub(crate) fn sparse_rebase<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    before: Id<H>,
+    next: Id<H>,
+    rules: &crate::sparse_checkout::Rules,
+) -> Result<()> {
+    let mut buf = Vec::new();
+    if objects.read(&before, &mut buf)? != ObjectKind::Commit {
+        return Err(Error::corrupt("invalid pull tip"));
+    }
+    let local = fori_history::Commit::<H>::parse(&buf)?;
+    let mut parents = local.parents();
+    let parent = parents.next().ok_or_else(|| Error::unsupported("sparse root rebase"))?;
+    if parents.next().is_some() || !crate::ranges::history(ctx, objects)?.is_ancestor(parent, next)? {
+        return Err(Error::unsupported("sparse rebase requires one local commit"));
+    }
+    let base = crate::revision::tree(objects, parent, &mut Vec::new())?;
+    let onto = crate::revision::tree(objects, next, &mut Vec::new())?;
+    let snapshot = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+    fori_diff::tree_to_tree(&stage::Store(objects), Some(base), Some(local.tree), |change| {
+        if !replacement(&change) || !rules.includes(change.path) || cleaner.would_convert(change.path)? {
+            return Err(Error::unsupported("structural, filtered or excluded local rebase edit"));
+        }
+        Ok(())
+    })?;
+    let mut replay = super::replay_trees(&ctx.repo, objects, &snapshot.index, local.tree)?;
+    let result = replay([base, onto, local.tree], &super::settings(&ctx.repo.config)?, &Plan::default())?;
+    if !result.plan.clean()
+        || !result.plan.blobs.is_empty()
+        || detach(ctx, objects, local.tree, onto, &result.plan)?.is_none()
+    {
+        return Err(Error::unsupported("sparse rebase conflict or obstruction"));
+    }
+    target(ctx, objects, onto, result.root, Some(&result.plan))?;
+    target(ctx, objects, local.tree, result.root, Some(&result.plan))
+}
+
 // Fetch still owns a private object store here. Do not publish a tip that needs
 // a sparse boundary change or a checkout of a nested repository.
 pub(crate) fn sparse_pull<H: HashKind>(
@@ -204,9 +245,9 @@ fn check<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: boo
 }
 
 /// Look up attributes in the proposed tree without installing any objects.
-pub(super) struct Proposed<'a, H: HashKind> {
-    pub(super) trees: &'a stage::Materialize<'a, H>,
-    pub(super) plan: Option<&'a Plan<H>>,
+pub(crate) struct Proposed<'a, H: HashKind> {
+    pub(crate) trees: &'a stage::Materialize<'a, H>,
+    pub(crate) plan: Option<&'a Plan<H>>,
 }
 impl<H: HashKind> ReadTrees<H> for Proposed<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
