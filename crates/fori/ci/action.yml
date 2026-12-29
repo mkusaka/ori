@@ -1,6 +1,9 @@
 name: Native fori build
 description: Install pinned Rust and upstream Git, build fori when needed
 inputs:
+  dynamic:
+    description: Also build a separate Linux executable for LD_PRELOAD tests
+    default: 'false'
   mode:
     description: lint, tests, controls or release
     default: release
@@ -23,8 +26,31 @@ runs:
         path: |
           ~/.cargo/registry
           crates/fori/target
-        key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock') }}
+        key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock', 'crates/fori/.cargo/config.toml') }}
     - if: inputs.mode == 'release'
       shell: bash
       working-directory: crates/fori
-      run: cargo build --locked --release -p fori
+      run: |
+        host=$(rustc -vV | awk '/^host:/ {print $2}')
+        flags=()
+        if [[ "${FORI_FRAME_POINTERS:-}" == true ]]; then
+          flags+=(--config 'target."cfg(unix)".rustflags=["-Cforce-frame-pointers=yes"]')
+        fi
+        cargo build --locked --release -p fori "${flags[@]}"
+        # Keep existing paths for the CLI, instrumentation and watcher builds.
+        test -x "target/$host/release/fori"
+        mkdir -p target/release
+        for bin in fori fori-watch; do ln -sfn "../$host/release/$bin" "target/release/$bin"; done
+        test target/release/fori -ef "target/$host/release/fori"
+        if [[ "$RUNNER_OS" == Linux ]]; then bash ci/static.sh target/release/fori; fi
+    - if: inputs.mode == 'release' && inputs.dynamic == 'true' && runner.os == 'Linux'
+      shell: bash
+      working-directory: crates/fori
+      env:
+        RUSTFLAGS: -C target-feature=-crt-static
+      run: |
+        host=$(rustc -vV | awk '/^host:/ {print $2}')
+        cargo build --locked --release --target-dir target-dynamic -p fori
+        exe="$PWD/target-dynamic/$host/release/fori"
+        readelf -lW "$exe" | grep INTERP || { echo 'needs a dynamic build' >&2; exit 1; }
+        echo "FORI=$exe" >> "$GITHUB_ENV"

@@ -60,9 +60,11 @@ def describe(program, prefix):
         text = p.stdout.decode(errors="replace")
         if tool.startswith("readelf"):
             info.update(
+                pie=bool(re.search(r"Type:\s+DYN", text)),
                 interpreter="INTERP" in text,
                 needed=re.findall(r"Shared library: \[(.*?)\]", text),
                 relative=text.count("_RELATIVE "),
+                packed_relative=".relr.dyn" in text,
                 relro="GNU_RELRO" in text,
                 now="BIND_NOW" in text or "Flags: NOW" in text,
             )
@@ -147,6 +149,8 @@ def measure(args, root, launcher, commands, probe, summarize):
     programs = {**controls(root), "git": bench.A, "fori": args.b}
     if args.static:
         programs["static"] = args.static
+    if args.variant:
+        programs["variant"] = args.variant
     images = {k: describe(v, args.out / k) for k, v in programs.items()}
     (args.out / "images.json").write_text(json.dumps(images, indent=2))
     if args.static and (images["static"]["interpreter"] or images["static"]["needed"]):
@@ -171,9 +175,7 @@ def measure(args, root, launcher, commands, probe, summarize):
                 ref = out.stdout, out.stderr
             if ref is not None and (out.stdout, out.stderr) != ref:
                 raise RuntimeError(f"{name}: {side} output differs")
-            arms[side] = probe(
-                cmd, args.out / f"{name}-{side}", root, False, static=side == "static"
-            )
+            arms[side] = probe(cmd, args.out / f"{name}-{side}", root, False)
             arms[side]["samples"] = []
         order = list(runs)
         for i in range(1 if bench.TINY else 20):

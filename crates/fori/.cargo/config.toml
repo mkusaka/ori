@@ -1,0 +1,7 @@
+# Separate host tools from target crates even for native builds. Otherwise
+# +crt-static would also apply to build scripts and proc macros.
+[build]
+target = "host-tuple"
+
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))']
+rustflags = ["-Ctarget-feature=+crt-static", "-Crelocation-model=pic"]

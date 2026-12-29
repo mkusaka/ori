@@ -133,10 +133,22 @@ command and binary (no retired instruction or loader passes).
 on each runner. `startup.py --floor` reports wait4 minor and major faults,
 peak RSS, `floor.json` samples and ELF or Mach-O metadata in `images.json`.
 Faults are not distinct pages touched. The GNU jobs additionally compare a
-separate static PIE (`--static PATH`), built with an explicit target to leave
-host tools unaffected. They do not change the production build. Static malloc
-counts are unavailable; Memcheck interposition would give misleading results.
+non-PIE static image (`--static PATH`) against the production static PIE,
+using a separate target directory. Memcheck cannot interpose static malloc:
+for static images `count.py` instead counts Callgrind calls to public glibc
+allocation functions, including internal calls to those entries. This differs
+from the dynamic Memcheck metric. No allocator symbols is an error.
 `checks.json` exercises `~user` in `core.hooksPath`, literal grep under C and
 UTF-8, and a separate Rust localhost resolver linked with the same settings.
 Those probes cannot establish support for remote NSS providers such as LDAP.
 For local runs export `RUSTC=$(rustup which rustc)` before changing `HOME`.
+Two separate branch experiments use `--floor --variant PATH` instead of
+`--static`: `fori-ci/profile-start-layout-*` tests GNU packed relative
+relocations or Apple chained fixups with unused dylibs stripped;
+`fori-ci/profile-start-size-*` tests `opt-level=s`. The flags apply only to
+the alternate build, not the baseline. The GNU layout variant is dynamic,
+so compare with a dynamic control, not just the static baseline.
+`fori-ci/profile-start-history-*` runs `log-1 log-20 show` on both the
+small fixture and `--size linux` (artifacts in `startup/linux/`).
+Check `images.json` and the raw
+linker reports before attributing any difference to layout.

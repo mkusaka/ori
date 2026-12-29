@@ -8,8 +8,18 @@ if [[ $OSTYPE == darwin* ]]; then
 else
   log=$(mktemp)
   trap 'rm -f "$log"' EXIT
-  valgrind --tool=memcheck --leak-check=no --log-file="$log" "$1" rev-parse HEAD >/dev/null || true
-  awk '/total heap usage/ {print "Allocations:", $5}' "$log"
+  if readelf -lW "$1" | grep -q INTERP; then
+    valgrind --tool=memcheck --leak-check=no --log-file="$log" "$1" rev-parse HEAD >/dev/null
+    awk '/total heap usage/ {print "Allocations:", $5}' "$log"
+  else
+    PYTHONPATH="$(dirname "$0")/../bench" python3 - "$1" <<'PY'
+import count, sys, tempfile
+from pathlib import Path
+with tempfile.TemporaryDirectory() as root:
+    print('Allocator calls (Callgrind):', count.static_allocations(
+        [sys.argv[1], 'rev-parse', 'HEAD'], Path('/dev/null'), lambda: None, root))
+PY
+  fi
   perf=$(find /usr/lib/linux-tools -name perf -type f 2>/dev/null | sort -V | tail -1)
   if [[ -n $perf ]] && "$perf" stat -x, -e instructions -o "$log" -- "$1" rev-parse HEAD >/dev/null && grep -q '^[0-9]' "$log"; then
     awk -F, '/^[0-9]+,/ {print "Instructions:", $1}' "$log"

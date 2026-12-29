@@ -1,6 +1,6 @@
 """Run from the fori workspace. Unknown licence expressions fail closed."""
 
-import json, re, subprocess
+import json, re, subprocess, tomllib
 from pathlib import Path
 
 ALLOWED = {
@@ -68,6 +68,17 @@ for target in TARGETS:
             licences[name] = licence
 metadata = json.loads(subprocess.check_output(["cargo", "metadata", "--locked", "--no-deps", "--format-version", "1"]))
 errors = []
+# Cargo metadata covers Rust dependencies, not the system archive. Keep this
+# separate: it is not permission to add arbitrary LGPL crate dependencies.
+config = tomllib.loads(Path('.cargo/config.toml').read_text())
+gnu = config['target']['cfg(all(target_os = "linux", target_env = "gnu"))']
+if config['build']['target'] != 'host-tuple' or '-Ctarget-feature=+crt-static' not in gnu['rustflags']:
+    errors.append('unexpected GNU linking policy')
+notice = Path('BUILD.md').read_text()
+for term in ('glibc', 'LGPL-2.1-or-later', 'relink', 'GCC Runtime Library Exception'):
+    if term not in notice:
+        errors.append('missing static runtime notice: ' + term)
+print('Linux GNU: static glibc (LGPL-2.1-or-later); see BUILD.md for relinking requirements')
 for name, licence in licences.items():
     if not allowed(licence):
         errors.append(f"{name}: {licence}")

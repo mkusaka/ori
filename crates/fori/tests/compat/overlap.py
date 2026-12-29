@@ -51,6 +51,10 @@ TRACE = r'''
 #define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT,#f))
 #define RECORD(f)
 #endif
+__attribute__((constructor)) static void loaded(void) {
+    const char *probe = getenv("OV_PROBE");
+    if (probe && mkdir(probe,0700)) _exit(125);
+}
 static void gate(const char *kind, const char *path) {
     int saved = errno;
     const char *fd = getenv("OV_TRACE_FD");
@@ -116,6 +120,18 @@ def build_trace(base):
     flags = ['-dynamiclib'] if darwin else ['-shared', '-ldl']
     sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
     return {'DYLD_INSERT_LIBRARIES' if darwin else 'LD_PRELOAD': str(lib)}
+
+
+def require_dynamic(exe, trace, base):
+    # A static PIE can look like a shared library but ignore LD_PRELOAD.
+    # Test the loader itself before creating any fixtures.
+    probe = base / 'loaded'
+    result = sp.run([exe, '--version'], cwd=base, stdout=sp.DEVNULL, timeout=TIMEOUT,
+                    env=dict(os.environ, **trace, OV_PROBE=str(probe)))
+    if not probe.is_dir():
+        raise SystemExit(f'{exe} needs a dynamic build for file interposition')
+    probe.rmdir()
+    result.check_returncode()
 
 
 def check(ok, detail):
@@ -717,6 +733,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='overlap-') as td:
         base = Path(td).resolve()
         trace = build_trace(base)
+        for exe in (FORI, GIT):
+            require_dynamic(exe, trace, base)
         seeds = {table: Repo(base / str(table), GIT, trace, table) for table in (False, True)}
         r = Repo(base / 'negative', GIT, trace, False, seeds[False])
         check(r.git('--version') == b'git version 2.98.0', 'expected Git 2.98.0')

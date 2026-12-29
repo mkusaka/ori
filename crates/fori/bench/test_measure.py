@@ -17,6 +17,25 @@ import shards
 
 
 class Measurement(unittest.TestCase):
+    def test_static_allocator_edges(self):
+        lines = [
+            "cfn=malloc",
+            "calls=17 0",
+            "cfn=_int_malloc",
+            "calls=3 42",
+            "cfn=__libc_calloc",
+            "calls=2 0",
+            "cfn=realloc",
+            "calls=1 4",
+            "cfn=free",
+            "calls=8 1",
+        ]
+        self.assertEqual(count.allocation_calls(lines), 20)
+        with patch.object(sp, "check_output", return_value=b"LOAD\nINTERP"):
+            self.assertFalse(count.static_image("dynamic"))
+        with patch.object(sp, "check_output", return_value=b"LOAD\nGNU_RELRO"):
+            self.assertTrue(count.static_image("static"))
+
     def test_selection(self):
         for mode in ("bench", "profile", "counts"):
             all_rows = shards.plan(mode, "")

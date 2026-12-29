@@ -108,6 +108,8 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
+        with:
+          dynamic: true
       - name: Compare concurrent writer pairs at file checkpoints
         shell: bash
         run: python3 -u crates/fori/tests/compat/overlap.py -j 3 2>&1 | tee overlap.txt

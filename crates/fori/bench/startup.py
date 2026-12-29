@@ -1,4 +1,4 @@
-"""Compare fresh processes on one immutable, small fixture, including loader controls."""
+"""Compare fresh processes on one immutable fixture, including loader controls."""
 
 import argparse
 import json
@@ -19,6 +19,7 @@ COMMANDS = {
     "discover": "rev-parse --git-dir",
     "head": "rev-parse HEAD",
     "log-1": "log -1",
+    "log-20": "log -20",
     "show": "show",
     "merge-base": "merge-base HEAD HEAD~24",
     "for-each-ref": "for-each-ref",
@@ -40,7 +41,7 @@ def config_opens(lines):
     return sum(bool(opened.search(line)) for line in lines)
 
 
-def probe(cmd, prefix, root, counts_only, *, static=False):
+def probe(cmd, prefix, root, counts_only):
     # Loader diagnostics, allocations, instructions and file probes must not
     # perturb each other or the timed process. Never dump the environment.
     data = Path(os.devnull)
@@ -50,7 +51,9 @@ def probe(cmd, prefix, root, counts_only, *, static=False):
 
     if bench.LINUX:
         cache = prefix.with_suffix(".cg")
-        row = count.linux(cmd, data, reset, root, cachegrind=cache, static=static)
+        row = count.linux(
+            cmd, data, reset, root, cachegrind=cache, static=count.static_image(cmd[0])
+        )
         with prefix.with_suffix(".functions").open("wb") as out:
             sp.run(
                 ["cg_annotate", "--auto=no", "--threshold=0", cache],
@@ -106,7 +109,7 @@ def summarize(row):
 
 def collect(args, root):
     bench.environment(root)
-    repo = bench.fixture("small", root)
+    repo = bench.fixture(args.size, root)
     os.chdir(repo)
     cases.history(bench.git, bench.TINY)
     bench.git("update-index", "--refresh")
@@ -183,6 +186,7 @@ def main():
     parser.add_argument("--b", type=Path, required=True)
     parser.add_argument("--ops", nargs="+", choices=COMMANDS, default=list(COMMANDS))
     parser.add_argument("--out", type=Path, default=Path("startup"))
+    parser.add_argument("--size", choices=("small", "linux"), default="small")
     parser.add_argument(
         "--counts-only",
         action="store_true",
@@ -194,9 +198,20 @@ def main():
         help="add empty C/Rust programs and report page faults",
     )
     parser.add_argument(
-        "--static", type=Path, help="GNU static PIE for the floor experiment"
+        "--static",
+        type=Path,
+        help="alternate static GNU executable for the floor experiment",
+    )
+    parser.add_argument(
+        "--variant", type=Path, help="alternate dynamic binary for the floor experiment"
     )
     args = parser.parse_args()
+    if args.variant:
+        if not args.floor or args.static:
+            parser.error(
+                "--variant requires --floor and cannot be combined with --static"
+            )
+        args.variant = args.variant.resolve()
     if args.floor and args.counts_only:
         parser.error("--floor requires timing")
     if args.static:

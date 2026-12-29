@@ -53,40 +53,62 @@ jobs:
     timeout-minutes: 25
     env:
       RUSTUP_TOOLCHAIN: 1.100.1
-      OPS: ${{ inputs.operations }}
+      OPS: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-history-') && 'log-1 log-20 show' || inputs.operations }}
       FLOOR: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-floor') }}
+      LAYOUT: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-layout-') }}
+      SIZE_OPT: ${{ startsWith(github.ref_name, 'fori-ci/profile-start-size-') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
       - uses: ./crates/fori/ci
-      - if: runner.os == 'Linux' && env.FLOOR == 'true'
+      - if: (runner.os == 'Linux' && env.FLOOR == 'true') || env.LAYOUT == 'true' || env.SIZE_OPT == 'true'
         shell: bash
         working-directory: crates/fori
         run: |
           target=$(rustc -vV | awk '/^host:/ {print $2}')
           mkdir -p ../../startup
-          # --target keeps proc macros and build scripts dynamically linked.
-          if RUSTFLAGS='-C target-feature=+crt-static -C relocation-model=pic' cargo build --locked --release --target "$target" -p fori 2>&1 | tee ../../startup/static-build.log; then
-            echo "STATIC=$PWD/target/$target/release/fori" >> "$GITHUB_ENV"
+          # Keep the baseline, host tools and proc macros unmodified.
+          if [[ "$SIZE_OPT" == true ]]; then
+            export RUSTFLAGS='-C opt-level=s'
+            if [[ "$RUNNER_OS" == Linux ]]; then RUSTFLAGS+=' -Ctarget-feature=+crt-static -Crelocation-model=pic'; fi
+          elif [[ "$LAYOUT" == true ]]; then
+            if [[ "$RUNNER_OS" == Linux ]]; then
+              export RUSTFLAGS='-C link-arg=-Wl,-z,pack-relative-relocs'
+            else
+              export RUSTFLAGS='-C link-arg=-Wl,-dead_strip_dylibs -C link-arg=-Wl,-fixup_chains'
+            fi
           else
-            echo '::warning::Static build failed; still measuring dynamic controls'
+            export RUSTFLAGS='-C target-feature=+crt-static -C relocation-model=static'
+          fi
+          echo "$RUSTFLAGS" > ../../startup/variant-flags.txt
+          if cargo build --locked --release --target-dir target-variant --target "$target" -p fori 2>&1 | tee ../../startup/variant-build.log; then
+            echo "VARIANT=$PWD/target-variant/$target/release/fori" >> "$GITHUB_ENV"
+          else
+            echo '::warning::Variant build failed; still measuring dynamic controls'
           fi
       - shell: bash
         run: |
           flags=()
-          if [[ "$FLOOR" == true ]]; then
+          if [[ "$FLOOR" == true || "$LAYOUT" == true || "$SIZE_OPT" == true ]]; then
             RUSTC=$(rustup which rustc)
             export RUSTC
             flags+=(--floor)
-            if [[ -n "${STATIC:-}" ]]; then flags+=(--static "$STATIC"); fi
+            if [[ -n "${VARIANT:-}" ]]; then
+              if [[ "$FLOOR" == true ]]; then flags+=(--static "$VARIANT"); else flags+=(--variant "$VARIANT"); fi
+            fi
           fi
           if [[ -n "$OPS" ]]; then
             read -ra names <<< "$OPS"
             flags+=(--ops "${names[@]}")
           fi
           python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori "${flags[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
-          if [[ "$FLOOR" == true && "$RUNNER_OS" == Linux ]]; then test -n "${STATIC:-}"; fi
+          if [[ -f startup/variant-flags.txt ]]; then test -n "${VARIANT:-}"; fi
+      - if: startsWith(github.ref_name, 'fori-ci/profile-start-history-')
+        shell: bash
+        run: |
+          echo '### Linux source fixture' >> "$GITHUB_STEP_SUMMARY"
+          python3 crates/fori/bench/startup.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size linux --out startup/linux --ops log-1 log-20 show | tee -a "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
@@ -119,7 +141,7 @@ jobs:
       RUSTUP_TOOLCHAIN: 1.100.1
       CARGO_PROFILE_RELEASE_DEBUG: '1'
       CARGO_PROFILE_RELEASE_STRIP: 'none'
-      RUSTFLAGS: -Cforce-frame-pointers=yes
+      FORI_FRAME_POINTERS: 'true'
       OPS: ${{ matrix.shard.ops }}
       SIZE: ${{ matrix.shard.size }}
     steps:

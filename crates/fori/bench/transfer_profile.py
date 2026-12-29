@@ -139,7 +139,8 @@ def syscalls(cmd, root):
             "-f",
             "-r",
             "-T",
-            "-s", "160",
+            "-s",
+            "160",
             "-o",
             log,
             "-e",
@@ -154,22 +155,24 @@ def syscalls(cmd, root):
     # unfinished/resumed pairs from sums; count starts once, across PIDs.
     seconds = collections.Counter()
     links = []
-    with log.open(errors='replace') as lines:
+    with log.open(errors="replace") as lines:
         for line in lines:
-            match = re.match(r'\s*\d+\s+\d+\.\d+\s+(\w+)\(',line)
+            match = re.match(r"\s*\d+\s+\d+\.\d+\s+(\w+)\(", line)
             if not match:
                 continue
-            name=match[1]
-            counts[name]+=1
-            if duration:=re.search(r'<([0-9.]+)>$',line):
-                seconds[name]+=float(duration[1])
-            if name=='execve' and ' = -1 ' not in line:
+            name = match[1]
+            counts[name] += 1
+            if duration := re.search(r"<([0-9.]+)>$", line):
+                seconds[name] += float(duration[1])
+            if name == "execve" and " = -1 " not in line:
                 programs.append(line[:320].rstrip())
-            if name in ('link','linkat') and len(links)<16:
+            if name in ("link", "linkat") and len(links) < 16:
                 links.append(line.rstrip())
     if not programs:
-        raise ValueError('strace produced no recognized executions')
-    return dict(calls=counts,execs=programs,traced_seconds=seconds,link_examples=links)
+        raise ValueError("strace produced no recognized executions")
+    return dict(
+        calls=counts, execs=programs, traced_seconds=seconds, link_examples=links
+    )
 
 
 def profile(args, root):
@@ -228,13 +231,15 @@ def profile(args, root):
                     if (checkout / ".git/objects/pack" / p.name).exists()
                     and p.samefile(checkout / ".git/objects/pack" / p.name)
                 ]
-                no_checkout=[*cmd[:-2], '-n', *cmd[-2:]]
-                row['no_checkout']=run(no_checkout,data)
-                if label=='clone-local':
-                    row['copy_no_checkout']=run([*cmd[:-2], '-n', '--no-hardlinks', *cmd[-2:]],data)
+                no_checkout = [*cmd[:-2], "-n", *cmd[-2:]]
+                row["no_checkout"] = run(no_checkout, data)
+                if label == "clone-local":
+                    row["copy_no_checkout"] = run(
+                        [*cmd[:-2], "-n", "--no-hardlinks", *cmd[-2:]], data
+                    )
                     if not args.smoke:
                         restore()
-                        row['no_checkout_trace']=syscalls(no_checkout,root)
+                        row["no_checkout_trace"] = syscalls(no_checkout, root)
             if client == bench.A:
                 restore()
                 row["git_children"] = events(cmd, root, data)
@@ -276,7 +281,8 @@ def main():
                     {
                         k: round(statistics.median(s["wall_ns"] for s in v) / 1e6, 3)
                         for k, v in row.items()
-                        if k in ("full", "no_checkout", "copy_no_checkout", "server") and v
+                        if k in ("full", "no_checkout", "copy_no_checkout", "server")
+                        and v
                     },
                     flush=True,
                 )

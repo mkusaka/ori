@@ -87,6 +87,53 @@ def trace(lines):
     return dict(syscalls=dict(sorted(calls.items())), bytes_read=total)
 
 
+def static_image(binary):
+    headers = sp.check_output(["readelf", "-Wl", binary])
+    return b"INTERP" not in headers
+
+
+def allocation_calls(lines):
+    # Static glibc has no malloc PLT for Memcheck to interpose. Count
+    # calls to the public allocator entry points, not _int_malloc etc.
+    total = 0
+    allocator = False
+    for line in lines:
+        if line.startswith("cfn="):
+            allocator = bool(
+                re.fullmatch(
+                    r"(?:__libc_)?(?:malloc|calloc|realloc|aligned_alloc|posix_memalign|memalign)(?:@.*)?",
+                    line[4:].strip(),
+                )
+            )
+        elif line.startswith("calls=") and allocator:
+            total += int(line.split()[0].split("=")[1])
+            allocator = False
+    return total
+
+
+def static_allocations(cmd, data, reset, root):
+    with tempfile.TemporaryDirectory(dir=root) as d:
+        invoke(
+            [
+                "valgrind",
+                "--tool=callgrind",
+                "--trace-children=yes",
+                "--compress-strings=no",
+                f"--callgrind-out-file={d}/alloc.%p",
+                *cmd,
+            ],
+            data,
+            reset,
+        ).check_returncode()
+        total = 0
+        for p in Path(d).glob("alloc.*"):
+            with p.open(errors="replace") as lines:
+                total += allocation_calls(lines)
+        if not total:
+            raise RuntimeError("static allocator symbols unavailable")
+        return total
+
+
 def linux(cmd, data, reset, root, *, cachegrind=None, static=False):
     log = root / "calls"
     result = invoke(["strace", "-f", "-s", "0", "-o", log, *cmd], data, reset)
@@ -105,8 +152,7 @@ def linux(cmd, data, reset, root, *, cachegrind=None, static=False):
         ("memcheck", "allocations", r"total heap usage:\s+([\d,]+) allocs"),
     ]:
         if static and key == "allocations":
-            # Memcheck cannot reliably interpose statically linked malloc.
-            counts[key] = None
+            counts[key] = static_allocations(cmd, data, reset, root)
             continue
         opts = (
             [f"--cachegrind-out-file={cachegrind or os.devnull}"]
@@ -191,6 +237,9 @@ def generate(args, root, current):
             ],
             check=True,
         )
+    static = bench.LINUX and static_image(args.b)
+    if static:
+        current["allocation_probe"] = "callgrind-static"
     if args.verify_threads:
         current["worker_instructions"] = thread_control(root)
     for size in args.sizes:
@@ -205,9 +254,12 @@ def generate(args, root, current):
             arms = {}
             for side, binary in [("git", bench.A), ("fori", args.b)]:
                 cmd = command(binary)
-                arms[side] = (linux if bench.LINUX else darwin)(
-                    cmd, data, restore, root
-                )
+                if bench.LINUX:
+                    arms[side] = linux(
+                        cmd, data, restore, root, static=static and side == "fori"
+                    )
+                else:
+                    arms[side] = darwin(cmd, data, restore, root)
                 if label in ("grep", "blame") and "error" not in arms[side]:
                     probe = (
                         command(args.probe) if side == "fori" and args.probe else cmd
