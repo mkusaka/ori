@@ -29,7 +29,7 @@ def refs(r):
     yield step('tag', 'light')
     yield step('reflog', 'show', '--format=%gn <%ge> %gs', 'direct')
     yield step('reflog', 'show', '--all', '--format=%gD %gs')
-    yield step('reflog', 'expire', '--expire=never', '--all')
+    yield step('reflog', 'expire', '--expire=never', '--expire-unreachable=never', '--all')
     yield step('update-ref', '-d', 'refs/heads/copied')
     yield step('pack-refs', '--all')
 
