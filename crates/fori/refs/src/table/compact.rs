@@ -46,7 +46,16 @@ pub(super) fn auto<H: HashKind>(dir: &Path, settings: Settings) -> Result<()> {
     if !settings.auto_compact {
         return Ok(());
     }
-    compact::<H>(dir, true, settings)
+    automatic(compact_prefix::<H>(dir, true, settings, None, true))
+}
+
+// The transaction is already visible. Contention or a superseded segment
+// can wait for the next writer, but a failed publication must be reported.
+fn automatic(result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if matches!(error.reason(), fori_core::Reason::Locked(_)) => Ok(()),
+        other => other,
+    }
 }
 
 fn compaction_range<H: HashKind>(
@@ -79,7 +88,7 @@ fn compaction_range<H: HashKind>(
 }
 
 fn compact<H: HashKind>(dir: &Path, geometric: bool, settings: Settings) -> Result<()> {
-    compact_prefix::<H>(dir, geometric, settings, None)
+    compact_prefix::<H>(dir, geometric, settings, None, false)
 }
 
 /// Replay the first geometric decision of a two-table publication. A concurrent
@@ -88,21 +97,27 @@ pub(super) fn before_deletion<H: HashKind>(dir: &Path, settings: Settings, delet
     if !settings.auto_compact {
         return Ok(());
     }
-    compact_prefix::<H>(dir, true, settings, Some(deletion))
+    automatic(compact_prefix::<H>(dir, true, settings, Some(deletion), true))
 }
 
-fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, stop: Option<&str>) -> Result<()> {
+fn compact_prefix<H: HashKind>(
+    dir: &Path,
+    geometric: bool,
+    settings: Settings,
+    stop: Option<&str>,
+    background: bool,
+) -> Result<()> {
     let path = dir.join("tables.list");
     let lock = settings.timeout.take(&path)?;
     let list = fs::read_to_string(&path).map_err(|e| Error::io("read tables.list", &path, e))?;
     let invalid = || Error::corrupt("invalid reftable stack");
     let mut names: Vec<_> = list.lines().collect();
     if let Some(stop) = stop {
-        let Some(end) = names.iter().position(|&name| name == stop) else { return Ok(()) };
+        let Some(end) = names.iter().position(|&name| name == stop) else { return lock.close().map(drop) };
         names.truncate(end);
     }
     let Some(mut range) = compaction_range::<H>(dir, &names, geometric, settings.factor)? else {
-        return Ok(());
+        return lock.close().map(drop);
     };
     // Acquire newest first. An older merger may own the base while newer
     // writers can still combine a contiguous suffix of at least two tables.
@@ -120,7 +135,7 @@ fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, 
     let selected = names.get(range.clone()).ok_or_else(invalid)?;
     // Writers can append while this segment is being merged. The per-table
     // locks exclude overlapping compactions, not independent new transactions.
-    drop(lock);
+    drop(lock.close()?);
     let mut snapshot = Snapshot::<H>::default();
     if range.start != 0 {
         snapshot.tombstones = Some(Delta::default());
@@ -144,12 +159,11 @@ fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, 
     let lock = settings.timeout.take(&path)?;
     let latest = fs::read_to_string(&path).map_err(|e| Error::io("reload tables.list", &path, e))?;
     let current: Vec<_> = latest.lines().collect();
-    let start = current
-        .windows(selected.len())
-        .position(|window| window == selected)
-        .ok_or_else(|| Error::invalid("compaction input changed"))?;
+    let Some(start) = current.windows(selected.len()).position(|window| window == selected) else {
+        return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction input changed")) };
+    };
     if range.start == 0 && start != 0 {
-        return Err(Error::invalid("compaction base changed"));
+        return if background { lock.close().map(drop) } else { Err(Error::invalid("compaction base changed")) };
     }
     let end = start.checked_add(selected.len()).ok_or_else(invalid)?;
     let mut prefix = Vec::new();
@@ -167,6 +181,15 @@ fn compact_prefix<H: HashKind>(dir: &Path, geometric: bool, settings: Settings, 
 #[cfg(test)]
 mod tests {
     use super::segment;
+
+    #[test]
+    fn automatic_compaction_ignores_contention_not_io() {
+        let lock = fori_core::Reason::Locked("tables.list.lock".into());
+        assert!(super::automatic(Err(lock.into())).is_ok());
+        let failure = fori_core::Error::io("close", "tables.list.lock", std::io::Error::other("delayed error"));
+        assert!(super::automatic(Err(failure)).is_err());
+    }
+
     #[test]
     fn geometric_segments() {
         assert_eq!(segment(&[64, 32, 16, 8, 4, 2, 1], 2), None);

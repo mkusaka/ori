@@ -1,4 +1,4 @@
-//! The first input is also the destination. Never truncate it to stage the result.
+//! Stage ordinary inputs; preserve shared inodes and symlink targets in place.
 use crate::prune_packed::Stamp;
 use fori_core::{Error, FileMode, Result, TempFile};
 use rustix::fs::OFlags;
@@ -12,7 +12,18 @@ use std::{
 pub(crate) fn replace(path: &Path, original: Option<fs::Metadata>, bytes: &[u8]) -> Result<()> {
     let meta = original.ok_or_else(|| Error::invalid("merge input changed"))?;
     if !meta.is_file() || meta.nlink() != 1 || meta.mode() & 0o7000 != 0 {
-        return Err(Error::unsupported("cannot safely replace linked or special merge input"));
+        let current = path.symlink_metadata().map_err(|e| Error::io("stat", path, e))?;
+        if Stamp::from_metadata(&meta) != Stamp::from_metadata(&current) {
+            return Err(Error::invalid("merge input changed"));
+        }
+        let mut file = fs::OpenOptions::new().write(true).open(path).map_err(|e| Error::io("open", path, e))?;
+        let target = file.metadata().map_err(|e| Error::io("stat", path, e))?;
+        // A failed first write must not leave all aliases pointing at an empty file.
+        file.write_all(bytes).map_err(|e| Error::io("write", path, e))?;
+        if target.is_file() && target.len() > bytes.len() as u64 {
+            file.set_len(bytes.len() as u64).map_err(|e| Error::io("truncate", path, e))?;
+        }
+        return fori_core::close(file).map_err(|e| Error::io("close", path, e));
     }
     let stamp = Stamp::from_metadata(&meta);
     let dir = path.parent().ok_or_else(|| Error::invalid("missing merge directory"))?;

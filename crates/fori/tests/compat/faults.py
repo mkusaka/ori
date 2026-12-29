@@ -470,8 +470,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
-            if not oracle:
-                receipts = writers.acknowledged(r)
+            receipts = writers.acknowledged(r)
             if writer == 'refs-migrate':
                 before = migration_state(r)
             p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer)
@@ -481,9 +480,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 writers.check_publication(r, writer)
                 if r.git('for-each-ref refs/remotes/origin/HEAD'):
                     raise RuntimeError('expected only the optional remote HEAD to be absent')
-            if oracle:
-                if io_site:
-                    return p.returncode
+            if oracle and not io_site:
                 if p.returncode:
                     raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
                 return events
@@ -531,6 +528,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         observed = r.oid()
         if observed not in ({tip, published} if interrupted else {published}):
             raise RuntimeError(('unexpected tip', observed, tip, published))
+        retry_error = None
         for phase in ('before', 'after'):
             if r.oid('keep-tip') != tip or r.oid() != observed:
                 raise RuntimeError(('lost history', phase))
@@ -538,7 +536,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raise RuntimeError(('lost stage or work', phase))
             if io:
                 writers.check_acknowledged(r, receipts, writer)
-                if not interrupted or phase == 'after':
+                if not interrupted or (phase == 'after' and not retry_error):
                     writers.check_publication(r, writer)
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
@@ -548,27 +546,30 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_peer(r, writer, tip, interrupted)
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
+                    if retry.returncode < 0:
+                        raise RuntimeError(('retry signal', retry.returncode))
                     if retry.returncode:
-                        # Keep the retry failure, but also compare an initial zero exit with Git.
-                        return p.returncode, ('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160])
-                    if r.oid() != published:
+                        retry_error = ('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160])
+                        if r.oid() not in (observed, published):
+                            raise RuntimeError(('unexpected retry tip', r.oid()))
+                    elif r.oid() != published:
                         raise RuntimeError('retry did not publish expected tip')
-                    observed = published
-                    if writer == 'refs-migrate':
+                    observed = r.oid()
+                    if writer == 'refs-migrate' and not retry_error:
                         if migration_state(r) != before or r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
                             raise RuntimeError('retry changed refs or reflogs or failed to switch formats')
-                    if writer == 'backfill':
+                    if writer == 'backfill' and not retry_error:
                         r.git('cat-file -e ' + r.missing)
-                    if writer == 'remote-http' and received.read_bytes() != r.expected_resource:
+                    if writer == 'remote-http' and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
                         raise RuntimeError('retry did not publish download')
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:
             raise RuntimeError('failed continuation')
-        writers.check_peer(r, writer, tip, site)
+        writers.check_peer(r, writer, tip, site or (interrupted and retry_error))
         if io:
             writers.check_locks(r)
-            return (p.returncode, None) if io_site else events
+            return (p.returncode, retry_error) if io_site else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')
         sites = list(write_sites(trace, transport=writer == 'send-pack'))

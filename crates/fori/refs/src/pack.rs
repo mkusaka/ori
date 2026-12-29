@@ -146,7 +146,8 @@ impl<H: HashKind> Files<H> {
             // An in-flight packer could already have sampled an intervening loose value.
             matches!(packing.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 && path.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (installed.dev(), installed.ino()))
-        })
+        })?;
+        fori_core::close(pinned).map_err(|e| Error::io("close packed references", &path, e))
     }
 
     fn stage_packed(

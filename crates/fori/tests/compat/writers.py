@@ -96,6 +96,8 @@ IO_COMMANDS = {
     'linked-add': 'worktree add --detach ../linked HEAD',
     'config-set': 'config trial.value saved',
     'repack-bitmap': 'repack -ad --write-bitmap-index',
+    'checkout-topic': 'checkout topic',
+    'merge-file-linked': OUTPUT_WRITERS['merge-file'],
 }
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
 
@@ -182,8 +184,12 @@ def check_acknowledged(r, receipts, writer):
     actual = r.git('--no-replace-objects cat-file --batch-check=%(objectname)', b'\n'.join(ids) + b'\n')
     if actual.splitlines() != ids:
         raise RuntimeError(('lost acknowledged objects', sorted(set(ids) - set(actual.splitlines()))))
-    if writer == 'merge-file' and (r.root/'out/local').read_bytes() not in (b'old\n', b'new\n'):
-        raise RuntimeError('truncated merge input')
+    if writer in ('merge-file', 'merge-file-linked'):
+        local = r.root/'out/local'
+        if local.read_bytes() not in (b'old\n', b'new\n'):
+            raise RuntimeError('truncated merge input')
+        if writer == 'merge-file-linked' and not local.samefile(r.root/'out/alias'):
+            raise RuntimeError('broke merge input hard link')
     if writer == 'stash-save' and (r.root/'two').read_bytes() != b'saved\n':
         # Retrying a failed checkout can push a second entry above the saved work.
         stack = r.git('reflog show --format=%H stash').decode().splitlines()
@@ -195,6 +201,10 @@ def check_publication(r, writer):
     if writer in ('stash-pop', 'stash-drop'):
         if r.git('rev-parse refs/stash') != r.older or r.git('reflog show --format=%H stash') != r.older:
             raise RuntimeError('did not remove exactly the selected stash')
+    elif writer == 'checkout-topic':
+        if (r.git('symbolic-ref HEAD') != b'refs/heads/topic' or r.oid(':three') != r.oid('HEAD:three')
+                or (r.root/'three').read_bytes() != r.git('show HEAD:three') + b'\n'):
+            raise RuntimeError('incomplete topic checkout')
     elif writer == 'reset-hard':
         if (r.root/'two').read_bytes() != b'two\n' or r.oid(':two') != r.oid('HEAD:two'):
             raise RuntimeError('incomplete hard reset')
@@ -207,7 +217,7 @@ def check_publication(r, writer):
     elif writer == 'linked-add':
         if r.git('rev-parse HEAD', cwd=r.base/'linked').decode() != r.b:
             raise RuntimeError('wrong linked HEAD')
-    elif writer == 'merge-file' and (r.root/'out/local').read_bytes() != b'new\n':
+    elif writer in ('merge-file', 'merge-file-linked') and (r.root/'out/local').read_bytes() != b'new\n':
         raise RuntimeError('missing merge result')
     elif writer == 'repack-bitmap':
         r.git('rev-list --test-bitmap HEAD')
@@ -278,13 +288,20 @@ def prepare(r, name):
     if name in TRANSFER_WRITERS or name == 'fetch':
         return transfer(r, name)
     if name in IO_COMMANDS:
-        if name == 'commit-amend':
+        if name == 'merge-file-linked':
+            prepare(r, 'merge-file')
+            (r.root/'out/alias').hardlink_to(r.root/'out/local')
+        elif name == 'commit-amend':
             r.published = r.git('commit-tree HEAD^{tree} -p HEAD~ -m amended').decode()
         elif name in ('stash-pop', 'stash-drop'):
             for text in ('older', 'saved'):
                 (r.root/'two').write_text(text + '\n')
                 r.git('stash push -qm ' + text)
             r.older = r.git('rev-parse stash@{1}')
+        elif name == 'checkout-topic':
+            r.git('switch -qc topic')
+            r.published = r.commit('three')
+            r.git('switch -q main')
         elif name == 'reset-hard':
             (r.root/'two').write_text('dirty\n')
             r.git('add two')

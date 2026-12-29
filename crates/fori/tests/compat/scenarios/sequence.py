@@ -14,6 +14,20 @@ def merge_file(r):
     yield step('merge-file', '--stdout', '--diff-algorithm', 'histogram', *paths)
     yield step('merge-file', '--object-id', '-p', *blobs)
     yield step('merge-file', '--object-id', '--union', *blobs)
+    for name in ('linked', 'symbolic', 'special'):
+        dest = r.root / name
+        if name == 'linked':
+            dest.hardlink_to(r.root / 'left')
+        elif name == 'symbolic':
+            dest.symlink_to('left')
+        r.write(name, b'left with a longer trailing line\n')
+        if name == 'special':
+            dest.chmod(0o1755)
+        inode = dest.stat().st_ino
+        yield step('merge-file', '--theirs', name, 'base', 'right')
+        assert dest.stat().st_ino == inode and dest.read_bytes() == (r.root / 'right').read_bytes()
+        dest.unlink()
+    r.write('left', b'same\nleft\nend\n')
     yield step('merge-file', '--theirs', *paths)
     yield step('merge-file', '-p', *paths)
     r.write('base', b'binary\0input')

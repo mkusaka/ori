@@ -64,19 +64,20 @@ impl TablePrepared<'_> {
     }
     pub fn commit(mut self) -> Result<()> {
         let mut hook = self.hook.take();
+        // Finish every stack first: maintenance must not cut the update short.
+        let mut late = Ok(());
         for pending in self.publications.drain(..) {
             match pending {
-                Pending::Verify(lock) => drop(lock),
+                Pending::Verify(lock) => late = late.and(lock.close().map(drop)),
                 Pending::Write { dir, list, prefix, min, index, bytes } => {
                     let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
                     publication.publish(list, &prefix, &[], self.settings)?;
-                    // Maintenance is best-effort once the new stack is visible.
-                    let _ = (self.auto_compact)(&dir, self.settings);
+                    late = late.and((self.auto_compact)(&dir, self.settings));
                 }
             }
         }
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
-        Ok(())
+        late
     }
 }
 
@@ -397,12 +398,11 @@ impl<H: HashKind> Reftable<H> {
             delete.table.persist_new(&delete.path)?;
             crate::published();
             publication.publish(list, &snapshot.list, &[&delete.name], self.settings)?;
-            let _ = super::compact::before_deletion::<H>(&backend.dir, self.settings, &delete.name);
+            super::compact::before_deletion::<H>(&backend.dir, self.settings, &delete.name)?;
         } else {
             publication.publish(list, &snapshot.list, &[], self.settings)?;
         }
-        let _ = super::compact::auto::<H>(&backend.dir, self.settings);
-        Ok(())
+        super::compact::auto::<H>(&backend.dir, self.settings)
     }
 
     fn pending(

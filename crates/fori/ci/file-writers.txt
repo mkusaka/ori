@@ -28,7 +28,7 @@ commands/src/effects/gitlink.rs .persist_new .set_permissions Lock::take*2 TempF
 commands/src/effects/index.rs .set_permissions Lock::take Lock::take_index lock.write_all
 commands/src/effects/index/split.rs .persist .set_modified .set_permissions Lock::take_index TempFile::new fs::remove_file*2 temp.write_all
 commands/src/effects/local.rs .persist_new .set_modified .set_times Lock::take TempFile::new fs::create_dir fs::hard_link fs::remove_file lock.commit lock.write_all*4
-commands/src/effects/merge_file.rs .persist .set_permissions .write TempFile::new temp.write_all
+commands/src/effects/merge_file.rs .persist .set_len .set_permissions .write*2 TempFile::new file.write_all temp.write_all
 commands/src/effects/message.rs .persist File::create TempFile::new file.write_all fs::remove_file*2 temp.write_all
 commands/src/effects/migration.rs DirBuilder::new File::create_new file.write_all fs::create_dir_all fs::remove_dir_all import:renameat_with lock.commit renameat_with
 commands/src/effects/notes.rs Lock::take OFlags::CREATE OFlags::WRONLY fs::create_dir fs::unlinkat

@@ -44,7 +44,7 @@ def sites(log, root):
         path = re.sub(r'(^|/)(?:tmp_fori_\d+_\d+|tmp_(?:graph|obj)_\w+)(?= \(deleted\)$|$)', r'\1tmp', path)
         path = re.sub(r'^(two_(?:BASE|LOCAL|REMOTE|BACKUP)_)\d+(?= \(deleted\)$|$)', r'\1#', path)
         # Keep the reftable update range; only the random suffix varies.
-        path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref$)', r'\1#', path)
+        path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-)\d+-\d+', r'\1#', path)
         counts[op] += 1
         if table_unlink(op, path):
@@ -131,8 +131,68 @@ def controls(trace, base):
                 raise
         else:
             raise RuntimeError('accepted an unfired injection')
-    print('PASS errno controls: write fsync rename link close x ENOSPC EIO; missed site rejected', flush=True)
+    index = '.git/index.lock'
+    keys = list(purposes([('write', 1, index), ('write', 2, index), ('rename', 1, '.git/index'),
+                          ('close', 1, index), ('write', 3, index)]))
+    assert keys[0] == keys[1] != keys[4] and keys[3][2] != keys[4][2]
+    counts = Counter()
+    compare(128, ('retry', 1), None, (1, ('retry', 128)), counts)
+    assert counts == {'both refused': 1}
+    try:
+        compare(128, ('retry', 1), None, (1, None), counts)
+    except RuntimeError as exc:
+        assert exc.args[0][0] == 'Git retry succeeded'
+    else:
+        raise RuntimeError('accepted a retry regression')
+    print('PASS errno controls: write fsync rename link close x ENOSPC EIO; missed site and retry regression rejected', flush=True)
     return exe
+
+
+def purposes(events):
+    # One index image can take several writes; a discarded lock is not a
+    # publication. For reftable, identify the transaction by its update range.
+    table = None
+    index = 0
+    counts = Counter()
+    for op, _, path in events:
+        if op in ('link', 'rename') and path.startswith('.git/reftable/0x') and path.endswith('.ref'):
+            table = path
+        if path in ('.git/reftable/tables.list.lock', '.git/reftable/tables.list') and table:
+            yield op, path, table
+            if op == 'rename':
+                table = None
+        elif path == '.git/index.lock' and op in ('write', 'close'):
+            if op == 'write':
+                index = counts['index'] + 1
+            if index:
+                yield op, path, index
+            else:
+                counts['guard'] += 1
+                yield op, path, -counts['guard']
+        else:
+            if path == '.git/index' and op == 'rename':
+                counts['index'] += 1
+                index = 0
+            counts[op, path] += 1
+            yield op, path, counts[op, path]
+
+
+def compare(code, retry_error, peer, git, counts):
+    if git is None:
+        if not code:
+            raise RuntimeError('success without matching Git site')
+        counts['unmatched'] += 1
+        return
+    initial, retry = git
+    if not code and initial:
+        raise RuntimeError(('reported success where Git failed', peer))
+    if retry_error:
+        if not initial:
+            counts['Git not stopped'] += 1
+        elif retry:
+            counts['both refused'] += 1
+        else:
+            raise RuntimeError(('Git retry succeeded', peer, retry_error))
 
 
 def effects(opts, trial):
@@ -167,39 +227,43 @@ def effects(opts, trial):
                 continue
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
             upstream = None
-            seen = Counter()
-            for op, nth, path in candidate:
-                seen[op, path] += 1
+            retries = Counter()
+            for (op, nth, path), purpose in zip(candidate, purposes(candidate), strict=True):
                 for error in ERRORS:
                     planned += 1
                     site = (op, nth, path, error)
                     try:
                         code, retry_error = trial(opts, writer, io_site=site)
-                        if retry_error and code == 0:
-                            print('retry failed', writer, site, retry_error, flush=True)
-                        if code == 0:
+                        if retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:
                                 upstream = trial(opts, writer, oracle=True)
-                            matches = [s for s in upstream if s[0] == op and s[2] == path]
-                            if len(matches) >= seen[op, path]:
-                                peer = (*matches[seen[op, path]-1], error)
+                            match = next((s for s, key in zip(upstream, purposes(upstream)) if key == purpose), None)
+                            if (not match and code and writer == 'merge-pending' and op in ('write', 'close')
+                                    and path in ('.git/MERGE_HEAD.lock', '.git/MERGE_MODE.lock', '.git/MERGE_MSG.lock')):
+                                # Git writes these journals directly. Only compare retries, never excuse success.
+                                match = next((s for s in upstream if s[0] == op and s[2] == path[:-5]), None)
+                            if match:
+                                peer = (*match, error)
                             else:
                                 equivalent = EQUIVALENT.get((writer, op, path))
                                 if not equivalent:
-                                    raise RuntimeError('success without matching Git site')
+                                    compare(code, retry_error, None, None, retries)
+                                    passed += 1
+                                    continue
                                 action, target, reason = equivalent
                                 match, = [s for s in upstream if s[0] == action and s[2] == target]
                                 peer = (*match, error)
                                 print('same purpose', writer, site, peer, reason, flush=True)
-                            if trial(opts, writer, io_site=peer, oracle=True) != 0:
-                                raise RuntimeError(('reported success where Git failed', peer))
-                            print('optional in both', writer, site, peer, flush=True)
-                        if retry_error:
-                            raise RuntimeError(retry_error)
+                            git = trial(opts, writer, io_site=peer, oracle=True)
+                            compare(code, retry_error, peer, git, retries)
+                            if not code:
+                                print('optional in both', writer, site, peer, flush=True)
                         passed += 1
                     except Exception as exc:
                         failures += 1
                         print('FAIL', writer, errno.errorcode[error], site, repr(exc), flush=True)
+            if retries:
+                print(writer, 'retry counts', dict(retries), flush=True)
     print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures)
     return int(bool(failures))
