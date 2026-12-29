@@ -14,8 +14,34 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn ensure_directory(parent: &Path) -> Result<()> {
-    fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))
+pub(crate) fn ensure_directory(dir: &Path, split: bool, shared: i32) -> Result<()> {
+    let info = dir.join("info");
+    for path in std::iter::once(&info).chain(split.then_some(&info.join("commit-graphs"))) {
+        match fs::create_dir(path) {
+            Ok(()) if shared != 0 => {
+                use rustix::fs::{Mode, OFlags, open};
+                let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+                let fd = open(path, flags, Mode::empty()).map_err(|e| Error::io("open", path, e.into()))?;
+                permissions(&fd.into(), path, shared, true)?;
+            }
+            Ok(()) => (),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::AlreadyExists
+                    && path.symlink_metadata().is_ok_and(|m| m.is_dir()) => {}
+            Err(e) => return Err(Error::io("create directory", path, e)),
+        }
+    }
+    Ok(())
+}
+
+// Change only our unpublished inode, never an existing layer with the same name.
+fn permissions(file: &fs::File, path: &Path, shared: i32, directory: bool) -> Result<()> {
+    if shared != 0 {
+        let mode = file.metadata().map_err(|e| Error::io("stat", path, e))?.permissions();
+        file.set_permissions(super::bootstrap::adjusted(mode, shared, directory))
+            .map_err(|e| Error::io("chmod", path, e))?;
+    }
+    Ok(())
 }
 
 pub(crate) struct Prepared<'a, H: HashKind> {
@@ -27,6 +53,7 @@ pub(crate) struct Prepared<'a, H: HashKind> {
     files: ChainFiles<H>,
     old_lock: Option<Lock>,
     lock: Lock,
+    shared: i32,
 }
 
 impl<'a, H: HashKind> Prepared<'a, H> {
@@ -37,12 +64,13 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         old_single: Option<Stamp>,
         old_chain: Option<Stamp>,
         files: ChainFiles<H>,
+        shared: i32,
     ) -> Result<Self> {
         let info = dir.join("info");
         let single = info.join("commit-graph");
         let split_dir = info.join("commit-graphs");
         let chain = split_dir.join("commit-graph-chain");
-        ensure_directory(if split { &split_dir } else { &info })?;
+        ensure_directory(dir, split, shared)?;
         let lock = Lock::take(if split { &chain } else { &single }, FileMode::ReadOnly)?;
         let retiring = if split { old_single.map(|_| &single) } else { old_chain.map(|_| &chain) };
         let old_lock = retiring.map(|path| Lock::take(path, FileMode::ReadOnly)).transpose()?;
@@ -63,7 +91,7 @@ impl<'a, H: HashKind> Prepared<'a, H> {
                 return Err(changed_graph());
             }
         }
-        Ok(Self { store, dir, split, old_single, old_chain, files, old_lock, lock })
+        Ok(Self { store, dir, split, old_single, old_chain, files, old_lock, lock, shared })
     }
 
     pub(crate) fn publish(
@@ -74,7 +102,7 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         expire: Option<u64>,
         mut stale: Vec<(PathBuf, Stamp)>,
     ) -> Result<()> {
-        let Self { store, dir, split, old_single, old_chain, files, mut lock, old_lock } = self;
+        let Self { store, dir, split, old_single, old_chain, files, mut lock, old_lock, shared } = self;
         let single = dir.join("info/commit-graph");
         let split_dir = dir.join("info/commit-graphs");
         let chain = split_dir.join("commit-graph-chain");
@@ -88,9 +116,9 @@ impl<'a, H: HashKind> Prepared<'a, H> {
                 if old_single != Stamp::get(&single)? {
                     return Err(changed_graph());
                 }
-                install_layer(&split_dir, id, &data, sync)?;
+                install_layer(&split_dir, id, &data, sync, shared)?;
             }
-            install_layer(&split_dir, layer.checksum, &layer.bytes, sync)?;
+            install_layer(&split_dir, layer.checksum, &layer.bytes, sync, shared)?;
             if let Some(base) = base {
                 for id in base.layer_ids() {
                     writeln!(lock, "{id}").map_err(|e| Error::io("write graph chain", target, e))?;
@@ -100,6 +128,7 @@ impl<'a, H: HashKind> Prepared<'a, H> {
         } else {
             lock.write_all(&layer.bytes).map_err(|e| Error::io("write graph", target, e))?;
         }
+        permissions(lock.file(), target, shared, false)?;
         if let Some(method) = sync {
             fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync graph", target, e))?;
         }
@@ -192,7 +221,13 @@ fn collect(target: &Path, dir: &Path, chain: &Path, whole: bool, sweep: impl FnO
     Ok(())
 }
 
-fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: Option<FsyncMethod>) -> Result<()> {
+fn install_layer<H: HashKind>(
+    dir: &Path,
+    id: Id<H>,
+    data: &[u8],
+    sync: Option<FsyncMethod>,
+    shared: i32,
+) -> Result<()> {
     let path = layer_path(dir, id);
     if Stamp::get(&path)?.is_some() {
         if fs::read(&path).map_err(|e| Error::io("read graph", &path, e))? != data {
@@ -202,6 +237,7 @@ fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: Option<F
     }
     let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
     temp.write_all(data).map_err(|e| Error::io("write graph", &path, e))?;
+    permissions(temp.file(), &path, shared, false)?;
     if let Some(method) = sync {
         fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync graph", &path, e))?;
     }

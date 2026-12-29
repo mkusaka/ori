@@ -98,6 +98,10 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         }
         Ok(())
     })?;
+    // A rename refusal retries through the full diff; only open once we know we own this comparison.
+    if parent.is_some() {
+        crate::ranges::display_history(ctx, &store)?;
+    }
     let mut widths = vec![0; ids.len()];
     store.abbreviations(&ids, abbrev, &mut widths)?;
     let mut from = 0;

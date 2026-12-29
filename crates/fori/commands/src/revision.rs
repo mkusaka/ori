@@ -122,6 +122,7 @@ fn base<H: HashKind>(
     source: &Source<'_, H>,
 ) -> Result<Revision<H>> {
     let display = matches!(source, Source::Display(_));
+    let warn_reflog = !matches!(source, Source::Parse(_)) || report;
     if let Some(id) = Id::from_hex(name) {
         return Ok(Revision { id, name: None, mode: None });
     }
@@ -198,8 +199,7 @@ fn base<H: HashKind>(
             }
             let prior = base::<H>(ctx, branch, Hint::Any, false, source)?;
             let full = prior.name.ok_or_else(missing)?;
-            let id =
-                selector.select(&*store, prior.id, branch, RefName::new(&full)?, !matches!(source, Source::Quiet))?;
+            let id = selector.select(&*store, prior.id, branch, RefName::new(&full)?, warn_reflog)?;
             return Ok(Revision { id, name: None, mode: None });
         }
         (branch, Some(selector))
@@ -244,7 +244,7 @@ fn base<H: HashKind>(
         };
         if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            id = selector.select(&*store, id, name, log_ref, !matches!(source, Source::Quiet))?;
+            id = selector.select(&*store, id, name, log_ref, warn_reflog)?;
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
@@ -287,11 +287,15 @@ fn peel<H: HashKind>(
     mut id: Id<H>,
     want: &[u8],
     buf: &mut Vec<u8>,
+    on_commit: &mut impl FnMut() -> Result<()>,
 ) -> Result<Id<H>> {
     for _ in 0..64 {
         // The replacement supplies bytes, not the name printed for ^0.
         let physical = replacements.resolve(id)?;
         let kind = objects.read(&physical, buf)?;
+        if kind == ObjectKind::Commit {
+            on_commit()?;
+        }
         if want == b"object" || kind.name().as_bytes() == want {
             return Ok(id);
         }
@@ -319,8 +323,9 @@ fn parent<H: HashKind>(
     id: Id<H>,
     n: usize,
     buf: &mut Vec<u8>,
+    on_commit: &mut impl FnMut() -> Result<()>,
 ) -> Result<Id<H>> {
-    let id = peel(objects, replacements, id, b"commit", buf)?;
+    let id = peel(objects, replacements, id, b"commit", buf, on_commit)?;
     let Some(index) = n.checked_sub(1) else { return Ok(id) };
     if let Some(parents) = replacements.parents(id) {
         return parents.get(index).copied().ok_or_else(missing);
@@ -501,8 +506,14 @@ pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint,
     resolve_using(ctx, arg, hint, report, Source::Logical(None))
 }
 
-pub(super) fn quiet<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, false, Source::Quiet)
+pub(super) fn parse_arg<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
+    loaded: &mut bool,
+) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, hint, report, Source::Parse(loaded))
 }
 
 pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
@@ -511,8 +522,7 @@ pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Rev
 
 enum Source<'a, H: HashKind> {
     Original,
-    /// rev-parse -q also suppresses the oldest reflog entry warning.
-    Quiet,
+    Parse(&'a mut bool),
     Logical(Option<&'a ObjectStore<H>>),
     Display(&'a ObjectStore<H>),
 }
@@ -534,13 +544,7 @@ pub(super) fn display_commit<H: HashKind>(
     resolve_using(ctx, arg, Hint::Committish, false, Source::Display(objects))
 }
 
-fn resolve_using<H: HashKind>(
-    ctx: &Context<'_>,
-    arg: &[u8],
-    hint: Hint,
-    report: bool,
-    source: Source<'_, H>,
-) -> Result<Revision<H>> {
+pub(super) fn split_path(arg: &[u8]) -> (&[u8], Option<&[u8]>) {
     // Colons within a reflog clock or a subject search are not tree paths.
     let mut braced = false;
     let mut parts = arg.splitn(2, |&b| match b {
@@ -555,8 +559,17 @@ fn resolve_using<H: HashKind>(
         b':' => !braced,
         _ => false,
     });
-    let spec = parts.next().ok_or_else(missing)?;
-    let path = parts.next();
+    (parts.next().unwrap_or_default(), parts.next())
+}
+
+fn resolve_using<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    hint: Hint,
+    report: bool,
+    mut source: Source<'_, H>,
+) -> Result<Revision<H>> {
+    let (spec, path) = split_path(arg);
     if spec.is_empty() {
         return index_path(ctx, path.ok_or_else(missing)?, &mut None);
     }
@@ -570,7 +583,7 @@ fn resolve_using<H: HashKind>(
     let owned;
     let mut replacements = match source {
         Source::Original => Overrides::default(),
-        Source::Logical(_) | Source::Quiet => crate::ranges::replacements(ctx)?,
+        Source::Logical(_) | Source::Parse(_) => crate::ranges::replacements(ctx)?,
         Source::Display(_) => crate::ranges::display_overrides(ctx)?,
     };
     if !suffix.is_empty() && !matches!(source, Source::Original) {
@@ -583,6 +596,15 @@ fn resolve_using<H: HashKind>(
         &owned
     };
     let mut buf = Vec::new();
+    let mut on_commit = || {
+        if let Source::Parse(loaded) = &mut source
+            && !**loaded
+        {
+            crate::ranges::commit_graph(ctx, &replacements)?;
+            **loaded = true;
+        }
+        Ok(())
+    };
     while let Some((&op, tail)) = suffix.split_first() {
         if op == b'^'
             && let Some(types) = tail.strip_prefix(b"{")
@@ -591,10 +613,10 @@ fn resolve_using<H: HashKind>(
             let want = parts.next().ok_or_else(missing)?;
             suffix = parts.next().ok_or_else(missing)?;
             rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
-                let tip = peel(objects, &replacements, rev.id, b"commit", &mut buf)?;
+                let tip = peel(objects, &replacements, rev.id, b"commit", &mut buf, &mut || Ok(()))?;
                 search(ctx, objects, Some(tip), pattern)?
             } else {
-                peel(objects, &replacements, rev.id, want, &mut buf)?
+                peel(objects, &replacements, rev.id, want, &mut buf, &mut on_commit)?
             };
             continue;
         }
@@ -602,8 +624,8 @@ fn resolve_using<H: HashKind>(
         let (count, rest) = tail.split_at(digits);
         let n = if count.is_empty() { 1 } else { number(count)? };
         match op {
-            b'^' => rev.id = parent(objects, &replacements, rev.id, n, &mut buf)?,
-            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, b"commit", &mut buf)?,
+            b'^' => rev.id = parent(objects, &replacements, rev.id, n, &mut buf, &mut on_commit)?,
+            b'~' if n == 0 => rev.id = peel(objects, &replacements, rev.id, b"commit", &mut buf, &mut on_commit)?,
             b'~' => {
                 // A replacement may point back into its own ancestry.
                 let mut seen = std::collections::HashMap::new();
@@ -618,7 +640,7 @@ fn resolve_using<H: HashKind>(
                             break;
                         }
                     }
-                    rev.id = parent(objects, &replacements, rev.id, 1, &mut buf)?;
+                    rev.id = parent(objects, &replacements, rev.id, 1, &mut buf, &mut on_commit)?;
                     remaining -= 1;
                 }
             }
@@ -628,7 +650,7 @@ fn resolve_using<H: HashKind>(
     }
     if let Some(path) = path {
         let path = revision_path(ctx, path)?;
-        rev.id = peel(objects, &replacements, rev.id, b"tree", &mut buf)?;
+        rev.id = peel(objects, &replacements, rev.id, b"tree", &mut buf, &mut || Ok(()))?;
         let mut parts = path.split(|b| *b == b'/').peekable();
         while let Some(part) = parts.next() {
             if part.is_empty() {

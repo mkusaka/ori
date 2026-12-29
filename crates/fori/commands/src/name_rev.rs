@@ -34,7 +34,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--annotate-stdin" => o.annotate = true,
             b"--stdin" => {
                 eprintln!(
-                    "warning: --stdin is deprecated. Please use --annotate-stdin instead, which is functionally equivalent."
+                    "warning: --stdin is deprecated. Please use --annotate-stdin instead, which is functionally equivalent.\nThis option will be removed in a future release."
                 );
                 o.annotate = true;
             }
@@ -385,7 +385,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
                 revision::minimum(&ctx.repo.config, &store)?,
             )?);
         } else {
-            return Err(Error::invalid("cannot describe revision"));
+            ctx.out.write_all(&line).map_err(output_error)?;
+            return Err(Error::invalid(format!("cannot describe '{id}'")));
         }
         ctx.line(&line)?;
     }

@@ -303,6 +303,10 @@ def history_selection(r):
     yield step('log', '--reverse', '-Sfirst', '-1', '--format=%s')
     yield step('rev-list', '--reverse', '--grep=test', '--skip=1', '-2', 'HEAD')
     yield step('log', '--notes', '--grep=reviewed', '--oneline')
+    yield step('rev-list', '--timestamp', '--parents', 'HEAD')
+    yield step('name-rev', '--stdin', data=r.setup('rev-parse', 'HEAD'))
+    yield step('name-rev', '--no-undefined', '--refs=refs/heads/absent', 'HEAD')
+    yield step('describe', '--contains', '--match=absent*', 'HEAD')
     r.setup('commit-graph', 'write', '--reachable')
     graph = r.root / '.git/objects/info/commit-graph'
     data = graph.read_bytes()
@@ -310,6 +314,66 @@ def history_selection(r):
     graph.write_bytes(b'BAD!' + data[4:])
     yield step('log', '--oneline')
     yield step('show', '-s', 'HEAD')
+    yield step('diff', 'HEAD~4', 'HEAD')
+    yield step('diff', 'HEAD^!')
+    yield step('diff', '--cached', '--name-only')
+    yield step('diff', '--', 'a')
+    yield step('ls-tree', 'HEAD')
+    yield step('notes', 'show', 'HEAD~3')
+    yield step('rev-parse', 'HEAD^0', 'HEAD~2')
+    yield step('range-diff', 'HEAD~4..HEAD~3', 'HEAD~4..HEAD')
+    yield step('rev-parse', 'HEAD', 'HEAD:a')
+    yield step('-c', 'core.commitGraph=false', 'ls-tree', 'HEAD')
+
+
+def explicit_child(r):
+    seed(r)
+    path = 'lib/other'
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, path)
+    for title in ('initial', 'update'):
+        r.setup('-C', path, 'commit', '--allow-empty', '-qm', title)
+    oid = r.setup('-C', path, 'rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000,' + oid + ',' + path)
+    yield step('--git-dir=' + path + '/.git', 'show', '--pretty=format:%h', '-q', 'HEAD~1')
+    r.cwd = r.root / path
+    r.env.update(GIT_DIR=str(r.cwd / '.git'), GIT_WORK_TREE=str(r.cwd), GIT_INDEX_FILE=str(r.cwd / '.git/index'))
+    yield step('rev-parse', '--show-superproject-working-tree')
+    for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
+        del r.env[key]
+    r.cwd = r.root
+
+
+def graph_tips(r):
+    seed(r)
+    r.setup('switch', '-qc', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'topic')
+    r.setup('switch', '-q', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'other')
+    r.setup('merge', '--no-ff', '-qm', 'merge', 'topic')
+    r.setup('commit-graph', 'write', '--reachable')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    yield step('log', '--graph', '--first-parent', '--oneline', 'main', 'topic')
+    yield step('-c', 'core.commitGraph=false', 'log', '--graph', '--first-parent', '--oneline', 'main', 'topic')
+
+
+def shared_graph(r):
+    seed(r)
+    for shared, mode in [('0600', 0o400), ('0666', 0o444)]:
+        r.setup('commit', '--allow-empty', '-qm', shared)
+        yield step('-c', 'core.sharedRepository=' + shared, 'commit-graph', 'write', '--split=replace', '--reachable')
+        directory = r.root / '.git/objects/info/commit-graphs'
+        chain = directory / 'commit-graph-chain'
+        layer = directory / ('graph-' + chain.read_text().strip() + '.graph')
+        assert chain.stat().st_mode & 0o777 == layer.stat().st_mode & 0o777 == mode
+
+
+def gitlink_heading(r):
+    seed(r)
+    for title in ('pin child', 'update child'):
+        oid = r.setup('rev-parse', 'HEAD').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', '160000,' + oid + ',child')
+        r.setup('commit', '-qm', title)
+    yield step('log', '--color=always', '--submodule=log', '-p', '--', 'child')
 
 
 def pending_history(r):
@@ -376,6 +440,8 @@ def perl_search(r):
     yield step('grep', '-P', '-i', r'call\([^\d]+\)')
     yield step('grep', '-P', '-o', r'a\x{2b}b|a')
     yield step('grep', '-P', '-o', 'a|arg')
+    yield step('grep', '-P', '-o', r'(.)\1')
+    yield step('grep', '-P', '-o', r'(?P<letter>.)(?P=letter)')
 
 
 def reflog_formats(r):
@@ -629,13 +695,39 @@ def partial_readers(r):
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
     for i, args in enumerate([('blame', 'a'), ('blame', '-C', 'a'), ('show', 'HEAD^:a'),
-                              ('cat-file', '--batch'), ('rev-list', '--objects', 'HEAD')]):
+                              ('cat-file', '--batch'), ('rev-list', '--objects', 'HEAD'),
+                              ('archive', '--format=tar', 'HEAD^')]):
         path = '../partial-' + str(i)
         r.setup('clone', '-q', '--filter=blob:none', r.root.as_uri(), path)
         yield step('-C', path, *args, data=old + b'\n' if args[0] == 'cat-file' else b'')
         r.env['GIT_NO_LAZY_FETCH'] = '1'
         yield step('-C', path, 'cat-file', '-e', old.decode())
         del r.env['GIT_NO_LAZY_FETCH']
+
+
+def batch_links(r):
+    seed(r)
+    r.write('sub/b', b'child\n')
+    for name, target in [('link', 'a'), ('sub/up', '../link'), ('dir', 'sub'), ('missing', 'none'),
+                         ('cycle', 'cycle'), ('outside', '../other')]:
+        (r.root / name).symlink_to(target)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'links')
+    data = b'HEAD:link\nHEAD:dir/up\nHEAD:missing\nHEAD:cycle\nHEAD:outside\nHEAD:a/b\nHEAD:none\n'
+    yield step('cat-file', '--batch-check', '--follow-symlinks', data=data)
+    yield step('cat-file', '--batch', '--follow-symlinks', '-Z', data=data.replace(b'\n', b'\0'))
+    yield step('cat-file', '--batch-command', '--follow-symlinks', data=b'info HEAD:dir/b\ncontents HEAD:link\n')
+
+
+def offline_objects(r):
+    seed(r)
+    r.write('a', b'changed\n')
+    r.setup('commit', '-qam', 'next')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--filter=blob:none', r.root.as_uri(), '../partial')
+    r.setup('-C', '../partial', 'remote', 'set-url', 'origin', '../missing')
+    yield step('-C', '../partial', 'rev-list', '--objects', 'HEAD')
+    yield step('-C', '../partial', 'rev-list', '--objects', '--missing=error', 'HEAD')
 
 
 def partial_walk(r):
@@ -672,6 +764,12 @@ cases = {
     'revision.history-selection': history_selection,
     'revision.grep-sources': grep_sources,
     'revision.partial-readers': partial_readers,
+    'revision.offline-objects': offline_objects,
+    'revision.batch-links': batch_links,
+    'revision.graph-tips': graph_tips,
+    'revision.explicit-child': explicit_child,
+    'revision.shared-graph': shared_graph,
+    'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,
     'rev-parse.verify-options': verify_options,
     'revision.ancestry': ancestry,

@@ -177,14 +177,12 @@ pub(crate) fn commentary<H: HashKind>(
 fn read<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
-    range: &[u8],
+    selection: &ranges::Range<H>,
     minimum: usize,
     notes: &mut [crate::log::notes::Source<H>],
     settings: &Settings,
 ) -> Result<Vec<Patch>> {
     let mut history = ranges::history(ctx, store)?;
-    let mut selection = ranges::Range::default();
-    selection.add(ctx, store, &mut history, range)?;
     let mut flags =
         vec!["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into(), "--".into()];
     flags.extend_from_slice(&settings.paths);
@@ -373,8 +371,14 @@ fn compare<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], settings: Setting
         Some(n) => n.clamp(4, H::LEN * 2),
     };
     let mut notes = settings.notes.resolve(ctx, &store)?;
-    let mut left = read(ctx, &store, a, minimum, &mut notes, &settings)?;
-    let mut right = read(ctx, &store, b, minimum, &mut notes, &settings)?;
+    // Resolve both ranges before starting the two independent patch walks.
+    let [mut first, mut second] = [ranges::Range::default(), ranges::Range::default()];
+    let mut history = ranges::history(ctx, &store)?;
+    first.add(ctx, &store, &mut history, a)?;
+    second.add(ctx, &store, &mut history, b)?;
+    drop(history);
+    let mut left = read(ctx, &store, &first, minimum, &mut notes, &settings)?;
+    let mut right = read(ctx, &store, &second, minimum, &mut notes, &settings)?;
     matching::pair(&mut left, &mut right, settings.factor)?;
     let width = (left.len().max(right.len()) + 1).to_string().len();
     let mut out = Output { settings, width, buf: Vec::new(), workspace: Workspace::default(), dashes: Vec::new() };

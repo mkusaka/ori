@@ -173,7 +173,7 @@ impl<'a> Links<'a> {
                 child_context(repo, cwd, self.overrides, &mut retained_out)
             }),
         };
-        let available = self.header(path, pair, inline, child.as_ref(), out)?;
+        let available = self.header(path, pair, opts, child.as_ref(), out)?;
         if !inline || !available || pair.old.id == pair.new.id && !pair.dirty.contains(&b'M') {
             return Ok(());
         }
@@ -208,7 +208,7 @@ impl<'a> Links<'a> {
         &self,
         path: &[u8],
         pair: &Pair<H>,
-        inline: bool,
+        opts: &Options,
         child: Option<&crate::Context<'_>>,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
@@ -257,6 +257,7 @@ impl<'a> Links<'a> {
             )?;
             let mut converted = Vec::new();
             let mut rows = Vec::new();
+            let inline = opts.submodule == super::options::Submodule::Diff;
             for (tip, exclude, marker) in [(old, new, b'<'), (new, old, b'>')] {
                 if inline || marker == b'<' && ff || marker == b'>' && rewind {
                     continue;
@@ -273,8 +274,15 @@ impl<'a> Links<'a> {
                         let bytes = encoding.convert(commit.encoding(), bytes, &mut converted)?;
                         let msg = fori_history::Commit::<H>::parse(bytes)?.message();
                         let start = messages.len();
+                        let colour = if marker == b'<' {
+                            opts.colour.slot("old", b"\x1b[31m")
+                        } else {
+                            opts.colour.slot("new", b"\x1b[32m")
+                        };
+                        messages.extend_from_slice(colour);
                         messages.extend_from_slice(&[b' ', b' ', marker, b' ']);
                         messages.extend_from_slice(msg.split(|&c| c == b'\n').next().unwrap_or_default());
+                        messages.extend_from_slice(opts.colour.reset());
                         messages.push(b'\n');
                         if !ff && !rewind {
                             rows.push((std::cmp::Reverse(commit.time), start..messages.len()));

@@ -219,7 +219,30 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     let time = opts.time.unwrap_or(time);
     let commit = origin.as_ref().map(|entry| entry.id);
     let mut filtered = Vec::new();
-    let mut entries = collect(ctx, &objects, tree, &opts, origin.as_ref(), &mut filtered)?;
+    // Attributes can exclude entire subtrees. Stage missing metadata first,
+    // then request only selected blobs, without publishing on a later refusal.
+    let partial = crate::submodule::children::partial(&ctx.repo);
+    let mut staged = None;
+    let mut downloads = Vec::new();
+    let mut entries = loop {
+        let mut wants = Vec::new();
+        filtered.clear();
+        let store = staged.as_ref().unwrap_or(&objects);
+        match collect(ctx, store, tree, &opts, origin.as_ref(), &mut filtered, &mut wants) {
+            Ok(entries) if wants.is_empty() => break entries,
+            Ok(_) => (),
+            Err(err) if partial => {
+                let fori_core::Reason::Missing(hex) = err.reason() else { return Err(err) };
+                wants.push(Id::parse(hex.as_bytes())?);
+            }
+            Err(err) => return Err(err),
+        }
+        let store = match &mut staged {
+            Some(store) => store,
+            None => staged.insert(ctx.objects::<H>()?),
+        };
+        downloads.push(crate::grep::Download::stage(ctx, store, wants)?);
+    };
     for extra in &opts.extra {
         let (name, mode, data) = match *extra {
             Extra::File(prefix, file) => {
@@ -294,6 +317,9 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     } else {
         output
     };
+    for download in downloads {
+        download.install(ctx)?;
+    }
     if opts.verbose {
         for e in &entries {
             std::io::stderr()
@@ -337,6 +363,7 @@ fn collect<H: HashKind>(
     opts: &Options<'_>,
     origin: Option<&pretty::Entry<'_, H>>,
     filtered: &mut Vec<(usize, Vec<u8>)>,
+    wants: &mut Vec<Id<H>>,
 ) -> Result<Vec<Entry<H>>> {
     let mut out = Vec::new();
     let mut todo = vec![Some((Vec::new(), Item { mode: 0o040000, id: root }))];
@@ -483,8 +510,17 @@ fn collect<H: HashKind>(
                 children.reverse();
             }
         } else if !dir {
-            if reader.read(&item.id, &mut data)? != ObjectKind::Blob {
-                return Err(Error::corrupt("expected archive blob"));
+            match reader.read(&item.id, &mut data) {
+                Ok(ObjectKind::Blob) => (),
+                Ok(_) => return Err(Error::corrupt("expected archive blob")),
+                Err(err)
+                    if matches!(err.reason(), fori_core::Reason::Missing(_))
+                        && crate::submodule::children::partial(&ctx.repo) =>
+                {
+                    wants.push(item.id);
+                    continue;
+                }
+                Err(err) => return Err(err),
             }
             if let Some((recipe, eol)) = recipe {
                 let crlf = eol.convert(&data);
