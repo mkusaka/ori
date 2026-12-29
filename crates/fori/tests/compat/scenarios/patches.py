@@ -373,6 +373,95 @@ def am_resume(r):
     yield step('log', '-2', '--format=%B')
 
 
+def am_stage_modes(r):
+    r.write('edit', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('edit', b'incoming\n').chmod(0o755)
+    r.write('added', b'incoming\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'incoming')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    r.write('edit', b'local\n')
+    r.write('added', b'local\n').chmod(0o755)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    yield step('am', '-3', data=mail)
+    yield step('ls-files', '-u')
+    modes = [line.split()[0] for line in r.setup('ls-files', '-u').splitlines()]
+    assert modes == [b'100755', b'100644', b'100644', b'100644', b'100755']
+    yield step('ls-tree', 'AUTO_MERGE')
+    yield step('am', '--abort')
+    assert not (r.root / 'edit').stat().st_mode & 0o111
+    assert (r.root / 'added').stat().st_mode & 0o111
+
+
+def am_mode_conflict(r):
+    r.write('base', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('p', b'same\n').chmod(0o755)
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'executable')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    r.write('p', b'same\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'regular')
+    yield step('am', '-3', data=mail)
+    assert (r.root / 'p').read_bytes() == b'same\n'
+    assert len(r.setup('ls-files', '-u').splitlines()) == 2
+    yield step('ls-files', '-u')
+    (r.root / 'p').chmod(0o755)
+    r.setup('add', 'p')
+    yield step('am', '--continue')
+    yield step('ls-tree', 'HEAD')
+
+
+def am_binary_merge(r):
+    r.write('.gitattributes', b'a merge=binary\nb -merge\n')
+    r.write('a', b'base\n')
+    r.write('text', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('a', 'b', 'text'):
+        r.write(name, b'incoming\n')
+    r.write('binary', b'new\0bytes\n').chmod(0o755)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'incoming')
+    mail = r.setup('format-patch', '--stdout', '--binary', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    for name in ('a', 'b', 'text'):
+        r.write(name, b'local\n')
+    r.write('binary', b'old\0bytes\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    for args in ((), ('-q',)):
+        yield step('am', '-3', *args, data=mail)
+        yield step('ls-files', '-u')
+        assert (r.root / 'a').read_bytes() == (r.root / 'b').read_bytes() == b'local\n'
+        assert (r.root / 'binary').read_bytes() == b'old\0bytes\n'
+        assert (r.root / 'text').read_bytes().startswith(b'<<<<<<< HEAD\n')
+        yield step('am', '--skip')
+
+
+def am_mode_only(r):
+    r.write('p', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    (r.root / 'p').chmod(0o755)
+    r.setup('commit', '-qam', 'executable')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.write('p', b'local\n')
+    r.setup('commit', '-qam', 'local')
+    previous = r.setup('rev-parse', 'HEAD')
+    yield step('am', '-3', data=mail)
+    assert r.setup('rev-parse', 'HEAD^') == previous
+    assert r.setup('rev-parse', 'HEAD^{tree}') == r.setup('rev-parse', 'HEAD^^{tree}')
+    yield step('show', '--stat', '-1')
+
+
 def mixed_mail(r):
     r.write('untouched', b'keep\n')
     r.write('d/file', b'base\n' + b'line\n' * 10 + b'end\n')
@@ -1854,6 +1943,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,
          'patches.am-retire': am_retire,
+         'patches.am-stage-modes': am_stage_modes,
+         'patches.am-mode-conflict': am_mode_conflict,
+         'patches.am-binary-merge': am_binary_merge,
+         'patches.am-mode-only': am_mode_only,
          'patches.am-add-conflict': am_add_conflict,
          'patches.am-deleted-preimage': am_deleted_preimage,
          'patches.am-clean-fallback': am_clean_fallback,

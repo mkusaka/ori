@@ -75,7 +75,7 @@ mod parse;
 pub(crate) mod space;
 mod stats;
 mod three;
-use fori_diff::text::merge::{Favor, Style};
+use fori_diff::text::merge::{Driver, Favor, Style};
 #[cfg(test)]
 mod tests;
 
@@ -120,6 +120,7 @@ struct Options {
     am: bool,
     mail_subject: Option<Vec<u8>>,
     favor: Favor,
+    driver: Driver,
     marker_size: u16,
     style: Style,
 }
@@ -410,7 +411,7 @@ fn process(
             if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
                 return Ok((status, report));
             }
-            let styles = std::iter::repeat_n((opts.rules.style, opts.favor, 7), patches.len());
+            let styles = std::iter::repeat_n((opts.rules.style, opts.favor, Driver::Auto, 7), patches.len());
             let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated, _| {
                 Source::local(cwd, patch, vacated)
             })?;
@@ -526,17 +527,19 @@ impl Plan {
         }
         let mode = p.after.or(prior).unwrap_or(0o100644);
         if let Some(store) = store
-            && (p.old.is_some() || add_add && (opts.mail_subject.is_none() || before.is_some() && Some(mode) == prior))
-            && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts, self)?
+            && (p.old.is_some() || add_add && (opts.mail_subject.is_none() || before.is_some()))
+            && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), prior, opts, self)?
         {
             if verbose && !opts.check {
                 writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
             }
             self.errors = self.errors.saturating_add(merged.errors);
+            let mode = merged.sides.modes.result();
             if opts.mail_subject.is_some()
+                && merged.sides.conflict.is_none()
                 && (add_add || p.old == p.new)
                 && before.is_some()
-                && prior == Some(mode)
+                && prior == Some(merged.sides.modes.theirs)
                 && merged.sides.incoming == data
             {
                 return Ok(());
@@ -756,7 +759,7 @@ fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
 }
 #[derive(Default)]
 struct Attributes {
-    styles: Vec<(space::Style, Favor, u16)>,
+    styles: Vec<(space::Style, Favor, Driver, u16)>,
     text: HashMap<Vec<u8>, (fori_work::checkout::Smudge, fori_work::CheckoutEol)>,
 }
 fn check_filter(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
@@ -806,6 +809,7 @@ fn preflight<H: HashKind>(
         }
         let mut style = opts.rules.style;
         let mut favor = opts.favor;
+        let mut driver = Driver::Auto;
         let mut marker_size = 7;
         for name in patch.paths() {
             if opts.multiple {
@@ -829,9 +833,10 @@ fn preflight<H: HashKind>(
                 use fori_diff::merge::MergeDriver;
                 let selection = crate::merge::selection(&attrs, &ctx.repo.config, None)?;
                 marker_size = selection.marker_size;
-                favor = match selection.driver {
-                    MergeDriver::Text => opts.favor,
-                    MergeDriver::Union => Favor::Union,
+                (favor, driver) = match selection.driver {
+                    MergeDriver::Text => (opts.favor, Driver::Auto),
+                    MergeDriver::Union => (Favor::Union, Driver::Auto),
+                    MergeDriver::Binary if opts.am => (opts.favor, Driver::Binary),
                     _ => return Err(Error::unsupported("three-way attributes")),
                 };
             }
@@ -845,7 +850,7 @@ fn preflight<H: HashKind>(
         if patch.after.or(patch.before) == Some(0o120000) {
             style = style.symlink();
         }
-        result.styles.push((style, favor, marker_size));
+        result.styles.push((style, favor, driver, marker_size));
     }
     Ok(result)
 }
@@ -1123,7 +1128,7 @@ fn prepare<H: HashKind>(
     store: Option<&fori_odb::ObjectStore<H>>,
     options: &mut Options,
     patches: &[parse::Patch<'_>],
-    styles: impl IntoIterator<Item = (space::Style, Favor, u16)>,
+    styles: impl IntoIterator<Item = (space::Style, Favor, Driver, u16)>,
     mut load: impl FnMut(&parse::Patch<'_>, bool, &Options) -> Result<Option<Source>>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
@@ -1135,7 +1140,7 @@ fn prepare<H: HashKind>(
     let mut operand = None;
     let mut start_operand = 0;
     let mut overlap = false;
-    for (patch, (style, favor, marker_size)) in patches.iter().zip(styles) {
+    for (patch, (style, favor, driver, marker_size)) in patches.iter().zip(styles) {
         // Rejects stop after the failing operand, not after its first rejected hunk.
         if options.multiple && operand.replace(patch.input).is_some_and(|prior| !std::ptr::eq(prior, patch.input)) {
             if plan.failed && (!options.check || options.apply) {
@@ -1152,6 +1157,7 @@ fn prepare<H: HashKind>(
         }
         options.rules.style = style;
         options.favor = favor;
+        options.driver = driver;
         options.marker_size = marker_size;
         let opts = &*options;
         if patch.gitlink() {
