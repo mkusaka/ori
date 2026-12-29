@@ -29,6 +29,7 @@ struct Plan {
     pack_loose: bool,
     follow: bool,
     path_walk: bool,
+    islands: bool,
     name_hash_v2: bool,
     missing: Missing,
     exclude_promisor: bool,
@@ -168,6 +169,7 @@ pub(super) fn run_with_boundary(
                 opts.thin = true;
                 plan.revs = true;
             }
+            b"--delta-islands" | b"--no-delta-islands" => plan.islands = arg == "--delta-islands",
             b"--delta-base-offset" => opts.delta_base_offset = true,
             b"--no-delta-base-offset" => opts.delta_base_offset = false,
             b"--no-reuse-delta" => opts.reuse_deltas = false,
@@ -400,6 +402,19 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitSta
     if plan.all && plan.loosen.is_some() {
         // A caller can retire the input packs as soon as we report success.
         crate::refs::verify_stores::<H>(ctx, false)?;
+    }
+    // Git loads island marks in get_object_list, not for explicit object lists.
+    if plan.islands && plan.revs && ctx.repo.config.raw("pack.island").is_some() {
+        if plan.shallow
+            || crate::fsck::has_promisor(ctx)?
+            || crate::prune_packed::Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?.is_some()
+        {
+            return Err(Error::unsupported("delta islands with incomplete history"));
+        }
+        crate::repack::islands::configure(ctx, &store, &mut plan.opts)?;
+        if plan.opts.islands.is_some() {
+            plan.bitmaps = false;
+        }
     }
     let metrics = fori_core::trace::wants_metrics();
     let bitmap_reuse = plan.stdout

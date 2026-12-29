@@ -794,6 +794,127 @@ def check_gc_archive_refusal(repo, tool):
     git('fsck', '--full')
 
 
+def island_tips(repo):
+    git = repo.setup
+    common = hashlib.shake_256(b'island').digest(4096)
+    blobs = []
+    for name in ('one', 'two'):
+        blob = git('hash-object', '-w', '--stdin', data=common + name.encode()).strip()
+        tree = git('mktree', data=b'100644 blob ' + blob + b'\tfile\n').strip().decode()
+        commit = git('commit-tree', tree, '-m', name).strip().decode()
+        git('update-ref', f'refs/heads/team/{name}/main', commit)
+        blobs.append(blob)
+    return blobs
+
+
+def island_rows(repo, index, blobs):
+    listing = repo.setup('verify-pack', '-v', str(index))
+    rows = [row for line in listing.splitlines() if (row := line.split()) and row[0] in blobs]
+    assert sorted(row[0] for row in rows) == sorted(blobs), listing
+    return [row for row in rows if len(row) == 7]
+
+
+def check_pack_islands(repo, tool):
+    blobs = island_tips(repo)
+    git = repo.setup
+    all_ids = objects(repo)
+    def run(name, pattern, flags, delta):
+        args = ['-c', 'pack.island=' + pattern, 'pack-objects', '--delta-base-offset', *flags]
+        data = b'' if '--all' in flags else b'\n'.join(blobs) + b'\n'
+        code, out, err = repo.call(tool, args, data)
+        assert code == 0, (args, err)
+        if '--stdout' in flags:
+            pack = repo.write(name + '.pack', out)
+            git('index-pack', '--strict', pack.name)
+            index = pack.with_suffix('.idx')
+        else:
+            index = repo.root / (name + '-' + out.strip().decode() + '.idx')
+        rows = island_rows(repo, index, blobs)
+        assert len(rows) == int(delta), (name, rows)
+        ids = {l.split()[1] for l in git('show-index', data=index.read_bytes()).splitlines()}
+        assert ids == (all_ids if '--all' in flags else set(blobs))
+    separate = 'refs/heads/team/(.*)/main'
+    flags = ['--stdout', '--all', '--delta-islands']
+    run('separate', separate, flags, False)
+    run('shared', 'refs/heads/team', flags, True)
+    run('disabled', separate, [*flags, '--no-delta-islands'], True)
+    run('named', separate, ['--all', '--delta-islands', 'named'], False)
+    # An explicit object list does not start the island revision walk.
+    run('listed', separate, ['--delta-islands', 'listed'], True)
+    git('repack', '-adf')
+    run('packed', separate, flags, False)
+    for dest in ('--stdout', 'bad-island'):
+        code, out, _ = repo.call(tool, ['-c', 'pack.island=(', 'pack-objects', '--all', '--delta-islands', dest])
+        assert code == 128 and not out and not list(repo.root.glob('bad-island*'))
+    git('fsck', '--full', '--strict')
+
+
+def check_island_patterns(repo, tool):
+    blobs = island_tips(repo)
+    def repack(patterns, delta, *opts):
+        config = [arg for pattern in patterns for arg in ('-c', 'pack.island=' + pattern)]
+        candidate(repo, tool, *config, 'repack', '-adf', *opts)
+        idx, = (repo.root / '.git/objects/pack').glob('*.idx')
+        assert len(island_rows(repo, idx, blobs)) == int(delta), patterns
+        repo.setup('fsck', '--strict', '--full')
+    split = '^refs/heads/([^/]+)/([^/]+)/main$'
+    shared = 'refs/heads/([^/]+)/'
+    repack([split], False, '-i')
+    repack([split, shared], True, '--delta-islands')
+    repack([shared, split], False, '--delta-islands')
+    repack(['refs/heads/team/(.*)/ma$'], True, '-i')
+    repo.setup('config', 'repack.useDeltaIslands', 'true')
+    repack([split], False)
+    repack([split], True, '--no-delta-islands')
+    repack([split], False, '--no-delta-islands', '-i')
+
+
+def check_island_aliases(repo, tool):
+    blobs = island_tips(repo)
+    git = repo.setup
+    one = git('rev-parse', 'team/one/main').strip()
+    aliases = [f'create refs/heads/team/alias{i}/main '.encode() + one for i in range(64)]
+    git('update-ref', '--stdin', data=b'\n'.join(aliases) + b'\n')
+    # All aliases of the first tip share one reachability set. A core
+    # alias must still select that set for the first output layer.
+    candidate(repo, tool, '-c', 'pack.island=refs/heads/team/(.*)/main',
+              '-c', 'pack.islandCore=alias42', 'repack', '-adfi')
+    idx, = (repo.root / '.git/objects/pack').glob('*.idx')
+    assert not island_rows(repo, idx, blobs)
+    rows = git('show-index', data=idx.read_bytes()).splitlines()
+    offsets = {row.split()[1]: int(row.split()[0]) for row in rows}
+    assert offsets[blobs[0]] < offsets[blobs[1]]
+    git('fsck', '--strict', '--full')
+
+
+def check_midx_islands(repo, tool):
+    git = repo.setup
+    blobs = island_tips(repo)
+    root = repo.root / '.git/objects/pack'
+    for name in ('one', 'two'):
+        git('pack-objects', '--revs', '.git/objects/pack/pack', data=f'team/{name}/main\n'.encode())
+    git('prune-packed')
+    git('multi-pack-index', 'write')
+    before = set(root.glob('*.idx'))
+    assert len(before) == 2
+    expected = objects(repo)
+    # A list-based repack may reuse complete runs instead of redeltifying.
+    # Compare to the same writer without islands, not another encoder's layout.
+    control = repo.base / 'plain'
+    shutil.copytree(repo.root, control)
+    candidate(repo, tool, '-C', str(control), '-c', 'repack.useDeltaIslands=false', 'multi-pack-index', 'repack')
+    plain = control / '.git/objects/pack'
+    reference, = [p for p in plain.glob('*.idx') if root / p.name not in before]
+    candidate(repo, tool, '-c', 'repack.useDeltaIslands=true', '-c', 'pack.island=refs/heads/team/(.*)/main',
+              'multi-pack-index', 'repack')
+    added, = set(root.glob('*.idx')) - before
+    assert island_rows(repo, added, blobs) == island_rows(repo, reference, blobs)
+    assert {row.split()[1] for row in git('show-index', data=added.read_bytes()).splitlines()} == expected
+    assert before <= set(root.glob('*.idx')) and objects(repo) == expected
+    git('multi-pack-index', 'verify')
+    git('fsck', '--strict', '--full')
+
+
 def check_delta_islands(repo, tool):
     git = repo.setup
     common = hashlib.shake_256(b'common').digest(10240)
@@ -3777,6 +3898,10 @@ def main():
                   'lazy-catalog',
                   'extra-bitmap',
                   'delta-islands',
+                  'pack-islands',
+                  'island-patterns',
+                  'island-aliases',
+                  'midx-islands',
                   'shallow-repack',
                   'shallow-graph',
                   'verify-objects',
@@ -3863,6 +3988,14 @@ def main():
                 check_fsck_type(repo, args.fori.resolve())
             elif case == 'kept-bitmap':
                 check_kept_bitmap(repo, args.fori.resolve())
+            elif case == 'pack-islands':
+                check_pack_islands(repo, args.fori.resolve())
+            elif case == 'island-aliases':
+                check_island_aliases(repo, args.fori.resolve())
+            elif case == 'island-patterns':
+                check_island_patterns(repo, args.fori.resolve())
+            elif case == 'midx-islands':
+                check_midx_islands(repo, args.fori.resolve())
             elif case == 'delta-islands':
                 check_delta_islands(repo, args.fori.resolve())
             elif case == 'shallow-repack':

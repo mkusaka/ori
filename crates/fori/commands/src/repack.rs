@@ -3,7 +3,7 @@
 pub(super) mod bitmap;
 pub(super) mod cruft;
 mod filtered;
-mod islands;
+pub(super) mod islands;
 mod promisor;
 mod retirement;
 mod rollup;
@@ -108,7 +108,7 @@ struct Options {
     incremental_gc: bool,
     recent_hook: bool,
     shallow: Option<Stamp>,
-    islands: bool,
+    islands: Option<bool>,
 }
 
 impl Options {
@@ -162,7 +162,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut dry = false;
     let mut explicit_bitmap = false;
     let mut path_walk = None;
-    let mut islands = false;
     let mut incremental = false;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -175,7 +174,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 bitmap = true;
                 explicit_bitmap = true;
             }
-            b"--delta-islands" => islands = true,
+            b"--delta-islands" | b"--no-delta-islands" => opts.islands = Some(arg == "--delta-islands"),
             b"--drop-filtered" => dropping = true,
             b"--dry-run" => dry = true,
             raw if let Some(value) = raw.strip_prefix(b"--filter-to=") => external = Some(value),
@@ -254,7 +253,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             incremental = false;
                             opts.midx = true;
                         }
-                        b'i' => islands = true,
+                        b'i' => opts.islands = Some(true),
                         b'f' => opts.pack.reuse_deltas = false,
                         b'F' => {
                             opts.pack.reuse_objects = false;
@@ -290,8 +289,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.filter_to = Some(filtered::destination(ctx, raw)?);
     }
-    opts.islands = islands && cfg.get("pack.island").is_some();
-    if opts.islands && (incremental || !filters.is_empty() || dropping) {
+    if opts.islands == Some(true)
+        && cfg.raw("pack.island").is_some()
+        && (incremental || !filters.is_empty() || dropping)
+    {
         return Err(Error::unsupported("filtered or incremental delta islands"));
     }
     if dropping {
@@ -681,7 +682,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
         }
         opts.cruft_pack = Some(cruft);
     }
-    if opts.islands || cfg.boolean("repack.usedeltaislands", false)? && cfg.get("pack.island").is_some() {
+    if opts.islands.unwrap_or(cfg.boolean("repack.usedeltaislands", false)?) && cfg.raw("pack.island").is_some() {
         if opts.selection != Selection::All || opts.shallow.is_some() || opts.filter.is_some() {
             return Err(Error::unsupported("delta island repack layout"));
         }

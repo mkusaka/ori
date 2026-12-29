@@ -847,9 +847,9 @@ impl Writer {
 fn repack_options(ctx: &Context<'_>) -> Result<PackOptions> {
     let storage = ctx.storage()?;
     let cfg = &ctx.repo.config;
-    if cfg.boolean("repack.usedeltaislands", false)? {
-        return Err(Error::unsupported("delta islands"));
-    }
+    // MIDX repack feeds an explicit list to pack-objects. There is no
+    // revision traversal to assign islands, but the boolean must parse.
+    cfg.boolean("repack.usedeltaislands", false)?;
     Ok(PackOptions {
         compression: storage.pack_compression,
         threads: storage.pack_threads.unwrap_or(0),
@@ -877,6 +877,10 @@ pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenanc
     }
     let writer = Writer::prepare(ctx, dir, false)?;
     let packs = catalogs::<H>(&dir.join("pack"))?;
+    // Keep the combined maintenance preflight ahead of any expiry or writes.
+    if ctx.repo.config.boolean("repack.usedeltaislands", false)? {
+        return Err(Error::unsupported("delta islands"));
+    }
     repack_options(ctx)?;
     ctx.repo.config.boolean("repack.packkeptobjects", false)?;
     let mut count = 0usize;
