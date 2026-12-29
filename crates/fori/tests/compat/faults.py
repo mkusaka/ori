@@ -476,7 +476,7 @@ def trace_failed_removal(opts, writer, env):
 
 
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
-                 full=False, diagnostics=None, volume=None, baseline=None):
+                 full=False, diagnostics=None, volume=None, baseline=None, am_phase=None):
     import overlap
     interrupted_io = io_site is not None or volume is not None
     with tempfile.TemporaryDirectory(dir=volume) as td, ExitStack() as stack:
@@ -514,7 +514,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         tip = r.oid()
         if writer in writers.CHECKOUT_HEAD:
             r.checkout_log = r.git('reflog --format=%H%x20%gs HEAD')
-        if writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
+        if am_phase or writer in ('checkout-merge', 'merge-autostash', 'pull-auto', 'rebase-auto'):
             original_index = (r.dot/'index').read_bytes()
         if kind:
             r.git('tag first HEAD^')
@@ -786,6 +786,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                       writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
+                if am_phase and phase == 'before':
+                    writers.check_am_index(r, p, am_phase, baseline, opts.kind.split('-')[0], original_index, tip, data)
                 if native_site and phase == 'before' and writers.driver_install_site(writer, io_site[0], io_site[2]):
                     writers.check_driver_install(r, tip, p, io_site, diagnostics)
                 if branch and phase == 'before':

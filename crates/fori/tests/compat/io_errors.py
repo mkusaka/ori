@@ -502,6 +502,13 @@ def controls(trace, base):
     refresh = [('rename', 1, '.git/index'), *apply]
     for writer in ('am-apply', 'pop-untracked', 'stash-pop'):
         assert list(purposes(refresh, writer))[1:] == list(purposes(apply, writer))
+    draft = [('write', 1, '.fori-apply-#'), ('close', 1, '.fori-apply-#')]
+    install = ('rename', 1, 'two')
+    staged = [refresh[0], *draft, install, *apply[1:]]
+    assert list(purposes(staged, 'am-apply'))[-2:] == list(purposes(apply, 'am-apply'))[-2:]
+    for prefix in (draft, [install], [draft[0], install], [*draft, ('rename', 1, 'one'), install]):
+        assert list(purposes([*prefix, refresh[0]], 'am-apply'))[-1][2] == ('pre', 1)
+    assert list(purposes(staged, 'stash-pop'))[-1][2] == ('pre', 3)
     assert list(purposes([('write', 1, FULL_DISK['linked-add'])], 'linked-add')) == [('write', '../linked/two', 1)]
     stage = '.git/.fori-stage-#/'
     adds = [('write', 1, 'sub/one'), ('write', 2, 'sub/one'), ('close', 1, '.git/modules/sub/config.lock'),
@@ -584,8 +591,12 @@ def purposes(events, writer=None):
     counts = Counter()
     before_patch = writer in ('am-apply', 'pop-untracked', 'stash-pop')
     for pos, (op, _, path) in enumerate(events):
-        if before_patch and op == 'write' and path == 'two':
-            before_patch = False
+        if before_patch and path == 'two':
+            # The single-file patch is either written directly or installed from a closed draft.
+            if op == 'write' or (writer == 'am-apply' and op == 'rename' and pos >= 2
+                                 and events[pos-2][::2] == ('write', '.fori-apply-#')
+                                 and events[pos-1][::2] == ('close', '.fori-apply-#')):
+                before_patch = False
         if before_patch and path in ('.git/index.lock', '.git/index'):
             # Git refreshes before applying. Do not compare that to staging the result.
             counts['pre', op] += 1
@@ -705,6 +716,90 @@ def checkout_guard(events):
     if not closes or not closes[0] < published < closes[-1]:
         raise RuntimeError('missing checkout list close before or after publication')
     return events[next(i for i in closes if i > published)]
+
+
+def linked_update_sites(events):
+    # Use only the first addition on each stack, never the later compaction.
+    for directory in ('.git/reftable/', '.git/worktrees/linked/reftable/'):
+        first = {}
+        for event in events:
+            op, _, path = event
+            if not path.startswith(directory):
+                continue
+            leaf = path[len(directory):]
+            if op == 'link' and leaf.endswith('.ref'):
+                leaf = 'table'
+            first.setdefault((op, leaf), event)
+            if (op, leaf) == ('rename', 'tables.list'):
+                break
+        for key in (('write', 'tmp'), ('close', 'tmp'), ('write', 'tables.list.lock'),
+                    ('close', 'tables.list.lock'), ('link', 'table'), ('rename', 'tables.list')):
+            yield first[key]
+
+
+def linked_records(image):
+    # %H:%gs cannot distinguish an old-to-new entry from a new-to-new entry.
+    return sorted((path.rsplit('/', 1)[0], key[1], *value[:2])
+                  for path, entry in image.items() if path.endswith('.ref') and '/reftable/' in path
+                  for key, value in entry[1].items() if key[0] == 'log' and value and value[-1] == b'inspected\n')
+
+
+def linked_update(opts, target, revision, site=None, clean=None):
+    import overlap
+    prefix = '-C ../linked '
+    cmd = prefix + 'update-ref -m inspected ' + target + ' ' + revision
+    algorithm = opts.kind.split('-')[0]
+    with tempfile.TemporaryDirectory() as td:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, True, seed=opts.io_seed)
+        r.git('worktree add -q -b linked ../linked main')
+
+        def logs():
+            return [r.git(prefix + 'reflog --format=%H:%gs ' + ref) for ref in ('HEAD', 'refs/heads/linked')]
+
+        def snapshot(*, same_fixture):
+            from state import TABLE
+            writers.check_locks(r)
+            image = writers.retry_state(r, algorithm)
+            for admin in ('', 'worktrees/linked'):
+                writers.check_listed_tables(r, admin)
+                directory = r.dot/admin/'reftable'
+                manifest = (directory/'tables.list').read_bytes()
+                members = [(directory/os.fsdecode(name)).read_bytes() for name in manifest.splitlines()]
+                # Across fixtures only the random filenames differ. Keep order and encoded bytes.
+                if not same_fixture:
+                    manifest = TABLE.sub(rb'\1SALT.ref', manifest)
+                image['raw stack ' + admin] = manifest, members
+            return image
+
+        def check():
+            r.git(prefix + 'fsck --full --strict')
+            if r.oid() != r.b or r.git(prefix + 'symbolic-ref HEAD') != b'refs/heads/linked':
+                raise RuntimeError('changed main tip or detached linked HEAD')
+
+        old = logs()
+        before = snapshot(same_fixture=True)
+        result, events = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), r.env, b'', site, 'update-ref')
+        initial_error = None
+        if site:
+            check()
+            now = logs()
+            tip = r.oid('linked')
+            unchanged = snapshot(same_fixture=True) == before
+            if result.returncode != 128 or tip != r.b or now != old or not unchanged:
+                initial_error = (result.returncode, tip, [a != b for a, b in zip(now, old, strict=True)], unchanged)
+            # A successful replay on this disposable fixture must not hide a split first image.
+            result = r.run(cmd, exe=r.exe)
+        check()
+        expected = [r.a.encode() + b':inspected\n' + log for log in old]
+        image = snapshot(same_fixture=False)
+        changed = sorted(k for k in clean.keys() | image.keys() if clean.get(k) != image.get(k)) if site else []
+        records = linked_records(image)
+        wanted = [('repo/.git/reftable', b'refs/heads/linked', r.b, r.a),
+                  ('repo/.git/worktrees/linked/reftable', b'HEAD', r.b, r.a)]
+        if (initial_error or result.returncode or r.oid('linked') != r.a or logs() != expected
+                or records != wanted or changed):
+            raise RuntimeError(('linked update first error', initial_error, 'replay', result.returncode, records, changed))
+        return events, image
 
 
 def linked_checkout(opts):
@@ -905,6 +1000,31 @@ def effects(opts, trial):
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
+        if 'update-ref' in opts.effects and refs == 'reftable':
+            for target in ('HEAD', 'refs/heads/linked'):
+                # Also replay a fixed id: HEAD~ may no longer resolve after a split move.
+                for revision in ('HEAD~ HEAD', opts.io_seed.a):
+                    try:
+                        events, clean = linked_update(opts, target, revision)
+                        if opts.fori == opts.upstream:
+                            print('verified linked update-ref Git baseline', target, revision, flush=True)
+                            continue  # Native staging uses private temporary files and hard links.
+                        sites = list(linked_update_sites(events))
+                    except Exception as exc:
+                        failures += 1
+                        print('FAIL linked update-ref', target, revision, 'baseline', repr(exc), flush=True)
+                        continue
+                    for event in sites:
+                        if revision == opts.io_seed.a and event[0] != 'rename':
+                            continue
+                        planned += 1
+                        try:
+                            linked_update(opts, target, revision, (*event, errno.EIO), clean)
+                            passed += 1
+                            print('verified linked update-ref', target, revision, event, flush=True)
+                        except Exception as exc:
+                            failures += 1
+                            print('FAIL linked update-ref', target, revision, event, repr(exc), flush=True)
         for writer in opts.effects:
             try:
                 if writer == 'commit-staged' and opts.fori != opts.upstream:
@@ -922,6 +1042,10 @@ def effects(opts, trial):
                         checkout_peer(opts, writer, guard)
                     if writer == 'checkout-topic':
                         linked_checkout(opts)
+                if writer == 'am-apply':
+                    phases = [key[2] for key in purposes(candidate, writer) if key[:2] == ('rename', '.git/index')]
+                    if phases not in ([1, 2], [('pre', 1), 1, 2]):
+                        raise RuntimeError(('missing staged or cache-tree index publication', phases))
                 trials = list(replays(writer, candidate))
                 events = [event for event, _, _ in trials]
                 if not any(op == 'close' for op, _, _ in events) and not descriptor_free(writer, events):
@@ -990,11 +1114,14 @@ def effects(opts, trial):
                         publication = opts.fori != opts.upstream and (
                             writers.coupled_log(writer, op, path) or writers.driver_install_site(writer, op, path)
                             or retry_tables.publication_site(writer, op, path))
+                        # Fault traces contain only the injected operation; derive the phase from the full trace.
+                        am_index = writer == 'am-apply' and path in ('.git/index', '.git/index.lock')
                         compare_image = (op == 'write' or retirement or reset_table or checkout_table or publication
                                          or tool_output or record or absorb or guard or writer == 'diagnose'
-                                         or (writer == 'push' and op == 'close'))
+                                         or am_index or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
-                                                  baseline=baseline if compare_image else None)
+                                                  baseline=baseline if compare_image else None,
+                                                  am_phase=purpose if am_index else None)
                         if writer == 'diagnose' and opts.fori != opts.upstream and op in ('write', 'close'):
                             if code != 128 or retry_error:
                                 raise RuntimeError(('ignored diagnostic archive error or failed retry', code, retry_error))

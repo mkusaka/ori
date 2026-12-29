@@ -1,13 +1,37 @@
 //! The outer lock serializes a session; each numbered message is still published independently.
+use super::cleanup;
 use crate::Context;
 use fori_core::{Error, Result};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
-fn bad() -> Error {
-    Error::invalid("invalid am state")
+
+fn stray(journal: &cleanup::Journal<'_>, quit: bool) -> bool {
+    let (mut mail, mut highest, mut empty_counters) = (0, 0, 0);
+    for (name, size) in journal.entries() {
+        match name {
+            b"applying" | b"apply-opt" | b"quoted-cr" | b"scissors" | b"threeway" | b"quiet" | b"sign" | b"utf8"
+            | b"keep" | b"messageid" | b"abort-safety" => (),
+            b"last" if size != 0 => return false,
+            b"next" | b"last" => empty_counters += usize::from(size == 0),
+            _ => {
+                let Some(n) = std::str::from_utf8(name).ok().and_then(|s| s.parse::<usize>().ok()) else {
+                    return false;
+                };
+                if n == 0 || name != format!("{n:04}").as_bytes() {
+                    return false;
+                }
+                highest = highest.max(n);
+                mail += 1;
+            }
+        }
+    }
+    // Canonical positive numbers are unique in a directory. Count == max excludes gaps.
+    let count = journal.entries().len();
+    count == 0 || (mail > 0 && mail == highest) || (quit && count == 2 && empty_counters == 2)
 }
+
 pub(crate) struct Apply(PathBuf);
 impl Apply {
     pub(crate) fn at(ctx: &Context<'_>) -> Self {
@@ -19,54 +43,19 @@ impl Apply {
     // Mail and options precede the counters. Never retire a rebase or a live series.
     // Inspect before locking: even a transient lock changes .git on refusal.
     pub(crate) fn remove_stray(ctx: &Context<'_>, quit: bool) -> Result<bool> {
-        const SETUP: &[&str] = &[
-            "applying",
-            "apply-opt",
-            "quoted-cr",
-            "scissors",
-            "threeway",
-            "quiet",
-            "sign",
-            "utf8",
-            "keep",
-            "messageid",
-            "abort-safety",
-            "next",
-            "last",
-        ];
         let state = Self::at(ctx);
-        let matches = |files: &[PathBuf]| -> Result<bool> {
-            // Mail splitting precedes setup. Only accept an unbroken series starting at 0001.
-            let mail = files.iter().filter(|path| !SETUP.iter().any(|name| **path == state.0.join(name))).count();
-            if !(1..=mail).all(|n| files.contains(&state.0.join(format!("{n:04}")))) {
-                return Ok(false);
-            }
-            let last = state.0.join("last");
-            if files.contains(&last) && last.symlink_metadata().map_err(|_| bad())?.len() != 0 {
-                return Ok(false);
-            }
-            Ok(files.is_empty()
-                || files.contains(&state.0.join("0001"))
-                || (quit
-                    && files.len() == 2
-                    && ["next", "last"]
-                        .iter()
-                        .all(|name| state.0.join(name).symlink_metadata().is_ok_and(|m| m.len() == 0))))
-        };
-        if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) || !matches(&state.journal()?)? {
+        match state.0.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(Error::io("inspect am state", &state.0, e)),
+            Ok(meta) if !meta.is_dir() => return Ok(false),
+            Ok(_) => (),
+        }
+        let journal = cleanup::inspect(&state.0, None)?;
+        if !stray(&journal, quit) {
             return Ok(false);
         }
-        let _guard = Self::lock(ctx)?;
-        if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
-            return Err(bad());
-        }
-        let files = state.journal()?;
-        if !matches(&files)? {
-            return Err(bad());
-        }
-        let allowed =
-            files.iter().map(|p| p.file_name().and_then(|s| s.to_str()).ok_or_else(bad)).collect::<Result<Vec<_>>>()?;
-        super::cleanup::retire(&state.0, Some(&allowed))?;
+        let _guard = Self::lock(ctx)?.close()?;
+        journal.retire()?;
         Ok(true)
     }
     pub(crate) fn create(ctx: &Context<'_>) -> Result<Self> {
@@ -85,36 +74,70 @@ impl Apply {
         file.commit()
     }
     pub(crate) fn advance(&self) -> Result<()> {
-        for name in ["author-script", "final-commit"] {
-            let path = self.0.join(name);
-            match fs::remove_file(&path) {
-                Ok(()) => (),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
-                Err(e) => return Err(Error::io("remove am state", path, e)),
-            }
-        }
-        Ok(())
+        cleanup::remove(["author-script", "final-commit"].map(|name| self.0.join(name)))
     }
     pub(crate) fn check(&self) -> Result<()> {
-        self.journal().map(drop)
-    }
-    fn journal(&self) -> Result<Vec<PathBuf>> {
-        let inspect = |e| Error::io("inspect am journal", &self.0, e);
-        let mut files = Vec::new();
-        for entry in fs::read_dir(&self.0).map_err(inspect)? {
-            let entry = entry.map_err(inspect)?;
-            let path = entry.path();
-            if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
-                return Err(fori_core::Reason::Locked(path).into());
-            }
-            if !entry.file_type().map_err(inspect)?.is_file() {
-                return Err(bad());
-            }
-            files.push(path);
-        }
-        Ok(files)
+        cleanup::inspect(&self.0, None).map(drop)
     }
     pub(crate) fn finish(self) -> Result<()> {
-        super::cleanup::retire_rebase(&self.0)
+        cleanup::retire_rebase(&self.0)
     }
+}
+
+#[test]
+fn interrupted_setup_keeps_new_session() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let dir = root.path().join("rebase-apply");
+    fs::create_dir(&dir)?;
+    let inspect = || cleanup::inspect(&dir, None);
+    assert!(stray(&inspect()?, false));
+    for name in ["next", "last"] {
+        fs::write(dir.join(name), b"")?;
+    }
+    assert!(stray(&inspect()?, true));
+    assert!(!stray(&inspect()?, false));
+    fs::write(dir.join("0001"), b"mail")?;
+    let setup = inspect()?;
+    assert!(stray(&setup, false));
+    fs::write(dir.join("last"), b"1\n")?;
+    assert!(!stray(&inspect()?, true));
+    assert!(setup.retire().is_err());
+    assert_eq!(fs::read(dir.join("last"))?, b"1\n");
+    fs::remove_file(dir.join("last"))?;
+    for name in ["0000", "00001", "0003", "+001", "rebasing", "notes"] {
+        fs::write(dir.join(name), b"peer")?;
+        assert!(!stray(&inspect()?, true));
+        fs::remove_file(dir.join(name))?;
+    }
+    let setup = inspect()?;
+    let other = root.path().join("saved");
+    fs::rename(&dir, &other)?;
+    fs::create_dir(&dir)?;
+    fs::write(dir.join("0001"), b"peer")?;
+    assert!(setup.retire().is_err());
+    assert_eq!(fs::read(dir.join("0001"))?, b"peer");
+    assert_eq!(fs::read(other.join("0001"))?, b"mail");
+    inspect()?.retire()?;
+    cleanup::retire_rebase(&other)?;
+    Ok(())
+}
+
+#[test]
+fn advance_respects_locked_message() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = crate::effects::claim::Claimed::scratch(None)?;
+    let dir = root.path();
+    let state = Apply(dir.to_owned());
+    let author = dir.join("author-script");
+    let message = dir.join("final-commit");
+    fs::write(&author, b"author")?;
+    fs::write(&message, b"message")?;
+    let peer = fori_core::Lock::take(&message, 0o600)?;
+    assert!(state.advance().is_err());
+    assert_eq!(fs::read(&author)?, b"author");
+    assert_eq!(fs::read(&message)?, b"message");
+    assert!(peer.path().exists());
+    drop(peer);
+    state.advance()?;
+    assert_eq!(fs::read_dir(dir)?.count(), 0);
+    Ok(())
 }

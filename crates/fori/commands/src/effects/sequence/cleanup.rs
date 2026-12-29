@@ -105,25 +105,38 @@ pub(crate) fn retire_rebase(dir: &Path) -> Result<()> {
 }
 
 pub(super) fn retire(dir: &Path, allowed: Option<&[&str]>) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    let private =
-        dir.with_file_name(format!(".fori-retired-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    retire_to(dir, allowed, &private, fori_core::close, |_| Ok(()))
+    inspect(dir, allowed)?.retire()
 }
 
-fn retire_to(
-    dir: &Path,
-    allowed: Option<&[&str]>,
-    private: &Path,
-    mut close: impl FnMut(File) -> std::io::Result<()>,
-    mut before_remove: impl FnMut(&Path) -> Result<()>,
-) -> Result<()> {
+// Keep the exact directory and entry versions used to decide whether retirement is safe.
+pub(super) struct Journal<'a> {
+    dir: &'a Path,
+    pin: File,
+    files: Vec<(OsString, Stamp)>,
+}
+
+impl Journal<'_> {
+    pub(super) fn entries(&self) -> impl ExactSizeIterator<Item = (&[u8], i64)> {
+        self.files.iter().map(|(name, stamp)| (name.as_encoded_bytes(), stamp.2))
+    }
+
+    pub(super) fn retire(self) -> Result<()> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let private = self.dir.with_file_name(format!(
+            ".fori-retired-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        retire_to(self, &private, fori_core::close, |_| Ok(()))
+    }
+}
+
+pub(super) fn inspect<'a>(dir: &'a Path, allowed: Option<&[&str]>) -> Result<Journal<'a>> {
     let io = |e| Error::io("inspect journal", dir, e);
     let pin = File::from(
         rustix::fs::open(dir, OFlags::NOFOLLOW | OFlags::DIRECTORY | OFlags::RDONLY | OFlags::CLOEXEC, Mode::empty())
             .map_err(|e| io(e.into()))?,
     );
-    let original = pin.metadata().map_err(io)?;
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).map_err(io)? {
         let entry = entry.map_err(io)?;
@@ -139,6 +152,26 @@ fn retire_to(
         }
         files.push((name, Stamp::of(stat)));
     }
+    Ok(Journal { dir, pin, files })
+}
+
+fn retire_to(
+    journal: Journal<'_>,
+    private: &Path,
+    mut close: impl FnMut(File) -> std::io::Result<()>,
+    mut before_remove: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
+    let Journal { dir, pin, files } = journal;
+    let io = |e| Error::io("inspect journal", dir, e);
+    let original = pin.metadata().map_err(io)?;
+    let same = |path: &Path| -> Result<()> {
+        let found = path.symlink_metadata().map_err(io)?;
+        if (original.dev(), original.ino()) != (found.dev(), found.ino()) {
+            return Err(Error::invalid("journal changed"));
+        }
+        Ok(())
+    };
+    same(dir)?;
     let mut locks = Locks { dir: &pin, names: Vec::new() };
     for (name, _) in &files {
         let mut lock = name.clone();
@@ -163,13 +196,6 @@ fn retire_to(
         locks.names.push((lock, Stamp::of(stat)));
         close(file).map_err(|e| Error::io("close journal lock", path, e))?;
     }
-    let same = |path: &Path| -> Result<()> {
-        let found = path.symlink_metadata().map_err(io)?;
-        if (original.dev(), original.ino()) != (found.dev(), found.ino()) {
-            return Err(Error::invalid("journal changed"));
-        }
-        Ok(())
-    };
     same(dir)?;
     let mut expected: std::collections::BTreeMap<_, _> =
         files.iter().chain(&locks.names).map(|(n, s)| (n, s)).collect();
@@ -255,8 +281,7 @@ fn preserve_edited_journal() -> std::result::Result<(), Box<dyn std::error::Erro
     fs::create_dir(&dir)?;
     fs::write(dir.join("todo"), b"pick")?;
     let result = retire_to(
-        &dir,
-        None,
+        inspect(&dir, None)?,
         &private,
         |file| {
             fori_core::close(file)?;
@@ -268,7 +293,7 @@ fn preserve_edited_journal() -> std::result::Result<(), Box<dyn std::error::Erro
     assert_eq!(fs::read(dir.join("todo"))?, b"peer edit");
     assert_eq!(fs::read_dir(&dir)?.count(), 1);
     let mut changed = None;
-    let result = retire_to(&dir, None, &private, fori_core::close, |path| {
+    let result = retire_to(inspect(&dir, None)?, &private, fori_core::close, |path| {
         if path.ends_with("todo") {
             fs::write(path, b"later edit").map_err(|e| Error::io("edit", path, e))?;
             changed = Some(path.to_owned());
@@ -300,7 +325,7 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
                 fs::write(dir.join(name), b"saved")?;
             }
             fs::create_dir(&private)?;
-            assert!(retire_to(&dir, None, &private, fori_core::close, |_| Ok(())).is_err());
+            assert!(retire_to(inspect(&dir, None)?, &private, fori_core::close, |_| Ok(())).is_err());
             for name in names {
                 assert_eq!(fs::read(dir.join(name))?, b"saved");
             }
@@ -319,7 +344,7 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
                     }
                     Ok(())
                 };
-                assert!(retire_to(&dir, None, &private, close, |_| Ok(())).is_err());
+                assert!(retire_to(inspect(&dir, None)?, &private, close, |_| Ok(())).is_err());
                 assert_eq!(closed, fail + 1);
                 assert!(!private.exists());
                 assert_eq!(fs::read_dir(&dir)?.count(), names.len());
@@ -328,7 +353,7 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
                 }
             }
             let mut step = 0;
-            let result = retire_to(&dir, None, &private, fori_core::close, |_| {
+            let result = retire_to(inspect(&dir, None)?, &private, fori_core::close, |_| {
                 assert!(!dir.exists());
                 if step == fail {
                     return Err(Error::invalid("injected removal failure"));

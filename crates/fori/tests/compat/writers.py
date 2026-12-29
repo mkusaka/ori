@@ -356,6 +356,44 @@ def check_driver_failure(r, result, tip, full, events):
         raise RuntimeError(('published a failed driver result or wrong failure', result.returncode, result.stderr[:200]))
 
 
+def check_am_index(r, result, key, baseline, algorithm, original, tip, mail):
+    op, _, phase = key
+    if phase not in (1, 2):
+        return  # Preliminary refresh or a discarded guard.
+    if r.git('rev-parse --show-ref-format') == b'reftable':
+        check_listed_tables(r)
+    if r.git('symbolic-ref HEAD') != b'refs/heads/main' or r.oid('ORIG_HEAD') != tip:
+        raise RuntimeError('am changed branch or lost original tip')
+    if (r.root/'two').read_bytes() != b'two\n':
+        raise RuntimeError('missing installed patch')
+    if not result.returncode:
+        if phase != 2 or r.oid() != r.b or r.oid('HEAD^') != tip:
+            raise RuntimeError('unexpected am publication')
+        # write_index_as_tree may leave exactly the invalidated root from the staged image.
+        name = 'repo/.git/index'
+        mode, index = baseline[name]
+        tree, = [k for k in index if isinstance(k, tuple) and k[-1] == b'TREE']
+        oid = r.oid('HEAD^{tree}')
+        if not index['checksum'] or index[tree] != (((b'', 2, 0, oid),), b'\0' + b'2 0\n' + bytes.fromhex(oid)):
+            raise RuntimeError('bad clean am cache tree')
+        invalid = (((b'', -1, 0, ''),), b'\0-1 0\n')
+        expected = baseline | {name: (mode, index | {tree: invalid})}
+        if retry_state(r, algorithm) != expected:
+            raise RuntimeError('am refresh failure changed more than the invalidated root')
+    else:
+        journal = r.dot/'rebase-apply'
+        if (result.returncode != 128 or r.oid() != tip or (journal/'next').read_bytes() != b'1\n'
+                or (journal/'last').read_bytes() != b'1\n' or (journal/'0001').read_bytes() != mail
+                or (journal/'abort-safety').read_bytes() != tip.encode() + b'\n'
+                or (journal/'final-commit').read_bytes() != b'two\n' or not (journal/'patch').read_bytes()):
+            raise RuntimeError('lost interrupted am journal or moved HEAD')
+        if phase == 1 and (r.dot/'index').read_bytes() != original:
+            raise RuntimeError('failed am staging replaced the original index')
+        if phase == 2 and r.git('ls-files -s -- two') != b'100644 ' + r.git('rev-parse ' + r.b + ':two') + b' 0\ttwo':
+            raise RuntimeError('failed cache-tree update lost staged patch')
+    print('verified am index', op, phase, result.returncode, flush=True)
+
+
 def driver_install_site(writer, op, path):
     if writer != 'merge-driver':
         return False
