@@ -96,6 +96,10 @@ def collect(base, tool, case, kind):
             git('commit -qam ' + branch)
         check(r.run('rebase topic').returncode == 1 and git('ls-files -u'), 'expected rebase conflict')
         check(r.oid('AUTO_MERGE'), 'missing conflict tree')
+        git('config gc.reflogExpire all')
+        git('config gc.reflogExpireUnreachable all')
+        logs = git('reflog show --all --format=%gD:%H:%gs')
+        check(b'HEAD@{' in logs, 'expected a nonempty HEAD log')
     elif case == 'unborn':
         git('switch --orphan empty')
         (r.root / 'new').write_bytes(b'unborn-index')
@@ -142,6 +146,11 @@ def collect(base, tool, case, kind):
         git('-C ../resolve cherry-pick --abort')
         check(git('-C ../resolve show :one') == b'ours', 'abort did not restore linked index')
     elif case in ('rebase', 'bisect'):
+        if case == 'rebase':
+            check(git('reflog show --all --format=%gD:%H:%gs') == logs, 'expired logs during rebase')
+            graph = r.dot / 'objects/info/commit-graph'
+            check(bytes.fromhex(r.oid('main')) in graph.read_bytes(), 'missing graph during rebase')
+            git('commit-graph verify')
         git('rebase --abort' if case == 'rebase' else 'bisect reset')
     elif case == 'stash':
         git('stash apply --index')

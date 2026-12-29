@@ -435,7 +435,9 @@ fn finish_collection<H: HashKind>(
         _ => cfg.boolean("gc.packrefs", true)?,
     };
     let precious = ctx.repo.layout.precious_objects;
-    let retain = !precious && prune::retain_all(ctx)?;
+    // A sequencer can hide pruning roots without truncating the history reachable from refs.
+    let incomplete = !precious && prune::incomplete_history(ctx)?;
+    let retain = incomplete || (!precious && prune::sequencing(ctx)?);
     let worktrees = if retain { None } else { worktrees(ctx, false)? };
     let rerere = !retain && crate::rerere::enabled(ctx)?;
     if retain {
@@ -459,9 +461,9 @@ fn finish_collection<H: HashKind>(
         && !["gc.reflogexpire", "gc.reflogexpireunreachable"]
             .iter()
             .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
-    let graph = cfg.boolean("gc.writecommitgraph", true)? && !retain && !external;
+    let graph = cfg.boolean("gc.writecommitgraph", true)? && !incomplete && !external;
     let graph_before_gc = invocation.and_then(|run| run.graph_before_gc);
-    if retain && (graph_before_gc.is_some() || cfg.raw("gc.recentobjectshook").is_some()) {
+    if (incomplete && graph_before_gc.is_some()) || (retain && cfg.raw("gc.recentobjectshook").is_some()) {
         return Err(Error::unsupported("additional tasks with incomplete gc roots"));
     }
     if graph || graph_before_gc.is_some() {

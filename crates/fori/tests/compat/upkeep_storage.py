@@ -1069,12 +1069,30 @@ def check_gc_retain(repo, tool, case):
         commit = git('commit-tree', tree, '-m', 'pending').strip().decode()
         protected.write_text('pick ' + commit[:12] + ' pending\n')
     before = objects(repo)
+    graph = root / 'objects/info/commit-graph'
+    assert not graph.exists()
     files = {p: (p.stat().st_ino, p.read_bytes()) for p in [loose, protected, *(root / 'objects/pack').glob('*.pack')]}
     candidate(repo, tool, 'gc', '--no-detach', '--prune=now')
     assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in files.items())
     assert objects(repo) == before and git('cat-file', 'blob', oid) == b'needed later'
     new, = [p for p in (root / 'objects/pack').glob('*.pack') if p not in files]
     assert oid.encode() in git('verify-pack', '-v', str(new.with_suffix('.idx')))
+    if case == 'gc-sequencer':
+        git('commit-graph', 'verify')
+        data = graph.read_bytes()
+        assert bytes.fromhex(git('rev-parse', 'HEAD').decode()) in data
+        assert bytes.fromhex(commit) not in data
+        assert git('show', commit[:12] + ':pending') == b'needed later'
+    else:
+        assert not graph.exists()
+        # Adding an operation does not turn an incomplete store into a graph source.
+        todo = root / 'sequencer/todo'
+        todo.parent.mkdir()
+        todo.write_bytes(b'pick ' + git('rev-parse', '--short', 'HEAD').strip() + b' pending\n')
+        files[todo] = todo.stat().st_ino, todo.read_bytes()
+        candidate(repo, tool, 'gc', '--quiet', '--no-detach', '--prune=now')
+        assert not graph.exists() and objects(repo) == before
+        assert all((p.stat().st_ino, p.read_bytes()) == state for p, state in files.items())
     git('fsck', '--full')
 
 
