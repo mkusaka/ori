@@ -1,9 +1,11 @@
+mod trees;
 use crate::{Context, ExitStatus, Standalone, output_error};
 use fori_core::{Error, Format, HashKind, Id, ObjectDigest, Result, Sha1, Sha256};
 use fori_repo::Config;
 use std::ffi::OsString;
 use std::io::{self, BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
+pub(crate) use trees::Fingerprints;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {

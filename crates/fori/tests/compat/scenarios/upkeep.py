@@ -196,6 +196,9 @@ def write_layout(r):
 
 def cruft(r):
     seed(r)
+    # The sidecar contains the checksum of the compressed pack. Compare it
+    # byte-for-byte using stored blocks; upkeep_storage also checks deflate.
+    r.setup('config', 'pack.compression', '0')
     oid = r.setup('hash-object', '-w', '--stdin', data=b'single unreachable blob').strip().decode()
     path = r.root / '.git/objects' / oid[:2] / oid[2:]
     os.utime(path, (1600000000, 1600000000))
@@ -247,6 +250,49 @@ def midx(r):
     yield step('fsck', '--full')
 
 
+def garbage_collect(r):
+    seed(r)
+    r.setup('config', 'gc.reflogExpire', 'never')
+    r.setup('config', 'gc.reflogExpireUnreachable', 'never')
+    old = r.setup('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
+    path = r.root / '.git/objects' / old[:2] / old[2:]
+    os.utime(path, (1000000000, 1000000000))
+    yield step('gc', '--auto')
+    assert path.exists()
+    pid = r.write('.git/gc.pid', b'1234 other-machine')
+    yield step('gc', '--no-detach')
+    assert pid.read_bytes() == b'1234 other-machine'
+    os.utime(pid, (1000000000, 1000000000))
+    log = r.write('.git/gc.log', b'previous failure\n')
+    yield step('gc', '--detach')
+    assert log.exists()
+    yield step('gc', '--cruft', '--no-detach')
+    assert not log.exists() and not pid.exists() and not path.exists()
+    r.setup('fsck', '--full')
+    r.setup('commit-graph', 'verify')
+    r.setup('hash-object', '-w', '--stdin', data=b'prune immediately')
+    yield step('gc', '--aggressive', '--no-cruft', '--prune=now', '-q')
+    r.setup('fsck', '--full')
+
+
+def maintain_graph(r):
+    seed(r)
+    task = ('maintenance', 'run', '--task=commit-graph', '--no-detach')
+    yield step(*task, '--auto')
+    lock = r.root / '.git/objects/maintenance.lock'
+    lock.write_bytes(b'busy')
+    yield step(*task)
+    assert lock.read_bytes() == b'busy'
+    lock.unlink()
+    yield step(*task)
+    r.setup('commit-graph', 'verify')
+    r.setup('config', 'maintenance.commit-graph.auto', '1')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    yield step(*task, '--auto')
+    r.setup('commit-graph', 'verify')
+    assert not lock.exists()
+
+
 def graph_check(r):
     seed(r)
     yield step('commit-graph', 'verify')
@@ -274,5 +320,6 @@ cases = {'upkeep.count': count, 'upkeep.verify': verify,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
          'upkeep.midx': midx, 'upkeep.repack': repack, 'upkeep.prune': prune,
-         'upkeep.cruft': cruft,
+         'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
+         'upkeep.gc': garbage_collect,
          'upkeep.fsck': fsck, 'upkeep.missing': missing}

@@ -4,10 +4,7 @@ use fori_core::{Error, FileMode, Result, TempFile};
 use std::{
     fs::{self, Metadata},
     io,
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, PermissionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
 
@@ -35,7 +32,12 @@ fn copy(src: &Path, dst: &Path, expected: &Metadata) -> Result<()> {
     if size != expected.size() {
         return Err(Error::invalid("short local object copy"));
     }
-    temp.file().set_permissions(fs::Permissions::from_mode(0o444)).map_err(|e| Error::io("chmod", dst, e))?;
+    // Git builtin/clone.c:copy_or_link_directory uses a normal 0666
+    // creation subject to umask, preserving times but not source mode.
+    let times = fs::FileTimes::new()
+        .set_accessed(expected.accessed().map_err(|e| Error::io("read access time", src, e))?)
+        .set_modified(expected.modified().map_err(|e| Error::io("read modification time", src, e))?);
+    temp.file().set_times(times).map_err(|e| Error::io("set object times", dst, e))?;
     temp.persist_new(dst)
 }
 

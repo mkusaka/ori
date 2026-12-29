@@ -17,6 +17,8 @@ struct Options {
     v2: bool,
     long: bool,
     hints: bool,
+    ignored: bool,
+    preview: bool,
     colours: crate::colour::Palette,
     nul: bool,
     branch: bool,
@@ -46,10 +48,20 @@ fn untracked(value: &[u8]) -> Result<Untracked> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    report(ctx, args, false)
+}
+
+pub(super) fn preview(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    report(ctx, args, true)
+}
+
+fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool) -> Result<ExitStatus> {
     let mut opts = Options {
+        preview,
         v2: false,
         long: false,
         hints: true,
+        ignored: false,
         colours: Default::default(),
         nul: false,
         branch: false,
@@ -61,7 +73,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         renames: renames::Renames::configured(&ctx.repo.config)?,
     };
     let mut porcelain = false;
-    let mut short = ctx.repo.config.boolean("status.short", false)?;
+    let mut branch = None;
+    let mut short = !preview && ctx.repo.config.boolean("status.short", false)?;
     for arg in args {
         match arg.as_bytes() {
             b"--porcelain" | b"--porcelain=v1" | b"--porcelain=1" => {
@@ -74,18 +87,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"-z" => opts.nul = true,
             b"-s" | b"--short" => short = true,
+            b"--no-short" => short = false,
             b"--long" => {
                 short = false;
                 opts.long = true;
             }
             b"-sb" | b"-bs" => {
                 short = true;
-                opts.branch = true;
+                branch = Some(true);
             }
             b"-sz" | b"-zs" => {
                 short = true;
                 opts.nul = true;
             }
+            b"--ignored" | b"--ignored=traditional" => opts.ignored = true,
+            b"--no-ignored" | b"--ignored=no" => opts.ignored = false,
             b"--show-stash" => opts.stash = true,
             b"--no-show-stash" => opts.stash = false,
             b"--ahead-behind" => opts.ahead_behind = true,
@@ -94,7 +110,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--renames" | b"--find-renames" | b"-M" => {
                 opts.renames.mode = crate::diff_tree::options::Detection::Renames
             }
-            b"--branch" | b"-b" => opts.branch = true,
+            b"--branch" | b"-b" => branch = Some(true),
+            b"--no-branch" => branch = Some(false),
             b"--untracked-files" | b"-u" => opts.untracked = Untracked::All,
             bytes if bytes.starts_with(b"--untracked-files=") => {
                 opts.untracked = untracked(bytes.strip_prefix(b"--untracked-files=").unwrap_or_default())?
@@ -109,6 +126,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.long && (opts.nul || short || porcelain) {
         return Err(Error::invalid("incompatible status formats"));
     }
+    opts.branch = match branch {
+        Some(value) => value,
+        None => !porcelain && !opts.nul && ctx.repo.config.boolean("status.branch", false)?,
+    };
     opts.long = !short && !porcelain && !opts.nul;
     if opts.long {
         opts.hints = ctx.repo.config.boolean("advice.statushints", true)?;
@@ -150,6 +171,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
     let store = ctx.objects()?;
     ctx.repo.config.boolean("index.skiphash", false)?;
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
+    watch.reuse &= !opts.ignored;
     let mut dirty = Vec::new();
     let (mut observed, mut updates) = if watch.reuse {
         (fori_work::Scan::default(), Updates::for_image(&base))
@@ -166,7 +188,7 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         if dirty.is_empty() && !updates.filter_ran {
             watch.remember(&base, &observed, opts.untracked);
         }
-        watch.apply(&ctx.repo, &base, &observed, 0, &mut updates)?;
+        watch.apply(&ctx.repo, &base, &observed, crate::monitor::Pass::Refresh, &mut updates)?;
         (observed, updates)
     };
     // Filters may have moved HEAD. Git collects staged changes only after refresh.
@@ -237,6 +259,41 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         observed.untracked = fresh.untracked;
         updates.cache = cache;
     }
+    let all;
+    let visible;
+    let mut listing = Listing { untracked: &observed.untracked, ignored: Vec::new() };
+    if opts.ignored && opts.untracked != Untracked::No {
+        all = scan(&ctx.repo, &base.index, Untracked::Unfiltered)?;
+        let ordinary = if opts.untracked == Untracked::All {
+            &observed
+        } else {
+            visible = scan(&ctx.repo, &base.index, Untracked::All)?;
+            &visible
+        };
+        // Collapse only subtrees with neither tracked nor visible entries.
+        let keep: Vec<_> = ordinary.untracked.iter().collect();
+        for mut path in all.untracked.iter() {
+            if keep.binary_search(&path).is_ok() {
+                continue;
+            }
+            if opts.untracked == Untracked::Normal {
+                for (i, &byte) in path.iter().enumerate() {
+                    if byte != b'/' {
+                        continue;
+                    }
+                    let Some(dir) = path.get(..=i) else { continue };
+                    let next = keep.partition_point(|&candidate| candidate < dir);
+                    if base.index.directory(dir).is_empty() && !keep.get(next).is_some_and(|p| p.starts_with(dir)) {
+                        path = dir;
+                        break;
+                    }
+                }
+            }
+            if listing.ignored.last() != Some(&path) {
+                listing.ignored.push(path);
+            }
+        }
+    }
     let mut header = Vec::new();
     if opts.long {
         long::heading(ctx, &store, opts, &head, &mut header)?;
@@ -253,18 +310,40 @@ fn collect<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitSta
         write!(header, "# stash {stash}").map_err(output_error)?;
         header.push(if opts.nul { 0 } else { b'\n' });
     }
+    let prefix = if opts.long && ctx.repo.config.boolean("status.displaycommentprefix", false)? {
+        let configured = ctx.repo.config.entries().rev().find_map(|(_, key, value)| {
+            matches!(key, b"core.commentchar" | b"core.commentstring").then_some(value).flatten()
+        });
+        Some(configured.filter(|s| !s.eq_ignore_ascii_case(b"auto")).unwrap_or(b"#").to_vec())
+    } else {
+        None
+    };
     if !updates.is_empty()
         && let Some(locked) = working::LockedIndex::optional(ctx, base)
     {
         locked.check(ctx, updates)?.refresh(ctx)?;
     }
-    ctx.out.write_all(&header).map_err(output_error)?;
+    let result = if opts.preview && !records.iter().any(|r| r.x != b'.' && r.stages.is_none()) {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
+    };
     if opts.long {
         records.sort_unstable_by_key(|r| names.get(r.name.clone()));
-        long::display(ctx.out, opts, &observed, &records, &names, head.id.is_none(), stash)?;
-        return Ok(ExitStatus::Success);
+        let mut comment;
+        let out: &mut dyn Write = if let Some(prefix) = prefix {
+            comment = long::Comments { out: ctx.out, prefix, start: true };
+            &mut comment
+        } else {
+            ctx.out
+        };
+        out.write_all(&header).map_err(output_error)?;
+        long::display(out, opts, &listing, &records, &names, head.id.is_none(), stash)?;
+        return Ok(result);
     }
-    display(ctx, opts, &observed, records, &names)
+    ctx.out.write_all(&header).map_err(output_error)?;
+    display(ctx, opts, &listing, records, &names)?;
+    Ok(result)
 }
 
 pub(super) fn refresh<H: HashKind>(
@@ -434,10 +513,15 @@ fn submodule<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>, listing: Un
     Ok(state)
 }
 
+struct Listing<'a> {
+    untracked: &'a fori_work::Paths,
+    ignored: Vec<&'a [u8]>,
+}
+
 fn display<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Options,
-    scan: &fori_work::Scan,
+    scan: &Listing<'_>,
     mut records: Vec<Record<H>>,
     names: &[u8],
 ) -> Result<ExitStatus> {
@@ -523,9 +607,16 @@ fn display<H: HashKind>(
         }
         ctx.out.write_all(&buf).map_err(output_error)?;
     }
-    for name in scan.untracked.iter() {
+    let ignored = opts.colours.slot("ignored", b"\x1b[31m");
+    for (name, colour, marker) in
+        scan.untracked.iter().map(|p| (p, unknown, b"??")).chain(scan.ignored.iter().map(|&p| (p, ignored, b"!!")))
+    {
         buf.clear();
-        paint(&mut buf, unknown, if opts.v2 { b"?" } else { b"??" });
+        paint(
+            &mut buf,
+            colour,
+            if opts.v2 { marker.first_chunk::<1>().map_or(&[][..], |s| s.as_slice()) } else { marker },
+        );
         buf.push(b' ');
         path(&mut buf, opts, name, &mut relative);
         ctx.out.write_all(&buf).map_err(output_error)?;

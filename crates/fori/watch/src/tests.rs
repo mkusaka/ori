@@ -84,6 +84,31 @@ fn two_readers(dir: &Scratch) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn outside_link_requires_a_new_baseline() -> io::Result<()> {
+    let dir = Scratch::new("alias")?;
+    let root = dir.0.join("root");
+    fs::create_dir_all(root.join(".git"))?;
+    let tracked = root.join("tracked");
+    let alias = dir.0.join("outside");
+    fs::write(&tracked, b"before")?;
+    let mut roots = Roots::new()?;
+    let (first, _) = ask(&mut roots, &root, None)?;
+    fs::hard_link(&tracked, &alias)?;
+    fs::write(&alias, b"after")?;
+    let error = ask(&mut roots, &root, Some(first)).unwrap_err();
+    assert!(error.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    // The same alias is present at subscription time. Now there is no
+    // link-count event before a write through the other name.
+    let mut roots = Roots::new()?;
+    let (second, _) = ask(&mut roots, &root, None)?;
+    fs::write(&alias, b"again")?;
+    let error = ask(&mut roots, &root, Some(second)).unwrap_err();
+    assert!(error.get_ref().is_some_and(|e| e.is::<roots::Gap>()));
+    Ok(())
+}
+
 #[test]
 fn idle_exit_after_bad_request() -> io::Result<()> {
     let dir = Scratch::new("idle")?;

@@ -3,7 +3,7 @@
 
 mod batch;
 mod bitmap;
-pub use bitmap::verify_checksum as verify_bitmap_checksum;
+pub use bitmap::{encode_bitmap, verify_checksum as verify_bitmap_checksum};
 mod delta;
 mod index;
 pub use index::Index as PackIndex;

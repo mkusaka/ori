@@ -149,6 +149,23 @@ def ff_refused(r):
     yield step('merge', '--quit')
 
 
+def described_merge(r):
+    divergence(r, False)
+    r.setup('switch', '-q', 'topic')
+    r.write('topic', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('tag', '-am', 'tag message', '-m', 'more text', 'rel')
+    r.setup('switch', '-q', 'main')
+    yield step('merge', '--no-commit', '--log', 'rel')
+    r.setup('merge', '--abort')
+    yield step('merge', '--no-edit', '--log=1', '--into-name', 'destination', 'topic')
+
+
+def ours_merge(r):
+    divergence(r, True)
+    yield step('merge', '-s', 'ours', '--no-edit', 'topic')
+
+
 def rename_merge(r):
     r.write('dir/old', b'content\n')
     r.write('remove', b'gone\n')
@@ -276,6 +293,37 @@ def rebase_series(r):
     yield step('rebase', 'main')
 
 
+def rebase_conflict(control):
+    def run(r):
+        divergence(r, True)
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '-qm', 'more')
+        yield step('rebase', 'topic')
+        if control == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        r.setup('rebase', control)
+        yield step('merge-tree', '--write-tree', 'main', 'topic')
+    return run
+
+
+def rebase_from_git(control):
+    def run(r):
+        divergence(r, True)
+        r.write('more', b'more\n')
+        r.setup('add', 'more')
+        r.setup('commit', '-qm', 'more')
+        interrupted(r, 'rebase', 'topic')
+        if control == '--quit':
+            yield step('rebase', '--show-current-patch')
+        if control == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        yield step('rebase', control)
+    return run
+
+
 def rebase_onto(r):
     divergence(r, False)
     yield step('rebase', '--onto', 'topic', '--committer-date-is-author-date', '--signoff', 'main~')
@@ -368,6 +416,35 @@ def range_abort(r):
     yield step('cherry-pick', '--abort')
 
 
+def replay_middle(control, touch=False):
+    def run(r):
+        import os
+        r.write('a', b'a\n')
+        r.write('b', b'b\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'topic')
+        r.write('b', b'topic b\n')
+        r.setup('commit', '-qam', 'first')
+        r.write('a', b'topic a\n')
+        r.setup('commit', '-qam', 'second')
+        r.write('c', b'third\n')
+        r.setup('add', 'c')
+        r.setup('commit', '-qm', 'third')
+        r.setup('switch', '-q', 'main')
+        r.write('a', b'main a\n')
+        r.setup('commit', '-qam', 'main edit')
+        interrupted(r, 'cherry-pick', 'topic~2', 'topic~', 'topic')
+        if touch:
+            os.utime(r.root / 'b', (1577880000, 1577880000))
+        for hook in ('post-index-change', 'reference-transaction'):
+            path = '.git/hooks/' + hook
+            r.write(path, b'#!/bin/sh\necho "${0##*/} $*" >>.git/events\nif test "$1" = preparing; then cat >>.git/events; fi\n')
+            (r.root / path).chmod(0o755)
+        yield step('cherry-pick', control)
+    return run
+
+
 def range_skip(r):
     divergence(r, True)
     r.setup('switch', '-q', 'topic')
@@ -379,7 +456,18 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {'sequence.rebase-series': rebase_series, 'sequence.rebase-onto': rebase_onto,
+cases = {'merge.described': described_merge, 'merge.ours': ours_merge,
+         'sequence.middle-skip': replay_middle('--skip'),
+         'sequence.middle-abort': replay_middle('--abort'),
+         'sequence.middle-touched': replay_middle('--abort', True),
+         'sequence.rebase-from-git-continue': rebase_from_git('--continue'),
+         'sequence.rebase-from-git-skip': rebase_from_git('--skip'),
+         'sequence.rebase-from-git-abort': rebase_from_git('--abort'),
+         'sequence.rebase-from-git-quit': rebase_from_git('--quit'),
+         'sequence.rebase-to-git-continue': rebase_conflict('--continue'),
+         'sequence.rebase-to-git-skip': rebase_conflict('--skip'),
+         'sequence.rebase-to-git-abort': rebase_conflict('--abort'),
+         'sequence.rebase-series': rebase_series, 'sequence.rebase-onto': rebase_onto,
          'sequence.pick-older': replay_refresh('cherry-pick', 'older'),
          'sequence.revert-older': replay_refresh('revert', 'older'),
          'sequence.pick-racy': replay_refresh('cherry-pick', 'racy'),

@@ -6,6 +6,7 @@ use fori_index::Entry;
 use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
+pub(crate) use worktree::gitlink;
 
 #[derive(Default)]
 struct Options {
@@ -233,6 +234,23 @@ pub(crate) fn snapshot<H: HashKind>(repo: &fori_repo::Repository) -> Result<Snap
     })
 }
 
+/// Discovery returns the physical worktree. An absolute argument can use a
+/// symlink to that directory (or an ancestor). Never resolve the name inside
+/// the worktree: it may itself be a tracked symlink or a deleted file.
+pub(super) fn within<'a>(root: &std::path::Path, path: &'a std::path::Path) -> Result<&'a std::path::Path> {
+    if let Ok(relative) = path.strip_prefix(root) {
+        return Ok(relative);
+    }
+    let mut prefix = std::path::PathBuf::new();
+    for part in path.components() {
+        prefix.push(part);
+        if prefix.canonicalize().is_ok_and(|physical| physical == root) {
+            return path.strip_prefix(prefix).map_err(|_| Error::invalid("path outside repository"));
+        }
+    }
+    Err(Error::invalid("path outside repository"))
+}
+
 fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
     let base = snapshot::<H>(&ctx.repo)?;
     if !opts.sparse
@@ -253,7 +271,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         for arg in &opts.paths {
             let path = std::path::Path::new(arg);
             if path.is_absolute() {
-                let rel = path.strip_prefix(root).map_err(|_| Error::invalid("path outside worktree"))?;
+                let rel = within(root, path)?;
                 let mut local = OsString::new();
                 for _ in prefix.iter().filter(|&&c| c == b'/') {
                     local.push("../");

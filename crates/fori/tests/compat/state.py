@@ -64,6 +64,24 @@ def cache_tree(data, oid_size):
     return tuple(rows), data
 
 
+def fsmonitor(payload):
+    # FSMN tokens contain timestamps or daemon IDs that differ between independent runs.
+    version = int.from_bytes(payload[:4], 'big')
+    if version == 1:
+        end = 12
+    elif version == 2:
+        nul = payload.find(b'\0', 4)
+        if nul <= 4:
+            return payload
+        end = nul + 1
+    else:
+        return payload
+    if len(payload) < end+24 or int.from_bytes(payload[end:end+4], 'big') != len(payload)-end-4:
+        return payload
+    token = bytes(8) if version == 1 else b'<token>\0'
+    return payload[:4] + token + payload[end:]
+
+
 def index(data, root, algo):
     n = hashlib.new(algo).digest_size
     magic, version, count = struct.unpack_from('>4sII', data)
@@ -113,10 +131,14 @@ def index(data, root, algo):
         correspondence = (classify(0,2), classify(2,4), *(classify(j,j+1) for j in range(4,10)))
         result[i] = dict(path=name, stage=flags >> 12 & 3, flags=(flags, extra),
                          mode=oct(fields[6]), oid=oid, stat=correspondence, metadata=fields[7:])
+    offset = p
     while p < len(data)-n:
         tag, length = struct.unpack_from('>4sI', data, p)
         payload = data[p+8:p+8+length]
-        result['extension', p, tag] = cache_tree(payload, n) if tag == b'TREE' else payload
+        if tag == b'FSMN':
+            payload = fsmonitor(payload)
+        result['extension', offset, tag] = cache_tree(payload, n) if tag == b'TREE' else payload
+        offset += 8+len(payload)
         p += 8+length
     if p != len(data)-n:
         raise ValueError('bad index length')

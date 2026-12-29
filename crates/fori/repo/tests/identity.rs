@@ -59,6 +59,9 @@ fn identities() {
         "2023-04-07",
         "20230407T083005Z",
         "20230407T0830+0200",
+        "20080214T203045-04:00",
+        "20080214T2030-0400",
+        "20080214T20-04",
         "2023-04-07T08Z",
         "20230407T083005.12+0100",
         "2024-03-02 10:11:12 0530",
@@ -94,6 +97,14 @@ fn identities() {
         "99999999 +0000",
         "100000000 +0000",
         "2100-01-01 00:00:00 UTC",
+        "2024-05-05 1:00 PM",
+        "2024-05-05 12:00 AM",
+        "2024-01-30T03:04:05.000-0600",
+        "2024-W01-1",
+        "20240401",
+        "2024-05-05 noon",
+        "now",
+        "2 days ago",
         "yesterday",
     ] {
         let status = Command::new(env::current_exe().unwrap())
@@ -108,11 +119,12 @@ fn identities() {
             .env("GIT_AUTHOR_NAME", "  ; A<b>c\n Test, ")
             .env("GIT_AUTHOR_EMAIL", "  <addr@ex> ")
             .env("GIT_AUTHOR_DATE", date)
-            .env("GIT_COMMITTER_DATE", "@1234567890 +0900")
+            .env("GIT_COMMITTER_DATE", date)
             .args(["--exact", "identities"])
             .output()
             .unwrap();
         assert!(status.status.success(), "{date}: {}", String::from_utf8_lossy(&status.stdout));
+        eprintln!("git var author/committer matched: {date}");
     }
     for only in [false, true] {
         let mut child = Command::new(env::current_exe().unwrap());

@@ -46,7 +46,7 @@ impl Map {
         }
         Ok(())
     }
-    pub(super) fn apply<'a>(&'a self, p: Person<'a>) -> Person<'a> {
+    pub(crate) fn apply<'a>(&'a self, p: Person<'a>) -> Person<'a> {
         let mut result = p;
         for rule in self.0.iter().rev() {
             if !rule.old_email.eq_ignore_ascii_case(p.email)

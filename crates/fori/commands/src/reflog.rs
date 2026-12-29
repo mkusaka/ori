@@ -1,7 +1,5 @@
-mod display;
 mod expire;
-use crate::{Context, ExitStatus, effects::refs, revision};
-use display::show;
+use crate::{Context, ExitStatus, effects::refs, log::show_reflog as show, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_refs::{LogCut, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
@@ -37,7 +35,7 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
     }
 }
 
-fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>> {
     let input = if matches!(input, b"" | b"@") { b"HEAD".as_slice() } else { input };
     for prefix in [b"".as_slice(), b"refs/", b"refs/tags/", b"refs/heads/", b"refs/remotes/"] {
         let full = [prefix, input].concat();
@@ -52,7 +50,7 @@ fn resolve<H: HashKind>(refs: &dyn RefStore<H>, input: &[u8]) -> Result<Vec<u8>>
     Err(Error::invalid(format!("no reflog for '{}'", String::from_utf8_lossy(input))))
 }
 
-fn selector(input: &[u8]) -> Result<(&[u8], Option<usize>)> {
+pub(crate) fn selector(input: &[u8]) -> Result<(&[u8], Option<usize>)> {
     if let Some(pos) = input.windows(2).position(|part| part == b"@{") {
         let (name, tail) = input.split_at(pos);
         let index = tail
@@ -94,26 +92,25 @@ fn prune<H: HashKind>(
         }
     }
     let policy = (!delete).then(|| expire::Policy::new(ctx, [expiry, unreachable])).transpose()?;
+    let mut stores = Vec::new();
     let mut work = Vec::new();
     if all {
-        if !single
-            && ctx
-                .repo
-                .layout
-                .common_dir
-                .join("worktrees")
-                .try_exists()
-                .map_err(|e| Error::io("stat", "worktrees", e))?
-        {
-            return Err(Error::unsupported("expire across linked worktrees"));
+        let policy = policy.as_ref().ok_or_else(|| Error::invalid("missing expiry"))?;
+        for wt in crate::worktree::registrations(ctx)? {
+            let current = wt.dir == ctx.repo.layout.git_dir;
+            if !single || current {
+                stores.push((current, refs::worktree_store::<H>(ctx, &wt.dir)?));
+            }
         }
-        for name in refs.reflog_names()? {
-            let cut = policy.as_ref().ok_or_else(|| Error::invalid("missing expiry"))?.cut(
-                ctx,
-                refs,
-                RefName::new(&name)?,
-            )?;
-            work.push((name, cut));
+        for (current, store) in &stores {
+            for name in store.reflog_names()? {
+                let key = RefName::new(&name)?;
+                if !*current && key.split_scope().0 == fori_refs::Scope::Shared {
+                    continue;
+                }
+                let cut = policy.cut(ctx, &**store, key)?;
+                work.push((&**store, name, cut));
+            }
         }
     }
     for input in names {
@@ -124,21 +121,31 @@ fn prune<H: HashKind>(
             (None, Some(policy)) => policy.cut(ctx, refs, RefName::new(&full)?)?,
             _ => return Err(Error::invalid("invalid reflog selector")),
         };
-        work.push((full, cut));
+        if matches!(RefName::new(&full)?.split_scope().0, fori_refs::Scope::Linked(_) | fori_refs::Scope::Main) {
+            return Err(Error::unsupported("explicit cross-worktree log selector"));
+        }
+        work.push((refs, full, cut));
     }
     if work.is_empty() && !all {
         return Ok(ExitStatus::Usage);
     }
-    for (name, cut) in work {
+    for (refs, name, cut) in work {
         let name = RefName::new(&name)?;
         if verbose && refs.reflog_exists(name)? {
             let log = refs.reflog(name)?;
             let mut pos = log.entries().count();
+            let mut previous = fori_core::Id::null();
             for entry in log.checked_entries() {
-                let entry = entry?;
+                let mut entry = entry?;
+                if rewrite && ctx.repo.layout.ref_storage == fori_repo::RefStorage::Files {
+                    entry.old = previous;
+                }
                 pos = pos.checked_sub(1).ok_or_else(|| Error::corrupt("bad reflog length"))?;
                 let status: &[u8] = if !cut.removes(pos, &entry) {
-                    b"keep ".as_slice()
+                    if !dry_run {
+                        previous = entry.new;
+                    }
+                    b"keep "
                 } else if dry_run {
                     b"would prune "
                 } else {

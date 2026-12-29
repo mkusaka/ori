@@ -5,6 +5,8 @@ use fori_odb::{ObjectStore, Prefix};
 use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
 
+mod push;
+
 pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
     refs_with_sync(layout, false)
 }
@@ -89,7 +91,8 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         Some((parts.next()?, parts.next()?))
     }) {
         let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
-        if suffix.eq_ignore_ascii_case(b"u") || suffix.eq_ignore_ascii_case(b"upstream") {
+        let push = suffix.eq_ignore_ascii_case(b"p") || suffix.eq_ignore_ascii_case(b"push");
+        if push || suffix.eq_ignore_ascii_case(b"u") || suffix.eq_ignore_ascii_case(b"upstream") {
             let current;
             let branch = if matches!(branch, b"" | b"HEAD") {
                 current = store.resolve(RefName::new(b"HEAD")?)?;
@@ -97,11 +100,16 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
             } else {
                 branch.strip_prefix(b"refs/heads/").unwrap_or(branch)
             };
-            let tracking = crate::for_each_ref::tracking::read(&ctx.repo.config)?
-                .into_iter()
-                .find(|t| t.branch == branch && !t.target.is_empty())
-                .ok_or_else(missing)?;
-            let target = store.resolve(RefName::new(&tracking.target)?)?;
+            let target = if push {
+                push::target(&ctx.repo.config, branch)?
+            } else {
+                crate::for_each_ref::tracking::read(&ctx.repo.config)?
+                    .into_iter()
+                    .find(|t| t.branch == branch && !t.target.is_empty())
+                    .ok_or_else(missing)?
+                    .target
+            };
+            let target = store.resolve(RefName::new(&target)?)?;
             return Ok(Revision { id: target.id.ok_or_else(missing)?, name: Some(target.name), mode: None });
         }
         if !suffix.iter().all(u8::is_ascii_digit) {
@@ -218,7 +226,11 @@ fn revision_path<'a>(ctx: &Context<'_>, path: &'a [u8]) -> Result<std::borrow::C
 fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>> {
     let (stage, path) = match path {
         [digit @ b'0'..=b'3', b':', rest @ ..] => (digit - b'0', rest),
-        [b'/', ..] => return Err(Error::unsupported("commit message search")),
+        [b'/', pattern @ ..] => {
+            let objects = ctx.objects::<H>()?;
+            let id = search(ctx, &objects, None, pattern)?;
+            return Ok(Revision { id, name: None, mode: None });
+        }
         _ => (0, path),
     };
     let path = revision_path(ctx, path)?;
@@ -228,6 +240,45 @@ fn index_path<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Revision<H>
         return Err(missing());
     }
     Ok(Revision { id: entry.id, mode: Some(entry.mode), name: None })
+}
+
+fn search<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    start: Option<Id<H>>,
+    pattern: &[u8],
+) -> Result<Id<H>> {
+    let (pattern, invert) = match pattern {
+        [b'!', b'-', rest @ ..] => (rest, true),
+        [b'!', b'!', ..] => (pattern.strip_prefix(b"!").ok_or_else(missing)?, false),
+        [b'!', ..] => return Err(missing()),
+        _ => (pattern, false),
+    };
+    let pattern = std::str::from_utf8(pattern).map_err(|_| Error::unsupported("non-UTF8 message pattern"))?;
+    let regex = regex::bytes::RegexBuilder::new(pattern)
+        .unicode(false)
+        .dot_matches_new_line(true)
+        .build()
+        .map_err(|_| Error::invalid("invalid commit message pattern"))?;
+    let mut history = crate::ranges::history(ctx, objects)?;
+    let mut range = crate::ranges::Range::default();
+    if let Some(id) = start {
+        range.tips.push(id);
+    } else {
+        range.add(ctx, objects, &mut history, b"--all")?;
+    }
+    let mut walk = history.walk(&range.tips, Default::default())?;
+    let mut page = fori_history::Page::default();
+    let mut limit = 1;
+    while walk.read_page(fori_history::Need::Bodies, limit, &mut page)? {
+        for (id, body) in page.bodies() {
+            if regex.is_match(fori_history::Commit::<H>::parse(body)?.message()) != invert {
+                return Ok(id);
+            }
+        }
+        limit = 32;
+    }
+    Err(missing())
 }
 
 pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
@@ -253,7 +304,12 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
             let mut parts = types.splitn(2, |c| *c == b'}');
             let want = parts.next().ok_or_else(missing)?;
             suffix = parts.next().ok_or_else(missing)?;
-            rev.id = peel(&objects, rev.id, want, &mut buf)?;
+            rev.id = if let Some(pattern) = want.strip_prefix(b"/") {
+                let tip = peel(&objects, rev.id, b"commit", &mut buf)?;
+                search(ctx, &objects, Some(tip), pattern)?
+            } else {
+                peel(&objects, rev.id, want, &mut buf)?
+            };
             continue;
         }
         let digits = tail.iter().take_while(|b| b.is_ascii_digit()).count();

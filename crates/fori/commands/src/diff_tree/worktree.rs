@@ -14,6 +14,7 @@ use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
 pub(super) fn compare<H: HashKind>(
     output: &mut Output<'_, H>,
     repo: &Repository,
+    overrides: &[std::ffi::OsString],
     policy: StatOptions,
     command: Command,
     tree: Option<Id<H>>,
@@ -98,10 +99,14 @@ pub(super) fn compare<H: HashKind>(
                 if clean {
                     Some(Item { mode: e.mode, id: e.id })
                 } else if f.mode & 0o170000 == 0o040000 {
-                    if e.mode == 0o160000 {
-                        return Err(Error::unsupported("dirty submodule"));
+                    match crate::ls_files::gitlink::<H>(repo, overrides, path)? {
+                        Some(id) => {
+                            unknown = e.mode != 0o160000 || e.id != id;
+                            Some(Item { mode: 0o160000, id })
+                        }
+                        None if e.mode == 0o160000 => Some(Item { mode: e.mode, id: e.id }),
+                        None => None,
                     }
-                    None
                 } else {
                     let mode = working::mode(&f, Some(e.mode), policy)?;
                     if !output.opts.bodies()

@@ -8,7 +8,10 @@ mod branch;
 mod cat_file;
 mod check_attr;
 mod check_ignore;
+mod check_mailmap;
 mod checkout_index;
+mod cherry;
+mod clean;
 mod clone;
 pub(crate) mod colour;
 mod commit;
@@ -22,6 +25,7 @@ mod effects;
 mod fetch;
 mod for_each_ref;
 mod fsck;
+mod gc;
 mod grep;
 mod hash_object;
 mod index_pack;
@@ -29,6 +33,8 @@ mod init;
 mod log;
 mod ls_files;
 mod ls_remote;
+mod mail;
+mod maintenance;
 mod merge;
 mod merge_base;
 mod merge_file;
@@ -41,6 +47,7 @@ mod notes;
 mod options;
 mod pack_objects;
 mod pager;
+mod patch_id;
 mod pretty;
 mod prune;
 mod prune_packed;
@@ -57,7 +64,9 @@ mod restore;
 mod rev_list;
 mod rev_parse;
 mod revision;
+mod rm;
 mod sequence;
+mod shortlog;
 mod show;
 mod show_ref;
 mod signature;
@@ -72,6 +81,7 @@ mod unpack_objects;
 mod update_ref;
 mod var;
 mod verify_pack;
+mod work_path;
 mod working;
 mod worktree;
 mod write_tree;
@@ -214,6 +224,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"rebase", sequence::rebase::run),
     (b"rerere", rerere::run),
     (b"for-each-ref", for_each_ref::run),
+    (b"gc", gc::run),
     (b"grep", grep::run, RepositoryIfThere(grep::standalone)),
     (b"fsck", fsck::run),
     (b"blame", blame::run),
@@ -229,11 +240,14 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"read-tree", read_tree::run),
     (b"reset", reset::run),
     (b"restore", restore::run),
+    (b"rm", rm::run),
+    (b"clean", clean::run),
     (b"switch", switch::run),
     (b"checkout", switch::checkout),
     (b"worktree", worktree::run),
     (b"write-tree", write_tree::run),
     (b"mktree", mktree::run),
+    (b"shortlog", shortlog::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),
     (b"tag", tag::run),
     (b"update-ref", update_ref::run),
@@ -252,12 +266,17 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"cat-file", cat_file::run),
     (b"check-attr", check_attr::run),
     (b"check-ignore", check_ignore::run),
+    (b"check-mailmap", check_mailmap::run),
+    (b"cherry", cherry::run),
     (b"hash-object", hash_object::run, RepositoryIfThere(hash_object::standalone)),
+    (b"interpret-trailers", mail::interpret, RepositoryIfThere(mail::interpret_standalone)),
     (b"checkout-index", checkout_index::run),
     (b"index-pack", index_pack::run, RepositoryIfThere(unsupported_standalone)),
     (b"unpack-objects", unpack_objects::run),
+    (b"maintenance", maintenance::run),
     (b"multi-pack-index", multi_pack_index::run),
     (b"pack-objects", pack_objects::run),
+    (b"patch-id", patch_id::run, RepositoryIfThere(patch_id::standalone)),
     (b"prune", prune::run),
     (b"prune-packed", prune_packed::run),
     (b"repack", repack::run),

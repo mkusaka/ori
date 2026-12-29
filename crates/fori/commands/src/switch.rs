@@ -475,6 +475,7 @@ pub(super) fn post_checkout<H: HashKind>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
     Switch,
+    ReadTree,
     Discard,
     DiscardTracked,
     Keep,
@@ -553,6 +554,9 @@ fn install<H: HashKind>(
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
     let force = operation == Operation::Discard;
     let discard = force || operation == Operation::DiscardTracked;
+    // Unlike branch checkout, reset and read-tree do not refresh the
+    // index before unpacking. Only a racy stat match warrants rehashing.
+    let unrefreshed = matches!(operation, Operation::Keep | Operation::Merge | Operation::ReadTree);
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let base = &snapshot;
@@ -588,6 +592,7 @@ fn install<H: HashKind>(
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
     let mut displaced = Vec::new();
+    let mut blocked = Vec::new();
     let mut prime = true;
     let mut rules = None;
     let mut updates = Updates::for_image(base);
@@ -701,10 +706,10 @@ fn install<H: HashKind>(
                         };
                         if force || ignored {
                             displaced.push(parent.as_bytes().to_vec());
-                        } else if discard {
-                            return Err(untracked_reset(parent.as_bytes()));
                         } else {
-                            state.disk = Disk::Untracked;
+                            // The blocking file may be tracked under a spelling
+                            // that sorts after its prospective children.
+                            blocked.push((paths.len(), parent));
                         }
                     }
                     None
@@ -743,7 +748,9 @@ fn install<H: HashKind>(
                 let comparison = e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false);
                 match comparison {
                     Comparison::Clean if !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) => Disk::Clean,
-                    Comparison::Clean | Comparison::CheckContent if !discard || comparison == Comparison::Clean => {
+                    Comparison::Clean | Comparison::CheckContent
+                        if comparison == Comparison::Clean || (!discard && !unrefreshed) =>
+                    {
                         data.clear();
                         cleaner.read(path, &file, &mut data)?;
                         updates.compared(position.ok_or_else(|| Error::corrupt("missing checkout slot"))?);
@@ -772,10 +779,33 @@ fn install<H: HashKind>(
         }
         paths.push(state);
     }
+    let mut removing = std::collections::HashMap::new();
+    if !blocked.is_empty() && ctx.repo.config.boolean("core.ignorecase", false)? {
+        for candidate in &paths {
+            if candidate.disk != Disk::Missing && matches!(candidate.decide(mode), Ok(Change::Replace(_))) {
+                removing.insert(candidate.path.as_bytes().to_ascii_lowercase(), candidate.path);
+            }
+        }
+    }
+    for (slot, parent) in blocked {
+        if let Some(&alias) = removing.get(&parent.as_bytes().to_ascii_lowercase())
+            && let Some(file) = work.stat(alias)?
+            && file.nlink == 1
+            && work.stat(parent)? == Some(file)
+        {
+            continue;
+        }
+        if discard {
+            return Err(untracked_reset(parent.as_bytes()));
+        }
+        paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout obstruction"))?.disk = Disk::Untracked;
+    }
     let mut plan = match plan(paths, mode)? {
         Decision::Ready(plan) => plan,
         Decision::Refused(reasons) => {
-            if let Some(retry) = retry
+            if unrefreshed && let Some((path, Refusal::Modified)) = reasons.first() {
+                eprintln!("error: Entry '{}' not uptodate. Cannot merge.", String::from_utf8_lossy(path.as_bytes()));
+            } else if let Some(retry) = retry
                 && !reasons.iter().any(|(_, reason)| *reason == Refusal::Untracked)
             {
                 *retry = true;

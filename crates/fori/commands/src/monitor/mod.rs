@@ -14,6 +14,11 @@ use fori_repo::Repository;
 use fori_work::{Scan, Untracked};
 use state::State;
 
+pub(crate) enum Pass {
+    Refresh,
+    Stage { start: usize },
+}
+
 #[derive(Default)]
 pub(crate) struct Observation {
     pub(crate) reuse: bool,
@@ -125,12 +130,16 @@ impl Observation {
         repo: &Repository,
         base: &Snapshot<H>,
         scan: &Scan,
-        start: usize,
+        pass: Pass,
         updates: &mut Updates<H>,
     ) -> Result<()> {
         let Some(mut update) = self.update else { return Ok(()) };
         updates.force_write |= self.force;
         if update.enabled() {
+            let start = match pass {
+                Pass::Refresh => 0,
+                Pass::Stage { start } => start,
+            };
             let policy = repo.policies()?.stat;
             let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
             for (slot, actual) in base.index.slots().skip(start).zip(&scan.tracked) {
@@ -144,7 +153,12 @@ impl Observation {
                     && !e.flags.intent_to_add
                     && !e.flags.skip_worktree
                     && !e.flags.assume_valid
-                    && (!e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds) || updates.has_compared(slot))
+                    // Git stages with DIFF_RACY_IS_MODIFIED. Even an equal
+                    // rehash then leaves an invalidated racy entry dirty;
+                    // only a refresh certifies it for the next reader.
+                    && (!e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
+                        || update.valid(slot)
+                        || (matches!(pass, Pass::Refresh) && updates.has_compared(slot)))
                     && e.stat.compare(e.mode, &file.stat, file.mode, policy, e.id == empty, false) == Comparison::Clean
                 {
                     updates.force_write |= !update.valid(slot);

@@ -232,6 +232,34 @@ fn matrix() {
             }
         }
     }
+    // The driver emits non-UTF-8. Both decoding before the driver and
+    // normalizing line endings or ident too early would change the hash.
+    fs::write(
+        ".git/info/attributes",
+        [
+            fs::read(".git/info/attributes").unwrap(),
+            b"pipeline filter=pipe working-tree-encoding=ISO-8859-1 text ident\n".to_vec(),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    fs::write("pipeline", b"raw").unwrap();
+    let driver = r#"filter.pipe.clean=test "$(cat)" = raw && printf '\351\r\n$Id: expanded $\r\n'"#;
+    let required = "filter.pipe.required=true";
+    let pipeline = Repository::discover(Path::new("."), &[driver.into(), required.into()]).unwrap();
+    let mut reader = Cleaner::new(&pipeline, &index).unwrap();
+    let stat = reader.stat(b"pipeline").unwrap().unwrap();
+    assert!(reader.read(b"pipeline", &stat, &mut data).unwrap().filter_ran);
+    assert_eq!(data, "é\n$Id$\n".as_bytes());
+    let reference = Command::new(&git)
+        .args(["-c", driver, "-c", required, "hash-object", "--path=pipeline", "pipeline"])
+        .output()
+        .unwrap();
+    assert!(reference.status.success(), "{}", String::from_utf8_lossy(&reference.stderr));
+    assert_eq!(
+        hash_object::<Sha1>(ObjectKind::Blob, &data).unwrap().hex().as_bytes(),
+        reference.stdout.trim_ascii_end()
+    );
     for mode in ["false", "input", "true"] {
         let setting = format!("core.autocrlf={mode}");
         let filter = "filter.example.clean=sed 's/abc/xyz/g'";

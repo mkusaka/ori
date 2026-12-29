@@ -18,6 +18,7 @@ pub(crate) fn mode(file: &FileStat, prior: Option<u32>, opts: StatOptions) -> Re
     }
 }
 
+#[derive(Clone, Copy)]
 pub(crate) enum Action<H: HashKind> {
     Remove,
     Stage(u8, Id<H>, u32, StatData, Flags),
@@ -325,6 +326,35 @@ impl<H: HashKind> CheckedIndex<H> {
         Ok(tree)
     }
 
+    /// The real index retains other staged changes. Revert them only in
+    /// the private image used by commit hooks, never publishing that image.
+    pub(crate) fn partial(
+        &self,
+        ctx: &Context<'_>,
+        objects: &fori_odb::ObjectStore<H>,
+        mut undo: Updates<H>,
+    ) -> Result<(Id<H>, fori_core::ClosedLock)> {
+        if !undo.image.as_ref().is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.base.identity())) {
+            return Err(Error::invalid("partial plan for different index"));
+        }
+        for (range, action) in &self.updates.items {
+            if matches!(action, Action::Stage(..) | Action::Remove) {
+                let path = self.updates.names.get(range.clone()).ok_or_else(|| Error::corrupt("partial edit path"))?;
+                undo.push(path, *action);
+            }
+        }
+        let mut bytes = Vec::new();
+        let tree = undo.splice(ctx, &self.base, |plan| {
+            let (tree, payload) = fori_diff::trees_for_splice(&crate::stage::Store(objects), plan)?;
+            plan.write(Some(&payload), &mut bytes)?;
+            Ok(tree)
+        })?;
+        let path = ctx.repo.layout.git_dir.join(format!("next-index-{}", std::process::id()));
+        let mut lock = Lock::take(&path, fori_core::FileMode::Normal)?;
+        write(ctx, &mut lock, &bytes)?;
+        Ok((tree, lock.close()?))
+    }
+
     pub(crate) fn prime(&mut self, ctx: &Context<'_>, payload: &[u8]) -> Result<()> {
         if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload) {
             self.encode(ctx, Some(payload))?;
@@ -340,12 +370,17 @@ impl<H: HashKind> CheckedIndex<H> {
     }
 
     pub(crate) fn publish(self, ctx: &Context<'_>) -> Result<()> {
-        self.finish(ctx, false)
+        self.finish(ctx, false, || Ok(()))
+    }
+    /// Prepare the complete replacement before editing paths. Unlike commit's
+    /// temporary index, notify the hook only after publishing the real one.
+    pub(crate) fn publish_after(self, ctx: &Context<'_>, edit: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.finish(ctx, false, edit)
     }
     pub(crate) fn refresh(self, ctx: &Context<'_>) -> Result<()> {
-        self.finish(ctx, true)
+        self.finish(ctx, true, || Ok(()))
     }
-    fn finish(mut self, ctx: &Context<'_>, optional: bool) -> Result<()> {
+    fn finish(mut self, ctx: &Context<'_>, optional: bool, edit: impl FnOnce() -> Result<()>) -> Result<()> {
         if self.encoded.is_none() {
             if self.updates.is_empty() {
                 return Ok(());
@@ -355,6 +390,7 @@ impl<H: HashKind> CheckedIndex<H> {
         write(ctx, &mut self.lock, self.encoded.as_deref().ok_or_else(|| Error::corrupt("index encoding"))?)?;
         let held = self.lock.close()?;
         std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
+        edit()?;
         let result = held.commit();
         ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
         if optional { Ok(()) } else { result }

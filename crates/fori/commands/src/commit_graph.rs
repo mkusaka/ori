@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, args)) = args.split_first() else { return Ok(ExitStatus::Usage) };
     match action.as_bytes() {
-        b"write" => return write(ctx, args),
+        b"write" => return write(ctx, args, None),
         b"verify" => (),
         _ => return Ok(ExitStatus::Usage),
     }
@@ -61,10 +61,43 @@ struct Options {
     changed_paths: Option<bool>,
     multiple: usize,
     max_commits: usize,
+    maintenance: Option<crate::maintenance::GraphTask>,
 }
 
-fn write(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn check_layout(ctx: &Context<'_>, dir: &Path) -> Result<()> {
+    if ctx.storage()?.shared_repository != 0 {
+        return Err(Error::unsupported("shared commit-graph permissions"));
+    }
+    let info = dir.join("info");
+    let split = info.join("commit-graphs");
+    for path in [&info, &split] {
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            _ => return Err(Error::unsupported("unexpected commit-graph directory")),
+        }
+    }
+    if Stamp::get(&info.join("commit-graph"))?.is_some() && Stamp::get(&split.join("commit-graph-chain"))?.is_some() {
+        return Err(Error::unsupported("overlapping commit-graph layouts"));
+    }
+    Ok(())
+}
+
+pub(super) fn gc(ctx: &Context<'_>) -> Result<ExitStatus> {
+    write(ctx, &["--reachable".into()], None)
+}
+
+pub(super) fn maintain(ctx: &Context<'_>, task: crate::maintenance::GraphTask) -> Result<ExitStatus> {
+    write(ctx, &["--split".into(), "--reachable".into()], Some(task))
+}
+
+fn write(
+    ctx: &Context<'_>,
+    args: &[OsString],
+    maintenance: Option<crate::maintenance::GraphTask>,
+) -> Result<ExitStatus> {
     let mut opts = Options {
+        maintenance,
         shape: Shape::Whole,
         append: false,
         reachable: false,
@@ -148,9 +181,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
         return Err(Error::invalid("unknown object directory"));
     }
     let storage = ctx.storage()?;
-    if storage.shared_repository != 0 {
-        return Err(Error::unsupported("shared commit-graph permissions"));
-    }
+    check_layout(ctx, dir)?;
     let cfg = &ctx.repo.config;
     let corrected = cfg.integer("commitgraph.generationversion", 2)? >= 2;
     let layout = &ctx.repo.layout;
@@ -223,17 +254,10 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let split_dir = info.join("commit-graphs");
     let chain = split_dir.join("commit-graph-chain");
     let split = opts.shape != Shape::Whole;
-    for path in [&info, &split_dir] {
-        match path.symlink_metadata() {
-            Ok(m) if m.is_dir() => (),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-            _ => return Err(Error::unsupported("unexpected commit-graph directory")),
-        }
-    }
     let old_single = Stamp::get(&single)?;
     let old_chain = Stamp::get(&chain)?;
     if old_single.is_some() && old_chain.is_some() {
-        return Err(Error::unsupported("overlapping commit-graph layouts"));
+        return Err(changed_graph());
     }
     let target = if split { &chain } else { &single };
     let mut base = if old_single.is_some() || old_chain.is_some() {
@@ -287,6 +311,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let Some(mut layer) = Graph::encode_layer(&store, &tips, base.as_ref(), corrected, filters)? else {
         return Ok(ExitStatus::Success);
     };
+    let new_commits = layer.count;
     if opts.shape == Shape::Split {
         let mut count = layer.count;
         while let Some(graph) = base.as_ref() {
@@ -303,6 +328,12 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
                 .ok_or_else(|| Error::corrupt("empty merged graph"))?;
         }
     }
+    let _maintenance_lock = if let Some(task) = opts.maintenance {
+        let Some(lock) = task.acquire(ctx, new_commits)? else { return Ok(ExitStatus::Success) };
+        Some(lock)
+    } else {
+        None
+    };
     let sync = storage.fsync_commit_graph;
     let parent = if split { &split_dir } else { &info };
     fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;

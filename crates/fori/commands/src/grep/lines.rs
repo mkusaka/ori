@@ -12,6 +12,11 @@ pub(super) struct Matches {
     pub shown: bool,
 }
 
+pub(super) struct Candidate<'a> {
+    data: &'a [u8],
+    possible: bool,
+}
+
 impl Options {
     fn next(&self, line: &[u8], start: usize) -> Result<Option<Range<usize>>> {
         let mut best: Option<Range<usize>> = None;
@@ -25,6 +30,30 @@ impl Options {
             }
         }
         Ok(best)
+    }
+
+    fn highlight(&self, out: &mut Vec<u8>, line: &[u8], sep: u8, colours: &super::colour::Colours) -> Result<()> {
+        let mark = if sep == b':' { &colours.matched } else { &colours.other_match };
+        if self.only {
+            mark.paint(out, line);
+            return Ok(());
+        }
+        let normal = match sep {
+            b':' => &colours.selected,
+            b'=' => &colours.function,
+            _ => &colours.context,
+        };
+        let mut start = 0;
+        while let Some(span) = self.next(line, start)? {
+            if span.is_empty() {
+                break;
+            }
+            normal.paint(out, line.get(start..span.start).unwrap_or_default());
+            start = span.end;
+            mark.paint(out, line.get(span).unwrap_or_default());
+        }
+        normal.paint(out, line.get(start..).unwrap_or_default());
+        Ok(())
     }
 
     fn select(&self, line: &[u8], mut seen: Option<&mut [bool]>) -> Result<Option<usize>> {
@@ -64,19 +93,54 @@ impl Options {
         Ok(false)
     }
 
-    pub(super) fn separator(&self) -> &'static [u8] {
+    fn filename(&self, out: &mut Vec<u8>, name: &[u8]) {
+        if let Some(colours) = &self.colours {
+            colours.filename.paint(out, name);
+        } else {
+            out.extend_from_slice(name);
+        }
+    }
+
+    fn sign(&self, out: &mut Vec<u8>, sep: u8) {
+        if self.zero {
+            out.push(0);
+        } else if let Some(colours) = &self.colours {
+            colours.separator.paint(out, &[sep]);
+        } else {
+            out.push(sep);
+        }
+    }
+
+    fn divider(&self) -> &[u8] {
+        self.colours.as_ref().map_or(b"--\n", |c| c.divider.as_slice())
+    }
+
+    pub(super) fn separator(&self) -> &[u8] {
         if self.separate {
             b"\n"
         } else if self.before != 0 || self.after != 0 || self.body {
-            b"--\n"
+            self.divider()
         } else {
             b""
         }
     }
 
-    pub(super) fn search(&self, data: &[u8], name: &[u8], kind: super::FileKind<'_>, out: &mut Matches) -> Result<()> {
+    // Reject an entire file before attribute lookup, binary detection and
+    // path quoting. A proven miss can still produce output for -L.
+    pub(super) fn candidate<'a>(&self, data: &'a [u8]) -> Option<Candidate<'a>> {
         let possible = self.invert || self.groups.iter().any(|g| g.iter().all(|(neg, p)| *neg || p.possible(data)));
-        if self.all && (!possible || !self.all_groups(data)?) {
+        (possible || (!self.all && self.output == Output::Names(false))).then_some(Candidate { data, possible })
+    }
+
+    pub(super) fn search(
+        &self,
+        candidate: Candidate<'_>,
+        name: &[u8],
+        kind: super::FileKind<'_>,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let Candidate { data, possible } = candidate;
+        if self.all && !self.all_groups(data)? {
             return Ok(());
         }
         let binary = kind.binary.unwrap_or_else(|| memchr(0, data.get(..8000).unwrap_or(data)).is_some());
@@ -107,7 +171,7 @@ impl Options {
                         Output::Count => continue,
                         Output::Lines if binary => {
                             display.out.bytes.extend_from_slice(b"Binary file ");
-                            display.out.bytes.extend_from_slice(name);
+                            self.filename(&mut display.out.bytes, name);
                             display.out.bytes.extend_from_slice(b" matches\n");
                             break;
                         }
@@ -137,13 +201,13 @@ impl Options {
                 if want != hit {
                     return Ok(());
                 }
-                out.bytes.extend_from_slice(name);
+                self.filename(&mut out.bytes, name);
                 out.bytes.push(if self.zero { 0 } else { b'\n' });
             }
             Output::Count if hit => {
                 if !self.hide {
-                    out.bytes.extend_from_slice(name);
-                    out.bytes.push(if self.zero { 0 } else { b':' });
+                    self.filename(&mut out.bytes, name);
+                    self.sign(&mut out.bytes, b':');
                 }
                 writeln!(&mut out.bytes, "{count}").map_err(output_error)?;
             }
@@ -209,7 +273,7 @@ impl Display<'_> {
             && first > last.saturating_add(1)
             && (self.options.before > 0 || self.options.after > 0 || self.options.body)
         {
-            self.out.bytes.extend_from_slice(b"--\n");
+            self.out.bytes.extend_from_slice(self.options.divider());
         }
         let mut pos = prefix.len();
         for _ in first..n {
@@ -249,13 +313,11 @@ impl Display<'_> {
             self.started = true;
             self.out.shown = true;
             if opts.heading {
-                out.extend_from_slice(self.name);
+                opts.filename(out, self.name);
                 out.push(b'\n');
             }
         }
-        let sep = if opts.zero {
-            0
-        } else if self.signature == Some(number) {
+        let sep = if self.signature == Some(number) {
             b'='
         } else if !selected {
             b'-'
@@ -263,18 +325,30 @@ impl Display<'_> {
             b':'
         };
         if !opts.heading && !opts.hide {
-            out.extend_from_slice(self.name);
-            out.push(sep);
+            opts.filename(out, self.name);
+            opts.sign(out, sep);
         }
-        if opts.line {
-            write!(out, "{number}").map_err(output_error)?;
-            out.push(sep);
+        if let Some(colours) = &opts.colours {
+            if opts.line {
+                colours.line.number(out, number)?;
+                opts.sign(out, sep);
+            }
+            if opts.column && column != 0 {
+                colours.column.number(out, column)?;
+                opts.sign(out, sep);
+            }
+            opts.highlight(out, bytes, sep, colours)?;
+        } else {
+            if opts.line {
+                write!(out, "{number}").map_err(output_error)?;
+                opts.sign(out, sep);
+            }
+            if opts.column && column != 0 {
+                write!(out, "{column}").map_err(output_error)?;
+                opts.sign(out, sep);
+            }
+            out.extend_from_slice(bytes);
         }
-        if opts.column && column != 0 {
-            write!(out, "{column}").map_err(output_error)?;
-            out.push(sep);
-        }
-        out.extend_from_slice(bytes);
         out.push(b'\n');
         Ok(())
     }

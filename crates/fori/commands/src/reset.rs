@@ -167,7 +167,10 @@ fn checked<H: HashKind>(
                 _ => switch::Operation::Discard,
             };
             if !switch::transition(ctx, &objects, from, tree, op, true)? {
-                return Err(Error::invalid("Could not reset index file"));
+                return Err(Error::invalid(format!(
+                    "Could not reset index file to revision '{}'.",
+                    String::from_utf8_lossy(opts.rev)
+                )));
             }
         }
     }

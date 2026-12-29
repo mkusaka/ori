@@ -18,6 +18,8 @@ pub(super) struct Options<'a> {
     pub verify: bool,
     pub quiet: bool,
     pub stat: bool,
+    pub log: usize,
+    pub ours: bool,
     pub unrelated: bool,
     pub into: Option<&'a [u8]>,
     pub message: Option<Vec<u8>>,
@@ -28,6 +30,13 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
     let config = &ctx.repo.config;
     let mut stat = config.boolean("merge.stat", true)?;
     let mut quiet = false;
+    let mut ours = false;
+    let mut log = match config.get("merge.log") {
+        None => 0,
+        Some(raw) if raw.iter().all(u8::is_ascii_digit) => crate::revision::number(raw)?,
+        _ if config.boolean("merge.log", false)? => 20,
+        _ => 0,
+    };
     let mut ff = match config.get("merge.ff") {
         None => FastForward::Allow,
         Some(b"only") => FastForward::Only,
@@ -64,6 +73,11 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
             b"-q" | b"--quiet" => quiet = true,
             b"-n" | b"--no-stat" => stat = false,
             b"--stat" => stat = true,
+            b"--log" => log = 20,
+            b"--no-log" => log = 0,
+            _ if arg.starts_with(b"--log=") => {
+                log = crate::revision::number(arg.strip_prefix(b"--log=").unwrap_or_default())?
+            }
             b"--allow-unrelated-histories" => unrelated = true,
             b"--no-commit" => commit = Some(false),
             b"--commit" => commit = Some(true),
@@ -92,7 +106,13 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
                 }
                 message = Some(text);
             }
-            b"-s" | b"--strategy" if next()? == b"ort" => (),
+            b"-s" | b"--strategy" => match next()? {
+                b"ort" if !ours => (),
+                b"ours" => ours = true,
+                _ => return Err(Error::unsupported("merge strategy")),
+            },
+            b"--strategy=ours" | b"-sours" => ours = true,
+            b"--strategy=ort" | b"-sort" if !ours => (),
             _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
             _ if arg.starts_with(b"-X") => {
                 let value = match arg.strip_prefix(b"-X") {
@@ -125,6 +145,12 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
     if squash && commit == Some(true) {
         return Err(Error::invalid("options '--squash' and '--commit.' cannot be used together"));
     }
+    if ours {
+        if squash {
+            return Err(Error::unsupported("squash with ours strategy"));
+        }
+        ff = FastForward::Never;
+    }
     let commit = commit.unwrap_or(!squash);
-    Ok(Options { name, ff, commit, squash, edit, verify, quiet, stat, unrelated, into, message, strategy })
+    Ok(Options { name, ff, commit, squash, edit, verify, quiet, stat, log, ours, unrelated, into, message, strategy })
 }

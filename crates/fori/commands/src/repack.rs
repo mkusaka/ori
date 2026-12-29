@@ -1,5 +1,6 @@
 //! Plan against an immutable pack inventory. Retirement is separate from
 //! publication: an I/O failure may leave redundant copies, never a gap.
+pub(super) mod bitmap;
 mod cruft;
 use crate::multi_pack_index::Writer;
 use crate::prune_packed::{Pack, Stamp, catalogs};
@@ -29,28 +30,39 @@ struct Options {
     local: bool,
     server: bool,
     midx: bool,
+    bitmap: bool,
     pack: PackOptions,
+    expiry: u64,
+}
+
+impl Options {
+    fn defaults(ctx: &Context<'_>) -> Result<Self> {
+        let cfg = &ctx.repo.config;
+        let storage = ctx.storage()?;
+        Ok(Options {
+            expiry: 0,
+            selection: Selection::Incremental,
+            delete: false,
+            quiet: false,
+            local: false,
+            midx: false,
+            bitmap: false,
+            server: cfg.boolean("repack.updateserverinfo", true)?,
+            pack: PackOptions {
+                compression: storage.pack_compression,
+                threads: storage.pack_threads.unwrap_or(0),
+                window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
+                depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
+                delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
+                ..Default::default()
+            },
+        })
+    }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
-    let storage = ctx.storage()?;
-    let mut opts = Options {
-        selection: Selection::Incremental,
-        delete: false,
-        quiet: false,
-        local: false,
-        midx: false,
-        server: cfg.boolean("repack.updateserverinfo", true)?,
-        pack: PackOptions {
-            compression: storage.pack_compression,
-            threads: storage.pack_threads.unwrap_or(0),
-            window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
-            depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
-            delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
-            ..Default::default()
-        },
-    };
+    let mut opts = Options::defaults(ctx)?;
     let mut bitmap =
         cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
     let mut cruft = false;
@@ -61,6 +73,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--quiet" => opts.quiet = true,
             b"--no-quiet" => opts.quiet = false,
             b"--no-write-bitmap-index" => bitmap = false,
+            b"--write-bitmap-index" => bitmap = true,
             b"--cruft" => cruft = true,
             b"--no-cruft" => cruft = false,
             b"--no-write-midx" => opts.midx = false,
@@ -112,8 +125,66 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.selection = Selection::Geometric(factor);
     }
-    if bitmap
-        || storage.shared_repository != 0
+    opts.bitmap = bitmap;
+    match ctx.repo.layout.format {
+        Format::Sha1 => prepare::<Sha1>(ctx, opts)?.run(ctx),
+        Format::Sha256 => prepare::<Sha256>(ctx, opts)?.run(ctx),
+    }
+}
+
+pub(super) struct Prepared<H: HashKind> {
+    store: ObjectStore<H>,
+    options: Options,
+    plan: Plan<H>,
+}
+impl<H: HashKind> Prepared<H> {
+    pub(super) fn run(self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
+        apply(ctx, &self.store, self.options, self.plan)
+    }
+}
+
+pub(super) fn gc<H: HashKind>(
+    ctx: &Context<'_>,
+    full: bool,
+    cruft: bool,
+    aggressive: bool,
+    expiry: u64,
+) -> Result<Prepared<H>> {
+    let mut opts = Options::defaults(ctx)?;
+    let cfg = &ctx.repo.config;
+    opts.quiet = true;
+    opts.delete = true;
+    opts.local = true;
+    opts.expiry = expiry;
+    if full {
+        opts.selection = if cruft && expiry != u64::MAX { Selection::Cruft } else { Selection::Loosen };
+        opts.bitmap =
+            cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
+    }
+    if aggressive {
+        opts.pack.reuse_deltas = false;
+        if let Ok(window @ 1..) = usize::try_from(cfg.integer("gc.aggressivewindow", 250)?) {
+            opts.pack.window = window;
+        }
+        if let Ok(depth @ 1..) = usize::try_from(cfg.integer("gc.aggressivedepth", 50)?) {
+            opts.pack.depth = depth;
+        }
+    }
+    prepare(ctx, opts)
+}
+
+fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>> {
+    let cfg = &ctx.repo.config;
+    let storage = ctx.storage()?;
+    if opts.bitmap
+        && ((opts.midx && (!opts.delete || opts.selection == Selection::Cruft))
+            || matches!(opts.selection, Selection::Incremental | Selection::Geometric(_))
+            || cfg.boolean("pack.writebitmaplookuptable", false)?
+            || cfg.get("pack.writebitmaphashcache").is_some() && cfg.boolean("pack.writebitmaphashcache", false)?)
+    {
+        return Err(Error::unsupported("bitmap layout"));
+    }
+    if storage.shared_repository != 0
         || cfg.get("pack.packsizelimit").is_some()
         || cfg.get("repack.packkeptobjects").is_some()
     {
@@ -122,10 +193,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if ctx.repo.layout.precious_objects && opts.delete || ctx.repo.layout.partial_clone.is_some() {
         return Err(Error::unsupported("protected object store"));
     }
-    match ctx.repo.layout.format {
-        Format::Sha1 => plan::<Sha1>(ctx, opts),
-        Format::Sha256 => plan::<Sha256>(ctx, opts),
-    }
+    let store = ctx.objects::<H>()?;
+    let plan = plan(ctx, &store, &opts)?;
+    Ok(Prepared { store, options: opts, plan })
 }
 
 pub(super) fn plain(path: &Path) -> bool {
@@ -146,10 +216,10 @@ struct Plan<H: HashKind> {
     cruft: Option<cruft::Cruft<H>>,
     refs: Option<Vec<u8>>,
     midx: Option<Writer>,
+    bitmap: Option<bitmap::Bitmaps>,
 }
 
-fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
-    let store = ctx.objects::<H>()?;
+fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<Plan<H>> {
     let root = &ctx.repo.layout.objects_dir;
     let dir = root.join("pack");
     if ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat shallow file", root, e))? {
@@ -159,7 +229,7 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         return Err(Error::unsupported("non-directory pack store"));
     }
     let retire = opts.delete && opts.selection != Selection::Incremental;
-    let midx = opts.midx.then(|| Writer::prepare(ctx, root)).transpose()?;
+    let mut midx = opts.midx.then(|| Writer::prepare(ctx, root)).transpose()?;
     if retire
         && !opts.midx
         && (Stamp::get(&dir.join("multi-pack-index"))?.is_some()
@@ -171,10 +241,9 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
-        let (ids, old) = geometry(&store, root, factor, retire)?;
-        let refs = opts.server.then(|| server_refs(ctx, &store)).transpose()?;
-        let plan = Plan { ids, old, refs, midx, cruft: None, loose: HashSet::new() };
-        return apply(ctx, &store, opts, plan);
+        let (ids, old) = geometry(store, root, factor, retire)?;
+        let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
+        return Ok(Plan { ids, old, refs, midx, bitmap: None, cruft: None, loose: HashSet::new() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -198,13 +267,13 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             }
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-                pack.verify(&store)?;
+                pack.verify(store)?;
                 old.push(Old { pack, reverse, ages: times });
             }
         }
     }
     let mut seen = HashSet::new();
-    let mut ids = prune::mark(&store, prune::roots(ctx)?, &mut seen)?;
+    let mut ids = prune::mark(store, prune::roots(ctx)?, &mut seen)?;
     // Traversal must continue through borrowed commits even for --local:
     // some of their dependencies may only exist here.
     for alternate in store.dirs().skip(1) {
@@ -230,7 +299,8 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     if u32::try_from(ids.len()).is_err() {
         return Err(Error::unsupported("too many objects for one pack"));
     }
-    let cruft = if opts.selection == Selection::Cruft { Some(ages.collect(root, &seen, &skip)?) } else { None };
+    let cruft =
+        if opts.selection == Selection::Cruft { Some(ages.collect(root, &seen, &skip, opts.expiry)?) } else { None };
     let mut loose = HashSet::new();
     for prior in &old {
         for i in 0..prior.pack.catalog.count() {
@@ -243,9 +313,15 @@ fn plan<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             }
         }
     }
-    let refs = opts.server.then(|| server_refs(ctx, &store)).transpose()?;
-    let plan = Plan { ids, loose, old, cruft, refs, midx };
-    apply(ctx, &store, opts, plan)
+    let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
+    if opts.bitmap && (!skip.is_empty() || store.dirs().nth(1).is_some()) {
+        return Err(Error::unsupported("bitmap with excluded packs"));
+    }
+    let mut bitmap = opts.bitmap.then(|| bitmap::Bitmaps::prepare(ctx, store, &ids)).transpose()?;
+    if let Some(writer) = &mut midx {
+        writer.bitmap = bitmap.take();
+    }
+    Ok(Plan { ids, loose, old, cruft, refs, midx, bitmap })
 }
 
 // Keep the longest geometric suffix. A rolled-up prefix can itself be too
@@ -365,6 +441,16 @@ fn apply<H: HashKind>(
     } else {
         Some(install(ctx, store, &plan.ids, &opts.pack)?)
     };
+    if let (Some(bitmap), Some(result)) = (&plan.bitmap, &installed) {
+        let pack = catalogs::<H>(&dir)?
+            .into_iter()
+            .find(|p| p.catalog.checksum() == result.checksum)
+            .ok_or_else(|| Error::invalid("missing bitmap pack"))?;
+        if !pack.unchanged() {
+            return Err(Error::invalid("bitmap pack changed"));
+        }
+        bitmap.publish(&dir, &pack.catalog, ctx.storage()?.fsync_pack_metadata)?;
+    }
     let mut copies = Vec::new();
     let cruft_pack = if let Some(cruft) = &mut plan.cruft
         && !cruft.ids.is_empty()
@@ -421,15 +507,16 @@ fn apply<H: HashKind>(
                     return Err(Error::corrupt("replacement missing object"));
                 }
             }
+            if !new.pin() {
+                return Err(Error::invalid("replacement pack not protected"));
+            }
             replacements.push(new);
         }
         for prior in plan.old {
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
             }
-            if replacements.iter().any(|p| !p.unchanged() || !p.path.with_extension("keep").is_file())
-                || copies.iter().any(|(path, stamp)| !stamp.matches(path))
-            {
+            if replacements.iter().any(|p| !p.pinned()) || copies.iter().any(|(path, stamp)| !stamp.matches(path)) {
                 break;
             }
             prior.retire(&dir, published)?;

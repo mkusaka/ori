@@ -20,6 +20,9 @@ fn main() -> Test {
         Fixture::new(hash)?.embedded(hash)?;
         Fixture::new(hash)?.renames_and_vars()?;
         Fixture::new(hash)?.commit_options()?;
+        Fixture::new(hash)?.dispatch_and_status()?;
+        Fixture::new(hash)?.partial_commit()?;
+        println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
         repo.read_commands()?;
@@ -60,6 +63,7 @@ impl Fixture {
         fs::create_dir(&dir)?;
         let repo = Self { dir, git };
         repo.setup(&["init", "-q", "-b", "main", &format!("--object-format={hash}"), "--ref-format=files"])?;
+        repo.setup(&["config", "maintenance.auto", "false"])?;
         repo.write("a", b"one\n")?;
         repo.setup(&["add", "a"])?;
         repo.setup(&["commit", "-qm", "first"])?;
@@ -114,6 +118,45 @@ impl Fixture {
         let out = self.command(true)?.args(args).output()?;
         assert!(out.status.success(), "{args:?}: {out:?}");
         Ok(out)
+    }
+
+    fn partial_commit(&self) -> Test {
+        self.write("other", b"staged\n")?;
+        self.setup(&["add", "other"])?;
+        self.write("a", b"second\n")?;
+        self.compare(&["commit", "--dry-run"])?;
+        self.compare(&["commit", "--porcelain"])?;
+        self.driver(&["commit", "--only", "-qm", "only a", "--", "a"])?;
+        assert_eq!(self.setup(&["ls-tree", "--name-only", "HEAD"])?.stdout, b"a\n");
+        assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"second\n");
+        assert_eq!(self.setup(&["status", "--porcelain"])?.stdout, b"A  other\n");
+        self.write("a", b"third\n")?;
+        self.driver(&["commit", "-qi", "--fixup=HEAD", "--trailer", "Test=ok", "a"])?;
+        assert_eq!(self.setup(&["show", "HEAD:other"])?.stdout, b"staged\n");
+        assert_eq!(self.setup(&["log", "-1", "--format=%B"])?.stdout, b"fixup! only a\n\nTest: ok\n\n");
+        assert!(self.setup(&["status", "--porcelain"])?.stdout.is_empty());
+        Ok(())
+    }
+
+    fn dispatch_and_status(&self) -> Test {
+        self.compare(&["-c", "alias.one=two", "-c", "alias.two=rev-parse 'HEAD'", "one"])?;
+        self.compare(&["-c", "alias.Print.command=!printf '%s\\n'", "Print", "two words", "b"])?;
+        self.compare(&["-c", "alias.one=two", "-c", "alias.two=one", "one"])?;
+        self.compare(&["not-a-real-fori-command"])?;
+        self.write(".gitignore", b"*.out\n")?;
+        self.write("a.out", b"ignored")?;
+        fs::create_dir(self.dir.join("dir"))?;
+        self.write("dir/b.out", b"ignored")?;
+        self.write("new file", b"content")?;
+        self.write("specs", b"new file\0a\0")?;
+        self.driver(&["add", "--chmod=+x", "--pathspec-file-nul", "--pathspec-from-file=specs"])?;
+        let index = self.setup(&["ls-files", "-s"])?;
+        assert_eq!(index.stdout.split(|&c| c == b'\n').filter(|s| s.starts_with(b"100755 ")).count(), 2);
+        self.compare(&["status", "-sb", "--ignored"])?;
+        self.compare(&["status", "--porcelain=v2", "--ignored", "-uall", "-z"])?;
+        self.compare(&["-c", "status.displayCommentPrefix=true", "status", "--ignored"])?;
+        self.compare(&["-c", "color.ui=always", "status", "-sb"])?;
+        Ok(())
     }
 
     fn preflight_and_gitlink(&self, hash: &str) -> Test {

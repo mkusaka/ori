@@ -12,7 +12,7 @@ pub(super) enum Control {
     Continue,
 }
 
-fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
+pub(super) fn read(dir: &Path, file: &str) -> Result<Option<Vec<u8>>> {
     let path = dir.join(file);
     match path.symlink_metadata() {
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
@@ -135,7 +135,15 @@ pub(super) fn run<H: HashKind>(
             eprintln!("warning: You seem to have moved HEAD. Not rewinding, check your HEAD!");
         } else {
             let target = stopped.start.unwrap_or(tip);
-            let status = stopped.reset(ctx, &machine, target)?;
+            // Multi-pick rollback reports both the reset child's diagnostic
+            // and the failure of its parent command. Keep the todo on error.
+            let status = stopped.reset(ctx, &machine, target).map_err(|error| {
+                if multiple && let fori_core::Reason::Invalid(message) = error.reason() {
+                    Error::invalid(format!("{message}\nfatal: {} failed", action.command()))
+                } else {
+                    error
+                }
+            })?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
@@ -166,6 +174,9 @@ pub(super) fn run<H: HashKind>(
         if status != ExitStatus::Success {
             return Ok(status);
         }
+    }
+    if multiple || control == Control::Continue {
+        state::refresh_replay(ctx, objects)?;
     }
     let tip = if let Some(id) = resolution {
         let kind = super::resolution::Kind::Replay(action, id);

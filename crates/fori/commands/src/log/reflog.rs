@@ -52,7 +52,7 @@ fn compile(mut input: &[u8], date: &[u8]) -> Result<Vec<Field>> {
     Ok(result)
 }
 
-pub(super) fn show<H: HashKind>(
+pub(crate) fn show<H: HashKind>(
     ctx: &mut Context<'_>,
     refs: &dyn RefStore<H>,
     args: &[OsString],
@@ -86,7 +86,7 @@ pub(super) fn show<H: HashKind>(
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
     let fields = compile(template, date)?;
-    let (label, start) = super::selector(arg.unwrap_or(b"HEAD"))?;
+    let (label, start) = crate::reflog::selector(arg.unwrap_or(b"HEAD"))?;
     let current;
     let label = if label.is_empty() {
         current = refs.resolve(RefName::new(b"HEAD")?)?.name;
@@ -94,7 +94,7 @@ pub(super) fn show<H: HashKind>(
     } else {
         label
     };
-    let full = super::resolve(refs, label)?;
+    let full = crate::reflog::resolve(refs, label)?;
     let reference = RefName::new(&full)?;
     if !refs.reflog_exists(reference)? {
         return Ok(ExitStatus::Success);
@@ -104,6 +104,14 @@ pub(super) fn show<H: HashKind>(
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let mut line = Vec::new();
     let mut raw = Vec::new();
+    let output_encoding = super::Encoding::parse(
+        ctx.repo
+            .config
+            .get("i18n.logoutputencoding")
+            .or_else(|| ctx.repo.config.get("i18n.commitencoding"))
+            .unwrap_or(b"UTF-8"),
+    )?;
+    let mut converted = Vec::new();
     let mut stamp = Vec::new();
     for (index, record) in log.entries().rev().enumerate().skip(start.unwrap_or(0)) {
         if limit == 0 {
@@ -117,13 +125,16 @@ pub(super) fn show<H: HashKind>(
             continue;
         }
         store.read(&id, &mut raw)?;
-        let commit = fori_history::Commit::parse(&raw)?;
+        let original = fori_history::Commit::<H>::parse(&raw)?;
+        let encoding = original.encoding();
+        let bytes = output_encoding.convert(encoding, &raw, &mut converted)?;
+        let commit = if std::ptr::eq(bytes, raw.as_slice()) { original } else { fori_history::Commit::parse(bytes)? };
         let entry = pretty::Entry {
-            encoding: commit.encoding(),
+            encoding,
             width: None,
             id,
             commit,
-            raw: &raw,
+            raw: bytes,
             store: &store,
             minimum,
             refs: b"",

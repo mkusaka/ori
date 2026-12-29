@@ -22,10 +22,18 @@ struct Options<'a> {
     dry: bool,
     force: bool,
     intent: bool,
+    chmod: Option<bool>,
     paths: Vec<&'a [u8]>,
 }
 
 impl Options<'_> {
+    fn mode(&self, mode: u32) -> u32 {
+        match (self.chmod, mode & 0o170000) {
+            (Some(true), 0o100000) => 0o100755,
+            (Some(false), 0o100000) => 0o100644,
+            _ => mode,
+        }
+    }
     fn listing(&self) -> Untracked {
         if self.update {
             Untracked::No
@@ -40,7 +48,10 @@ impl Options<'_> {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut literal = false;
-    for arg in args {
+    let mut from_file = None;
+    let mut nul = false;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_bytes() {
             path if literal => opts.paths.push(path),
             b"--" => literal = true,
@@ -49,9 +60,52 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-n" | b"--dry-run" => opts.dry = true,
             b"-N" | b"--intent-to-add" => opts.intent = true,
             b"-f" | b"--force" => opts.force = true,
+            b"--chmod=+x" => opts.chmod = Some(true),
+            b"--chmod=-x" => opts.chmod = Some(false),
+            b"--pathspec-file-nul" => nul = true,
+            b"--pathspec-from-file" => {
+                let Some(file) = args.next() else { return Ok(ExitStatus::Usage) };
+                from_file = Some(file.as_os_str());
+            }
+            bytes if bytes.starts_with(b"--pathspec-from-file=") => {
+                from_file = bytes.strip_prefix(b"--pathspec-from-file=").map(OsStr::from_bytes);
+            }
             option if option.starts_with(b"-") => return Err(Error::unsupported("add option")),
             path => opts.paths.push(path),
         }
+    }
+    let mut input = Vec::new();
+    if let Some(file) = from_file {
+        use std::io::{self, Read};
+        if !opts.paths.is_empty() {
+            return Err(Error::invalid("'--pathspec-from-file' and pathspec arguments cannot be used together"));
+        }
+        let path = ctx.cwd.join(file);
+        let source: Box<dyn Read> = if file == "-" {
+            Box::new(io::stdin().lock())
+        } else {
+            Box::new(fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?)
+        };
+        const LIMIT: u64 = 64 * 1024 * 1024;
+        source.take(LIMIT + 1).read_to_end(&mut input).map_err(|e| Error::io("read", &path, e))?;
+        if input.len() as u64 > LIMIT {
+            return Err(Error::unsupported("large pathspec file"));
+        }
+        let sep = if nul { 0 } else { b'\n' };
+        if !input.is_empty() {
+            for raw in input.strip_suffix(&[sep]).unwrap_or(&input).split(|&c| c == sep) {
+                let path = if nul { raw } else { raw.strip_suffix(b"\r").unwrap_or(raw) };
+                if !nul && path.starts_with(b"\"") {
+                    return Err(Error::unsupported("quoted pathspec"));
+                }
+                if path.is_empty() {
+                    return Err(Error::invalid("empty pathspec"));
+                }
+                opts.paths.push(path);
+            }
+        }
+    } else if nul {
+        return Err(Error::invalid("--pathspec-file-nul requires --pathspec-from-file"));
     }
     if opts.update && opts.all {
         return Err(Error::invalid("options '-u' and '-A' cannot be used together"));
@@ -91,7 +145,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let sparse = base.index.extension(b"sdir").is_some();
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     // An ordinary status never proves the absence of ignored files.
-    watch.reuse &= opts.listing() != Untracked::Unfiltered;
+    watch.reuse &= opts.listing() != Untracked::Unfiltered && opts.chmod.is_none();
     let preview = if (recursive || sparse) && !(watch.reuse && specs.is_empty()) {
         let listing = scan(&ctx.repo, &base.index, opts.listing())?;
         if sparse
@@ -129,7 +183,7 @@ fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8]) -> Result<Option<fori_co
     Ok(crate::revision::head::<H>(&repo.layout)?.id)
 }
 
-fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     if path.is_empty()
         || path.starts_with(b"/")
         || path.starts_with(b":")
@@ -144,7 +198,7 @@ fn normalize(prefix: &[u8], path: &[u8]) -> Result<Vec<u8>> {
     Ok(name)
 }
 
-fn matches(spec: &[u8], path: &[u8]) -> bool {
+pub(super) fn matches(spec: &[u8], path: &[u8]) -> bool {
     spec.is_empty() || path == spec || path.strip_prefix(spec).is_some_and(|rest| rest.starts_with(b"/"))
 }
 
@@ -159,9 +213,20 @@ pub(super) fn tracked<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
 ) -> Result<(working::LockedIndex<H>, Updates<H>)> {
+    selected(ctx, base, &[])
+}
+
+pub(super) fn selected<H: HashKind>(
+    ctx: &mut Context<'_>,
+    base: Snapshot<H>,
+    specs: &[Vec<u8>],
+) -> Result<(working::LockedIndex<H>, Updates<H>)> {
     let watch = crate::monitor::query(&ctx.repo, &base)?;
     let opts = Options { update: true, ..Options::default() };
-    let (reservation, updates, _) = plan(ctx, &base, &opts, &[], None, watch)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, specs, None, watch)?;
+    if status != ExitStatus::Success {
+        return Err(Error::invalid("cannot stage selected paths"));
+    }
     Ok((reservation.bind(base)?, updates))
 }
 
@@ -395,6 +460,7 @@ fn plan<H: HashKind>(
             continue;
         }
         if entry.stage == 0
+            && opts.mode(entry.mode) == entry.mode
             && !entry.flags.intent_to_add
             && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty_blob, false)
                 == Comparison::Clean
@@ -408,7 +474,7 @@ fn plan<H: HashKind>(
         } else {
             Some(entry.mode)
         };
-        let mode = working::mode(&read.stat, prior, policy)?;
+        let mode = opts.mode(working::mode(&read.stat, prior, policy)?);
         updates.filter_ran |= read.filter_ran;
         if entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds) {
             updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
@@ -441,14 +507,14 @@ fn plan<H: HashKind>(
                 show(ctx.out, path, false)?;
             } else {
                 let id = transaction.write(ObjectKind::Blob, b"")?;
-                let mode = working::mode(&file, None, policy)?;
+                let mode = opts.mode(working::mode(&file, None, policy)?);
                 let flags = fori_index::Flags { intent_to_add: true, ..Default::default() };
                 updates.push(path, Action::Stage(0, id, mode, StatData::default(), flags));
             }
             continue;
         }
         let read = cleaner.read(path, &file, &mut data)?;
-        let mode = working::mode(&read.stat, None, policy)?;
+        let mode = opts.mode(working::mode(&read.stat, None, policy)?);
         updates.filter_ran |= read.filter_ran;
         if opts.dry {
             show(ctx.out, path, false)?;
@@ -458,7 +524,7 @@ fn plan<H: HashKind>(
             updates.push(path, Action::Stage(0, id, mode, read.stat.stat, flags));
         }
     }
-    watch.apply(&ctx.repo, base, &scan, start, &mut updates)?;
+    watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Stage { start }, &mut updates)?;
     transaction.commit()?;
     Ok((reservation, updates, status))
 }

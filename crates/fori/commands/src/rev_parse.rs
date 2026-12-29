@@ -1,7 +1,30 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
 use crate::{Context, ExitStatus, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::Path};
+
+#[derive(Clone, Copy, PartialEq)]
+enum Names {
+    Id,
+    Symbolic,
+    Full,
+    Abbrev,
+}
+
+fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
+    let mut result = Vec::new();
+    for parent in cwd.ancestors() {
+        if let Ok(rest) = target.strip_prefix(parent) {
+            result.extend_from_slice(rest.as_os_str().as_bytes());
+            if result.is_empty() {
+                result.extend_from_slice(b"./");
+            }
+            return result;
+        }
+        result.extend_from_slice(b"../");
+    }
+    target.as_os_str().as_bytes().to_vec()
+}
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut output = Vec::new();
@@ -10,14 +33,86 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         output.push(b'\n');
     };
     let mut verify = false;
-    let mut abbrev = false;
+    let mut names = Names::Id;
+    let mut quiet = false;
+    let mut absolute = None;
+    let mut end = false;
+    let mut negate = false;
     let mut short = None;
     let mut pending = None;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         let layout = &ctx.repo.layout;
         match arg.as_bytes() {
+            _ if end && arg.as_bytes().starts_with(b"-") => {
+                return Err(Error::invalid("option after --end-of-options"));
+            }
             b"--verify" => verify = true,
-            b"--abbrev-ref" => abbrev = true,
+            b"--end-of-options" => {
+                end = true;
+                if !verify {
+                    line(arg.as_bytes());
+                }
+            }
+            b"-q" | b"--quiet" => quiet = true,
+            b"--not" => negate = !negate,
+            b"--path-format=absolute" => absolute = Some(true),
+            b"--path-format=relative" => absolute = Some(false),
+            b"--symbolic" => names = Names::Symbolic,
+            b"--symbolic-full-name" => names = Names::Full,
+            b"--abbrev-ref" | b"--abbrev-ref=strict" => names = Names::Abbrev,
+            b"--git-common-dir" => {
+                if absolute == Some(true) {
+                    line(layout.common_dir.as_os_str().as_bytes());
+                } else {
+                    line(&relative(&ctx.cwd, &layout.common_dir));
+                }
+            }
+            b"--git-dir" if absolute == Some(true) => line(layout.git_dir.as_os_str().as_bytes()),
+            b"--git-dir" if absolute == Some(false) => line(&relative(&ctx.cwd, &layout.git_dir)),
+            b"--local-env-vars" => {
+                // Git environment.c:local_repo_env.
+                for key in [
+                    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                    "GIT_CONFIG",
+                    "GIT_CONFIG_PARAMETERS",
+                    "GIT_CONFIG_COUNT",
+                    "GIT_OBJECT_DIRECTORY",
+                    "GIT_DIR",
+                    "GIT_WORK_TREE",
+                    "GIT_IMPLICIT_WORK_TREE",
+                    "GIT_GRAFT_FILE",
+                    "GIT_INDEX_FILE",
+                    "GIT_NO_REPLACE_OBJECTS",
+                    "GIT_REPLACE_REF_BASE",
+                    "GIT_PREFIX",
+                    "GIT_SHALLOW_FILE",
+                    "GIT_COMMON_DIR",
+                ] {
+                    line(key.as_bytes());
+                }
+            }
+            b"--git-path" => {
+                let path = args.next().ok_or_else(|| Error::invalid("--git-path requires an argument"))?;
+                let target = match path.as_bytes() {
+                    b"index" => layout.index_file.clone(),
+                    b"objects" => layout.objects_dir.clone(),
+                    p if p.starts_with(b"objects/") => layout
+                        .objects_dir
+                        .join(std::ffi::OsStr::from_bytes(p.strip_prefix(b"objects/").unwrap_or_default())),
+                    _ if layout.git_dir == layout.common_dir
+                        || matches!(path.as_bytes(), b"HEAD" | b"logs/HEAD" | b"MERGE_HEAD" | b"COMMIT_EDITMSG") =>
+                    {
+                        layout.git_dir.join(path)
+                    }
+                    _ => return Err(Error::unsupported("linked worktree git path")),
+                };
+                if absolute == Some(true) {
+                    line(target.as_os_str().as_bytes());
+                } else {
+                    line(&relative(&ctx.cwd, &target));
+                }
+            }
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
                 verify = true;
                 short = Some(bytes.strip_prefix(b"--short=").map(revision::number).transpose()?);
@@ -40,7 +135,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     .as_ref()
                     .ok_or_else(|| Error::invalid("this operation must be run in a work tree"))?
                     .clone();
-                line(path.as_os_str().as_bytes());
+                if absolute == Some(false) {
+                    line(&relative(&ctx.cwd, &path));
+                } else {
+                    line(path.as_os_str().as_bytes());
+                }
             }
             b"--absolute-git-dir" => line(layout.git_dir.as_os_str().as_bytes()),
             b"--show-prefix" => line(&layout.prefix),
@@ -77,10 +176,44 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             bytes if bytes.starts_with(b"-") => return Err(Error::unsupported("rev-parse option")),
             spec => {
-                let value = match layout.format {
-                    Format::Sha1 => render::<Sha1>(ctx, spec, short, abbrev)?,
-                    Format::Sha256 => render::<Sha256>(ctx, spec, short, abbrev)?,
+                if !verify
+                    && !spec.contains(&b':')
+                    && spec != b".."
+                    && let Some(i) = spec.windows(2).position(|w| w == b"..")
+                {
+                    let (left, tail) = spec.split_at(i);
+                    let right = tail.strip_prefix(b"..").unwrap_or_default();
+                    let symmetric = right.starts_with(b".");
+                    let right = right.strip_prefix(b".").unwrap_or(right);
+                    let left = if left.is_empty() { b"HEAD" } else { left };
+                    let right = if right.is_empty() { b"HEAD" } else { right };
+                    for (name, exclude) in [(right, negate), (left, negate == symmetric)] {
+                        let mut value = resolve(ctx, name, short, names)?;
+                        if !value.is_empty() {
+                            if exclude {
+                                value.insert(0, b'^');
+                            }
+                            line(&value);
+                        }
+                    }
+                    if symmetric && !matches!(names, Names::Abbrev | Names::Full) {
+                        match layout.format {
+                            Format::Sha1 => bases::<Sha1>(ctx, left, right, negate, &mut line)?,
+                            Format::Sha256 => bases::<Sha256>(ctx, left, right, negate, &mut line)?,
+                        }
+                    }
+                    continue;
+                }
+                let mut value = match resolve(ctx, spec.strip_prefix(b"^").unwrap_or(spec), short, names) {
+                    Ok(value) => value,
+                    Err(e) if quiet && verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                        return Ok(ExitStatus::Failure);
+                    }
+                    Err(e) => return Err(e),
                 };
+                if !value.is_empty() && negate != spec.starts_with(b"^") {
+                    value.insert(0, b'^');
+                }
                 if verify {
                     if pending.replace(value).is_some() {
                         return Err(Error::invalid("Needed a single revision"));
@@ -92,6 +225,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     if verify {
+        if quiet && pending.is_none() {
+            return Ok(ExitStatus::Failure);
+        }
         let value = pending.ok_or_else(|| Error::invalid("Needed a single revision"))?;
         if !value.is_empty() {
             line(&value);
@@ -101,9 +237,37 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     Ok(ExitStatus::Success)
 }
 
-fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, abbrev: bool) -> Result<Vec<u8>> {
+fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], negate: bool, line: &mut impl FnMut(&[u8])) -> Result<()> {
+    let store = ctx.objects::<H>()?;
+    let mut history = crate::ranges::history(ctx, &store)?;
+    let left = crate::ranges::commit(ctx, &store, a)?;
+    let right = crate::ranges::commit(ctx, &store, b)?;
+    for id in history.merge_bases(left, &[right])? {
+        let mut value = id.hex().as_bytes().to_vec();
+        if !negate {
+            value.insert(0, b'^');
+        }
+        line(&value);
+    }
+    Ok(())
+}
+
+fn resolve(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: Names) -> Result<Vec<u8>> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => render::<Sha1>(ctx, spec, short, names),
+        Format::Sha256 => render::<Sha256>(ctx, spec, short, names),
+    }
+}
+
+fn render<H: HashKind>(ctx: &Context<'_>, spec: &[u8], short: Option<Option<usize>>, names: Names) -> Result<Vec<u8>> {
     let rev = revision::resolve::<H>(ctx, spec)?;
-    if abbrev {
+    if names == Names::Symbolic {
+        return Ok(spec.to_vec());
+    }
+    if names == Names::Full {
+        return Ok(rev.name.unwrap_or_default());
+    }
+    if names == Names::Abbrev {
         let Some(name) = rev.name else { return Ok(Vec::new()) };
         for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/"] {
             if let Some(rest) = name.strip_prefix(prefix) {

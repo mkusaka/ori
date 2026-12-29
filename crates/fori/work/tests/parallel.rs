@@ -63,6 +63,18 @@ fn ranges() {
                     [b"root/m/d09/untracked".as_slice(), b"root/z/d02/untracked"]
                 )
             }
+            assert!(fori_core::file_threads(index.len()) > 1);
+            fs::rename("root/z", ".git/hidden").unwrap();
+            std::os::unix::fs::symlink("../.git/hidden", "root/z").unwrap();
+            let replaced = scan(&repo, &index, mode).unwrap();
+            let mut cursor = index.cursor();
+            for observed in replaced.tracked {
+                let path = cursor.advance().unwrap().unwrap().path;
+                assert_eq!(observed.is_none(), path.starts_with(b"root/z/"));
+            }
+            assert!(!replaced.untracked.iter().any(|path| path.starts_with(b"root/z/")));
+            fs::remove_file("root/z").unwrap();
+            fs::rename(".git/hidden", "root/z").unwrap();
         }
         return;
     }

@@ -1,10 +1,12 @@
-// Index aligned eight-byte seeds. Verify each proposed copy against the
-// original bytes, extending back into the pending literal when possible.
+// Git's delta search consumes a 16-byte window before testing for a
+// copy. A match can then extend back into the pending literal.
+const WINDOW: usize = 16;
 #[derive(Default)]
 pub(super) struct Seeds(Vec<u32>);
 
 fn slot(bytes: &[u8], mask: usize) -> Option<usize> {
-    let word = u64::from_le_bytes(*bytes.first_chunk()?);
+    let (a, rest) = bytes.split_first_chunk::<8>()?;
+    let word = u64::from_le_bytes(*a) ^ u64::from_le_bytes(*rest.first_chunk()?).rotate_left(19);
     Some((word.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as usize & mask)
 }
 fn varint(mut n: usize, out: &mut Vec<u8>) {
@@ -44,9 +46,10 @@ impl Seeds {
         }
         let capacity = (source.len() / 4).clamp(16, 1 << 20).next_power_of_two();
         self.0.resize(capacity, u32::MAX);
-        for (i, block) in source.as_chunks::<8>().0.iter().enumerate().rev() {
+        let Some((_, tail)) = source.split_first() else { return };
+        for (i, block) in tail.as_chunks::<WINDOW>().0.iter().enumerate().rev() {
             if let Some(entry) = slot(block, capacity - 1).and_then(|at| self.0.get_mut(at)) {
-                *entry = (i * 8) as u32;
+                *entry = (i * WINDOW + 1) as u32;
             }
         }
     }
@@ -61,32 +64,40 @@ impl Seeds {
         let mut pending = 0;
         let mut at = 0;
         while let Some(tail) = target.get(at..) {
-            if out.len().saturating_add(at - pending) >= limit {
+            if tail.len() < WINDOW + 4 {
+                break;
+            }
+            let literal = at.saturating_sub(pending).saturating_add(WINDOW - 1);
+            if out.len().saturating_add(literal).saturating_add(literal.div_ceil(127)) > limit {
                 return false;
             }
             let Some(index) = slot(tail, self.0.len() - 1) else { break };
-            let mut start = self.0[index] as usize;
+            let Some(&offset) = self.0.get(index) else { return false };
+            let mut start = offset as usize;
             let Some(base) = source.get(start..) else {
                 at += 1;
                 continue;
             };
             let same = base.iter().zip(tail).take_while(|(a, b)| a == b).count();
-            if same < 8 {
+            if same < WINDOW + 4 {
                 at += 1;
                 continue;
             }
             let end = at + same;
-            while at > pending && start > 0 && source[start - 1] == target[at - 1] {
-                start -= 1;
-                at -= 1;
-            }
-            literals(&target[pending..at], out);
+            let Some(prefix) = source.get(..start) else { return false };
+            let Some(literal) = target.get(pending..at) else { return false };
+            let back = prefix.iter().rev().zip(literal.iter().rev()).take_while(|(a, b)| a == b).count();
+            start -= back;
+            at -= back;
+            let Some(bytes) = target.get(pending..at) else { return false };
+            literals(bytes, out);
             copy(start, end - at, out);
             at = end;
             pending = at;
         }
-        literals(&target[pending..], out);
-        out.len() < limit
+        let Some(bytes) = target.get(pending..) else { return false };
+        literals(bytes, out);
+        out.len() <= limit
     }
 }
 

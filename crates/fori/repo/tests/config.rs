@@ -1,6 +1,22 @@
 #![forbid(unsafe_code)]
 use fori_repo::{Repository, Scope};
 use std::{env, fs, os::unix::ffi::OsStrExt, path::Path, process::Command};
+#[test]
+fn plain_values_borrow_the_input() {
+    let input = b"[demo]\nv = plain # comment\n";
+    let mut seen = false;
+    fori_repo::parse(input, |key, value| {
+        assert_eq!(key, b"demo.v");
+        let value = value.unwrap();
+        assert_eq!(value, b"plain");
+        assert!(input.as_ptr_range().contains(&value.as_ptr()));
+        seen = true;
+        Ok(())
+    })
+    .unwrap();
+    assert!(seen);
+}
+
 fn git() -> Command {
     Command::new(
         env::var_os("FORI_GIT")

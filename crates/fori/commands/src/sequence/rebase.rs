@@ -75,10 +75,24 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
     })
 }
 
+mod continue_pick;
+mod control;
+mod journal;
+use journal::{Journal, Pause};
+
+enum Outcome<H: HashKind> {
+    Commit(Id<H>, Vec<u8>),
+    Drop,
+    Conflict(Pause),
+}
 struct Pick<H: HashKind> {
     source: Id<H>,
     plan: plan::Prepared<H>,
-    commit: Option<(Id<H>, Vec<u8>)>,
+    commit: Outcome<H>,
+}
+struct Original<'a, H: HashKind> {
+    before: Ready<H>,
+    branch: &'a [u8],
 }
 struct Chain<H: HashKind> {
     pending: fori_diff::merge::Plan<H>,
@@ -94,22 +108,18 @@ fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     request: &Request<'_>,
-    onto: Id<H>,
+    start: Ready<H>,
+    mut pending: fori_diff::merge::Plan<H>,
     ids: &[Id<H>],
 ) -> Result<Chain<H>> {
     let mut scratch = Vec::new();
-    let mut pending = Default::default();
     let mut picks = Vec::new();
-    let mut tree = revision::tree(machine.objects, onto, &mut scratch)?;
-    let start = Ready { tip: onto, tree };
-    let mut tip = onto;
+    let mut tree = start.tree;
+    let mut tip = start.tip;
     let committer = ctx.repo.config.committer()?;
     let (who, _) = identity(&committer)?;
     for &source in ids {
         let mut step = plan::prepare(ctx, machine, tree, source, &mut pending)?;
-        if !step.merged.plan.clean() {
-            return Err(Error::unsupported("rebase conflict recovery"));
-        }
         machine.objects.read(&source, &mut scratch)?;
         let original = Commit::<H>::parse(&scratch)?;
         let author =
@@ -117,11 +127,19 @@ fn prepare<H: HashKind>(
         if original.headers().any(|h| h.value(b"encoding").is_some()) {
             return Err(Error::unsupported("rebase commit encoding"));
         }
+        if !step.merged.plan.clean() {
+            if request.signoff || request.author_date {
+                return Err(Error::unsupported("rebase conflict with modified identity"));
+            }
+            let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
+            picks.push(Pick { source, plan: step, commit: Outcome::Conflict(pause) });
+            break;
+        }
         let commit = if step.merged.root == tree && original.tree != step.base {
             if !request.reapply {
                 return Err(Error::unsupported("duplicate rebase patch detection"));
             }
-            None
+            Outcome::Drop
         } else {
             if request.signoff {
                 let trailer = [b"Signed-off-by: ".as_slice(), who, b"\n"].concat();
@@ -145,7 +163,7 @@ fn prepare<H: HashKind>(
             tree = step.merged.root;
             let body = record::encode(tree, &[tip], author, actor, &step.text);
             tip = hash_object(ObjectKind::Commit, &body)?;
-            Some((tip, body))
+            Outcome::Commit(tip, body)
         };
         picks.push(Pick { source, plan: step, commit });
     }
@@ -153,6 +171,11 @@ fn prepare<H: HashKind>(
 }
 
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [arg] = args
+        && matches!(arg.as_bytes(), b"--continue" | b"--skip" | b"--abort" | b"--quit" | b"--show-current-patch")
+    {
+        return control::run::<H>(ctx, arg.as_bytes());
+    }
     let request = parse(ctx, args)?;
     let git = &ctx.repo.layout.git_dir;
     for name in [
@@ -231,13 +254,18 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         if !request.quiet {
             ctx.line(&[b"Current branch ".as_slice(), short, b" is up to date."].concat())?;
         }
+        state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
+        state::finish_merge(ctx, &*refs)?;
         return Ok(ExitStatus::Success);
     }
     ids.reverse();
-    let chain = prepare(ctx, &machine, &request, onto, &ids)?;
+    let start = Ready { tip: onto, tree: revision::tree(&objects, onto, &mut Vec::new())? };
+    let chain = prepare(ctx, &machine, &request, start, Default::default(), &ids)?;
     merge::preflight::target(ctx, &objects, old, chain.start.tree, None)?;
     merge::preflight::target(ctx, &objects, old, chain.end.tree, Some(&chain.pending))?;
-    chain.publish(ctx, &machine, &request, Ready { tip: before, tree: old }, &resolved.name)
+    let journal = Journal::plan(&objects, &ids, before, onto, machine.minimum)?;
+    let original = Original { before: Ready { tip: before, tree: old }, branch: &resolved.name };
+    chain.publish(ctx, &machine, &request, original, journal, None)
 }
 
 fn update<H: HashKind>(
@@ -252,42 +280,129 @@ fn update<H: HashKind>(
     refs::publish(ctx, refs, &[edit], false)
 }
 impl<H: HashKind> Chain<H> {
+    /// A resolution editor can change the first parent after preflight.
+    /// Descendant trees are unchanged; re-encode only their parent links.
+    fn reparent(&mut self, tip: Id<H>) -> Result<()> {
+        self.start.tip = tip;
+        let mut parent = tip;
+        for pick in &mut self.picks {
+            if let Outcome::Commit(id, body) = &mut pick.commit {
+                let line = body.split_mut(|b| *b == b'\n').nth(1).ok_or_else(|| Error::corrupt("missing parent"))?;
+                let field = line.get_mut(b"parent ".len()..).ok_or_else(|| Error::corrupt("invalid parent field"))?;
+                let hex = parent.hex();
+                if field.len() != hex.as_bytes().len() {
+                    return Err(Error::corrupt("invalid parent length"));
+                }
+                field.copy_from_slice(hex.as_bytes());
+                *id = hash_object(ObjectKind::Commit, body)?;
+                parent = *id;
+            }
+        }
+        self.end.tip = parent;
+        Ok(())
+    }
     fn publish(
         self,
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
         request: &Request<'_>,
-        before: Ready<H>,
-        branch: &[u8],
+        original: Original<'_, H>,
+        journal: Journal,
+        resume: Option<control::Resume<H>>,
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let count = self.picks.len();
+        let Original { before, branch } = original;
+        let count = journal.count();
+        let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         for pick in &self.picks {
             pick.plan.install(objects, &self.pending)?;
-            if let Some((id, body)) = &pick.commit
+            if let Outcome::Commit(id, body) = &pick.commit
                 && objects.write(ObjectKind::Commit, body)? != *id
             {
                 return Err(Error::corrupt("rebase commit id changed"));
             }
         }
-        if !switch::transition(ctx, objects, Some(before.tree), self.end.tree, switch::Operation::Switch, true)? {
+        let operation = if resume.as_ref().is_some_and(|r| r.skip) {
+            switch::Operation::Discard
+        } else {
+            switch::Operation::Switch
+        };
+        if !switch::transition(ctx, objects, Some(before.tree), self.end.tree, operation, true)? {
             return Ok(ExitStatus::Failure);
         }
-        state::operation_head(ctx, refs, b"ORIG_HEAD", Some(before.tip))?;
-        let start = [b"rebase (start): checkout ".as_slice(), request.onto].concat();
-        update(ctx, refs, b"HEAD", Expected::Any, Change::Set(self.start.tip), &start)?;
+        let (onto, completed) = if let Some(saved) = resume {
+            switch::clear_state(ctx, refs, &ctx.repo.config.committer()?)?;
+            (saved.onto, saved.completed)
+        } else {
+            journal.begin(ctx, branch, before.tip, self.start.tip, request)?;
+            let previous = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
+            update(
+                ctx,
+                refs,
+                b"ORIG_HEAD",
+                previous.map_or(Expected::Any, Expected::Id),
+                Change::Set(before.tip),
+                b"rebase: updating ORIG_HEAD",
+            )?;
+            let start = [b"rebase (start): checkout ".as_slice(), request.onto].concat();
+            update(ctx, refs, b"HEAD", Expected::Id(before.tip), Change::Set(self.start.tip), &start)?;
+            (self.start.tip, 0)
+        };
+        state::finish_merge(ctx, refs)?;
+        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         let mut head = self.start.tip;
         for (i, pick) in self.picks.into_iter().enumerate() {
+            let number = completed.saturating_add(i).saturating_add(1);
+            journal.advance(ctx, number)?;
             if !request.quiet {
-                eprint!("Rebasing ({}/{count})\r", i.saturating_add(1));
+                eprint!("Rebasing ({number}/{count})\r");
             }
+            if let Outcome::Conflict(pause) = pick.commit {
+                let step = pick.plan;
+                if !merge::checkout::installed(
+                    ctx,
+                    objects,
+                    self.end.tree,
+                    &step.merged,
+                    [&step.ancestor, b"HEAD", &step.label],
+                )? {
+                    return Ok(ExitStatus::Failure);
+                }
+                ctx.out.write_all(&step.output).map_err(crate::output_error)?;
+                state::state(ctx, "MERGE_MSG", &step.text)?;
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                let hex = pick.source.hex();
+                let short = revision::abbreviated(objects, pick.source, &hex, machine.minimum)?;
+                let short = String::from_utf8_lossy(short);
+                let title = String::from_utf8_lossy(message::subject(&step.text));
+                eprintln!("error: could not apply {short}... {title}");
+                if advice {
+                    // Rebase advice from Git sequencer.c.
+                    eprintln!(
+                        "hint: Resolve all conflicts manually, mark them as resolved with\nhint: \"git add/rm <conflicted_files>\", then run \"git rebase --continue\".\nhint: You can instead skip this commit: run \"git rebase --skip\".\nhint: To abort and get back to the state before \"git rebase\", run \"git rebase --abort\".\nhint: Disable this message with \"git config set --global advice.mergeConflict false\""
+                    );
+                }
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
+                if machine.rerere {
+                    crate::rerere::record::<H>(ctx)?;
+                }
+                pause.save(ctx, pick.source, &step.text)?;
+                state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                eprintln!("Could not apply {short}... # {title}");
+                return Ok(ExitStatus::Failure);
+            }
+            state::auto_merge(ctx, pick.plan.merged.root, None)?;
+            state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
             let title = message::subject(&pick.plan.text);
-            if let Some((id, _)) = pick.commit {
+            if let Outcome::Commit(id, _) = pick.commit {
                 let log = [b"rebase (pick): ".as_slice(), title].concat();
                 update(ctx, refs, b"HEAD", Expected::Id(head), Change::Set(id), &log)?;
                 head = id;
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
             } else {
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
+                state::finish_merge(ctx, refs)?;
                 eprintln!(
                     "dropping {} {} -- patch contents already upstream",
                     pick.source,
@@ -295,13 +410,11 @@ impl<H: HashKind> Chain<H> {
                 );
             }
         }
-        if count != 0 {
-            state::auto_merge(ctx, self.end.tree, None)?;
-        }
-        let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", self.start.tip.hex().as_bytes()].concat();
+        let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", onto.hex().as_bytes()].concat();
         update(ctx, refs, branch, Expected::Id(before.tip), Change::Set(head), &log)?;
         let log = [b"rebase (finish): returning to ".as_slice(), branch].concat();
         update(ctx, refs, b"HEAD", Expected::Any, Change::Symbolic(RefName::new(branch)?), &log)?;
+        journal.finish(ctx)?;
         if !request.quiet {
             eprintln!("Successfully rebased and updated {}.", String::from_utf8_lossy(branch));
         }

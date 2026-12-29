@@ -11,6 +11,10 @@ use std::{
 #[derive(Default)]
 pub(super) struct Options {
     pub(super) all: bool,
+    pub(super) paths: Vec<OsString>,
+    pub(super) include: bool,
+    pub(super) dry: bool,
+    pub(super) status: Vec<OsString>,
     pub(super) amend: bool,
     pub(super) allow_empty: bool,
     pub(super) allow_empty_message: bool,
@@ -19,6 +23,9 @@ pub(super) struct Options {
     pub(super) quiet: bool,
     pub(super) reuse: Option<OsString>,
     pub(super) reset_author: bool,
+    pub(super) autosquash: Option<(bool, OsString)>,
+    pub(super) trailers: Vec<Vec<u8>>,
+    signoff: bool,
     author: Option<OsString>,
     date: Option<OsString>,
     message: Option<Vec<u8>>,
@@ -38,15 +45,29 @@ impl Options {
         let mut opts = Self { verify: true, ..Self::default() };
         let mut iter = args.iter();
         let mut no_edit = false;
+        let mut only = false;
         while let Some(arg) = iter.next() {
             let mut flag = arg.as_bytes();
             match flag {
                 b"--all" => opts.all = true,
+                b"--only" => only = true,
+                b"--include" => opts.include = true,
+                b"--dry-run" => opts.dry = true,
+                b"--short" | b"--porcelain" | b"--long" | b"-z" | b"--null" => {
+                    opts.dry = true;
+                    opts.status.push(if flag == b"--null" { "-z".into() } else { arg.clone() });
+                }
+                b"--branch" | b"-b" | b"--untracked-files" => opts.status.push(arg.clone()),
+                value if value.starts_with(b"-u") || value.starts_with(b"--untracked-files=") => {
+                    opts.status.push(arg.clone())
+                }
                 b"--no-edit" => no_edit = true,
                 b"--reset-author" => opts.reset_author = true,
+                b"--signoff" => opts.signoff = true,
+                b"--no-signoff" => opts.signoff = false,
                 arg if matches!(
                     arg.split(|&b| b == b'=').next(),
-                    Some(b"--author" | b"--date" | b"--reuse-message")
+                    Some(b"--author" | b"--date" | b"--reuse-message" | b"--fixup" | b"--squash" | b"--trailer")
                 ) =>
                 {
                     let mut parts = arg.splitn(2, |&b| b == b'=');
@@ -61,6 +82,24 @@ impl Options {
                     match key {
                         b"--author" => opts.author = Some(value),
                         b"--date" => opts.date = Some(value),
+                        b"--fixup" | b"--squash" => {
+                            if opts.autosquash.is_some() {
+                                return Err(Error::invalid("multiple autosquash targets"));
+                            }
+                            if key == b"--fixup" && value.as_bytes().contains(&b':') {
+                                return Err(Error::unsupported("amend or reword fixup"));
+                            }
+                            opts.autosquash = Some((key == b"--fixup", value));
+                        }
+                        b"--trailer" => {
+                            let mut parts = value.as_bytes().splitn(2, |&b| matches!(b, b':' | b'='));
+                            let token = parts.next().unwrap_or_default().trim_ascii();
+                            if token.is_empty() || value.as_bytes().contains(&b'\n') {
+                                return Err(Error::unsupported("complex trailer"));
+                            }
+                            let text = parts.next().unwrap_or_default().trim_ascii();
+                            opts.trailers.push([token, b": ", text, b"\n"].concat());
+                        }
                         _ => opts.reuse = Some(value),
                     }
                 }
@@ -84,7 +123,10 @@ impl Options {
                     opts.append(iter.next().ok_or_else(|| Error::invalid("missing commit message"))?.as_bytes())
                 }
                 b"--file" => opts.file = Some(iter.next().ok_or_else(|| Error::invalid("missing file"))?.into()),
-                b"--" if iter.len() == 0 => break,
+                b"--" => {
+                    opts.paths.extend(iter.cloned());
+                    break;
+                }
                 _ if flag == b"-" || flag.starts_with(b"--") => {
                     return Err(Error::unsupported("commit option or pathspec"));
                 }
@@ -93,8 +135,11 @@ impl Options {
                     while let Some((&opt, tail)) = flag.split_first() {
                         match opt {
                             b'a' => opts.all = true,
+                            b'i' => opts.include = true,
+                            b'o' => only = true,
                             b'q' => opts.quiet = true,
                             b'n' => opts.verify = false,
+                            b's' => opts.signoff = true,
                             b'S' => {
                                 opts.signing = Signing::Key(tail.to_vec());
                                 break;
@@ -118,8 +163,23 @@ impl Options {
                         flag = tail;
                     }
                 }
-                _ => return Err(Error::unsupported("partial commit")),
+                _ => opts.paths.push(arg.clone()),
             }
+        }
+        if opts.include && only || opts.all && (only || opts.include || !opts.paths.is_empty()) {
+            return Err(Error::invalid("incompatible partial commit options"));
+        }
+        if (opts.include || only) && opts.paths.is_empty() {
+            if only && opts.amend {
+                return Err(Error::unsupported("amend only without paths"));
+            }
+            return Err(Error::invalid("no paths specified for partial commit"));
+        }
+        if opts.dry {
+            if opts.all || opts.amend || !opts.paths.is_empty() {
+                return Err(Error::unsupported("dry run with alternate commit tree"));
+            }
+            return Ok(Some(opts));
         }
         if opts.message.is_some() && opts.file.is_some() {
             return Err(Error::invalid("options '-m' and '-F' cannot be used together"));
@@ -127,7 +187,14 @@ impl Options {
         if opts.reset_author && (opts.author.is_some() || (!opts.amend && opts.reuse.is_none())) {
             return Err(Error::invalid("incompatible --reset-author"));
         }
-        if opts.message.is_none() && opts.file.is_none() {
+        if matches!(opts.autosquash, Some((true, _))) && (opts.reuse.is_some() || opts.file.is_some()) {
+            return Err(Error::invalid("--fixup cannot be used with -C or -F"));
+        }
+        if opts.message.is_none()
+            && opts.file.is_none()
+            && !matches!(opts.autosquash, Some((true, _)))
+            && !(no_edit && opts.autosquash.is_some())
+        {
             if opts.reuse.is_none() {
                 if !no_edit || !opts.amend {
                     return Err(Error::unsupported("interactive commit editor"));
@@ -168,6 +235,18 @@ impl Options {
         Ok(())
     }
 
+    pub(super) fn finish(&self, message: &mut Vec<u8>, committer: &[u8]) {
+        if self.signoff
+            && let Some(end) = committer.iter().rposition(|&b| b == b'>')
+            && let Some(who) = committer.get(..=end)
+        {
+            trailer(message, &[b"Signed-off-by: ".as_slice(), who, b"\n"].concat());
+        }
+        for line in &self.trailers {
+            trailer(message, line);
+        }
+    }
+
     fn append(&mut self, text: &[u8]) {
         let bytes = self.message.get_or_insert_default();
         if !bytes.is_empty() {
@@ -195,6 +274,21 @@ impl Options {
         clean(&mut bytes)?;
         Ok(bytes)
     }
+}
+
+fn trailer(message: &mut Vec<u8>, line: &[u8]) {
+    if message.ends_with(line) {
+        return;
+    }
+    let last = message.strip_suffix(b"\n").unwrap_or(message).rsplit(|&b| b == b'\n').next().unwrap_or_default();
+    let has_trailers = message.windows(2).any(|w| w == b"\n\n")
+        && last.iter().position(|&b| b == b':').is_some_and(|n| {
+            n > 0 && last.get(..n).is_some_and(|token| token.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-'))
+        });
+    if !message.is_empty() && !has_trailers {
+        message.push(b'\n');
+    }
+    message.extend_from_slice(line);
 }
 
 /// Git interprets invalid UTF-8 bytes in the commit buffer as Latin-1.

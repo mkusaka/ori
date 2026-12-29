@@ -83,6 +83,7 @@ pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
 struct Section {
     name: Vec<u8>,
     header: Range<usize>,
+    inline: Option<usize>,
     end: usize,
     insertion: usize,
     entries: usize,
@@ -99,12 +100,29 @@ fn header_name(line: &[u8]) -> Result<Vec<u8>> {
     let input = [line, b"\nx\n"].concat();
     fori_repo::parse(&input, |key, _| {
         if name.is_some() {
-            return Err(Error::unsupported("inline config section"));
+            return Err(invalid());
         }
         name = Some(key.strip_suffix(b".x").ok_or_else(invalid)?.to_vec());
         Ok(())
     })?;
     name.ok_or_else(invalid)
+}
+
+// Locate the closing bracket without mistaking quoted subsection bytes for
+// delimiters. The parser already checked the quoting and escapes.
+fn header_end(line: &[u8]) -> Result<usize> {
+    let mut quoted = false;
+    let mut escaped = false;
+    for (i, &byte) in line.iter().enumerate() {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b']' if !quoted => return i.checked_add(1).ok_or_else(invalid),
+            _ => (),
+        }
+    }
+    Err(invalid())
 }
 
 // The repository parser owns interpretation. Only locate physical lines here;
@@ -131,34 +149,45 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
             }
             continue;
         }
+        let mut entry_start = start;
         if content.starts_with(b"[") {
             if let Some(section) = result.last_mut() {
                 section.end = start;
             }
+            let (head, tail) = content.split_at_checked(header_end(content)?).ok_or_else(invalid)?;
+            let rest = tail.trim_ascii_start();
+            let end = offset.checked_sub(tail.len()).ok_or_else(invalid)?;
+            let inline = (!rest.is_empty()).then_some(offset.checked_sub(rest.len()).ok_or_else(invalid)?);
             result.push(Section {
-                name: header_name(content)?,
-                header: start..offset,
+                name: header_name(head)?,
+                header: start..if inline.is_some() { end } else { offset },
+                inline,
                 end: bytes.len(),
                 insertion: offset,
                 entries: 0,
                 matches: Vec::new(),
                 comments: comment,
             });
-        } else {
-            let section = result.last_mut().ok_or_else(|| Error::unsupported("config outside section"))?;
-            let (_, key, value) = values.next().ok_or_else(invalid)?;
-            let mut physical = line;
-            while continued(physical) {
-                physical = lines.next().ok_or_else(invalid)?;
-                offset = offset.checked_add(physical.len()).ok_or_else(invalid)?;
+            comment = false;
+            if matches!(rest.first(), None | Some(b'#' | b';')) {
+                continue;
             }
-            section.entries = section.entries.checked_add(1).ok_or_else(invalid)?;
-            section.insertion = offset;
-            if matches(key, value) {
-                section.matches.push(start..offset);
-            }
+            entry_start = end;
+        }
+        let (_, key, value) = values.next().ok_or_else(invalid)?;
+        let mut physical = line;
+        while continued(physical) {
+            physical = lines.next().ok_or_else(invalid)?;
+            offset = offset.checked_add(physical.len()).ok_or_else(invalid)?;
         }
         comment = false;
+        // Unsectioned keys cannot match a writable, qualified key.
+        let Some(section) = result.last_mut() else { continue };
+        section.entries = section.entries.checked_add(1).ok_or_else(invalid)?;
+        section.insertion = offset;
+        if matches(key, value) {
+            section.matches.push(entry_start..offset);
+        }
     }
     if values.next().is_some() {
         return Err(invalid());
@@ -209,6 +238,9 @@ fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outc
             } else {
                 for range in &span.matches {
                     out.extend_from_slice(bytes.get(cursor..range.start).ok_or_else(invalid)?);
+                    if span.inline.is_some() && range.start == span.header.end {
+                        newline(out);
+                    }
                     cursor = range.end;
                 }
             }
@@ -238,7 +270,12 @@ fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, copy: bool, out
         }
         if let Some(new) = new {
             header(new, out);
-            cursor = span.header.end;
+            if let Some(start) = span.inline {
+                out.push(b'\t');
+                cursor = start;
+            } else {
+                cursor = span.header.end;
+            }
         } else {
             cursor = span.end;
         }

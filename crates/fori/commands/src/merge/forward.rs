@@ -18,28 +18,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn title<H: HashKind>(ctx: &Context<'_>, opts: &Options<'_>, branch: &[u8]) -> Result<Vec<u8>> {
-    if let Some(msg) = &opts.message {
-        return Ok(msg.clone());
-    }
-    let source = revision::resolve::<H>(ctx, opts.name)?;
-    let kind = match source.name.as_deref() {
-        Some(s) if s.starts_with(b"refs/heads/") => b"branch".as_slice(),
-        Some(s) if s.starts_with(b"refs/remotes/") => b"remote-tracking branch",
-        None => b"commit",
-        _ => return Err(Error::unsupported("merge source description")),
-    };
-    let mut title = [b"Merge ".as_slice(), kind, b" '", opts.name, b"'"].concat();
-    let dest = opts.into.or_else(|| branch.strip_prefix(b"refs/heads/"));
-    if let Some(dest) = dest
-        && !matches!(dest, b"main" | b"master")
-    {
-        title.extend_from_slice(b" into ");
-        title.extend_from_slice(dest);
-    }
-    Ok(title)
-}
-
 fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, before: Id<H>) -> Result<()> {
     let edit = Edit {
         name: RefName::new(b"ORIG_HEAD")?,
@@ -117,9 +95,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             }
             return Err(Error::invalid("Not possible to fast-forward, aborting."));
         }
-        let mut message = if opts.squash { Vec::new() } else { title::<H>(ctx, &opts, &resolved.name)? };
+        let (source, mut message) = super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next)?;
         let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
-        let (merged, label) = integrate(ctx, &objects, Input::Heads([before, next], opts.unrelated), &strategy)?;
+        let (merged, label) = if opts.ours {
+            if !opts.unrelated && graph.merge_bases(before, &[next])?.is_empty() {
+                return Err(Error::invalid("refusing to merge unrelated histories"));
+            }
+            if !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
+                return Err(Error::unsupported("ours strategy with staged changes"));
+            }
+            (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
+        } else {
+            integrate(ctx, &objects, Input::Heads([before, next], opts.unrelated), &strategy)?
+        };
         let clean = merged.plan.clean();
         if clean
             && opts.commit
@@ -151,15 +139,20 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
         original(ctx, &*store, before)?;
         sequence::prepare_strategy(ctx, &objects)?;
-        if !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
+        if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
             return Ok(ExitStatus::Failure);
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         if clean && opts.commit {
-            let Some(id) = super::commit::record(ctx, &objects, &opts, [before, next], merged.root, &message)? else {
+            let Some(id) = super::commit::record(ctx, &objects, &opts, (before, source), merged.root, &message)? else {
                 return Ok(ExitStatus::Failure);
             };
-            return finish(ctx, &*store, &opts, before, id, b"Merge made by the 'ort' strategy.", &stats);
+            let report = if opts.ours {
+                b"Merge made by the 'ours' strategy.".as_slice()
+            } else {
+                b"Merge made by the 'ort' strategy."
+            };
+            return finish(ctx, &*store, &opts, before, id, report, &stats);
         }
         if let Some(text) = squash {
             super::squash::publish(ctx, &text, &[])?;
@@ -167,7 +160,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 sequence::state(ctx, "MERGE_MSG", &message)?;
             }
         } else {
-            sequence::pending_merge(ctx, next, opts.ff == FastForward::Never, &message)?;
+            sequence::pending_merge(ctx, source.head, opts.ff == FastForward::Never, &message)?;
         }
         if clean {
             eprintln!("Automatic merge went well; stopped before committing as requested");

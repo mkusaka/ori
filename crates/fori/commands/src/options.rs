@@ -11,7 +11,8 @@ use std::{
 
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
     // Consumers parse these streams. Refuse before discovery rather than
-    // silently running a command with a missing or partial trace.
+    // silently running a command with a missing or partial trace. GIT_TRACE_BARE
+    // and GIT_TRACE2_EVENT_NESTING only modify streams, never enable them.
     for key in [
         "GIT_TRACE2_EVENT",
         "GIT_TRACE2_PERF",
@@ -23,7 +24,6 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         "GIT_TRACE_CURL",
         "GIT_TRACE_FSMONITOR",
         "GIT_TRACE_WORKING_TREE_ENCODING",
-        "GIT_TRACE_BARE",
     ] {
         if env::var_os(key).is_some_and(|v| {
             !matches!(v.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")

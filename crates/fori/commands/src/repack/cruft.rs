@@ -65,12 +65,19 @@ impl<H: HashKind> Ages<H> {
         }
         Ok(())
     }
-    pub(super) fn collect(mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<Cruft<H>> {
+    pub(super) fn collect(
+        mut self,
+        root: &Path,
+        live: &HashSet<Id<H>>,
+        skipped: &HashSet<Id<H>>,
+        expiry: u64,
+    ) -> Result<Cruft<H>> {
         count_objects::loose_files::<H>(root, |path, id| {
             if let Some(id) = id
                 && !live.contains(&id)
                 && !skipped.contains(&id)
                 && let Some(stamp) = Stamp::get(path)?
+                && (expiry == 0 || !stamp.older_than_or_equal(expiry))
             {
                 self.record(id, seconds(stamp.seconds())?);
             }

@@ -91,6 +91,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--write-fetch-head" => opts.no_head = false,
             b"--no-write-fetch-head" => opts.no_head = true,
             b"--no-auto-maintenance" | b"--no-auto-gc" => (),
+            b"--no-recurse-submodules" | b"--recurse-submodules=no" => (),
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--verbose" | b"-v" => opts.verbose = true,
             _ => return Err(Error::unsupported("fetch option")),

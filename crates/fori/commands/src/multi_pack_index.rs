@@ -1,4 +1,5 @@
 use crate::prune_packed::{Pack, Stamp, catalogs};
+use crate::repack::bitmap::{self, Bitmaps};
 use crate::{Context, ExitStatus, repack};
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Reason, Result, Sha1, Sha256};
 use fori_odb::{ObjectStore, PackIndex, PackOptions};
@@ -12,6 +13,7 @@ use std::path::Path;
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut dir = ctx.repo.layout.objects_dir.clone();
     let mut action = None;
+    let mut bitmap = false;
     let mut preferred = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
@@ -25,7 +27,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 dir = ctx.cwd.join(OsStr::from_bytes(value.strip_prefix(b"--object-dir=").unwrap_or_default()));
             }
             b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => action = Some(arg.as_bytes()),
-            b"--no-incremental" | b"--no-bitmap" if action == Some(b"write") => (),
+            b"--no-incremental" if action == Some(b"write") => (),
+            b"--bitmap" | b"--no-bitmap" if action == Some(b"write") => bitmap = arg == "--bitmap",
             b"--preferred-pack" if action == Some(b"write") => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 preferred = Some(value.as_bytes());
@@ -41,12 +44,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let preferred =
         preferred.map(|name| name.strip_suffix(b".idx").or_else(|| name.strip_suffix(b".pack")).unwrap_or(name));
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, preferred),
-        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, preferred),
+        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, preferred, bitmap),
+        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, preferred, bitmap),
     }
 }
 
-fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: &[u8], preferred: Option<&[u8]>) -> Result<ExitStatus> {
+fn execute<H: HashKind>(
+    ctx: &Context<'_>,
+    dir: &Path,
+    action: &[u8],
+    preferred: Option<&[u8]>,
+    bitmap: bool,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|root| root == dir) {
         return Err(Error::unsupported("unknown object directory"));
@@ -61,7 +70,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: &[u8], preferred:
             }
         };
     }
-    let writer = Writer::prepare(ctx, dir)?;
+    let mut writer = Writer::prepare(ctx, dir)?;
     if matches!(action, b"expire" | b"repack") {
         if writer.prior.is_none() {
             return Ok(ExitStatus::Success);
@@ -76,6 +85,23 @@ fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: &[u8], preferred:
         eprintln!("error: no pack files to index.");
         return Ok(ExitStatus::Code(255));
     }
+    if bitmap {
+        if ctx.repo.config.boolean("pack.writebitmaplookuptable", false)? || ctx.repo.layout.partial_clone.is_some() {
+            return Err(Error::unsupported("bitmap settings"));
+        }
+        let mut ids = Vec::new();
+        for pack in &packs {
+            if Stamp::get(&pack.path.with_extension("bitmap"))?.is_some() {
+                return Err(Error::unsupported("existing pack bitmap"));
+            }
+            for pos in 0..pack.catalog.count() {
+                ids.push(pack.catalog.id(pos)?);
+            }
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        writer.bitmap = Some(Bitmaps::prepare(ctx, &store, &ids)?);
+    }
     writer.publish(&packs, preferred)?;
     Ok(ExitStatus::Success)
 }
@@ -84,6 +110,7 @@ pub(super) struct Writer {
     path: std::path::PathBuf,
     chain: std::path::PathBuf,
     prior: Option<Stamp>,
+    pub(super) bitmap: Option<Bitmaps>,
     version: u8,
     sync: bool,
 }
@@ -115,11 +142,32 @@ impl Writer {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
         }
-        Ok(Self { path, chain, prior, version, sync: storage.fsync_pack_metadata })
+        Ok(Self { path, chain, prior, version, bitmap: None, sync: storage.fsync_pack_metadata })
     }
     pub(super) fn publish<H: HashKind>(self, packs: &[Pack<H>], preferred: Option<&[u8]>) -> Result<Stamp> {
-        let Self { path, chain, prior, version, sync } = self;
-        let bytes = PackIndex::encode_multi_pack_index(packs.iter().map(|p| &p.catalog), version, preferred)?;
+        let Self { path, chain, prior, version, sync, bitmap } = self;
+        let indexes = packs.iter().map(|p| &p.catalog);
+        let (bytes, sidecar) = if let Some(bitmaps) = bitmap {
+            let oldest = packs
+                .iter()
+                .filter(|p| p.catalog.count() != 0)
+                .min_by_key(|p| p.seconds())
+                .ok_or_else(|| Error::invalid("no objects for MIDX bitmap"))?;
+            let name = format!("pack-{}", oldest.catalog.checksum());
+            let (bytes, order) =
+                PackIndex::encode_bitmapped_multi_pack_index(indexes, version, preferred.unwrap_or(name.as_bytes()))?;
+            let checksum = bytes
+                .len()
+                .checked_sub(H::LEN)
+                .and_then(|at| bytes.get(at..))
+                .and_then(fori_core::Id::<H>::from_bytes)
+                .ok_or_else(|| Error::invalid("missing MIDX checksum"))?;
+            let file = path.with_file_name(format!("multi-pack-index-{checksum}.bitmap"));
+            let data = bitmaps.encode(checksum, order.into_iter())?;
+            (bytes, Some((file, data)))
+        } else {
+            (PackIndex::encode_multi_pack_index(indexes, version, preferred)?, None)
+        };
         let mut lock = Lock::take(&path, FileMode::Normal)?;
         lock.write_all(&bytes).map_err(|e| Error::io("write", &path, e))?;
         if sync {
@@ -127,6 +175,12 @@ impl Writer {
         }
         if Stamp::get(&path)? != prior || Stamp::get(&chain)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
+        }
+        if let Some((file, data)) = sidecar {
+            bitmap::install(&file, &data, sync)?;
+            if !packs.iter().all(|p| p.unchanged()) {
+                return Err(Error::invalid("pack changed while publishing bitmap"));
+            }
         }
         lock.commit()?;
         Stamp::get(&path)?.ok_or_else(|| Error::invalid("MIDX vanished after install"))

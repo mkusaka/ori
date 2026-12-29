@@ -60,6 +60,26 @@ def ref_batch(r):
     yield step('update-ref', '--stdin', data=b'symref-create refs/heads/alias refs/heads/one\n')
 
 
+def empty_transaction(r):
+    seed(r)
+    hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
+    hook.chmod(0o755)
+    for data in (b'', b'option no-deref\n'):
+        yield step('update-ref', '--stdin', data=data)
+    assert (r.root / 'trace').read_bytes() == b'preparing\nprepared\ncommitted\n' * 2
+    hook.write_bytes(b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\ntest "$1" != prepared\n')
+    yield step('update-ref', '--stdin', data=b'')
+    assert (r.root / 'trace').read_bytes().endswith(b'preparing\nprepared\naborted\n')
+
+
+def ref_nul(r):
+    seed(r)
+    yield step('update-ref', '--stdin', '-z', data=b'create refs/heads/one\0HEAD\0update refs/heads/two\0HEAD\0\0')
+    yield step('update-ref', '-z', '--stdin', data=b'verify refs/heads/one\0HEAD\0delete refs/heads/two\0\0')
+    yield step('update-ref', '--stdin', '-z', data=b'create refs/heads/late\0HEAD\0create refs/heads/one\0HEAD\0')
+    yield step('update-ref', '--stdin', '-z', data=b'delete refs/heads/one\0')
+
+
 def ref_hooks(r):
     seed(r)
     r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
@@ -569,6 +589,16 @@ def checkout_paths(r):
     yield step('checkout', 'HEAD', '--', 'nested')
 
 
+def stale_stat(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    for args in [('reset', '--merge', 'HEAD~'), ('reset', '--keep', 'HEAD~'),
+                 ('read-tree', '-mu', 'HEAD', 'HEAD~'), ('checkout', '-q', 'HEAD~')]:
+        os.utime(r.root / 'a', (1577880000, 1577880000))
+        yield step(*args)
+
+
 def resets(r):
     branches(r)
     r.setup('branch', 'back')
@@ -666,6 +696,28 @@ def delayed(r):
     r.setup('commit', '-qm', 'filtered')
     r.setup('branch', 'filtered')
     r.setup('reset', '--hard', 'HEAD^')
+    delay_driver(r)
+    yield step('switch', '-q', 'filtered')
+    assert (r.root / 'protocol').read_bytes().count(b'command=list_available_blobs') == 2
+
+
+def delayed_alias(r):
+    seed(r)
+    r.setup('branch', 'plain')
+    for name, data, mode in [('A/x', b'X', '100644'), ('A/y', b'Y', '100644'),
+                             ('A/z', b'Z', '100644'), ('a', b'target', '120000'),
+                             ('.gitattributes', b'A/z filter=test\n', '100644')]:
+        oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+        r.setup('-c', 'core.ignorecase=false', 'update-index', '--add', '--cacheinfo', mode, oid, name)
+    r.setup('commit', '-qm', 'alias')
+    r.setup('checkout', '-qf', 'plain')
+    (r.root / 'target').mkdir()
+    delay_driver(r)
+    yield step('switch', '-q', 'main')
+    assert not (r.root / 'target/z').exists()
+
+
+def delay_driver(r):
     r.write('.git/delay.py', br'''import sys
 src, dst = sys.stdin.buffer, sys.stdout.buffer
 
@@ -717,8 +769,6 @@ while True:
 ''')
     r.setup('config', 'filter.test.process', 'python3 .git/delay.py')
     r.setup('config', 'filter.test.required', 'true')
-    yield step('switch', '-q', 'filtered')
-    assert (r.root / 'protocol').read_bytes().count(b'command=list_available_blobs') == 2
 
 
 def filters(r):
@@ -750,6 +800,15 @@ def worktree_manage(r):
     yield step('worktree', 'remove', '-f', '../renamed')
 
 
+def worktree_repair(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked')
+    link = r.base / 'linked' / '.git'
+    link.write_bytes(b'gitdir: ' + os.fsencode(r.base / 'old' / '.git' / 'worktrees' / 'linked') + b'\n')
+    yield step('worktree', 'repair')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
 def worktree_prune(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked')
@@ -763,6 +822,40 @@ def sparse(r):
     branches(r)
     r.setup('sparse-checkout', 'set', '--cone', 'other')
     yield step('switch', 'topic')
+
+
+def worktree_reuse(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--lock', '../nested/wt')
+    (r.base / 'nested/wt').rename(r.base / 'moved')
+    yield step('worktree', 'add', '-q', '--detach', '../nested/wt')
+    yield step('worktree', 'add', '-q', '--detach', '-f', '../nested/wt')
+    yield step('worktree', 'add', '-q', '--detach', '-ff', '../nested/wt')
+    yield step('worktree', 'add', '-q', '--detach', '../other/more/linked')
+    yield step('worktree', 'list', '--porcelain', '-z')
+
+
+def worktree_failure(r):
+    seed(r)
+    hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\ntest "$1" != prepared\n')
+    hook.chmod(0o755)
+    yield step('worktree', 'add', '-q', '--detach', '../new')
+    hook.unlink()
+    r.write('.gitattributes', b'a filter=fail\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attributes')
+    r.setup('config', 'filter.fail.smudge', 'false')
+    r.setup('config', 'filter.fail.required', 'true')
+    yield step('worktree', 'add', '-q', '--detach', '../new')
+    r.setup('config', 'filter.fail.smudge', 'cat')
+    hook = r.write('.git/hooks/post-checkout', b'''#!/bin/sh
+echo "$GIT_DIR:$GIT_WORK_TREE:$@" >seen
+test -e ../repo/.git/worktrees/new/locked && echo locked >>seen
+exit 1
+''')
+    hook.chmod(0o755)
+    yield step('worktree', 'add', '-q', '--detach', '../new')
+    yield step('worktree', 'list', '--porcelain', '-z')
 
 
 def worktree_remote(r):
@@ -858,14 +951,14 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.cwd': checkout_cwd, 'reset.abort': abort_merge, 'stash.extras': stash_extras,
          'stash.apply': stash_apply, 'stash.drop': stash_drop,
          'stash.push': stash_push, 'stash.create': stash_create,
-         'switch.delay': delayed, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
+         'switch.delay': delayed, 'switch.delay-alias': delayed_alias, 'switch.gitlinks': gitlinks, 'switch.case': collisions,
          'read-tree.fallback': fallback_rules, 'switch.force': force_obstructions,
          'switch.merge': local_merge, 'checkout.merge': lambda r: local_merge(r, True),
          'reset.hooks': reset_hooks, 'checkout-index.filters': filters,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan,
-         'worktree.remote': worktree_remote, 'switch.sparse': sparse,
-         'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.mixed': mixed,
+         'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
+         'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,
-         'update-ref.batch': ref_batch, 'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}
+         'update-ref.batch': ref_batch, 'update-ref.nul': ref_nul, 'update-ref.empty': empty_transaction, 'update-ref.direct': refs, 'symbolic-ref.hooks': ref_hooks}

@@ -2,14 +2,14 @@
 //! Never try to follow a renamed watch descriptor to its new path. A change
 //! in directory topology requires a fresh recursive subscription and scan.
 use crate::roots::{Delivery, gap};
-use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask};
+use inotify::{EventMask, Inotify, WatchDescriptor, WatchMask, Watches};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::{
     collections::HashMap,
     ffi::OsStr,
     fs,
     io::{self, Read},
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
     time::Instant,
 };
@@ -51,9 +51,34 @@ fn local(data: &[u8], root: &Path) -> io::Result<()> {
     }
 }
 
+// A directory watch alone misses link-count changes and writes made
+// through a name outside the worktree. Watch for a new alias on the inode
+// itself. For an existing alias also catch writes through any other name.
+// These descriptors deliberately have no entry in dirs: any event on one
+// is a gap, since there is no unambiguous path to report.
+fn guard_aliases(watches: &mut Watches, remaining: &mut usize, path: &Path) -> io::Result<()> {
+    let meta = match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() => meta,
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    *remaining = remaining.checked_sub(128).ok_or_else(gap)?;
+    let mut mask = WatchMask::ATTRIB | WatchMask::DONT_FOLLOW | WatchMask::MASK_ADD;
+    if meta.nlink() > 1 {
+        mask |= WatchMask::MODIFY | WatchMask::CLOSE_WRITE;
+    }
+    watches.add(path, mask)?;
+    Ok(())
+}
+
+struct Directory {
+    path: PathBuf,
+    cookies: bool,
+}
 pub(crate) struct Stream {
     queue: Inotify,
-    dirs: HashMap<WatchDescriptor, PathBuf>,
+    dirs: HashMap<WatchDescriptor, Directory>,
     remaining: usize,
     mounts: Vec<u8>,
 }
@@ -64,10 +89,10 @@ impl Stream {
     pub(crate) fn subscribe(&mut self, root: &Path, git: &Path, deadline: Instant) -> io::Result<()> {
         local(&self.mounts, root)?;
         local(&self.mounts, git)?;
-        self.watch(git)?;
+        self.watch(git, true)?;
         self.tree(root, 0, deadline)
     }
-    fn watch(&mut self, path: &Path) -> io::Result<()> {
+    fn watch(&mut self, path: &Path, cookies: bool) -> io::Result<()> {
         let flags = WatchMask::ATTRIB
             | WatchMask::MODIFY
             | WatchMask::CLOSE_WRITE
@@ -81,23 +106,27 @@ impl Stream {
             | WatchMask::DONT_FOLLOW;
         let wd = self.queue.watches().add(path, flags)?;
         if let Some(previous) = self.dirs.get(&wd) {
-            return if previous == path { Ok(()) } else { Err(gap()) };
+            return if previous.path == path && previous.cookies == cookies { Ok(()) } else { Err(gap()) };
         }
         self.remaining = self.remaining.checked_sub(path.as_os_str().len().saturating_add(128)).ok_or_else(gap)?;
-        self.dirs.insert(wd, path.to_owned());
+        self.dirs.insert(wd, Directory { path: path.to_owned(), cookies });
         Ok(())
     }
     fn tree(&mut self, path: &Path, depth: u8, deadline: Instant) -> io::Result<()> {
         if depth >= 128 {
             return Err(gap());
         }
-        self.watch(path)?;
+        self.watch(path, false)?;
+        let mut watches = self.queue.watches();
         for (n, entry) in fs::read_dir(path)?.enumerate() {
             if n.is_multiple_of(256) && Instant::now() >= deadline {
                 return Err(gap());
             }
             let entry = entry?;
-            if entry.file_type()?.is_dir() && !(depth == 0 && entry.file_name() == ".git") {
+            let kind = entry.file_type()?;
+            if kind.is_file() {
+                guard_aliases(&mut watches, &mut self.remaining, &entry.path())?;
+            } else if kind.is_dir() && !(depth == 0 && entry.file_name() == ".git") {
                 self.tree(&entry.path(), depth + 1, deadline)?;
             }
         }
@@ -105,6 +134,7 @@ impl Stream {
     }
     pub(crate) fn drain(&mut self, delivery: &mut Delivery<'_>, deadline: Instant) -> io::Result<()> {
         let mut buf = [0u8; 32768];
+        let mut watches = self.queue.watches();
         while !delivery.delivered() {
             let wait = deadline.checked_duration_since(Instant::now()).ok_or_else(gap)?;
             let timeout = Timespec::try_from(wait).map_err(io::Error::other)?;
@@ -124,7 +154,10 @@ impl Stream {
                     return Err(gap());
                 }
                 let base = self.dirs.get(&event.wd).ok_or_else(gap)?;
-                let path = base.join(event.name.ok_or_else(gap)?);
+                let path = base.path.join(event.name.ok_or_else(gap)?);
+                if !base.cookies && event.mask.intersects(EventMask::CREATE | EventMask::MOVED_TO) {
+                    guard_aliases(&mut watches, &mut self.remaining, &path)?;
+                }
                 delivery.event(&path)?;
             }
         }

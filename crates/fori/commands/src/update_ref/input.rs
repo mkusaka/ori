@@ -12,13 +12,12 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
     }
     let mut data = Vec::new();
     std::io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read", "stdin", e))?;
-    if data.is_empty() {
-        return Ok(ExitStatus::Success);
-    }
-    if data.contains(&0) || data.contains(&b'"') {
+    if !options.nul && (data.contains(&0) || data.contains(&b'"')) {
         return Err(Error::unsupported("quoted or NUL update-ref input"));
     }
-    let data = data.strip_suffix(b"\n").unwrap_or(&data);
+    let end = if options.nul { 0 } else { b'\n' };
+    let empty = data.is_empty();
+    let data = data.strip_suffix(&[end]).unwrap_or(&data);
     let mut edits = Vec::new();
     let mut no_deref = options.immediate;
     let resolve = |value: &[u8]| -> Result<Id<H>> {
@@ -31,12 +30,40 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
         let id = resolve(value)?;
         Ok(if id.is_null() { Expected::Missing } else { Expected::Id(id) })
     };
-    for line in data.split(|b| *b == b'\n') {
+    let mut lines = data.split(|b| *b == end).skip(usize::from(empty));
+    let mut fields = Vec::new();
+    while let Some(line) = lines.next() {
         if line == b"option no-deref" {
             no_deref = true;
             continue;
         }
-        let fields = line.split(|b| *b == b' ').collect::<Vec<_>>();
+        fields.clear();
+        if options.nul {
+            let Some(space) = line.iter().position(|&b| b == b' ') else {
+                return Err(Error::unsupported("explicit ref transaction control"));
+            };
+            let (command, tail) = line.split_at(space);
+            let name = tail.strip_prefix(b" ").ok_or_else(|| Error::invalid("missing ref name"))?;
+            fields.extend([command, name]);
+            let count = match command {
+                b"update" => 2,
+                b"symref-update" => 3,
+                b"create" | b"delete" | b"verify" | b"symref-create" | b"symref-delete" | b"symref-verify" => 1,
+                _ => return Err(Error::unsupported("update-ref input command")),
+            };
+            fields.extend(lines.by_ref().take(count));
+            if fields.len() != count + 2 {
+                return Err(Error::invalid("unexpected end of update-ref input"));
+            }
+            // A NUL-delimited empty old value omits the compare-and-swap.
+            if matches!(command, b"update" | b"delete" | b"verify" | b"symref-delete")
+                && fields.last().is_some_and(|value| value.is_empty())
+            {
+                fields.pop();
+            }
+        } else {
+            fields.extend(line.split(|b| *b == b' '));
+        }
         let [command, name, rest @ ..] = fields.as_slice() else {
             return Err(Error::unsupported("explicit ref transaction control"));
         };
@@ -81,9 +108,8 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, options: Options<'_>) -> Resul
         no_deref = options.immediate;
         edits.push(Edit { name, change, expected: old, follow, message: options.message });
     }
-    if !edits.is_empty() {
-        let store = crate::effects::refs::store::<H>(ctx)?;
-        publish(ctx, &*store, &edits, options.create_log)?;
-    }
+    // Even an empty implicit transaction runs all reference-transaction hooks.
+    let store = crate::effects::refs::store::<H>(ctx)?;
+    publish(ctx, &*store, &edits, options.create_log)?;
     Ok(ExitStatus::Success)
 }

@@ -77,7 +77,7 @@ fn random_rules() {
         "-special",
     ];
     for fold in [false, true] {
-        for _ in 0..4 {
+        for round in 0..4 {
             let mut ignore = Ignore::new(fold);
             let mut attrs = Attributes::new(fold);
             for dir in ["", "a", "b/d"] {
@@ -135,7 +135,11 @@ fn random_rules() {
             let mut actual = actual.lines().collect::<Vec<_>>();
             actual.sort_unstable();
             expected.sort_unstable();
-            assert_eq!(expected, actual)
+            assert_eq!(expected, actual);
+            eprintln!(
+                "check-ignore -v + check-attr -a matched {} paths, ignorecase={fold}, random rule set={round}",
+                paths.len()
+            );
         }
     }
     fs::remove_dir_all(root).unwrap();

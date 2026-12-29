@@ -122,13 +122,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         } else if earlier.is_empty() {
             Operation::Merge
         } else {
-            Operation::Switch
+            Operation::ReadTree
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
         return if transition(ctx, &objects, earlier.pop().flatten(), to, op, true)? {
             Ok(ExitStatus::Success)
         } else {
-            Err(Error::invalid("read-tree refused"))
+            Ok(ExitStatus::Fatal)
         };
     }
     let root = root.filter(|id| *id != empty);

@@ -1,0 +1,171 @@
+//! Plan removals against one index image. Write the replacement before
+//! unlinking anything, and only publish it after the worktree phase.
+use crate::{
+    Context, ExitStatus, add, output_error, revision,
+    stage::{self, Snapshot},
+    working,
+};
+use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_work::{Cleaner, Untracked};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Options {
+    force: bool,
+    cached: bool,
+    dry: bool,
+    quiet: bool,
+    recursive: bool,
+    ignore: bool,
+    specs: Vec<Vec<u8>>,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut literal = false;
+    for arg in args {
+        let word = arg.as_bytes();
+        if !literal && word.starts_with(b"-") {
+            match word {
+                b"--" => literal = true,
+                b"--cached" => opts.cached = true,
+                b"--ignore-unmatch" => opts.ignore = true,
+                b"--dry-run" => opts.dry = true,
+                b"--force" => opts.force = true,
+                b"--quiet" => opts.quiet = true,
+                _ => {
+                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
+                        match ch {
+                            b'f' => opts.force = true,
+                            b'r' => opts.recursive = true,
+                            b'q' => opts.quiet = true,
+                            b'n' => opts.dry = true,
+                            _ => return Err(Error::unsupported("rm option")),
+                        }
+                    }
+                }
+            }
+        } else {
+            opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+        }
+    }
+    if opts.specs.is_empty() {
+        return Ok(ExitStatus::Usage);
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => remove::<Sha1>(ctx, &opts),
+        Format::Sha256 => remove::<Sha256>(ctx, &opts),
+    }
+}
+
+fn remove<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    let root = ctx.root()?.to_owned();
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if base.index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("rm sparse index"));
+    }
+    let policy = working::policy(ctx)?;
+    let objects = ctx.objects::<H>()?;
+    let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
+    let mut cleaner = Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+    let mut files = Vec::new();
+    let mut seen = vec![false; opts.specs.len()];
+    for (slot, actual) in base.index.slots().zip(&scan.tracked) {
+        let entry = base.index.entry(slot)?;
+        let mut selected = false;
+        for (spec, matched) in opts.specs.iter().zip(&mut seen) {
+            if add::matches(spec, entry.path) {
+                if !opts.recursive && spec != entry.path {
+                    return Err(Error::invalid("not removing recursively without -r"));
+                }
+                *matched = true;
+                selected = true;
+            }
+        }
+        if !selected {
+            continue;
+        }
+        if entry.stage != 0
+            || entry.flags.skip_worktree
+            || entry.mode == 0o160000
+            || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+        {
+            return Err(Error::unsupported("rm unmerged, sparse, directory or submodule path"));
+        }
+        if !opts.force && actual.is_some_and(|f| f.mode & 0o170000 == 0o100000) {
+            cleaner.preflight(entry.path)?;
+        }
+        files.push((entry, *actual, false));
+    }
+    if !opts.ignore && seen.contains(&false) {
+        return Err(Error::invalid("pathspec did not match any files"));
+    }
+    if files.is_empty() {
+        return Ok(ExitStatus::Success);
+    }
+    if !opts.force {
+        let head = revision::head::<H>(&ctx.repo.layout)?;
+        stage::changes(&objects, head.id, &base.index, false, |change| {
+            if let Ok(i) = files.binary_search_by(|(e, _, _)| e.path.cmp(change.path))
+                && let Some(file) = files.get_mut(i)
+            {
+                file.2 = true;
+            }
+            Ok(())
+        })?;
+    }
+    for &slot in base.index.racy() {
+        let entry = base.index.entry(slot)?;
+        if entry.mode & 0o170000 == 0o100000 {
+            cleaner.preflight(entry.path)?;
+        }
+    }
+    let reservation = working::LockedIndex::reserve(ctx, &base)?;
+    let mut updates = working::Updates::for_image(&base);
+    let mut data = Vec::new();
+    let mut names = Vec::new();
+    let mut plan = Vec::with_capacity(files.len());
+    for (entry, actual, staged) in files {
+        if !opts.force
+            && let Some(file) = actual
+            && (!opts.cached || staged)
+        {
+            let read = cleaner.read(entry.path, &file, &mut data)?;
+            let modified = working::mode(&read.stat, Some(entry.mode), policy)? != entry.mode
+                || hash_object(ObjectKind::Blob, &data)? != entry.id;
+            if (!opts.cached && (modified || staged))
+                || (opts.cached && modified && staged && !entry.flags.intent_to_add)
+            {
+                return Ok(ExitStatus::Failure);
+            }
+        }
+        updates.push(entry.path, working::Action::Remove);
+        let start = names.len();
+        names.extend_from_slice(entry.path);
+        plan.push((start..names.len(), actual));
+    }
+    drop(cleaner);
+    if !opts.quiet {
+        for (range, _) in &plan {
+            let name = names.get(range.clone()).ok_or_else(|| Error::corrupt("removal path"))?;
+            for part in [b"rm '".as_slice(), name, b"'\n"] {
+                ctx.out.write_all(part).map_err(output_error)?;
+            }
+        }
+    }
+    if !opts.dry {
+        let checked = reservation.bind(base)?.check(ctx, updates)?;
+        checked.publish_after(ctx, || {
+            if !opts.cached {
+                for (range, actual) in plan {
+                    if let Some(file) = actual {
+                        let name = names.get(range).ok_or_else(|| Error::corrupt("removal path"))?;
+                        crate::work_path::remove(&root, name, file, &ctx.repo.layout.prefix)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    }
+    Ok(ExitStatus::Success)
+}

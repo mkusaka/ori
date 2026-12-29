@@ -12,16 +12,23 @@ pub(super) enum Change {
     Modified,
 }
 
-fn gitlink<H: HashKind>(ctx: &Context<'_>, path: &[u8], id: Id<H>) -> Result<bool> {
-    let cwd = ctx.root()?.join(OsStr::from_bytes(path));
-    if !cwd.join(".git").try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
-        return Ok(false);
+pub(crate) fn gitlink<H: HashKind>(
+    parent: &fori_repo::Repository,
+    overrides: &[std::ffi::OsString],
+    path: &[u8],
+) -> Result<Option<Id<H>>> {
+    let root = parent.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
+    let cwd = root.join(OsStr::from_bytes(path));
+    let git = cwd.join(".git");
+    if !git.try_exists().map_err(|e| Error::io("inspect submodule", &cwd, e))? {
+        return Ok(None);
     }
-    let repo = fori_repo::Repository::discover(&cwd, &ctx.overrides)?;
-    if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
+    let options = fori_repo::DiscoverOptions { git_dir: Some(&git), worktree: Some(&cwd), overrides };
+    let repo = fori_repo::Repository::discover_with(&cwd, &options)?;
+    if repo.layout.format != parent.layout.format {
         return Err(Error::unsupported("submodule layout"));
     }
-    Ok(revision::head::<H>(&repo.layout)?.id.is_some_and(|head| head != id))
+    Ok(revision::head::<H>(&repo.layout)?.id)
 }
 
 pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>(
@@ -68,7 +75,9 @@ pub(super) fn observe<H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>>
             if !opts.modified || entry.flags.assume_valid {
                 continue;
             }
-            let sub = entry.mode == 0o160000 && file.mode & 0o170000 == 0o040000 && gitlink(ctx, entry.path, entry.id)?;
+            let sub = entry.mode == 0o160000
+                && file.mode & 0o170000 == 0o040000
+                && gitlink::<H>(&ctx.repo, &ctx.overrides, entry.path)?.is_some_and(|head| head != entry.id);
             let comparison = entry.stat.compare(entry.mode, &file.stat, file.mode, policy, entry.id == empty, sub);
             let modified = match comparison {
                 _ if entry.flags.intent_to_add => true,

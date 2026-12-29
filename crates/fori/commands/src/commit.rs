@@ -30,10 +30,16 @@ use std::{
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some(opts) = Options::parse(args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
+    if opts.dry {
+        return status::preview(ctx, &opts.status);
+    }
     working::policy(ctx)?;
     let config = &ctx.repo.config;
     if config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
+    }
+    if !opts.trailers.is_empty() && config.entries().any(|(_, key, _)| key.starts_with(b"trailer.")) {
+        return Err(Error::unsupported("configured trailer rules"));
     }
     if config.raw("commit.cleanup").is_some()
         || config.boolean("rerere.enabled", false)?
@@ -103,7 +109,7 @@ pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<
             || working::LockedIndex::reserve(ctx, base),
         )?;
         updates.force_write = false;
-        watch.apply(&ctx.repo, base, &scan, 0, &mut updates)?;
+        watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Refresh, &mut updates)?;
         (reservation.bind(snapshot)?, updates)
     };
     let mut checked = locked.check(ctx, updates)?;
@@ -115,6 +121,45 @@ pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<
         None
     };
     Ok(Candidate { tree, lock: held })
+}
+
+fn partial<H: HashKind>(
+    ctx: &mut Context<'_>,
+    objects: &ObjectStore<H>,
+    opts: &Options,
+    head: Option<Id<H>>,
+) -> Result<(Candidate<H>, Option<fori_core::ClosedLock>)> {
+    let specs = opts
+        .paths
+        .iter()
+        .map(|arg| add::normalize(&ctx.repo.layout.prefix, arg.as_bytes()))
+        .collect::<Result<Vec<_>>>()?;
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
+        return Err(Error::unsupported("partial commit with sparse or unmerged index"));
+    }
+    let mut undo = working::Updates::for_image(&base);
+    if !opts.include {
+        crate::stage::changes(objects, head, &base.index, false, |change| {
+            if !specs.iter().any(|spec| add::matches(spec, change.path)) {
+                let action = match change.before {
+                    Some(old) => working::Action::Stage(0, old.id, old.mode, Default::default(), Default::default()),
+                    None => working::Action::Remove,
+                };
+                undo.push(change.path, action);
+            }
+            Ok(())
+        })?;
+    }
+    let (locked, updates) = add::selected(ctx, base, &specs)?;
+    let mut checked = locked.check(ctx, updates)?;
+    let (tree, temporary) = if opts.include {
+        (checked.tree(ctx, objects)?, None)
+    } else {
+        let (tree, temp) = checked.partial(ctx, objects, undo)?;
+        (tree, Some(temp))
+    };
+    Ok((Candidate { tree, lock: Some(checked.close(ctx)?) }, temporary))
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
@@ -189,25 +234,68 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         message::clean(&mut text)?;
         reused = Some(text);
     }
+    let mut prefix = Vec::new();
+    if let Some((fixup, target)) = &opts.autosquash {
+        let id = crate::ranges::commit(ctx, &objects, target.as_bytes())?;
+        let mut bytes = Vec::new();
+        objects.read(&id, &mut bytes)?;
+        let commit = Commit::<H>::parse(&bytes)?;
+        if commit.headers().any(|h| h.value(b"encoding").is_some()) {
+            return Err(Error::unsupported("encoded autosquash target"));
+        }
+        prefix.extend_from_slice(if *fixup { b"fixup! " } else { b"squash! " });
+        if opts.reuse.as_ref() != Some(target) {
+            for (i, line) in commit
+                .message()
+                .split(|&b| b == b'\n')
+                .skip_while(|s| s.is_empty())
+                .take_while(|s| !s.is_empty())
+                .enumerate()
+            {
+                if i > 0 {
+                    prefix.push(b' ');
+                }
+                prefix.extend_from_slice(line.trim_ascii_end());
+            }
+            prefix.push(b'\n');
+        }
+    }
     opts.override_author(&mut author)?;
     let old_tree = if opts.amend {
         parents.first().map(|p| revision::tree(&objects, *p, &mut Vec::new())).transpose()?
     } else {
         current.as_ref().map(|c| c.tree)
     };
-    let mut candidate = prepare(ctx, &objects, opts.all)?;
-    ctx.author_env = Some(author_environment(&author)?);
+    let author_env = author_environment(&author)?;
+    let (mut candidate, temporary) = if opts.paths.is_empty() {
+        (prepare(ctx, &objects, opts.all)?, None)
+    } else {
+        partial(ctx, &objects, opts, head.id)?
+    };
+    ctx.author_env = Some(author_env);
     let layout = &ctx.repo.layout;
-    let index = candidate.lock.as_ref().map_or(layout.index_file.as_path(), Held::path);
+    let index = temporary
+        .as_ref()
+        .map(fori_core::ClosedLock::path)
+        .or_else(|| candidate.lock.as_ref().map(Held::path))
+        .unwrap_or(&layout.index_file);
     let pre = if opts.verify { ctx.hook(Hook::PreCommit(index))? } else { Outcome::Absent };
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
     let path = layout.git_dir.join("COMMIT_EDITMSG");
-    let message = match reused {
+    let mut message = match reused {
         Some(text) => text,
         None => opts.read(ctx)?,
     };
+    if !prefix.is_empty() {
+        if !message.is_empty() && prefix.ends_with(b"\n") {
+            prefix.push(b'\n');
+        }
+        prefix.append(&mut message);
+        message = prefix;
+    }
+    opts.finish(&mut message, &committer);
     fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;

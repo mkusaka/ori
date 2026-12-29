@@ -125,7 +125,12 @@ impl<H: HashKind> Files<H> {
         let mut position = log.0.split_inclusive(|b| *b == b'\n').count();
         for (entry, line) in log.checked_entries().zip(log.0.split_inclusive(|b| *b == b'\n')) {
             position = position.checked_sub(1).ok_or_else(|| Error::corrupt("invalid reflog count"))?;
-            let entry = entry?;
+            let mut entry = entry?;
+            // Files feeds the rewritten predecessor into the expiry predicate;
+            // reftable makes that decision using the original endpoints.
+            if rewrite {
+                entry.old = previous;
+            }
             if cut.removes(position, &entry) {
                 continue;
             }

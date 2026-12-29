@@ -9,6 +9,7 @@ mod input;
 #[derive(Default)]
 struct Options<'a> {
     stdin: bool,
+    nul: bool,
     delete: bool,
     immediate: bool,
     create_log: bool,
@@ -46,7 +47,8 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
             b"--no-create-reflog" if !sym => opts.create_log = false,
             b"--no-no-deref" if !sym => opts.immediate = false,
             b"--stdin" if !sym => opts.stdin = true,
-            b"--batch-updates" | b"-z" if !sym => {
+            b"-z" if !sym => opts.nul = true,
+            b"--batch-updates" if !sym => {
                 return Err(Error::unsupported("update-ref batch input"));
             }
             b"-m" => {
@@ -59,6 +61,9 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("reference option")),
             _ => opts.args.push(arg),
         }
+    }
+    if opts.nul && !opts.stdin {
+        return Ok(ExitStatus::Usage);
     }
     match (ctx.repo.layout.format, sym) {
         (Format::Sha1, true) => symref::<Sha1>(ctx, opts),

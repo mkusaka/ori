@@ -61,7 +61,8 @@ def patterns(r):
                  ('-e', 'needle', '--or', '-e', 'first'),
                  ('--all-match', '-e', 'needle', '-e', 'two'),
                  ('-f', 'patterns'), ('-E', 'n[ae]+dle'), ('-G', '^foo'),
-                 ('-nv', 'needle'), ('-Lo', 'needle'), ('-c', 'needle')]:
+                 ('-nv', 'needle'), ('-Lo', 'needle'), ('-c', 'needle'),
+                 ('-Lq', 'needle', '--', 'a'), ('-qL', 'absent'), ('-m0', '-L', 'needle')]:
         yield step('grep', *args)
 
 
@@ -70,6 +71,13 @@ def display(r):
     for args in [('-h',), ('-H',), ('-n', '--heading', '--break'), ('-no', '--column'),
                  ('-C1',), ('-n', '-A', '1', '-B2'), ('-nz', '--column')]:
         yield step('grep', *args, 'needle', '--', 'a', 'd')
+    yield step('grep', '--color=always', '-no', '--column', 'needle', '--', 'a')
+    yield step('grep', '--color=always', '-nC1', 'needle', '--', 'a', 'd')
+    r.setup('config', 'color.grep', 'always')
+    r.setup('config', 'color.grep.filename', 'blue')
+    r.setup('config', 'color.grep.match', 'green')
+    yield step('grep', '-n', 'needle', '--', 'a')
+    yield step('grep', '--no-color', 'needle', '--', 'a')
 
 
 def functions(r):
@@ -176,6 +184,8 @@ def attribution(r):
     r.setup('commit', '-qm', 'copy')
     yield step('blame', '-C', 'copy')
     yield step('blame', '--reverse', 'HEAD~2..HEAD', '--', 'file')
+    yield step('blame', '--reverse', '-M', '-sf', 'HEAD~2..HEAD', '--', 'file')
+    yield step('blame', '--reverse', '-C', '-sf', 'HEAD~2..HEAD', '--', 'file')
     r.write('file', third + second.replace(b'original', b'updated'))
     r.setup('commit', '-qam', 'mechanical edit')
     r.write('ignore', b'# current revision\n' + r.setup('rev-parse', 'HEAD'))

@@ -23,6 +23,7 @@ struct Options {
     get_url: bool,
     quiet: bool,
     exit_code: bool,
+    sorted: bool,
     descending: bool,
     version: bool,
     patterns: Vec<Pattern>,
@@ -105,11 +106,15 @@ fn list<H: HashKind>(peer: Negotiated, opts: &Options, out: &mut dyn Write) -> i
         Ok(())
     })?;
     session.finish()?;
-    rows.sort_unstable_by(|a, b| {
-        let (left, right) = (&arena[a.name.clone()], &arena[b.name.clone()]);
-        let order = if opts.version { version_order(left, right) } else { left.cmp(right) };
-        if opts.descending { order.reverse() } else { order }
-    });
+    // Without --sort, peeled entries immediately follow their tag even
+    // when another ref sorts between the two (v1, v1^{}, v10).
+    if opts.sorted {
+        rows.sort_unstable_by(|a, b| {
+            let (left, right) = (&arena[a.name.clone()], &arena[b.name.clone()]);
+            let order = if opts.version { version_order(left, right) } else { left.cmp(right) };
+            if opts.descending { order.reverse() } else { order }
+        });
+    }
     if opts.format {
         writeln!(out, "object-format: {}", H::FORMAT.name())?;
     }
@@ -164,6 +169,7 @@ fn execute(
                 let Some(sort) = arg.strip_prefix(b"--sort=").or_else(|| args.next()) else {
                     return Ok(ExitStatus::Usage);
                 };
+                opts.sorted = true;
                 opts.descending = sort.starts_with(b"-");
                 opts.version = match sort.strip_prefix(b"-").unwrap_or(sort) {
                     b"refname" => false,

@@ -44,6 +44,15 @@ def config_file(r):
     yield step('config', 'remove-section', '--file', 'cfg', 'unchanged')
 
 
+def config_inline(r):
+    r.write('cfg', b'bare = keep\n[sec] key = old\n\tother = x\n[next]   value = line\n')
+    yield step('config', '--file', 'cfg', 'sec.key', 'new')
+    yield step('config', '--file', 'cfg', '--rename-section', 'next', 'renamed')
+    yield step('config', '--file', 'cfg', '--list', '-z')
+    r.write('cfg', b'[sec "a]b"] value = X\n  other = y\n')
+    yield step('config', '--file', 'cfg', '--unset', 'sec.a]b.value')
+
+
 def config_edits(r):
     # A separate image for each seed. The runner compares every file after each step.
     for index in range(500 if os.environ.get('FORI_NAMES_STRESS') == '1' else 1):
@@ -169,6 +178,9 @@ def tag_lines(r):
     yield step('tag', '-l', 'p*')
     yield step('tag', '-l', 'path')
     yield step('tag', '-n2', '*/*')
+    yield step('tag', '-n2', '--sort=-refname', 'p*')
+    yield step('tag', '-n', '--contains=HEAD', '--sort=refname')
+    yield step('tag', '-l', '--format=%(refname)', 'path')
     yield step('tag', '--points-at')
     yield step('tag', '--points-at', 'HEAD')
     yield step('tag', '--contains', 'HEAD')
@@ -375,6 +387,9 @@ def reflogs(r):
     yield step('reflog', 'list')
     yield step('reflog', 'show', 'HEAD')
     yield step('reflog', 'show', '--format=%H %gD %gs', 'side')
+    yield step('reflog', 'show', '--format=%h %gD %gd %gn <%ge> %s %an', 'refs/heads/side')
+    yield step('reflog', 'show', '--date=unix', '--max-count=1', 'side')
+    yield step('reflog', 'show', 'side@{1}')
     yield step('reflog', 'delete', 'side@{0}')
     yield step('reflog', 'show', 'side')
     yield step('reflog', 'expire', '--expire=all', '--all')
@@ -491,6 +506,38 @@ def orphan(r):
     yield step('symbolic-ref', 'HEAD')
 
 
+def linked_expiry(r):
+    seed(r)
+    r.setup('worktree', 'add', '-qb', 'linked', '../linked')
+    yield step('reflog', 'expire', '--all', '--expire=all')
+    yield step('reflog', 'show', 'HEAD')
+    r.cwd = r.base / 'linked'
+    yield step('reflog', 'show', 'HEAD')
+    yield step('reflog', 'list')
+
+
+def enumeration_errors(r):
+    seed(r)
+    if not (r.cwd / '.git/reftable').is_dir():
+        bad = r.write('.git/refs/heads/bogus', b'')
+        null = r.write('.git/refs/heads/zero', b'0' * (40 if r.algo == 'sha1' else 64) + b'\n')
+        invalid = r.write('.git/refs/heads/bad..name', r.setup('rev-parse', 'HEAD'))
+        yield step('for-each-ref')
+        yield step('for-each-ref', 'refs/tags')
+        for path in (bad, null, invalid):
+            path.unlink()
+    r.setup('tag', '-m', 'message', 'annotated')
+    r.setup('tag', '-m', 'missing', 'missing')
+    oid = r.setup('rev-parse', 'refs/tags/missing').strip().decode()
+    path = r.cwd / '.git/objects' / oid[:2] / oid[2:]
+    backup = r.base / 'displaced'
+    path.rename(backup)
+    yield step('for-each-ref')
+    yield step('for-each-ref', '--format=%(objectname) %(refname)')
+    yield step('for-each-ref', '--format=%(*objectname)', 'refs/tags/')
+    backup.rename(path)
+
+
 def repairs(r):
     seed(r)
     if not (r.cwd / '.git/reftable').is_dir():
@@ -560,7 +607,8 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
+cases = {'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
+         'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,
          'names.tag-lines': tag_lines, 'names.relocation-hooks': relocation_hooks, 'names.invalid-tags': invalid_tags,
          'names.relocate': relocate, 'names.long-log': long_log, 'names.merge-start': merge_start,

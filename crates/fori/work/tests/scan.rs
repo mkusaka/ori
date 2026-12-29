@@ -43,6 +43,7 @@ fn random_ignores(repo: &Repository, index: &Index<Sha1>, run: impl Fn(&[&str]) 
             let expected = status.split(|b| *b == 0).filter_map(|r| r.strip_prefix(b"? ")).collect::<Vec<_>>();
             let result = scan(repo, index, mode).expect("scan generated tree");
             assert_eq!(result.untracked.iter().collect::<Vec<_>>(), expected, "{flag} seed {seed}");
+            eprintln!("status --porcelain=v2 -z {flag} matched {} untracked, seed={seed}", expected.len());
         }
     }
 }

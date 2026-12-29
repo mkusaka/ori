@@ -20,8 +20,7 @@ impl Context<'_> {
             .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
         let automatic = ((!self.paging && std::io::stdout().is_terminal())
             || (self.paging || pager) && config.boolean("color.pager", true)?)
-            && env::var_os("TERM").is_some_and(|term| term != "dumb")
-            && env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
+            && env::var_os("TERM").is_some_and(|term| term != "dumb");
         let enabled = match config.raw(&key).or_else(|| config.raw("color.ui")) {
             None => automatic,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,

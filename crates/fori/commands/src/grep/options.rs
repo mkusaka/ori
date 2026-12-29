@@ -26,6 +26,8 @@ pub(super) enum Source {
 #[derive(Default)]
 pub(super) struct Options {
     pub source: Source,
+    pub colour: super::colour::Mode,
+    pub colours: Option<Box<super::colour::Colours>>,
     pub output: Output,
     pub invert: bool,
     pub quiet: bool,
@@ -128,7 +130,8 @@ impl Parser {
             b"--heading" => self.opts.heading = true,
             b"--break" => self.opts.separate = true,
             b"--all-match" => self.opts.all = true,
-            b"--no-color" => (),
+            b"--no-color" => self.opts.colour = super::colour::Mode::Force(false),
+            b"--color" => self.opts.colour = super::colour::Mode::Force(true),
             b"--not" => {
                 self.not = !self.not;
                 self.pending = true;
@@ -160,6 +163,7 @@ impl Parser {
             b"m" | b"--max-count" => self.opts.max = Some(number(value)?),
             b"--max-depth" => self.opts.depth = Some(number(value)?),
             b"--threads" => self.opts.threads = number(value)?,
+            b"--color" => self.opts.colour = super::colour::Mode::parse(value)?,
             _ => return Err(Error::unsupported("grep option with value")),
         }
         Ok(())
@@ -241,4 +245,21 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
         }
     }
     p.finish(args.as_slice())
+}
+
+#[test]
+fn quiet_files_without_matches() -> Result<()> {
+    for flags in ["-qL", "-Lq", "-Lql"] {
+        let args = [OsString::from(flags), OsString::from("needle")];
+        let opts = parse(&fori_repo::Config::default(), Path::new("."), &args)?;
+        let mut result = super::Matches::default();
+        let hit = opts.candidate(b"needle\n").ok_or_else(|| Error::invalid("excluded hit"))?;
+        opts.search(hit, b"a", super::FileKind::default(), &mut result)?;
+        assert!(!result.hit);
+        let miss = opts.candidate(b"hay\n").ok_or_else(|| Error::invalid("excluded miss"))?;
+        opts.search(miss, b"b", super::FileKind::default(), &mut result)?;
+        assert!(result.hit);
+        assert!(result.bytes.is_empty());
+    }
+    Ok(())
 }

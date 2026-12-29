@@ -62,6 +62,74 @@ def descriptions(r):
     yield step('describe', '--tags', '--exclude=light')
 
 
+def cherry(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'topic')
+    r.write('f', b'base\nnew line\n')
+    r.setup('commit', '-qam', 'picked')
+    r.write('bin', b'data\0binary')
+    r.setup('add', 'bin')
+    r.setup('commit', '-qm', 'binary')
+    r.setup('branch', 'up')
+    r.setup('checkout', '-q', 'topic')
+    r.write('f', b'base\nnew  line\n')
+    r.setup('commit', '-qam', 'same except whitespace')
+    r.write('bin', b'data\0binary')
+    r.setup('add', 'bin')
+    r.setup('commit', '-qm', 'equivalent binary')
+    r.write('f', b'base\nchanged\n')
+    r.setup('commit', '-qam', 'not picked')
+    yield step('cherry', 'up')
+    yield step('cherry', '-v', '--abbrev=9', 'up', 'topic')
+    yield step('cherry', '-v', 'up', 'topic', 'topic~2')
+    yield step('cherry', 'HEAD', 'HEAD')
+
+
+def identities(r):
+    r.write('.mailmap', b'Real Name <canonical@example.org> <a@example.org>\n')
+    yield step('check-mailmap', 'Alias <a@example.org>', 'a@example.org', 'unknown')
+    yield step('check-mailmap', '--stdin', data=b'Other <a@example.org>\n<other@example.org>\n')
+    for author, title in [('Alias <a@example.org>', 'first'), ('Other <c@example.org>', 'second'),
+                          ('Another <a@example.org>', '[PATCH v2] third')]:
+        r.setup('commit', '--allow-empty', '--author', author, '-qm', title)
+    for opts in [(), ('-sne',), ('-sc',), ('--group=author', '--group=committer', '-sn'),
+                 ('--format=%h %s', '-e')]:
+        yield step('shortlog', *opts, 'HEAD')
+    yield step('shortlog', '-nse', data=r.setup('log'))
+
+
+def trailers(r):
+    msg = (b'Subject\n\nBody\n\nReviewed-by: Person\n  continued\nKey: one\n'
+           b'Empty:\nKey: two\n\n---\ndiff --git a/a b/a\n')
+    for opts in [('--parse',), ('--only-trailers',), ('--unfold', '--trim-empty'),
+                 ('--trailer', 'Key=two'), ('--if-exists=replace', '--trailer', 'Key=three'),
+                 ('--where', 'before', '--trailer', 'Key=first'),
+                 ('--where=start', '--trailer', 'Acked-by: A', '--where=end', '--trailer', 'Update=ok')]:
+        yield step('interpret-trailers', *opts, data=msg)
+    yield step('interpret-trailers', '--trailer', 'Reviewed-by=R', data=b'Subject')
+    yield step('interpret-trailers', '--parse', data=b'Subject\n\nnot: trailer\nplain\n')
+    yield step('-c', 'trailer.r.key=Reviewed-by: ', 'interpret-trailers', '--trailer', 'r=R', data=b'Subject\n')
+
+
+def patch_ids(r):
+    r.write('a', b'one\ntwo\nthree\n')
+    r.write('b', b'binary\0file')
+    r.write('z', b'no newline')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'root')
+    r.write('a', b'one\ntwo words \t\nthree\n')
+    r.write('b', b'binary\0files')
+    r.write('z', b'now with newline\n')
+    r.setup('commit', '-qam', 'second')
+    log = r.setup('log', '--binary', '--full-index', '-p', '--root')
+    for option in ['--stable', '--unstable', '--verbatim']:
+        yield step('patch-id', option, data=log)
+    yield step('patch-id', data=r.setup('format-patch', '--stdout', '--root'))
+    yield step('-c', 'patchid.stable=true', 'patch-id', data=r.setup('diff', 'HEAD~', 'HEAD'))
+
+
 def names(r):
     r.write('f', b'one')
     r.setup('add', 'f')
@@ -117,4 +185,5 @@ def whitespace(r):
 
 cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpack,
          'patches.stripspace': whitespace, 'patches.ignore': ignores, 'patches.attrs': attributes,
-         'patches.describe': descriptions, 'patches.names': names}
+         'patches.describe': descriptions, 'patches.names': names, 'patches.patch-id': patch_ids,
+         'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry}

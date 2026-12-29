@@ -14,6 +14,7 @@ pub(crate) enum Hook<'a> {
     Reference(Phase, &'a [u8]),
     PostIndex(bool, bool),
     PostCheckout(&'a str, &'a str, bool),
+    WorktreeCheckout(&'a str, &'a str),
     PostCommit,
     PostMerge(bool),
     PreMergeCommit(bool),
@@ -55,6 +56,9 @@ impl Context<'_> {
             Hook::PostCheckout(old, new, branch) => {
                 ("post-checkout", &[OsStr::new(old), OsStr::new(new), flag(branch)], None, None, true)
             }
+            Hook::WorktreeCheckout(old, new) => {
+                ("post-checkout", &[OsStr::new(old), OsStr::new(new), flag(true)], None, None, true)
+            }
             Hook::Reference(phase, data) => (
                 "reference-transaction",
                 &[OsStr::new(match phase {
@@ -74,6 +78,9 @@ impl Context<'_> {
         let mut outcome = Outcome::Absent;
         let mut run = |mut cmd: Command| -> Result<()> {
             self.repo.child_env(&mut cmd);
+            if matches!(event, Hook::WorktreeCheckout(..)) {
+                cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
+            }
             if let Some([name, email, date]) = &self.author_env {
                 cmd.env("GIT_AUTHOR_NAME", name).env("GIT_AUTHOR_EMAIL", email).env("GIT_AUTHOR_DATE", date);
             }

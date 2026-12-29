@@ -130,6 +130,30 @@ def tree_diff(r):
     yield step('diff-tree', '--name-only', 'HEAD^', 'HEAD')
 
 
+def copy_diff(r):
+    seed(r)
+    r.write('b', b'first\n')
+    r.write('a', b'second\n')
+    r.setup('add', 'a', 'b')
+    r.setup('commit', '-qm', 'copy')
+    for opts in [('--name-status',), ('--numstat', '-z'), ('-p',), ('--stat',), ('--raw', '-z')]:
+        yield step('diff', '-C', *opts, 'HEAD^', 'HEAD')
+
+
+def embedded(r):
+    seed(r)
+    r.write('extra', b'')
+    r.setup('add', 'extra')
+    for path in ['a', 'extra']:
+        (r.root/path).unlink()
+        r.setup('init', '-q', '--object-format='+r.algo, path)
+        r.setup('-C', path, 'commit', '--allow-empty', '-qm', 'nested')
+    yield step('diff-files', '--raw', '--')
+    yield step('diff-index', '--raw', 'HEAD', '--')
+    yield step('diff', '--name-status')
+    yield step('diff-files', '--name-only', '-z')
+
+
 def gitlink_diff(r):
     fork(r)
     for rev in ['HEAD^', 'topic']:
@@ -457,7 +481,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

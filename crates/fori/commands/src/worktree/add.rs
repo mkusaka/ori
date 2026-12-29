@@ -1,16 +1,76 @@
 //! Create an independent registration and populate its index through the same
 //! one-tree checkout as reset --hard. Never backdate the new worktree files.
 use super::{Context, Error, ExitStatus, HashKind, RefName, RefStore, Result, fs, refs};
-use crate::{branch, reset, revision};
+use crate::{
+    branch,
+    effects::hooks::{Hook, Outcome},
+    reset, revision,
+};
 use fori_core::{FileMode, TempFile};
 use fori_refs::{Change, Edit, Expected, Follow};
 use fori_repo::{RefStorage, Repository};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::MetadataExt},
     path::{Path, PathBuf},
 };
+
+// Pin the identities of the new registration and gitfile across hooks and
+// filters. Never remove a replacement, or recursively erase a checkout root
+// that may now contain somebody else's files.
+struct Pending<'a> {
+    dir: &'a Path,
+    registration: fs::File,
+    lock: Option<fs::File>,
+    link: Option<(PathBuf, fs::File)>,
+    active: bool,
+}
+
+fn pin(path: &Path) -> Result<fs::File> {
+    fs::File::open(path).map_err(|e| Error::io("open worktree metadata", path, e))
+}
+
+fn unchanged(path: &Path, file: &fs::File) -> bool {
+    matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+}
+
+impl Pending<'_> {
+    fn owned(&self) -> bool {
+        unchanged(self.dir, &self.registration)
+            && self.lock.as_ref().is_none_or(|file| unchanged(&self.dir.join("locked"), file))
+            && self.link.as_ref().is_none_or(|(path, file)| unchanged(path, file))
+    }
+
+    fn finish(mut self, locked: bool) -> Result<()> {
+        self.active = false;
+        if !self.owned() {
+            return Err(Error::invalid("worktree registration changed"));
+        }
+        if !locked {
+            let lock = self.dir.join("locked");
+            fs::remove_file(&lock).map_err(|e| Error::io("unlock worktree", lock, e))?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Pending<'_> {
+    fn drop(&mut self) {
+        if !self.active || !self.owned() {
+            return;
+        }
+        if let Some((path, _)) = &self.link {
+            if fs::remove_file(path).is_err() {
+                return;
+            }
+            if let Some(root) = path.parent() {
+                let _ = fs::remove_dir(root);
+            }
+        }
+        let _ = fs::remove_dir_all(self.dir);
+    }
+}
 
 fn put(file: &Path, bytes: &[u8]) -> Result<()> {
     let parent = file.parent().ok_or_else(|| Error::invalid("invalid worktree metadata path"))?;
@@ -53,7 +113,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let mut rev = None;
     let mut locked = false;
     let mut orphan = false;
-    let mut force = false;
+    let mut force = 0u8;
     let mut reason = None;
     let mut track = None;
     let mut guess = ctx.repo.config.boolean("worktree.guessremote", false)?;
@@ -62,7 +122,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         match arg.as_bytes() {
             b"--detach" | b"-d" => detach = true,
             b"--orphan" => orphan = true,
-            b"--force" | b"-f" => force = true,
+            b"--force" | b"-f" => force = force.saturating_add(1),
+            b"-ff" => force = 2,
             b"--checkout" => checkout = true,
             b"--guess-remote" => guess = true,
             b"--no-guess-remote" => guess = false,
@@ -119,6 +180,35 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"].iter().any(|k| std::env::var_os(k).is_some()) {
         return Err(Error::unsupported("worktree environment overrides"));
     }
+    let parent = path.parent().ok_or_else(|| Error::invalid("invalid worktree parent"))?;
+    let mut ancestor = parent;
+    let candidate = loop {
+        match ancestor.canonicalize() {
+            Ok(base) => {
+                let tail = path.strip_prefix(ancestor).map_err(|_| Error::invalid("invalid worktree parent"))?;
+                break base.join(tail);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if ancestor.file_name().is_none() {
+                    return Err(Error::invalid("invalid worktree parent"));
+                }
+                ancestor = ancestor.parent().ok_or_else(|| Error::invalid("invalid worktree path"))?;
+            }
+            Err(e) => return Err(Error::io("resolve worktree parent", ancestor, e)),
+        }
+    };
+    let previous = super::registrations(ctx)?.into_iter().find(|wt| candidate == wt.root);
+    let stale = if let Some(wt) = previous {
+        if wt.main || force == 0 || (force < 2 && super::read(&wt.dir.join("locked"))?.is_some()) {
+            return Err(Error::invalid("worktree path is already registered"));
+        }
+        if wt.dir == ctx.repo.layout.git_dir || wt.dir.canonicalize().ok().as_ref() != Some(&wt.dir) {
+            return Err(Error::invalid("unsafe worktree registration"));
+        }
+        Some((pin(&wt.dir)?, wt))
+    } else {
+        None
+    };
     let store = refs::store::<H>(ctx)?;
     let previous;
     if rev == Some(OsStr::new("-")) {
@@ -134,7 +224,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         if let Ok(name) = RefName::new(&full)
             && store.resolve(name)?.id.is_some()
         {
-            if !force {
+            if force == 0 {
                 if store.resolve(RefName::new(b"HEAD")?)?.name == full && ctx.repo.layout.worktree.is_some() {
                     return Err(Error::invalid("branch is already checked out"));
                 }
@@ -210,12 +300,23 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         branch_name = Some(full);
     }
     let common = &ctx.repo.layout.common_dir;
+    if let Some((registration, wt)) = stale {
+        if !unchanged(&wt.dir, &registration)
+            || !path.join(".git").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            || (force < 2 && super::read(&wt.dir.join("locked"))?.is_some())
+            || super::read(&wt.dir.join("gitdir"))?.as_deref() != Some(wt.root.join(".git").as_os_str().as_bytes())
+        {
+            return Err(Error::invalid("worktree registration changed"));
+        }
+        super::manage::erase(&wt.dir)?;
+    }
     let dir = allocate(common, basename)?;
+    let mut pending = Pending { dir: &dir, registration: pin(&dir)?, lock: None, link: None, active: true };
     let lock = dir.join("locked");
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     put(&lock, &[reason, b"\n"].concat())?;
+    pending.lock = Some(pin(&lock)?);
     if let Some(saved) = existing {
-        use std::os::unix::fs::MetadataExt;
         let current = path.symlink_metadata().map_err(|e| Error::io("inspect worktree", &path, e))?;
         if (saved.dev(), saved.ino()) != (current.dev(), current.ino())
             || fs::read_dir(&path).map_err(|e| Error::io("inspect worktree", &path, e))?.next().is_some()
@@ -223,13 +324,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             return Err(Error::invalid("worktree directory changed"));
         }
     } else {
+        fs::create_dir_all(parent).map_err(|e| Error::io("create worktree parent", parent, e))?;
         mkdir(&path)?;
     }
     let root = path.canonicalize().map_err(|e| Error::io("resolve worktree", &path, e))?;
     mkdir(&dir.join("refs"))?;
     put(&dir.join("commondir"), b"../..\n")?;
     put(&dir.join("gitdir"), &[root.as_os_str().as_bytes(), b"/.git\n"].concat())?;
-    put(&root.join(".git"), &[b"gitdir: ".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat())?;
+    let link = root.join(".git");
+    put(&link, &[b"gitdir: ".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat())?;
+    pending.link = Some((link.clone(), pin(&link)?));
     let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
         RefStorage::Files => {
             Box::new(fori_refs::Files::new(&dir, common).with_lock_timeouts(loose, packed).with_fsync(sync))
@@ -262,7 +366,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if orphan {
         refs::publish_as(ctx, &*child_store, &[Edit { expected: Expected::Any, ..edit }], &committer)?;
     }
-    let status = if checkout {
+    if checkout {
         let repo = Repository::discover(&root, &ctx.overrides)?;
         if repo.layout.git_dir != dir || repo.layout.worktree.as_ref() != Some(&root) {
             return Err(Error::invalid("new worktree registration changed"));
@@ -282,20 +386,24 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
             crate::switch::transition(&child, &objects, None, empty, crate::switch::Operation::Discard, true)?;
             crate::switch::clear_state(&child, &*child_store, &committer)?;
-            ExitStatus::Success
         } else {
             let mut options = vec![OsString::from("--hard")];
             if quiet {
                 options.push(OsString::from("-q"));
             }
             let status = reset::run(&mut child, &options)?;
-            if status == ExitStatus::Success { crate::switch::post_checkout(&child, None, id, true)? } else { status }
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            // Post-checkout failure must retain the finished registration.
+            pending.finish(locked)?;
+            let old = fori_core::Id::<H>::null().hex();
+            if child.hook(Hook::WorktreeCheckout(old.as_str(), id.hex().as_str()))? == Outcome::Veto {
+                return Ok(ExitStatus::Failure);
+            }
+            return Ok(ExitStatus::Success);
         }
-    } else {
-        ExitStatus::Success
-    };
-    if !locked {
-        fs::remove_file(&lock).map_err(|e| Error::io("unlock worktree", lock, e))?;
     }
-    Ok(status)
+    pending.finish(locked)?;
+    Ok(ExitStatus::Success)
 }

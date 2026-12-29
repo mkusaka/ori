@@ -153,6 +153,61 @@ mod tests {
     }
 
     #[test]
+    fn every_order_of_two_delivery_barriers() {
+        // The reader histories above treat a successful request as atomic.
+        // Split it here: a late cookie from the old request, loss during a
+        // request, or a second finish must never manufacture a proof.
+        #[derive(Clone, Copy, PartialEq)]
+        enum Step {
+            Ask(u128),
+            See(u128),
+            File,
+            Gap,
+            Finish,
+        }
+        use Step::*;
+        fn orders(history: &mut [Step], pos: usize) -> usize {
+            if pos < history.len() {
+                let mut count = 0;
+                for n in pos..history.len() {
+                    history.swap(n, pos);
+                    count += orders(history, pos + 1);
+                    history.swap(n, pos);
+                }
+                return count;
+            }
+            let mut j = Journal::new(0);
+            let first = j.end();
+            for (n, step) in history.iter().enumerate() {
+                match *step {
+                    Ask(k) => j.begin(k),
+                    See(k) => j.observe(k),
+                    File => j.record(b"f"),
+                    Gap => j.lost(),
+                    Finish => {
+                        // Compute entitlement from the prefix, not the journal state.
+                        let past = &history[..n];
+                        let last = past.iter().rposition(|s| matches!(s, Ask(_) | Gap));
+                        let entitled = last.is_some_and(|i| {
+                            let Ask(k) = past[i] else { return false };
+                            let request = &past[i + 1..];
+                            request.iter().position(|s| *s == See(k)).is_some_and(|p| !request[p..].contains(&Finish))
+                        });
+                        let answer = j.finish(first);
+                        assert_eq!(answer.is_some(), entitled);
+                        if let Some(answer) = answer {
+                            let files: &[u8] = if past.contains(&File) { b"f\0" } else { b"" };
+                            assert_eq!(answer.suffix, (!past.contains(&Gap)).then_some(files));
+                        }
+                    }
+                }
+            }
+            1
+        }
+        assert_eq!(orders(&mut [Ask(1), See(1), Ask(2), See(2), File, Gap, Finish, Finish], 0), 40_320);
+    }
+
+    #[test]
     fn overflow_loss_and_boundaries() {
         let mut j = Journal::new(7);
         let first = j.end().unwrap();

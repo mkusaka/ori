@@ -1,9 +1,11 @@
 //! Bitmap sidecars are optional. Verification must not silently turn a
 //! damaged sidecar into an ordinary cache miss.
+mod write;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
+pub use write::encode_bitmap;
 
 /// Only the file checksum is checked by fsck. Readers must additionally
 /// validate the header and its binding to the exact pack or MIDX.

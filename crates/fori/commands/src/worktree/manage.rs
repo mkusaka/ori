@@ -53,7 +53,7 @@ fn write_pointer(dir: &Path, root: &Path) -> Result<()> {
         .map_err(|e| Error::io("write worktree link", &file, e))?;
     lock.commit()
 }
-fn erase(dir: &Path) -> Result<()> {
+pub(super) fn erase(dir: &Path) -> Result<()> {
     if canonical(dir)? != dir {
         return Err(Error::invalid("unsafe worktree registration"));
     }
@@ -148,6 +148,42 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             if wt.root != root {
                 changes.push((dir, root));
             }
+        }
+        // A main worktree move leaves linked roots in place but their
+        // gitfiles still name the former common directory. Do not overwrite
+        // an unrelated registration, even if the worktree id is the same.
+        let mut gitfiles = Vec::new();
+        for wt in trees.iter().filter(|wt| !wt.main) {
+            let file = wt.root.join(".git");
+            if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                continue;
+            }
+            let Some(data) = read(&file)? else { continue };
+            let Some(link) = data.strip_prefix(b"gitdir: ") else { continue };
+            let old = wt.root.join(OsStr::from_bytes(link));
+            if old == wt.dir || old.canonicalize().is_ok_and(|p| p == wt.dir) {
+                continue;
+            }
+            if exists(&old)?
+                || old.file_name() != wt.dir.file_name()
+                || old.parent().and_then(Path::file_name) != Some(OsStr::new("worktrees"))
+                || canonical(&wt.root)? != wt.root
+                || canonical(&wt.dir)? != wt.dir
+            {
+                return Err(Error::invalid("unrelated worktree gitfile"));
+            }
+            gitfiles.push((file, &wt.dir, data));
+        }
+        for (file, dir, previous) in gitfiles {
+            let mut lock = Lock::take(&file, FileMode::Normal)?;
+            if read(&file)?.as_ref() != Some(&previous) {
+                return Err(Error::invalid("worktree gitfile changed"));
+            }
+            lock.file_mut()
+                .write_all(&[b"gitdir: ".as_slice(), dir.as_os_str().as_bytes(), b"\n"].concat())
+                .map_err(|e| Error::io("repair worktree link", &file, e))?;
+            lock.commit()?;
+            eprintln!("repair: .git file broken: {}", file.display());
         }
         for (dir, root) in changes {
             write_pointer(&dir, &root)?;

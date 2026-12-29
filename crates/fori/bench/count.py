@@ -23,9 +23,12 @@ def darwin(cmd, data, reset, root):
                 "error": f"exit {result.returncode}: "
                 + result.stderr.decode(errors="replace").partition("\n")[0]
             }
-        samples.append(
-            int(re.search(rb"(\d+)\s+instructions retired", result.stderr)[1])
-        )
+        retired = re.search(rb"(\d+)\s+instructions retired", result.stderr)
+        if not retired:
+            raise RuntimeError(
+                "macOS does not expose instructions retired; use Linux Cachegrind"
+            )
+        samples.append(int(retired[1]))
     log = root / "calls"
     log.unlink(missing_ok=True)
     invoke(

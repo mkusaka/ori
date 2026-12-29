@@ -215,10 +215,11 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         [b"+refs/heads/".as_slice(), suffix, b":", &prefix, suffix].concat()
     };
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
+    let selection = Spec::fetch(&mapping)?;
     let plan = if listing.advertised().next().is_none() {
         Plan::default()
     } else {
-        Plan::select(&listing, &remote, &[], &[Spec::fetch(&mapping)?], tags)?
+        Plan::select(&listing, &remote, &[], &[selection], tags)?
     };
     let origin = init::Origin {
         name: remote.name,
@@ -256,7 +257,15 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
             eprintln!("warning: filtering not recognized by server, ignoring");
         }
         let mut marker = Vec::new();
+        // The sidecar describes requested names, not every advertised
+        // alias of a wanted ID. Explicit single-branch clones omit HEAD.
         for (name, id) in listing.advertised() {
+            if !(selection.matches(name)
+                || name == b"HEAD" && (!opts.single || opts.branch.is_none())
+                || tags == Tags::All && name.starts_with(b"refs/tags/"))
+            {
+                continue;
+            }
             marker.extend_from_slice(id.hex().as_bytes());
             marker.push(b' ');
             marker.extend_from_slice(name);

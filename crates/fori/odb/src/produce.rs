@@ -153,7 +153,11 @@ impl<H: HashKind> Window<H> {
                     location.depth = loc.depth + 1;
                 }
             }
-            if data.len() >= 32 && data.len() <= 32 << 20 {
+            if (50..=32 << 20).contains(&data.len()) {
+                // Git's try_delta budgets the uncompressed instructions, not
+                // just the compressed savings. This matters for thin packs:
+                // a marginal win may force the receiver to add a whole base.
+                let limit = (data.len() / 2).saturating_sub(H::LEN);
                 for other in self.bases.iter_mut().rev() {
                     let loc = other.location;
                     if loc.depth >= options.depth
@@ -162,7 +166,9 @@ impl<H: HashKind> Window<H> {
                     {
                         continue;
                     }
-                    if !other.seeds.delta(&other.data, &data, &mut self.delta, data.len()) {
+                    if data.len().saturating_sub(other.data.len()) >= limit
+                        || !other.seeds.delta(&other.data, &data, &mut self.delta, limit)
+                    {
                         continue;
                     }
                     deflate(&mut self.z, &self.delta, &mut self.encoded)?;
@@ -180,7 +186,7 @@ impl<H: HashKind> Window<H> {
             out.entry(req.kind, base, size, &whole, options)?;
         }
         self.written.insert(req.id, location);
-        if data.len() >= 32 && data.len() <= 32 << 20 && options.window > 0 && location.depth < options.depth {
+        if (50..=32 << 20).contains(&data.len()) && options.window > 0 && location.depth < options.depth {
             self.bytes += data.len();
             self.bases.push_back(Base { id: req.id, location, data, seeds: Seeds::default() });
             while self.bases.len() > options.window || self.bytes > 64 << 20 {
@@ -203,6 +209,11 @@ impl<H: HashKind> ObjectStore<H> {
                 continue;
             }
             let (kind, size) = reader.header(&id)?;
+            // Preferred bases come from the trees on the other side of the
+            // boundary, never from the excluded commits or tags themselves.
+            if external && (!matches!(kind, ObjectKind::Tree | ObjectKind::Blob) || size < 50) {
+                continue;
+            }
             plan.push(Request { id, kind, size, external, data: None });
         }
         self.produce(plan, options, out)

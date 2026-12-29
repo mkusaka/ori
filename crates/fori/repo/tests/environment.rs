@@ -52,7 +52,11 @@ fn layouts() {
             assert_eq!(w.as_os_str().as_bytes(), top.stdout.trim_ascii_end())
         }
         if env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").is_some() {
-            assert_eq!(l.alternates, vec![l.git_dir.join("alt:one"), l.git_dir.join("alt2")])
+            let counts = Command::new(&git).args(["count-objects", "-v"]).output().unwrap();
+            assert!(counts.status.success());
+            let paths = counts.stdout.split(|b| *b == b'\n').filter_map(|line| line.strip_prefix(b"alternate: "));
+            assert_eq!(l.alternates.len(), 2);
+            assert!(paths.eq(l.alternates.iter().map(|p| p.as_os_str().as_bytes())));
         }
         return;
     }

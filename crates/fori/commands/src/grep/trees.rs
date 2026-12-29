@@ -93,8 +93,9 @@ impl<H: HashKind> Search<'_, H> {
                     Body::Stream(id) if reader.read(&id, &mut large)? == ObjectKind::Blob => large.as_slice(),
                     _ => return Err(Error::corrupt("expected grep blob")),
                 };
+                let Some(candidate) = self.opts.candidate(data) else { continue };
                 self.name(path, tree, &mut name)?;
-                self.opts.search(data, &name, kind(path, &mut drivers)?, out)?;
+                self.opts.search(candidate, &name, kind(path, &mut drivers)?, out)?;
                 if out.hit && self.opts.quiet {
                     return Ok(());
                 }

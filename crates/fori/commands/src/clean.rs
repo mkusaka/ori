@@ -1,0 +1,116 @@
+//! Plan only from the untracked listing. Never recursively unlink a directory:
+//! a nested repository or an ignored file may survive inside it.
+use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_work::{FileStat, Untracked, scan};
+use rustix::fs::{self, AtFlags};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
+
+#[derive(Default)]
+struct Options {
+    dry: bool,
+    quiet: bool,
+    dirs: bool,
+    all: bool,
+    ignored: bool,
+    force: bool,
+    specs: Vec<Vec<u8>>,
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut opts = Options::default();
+    let mut literal = false;
+    for arg in args {
+        let word = arg.as_bytes();
+        if !literal && word.starts_with(b"-") {
+            match word {
+                b"--" => literal = true,
+                b"--force" if !opts.force => opts.force = true,
+                b"--dry-run" => opts.dry = true,
+                b"--quiet" => opts.quiet = true,
+                _ => {
+                    for ch in word.strip_prefix(b"-").unwrap_or_default() {
+                        match ch {
+                            b'f' if !opts.force => opts.force = true,
+                            b'q' => opts.quiet = true,
+                            b'n' => opts.dry = true,
+                            b'd' => opts.dirs = true,
+                            b'x' => opts.all = true,
+                            b'X' => opts.ignored = true,
+                            _ => return Err(Error::unsupported("clean option")),
+                        }
+                    }
+                }
+            }
+        } else {
+            opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
+        }
+    }
+    if opts.all && opts.ignored {
+        return Err(Error::invalid("-x and -X cannot be used together"));
+    }
+    if !opts.dry && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
+        return Err(Error::invalid("clean requires -f, -n or -i"));
+    }
+    match ctx.repo.layout.format {
+        Format::Sha1 => clean::<Sha1>(ctx, &opts),
+        Format::Sha256 => clean::<Sha256>(ctx, &opts),
+    }
+}
+
+fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    let root = ctx.root()?.to_owned();
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if base.index.extension(b"sdir").is_some() {
+        return Err(Error::unsupported("clean sparse index"));
+    }
+    let list =
+        scan(&ctx.repo, &base.index, if opts.all || opts.ignored { Untracked::Unfiltered } else { Untracked::All })?;
+    let ordinary = opts.ignored.then(|| scan(&ctx.repo, &base.index, Untracked::All)).transpose()?;
+    let visible: Vec<_> = ordinary.iter().flat_map(|s| s.untracked.iter()).collect();
+    let prefix = ctx.repo.layout.prefix.as_slice();
+    let mut plan = Vec::new();
+    for name in list.untracked.iter() {
+        if !name.starts_with(prefix) || name.ends_with(b"/") || visible.binary_search(&name).is_ok() {
+            continue;
+        }
+        if !opts.specs.is_empty() && !opts.specs.iter().any(|spec| add::matches(spec, name)) {
+            continue;
+        }
+        if !opts.dirs
+            && opts.specs.is_empty()
+            && let Some(i) = name.iter().rposition(|&b| b == b'/')
+            && let Some(dir) = name.get(..=i)
+            && dir != prefix
+            && base.index.directory(dir).is_empty()
+        {
+            continue;
+        }
+        let p = work_path::parent(&root, name)?;
+        let stat =
+            fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", p.leaf, e.into()))?;
+        let file = FileStat::from(stat);
+        if !matches!(file.mode & 0o170000, 0o120000 | 0o100000) || file.nlink > 1 {
+            return Err(Error::unsupported("special or hardlinked untracked file"));
+        }
+        plan.push((name, file));
+    }
+    if !base.unchanged(&ctx.repo.layout.index_file) {
+        return Err(Error::invalid("index changed during clean"));
+    }
+    let mut line = Vec::new();
+    for (name, file) in plan {
+        if !opts.dry {
+            work_path::remove(&root, name, file, if opts.dirs { prefix } else { name })?;
+        }
+        if !opts.quiet {
+            line.clear();
+            line.extend_from_slice(if opts.dry { b"Would remove " } else { b"Removing " });
+            fori_diff::quote_path(&mut line, name.strip_prefix(prefix).unwrap_or(name), quote);
+            line.push(b'\n');
+            ctx.out.write_all(&line).map_err(output_error)?;
+        }
+    }
+    Ok(ExitStatus::Success)
+}

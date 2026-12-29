@@ -1,3 +1,4 @@
+mod colour;
 mod directory;
 mod lines;
 pub(crate) use directory::standalone;
@@ -32,7 +33,8 @@ pub(crate) fn basic(bytes: &[u8]) -> Result<impl Fn(&[u8]) -> Result<bool>> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let options = options::parse(&ctx.repo.config, &ctx.cwd, args)?;
+    let mut options = options::parse(&ctx.repo.config, &ctx.cwd, args)?;
+    options.colours = options.colour.resolve(ctx.colour("grep")?);
     if options.max == Some(0) {
         return Ok(ExitStatus::Failure);
     }
@@ -305,9 +307,10 @@ impl<H: HashKind> Search<'_, H> {
             if !files.read_raw(path, &mut body)? {
                 continue;
             }
+            let Some(candidate) = self.opts.candidate(&body) else { continue };
             let kind = self.kind(files.attributes(path, false)?, &mut drivers)?;
             self.name(path, b"", &mut name)?;
-            self.opts.search(&body, &name, kind, out)?;
+            self.opts.search(candidate, &name, kind, out)?;
             if out.hit && self.opts.quiet {
                 break;
             }

@@ -59,6 +59,15 @@ fn template<H: HashKind>(
     text.extend_from_slice(b"#\n# It looks like you may be committing a merge.\n# If this is not correct, please run\n#\tgit update-ref -d MERGE_HEAD\n# and try again.\n\n\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n# On branch ");
     text.extend_from_slice(branch);
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
+    changes(ctx, objects, tip, text)
+}
+
+pub(super) fn changes<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    tip: Id<H>,
+    text: &mut Vec<u8>,
+) -> Result<()> {
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut first = true;
     stage::changes(objects, Some(tip), &image.index, true, |change| {

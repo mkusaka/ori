@@ -126,7 +126,7 @@ struct Options<'a> {
     tips: Vec<&'a [u8]>,
 }
 
-fn expiry(value: &[u8]) -> Result<u64> {
+pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     match value {
         b"now" | b"all" => return Ok(u64::MAX),
         b"never" | b"false" => return Ok(0),
@@ -187,6 +187,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value => opts.tips.push(value),
         }
     }
+    check_layout(ctx)?;
+    match ctx.repo.layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, opts),
+        Format::Sha256 => execute::<Sha256>(ctx, opts),
+    }
+}
+
+pub(super) fn check_layout(ctx: &Context<'_>) -> Result<()> {
     let layout = &ctx.repo.layout;
     if layout.precious_objects {
         return Err(Error::invalid("cannot prune in a precious-objects repo"));
@@ -197,10 +205,20 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::unsupported("prune with special reachability"));
     }
-    match layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, opts),
-        Format::Sha256 => execute::<Sha256>(ctx, opts),
+    // A sequencer todo may contain abbreviated IDs. Do not prune based on
+    // an incomplete reconstruction of those operations.
+    for dir in fsck::worktrees(layout)? {
+        for name in ["rebase-merge", "rebase-apply", "sequencer"] {
+            if dir.join(name).try_exists().map_err(|e| Error::io("stat operation", &dir, e))? {
+                return Err(Error::unsupported("prune during sequenced operation"));
+            }
+        }
     }
+    Ok(())
+}
+
+pub(super) fn gc<H: HashKind>(ctx: &mut Context<'_>, expiry: u64) -> Result<ExitStatus> {
+    execute::<H>(ctx, Options { expiry, dry: false, verbose: false, tips: Vec::new() })
 }
 
 fn available(path: &Path) -> bool {
@@ -218,15 +236,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     }
     for tip in opts.tips {
         pending.push(revision::resolve::<H>(ctx, tip)?.id);
-    }
-    // A sequencer todo may contain abbreviated IDs. Do not prune based on
-    // an incomplete reconstruction of those operations.
-    for dir in fsck::worktrees(&ctx.repo.layout)? {
-        for name in ["rebase-merge", "rebase-apply", "sequencer"] {
-            if dir.join(name).try_exists().map_err(|e| Error::io("stat operation", &dir, e))? {
-                return Err(Error::unsupported("prune during sequenced operation"));
-            }
-        }
     }
     let mut possible = HashMap::new();
     let mut ordered = Vec::new();
@@ -271,7 +280,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         }
         let Some(stamp) = possible.remove(&id) else { continue };
         loose_path(root, id, &mut path)?;
-        if !stamp.matches(&path) {
+        if !stamp.matches(&path) || !available(&path) {
+            mark(&store, vec![id], &mut live)?;
             continue;
         }
         let kind = Inspection::loose(&path, &id, &mut io::sink())?;
@@ -279,27 +289,79 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     }
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.
+    check_layout(ctx).map_err(|_| Error::invalid("reachability changed during prune"))?;
     mark(&store, roots::<H>(ctx)?, &mut live)?;
-    for (id, stamp, kind) in victims {
-        if live.contains(&id) {
-            continue;
-        }
+    victims.retain(|(id, _, _)| !live.contains(id));
+    let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
+    // Keep Git's enumeration order for reporting, independent of unlink order.
+    for &(id, stamp, kind) in &victims {
         loose_path(root, id, &mut path)?;
         if !available(&path) || !stamp.matches(&path) {
-            continue;
+            return Err(Error::invalid("prune candidate changed"));
         }
         if opts.verbose || opts.dry {
             ctx.line(format!("{id} {}", kind.name()).as_bytes())?;
         }
-        if !opts.dry
-            && available(&path)
-            && stamp.matches(&path)
-            && let Err(e) = fs::remove_file(&path)
-        {
-            eprintln!("warning: cannot remove {}: {e}", path.display());
+    }
+    for slot in order {
+        let &(id, stamp, _) = victims.get(slot).ok_or_else(bad_plan)?;
+        loose_path(root, id, &mut path)?;
+        if !available(&path) || !stamp.matches(&path) {
+            return Err(Error::invalid("prune candidate changed"));
         }
+        fs::remove_file(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
     }
     prune_packed::duplicates::<H>(ctx, opts.dry)
+}
+
+fn bad_plan() -> Error {
+    Error::corrupt("inconsistent prune dependency graph")
+}
+
+// Remove users before dependencies. A kill or a newly marked file then
+// leaves a closed set even for the unreachable part of the repository.
+fn removal_order<H: HashKind>(store: &ObjectStore<H>, victims: &[(Id<H>, Stamp, ObjectKind)]) -> Result<Vec<usize>> {
+    let slots: HashMap<_, _> = victims.iter().enumerate().map(|(i, v)| (v.0, i)).collect();
+    let mut users = vec![0usize; victims.len()];
+    let mut edges = Vec::new();
+    let mut ranges = Vec::with_capacity(victims.len());
+    let mut reader = store.reader();
+    let mut data = Vec::new();
+    for &(id, _, kind) in victims {
+        let start = edges.len();
+        if kind != ObjectKind::Blob {
+            if reader.read(&id, &mut data)? != kind {
+                return Err(bad_plan());
+            }
+            fsck::links(kind, &data, false, |child, _| {
+                if let Some(&slot) = slots.get(&child) {
+                    edges.push(slot);
+                }
+            })?;
+        }
+        ranges.push(start..edges.len());
+    }
+    for &slot in &edges {
+        let n = users.get_mut(slot).ok_or_else(bad_plan)?;
+        *n = n.checked_add(1).ok_or_else(bad_plan)?;
+    }
+    let mut order: Vec<_> = users.iter().enumerate().filter_map(|(i, &n)| (n == 0).then_some(i)).collect();
+    let mut next = 0;
+    while let Some(&slot) = order.get(next) {
+        next += 1;
+        let range = ranges.get(slot).ok_or_else(bad_plan)?;
+        for &child in edges.get(range.clone()).ok_or_else(bad_plan)? {
+            let n = users.get_mut(child).ok_or_else(bad_plan)?;
+            *n = n.checked_sub(1).ok_or_else(bad_plan)?;
+            if *n == 0 {
+                order.push(child);
+            }
+        }
+    }
+    if order.len() != victims.len() {
+        return Err(bad_plan());
+    }
+    Ok(order)
 }
 
 pub(super) fn loose_path<H: HashKind>(root: &Path, id: Id<H>, out: &mut PathBuf) -> Result<()> {

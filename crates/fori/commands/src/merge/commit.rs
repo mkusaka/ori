@@ -68,13 +68,15 @@ pub(super) fn record<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     opts: &Options<'_>,
-    [before, next]: [Id<H>; 2],
+    parents: (Id<H>, super::describe::Source<H>),
     tree: Id<H>,
     title: &[u8],
 ) -> Result<Option<Id<H>>> {
-    let Some(message) = prepare(ctx, opts, next, title)? else {
+    let (before, source) = parents;
+    let next = source.parent;
+    let Some(message) = prepare(ctx, opts, source.head, title)? else {
         eprintln!("Not committing merge; use 'git commit' to complete the merge.");
-        sequence::pending_merge(ctx, next, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
+        sequence::pending_merge(ctx, source.head, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
         return Ok(None);
     };
     let mut body = format!("tree {tree}\nparent {before}\nparent {next}\nauthor ").into_bytes();

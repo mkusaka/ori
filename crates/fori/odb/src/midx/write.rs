@@ -94,6 +94,27 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
+        Self::encode_index(indexes, version, preferred, None)
+    }
+
+    /// Return the exact pseudo-pack permutation encoded in RIDX alongside
+    /// the MIDX. A bitmap must use this order, not index or filesystem order.
+    pub fn encode_bitmapped_multi_pack_index<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: &[u8],
+    ) -> Result<(Vec<u8>, Vec<usize>)> {
+        let mut inverse = Vec::new();
+        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse))?;
+        Ok((bytes, inverse))
+    }
+
+    fn encode_index<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: Option<&[u8]>,
+        inverse: Option<&mut Vec<usize>>,
+    ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
         }
@@ -137,6 +158,7 @@ impl<H: HashKind> PackIndex<H> {
         let mut offsets = Vec::new();
         let mut high = Vec::new();
         let mut high_positions = Vec::new();
+        let mut order = Vec::new();
         let mut need_high = false;
         let mut last = None;
         while let Some(Reverse((id, secondary, time, slot, row))) = queue.pop() {
@@ -147,6 +169,9 @@ impl<H: HashKind> PackIndex<H> {
                 names.extend_from_slice(id.as_bytes());
                 put(&mut offsets, slot)?;
                 let offset = pack.offset(row)?;
+                if inverse.is_some() {
+                    order.push((secondary, slot, offset, order.len()));
+                }
                 if offset >= 1 << 31 {
                     need_high |= offset > u64::from(u32::MAX);
                     high_positions.push(offsets.len());
@@ -184,6 +209,27 @@ impl<H: HashKind> PackIndex<H> {
         let mut chunks = vec![(*b"PNAM", filenames), (*b"OIDF", fanout), (*b"OIDL", names), (*b"OOFF", offsets)];
         if need_high {
             chunks.push((*b"LOFF", high));
+        }
+        if let Some(inverse) = inverse {
+            order.sort_unstable();
+            let mut reverse = Vec::new();
+            let mut ranges = vec![(0usize, 0usize); packs.len()];
+            for (_, slot, _, row) in order {
+                let (first, count) = ranges.get_mut(slot).ok_or_else(invalid)?;
+                if *count == 0 {
+                    *first = inverse.len();
+                }
+                *count += 1;
+                inverse.push(row);
+                put(&mut reverse, row)?;
+            }
+            let mut bitmapped = Vec::new();
+            for (first, count) in ranges {
+                put(&mut bitmapped, first)?;
+                put(&mut bitmapped, count)?;
+            }
+            chunks.push((*b"RIDX", reverse));
+            chunks.push((*b"BTMP", bitmapped));
         }
         let mut out = b"MIDX".to_vec();
         out.extend_from_slice(&[version, if H::LEN == 20 { 1 } else { 2 }, chunks.len() as u8, 0]);

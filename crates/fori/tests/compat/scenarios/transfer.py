@@ -163,6 +163,46 @@ def filtered(r, ssh=False):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
+def promisor_ids(r, ssh=False):
+    seed(r)
+    r.write('b', b'second blob\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'two files')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    ids = r.setup('rev-parse', 'HEAD:a', 'HEAD:b')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    if ssh:
+        ssh_script(r)
+    r.setup('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+            '--filter=blob:none', '--no-checkout', 'fixture:../repo' if ssh else '.', '../lazy')
+    # Git promisor-remote.c:fetch_objects uses this exact argument order.
+    yield step('-C', '../lazy', '-c', 'fetch.negotiationAlgorithm=noop', 'fetch', 'origin',
+               '--no-tags', '--no-write-fetch-head', '--recurse-submodules=no',
+               '--filter=blob:none', '--stdin', data=ids)
+    assert not (r.base/'lazy/.git/FETCH_HEAD').exists()
+    for oid in ids.decode().splitlines():
+        r.setup('-C', '../lazy', '--no-lazy-fetch', 'cat-file', '-e', oid)
+    r.setup('-C', '../lazy', 'fsck', '--full', '--strict')
+
+
+def filtered_branch(r, ssh=False):
+    seed(r)
+    r.setup('branch', 'topic')
+    r.setup('branch', 'alias')
+    r.setup('commit', '-q', '--allow-empty', '-m', 'unselected')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    if ssh:
+        ssh_script(r)
+    yield step('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
+               '--filter=blob:none', '--single-branch', '--branch=topic', '--no-checkout',
+               'fixture:../repo' if ssh else '.', '../selected')
+    marker, = (r.base/'selected/.git/objects/pack').glob('*.promisor')
+    assert marker.read_bytes() == r.setup('rev-parse', 'topic').strip()+b' refs/heads/topic\n'
+    r.setup('-C', '../selected', 'fsck', '--full', '--strict')
+
+
 def depth(r, ssh=False):
     seed(r)
     for i in range(3):
@@ -208,7 +248,7 @@ def fetch_dwim(r):
                'refs/heads/s:refs/heads/check', 't:refs/heads/check-tag')
 
 
-def unpack(r):
+def unpack(r, *options):
     r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../source')
     r.write('../source/a', b'a\n')
     r.write('../source/b', b'b\n')
@@ -221,12 +261,23 @@ for path in .git/objects/pack/*.pack; do test ! -f "$path" || pack=yes; done
 for path in .git/objects/pack/*.keep; do test ! -f "$path" || keep=yes; done
 echo "$1 pack=$pack keep=$keep" >>hook-log
 ''').chmod(0o755)
-    yield step('fetch', '--porcelain', '--no-tags', '../source', 'main:refs/remotes/up/main')
+    yield step('fetch', '--porcelain', '--no-tags', *options, '../source', 'main:refs/remotes/up/main')
     r.setup('fsck', '--full', '--strict')
 
 
 def unpack_zero(r):
     r.setup('config', 'fetch.unpackLimit', '0')
+    yield from unpack(r)
+
+
+def unpack_keep(r):
+    r.setup('config', 'fetch.unpackLimit', '0')
+    yield from unpack(r, '--keep')
+
+
+def unpack_override(r):
+    r.setup('config', 'transfer.unpackLimit', '4')
+    r.setup('config', 'fetch.unpackLimit', '5')
     yield from unpack(r)
 
 
@@ -474,9 +525,12 @@ if test -f veto; then exit 1; fi
 
 
 cases = {'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+         'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
+         'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
+         'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'remote.track': remote_track, 'push.defaults': push_defaults,

@@ -99,5 +99,31 @@ fn mutations() {
         }
         check(&data, false)
     }
+    // Exercise actual insertions, deletions and substitutions in bulk on
+    // developer machines too. Keep the edits inside a quoted value so a
+    // single syntax error cannot hide later comparisons in the batch.
+    let alphabet = b"[]\t#;=!_$A00 -\xff";
+    let mut batch = Vec::new();
+    let mut edits = 0;
+    for _ in 0..3072 {
+        let mut value = b"a#b c;0".to_vec();
+        let pos = pick(value.len());
+        let byte = alphabet[pick(alphabet.len())];
+        match pick(3) {
+            0 if value[pos] != byte => value[pos] = byte,
+            1 => value.insert(pos, byte),
+            _ => {
+                value.remove(pos);
+            }
+        }
+        batch.extend_from_slice(b"[a \"B\"]\n key = \"");
+        batch.extend_from_slice(&value);
+        batch.extend_from_slice(b"\"\n");
+        edits += 1;
+    }
+    check(&batch, true);
+    eprintln!(
+        "git config -z matched {edits} random byte mutations, 3072 generated sections and {count} isolated unrestricted mutations"
+    );
     fs::remove_dir_all(root).unwrap();
 }

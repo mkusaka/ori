@@ -241,7 +241,7 @@ fn compare<H: HashKind>(
         let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
         output.queue.blobs(from, old, to, new);
     } else if let Some(policy) = policy {
-        worktree::compare(&mut output, &ctx.repo, policy, command, before)?;
+        worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before)?;
     } else if opts.cached {
         let index = crate::ls_files::snapshot(&ctx.repo)?;
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };

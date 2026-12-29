@@ -249,3 +249,25 @@ impl Includes {
         Ok(())
     }
 }
+
+#[test]
+fn protected_and_final_pass_share_include_image() {
+    let dir = std::env::temp_dir().join(format!("fori-includes-{}", std::process::id()));
+    fs::create_dir(&dir).unwrap();
+    let path = dir.join("child");
+    fs::write(&path, b"[demo]\nv=initial\n").unwrap();
+    let mut global = Config::default();
+    global
+        .parse(
+            Source { scope: crate::Scope::Global, file: Some(dir.join("parent")) },
+            b"[include]\npath=child\npath=child\n",
+        )
+        .unwrap();
+    let mut includes = Includes::default();
+    let protected = includes.protected(&global, &Config::default()).unwrap();
+    assert_eq!(protected.get("demo.v"), Some(b"initial".as_slice()));
+    fs::remove_dir_all(dir).unwrap();
+    includes.expand(&mut global, None, false).unwrap();
+    assert_eq!(includes.files.len(), 1);
+    assert_eq!(global.all("demo.v").flatten().collect::<Vec<_>>(), [b"initial", b"initial"]);
+}

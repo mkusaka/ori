@@ -97,7 +97,8 @@ fn read(root: &OwnedFd, path: &[u8], data: &mut Vec<u8>) -> Result<bool> {
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let opts = options::parse(&ctx.config, &ctx.cwd, args)?;
+    let mut opts = options::parse(&ctx.config, &ctx.cwd, args)?;
+    opts.colours = opts.colour.resolve(crate::colour::Palette::default());
     if opts.source != Source::Directory || !opts.revisions.is_empty() {
         return Err(Error::invalid("not a git repository"));
     }
@@ -123,13 +124,14 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
             if !read(&root, path, &mut bytes)? {
                 continue;
             }
+            let Some(candidate) = opts.candidate(&bytes) else { continue };
             name.clear();
             if opts.zero {
                 name.extend_from_slice(path);
             } else {
                 fori_diff::quote_path(&mut name, path, quote);
             }
-            opts.search(&bytes, &name, super::FileKind::default(), out)?;
+            opts.search(candidate, &name, super::FileKind::default(), out)?;
             if opts.quiet && out.hit {
                 break;
             }

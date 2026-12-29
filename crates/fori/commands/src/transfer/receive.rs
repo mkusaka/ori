@@ -100,14 +100,18 @@ pub(crate) fn fetch<H: HashKind>(
         return Ok(None);
     }
     let mut haves = Vec::new();
-    for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
-        ranges::ref_pages(refs, prefix, |page| {
-            haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
-            Ok(())
-        })?;
+    // Promisor retrieval uses noop: an existing commit does not imply
+    // that its referenced blobs are present in a partial repository.
+    if options.algorithm != Algorithm::Noop {
+        for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
+            ranges::ref_pages(refs, prefix, |page| {
+                haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
+                Ok(())
+            })?;
+        }
+        haves.sort_unstable();
+        haves.dedup();
     }
-    haves.sort_unstable();
-    haves.dedup();
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
     let mut stream = if filtered || depth.is_some() || !boundary.original.is_empty() {
         let original = std::mem::take(&mut boundary.original);

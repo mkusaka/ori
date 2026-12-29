@@ -120,6 +120,9 @@ fn civil(s: &str) -> Result<(DateTime, Option<i32>, bool)> {
                 continue;
             }
             match rest.as_bytes().get(n) {
+                // A minus after a compact ISO clock starts the UTC offset,
+                // not another component of a numeric calendar date.
+                Some(b'-') if iso && matches!(n, 4 | 6) => n,
                 Some(b':') => rest.bytes().take_while(|b| b.is_ascii_digit() || matches!(b, b':' | b'.')).count(),
                 Some(sep @ (b'-' | b'/' | b'.')) if rest.as_bytes().get(n + 1).is_some_and(u8::is_ascii_digit) => {
                     let mut end = n + 1 + rest.bytes().skip(n + 1).take_while(u8::is_ascii_digit).count();

@@ -57,8 +57,9 @@ class Fixture:
         self.stop()
         sock = self.socket_dir / 'socket'
         sock.unlink(missing_ok=True)
-        self.daemon = sp.Popen([self.fori.with_name('fori-watch')], cwd='/', env=self.env,
-                               stdout=sp.DEVNULL, stderr=sp.DEVNULL)
+        with (self.root.parent / 'daemon.log').open('wb') as errors:
+            self.daemon = sp.Popen([self.fori.with_name('fori-watch')], cwd='/', env=self.env,
+                                   stdout=sp.DEVNULL, stderr=errors)
         deadline = time.monotonic() + 60
         while not sock.is_socket():
             if self.daemon.poll() is not None or time.monotonic() > deadline:
@@ -263,6 +264,29 @@ cat .git/reported
         (self.root / '.gitignore').unlink()
         self.compare('rules removed', ['hidden', '.gitignore'])
 
+        # Automatic hook negotiation may issue two process calls for the
+        # one observation. A disabled optional lock cannot publish FSMN.
+        fallback = self.root / '.git/fallback'
+        fallback.write_text('''#!/bin/sh
+printf '%s\\n' "$1" >>.git/attempt
+if test "$1" != 1; then exit 1; fi
+cat .git/reported
+''')
+        fallback.chmod(0o755)
+        cfg = ['--no-optional-locks', '-c', 'core.fsmonitor=.git/fallback']
+        index = self.root / '.git/index'
+        before = index.read_bytes()
+        assert self.f(*cfg, *STATUS) == self.g(*FULL, *STATUS)
+        assert (self.root / '.git/attempt').read_bytes() == b'2\n1\n'
+        (self.root / 'tracked').write_text('protocol check\n')
+        expected = self.g(*FULL, *STATUS)
+        assert expected
+        for script in ['exit 1', 'printf invalid']:
+            fallback.write_text('#!/bin/sh\n' + script + '\n')
+            assert self.f(*cfg, *STATUS) == expected
+        assert before == index.read_bytes() and not (self.root / '.git/index.lock').exists()
+        self.g('reset', '--hard', 'HEAD')
+
     def bitmap(self):
         # Hold the hook cursor constant so the entire extension, including
         # dirty ordinals and EWAH framing, can be compared byte for byte.
@@ -280,7 +304,14 @@ cat .git/reported
                 size = int.from_bytes(data[start-4:start], 'big')
                 observations.append((out, data[start:start+size]))
             assert observations[0] == observations[1], (args, observations)
-        pair(STATUS, b'')
+        # Force the same racy slot on both clients, independent of the
+        # clock tick between commands. Stage and refresh treat it differently.
+        future = int(time.time()) + 7200
+        os.utime(self.root / 'base', (future, future))
+        self.g('update-index', '--refresh')
+        for stage in ('-u', '-A'):
+            pair(['add', stage], b'/\0')
+            pair(STATUS, b'')
         pair(STATUS, b'')
         (self.root / 'base').write_text('changed once\n')
         pair(STATUS, b'base\0')
@@ -310,7 +341,14 @@ cat .git/reported
             conn.connect(str(self.socket_dir / 'socket'))
             conn.sendall(query)
             with conn.makefile('rb') as reply:
-                assert reply.read(4) == b'FW01', ('missing delivery barrier', root)
+                header = reply.read(4)
+                if not header and since is None:
+                    # No answer means no token. At cold start, e.g. when a
+                    # pending root event arrives, reset the entire fixture's
+                    # subscriptions before generating any workload.
+                    return None, set()
+                assert header == b'FW01', ('missing delivery barrier', root,
+                                          (self.root.parent / 'daemon.log').read_bytes()[-500:])
                 token = reply.read(24)
                 assert len(token) == 24
                 if since is None:
@@ -330,7 +368,17 @@ cat .git/reported
             self.g('worktree', 'add', '-q', '--detach', str(root), self.initial)
         self.start()
         try:
-            tokens = {root: self.barrier(root)[0] for root in roots}
+            for _ in range(5):
+                tokens = {}
+                for root in roots:
+                    token, _ = self.barrier(root)
+                    if token is None:
+                        print('cold subscription gap', root.name,
+                              (self.root.parent / 'daemon.log').read_bytes()[-500:], flush=True)
+                        break
+                    tokens[root] = token
+                if len(tokens) == trees:
+                    break
             assert len({token[:16] for token in tokens.values()}) == trees
             for root in roots:
                 self.f('-C', str(root), *PRIVATE, *STATUS)

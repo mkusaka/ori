@@ -142,6 +142,15 @@ impl<H: HashKind> Batch<H> {
             state::begin(ctx)?;
             state::state(ctx, "sequencer/head", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
             options(ctx, machine)?;
+            state::state(ctx, "sequencer/abort-safety", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
+        }
+        if todo.persist {
+            // Entering a list (including the empty tail after --skip) is
+            // observable even when both transient refs are already absent.
+            state::refresh_replay(ctx, machine.objects)?;
+            let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
+            state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
+            state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
         }
         for ((id, offset), plan) in todo.steps.into_iter().zip(plans) {
             if todo.persist {

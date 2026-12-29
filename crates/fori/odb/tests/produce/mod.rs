@@ -47,6 +47,47 @@ fn check<H: HashKind>() -> Test {
     assert_eq!(hash_object::<H>(ObjectKind::Blob, &body)?, tip);
     Ok(())
 }
+// The last commit in Git t6020 has a small root tree whose first entry
+// changes. Even in --thin mode, index-pack without --fix-thin must work.
+fn small_boundary<H: HashKind>() -> Test {
+    let repo = Repo::new::<H>("small-boundary")?;
+    for (name, value) in [("main", "K"), ("topic-1", "D"), ("topic-2", "G"), ("release", "M")] {
+        std::fs::write(repo.0.join(format!("{name}.txt")), format!("Commit {value}\n"))?;
+    }
+    for title in ["Merge commit O", "Commit P"] {
+        if title == "Commit P" {
+            std::fs::write(repo.0.join("main.txt"), b"Commit P\n")?;
+        }
+        repo.git(&["add", "."], b"");
+        repo.git(&["-c", "user.name=Tester", "-c", "user.email=t@example.com", "commit", "-qm", title], b"");
+    }
+    let expected =
+        repo.git(&["pack-objects", "--stdout", "--thin", "--delta-base-offset", "--revs"], b"HEAD\n^HEAD^\n");
+    let ids = |args: &[&str]| -> fori_core::Result<Vec<Id<H>>> {
+        repo.git(args, b"").split(|&c| c == b'\n').filter(|line| !line.is_empty()).map(Id::parse).collect()
+    };
+    let tips = ids(&["rev-parse", "HEAD", "HEAD^{tree}", "HEAD:main.txt"])?;
+    let bases = ids(&["rev-parse", "HEAD^", "HEAD^^{tree}", "HEAD^:main.txt"])?;
+    let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let mut actual = Vec::new();
+    store.write_pack(
+        &tips,
+        &bases,
+        &PackOptions { thin: true, delta_base_offset: true, ..Default::default() },
+        &mut actual,
+    )?;
+    for pack in [expected, actual] {
+        let fresh = Repo::new::<H>("small-output")?;
+        fresh.git(&["index-pack", "--stdin"], &pack);
+        assert_eq!(ObjectStore::<H>::open(fresh.objects(), &Default::default())?.all_ids()?.len(), 3);
+    }
+    Ok(())
+}
+#[test]
+fn thin_boundary() -> Test {
+    small_boundary::<Sha1>()?;
+    small_boundary::<Sha256>()
+}
 #[test]
 fn sha1() -> Test {
     check::<Sha1>()

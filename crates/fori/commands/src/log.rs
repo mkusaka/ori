@@ -1,4 +1,5 @@
 mod encoding;
+mod reflog;
 use crate::{
     Context, ExitStatus,
     diff_tree::LogDiff,
@@ -12,6 +13,7 @@ use encoding::Encoding;
 use fori_core::{Error, HashKind, Id, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Page, Peel, peel};
 use fori_odb::ObjectStore;
+pub(crate) use reflog::show as show_reflog;
 use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -24,7 +26,11 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut walk = Vec::new();
     let mut diff = Vec::new();
     let colour = ctx.colour("diff")?;
-    let auto = colour.clone().auto().enabled();
+    // Decoration follows the output destination even on a dumb terminal.
+    let auto = ctx.paging
+        || std::io::IsTerminal::is_terminal(&std::io::stdout())
+        || std::env::var_os("GIT_PAGER_IN_USE")
+            .is_some_and(|value| fori_repo::config_boolean(Some(value.as_bytes())).unwrap_or(false));
     let mut fmt =
         Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
     if let Some(value) = ctx.repo.config.get("log.decorate") {

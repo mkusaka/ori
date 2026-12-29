@@ -104,7 +104,12 @@ impl<'a> Listing<'a> {
             if path.starts_with(b":") || path.iter().any(|b| b"*?[\\".contains(b)) {
                 return Err(Error::unsupported("non-literal pathspec"));
             }
-            let full = crate::check_ignore::relative(ctx.repo.layout.worktree.as_deref(), prefix, path)?;
+            let full = if path.starts_with(b"/") {
+                let relative = crate::ls_files::within(ctx.root()?, std::path::Path::new(OsStr::from_bytes(path)))?;
+                revision::prefix_path(b"", relative.as_os_str().as_bytes())?
+            } else {
+                revision::prefix_path(prefix, path)?
+            };
             if !full.is_empty() {
                 RepoPath::new(&full)?;
             }

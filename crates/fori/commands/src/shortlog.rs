@@ -1,0 +1,216 @@
+use crate::{
+    Context, ExitStatus, output_error,
+    pretty::{self, Person},
+    ranges,
+    rev_list::Listing,
+    revision,
+};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_history::{Commit, Need, Page};
+use std::{
+    collections::BTreeMap,
+    ffi::OsString,
+    io::{self, BufRead, IsTerminal, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+#[derive(Default)]
+struct Group {
+    count: usize,
+    subjects: Vec<Vec<u8>>,
+}
+#[derive(Default)]
+struct Report {
+    summary: bool,
+    numbered: bool,
+    email: bool,
+    author: bool,
+    committer: bool,
+    fmt: pretty::Format,
+    groups: BTreeMap<Vec<u8>, Group>,
+}
+impl Report {
+    fn identity(&self, p: Person<'_>) -> Vec<u8> {
+        let p = self.fmt.map.apply(p);
+        let mut name = p.name.to_vec();
+        if self.email {
+            name.extend_from_slice(b" <");
+            name.extend_from_slice(p.email);
+            name.push(b'>');
+        }
+        name
+    }
+    fn record(&mut self, key: Vec<u8>, title: &[u8]) -> Result<()> {
+        let group = self.groups.entry(key).or_default();
+        group.count = group.count.checked_add(1).ok_or_else(|| Error::invalid("shortlog count overflow"))?;
+        if !self.summary {
+            let mut title = title.trim_ascii_start();
+            if title.starts_with(b"[PATCH")
+                && let Some(end) = title.iter().take_while(|&&b| b != b'\n').position(|&b| b == b']')
+            {
+                title = title.get(end..).and_then(|s| s.strip_prefix(b"]")).unwrap_or_default().trim_ascii_start();
+            }
+            let mut subject = Vec::new();
+            for line in title.split(|&b| b == b'\n').take_while(|s| !s.trim_ascii().is_empty()) {
+                if !subject.is_empty() {
+                    subject.push(b' ');
+                }
+                subject.extend_from_slice(line.trim_ascii_end());
+            }
+            group.subjects.push(subject);
+        }
+        Ok(())
+    }
+    fn stdin(&mut self) -> Result<()> {
+        if self.author && self.committer {
+            return Err(Error::invalid("using multiple --group options with stdin is not supported"));
+        }
+        let prefixes: &[&[u8]] =
+            if self.committer { &[b"Commit: ", b"committer "] } else { &[b"Author: ", b"author "] };
+        let mut lines = io::stdin().lock().split(b'\n');
+        let read = |e| Error::io("read", "stdin", e);
+        while let Some(line) = lines.next() {
+            let line = line.map_err(read)?;
+            let Some(raw) = prefixes.iter().find_map(|&s| line.strip_prefix(s)) else { continue };
+            let key = self.identity(Person::parse(raw, b""));
+            for line in lines.by_ref() {
+                if line.map_err(read)?.is_empty() {
+                    break;
+                }
+            }
+            let mut title = Vec::new();
+            for line in lines.by_ref() {
+                title = line.map_err(read)?;
+                if !title.is_empty() {
+                    break;
+                }
+            }
+            if raw.contains(&b'<') && raw.contains(&b'>') {
+                self.record(key, &title)?;
+            }
+        }
+        Ok(())
+    }
+    fn collect<H: HashKind>(&mut self, ctx: &Context<'_>, list: Listing<'_>) -> Result<()> {
+        let store = ctx.objects::<H>()?;
+        let mut history = ranges::history(ctx, &store)?;
+        let mut range = ranges::Range::default();
+        for arg in list.revs {
+            range.add(ctx, &store, &mut history, arg)?;
+        }
+        let minimum = revision::minimum(&ctx.repo.config, &store)?;
+        let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+        let mut page = Page::default();
+        let mut title = Vec::new();
+        while walk.read_page(Need::Bodies, 256, &mut page)? {
+            for (id, raw) in page.bodies() {
+                title.clear();
+                if !self.summary {
+                    let commit = Commit::parse(raw)?;
+                    let encoding = commit.encoding();
+                    if encoding.is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
+                        return Err(Error::unsupported("shortlog encoding"));
+                    }
+                    pretty::Entry {
+                        id,
+                        commit,
+                        raw,
+                        encoding,
+                        store: &store,
+                        minimum,
+                        width: None,
+                        refs: b"",
+                        notes: b"",
+                    }
+                    .render(&self.fmt, &mut title)?;
+                }
+                let author = self.author.then(|| self.identity(Person::parse(raw, b"author ")));
+                if self.committer {
+                    let committer = self.identity(Person::parse(raw, b"committer "));
+                    if Some(&committer) != author.as_ref() {
+                        self.record(committer, &title)?;
+                    }
+                }
+                if let Some(author) = author {
+                    self.record(author, &title)?;
+                }
+            }
+        }
+        Ok(())
+    }
+    fn print(self, out: &mut dyn Write) -> io::Result<()> {
+        let mut rows = self.groups.into_iter().collect::<Vec<_>>();
+        if self.numbered {
+            rows.sort_by_key(|(_, group)| std::cmp::Reverse(group.count));
+        }
+        for (name, group) in rows {
+            if self.summary {
+                write!(out, "{:6}\t", group.count)?;
+                out.write_all(&name)?;
+                out.write_all(b"\n")?;
+            } else {
+                out.write_all(&name)?;
+                writeln!(out, " ({}):", group.count)?;
+                for subject in group.subjects.iter().rev() {
+                    out.write_all(b"      ")?;
+                    out.write_all(subject)?;
+                    out.write_all(b"\n")?;
+                }
+                out.write_all(b"\n")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut report = Report::default();
+    report.fmt.style = b"format:%s".to_vec();
+    let mut revs = Vec::new();
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        match arg.as_bytes() {
+            b"--" => {
+                revs.push(arg.clone());
+                revs.extend(args.cloned());
+                break;
+            }
+            b"--summary" => report.summary = true,
+            b"--numbered" => report.numbered = true,
+            b"--email" => report.email = true,
+            b"--group=author" => report.author = true,
+            b"--committer" | b"--group=committer" => report.committer = true,
+            [b'-', flags @ ..] if !flags.is_empty() && flags.iter().all(|b| b"snec".contains(b)) => {
+                report.summary |= flags.contains(&b's');
+                report.numbered |= flags.contains(&b'n');
+                report.email |= flags.contains(&b'e');
+                report.committer |= flags.contains(&b'c');
+            }
+            s if s.starts_with(b"--format=") => {
+                let pattern = s.strip_prefix(b"--format=").unwrap_or_default();
+                report.fmt.style =
+                    [b"format:".as_slice(), pattern.strip_prefix(b"format:").unwrap_or(pattern)].concat();
+            }
+            _ => revs.push(arg.clone()),
+        }
+    }
+    report.author |= !report.committer;
+    report.fmt.map.load(ctx)?;
+    let mut list = Listing::parse(ctx, &revs)?;
+    if list.count || list.objects || list.sides {
+        return Err(Error::unsupported("shortlog revision option"));
+    }
+    if list.revs.is_empty() && io::stdin().is_terminal() {
+        list.revs.push(b"HEAD");
+    }
+    if list.revs.is_empty() {
+        report.stdin()?;
+    } else {
+        match ctx.repo.layout.format {
+            Format::Sha1 => report.collect::<Sha1>(ctx, list)?,
+            Format::Sha256 => report.collect::<Sha256>(ctx, list)?,
+        }
+    }
+    report.print(ctx.out).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}

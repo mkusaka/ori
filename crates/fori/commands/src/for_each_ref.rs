@@ -8,7 +8,7 @@ use fori_refs::{Peel, RefName, RefPage, RefRow};
 use fori_repo::Pattern;
 use format::Atom;
 use object::Objects;
-use std::{cmp::Ordering, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 struct Sort<'a> {
     atom: Atom<'a>,
@@ -202,6 +202,10 @@ impl<H: HashKind> Reader<'_, H> {
     }
 
     fn field(&mut self, row: &mut Row<'_, H>, atom: Atom<'_>, out: &mut Vec<u8>) -> Result<()> {
+        self.render_field(row, atom, out).map_err(|e| missing_object(e, row.name))
+    }
+
+    fn render_field(&mut self, row: &mut Row<'_, H>, atom: Atom<'_>, out: &mut Vec<u8>) -> Result<()> {
         match atom.key {
             b"refname" | b"symref" => {
                 let name = if atom.key == b"refname" { row.name } else { row.symref };
@@ -241,6 +245,15 @@ impl<H: HashKind> Reader<'_, H> {
             }
         }
         Ok(())
+    }
+}
+
+fn missing_object(error: Error, name: &[u8]) -> Error {
+    match error.reason() {
+        fori_core::Reason::Missing(id) => {
+            Error::invalid(format!("missing object {id} for {}", String::from_utf8_lossy(name)))
+        }
+        _ => error,
     }
 }
 
@@ -329,6 +342,23 @@ fn list<H: HashKind>(
     if needs_tracking || !tests.is_empty() {
         reader.history = Some(ranges::history(ctx, &store)?);
     }
+    // The backend reports names encountered during prefix enumeration, before
+    // ref-filter applies the remainder of each wildcard expression.
+    for name in pages.iter().flat_map(RefPage::broken) {
+        if branches.is_some_and(|b| !b.accepts(name))
+            || q.tags.is_some() && !name.starts_with(b"refs/tags/")
+            || !q.patterns.is_empty()
+                && !q.patterns.iter().any(|(p, _)| {
+                    let prefix = p.split(|b| matches!(b, b'*' | b'?' | b'[' | b'\\')).next().unwrap_or_default();
+                    name.starts_with(prefix)
+                })
+        {
+            continue;
+        }
+        let issue = if RefName::new(name).is_ok() { "broken ref" } else { "ref with broken name" };
+        writeln!(std::io::stderr().lock(), "warning: ignoring {issue} {}", String::from_utf8_lossy(name))
+            .map_err(crate::output_error)?;
+    }
     let mut rows = Vec::new();
     let extra =
         detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
@@ -350,14 +380,11 @@ fn list<H: HashKind>(
         }
         let id = reference.id;
         let symref = reference.symbolic.unwrap_or_default();
-        let peeled = match reference.peel {
-            Peel::Peeled(tip) => Some(tip),
-            Peel::NotTag => Some(id),
-            Peel::Unknown => None,
-        };
-        let mut row = Row { name, symref, id, peeled, key_start: 0, width: 0 };
+        // Cached peel data is not proof that the named object still exists.
+        // Keep objectname-only listings cheap, but verify on the first * atom.
+        let mut row = Row { name, symref, id, peeled: None, key_start: 0, width: 0 };
         if !points.is_empty() || !tests.is_empty() {
-            let (tip, kind, hit) = reader.objects.peel(id, &points)?;
+            let (tip, kind, hit) = reader.objects.peel(id, &points).map_err(|e| missing_object(e, name))?;
             row.peeled = Some(tip);
             if !points.is_empty() && !hit {
                 continue;
@@ -459,9 +486,17 @@ fn matches_history<H: HashKind>(
         let mut any = None;
         for &(_, id) in tests.iter().filter(|(test, _)| *test == mode) {
             let hit = if matches!(mode, Test::Merged | Test::Unmerged) {
-                history.is_ancestor(tip, id)?
+                history.is_ancestor(tip, id)
             } else {
-                history.is_ancestor(id, tip)?
+                history.is_ancestor(id, tip)
+            };
+            let hit = match hit {
+                Ok(hit) => hit,
+                Err(error) => {
+                    let fori_core::Reason::Missing(id) = error.reason() else { return Err(error) };
+                    eprintln!("error: Could not read {id}\nerror: could not parse commit {id}");
+                    return Err(Error::invalid("failed to check reachability"));
+                }
             };
             any = Some(hit);
             if hit {

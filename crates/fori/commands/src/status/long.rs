@@ -3,8 +3,33 @@ use crate::{Context, output_error, revision};
 use fori_core::{Error, HashKind, Result};
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, Resolved};
-use fori_work::{Scan, Untracked};
-use std::io::Write;
+use fori_work::Untracked;
+use std::io::{self, Write};
+
+pub(super) struct Comments<'a> {
+    pub(super) out: &'a mut dyn Write,
+    pub(super) prefix: Vec<u8>,
+    pub(super) start: bool,
+}
+
+impl Write for Comments<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        for line in data.split_inclusive(|&b| b == b'\n') {
+            if self.start {
+                self.out.write_all(&self.prefix)?;
+                if !matches!(line.first(), Some(b'\n' | b'\t')) {
+                    self.out.write_all(b" ")?;
+                }
+            }
+            self.out.write_all(line)?;
+            self.start = line.ends_with(b"\n");
+        }
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.out.flush()
+    }
+}
 
 pub(super) fn heading<H: HashKind>(
     ctx: &Context<'_>,
@@ -26,7 +51,7 @@ pub(super) fn heading<H: HashKind>(
     out.extend_from_slice(name);
     out.push(b'\n');
     let Some(tip) = head.id else {
-        out.extend_from_slice(b"\nNo commits yet\n\n");
+        out.extend_from_slice(if opts.preview { b"\nInitial commit\n\n" } else { b"\nNo commits yet\n\n" });
         return Ok(());
     };
     let Some(t) = crate::for_each_ref::tracking::read(&ctx.repo.config)?
@@ -40,12 +65,21 @@ pub(super) fn heading<H: HashKind>(
     let reference = RefName::new(&t.target)?;
     let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(reference)?.id;
     let short = String::from_utf8_lossy(short);
+    let mut hint = "";
     match upstream {
-        None => writeln!(out, "Your branch is based on '{short}', but the upstream is gone."),
+        None => {
+            hint = "  (use \"git branch --unset-upstream\" to fixup)\n";
+            writeln!(out, "Your branch is based on '{short}', but the upstream is gone.")
+        },
         Some(id) if id == tip => writeln!(out, "Your branch is up to date with '{short}'."),
         Some(_) if !opts.ahead_behind => writeln!(out, "Your branch and '{short}' refer to different commits."),
         Some(id) => {
             let counts = crate::ranges::history(ctx, store)?.ahead_behind(tip, id)?;
+            hint = match (counts.ahead, counts.behind) {
+                (_, 0) => "  (use \"git push\" to publish your local commits)\n",
+                (0, _) => "  (use \"git pull\" to update your local branch)\n",
+                _ => "  (use \"git pull\" if you want to integrate the remote branch with yours)\n",
+            };
             match (counts.ahead, counts.behind) {
                 (n, 0) => writeln!(out, "Your branch is ahead of '{short}' by {n} commit{}.", if n == 1 { "" } else { "s" }),
                 (0, n) => writeln!(out, "Your branch is behind '{short}' by {n} commit{}, and can be fast-forwarded.", if n == 1 { "" } else { "s" }),
@@ -53,6 +87,9 @@ pub(super) fn heading<H: HashKind>(
             }
         }
     }.map_err(output_error)?;
+    if opts.hints {
+        out.extend_from_slice(hint.as_bytes());
+    }
     out.push(b'\n');
     Ok(())
 }
@@ -84,7 +121,7 @@ fn conflict<H: HashKind>(stages: &[fori_diff::Item<H>; 3]) -> &'static [u8] {
 pub(super) fn display<H: HashKind>(
     out: &mut dyn Write,
     opts: &Options,
-    scan: &Scan,
+    scan: &super::Listing<'_>,
     records: &[Record<H>],
     names: &[u8],
     initial: bool,
@@ -197,10 +234,31 @@ pub(super) fn display<H: HashKind>(
         }
         out.write_all(b"\n").map_err(output_error)?;
     }
+    if !scan.ignored.is_empty() {
+        out.write_all(b"Ignored files:\n").map_err(output_error)?;
+        if opts.hints {
+            out.write_all(b"  (use \"git add -f <file>...\" to include in what will be committed)\n")
+                .map_err(output_error)?;
+        }
+        let colour = opts.colours.slot("ignored", b"\x1b[31m");
+        for name in &scan.ignored {
+            buf.clear();
+            buf.push(b'\t');
+            buf.extend_from_slice(colour);
+            quoted(&mut buf, opts, name, &mut scratch);
+            if !colour.is_empty() {
+                buf.extend_from_slice(opts.colours.reset());
+            }
+            buf.push(b'\n');
+            out.write_all(&buf).map_err(output_error)?;
+        }
+        out.write_all(b"\n").map_err(output_error)?;
+    }
     let summary: &[u8] = match (staged, dirty, untracked, initial, opts.untracked) {
         (true, _, _, _, Untracked::No) if opts.hints => {
             b"Untracked files not listed (use -u option to show untracked files)\n"
         }
+        (true, _, _, _, Untracked::No) => b"Untracked files not listed\n",
         (true, ..) => b"",
         (_, true, ..) if opts.hints => b"no changes added to commit (use \"git add\" and/or \"git commit -a\")\n",
         (_, true, ..) => b"no changes added to commit\n",
