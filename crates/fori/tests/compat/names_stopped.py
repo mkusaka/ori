@@ -36,6 +36,39 @@ def deletion_close(base, trace, command):
         check(r.oid('refs/stash') == tip, command)
 
 
+def failed_list(base, trace, command):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    (r.root / 'two').write_bytes(b'saved\n')
+    r.git('stash push -qm saved')
+    directory = r.dot / 'reftable'
+
+    def stack():
+        return {p.name: p.read_bytes() for p in directory.iterdir()}
+
+    before = stack()
+    tip = r.oid('refs/stash')
+    events, hit = base / 'events', base / 'hit'
+    events.touch()
+    with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='write',
+                    OV_IO_LEAF=str(directory / 'tables.list.lock'), OV_IO_NTH='1',
+                    OV_IO_ERR=str(errno.ENOSPC), OV_IO_HIT=str(hit)):
+        result = r.run(command, exe=FORI)
+    check(hit.is_dir() and result.returncode and stack() == before, (command, result, stack().keys()))
+    r.run(command, exe=FORI).check_returncode()
+    listed = (directory / 'tables.list').read_text().splitlines()
+    check(set(stack()) == {'tables.list', *listed}, command)
+    if command == 'stash drop':
+        check(r.run('show-ref --verify --quiet refs/stash').returncode == 1 and not r.git('stash list'), command)
+    else:
+        check(r.oid('refs/stash') == tip and r.git('stash list --format=%H') == tip.encode(), command)
+        if command == 'pack-refs --all':
+            check(len(listed) == 1, listed)
+        else:
+            check(r.oid('new') == r.b, command)
+    r.git('fsck --full --strict')
+
+
 def cleanup_error(base, trace):
     r = Repo(base, FORI, trace, False)
     lock = r.dot / 'refs/heads/main.lock'
@@ -86,6 +119,9 @@ if __name__ == '__main__':
         cleanup_error(root / 'cleanup', injection)
         deletion_close(root / 'stash', injection, 'stash drop')
         deletion_close(root / 'log', injection, 'reflog drop refs/stash')
+        failed_list(root / 'update', injection, 'update-ref refs/heads/new HEAD')
+        failed_list(root / 'drop', injection, 'stash drop')
+        failed_list(root / 'compact', injection, 'pack-refs --all')
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):

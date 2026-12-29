@@ -32,14 +32,21 @@ pub(super) struct Publication {
 }
 use crate::publish::adjust;
 impl Publication {
-    pub(super) fn publish(self, mut list: Lock, prefix: &[u8], suffix: &[&str], settings: Settings) -> Result<()> {
+    pub(super) fn publish(
+        self,
+        mut list: Lock,
+        prefix: &[u8],
+        suffix: &[&str],
+        deletion: Option<Publication>,
+        settings: Settings,
+    ) -> Result<()> {
         let sync = settings.sync;
         adjust(self.table.file(), self.table.path(), settings.shared)?;
         adjust(list.file(), list.path(), settings.shared)?;
         list.write_all(prefix)
             .and_then(|()| writeln!(list, "{}", self.name))
             .map_err(|e| Error::io("write tables.list", list.path(), e))?;
-        for name in suffix {
+        for name in deletion.iter().map(|d| d.name.as_str()).chain(suffix.iter().copied()) {
             writeln!(list, "{name}").map_err(|e| Error::io("write tables.list", list.path(), e))?;
         }
         if let Some(method) = sync {
@@ -49,6 +56,10 @@ impl Publication {
         let list = list.close()?;
         self.table.persist_new(&self.path)?;
         crate::published();
+        if let Some(delete) = deletion {
+            delete.table.persist_new(&delete.path)?;
+            crate::published();
+        }
         list.commit()?;
         crate::published();
         Ok(())
@@ -73,7 +84,7 @@ impl TablePrepared<'_> {
                 Pending::Verify(lock) => late = late.and(lock.close().map(drop)),
                 Pending::Write { dir, list, prefix, min, index, bytes } => {
                     let publication = stage(&dir, min, index, &bytes, self.settings.sync)?;
-                    publication.publish(list, &prefix, &[], self.settings)?;
+                    publication.publish(list, &prefix, &[], None, self.settings)?;
                     late = late.and((self.auto_compact)(&dir, self.settings));
                 }
             }
@@ -411,12 +422,11 @@ impl<H: HashKind> Reftable<H> {
             let data = removal.encode(last, last, self.settings)?;
             let delete = stage(&backend.dir, last, last, &data, self.settings.sync)?;
             adjust(delete.table.file(), delete.table.path(), self.settings.shared)?;
-            delete.table.persist_new(&delete.path)?;
-            crate::published();
-            publication.publish(list, &snapshot.list, &[&delete.name], self.settings)?;
-            super::compact::before_deletion::<H>(&backend.dir, self.settings, &delete.name)?;
+            let deletion = delete.name.clone();
+            publication.publish(list, &snapshot.list, &[], Some(delete), self.settings)?;
+            super::compact::before_deletion::<H>(&backend.dir, self.settings, &deletion)?;
         } else {
-            publication.publish(list, &snapshot.list, &[], self.settings)?;
+            publication.publish(list, &snapshot.list, &[], None, self.settings)?;
         }
         super::compact::auto::<H>(&backend.dir, self.settings)
     }
