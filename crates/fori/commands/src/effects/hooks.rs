@@ -163,14 +163,18 @@ impl Dispatch<'_> {
             Hook::Explicit(ev, ..) => hooks.explicit_jobs(name, ev.jobs),
             _ => hooks.jobs(name),
         };
-        let parallel = jobs > 1;
+        let hook_input = match event {
+            Hook::Explicit(_, _, file) => Some(child::HookInput::File(file)),
+            Hook::PrePush(_, _, data) => Some(child::HookInput::PrePush(data)),
+            _ => None,
+        };
         let prepare_command = |mut cmd: Command| {
             prepare(&mut cmd);
             cmd.args(args).current_dir(root);
             cmd
         };
-        if let Hook::Explicit(_, _, file) = event
-            && parallel
+        if jobs > 1
+            && let Some(input) = hook_input
         {
             let traditional = hooks.find(name);
             let count = hooks.explicit_commands(name).count() + usize::from(traditional.is_some());
@@ -178,7 +182,9 @@ impl Dispatch<'_> {
                 return Err(fori_core::Error::unsupported("more than 32 concurrent hooks"));
             }
             if count == 0 {
-                return Ok((explicit_missing(&hooks, name), 0));
+                let outcome =
+                    if matches!(event, Hook::Explicit(..)) { explicit_missing(&hooks, name) } else { Outcome::Absent };
+                return Ok((outcome, 0));
             }
             let configured = hooks.explicit_commands(name).map(|program| (program, true));
             let path = traditional.as_deref().map(|path| (path.strip_prefix(root).unwrap_or(path).as_os_str(), false));
@@ -187,7 +193,7 @@ impl Dispatch<'_> {
                 (prepare_command(cmd), program, shell)
             });
             let _region = fori_core::trace::region_detail("hook", name, Some(fori_core::trace::Detail::Number(jobs)));
-            let status = child::parallel_hooks(name, jobs, commands, file)?;
+            let status = child::parallel_hooks(name, jobs, commands, input)?;
             return Ok((if status == 0 { Outcome::Passed } else { Outcome::Veto }, status));
         }
         let mut outcome = Outcome::Absent;
@@ -206,9 +212,7 @@ impl Dispatch<'_> {
                     rustix::io::dup(std::io::stderr()).map_err(|e| Error::io("duplicate", "stderr", e.into()))?;
                 child::status(cmd.stdin(stdin).stdout(stderr), class)
                     .map_err(|e| Error::io("run", cmd.get_program(), e))
-            } else if let Hook::PrePush(_, _, data) = event
-                && !parallel
-            {
+            } else if let Hook::PrePush(_, _, data) = event {
                 child::pre_push(cmd, data, class)
             } else {
                 child::run_hook(cmd, input, class)
@@ -218,8 +222,11 @@ impl Dispatch<'_> {
                     child::report_signal(program, status);
                     child::exit_code(status)
                 }
-                Err(e) if matches!(event, Hook::Explicit(..)) => {
-                    let fori_core::Reason::Io { action: "run", path, source } = e.reason() else { return Err(e) };
+                Err(e) if hook_input.is_some() => {
+                    let fori_core::Reason::Io { action, path, source } = e.reason() else { return Err(e) };
+                    if !matches!((&event, *action), (Hook::Explicit(..), "run") | (Hook::PrePush(..), "start")) {
+                        return Err(e);
+                    }
                     child::hook_exec_error(path, source);
                     status |= 1;
                     outcome = Outcome::Veto;
@@ -237,7 +244,7 @@ impl Dispatch<'_> {
             Ok(true)
         };
         // A non-zero exit continues the list; a failure to start stops it.
-        if matches!(event, Hook::Explicit(..)) {
+        if hook_input.is_some() {
             for command in hooks.explicit_commands(name) {
                 if !run(child::shell(command, !args.is_empty()), command, true)? {
                     return Ok((outcome, status));

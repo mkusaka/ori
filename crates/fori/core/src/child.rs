@@ -1,7 +1,7 @@
 //! The caller sets argv, environment and working directory on a standard Command.
 mod hooks;
 use crate::{Error, Result, trace::ChildClass};
-pub use hooks::{hook_exec_error, parallel_hooks};
+pub use hooks::{HookInput, hook_exec_error, parallel_hooks};
 use rustix::net::{SendFlags, send};
 use smol::{Async, block_on, future};
 use std::os::{fd::OwnedFd, unix::net::UnixStream};
