@@ -210,6 +210,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 let resolved = common.as_deref().map_or_else(
                     || {
                         layout.git_dir != layout.common_dir
+                            || layout.worktree.as_ref().is_some_and(|root| root.join(".git").is_file())
                             || ctx.git_dir.as_deref().is_some_and(|p| Path::new(p).is_absolute())
                     },
                     |p| Path::new(p).is_absolute(),

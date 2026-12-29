@@ -204,6 +204,10 @@ impl<'a, H: HashKind> History<'a, H> {
         history
     }
 
+    pub fn allows_bitmap(&self) -> bool {
+        self.overrides.allows_graph()
+    }
+
     /// Only for rendering history, never for reachability decisions used
     /// by repack, deletion or verification. Loose objects remain checked.
     pub fn for_display(mut self) -> Self {

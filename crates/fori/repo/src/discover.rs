@@ -445,7 +445,12 @@ fn reference_backend(value: &[u8]) -> Result<(RefStorage, Option<&Path>)> {
     let storage = match scheme {
         b"files" => RefStorage::Files,
         b"reftable" => RefStorage::Reftable,
-        _ => return Err(Error::invalid("invalid value for 'extensions.refstorage'")),
+        _ => {
+            return Err(Error::invalid(format!(
+                "invalid value for 'extensions.refstorage': '{}'",
+                String::from_utf8_lossy(scheme)
+            )));
+        }
     };
     Ok((storage, payload.filter(|p| !p.as_os_str().is_empty())))
 }
@@ -477,6 +482,10 @@ fn alternate_reference_stores_never_fall_back_to_local_refs() {
     for uri in [b"files://elsewhere".as_slice(), b"reftable://."] {
         assert!(matches!(reference_backend(uri), Ok((_, Some(_)))));
     }
+    assert_eq!(
+        reference_backend(b"broken").unwrap_err().to_string(),
+        "invalid value for 'extensions.refstorage': 'broken'"
+    );
     for uri in [b"unknown:".as_slice(), b"files:", b""] {
         assert!(reference_backend(uri).is_err());
     }

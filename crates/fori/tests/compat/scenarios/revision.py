@@ -71,6 +71,41 @@ def bitmap(r):
     yield step('rev-list', '--objects', '--use-bitmap-index', 'HEAD')
 
 
+def separate_common(r):
+    # No index: an external admin directory is compared byte-for-byte, including stat timestamps.
+    r.setup('init', '-q', '--separate-git-dir=../admin')
+    yield step('rev-parse', '--git-common-dir')
+    yield step('rev-parse', '--path-format=relative', '--git-common-dir')
+
+
+def pseudo_count(r):
+    seed(r)
+    for i in range(4):
+        r.write('a', str(i).encode())
+        r.setup('commit', '-qam', str(i))
+        r.setup('tag', 'v' + str(i))
+    for group in ('all', 'tags'):
+        key = 'bitmapPseudoMerge.' + group
+        r.setup('config', key + '.pattern', 'refs/tags/')
+        r.setup('config', key + '.maxMerges', '1')
+        r.setup('config', key + '.stableThreshold', 'never')
+    r.setup('repack', '-adb')
+    r.setup('commit', '-qm', 'outside', '--allow-empty')
+    yield step('rev-list', '--count', '--objects', '--use-bitmap-index', 'HEAD')
+    yield step('rev-list', '--count', '--objects', '--use-bitmap-index', 'HEAD', '^HEAD~2')
+
+
+def bitmap_damage(r):
+    seed(r)
+    r.setup('repack', '-adb')
+    yield step('rev-list', '--objects', '--use-bitmap-index', '--count', 'HEAD', 'HEAD')
+    bitmap = next((r.root / '.git/objects/pack').glob('pack-*.bitmap'))
+    bitmap.chmod(0o600)
+    bitmap.write_bytes(bitmap.read_bytes()[:24])
+    yield step('rev-list', '--use-bitmap-index', '--count', '--all')
+    yield step('rev-list', '--objects', '--use-bitmap-index', '--no-object-names', 'HEAD')
+
+
 def rewritten(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'gap')
@@ -193,6 +228,18 @@ def promised(r):
     yield step('-C', '../partial', 'cat-file', 'blob', oid)
 
 
+def partial_walk(r):
+    seed(r)
+    r.write('dir/file', b'child\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'nested')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    r.setup('clone', '-qn', '--filter=tree:0', r.root.as_uri(), '../partial')
+    for mode in ('allow-promisor', 'print', 'error', 'print'):
+        yield step('-C', '../partial', 'rev-list', '--objects', '--missing=' + mode, 'HEAD')
+
+
 def graft(r):
     seed(r)
     base = r.setup('rev-parse', 'HEAD').strip()
@@ -215,6 +262,10 @@ cases = {
     'revision.selectors': selectors,
     'revision.counts': counts,
     'revision.bitmap': bitmap,
+    'revision.bitmap-damage': bitmap_damage,
+    'revision.pseudo-count': pseudo_count,
+    'revision.separate-common': separate_common,
+    'revision.partial-walk': partial_walk,
     'revision.filters': filters,
     'revision.search': search,
     'revision.pulls': pulls,

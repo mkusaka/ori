@@ -35,8 +35,31 @@ def check(git, fori, algo, refs, bare):
         template = root / 'template'
         template.mkdir()
         (template / 'marker').write_bytes(b'must not be installed\n')
-        commands = [init, ['init-db', *init[1:]], [*init, '--template=../template']]
+        source = root / 'source'
+        subprocess.run([git, 'init', '-q', '--bare', source], env=env, check=True)
+        bad_template = root / 'bad-template'
+        bad_template.mkdir()
+        admin = '.' if bare else '.git'
+        (bad_template / 'config').write_bytes((repo / admin / 'config').read_bytes())
+        commands = []
+        for name in ('init', 'init-db'):
+            commands.extend([[name, *init[1:]], [name, *init[1:], '--template=../template', '../repo'],
+                             [name, '--separate-git-dir=' + admin, '../new'],
+                             [name, '--template=../bad-template', '../new'],
+                             [name, '--bare'] if not bare else [name]])
+            if not bare:
+                commands.append([name, '--separate-git-dir=../moved', '.'])
+        commands.extend([['clone', '../source', '../repo'],
+                         ['clone', '--separate-git-dir=' + admin, '../source', '../new'],
+                         ['clone', '--template=../bad-template', '../source', '../new']])
         if not bare:
+            linked = root / 'linked'
+            linked.mkdir()
+            (linked / '.git').write_bytes(b'gitdir: ../repo/.git\n')
+            commands.extend([['init', '--bare', '../linked'], ['init-db', '--bare', '../linked'],
+                             ['init', '--separate-git-dir=.', '../new'],
+                             ['init-db', '--separate-git-dir=.', '../new'],
+                             ['clone', '--separate-git-dir=.', '../source', '../new']])
             registry = (Path(__file__).resolve().parents[2] / 'commands/src/lib.rs').read_text()
             drivers = re.findall(r'^    \(b"([\w-]+)", (.*)\),$', registry, re.M)
             assert len(drivers) > 100
@@ -57,7 +80,8 @@ def check(git, fori, algo, refs, bare):
                 stream.seek(0)
                 p = subprocess.run([fori, *args], cwd=repo, stdin=stream, capture_output=True, env=env, timeout=10)
                 after = snapshot(root)
-                if p.returncode != 128 or b'extension' not in p.stderr or stream.tell() or after != before:
+                reason = b'not an empty directory' if args == ['clone', '../source', '../repo'] else b'extension'
+                if p.returncode != 128 or reason not in p.stderr or stream.tell() or after != before:
                     failures.append((args, p.returncode, p.stderr[:120], stream.tell(), before != after))
                     if after != before:
                         break
@@ -69,7 +93,9 @@ if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', type=Path, required=True)
     parser.add_argument('--fori', type=Path, required=True)
+    kinds = [f'{algo}-{refs}' for algo in ('sha1', 'sha256') for refs in ('files', 'reftable')]
+    parser.add_argument('--kind', choices=kinds)
     args = parser.parse_args()
-    results = [check(args.upstream.resolve(), args.fori.resolve(), algo, refs, bare)
-               for algo in ('sha1', 'sha256') for refs in ('files', 'reftable') for bare in (False, True)]
+    results = [check(args.upstream.resolve(), args.fori.resolve(), *kind.split('-'), bare)
+               for kind in ([args.kind] if args.kind else kinds) for bare in (False, True)]
     raise SystemExit(not all(results))

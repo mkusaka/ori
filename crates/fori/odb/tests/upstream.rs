@@ -103,6 +103,50 @@ fn display_pack_hint_falls_back_across_packs() -> Test {
 }
 
 #[test]
+fn compatibility_mapping_checks_both_directions() -> Test {
+    fn check<H: HashKind, C: HashKind>() -> Test {
+        let repo = Repo::new::<H>("compat")?;
+        repo.git(&["config", "core.repositoryformatversion", "1"], b"");
+        repo.git(&["config", "extensions.compatObjectFormat", C::FORMAT.name()], b"");
+        let blob = repo.git(&["hash-object", "-w", "--stdin"], b"content");
+        let tree =
+            repo.git(&["mktree"], format!("100644 blob {}\tfile\n", std::str::from_utf8(&blob)?.trim()).as_bytes());
+        let commit = repo.git(
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit-tree",
+                std::str::from_utf8(&tree)?.trim(),
+            ],
+            b"subject\n",
+        );
+        let store = ObjectStore::<H>::open(repo.objects(), &StoreOptions::default())?;
+        let map = fori_odb::CompatMap::<H, C>::open(&store)?;
+        for name in [&blob, &tree, &commit] {
+            let id = Id::parse(name.trim_ascii())?;
+            let other = repo
+                .git(&["rev-parse", &format!("--output-object-format={}", C::FORMAT.name()), id.hex().as_str()], b"");
+            let expected = Id::parse(other.trim_ascii())?;
+            assert_eq!(map.convert(id)?.0, expected);
+            assert_eq!(map.storage(expected)?, id);
+        }
+        assert!(map.storage(Id::null()).is_err());
+        let path = repo.objects().join("loose-object-idx");
+        let mut rows = fs::read(&path)?;
+        let digit = b"# loose-object-idx\n".len() + 2 * H::LEN + 1;
+        rows[digit] = if rows[digit] == b'1' { b'2' } else { b'1' };
+        fs::write(path, rows)?;
+        let damaged = fori_odb::CompatMap::<H, C>::open(&store)?;
+        assert!(damaged.convert(Id::parse(commit.trim_ascii())?).is_err());
+        Ok(())
+    }
+    check::<Sha1, Sha256>()?;
+    check::<Sha256, Sha1>()
+}
+
+#[test]
 fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("staged-pack")?;

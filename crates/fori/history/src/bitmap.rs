@@ -25,7 +25,10 @@ fn checked<H: HashKind>(path: &Path) -> Result<Vec<u8>> {
     let mut hash = H::File::default();
     hash.update(body);
     if hash.finish().as_bytes() != tail {
-        return Err(invalid());
+        if data.starts_with(b"BITM\0\x01") && data.get(7).is_some_and(|flags| flags & 0x34 == 0) {
+            return Err(Error::corrupt("corrupt ewah bitmap"));
+        }
+        return Err(Error::corrupt("corrupted bitmap index"));
     }
     data.truncate(end);
     Ok(data)
@@ -108,7 +111,43 @@ fn header<H: HashKind>(input: &mut &[u8]) -> Result<(usize, Id<H>)> {
     Ok((entries, checksum))
 }
 
+// The footer indexes each pair of EWAHs by absolute file offset. Keep
+// compressed rows until all of a group's commits have been reached.
+fn groups(data: &[u8], flags: u16, objects: usize, entries: usize) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut end = data.len();
+    if flags & 4 != 0 {
+        end = end.checked_sub(objects * 4).ok_or_else(invalid)?;
+    }
+    if flags & 16 != 0 {
+        end = end.checked_sub(entries * 16).ok_or_else(invalid)?;
+    }
+    if flags & 32 == 0 {
+        return Ok(Vec::new());
+    }
+    let mut footer = data.get(end.checked_sub(24).ok_or_else(invalid)?..end).ok_or_else(invalid)?;
+    let count = word(&mut footer)?;
+    let _commits = word(&mut footer)?;
+    let offset = |bytes: &mut &[u8]| usize::try_from(u64::from_be_bytes(take(bytes)?)).map_err(|_| invalid());
+    let table = offset(&mut footer)?;
+    let start = end.checked_sub(offset(&mut footer)?).ok_or_else(invalid)?;
+    let positions = (end - 24).checked_sub(count * 8).ok_or_else(invalid)?;
+    let mut offsets = data.get(positions..end - 24).ok_or_else(invalid)?;
+    let mut rows = data
+        .get(start..start.checked_add(table).filter(|&n| n <= positions).ok_or_else(invalid)?)
+        .ok_or_else(invalid)?;
+    let mut result = Vec::new();
+    for _ in 0..count {
+        if offset(&mut offsets)? != start + table - rows.len() {
+            return Err(invalid());
+        }
+        result.push((row(&mut rows, objects.div_ceil(64))?.to_vec(), row(&mut rows, objects.div_ceil(64))?.to_vec()));
+    }
+    Ok(result)
+}
+
 pub struct Bitmap<H: HashKind> {
+    // Only single-layer indexes; incremental layers use the ordinary walk.
+    groups: Vec<(Vec<u8>, Vec<u8>)>,
     positions: BTreeMap<Id<H>, (u8, usize)>,
     expected: Option<Vec<u64>>,
 }
@@ -139,7 +178,7 @@ impl<H: HashKind> Bitmap<H> {
                     |id, _| names.push(id),
                     |sum, count| sums.push((sum, count)),
                 )?;
-                let mut bitmap = Self { positions: BTreeMap::new(), expected: None };
+                let mut bitmap = Self { positions: BTreeMap::new(), groups: Vec::new(), expected: None };
                 for (sum, count) in sums {
                     let path = layers.join(format!("multi-pack-index-{sum}.bitmap"));
                     if !path.is_file() {
@@ -210,7 +249,9 @@ impl<H: HashKind> Bitmap<H> {
                     }
                     midx(store, dir, checksum)?
                 };
-                let mut bitmap = Self { positions: BTreeMap::new(), expected: None };
+                let mut bitmap = Self { positions: BTreeMap::new(), groups: Vec::new(), expected: None };
+                let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);
+                bitmap.groups = groups(&data, flags, names.len(), entries)?;
                 bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test)?;
                 return Ok(Some(bitmap));
             }
@@ -278,6 +319,46 @@ impl<H: HashKind> Bitmap<H> {
                 return Ok(());
             }
         }
+        Ok(())
+    }
+
+    pub fn fill(&self, commits: &[Id<H>], mut include: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
+        let mut satisfied = 0;
+        if !self.groups.is_empty() {
+            let mut reached = vec![0u64; self.positions.len().div_ceil(64)];
+            for id in commits {
+                if let Some(&(_, pos)) = self.positions.get(id) {
+                    reached[pos / 64] |= 1 << (pos % 64);
+                }
+            }
+            let mut mask = vec![0u64; reached.len()];
+            let mut covered = vec![0u64; reached.len()];
+            for (members, closure) in &self.groups {
+                mask.fill(0);
+                xor(members, &mut mask)?;
+                if mask.iter().zip(&reached).any(|(m, r)| m & !r != 0) {
+                    continue;
+                }
+                mask.fill(0);
+                xor(closure, &mut mask)?;
+                for (word, bits) in covered.iter_mut().zip(&mask) {
+                    *word |= bits;
+                }
+                satisfied += 1;
+            }
+            for (&id, &(kind, pos)) in &self.positions {
+                if covered[pos / 64] & (1 << (pos % 64)) != 0 {
+                    match kind {
+                        1 => include(id, ObjectKind::Tree)?,
+                        2 => include(id, ObjectKind::Blob)?,
+                        _ => (),
+                    }
+                }
+            }
+        }
+        fori_core::trace::number("bitmap", "pseudo_merges_satisfied", satisfied);
+        // The complete commit walk supplies membership; no cascade is needed.
+        fori_core::trace::number("bitmap", "pseudo_merges_cascades", 0);
         Ok(())
     }
 

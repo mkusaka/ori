@@ -39,6 +39,7 @@ pub(crate) struct Listing<'a> {
     filter_provided: bool,
     print_omitted: bool,
     missing: objects::Missing,
+    fetch_missing: bool,
     missing_only: bool,
     no_names: bool,
     bitmap: bool,
@@ -391,6 +392,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let filter_provided = flags.clone().any(|a| a == "--filter-provided-objects");
     let print_omitted = flags.clone().any(|a| a == "--filter-print-omitted");
     let mut missing = objects::Missing::Error;
+    let fetch_missing = flags.clone().any(|a| a == "--missing=error");
     let missing_only = flags.clone().any(|s| s == "--missing-only");
     if missing_only && flags.clone().any(|s| matches!(s.as_bytes(), b"--count" | b"--disk-usage")) {
         return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
@@ -496,6 +498,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--missing-only" => (),
                 b"--missing=error" => missing = objects::Missing::Error,
                 b"--missing=allow-any" => missing = objects::Missing::Allow,
+                b"--missing=allow-promisor" => missing = objects::Missing::Promisor,
                 b"--missing=print" => missing = objects::Missing::Print,
                 b"--missing=print-info" => missing = objects::Missing::Info,
                 b"--no-filter" | b"--filter-print-omitted" => (),
@@ -587,7 +590,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.objects |= test_bitmap;
     list.disk_usage = disk_usage;
     list.bitmap = bitmap
-        && !list.count
+        && list.search.is_none()
+        && !filtered
+        && !list.revs.contains(&b"--indexed-objects".as_slice())
         && !disk_usage
         && !list.sides
         && !list.has_paths()
@@ -652,6 +657,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("missing object walk options"));
     }
     list.missing = missing;
+    list.fetch_missing = fetch_missing
+        && missing == objects::Missing::Error
+        && !checking
+        && list.objects
+        && !filtered
+        && !list.has_paths()
+        && crate::fsck::has_promisor(ctx)?;
     if list.revs.is_empty() && !stdin {
         return Ok(ExitStatus::Usage);
     }
@@ -669,8 +681,8 @@ fn show<H: HashKind>(
     single: Option<&[u8]>,
 ) -> Result<ExitStatus> {
     let mut store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
-    // Only a plain object argument can trigger this fetch: in particular,
-    // --missing and physical connectivity walks must never install a pack.
+    // Explicit --missing=error fetches tree contents later, after parsing.
+    // Physical connectivity walks must never install a pack.
     if let Some(id) = single.and_then(fori_core::Id::<H>::from_hex)
         && crate::submodule::children::partial(&ctx.repo)
     {
@@ -739,7 +751,7 @@ fn show<H: HashKind>(
         }
         None
     };
-    let index = if list.bitmap || list.test_bitmap {
+    let index = if list.bitmap && history.allows_bitmap() || list.test_bitmap {
         let test = if list.test_bitmap {
             let [tip] = range.tips.as_slice() else { return Err(Error::invalid("expected one commit")) };
             Some(*tip)
@@ -747,21 +759,38 @@ fn show<H: HashKind>(
             None
         };
         let direct = match range.tips.as_slice() {
-            [id] if range.negative.is_empty() && !filtered && objects.as_ref().is_none_or(|o| o.commits_only()) => {
+            [id, rest @ ..]
+                if rest.iter().all(|other| other == id)
+                    && range.negative.is_empty()
+                    && !filtered
+                    && objects.as_ref().is_none_or(|o| o.commits_only()) =>
+            {
                 Some(*id)
             }
             _ => None,
         };
-        let index =
-            fori_history::Bitmap::open(&store, test.or(direct), ctx.repo.config.boolean("core.multipackindex", true)?)?;
+        let use_midx = ctx.repo.config.boolean("core.multipackindex", true)?;
+        let index = match fori_history::Bitmap::open(&store, test.or(direct), use_midx) {
+            Ok(index) => index,
+            Err(e) if test.is_none() => {
+                eprintln!("error: {e}");
+                None
+            }
+            Err(e) => return Err(e),
+        };
         if let Some(index) = &index {
             if let Some(tip) = test {
                 if !index.indexed() {
                     return Err(Error::invalid(format!("commit '{tip}' doesn't have an indexed bitmap")));
                 }
             } else if index.indexed() {
-                for id in index.reachable(list.objects)? {
-                    ctx.line(id.hex().as_bytes())?;
+                fori_core::trace::number("bitmap", "bitmap/hits", 1);
+                if list.count {
+                    ctx.line(index.count(list.objects)?.to_string().as_bytes())?;
+                } else {
+                    for id in index.reachable(list.objects)? {
+                        ctx.line(id.hex().as_bytes())?;
+                    }
                 }
                 return Ok(ExitStatus::Success);
             }
@@ -775,7 +804,10 @@ fn show<H: HashKind>(
     };
     let collect = index.is_some() || list.disk_usage;
     let mut ids = Vec::new();
-    if collect && let Some(o) = &mut objects {
+    if collect
+        && !list.count
+        && let Some(o) = &mut objects
+    {
         o.ids = Some(Vec::new());
     }
     let mut left = HashSet::new();
@@ -857,7 +889,7 @@ fn show<H: HashKind>(
     let mut abbreviations = store.abbreviation_reader();
     let mut widths = Vec::new();
     let mut bytes = Vec::new();
-    let mut packs = if list.unpacked { objects::packs(&store)? } else { Vec::new() };
+    let mut packs = if list.unpacked { objects::packs(&store, false)? } else { Vec::new() };
     if let Some(o) = &mut objects {
         o.packs = std::mem::take(&mut packs);
     }
@@ -1004,7 +1036,16 @@ fn show<H: HashKind>(
             o.finish(&store, ctx)?;
         }
     }
+    if list.count && index.is_some() {
+        total = ids.len();
+    }
     if let Some(mut o) = objects {
+        if list.count
+            && range.negative.is_empty()
+            && let Some(index) = &index
+        {
+            index.fill(&ids, |id, kind| o.covered(id, kind))?;
+        }
         for &id in walk.missing_parents() {
             o.absent(id, fori_core::ObjectKind::Commit);
         }
@@ -1020,7 +1061,7 @@ fn show<H: HashKind>(
             total = total.saturating_add(count);
         }
     }
-    if let Some(index) = index {
+    if let Some(index) = index.filter(|_| !list.count || list.test_bitmap) {
         index.finish(&mut ids, &store)?;
         if list.test_bitmap {
             eprintln!("OK!");

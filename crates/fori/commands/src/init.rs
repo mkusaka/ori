@@ -266,6 +266,9 @@ fn existing_config(git: &Path) -> Result<Config> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => (),
         Err(e) => return Err(Error::io("read", file, e)),
     }
+    if config.raw("extensions.compatobjectformat").is_some() {
+        return Err(Error::unsupported("repository extension: compatObjectFormat"));
+    }
     Ok(config)
 }
 
@@ -334,6 +337,23 @@ impl Options<'_> {
         let mut moving = None;
         if dot.is_symlink() || git.is_symlink() {
             return Err(Error::unsupported("init through a symbolic git directory"));
+        }
+        // Standalone init can address a bare repository as a worktree or vice versa.
+        if !self.bare && root.join("HEAD").is_file() && root.join("objects").is_dir() {
+            existing_config(root)?;
+        }
+        if (self.bare || target.is_some()) && (git.join(".git").is_file() || git.join(".git/HEAD").is_file()) {
+            fori_repo::Repository::discover_with(
+                &git,
+                &fori_repo::DiscoverOptions {
+                    git_dir: Some(&git.join(".git")),
+                    worktree: Some(&git),
+                    overrides: self.overrides,
+                },
+            )?;
+        }
+        if target.is_some() && dot.exists() {
+            existing_config(&git)?;
         }
         if self.origin.is_none() && !self.bare && (dot.is_file() || dot.join("HEAD").is_file()) {
             let repo = fori_repo::Repository::discover_with(

@@ -12,6 +12,7 @@ pub(super) enum Missing {
     #[default]
     Error,
     Allow,
+    Promisor,
     Print,
     Info,
 }
@@ -36,7 +37,7 @@ struct Pending<H: HashKind> {
     depth: usize,
 }
 
-pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>) -> Result<Vec<fori_odb::PackIndex<H>>> {
+pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, promised_only: bool) -> Result<Vec<fori_odb::PackIndex<H>>> {
     let mut indexes = Vec::new();
     for dir in store.dirs() {
         let pack = dir.join("pack");
@@ -48,6 +49,9 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>) -> Result<Vec<fori_odb:
         for entry in entries {
             let path = entry.map_err(|e| Error::io("list", &pack, e))?.path();
             if path.extension().is_some_and(|ext| ext == "idx") && path.with_extension("pack").is_file() {
+                if promised_only && !path.with_extension("promisor").is_file() {
+                    continue;
+                }
                 let bytes = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
                 indexes.push(fori_odb::PackIndex::parse(path.with_extension("pack"), bytes)?);
             }
@@ -71,8 +75,9 @@ pub(super) struct Objects<H: HashKind> {
     tags: Vec<Id<H>>,
     direct: Vec<(Id<H>, ObjectKind, Vec<u8>)>,
     missing: Missing,
+    fetch_missing: bool,
     missing_only: bool,
-    absent: BTreeMap<Id<H>, Vec<u8>>,
+    absent: BTreeMap<Id<H>, (usize, Vec<u8>)>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
@@ -109,6 +114,7 @@ impl<H: HashKind> Objects<H> {
             tags: Vec::new(),
             direct: Vec::new(),
             missing: list.missing,
+            fetch_missing: list.fetch_missing,
             missing_only: list.missing_only,
             absent: BTreeMap::new(),
             path: Vec::new(),
@@ -179,7 +185,8 @@ impl<H: HashKind> Objects<H> {
                     && let Ok(id) = Id::<H>::parse(name)
                     && !present(store, &id)?
                 {
-                    result.absent.entry(id).or_default();
+                    let serial = result.absent.len();
+                    result.absent.entry(id).or_insert((serial, Vec::new()));
                     continue;
                 }
                 let rev = revision::resolve::<H>(ctx, name)?;
@@ -351,7 +358,8 @@ impl<H: HashKind> Objects<H> {
         }
     }
     pub(super) fn absent(&mut self, id: Id<H>, kind: ObjectKind) {
-        let info = self.absent.entry(id).or_default();
+        let serial = self.absent.len();
+        let (_, info) = self.absent.entry(id).or_insert((serial, Vec::new()));
         if self.missing != Missing::Info || !info.is_empty() {
             return;
         }
@@ -404,6 +412,13 @@ impl<H: HashKind> Objects<H> {
         }
         self.omit(id);
         false
+    }
+
+    pub(super) fn covered(&mut self, id: Id<H>, kind: ObjectKind) -> Result<()> {
+        if self.visit(id, kind)? {
+            self.record(id, kind, 0)?;
+        }
+        Ok(())
     }
 
     fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) -> Result<()> {
@@ -595,7 +610,74 @@ impl<H: HashKind> Objects<H> {
         self.record(id, ObjectKind::Blob, size)
     }
 
+    // Only direct links from promisor packs are promises. A missing link
+    // from a locally written tree must still fail in a partial repository.
+    fn check_promises(&mut self, store: &ObjectStore<H>, ctx: &Context<'_>) -> Result<()> {
+        let mut buf = Vec::new();
+        if crate::fsck::has_promisor(ctx)? {
+            for pack in packs(store, true)? {
+                pack.verify_checksum()?;
+                for i in 0..pack.count() {
+                    let id = pack.id(i)?;
+                    if store.header(&id)?.0 == ObjectKind::Blob {
+                        continue;
+                    }
+                    let kind = store.read(&id, &mut buf)?;
+                    crate::fsck::links::<H>(kind, &buf, false, |child, _| {
+                        self.absent.remove(&child);
+                    })?;
+                    if self.absent.is_empty() {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        if let Some(id) = self.absent.keys().next() {
+            return Err(fori_core::Reason::Missing(id.to_string()).into());
+        }
+        Ok(())
+    }
+
+    // Each lazy request creates a separately observable promisor pack.
+    fn fetch(&self, ctx: &Context<'_>) -> Result<ObjectStore<H>> {
+        let mut store = ctx.display_objects::<H>()?;
+        let mut seen = HashSet::new();
+        let mut trees = self.roots.clone();
+        let mut blobs = Vec::new();
+        let mut buf = Vec::new();
+        let mut depth = 0;
+        while !trees.is_empty() || !blobs.is_empty() {
+            if depth > self.max_depth && !trees.is_empty() {
+                return Err(Error::invalid("exceeded maximum allowed tree depth"));
+            }
+            trees.retain(|id| !self.seen.contains_key(id) && seen.insert(*id));
+            blobs.extend_from_slice(&trees);
+            for &id in &blobs {
+                if !present(&store, &id)? && crate::transfer::promisor::ensure(ctx, &store, vec![id])? {
+                    store = ctx.display_objects()?;
+                }
+            }
+            blobs.clear();
+            for id in std::mem::take(&mut trees) {
+                if store.read(&id, &mut buf)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected tree"));
+                }
+                crate::fsck::links::<H>(ObjectKind::Tree, &buf, false, |child, kind| {
+                    if kind == ObjectKind::Tree {
+                        trees.push(child);
+                    } else if !self.seen.contains_key(&child) && seen.insert(child) {
+                        blobs.push(child);
+                    }
+                })?;
+            }
+            depth += 1;
+        }
+        Ok(store)
+    }
+
     pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
+        let fetched = self.fetch_missing.then(|| self.fetch(ctx)).transpose()?;
+        let store = fetched.as_ref().unwrap_or(store);
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
             while !self.seen.contains_key(&id) {
@@ -634,8 +716,22 @@ impl<H: HashKind> Objects<H> {
             result?;
             self.bytes.clear();
         }
+        if self.missing == Missing::Promisor && !self.absent.is_empty() {
+            self.check_promises(store, ctx)?;
+        }
         if matches!(self.missing, Missing::Print | Missing::Info) {
-            for (id, info) in std::mem::take(&mut self.absent) {
+            // rev-list initializes its oidmap for 16K entries; hashmap.c
+            // iterates buckets in ascending order and prepends collisions.
+            let mut absent: Vec<_> = std::mem::take(&mut self.absent).into_iter().collect();
+            let mut buckets = 65536usize;
+            while absent.len() > buckets * 4 / 5 {
+                buckets *= 4;
+            }
+            absent.sort_unstable_by_key(|(id, (serial, _))| {
+                let hash = u32::from_ne_bytes(id.as_bytes()[..4].try_into().expect("object ID"));
+                (hash as usize & (buckets - 1), std::cmp::Reverse(*serial))
+            });
+            for (id, (_, info)) in absent {
                 if !self.missing_only {
                     self.bytes.push(b'?');
                 }

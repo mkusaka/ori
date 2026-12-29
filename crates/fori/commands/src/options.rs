@@ -447,7 +447,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             }
             return standalone(run, out);
         }
-        Needs::Repository(run) => (run, discover()?),
+        Needs::Repository(run) => match discover() {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg.starts_with("invalid value for 'extensions.refstorage':")) =>
+            {
+                eprintln!("error: {e}");
+                return Ok(ExitStatus::Fatal);
+            }
+            result => (run, result?),
+        },
         Needs::RepositoryIfThere(run, fallback) => match discover() {
             Ok(_) if diff_help => return Ok(crate::help::repository_diff_usage()),
             Ok(repo) => (run, repo),
