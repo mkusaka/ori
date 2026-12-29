@@ -467,7 +467,10 @@ jobs:
               if [[ "$FLOOR" == true ]]; then flags+=(--static "$VARIANT"); else flags+=(--variant "$VARIANT"); fi
             fi
           fi
-          if [[ -n "$OPS" ]]; then
+          if [[ $GITHUB_REF_NAME == fori-ci/profile-start-order-history-* ]]; then
+            test -n "${VARIANT:-}"
+            flags+=(--size linux --ops version head rev-list-count log log-path show)
+          elif [[ -n "$OPS" ]]; then
             read -ra names <<< "$OPS"
             flags+=(--ops "${names[@]}")
           fi

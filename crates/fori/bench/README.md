@@ -57,6 +57,26 @@ Allow two 20-minute waves at ten concurrent slots, five minutes to plan and
 15 to join, excluding queue delays. Check both per-system summaries for ten
 valid rows. The plain-only selection is not a complete DESIGN verdict.
 
+Compare two completed runs offline from `bench/`:
+`python3 hour_compare.py ubuntu-24.04-arm BEFORE AFTER` (or `macos-26`).
+Each directory needs the run's artifact list (`artifacts.json`, with an
+`artifacts` array) and the named `raw-*.zip` files for the selected system.
+Use trusted manifests. The tool checks SHA-256 digests, one run and revision
+per set, distinct artifact IDs, the exact two shards and all five replicas,
+start counts, valid pairs and network observations. It rejects incomplete
+or expanded schedules. Change is the new Git/fori ratio divided by the old;
+above one favors the new result. Resample jobs then pairs independently for
+each run, not by matching replica numbers across runners. Read both clients'
+absolute times too. A ratio change alone does not isolate a patch's effect.
+Service details follow each run in shard order (kernel then Go, replicas 1–5).
+
+For the corresponding ARM transfer profiles use
+`python3 hour_compare.py transfer BEFORE AFTER` with the manifests and all
+three `transfer-profile-*.zip` files per run. These are ratios of full-command
+medians (five independent starts per client, not paired samples). Compare
+fori's process-tree `pread64` totals separately from successful receiver
+pack/index reads and untimed closure visits. A dash means unavailable, not zero.
+
 For all seven groups and the shortfalls from run 52509511730, use
 `fori-ci/bench-hour-perf13-1` instead. Preview with
 `GITHUB_REF_NAME=fori-ci/bench-hour-perf13-1 python3 shards.py bench --runners`.
@@ -302,7 +322,8 @@ Dispatch **fori profile** with `startup` checked, or push `fori-ci/profile-start
 `startup.py --a "$FORI_GIT" --b "$FORI"` compares fresh processes on one small
 fixture. `--ops` accepts `version`, `discover`, `head`, `log-1`, `show`,
 `merge-base`, `for-each-ref`, `config-get`, `status-clean`, `symbolic-ref`,
-`show-ref`, `branch`, `tag`. Version and repository
+`show-ref`, `branch`, `tag`, `log-20` and the opt-in `rev-list-count`,
+`log`, `log-path` from the warm benchmark. Version and repository
 discovery are controls, not quantities subtracted from command times. The panel
 checks output equality, takes 20 alternating pairs (one for tiny), and counts
 work in separate passes. Linux retains Cachegrind function reports, loader
@@ -330,6 +351,12 @@ Compare with the ordinary whole-process strace, not with debugged timings.
 `rustc -O -Cpanic=abort` binaries alongside `git --version` and `fori --version`
 on each runner. `startup.py --floor` reports wait4 minor and major faults,
 peak RSS, `floor.json` samples and ELF or Mach-O metadata in `images.json`.
+Unlike the two-client panel, the floor includes up to five programs. Rotate
+which starts first and reverse every other round. Finish complete cycles so
+all images occupy each slot equally often and each pair starts in each order
+an equal number of times. That takes 20 rounds for two or five programs and
+24 for three or four (one for tiny). Sample `position` is zero-based within
+the round. Keep the sample arrays in round order, not sorted by duration.
 Faults are not distinct pages touched. The GNU jobs additionally compare a
 non-PIE static image (`--static PATH`) against the production static PIE,
 using a separate target directory. Memcheck cannot interpose static malloc:
@@ -385,3 +412,15 @@ functions reached by more commands first, retaining address order within
 bands. The workflow checks symbol coverage and order before timing on the
 small fixture. Counts of 4 KiB pages containing function starts are layout
 diagnostics, not measured page faults. No production build uses this order.
+
+`fori-ci/profile-start-order-history-*` replaces the small measurement fixture
+with the pinned shallow Linux snapshot and the warm panel's synthetic history.
+The training commands remain unchanged. Compare version and HEAD controls to
+held-out `rev-list --count HEAD`, `log`, `log -- bench-history` and `show`.
+The profile uses single starts even where the hour benchmark batches starts.
+For `--variant`, `paired.json` and the summary show medians of within-round
+wall ratios (higher favors the denominator), plus variant minus baseline
+wall and CPU in microseconds and fault counts. These are not ratios of
+medians. Inspect raw samples by position, the independent instruction and
+file probes, and linkage before attributing a difference to layout. A single
+runner cannot establish the speed gate.

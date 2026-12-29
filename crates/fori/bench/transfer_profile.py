@@ -191,15 +191,19 @@ def syscalls(cmd, root):
     return result
 
 
+def operations(size):
+    ops = ["clone-local", "clone-ssh"] if size != "go" else []
+    if size != "go-200":
+        ops.append('fetch-local-much')
+        ops.extend(label for label in bench.LABELS if label.startswith(('push-', 'fetch-ssh-')))
+    return ops
+
+
 def profile(args, root):
     bench.environment(root)
     repo = bench.fixture(args.size, root, args.cache)
     exe = None if args.smoke else bench.launcher(root)
-    ops = ["clone-local", "clone-ssh"] if args.size != "go" else []
-    if args.size != "go-200":
-        ops.append('fetch-local-much')
-        ops.extend(label for label in bench.LABELS if label.startswith(('push-', 'fetch-ssh-')))
-    for _, label, _, data, command, save in bench.workloads(repo, root, ops):
+    for _, label, _, data, command, save in bench.workloads(repo, root, operations(args.size)):
         restore = save("base")
         push = label.startswith("push-")
         peer = Path.cwd().parent / "receiver"

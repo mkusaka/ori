@@ -239,6 +239,29 @@ fn path_pages_keep_parent_bodies() -> Test {
 }
 
 #[test]
+fn overlapping_tips_keep_git_order_across_walks() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    let mut input = String::new();
+    for _ in 0..130 {
+        input.push_str("commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\n\n");
+    }
+    repo.git(&["fast-import", "--quiet"], &input)?;
+    let store = repo.store::<Sha1>()?;
+    let mut history = History::new(&store, Overrides::default());
+    let all = repo.list::<Sha1>(&["rev-list", "HEAD"])?;
+    let tips = [all[0], all[64], all[0]];
+    let expected = repo.list::<Sha1>(&["rev-list", "HEAD", "HEAD~64", "HEAD"])?;
+    assert_eq!(history.walk(&tips, Options::default())?.collect::<fori_core::Result<Vec<_>>>()?, expected);
+    // Re-enter at a high position, then exclude the same commit from another walk.
+    let tail = history.walk(&all[128..129], Options::default())?.collect::<fori_core::Result<Vec<_>>>()?;
+    assert_eq!(tail, all[128..]);
+    let range = history.excluding(&all[..1], &all[128..129], Options::default())?;
+    assert_eq!(range.collect::<fori_core::Result<Vec<_>>>()?, all[..128]);
+    assert_eq!(history.object_reads(), all.len());
+    Ok(())
+}
+
+#[test]
 fn first_page() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();

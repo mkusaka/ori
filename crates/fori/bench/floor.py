@@ -1,6 +1,7 @@
 """Controls for startup.py. All binaries run in the same fixture on one runner."""
 
 import json
+import math
 import os
 import pwd
 import re
@@ -210,6 +211,50 @@ def version_deltas(rows, summarize):
             ]
 
 
+def orders(sides, tiny):
+    if tiny:
+        yield sides
+        return
+    # Complete whole cycles: each image gets each slot and precedes every peer equally.
+    for _ in range(math.ceil(20 / (2 * len(sides)))):
+        for offset in range(len(sides)):
+            order = sides[offset:] + sides[:offset]
+            yield order
+            yield order[::-1]
+
+
+def comparison(arms):
+    git, base, variant = (arms[key]['samples'] for key in ('git', 'fori', 'variant'))
+    if not git or len(git) != len(base) or len(base) != len(variant):
+        raise ValueError('incomplete startup rounds')
+    for samples in (git, base, variant):
+        for sample in samples:
+            if not math.isfinite(sample['wall_ns']) or sample['wall_ns'] <= 0:
+                raise ValueError('invalid startup duration')
+
+    def ratio(a, b):
+        return statistics.median(x['wall_ns'] / y['wall_ns'] for x, y in zip(a, b))
+
+    def delta(key):
+        return statistics.median(y[key] - x[key] for x, y in zip(base, variant))
+
+    return dict(rounds=len(git), git_over_fori=ratio(git, base), git_over_variant=ratio(git, variant),
+                fori_over_variant=ratio(base, variant), wall_us=delta('wall_ns') / 1000,
+                cpu_us=delta('cpu_s') * 1e6, minor_faults=delta('minor_faults'), major_faults=delta('major_faults'))
+
+
+def report_variant(rows, out):
+    summary = {name: comparison(arms) for name, arms in rows.items()}
+    (out / 'paired.json').write_text(json.dumps(summary, indent=2, allow_nan=False) + '\n')
+    print('\n### Within-round medians (one runner, diagnostic only)\n')
+    print('|Command|Rounds|Git/fori|Git/variant|fori/variant|Variant − fori µs|ΔCPU µs|Δminor|Δmajor|')
+    print('|---|---:|---:|---:|---:|---:|---:|---:|---:|')
+    for name, row in summary.items():
+        print(f"|{name}|{row['rounds']}|{row['git_over_fori']:.3f}|{row['git_over_variant']:.3f}|"
+              f"{row['fori_over_variant']:.3f}|{row['wall_us']:.1f}|{row['cpu_us']:.1f}|"
+              f"{row['minor_faults']}|{row['major_faults']}|")
+
+
 def measure(args, root, launcher, commands, probe, summarize):
     programs = {**controls(root), "git": bench.A, "fori": args.b}
     if args.static:
@@ -248,13 +293,11 @@ def measure(args, root, launcher, commands, probe, summarize):
                 raise RuntimeError(f"{name}: {side} output differs")
             arms[side] = probe(cmd, args.out / f"{name}-{side}", root, False)
             arms[side]["samples"] = []
-        order = list(runs)
-        for i in range(1 if bench.TINY else 20):
-            for side in order:
-                arms[side]["samples"].append(
-                    bench.measure(launcher, runs[side], data, 1, False, faults=True)
-                )
-            order = order[1:] + order[:1]
+        for order in orders(list(runs), bench.TINY):
+            for position, side in enumerate(order):
+                sample = bench.measure(launcher, runs[side], data, 1, False, faults=True)
+                sample['position'] = position
+                arms[side]['samples'].append(sample)
         for side, arm in arms.items():
             for key in ("wall_ns", "minor_faults", "major_faults", "rss_bytes"):
                 arm[key] = statistics.median(s[key] for s in arm["samples"])
@@ -273,6 +316,8 @@ def measure(args, root, launcher, commands, probe, summarize):
             )
         rows[name] = arms
         (args.out / "floor.json").write_text(json.dumps(rows, indent=2))
+    if args.variant:
+        report_variant(rows, args.out)
     if "version" in rows:
         print("\n### Beyond version (same image)\n")
         print("|command|image|ΔIr|Δminor|Δmajor|Δcalls|Δstat|Δread B|")
