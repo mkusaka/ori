@@ -113,35 +113,25 @@ pub(crate) fn prepare<'a, H: HashKind>(
     let mut targets = Vec::new();
     let mut rows = Vec::with_capacity(plan.rows.len());
     let mut head = None;
+    let checked_out = |name: &[u8], path: &std::path::Path| {
+        Error::invalid(format!(
+            "refusing to fetch into branch '{}' checked out at '{}'",
+            String::from_utf8_lossy(name),
+            path.display()
+        ))
+    };
     for row in &plan.rows {
         let dest = row.destination(&plan.destinations).map(RefName::qualified).transpose()?;
         if let Some(name) = dest {
             let bytes = name.as_bytes();
             if bytes.starts_with(b"refs/heads/") {
-                let checked_out = |path: &std::path::Path| {
-                    Error::invalid(format!(
-                        "refusing to fetch into branch '{}' checked out at '{}'",
-                        String::from_utf8_lossy(bytes),
-                        path.display()
-                    ))
-                };
                 if !update_head && let Some(root) = &layout.worktree {
                     if head.is_none() {
                         head = Some(refs.resolve(RefName::new(b"HEAD")?)?.name);
                     }
                     if head.as_deref() == Some(bytes) {
-                        return Err(checked_out(root));
+                        return Err(checked_out(bytes, root));
                     }
-                }
-                if !update_head
-                    && layout
-                        .common_dir
-                        .join("worktrees")
-                        .try_exists()
-                        .map_err(|e| Error::io("stat", "worktrees", e))?
-                    && let Some((root, _)) = crate::branch::change::in_use(ctx, refs, bytes)?
-                {
-                    return Err(checked_out(&root));
                 }
             } else if !bytes.starts_with(b"refs/")
                 || bytes.starts_with(b"refs/bisect/")
@@ -161,8 +151,9 @@ pub(crate) fn prepare<'a, H: HashKind>(
             action: Mapping { force: force || row.force, wildcard: row.wildcard },
         });
     }
-    if !update_head {
-        check_head_aliases(ctx, refs, targets.iter().map(|name| name.as_bytes()))?;
+    if !update_head && let Some((name, root)) = occupied_branch(ctx, refs, targets.iter().map(|name| name.as_bytes()))?
+    {
+        return Err(checked_out(name, &root));
     }
     let mut page = RefPage::default();
     let next = refs.read_batch(Query::Candidates(&targets), &mut page)?;
@@ -278,69 +269,29 @@ pub(crate) enum Publication {
     DryRun,
 }
 
-// A loose ref may be reachable through a differently spelled worktree HEAD.
-// shortcut: fold into branch::change::in_use_batch when it handles physical aliases.
-fn check_head_aliases<'a, H: HashKind>(
+fn occupied_branch<'a, H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     names: impl Iterator<Item = &'a [u8]>,
-) -> Result<()> {
-    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
-    let layout = &ctx.repo.layout;
-    let mut branches = names.filter(|name| name.starts_with(b"refs/heads/")).peekable();
-    if layout.ref_storage != fori_repo::RefStorage::Files || branches.peek().is_none() {
-        return Ok(());
-    }
-    let identity = |name: &[u8]| {
-        let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(name));
-        match path.symlink_metadata() {
-            Ok(meta) => Ok(meta.is_file().then(|| (meta.dev(), meta.ino()))),
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
-            Err(e) => Err(Error::io("inspect branch", path, e)),
-        }
-    };
-    let mut heads = HashMap::new();
-    for wt in crate::worktree::registrations(ctx)?.into_iter().filter(|wt| !wt.bare) {
-        let head = refs.resolve(RefName::new(&wt.head)?)?.name;
-        if head.starts_with(b"refs/heads/")
-            && let Some(id) = identity(&head)?
-        {
-            heads.insert(id, wt.root);
-        }
-    }
-    if !heads.is_empty() {
-        for name in branches {
-            if let Some(id) = identity(name)?
-                && let Some(root) = heads.get(&id)
-            {
-                return Err(Error::invalid(format!(
-                    "refusing to change branch '{}' checked out at '{}'",
-                    String::from_utf8_lossy(name),
-                    root.display()
-                )));
-            }
-        }
-    }
-    Ok(())
+) -> Result<Option<(&'a [u8], std::path::PathBuf)>> {
+    let branches: Vec<_> = names.filter(|name| name.starts_with(b"refs/heads/")).collect();
+    let owners = crate::branch::change::in_use_batch(ctx, refs, &branches)?;
+    Ok(branches.into_iter().zip(owners).find_map(|(name, owner)| owner.map(|(root, _)| (name, root))))
 }
 
 pub(crate) fn check_prune<'a, H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
-    names: impl Iterator<Item = &'a [u8]> + Clone,
+    names: impl Iterator<Item = &'a [u8]>,
 ) -> Result<()> {
-    for name in names.clone() {
-        if name.starts_with(b"refs/heads/")
-            && let Some((root, _)) = crate::branch::change::in_use(ctx, refs, name)?
-        {
-            return Err(Error::invalid(format!(
-                "refusing to prune branch '{}' used by worktree at '{}'",
-                String::from_utf8_lossy(name),
-                root.display()
-            )));
-        }
+    if let Some((name, root)) = occupied_branch(ctx, refs, names)? {
+        return Err(Error::invalid(format!(
+            "refusing to prune branch '{}' used by worktree at '{}'",
+            String::from_utf8_lossy(name),
+            root.display()
+        )));
     }
-    check_head_aliases(ctx, refs, names)
+    Ok(())
 }
 
 // Push and prune report a null old ID to reference-transaction. Keep the
