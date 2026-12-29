@@ -143,7 +143,14 @@ impl<R: Read> Reader<R> {
         }
         let received = packet(n, body);
         if let Some(send) = fori_core::trace::packet_sink() {
-            send(false, received.trace_bytes());
+            send(
+                false,
+                if body.starts_with(b"promisor-remote=") {
+                    b"promisor-remote=<redacted>"
+                } else {
+                    received.trace_bytes()
+                },
+            );
         }
         Ok(received)
     }

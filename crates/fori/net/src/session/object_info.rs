@@ -6,7 +6,7 @@ use std::io::{self, BufReader};
 impl Negotiated {
     /// A metadata query must never fetch the objects or trust a reordered reply.
     pub fn object_info<H: HashKind>(mut self, ids: &[Id<H>]) -> io::Result<Vec<Option<(ObjectKind, u64)>>> {
-        if !matches!(self.greeting, Greeting::V2(_)) {
+        if !matches!(self.greeting, Greeting::V2 { .. }) {
             return Err(invalid("object-info requires protocol v2"));
         }
         if !self.caps.object_info {

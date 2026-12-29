@@ -112,24 +112,7 @@ pub(super) fn cruft<H: HashKind>(
     }
     let mut staged = Vec::new();
     for name in &fresh {
-        let rest = name.strip_prefix(b".tmp-").and_then(|n| n.strip_suffix(b".pack")).ok_or_else(|| unknown(name))?;
-        let mut parts = rest.splitn(2, |&c| c == b'-');
-        let (Some(pid), Some(hash)) = (parts.next(), parts.next().and_then(|n| n.strip_prefix(b"pack-"))) else {
-            return Err(unknown(name));
-        };
-        if pid.is_empty() || !pid.iter().all(u8::is_ascii_digit) || Id::<H>::from_hex(hash).is_none() {
-            return Err(unknown(name));
-        }
-        let path = root.join("pack").join(std::ffi::OsStr::from_bytes(name));
-        for file in [path.clone(), path.with_extension("idx")] {
-            let stamp = prune_packed::Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing staged pack"))?;
-            staged.push((file, stamp));
-        }
-        let catalog = crate::verify_pack::index::<H>(&path)?;
-        if catalog.checksum().hex().as_bytes() != hash {
-            return Err(Error::corrupt("staged pack name mismatch"));
-        }
-        catalog.verify_contents()?;
+        let catalog = staged_pack::<H>(root, name, &mut staged)?.ok_or_else(|| unknown(name))?;
         for row in 0..catalog.count() {
             live.insert(catalog.id(row)?);
         }
@@ -149,9 +132,39 @@ pub(super) fn cruft<H: HashKind>(
     Ok(result)
 }
 
+// Git repack-filtered.c names its finished but unpublished output as a negative input.
+fn staged_pack<H: HashKind>(
+    root: &std::path::Path,
+    name: &[u8],
+    stamps: &mut Vec<(PathBuf, prune_packed::Stamp)>,
+) -> Result<Option<fori_odb::PackIndex<H>>> {
+    let Some(rest) = name.strip_prefix(b".tmp-").and_then(|n| n.strip_suffix(b".pack")) else { return Ok(None) };
+    let mut parts = rest.splitn(2, |&c| c == b'-');
+    let (Some(pid), Some(hash)) = (parts.next(), parts.next().and_then(|n| n.strip_prefix(b"pack-"))) else {
+        return Ok(None);
+    };
+    if pid.is_empty() || !pid.iter().all(u8::is_ascii_digit) || Id::<H>::from_hex(hash).is_none() {
+        return Ok(None);
+    }
+    let path = root.join("pack").join(std::ffi::OsStr::from_bytes(name));
+    for file in [path.clone(), path.with_extension("idx")] {
+        let stamp = prune_packed::Stamp::get(&file)?.ok_or_else(|| Error::invalid("missing staged pack"))?;
+        stamps.push((file, stamp));
+    }
+    let catalog = crate::verify_pack::index::<H>(&path)?;
+    if catalog.checksum().hex().as_bytes() != hash {
+        return Err(Error::corrupt("staged pack name mismatch"));
+    }
+    catalog.verify_checksum()?;
+    catalog.verify_contents()?;
+    Ok(Some(catalog))
+}
+
 #[derive(Default)]
 pub(super) struct Sources<H: HashKind> {
     excluded: Vec<prune_packed::Pack<H>>,
+    staged: Vec<fori_odb::PackIndex<H>>,
+    stamps: Vec<(PathBuf, prune_packed::Stamp)>,
     pub(super) promised: HashSet<Id<H>>,
 }
 
@@ -250,6 +263,16 @@ impl<H: HashKind> Sources<H> {
             }
             sources.promised.insert(id);
         }
+        for name in &negative {
+            if !plan.follow
+                && !positive.contains(name)
+                && !found.contains(name)
+                && let Some(pack) = staged_pack(&ctx.repo.layout.objects_dir, name, &mut sources.stamps)?
+            {
+                sources.staged.push(pack);
+                found.insert(name.clone());
+            }
+        }
         if let Some(name) = positive.union(&negative).chain(&open).find(|name| !found.contains(*name)) {
             return Err(Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name))));
         }
@@ -336,7 +359,7 @@ impl<H: HashKind> Sources<H> {
     // not override a duplicate in a kept pack or an alternate.
     pub(super) fn filter(&self, store: &ObjectStore<H>, plan: &Plan, ids: &mut Vec<Id<H>>) -> Result<()> {
         let missing = plan.revs && plan.missing != Missing::Error;
-        if !missing && self.excluded.is_empty() && !plan.local {
+        if !missing && self.excluded.is_empty() && self.staged.is_empty() && !plan.local {
             return Ok(());
         }
         let mut path = PathBuf::new();
@@ -352,8 +375,8 @@ impl<H: HashKind> Sources<H> {
                     }
                 }
             }
-            for pack in &self.excluded {
-                if pack.catalog.find(&id)?.is_some() {
+            for catalog in self.excluded.iter().map(|p| &p.catalog).chain(&self.staged) {
+                if catalog.find(&id)?.is_some() {
                     continue 'objects;
                 }
             }
@@ -369,7 +392,8 @@ impl<H: HashKind> Sources<H> {
             kept += 1;
         }
         ids.truncate(kept);
-        if !self.excluded.iter().all(|p| p.unchanged()) {
+        if !self.excluded.iter().all(|p| p.unchanged()) || !self.stamps.iter().all(|(path, stamp)| stamp.matches(path))
+        {
             return Err(Error::invalid("excluded pack changed during selection"));
         }
         Ok(())

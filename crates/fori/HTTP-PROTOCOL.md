@@ -15,7 +15,7 @@ One child per session, cwd of caller, no arguments. stdin parent→child, stdout
 
 Bit 5 adds three u32 values (`http.maxRetries`, `http.retryAfter`, `http.maxRetryTime`) followed by 25 bytes of `http.retryStatusCodes` bits. Status 400 + n is bit n % 8 of byte n / 8, least significant bit first. Defaults: 0 retries, 10 seconds, 300 seconds per wait, 429 only. Empty status list disables retries. Authentication and not-found responses are not status retries. The parent applies URL matching and `GIT_HTTP_MAX_RETRIES`, `GIT_HTTP_RETRY_AFTER`, `GIT_HTTP_MAX_RETRY_TIME`, `GIT_HTTP_RETRY_STATUS_CODES` overrides.
 
-GET and upload-pack POST can retry before returning any response body. Retry-After seconds (including zero) or GMT date take precedence over capped exponential backoff. A server delay or initial backoff above the limit fails rather than sleeping. The exchange deadline still applies. Before a chunked POST the helper sends a flush-only `0000` authentication probe with no Git-Protocol header. Never replay an actual receive-pack update, including for authentication or redirects.
+GET and upload-pack POST can retry before returning any response body. Retry-After seconds (including zero) or GMT date take precedence over capped exponential backoff. A server delay or initial backoff above the limit fails rather than sleeping. The exchange deadline still applies. Before a chunked POST or any receive-pack update the helper sends a flush-only `0000` authentication probe with no Git-Protocol header. Never replay an actual receive-pack update, including for authentication or redirects.
 
 ## TLS extension
 

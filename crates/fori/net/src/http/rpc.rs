@@ -222,7 +222,7 @@ impl Rpc {
 
     pub fn exchange(&mut self, request: Vec<u8>) -> io::Result<()> {
         self.end_response()?;
-        if self.client.large_post(&request) {
+        if self.client.needs_probe(&request) {
             // Git remote-curl.c:probe_rpc authenticates a flush, never a push body.
             let probe = Operation::Rpc(Bytes::from_static(b"0000"));
             let (_, mut body) = block_on(self.client.request(self.target.clone(), probe, LIMIT))?;

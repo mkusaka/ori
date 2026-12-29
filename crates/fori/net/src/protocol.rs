@@ -229,6 +229,23 @@ impl BlobFilter {
         })
     }
 
+    pub fn combine(self, next: Self) -> fori_core::Result<Self> {
+        let mut wire = b"combine:".to_vec();
+        for filter in [self, next] {
+            let raw = filter.bytes();
+            if let Some(parts) = raw.strip_prefix(b"combine:") {
+                wire.extend_from_slice(parts);
+            } else if raw.contains(&b'+') || raw.contains(&b'%') {
+                return Err(fori_core::Error::unsupported("escaped combined filter"));
+            } else {
+                wire.extend_from_slice(raw);
+            }
+            wire.push(b'+');
+        }
+        wire.pop();
+        Self::parse(&wire)
+    }
+
     pub fn omits_trees(&self) -> bool {
         self.trees
     }
@@ -281,7 +298,7 @@ pub(crate) fn fetch_with<H: HashKind>(
     if let Some(filter) = filter {
         Packet::Data(format!("filter {filter}\n").as_bytes()).encode(&mut out)?;
     }
-    if let Some(depth) = depth {
+    if let Some(depth) = &depth {
         depth.encode(&mut out)?;
         if matches!(depth, Depth::Relative(_)) {
             Packet::Data(b"deepen-relative\n").encode(&mut out)?;
@@ -306,6 +323,24 @@ pub(crate) fn fetch_with<H: HashKind>(
         Packet::Data(b"done\n").encode(&mut out)?;
     }
     Packet::Flush.encode(&mut out)?;
+    if fori_core::trace::wants_metrics() {
+        let depth = match depth {
+            Some(Depth::Absolute(n) | Depth::Relative(n)) => u64::from(n.get()),
+            Some(Depth::Unshallow) => i32::MAX as u64,
+            _ => 0,
+        };
+        fori_core::trace::metrics(
+            "fetch-pack",
+            "fetch-info",
+            &[
+                ("haves", haves.len() as u64),
+                ("wants", wants.len() as u64),
+                ("want-refs", options.wanted.len() as u64),
+                ("shallows", shallow.len() as u64),
+                ("depth", depth),
+            ],
+        );
+    }
     Ok(out)
 }
 

@@ -136,7 +136,7 @@ impl Capabilities {
 }
 
 enum Greeting {
-    V2(Vec<u8>),
+    V2 { prefixes: Vec<u8>, promisors: Vec<u8> },
     Legacy(Option<Vec<u8>>),
 }
 
@@ -172,13 +172,18 @@ fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeti
     fori_core::trace::data("transfer", "negotiated-version", version);
     let first = match greeting {
         Some(b"version 2") => {
+            let mut promisors = Vec::new();
             while let Some(bytes) = line(reader)? {
-                caps.record(bytes)?;
+                if let Some(value) = bytes.strip_prefix(b"promisor-remote=") {
+                    promisors = value.to_vec();
+                } else {
+                    caps.record(bytes)?;
+                }
             }
             if !caps.list {
                 return Err(unsupported("server does not offer ls-refs"));
             }
-            return Ok((caps, Greeting::V2(Vec::new())));
+            return Ok((caps, Greeting::V2 { prefixes: Vec::new(), promisors }));
         }
         Some(b"version 1") => line(reader)?,
         first => first,
@@ -234,13 +239,37 @@ impl Negotiated {
     }
 
     pub fn is_v2(&self) -> bool {
-        matches!(self.greeting, Greeting::V2(_))
+        matches!(self.greeting, Greeting::V2 { .. })
     }
 
     /// A v2 ls-refs filter. Legacy peers have already advertised their refs.
     pub fn ref_prefix(&mut self, prefix: &[u8]) -> io::Result<()> {
-        if let Greeting::V2(prefixes) = &mut self.greeting {
+        if let Greeting::V2 { prefixes, .. } = &mut self.greeting {
             Packet::Data(&[b"ref-prefix ", prefix, b"\n"].concat()).encode(prefixes)?;
+        }
+        Ok(())
+    }
+
+    /// Only acknowledge simple names already trusted by the caller. Never echo URLs or tokens.
+    pub fn accept_promisors(&mut self, trusted: impl Fn(&str, &[u8]) -> bool) -> io::Result<()> {
+        use std::os::unix::ffi::OsStrExt;
+        let Greeting::V2 { promisors, .. } = &self.greeting else { return Ok(()) };
+        let mut reply = Vec::new();
+        for item in promisors.split(|&b| b == b';') {
+            let mut fields = item.split(|&b| b == b',');
+            let Some(name) = fields.next().and_then(|s| s.strip_prefix(b"name=")) else { continue };
+            let Some(url) = fields.next().and_then(|s| s.strip_prefix(b"url=")) else { continue };
+            if name.is_empty() || !name.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b)) {
+                continue;
+            }
+            let Ok(url) = crate::endpoint::decode(url) else { continue };
+            if trusted(std::str::from_utf8(name).map_err(io::Error::other)?, url.as_bytes()) {
+                reply.push(name);
+            }
+        }
+        if !reply.is_empty() {
+            Packet::Data(&[b"promisor-remote=".as_slice(), &reply.join(&b';')].concat())
+                .encode(&mut self.caps.options)?;
         }
         Ok(())
     }
@@ -254,7 +283,7 @@ impl Negotiated {
         for value in values {
             Packet::Data(&[b"server-option=", *value].concat()).encode(&mut options)?;
         }
-        self.caps.options = options;
+        self.caps.options.extend(options);
         Ok(())
     }
 
@@ -278,20 +307,21 @@ impl Negotiated {
         if self.format() != H::FORMAT {
             return Err(invalid("remote uses a different object format"));
         }
-        if let Greeting::V2(prefixes) = &self.greeting {
+        if let Greeting::V2 { prefixes, .. } = &self.greeting {
             self.caps.request(&mut self.upload, protocol::ls_refs_with::<H>(self.caps.unborn, prefixes)?)?;
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
         let mut advertised = std::collections::HashSet::new();
         match self.greeting {
-            Greeting::V2(_) => {
+            Greeting::V2 { .. } => {
                 while let Some(bytes) = line(&mut reader)? {
                     let item = protocol::reference(bytes)?;
                     check_name(item.name)?;
                     if let Some(target) = item.symref {
                         check_name(target)?;
                     }
+                    advertised.extend(item.id);
                     emit(item)?;
                 }
             }
@@ -325,7 +355,7 @@ impl Negotiated {
         Session {
             upload: self.upload,
             caps: self.caps,
-            legacy: !matches!(self.greeting, Greeting::V2(_)),
+            legacy: !matches!(self.greeting, Greeting::V2 { .. }),
             pack: protocol::PackOptions { uri_origin, ..Default::default() },
             advertised: Default::default(),
             shallow,

@@ -139,6 +139,14 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
     let mut failed = false;
     for name in opts.refs {
         if let Some(id) = Id::<H>::from_hex(name) {
+            if matches!(&session, transfer::source::Download::Wire(peer) if !peer.allows_unadvertised())
+                && !listing.advertised().any(|(_, tip)| tip == id)
+                && (opts.depth.is_some() || !store.stored(&id)?)
+            {
+                eprintln!("error: Server does not allow request for unadvertised object {id}");
+                failed = true;
+                continue;
+            }
             selected.push((name, id));
         } else {
             eprintln!("error: no such remote ref {}", String::from_utf8_lossy(name));

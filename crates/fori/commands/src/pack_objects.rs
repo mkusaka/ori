@@ -271,6 +271,10 @@ pub(super) fn run_with_boundary(
         Format::Sha1 => produce::<Sha1>(ctx, plan),
         Format::Sha256 => produce::<Sha256>(ctx, plan),
     }
+    .map_err(|error| match error.reason() {
+        fori_core::Reason::Missing(id) => Error::invalid(format!("unable to read {id}")),
+        _ => error,
+    })
 }
 
 #[derive(Default)]

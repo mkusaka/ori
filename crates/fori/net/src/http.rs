@@ -618,7 +618,11 @@ where
             transfer.await
         }
     }
-    pub(crate) fn large_post(&self, bytes: &[u8]) -> bool {
+    /// A server can protect only the POST. Authenticate before sending any update.
+    pub fn needs_probe(&self, bytes: &[u8]) -> bool {
+        self.large_post(bytes) || (matches!(self.service, Service::Receive) && bytes != b"0000")
+    }
+    fn large_post(&self, bytes: &[u8]) -> bool {
         self.strict && bytes != b"0000" && bytes.len().saturating_add(LARGE_PACKET) > self.post_buffer
     }
     async fn exchange(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {

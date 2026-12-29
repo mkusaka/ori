@@ -215,7 +215,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
-    match receive(options, session, depth, refs, store, (tips.collect(), &mut []), seeds)? {
+    match receive(options, session, depth, refs, store, (tips.collect(), &mut []), (seeds, Vec::new()))? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
         Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
@@ -254,10 +254,19 @@ pub(crate) fn try_fetch<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     rows: &mut [super::updates::Mapped<'_, H>],
-    empty: Id<H>,
+    (ctx, empty): (&Context<'_>, Id<H>),
 ) -> Result<Receipt<H>> {
     let tips = rows.iter().filter(|row| !row.virtual_tree(empty)).map(|row| row.new).collect();
-    receive(options, session, depth, refs, store, (tips, rows), Vec::new())
+    let mut alternates = Vec::new();
+    if !options.refetch
+        && options.algorithm != Algorithm::Noop
+        && store.dirs().nth(1).is_some()
+        && options.config.raw("core.alternaterefscommand").is_none()
+        && !options.config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b)))
+    {
+        crate::rev_list::alternate_refs(ctx, store, &mut alternates)?;
+    }
+    receive(options, session, depth, refs, store, (tips, rows), (Vec::new(), alternates))
 }
 
 fn receive<H: HashKind>(
@@ -267,7 +276,7 @@ fn receive<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
-    mut haves: Vec<Id<H>>,
+    (mut haves, mut alternates): (Vec<Id<H>>, Vec<Id<H>>),
 ) -> Result<Receipt<H>> {
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -449,7 +458,16 @@ fn receive<H: HashKind>(
         boundary.original = original;
         stream
     } else {
-        negotiate::start_with(session, store, options.algorithm, &wants, &haves, |id, add| {
+        // Alternate tips are negotiation hints, not local connectivity boundaries.
+        let tips = if alternates.is_empty() {
+            &haves
+        } else {
+            let mut reader = store.reader();
+            alternates.retain(|id| matches!(reader.header(id), Ok((fori_core::ObjectKind::Commit, _))));
+            alternates.extend_from_slice(&haves);
+            &alternates
+        };
+        negotiate::start_with(session, store, options.algorithm, &wants, tips, |id, add| {
             boundary.source_change(id, add)
         })?
     };
@@ -546,12 +564,12 @@ fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {
 }
 
 impl Options<'_> {
-    fn download_pack<H: HashKind>(
+    fn download_pack<'a, H: HashKind>(
         &self,
-        store: &ObjectStore<H>,
+        store: &'a ObjectStore<H>,
         expected: Id<H>,
         url: &[u8],
-    ) -> Result<ReceivedPack<H>> {
+    ) -> Result<fori_odb::Received<'a, H>> {
         use std::io::{Read, Seek, SeekFrom};
         if crate::clone::bundles::origin(url).is_none() || url.contains(&b'\\') {
             return Err(Error::invalid("invalid packfile URL"));
@@ -573,7 +591,7 @@ impl Options<'_> {
         // The receiver recomputes the checksum before installation. URI packs are never thin.
         let mut options = self.receive.clone();
         options.fix_thin = false;
-        store.receive_pack(file, &options).map_err(fetch_diagnostic::<H>)
+        store.receive(file, &options).map_err(fetch_diagnostic::<H>)
     }
 }
 
@@ -598,7 +616,8 @@ pub(crate) fn http_fetch(ctx: &mut Context<'_>, args: &[std::ffi::OsString]) -> 
         let mut opts = options::<H>(ctx, keep)?;
         opts.receive.keep = keep.then(Vec::new);
         opts.receive.explicit_keep = keep;
-        let result = opts.download_pack(&ctx.objects::<H>()?, Id::parse(hash)?, url)?;
+        let store = ctx.objects::<H>()?;
+        let result = opts.download_pack(&store, Id::parse(hash)?, url)?.verify(&mut &store)?.install()?;
         if let Some(guard) = result.guard {
             guard.persist();
         }
@@ -647,8 +666,13 @@ fn install<'a, H: HashKind>(
     let uris = std::mem::take(&mut stream.uris);
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
+    // Keep all URI packs private until the last response has arrived intact.
+    let mut staged = Vec::with_capacity(uris.len());
     for (hash, uri) in uris {
-        let result = options.download_pack(store, Id::parse(&hash)?, &uri)?;
+        staged.push(options.download_pack(store, Id::parse(&hash)?, &uri)?);
+    }
+    for pack in staged {
+        let result = pack.verify(&mut &*store)?.install()?;
         options.uri_guards.borrow_mut().extend(result.guard);
     }
     let tree_promises = matches!(check, Check::TreePromises);

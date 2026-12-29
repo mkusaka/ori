@@ -89,10 +89,17 @@ impl Filters {
 
 fn patterns<H: HashKind>(ctx: &Context<'_>, spec: &[u8]) -> Result<Vec<u8>> {
     let store = ctx.objects::<H>()?;
-    let id = revision::resolve_in(ctx, spec, &store)?.id;
+    let id = revision::resolve_in(ctx, spec, &store)
+        .map_err(|error| match error.reason() {
+            fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_) => {
+                Error::invalid(format!("unable to access sparse blob in '{}'", String::from_utf8_lossy(spec)))
+            }
+            _ => error,
+        })?
+        .id;
     let mut data = Vec::new();
     if store.read(&id, &mut data)? != ObjectKind::Blob {
-        return Err(Error::invalid("sparse filter requires a blob"));
+        return Err(Error::invalid(format!("unable to parse sparse filter data in {}", String::from_utf8_lossy(spec))));
     }
     Ok(data)
 }

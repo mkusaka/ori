@@ -922,7 +922,7 @@ fn fetch<H: HashKind>(
     }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
     let installed =
-        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, empty_tree) {
+        match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, (ctx, empty_tree)) {
             Ok(receive::Receipt::Success(pack)) => pack,
             Ok(receive::Receipt::Shallow(pack, rejected)) => {
                 rows.retain(|row| {

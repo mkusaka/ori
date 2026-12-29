@@ -196,7 +196,13 @@ fn prepare<'a>(
                 opts.references.push((path(required()?), key == b"--reference-if-able"))
             }
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
-            b"--filter" => opts.filter = Some(receive::blob_filter(required()?)?),
+            b"--filter" => {
+                let filter = receive::blob_filter(required()?)?;
+                opts.filter = Some(match opts.filter {
+                    Some(previous) => previous.combine(filter)?,
+                    None => filter,
+                });
+            }
             b"--depth" | b"--shallow-since" | b"--shallow-exclude" => {
                 if shallow.replace((key, required()?)).is_some() {
                     return Err(Error::unsupported("combined shallow options"));
@@ -543,7 +549,7 @@ struct Selection<H: HashKind> {
     branch: Option<Vec<u8>>,
     head: Option<Id<H>>,
     prefix: Vec<u8>,
-    mapping: Vec<u8>,
+    mapping: Option<Vec<u8>>,
 }
 
 fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<H>> {
@@ -614,14 +620,15 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     let bare = opts.init.bare;
     let prefix = if bare { b"refs/heads/".to_vec() } else { [b"refs/remotes/", remote.name, b"/"].concat() };
     let mapping = if opts.mirror {
-        b"+refs/*:refs/*".to_vec()
+        Some(b"+refs/*:refs/*".to_vec())
     } else if opts.single
         && let Some(tag) = tag.as_deref()
     {
-        [b"+".as_slice(), tag, b":", tag].concat()
+        Some([b"+".as_slice(), tag, b":", tag].concat())
     } else {
-        let suffix = if opts.single { short.unwrap_or(b"*") } else { b"*" };
-        [b"+refs/heads/".as_slice(), suffix, b":", &prefix, suffix].concat()
+        // A detached single-branch clone has no branch to track on later fetches.
+        let suffix = if opts.single { short } else { Some(b"*".as_slice()) };
+        suffix.map(|name| [b"+refs/heads/".as_slice(), name, b":", &prefix, name].concat())
     };
     Ok(Selection { listing, session, branch, head, prefix, mapping })
 }
@@ -699,21 +706,36 @@ fn download<'a, H: HashKind>(
     let empty = listing.advertised().next().is_none();
     let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
-    let mut selections = vec![Spec::fetch(&mapping)?];
+    let mut selections = Vec::new();
+    if let Some(spec) = &mapping {
+        selections.push(Spec::fetch(spec)?);
+    }
     for spec in remote.field(config, b".fetch")? {
         selections.push(Spec::fetch(spec)?);
     }
-    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &selections, tags, None)? };
+    let plan = if empty || selections.is_empty() {
+        Plan::default()
+    } else {
+        Plan::select(&listing, &remote, &[], &selections, tags, None)?
+    };
     let origin = init::Origin {
         name: remote.name,
         url: recorded_url,
-        fetch: (!bare || opts.mirror).then_some(mapping.as_slice()),
+        fetch: mapping.as_deref().filter(|_| !bare || opts.mirror),
         mirror: opts.mirror,
         recursive: opts.recursive,
         no_tags: opts.no_tags,
     };
     let sticky = opts.recursive && config.boolean("submodule.stickyrecursiveclone", false)?;
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
+    let tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
+    // A pre-existing bare directory cannot be removed by the clone cleanup guard.
+    if bare
+        && dest.exists()
+        && let Some(src) = local.as_deref()
+    {
+        connectivity::check(&fori_odb::ObjectStore::<H>::open(src, &Default::default())?, &tips)?;
+    }
     let (git, _, pending) = init.create(cwd, &dest, config)?;
     if !opts.settings.is_empty()
         && let Some(origin) = &init.origin
@@ -795,7 +817,6 @@ fn download<'a, H: HashKind>(
         Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
         None => Vec::new(),
     };
-    let tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
     if let Some(filter) = opts.filter {
