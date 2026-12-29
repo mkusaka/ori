@@ -40,6 +40,7 @@ def fixture(repo, number):
     git('worktree', 'add', '-q', '--detach', '../other', 'base')
     repo.write('../other/staged', rand.randbytes(37))
     git('-C', '../other', 'add', 'staged')
+    protected = set()
     if number % 3 == 0:
         # Leave a merge in progress, with three unmerged index stages.
         git('switch', '-qc', 'topic', 'base')
@@ -48,6 +49,8 @@ def fixture(repo, number):
         git('switch', '-q', 'main')
         code, _, err = repo.call(repo.git, ['merge', '--no-commit', 'topic'])
         assert code == 1 and git('ls-files', '-u'), err
+        # Snapshot the operation root before either tool can prune it (seed 159).
+        protected.update(git('rev-list', '--objects', '--no-object-names', 'AUTO_MERGE').splitlines())
     if number % 3 == 1:
         # An alternate with an additional borrowed root, not just a duplicate.
         alternate = Repo(repo.base / 'alternate', repo.git, KINDS[number % len(KINDS)])
@@ -69,12 +72,13 @@ def fixture(repo, number):
             age = 1000000000 if oid != commit or i % 2 else 1900000000
             os.utime(path, (age, age))
     git('fsck', '--full')
+    return protected
 
 
 def trial(base, git, fori, number, commands):
     kind = KINDS[number % len(KINDS)]
     repo = Repo(base, git, kind)
-    fixture(repo, number)
+    protected = fixture(repo, number)
     # Keep absolute worktree and alternate paths identical between invocations.
     initial = objects(repo)
     saved = base / 'saved'
@@ -97,6 +101,9 @@ def trial(base, git, fori, number, commands):
                 repo.setup('commit-graph', 'verify')
             answers.append(objects(repo))
         expected, actual = answers
+        if command[0] in ('gc', 'prune'):
+            # Require the full AUTO_MERGE closure, not just a subset of allowed extras.
+            expected |= protected
         lost, extra = expected - actual, actual - expected
         if lost:
             raise AssertionError((number, kind, command, 'lost', sorted(lost), 'extra', sorted(extra)))
