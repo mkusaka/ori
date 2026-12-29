@@ -18,6 +18,8 @@ use std::{
 #[derive(Default)]
 struct Options<'a> {
     all: bool,
+    verbose: bool,
+    filter: Option<fori_net::protocol::BlobFilter>,
     keep: bool,
     thin: bool,
     lock: bool,
@@ -35,6 +37,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg {
             b"--" => break,
             b"--all" => opts.all = true,
+            b"-v" => opts.verbose = true,
+            b"--no-filter" => opts.filter = None,
+            _ if let Some(value) = arg.strip_prefix(b"--filter=") => {
+                let filter = receive::blob_filter(value)?;
+                if !value.starts_with(b"blob:") || opts.filter.is_some() {
+                    return Err(Error::unsupported("fetch-pack filter combination"));
+                }
+                opts.filter = Some(filter);
+            }
             b"--diag-url" => diagnostic = true,
             b"--stdin" => stdin = true,
             b"--cloning" => opts.cloning = true,
@@ -130,6 +141,14 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
     let mut options = receive::options::<H>(ctx, opts.keep)?;
     options.explicit_keep(opts.keep);
     options.thin(opts.thin);
+    if let Some(filter) = opts.filter {
+        if !session.supports_filter() {
+            eprintln!("warning: filtering not recognized by server, ignoring");
+        } else {
+            options.filter = filter;
+            options.filtered_plumbing = true;
+        }
+    }
     if opts.cloning {
         options.clone_source(false);
     }
@@ -154,6 +173,12 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
         } else {
             eprintln!("error: no such remote ref {}", String::from_utf8_lossy(name));
             failed = true;
+        }
+    }
+    if opts.verbose {
+        for (name, id) in &selected {
+            let state = if store.stored(id)? { "already have" } else { "want" };
+            eprintln!("{state} {id} ({})", String::from_utf8_lossy(name));
         }
     }
     let pack = receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;

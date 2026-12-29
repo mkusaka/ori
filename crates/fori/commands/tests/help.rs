@@ -47,7 +47,10 @@ fn parser_options_are_listed() -> Result<(), Box<dyn std::error::Error>> {
             help.split_ascii_whitespace().filter_map(|s| spelling.find(s).map(|m| m.as_str())).collect();
         assert!(!listed.is_empty(), "no help for {name}");
         let mut check = |flag: &str| {
-            if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {
+            // These spellings are parsed solely to return an unknown-option error.
+            if matches!((name, flag), ("fetch" | "pull", "--noshallow") | ("pull", "--no-porcelain")) {
+                assert!(!listed.contains(flag), "{name} advertises rejected option {flag}");
+            } else if !listed.contains(flag) && !excluded.split_ascii_whitespace().any(|s| s == flag) {
                 missing.insert(format!("{name} {flag}"));
             }
         };

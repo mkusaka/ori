@@ -18,6 +18,7 @@ pub(crate) struct Options<'a, 'out> {
     receive: ReceiveOptions,
     algorithm: Algorithm,
     pub(crate) filter: BlobFilter,
+    pub(crate) filtered_plumbing: bool,
     pub(crate) refetch: bool,
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
@@ -169,6 +170,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         receive: options,
         algorithm: Algorithm::parse(ctx)?,
         filter: BlobFilter::OMIT,
+        filtered_plumbing: false,
         refetch: false,
         deepen_backfill: false,
         existing_promises: false,
@@ -328,6 +330,9 @@ fn receive<H: HashKind>(
         wants.dedup();
     }
     let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
+    if options.filtered_plumbing && (depth.is_some() || !boundary.original.is_empty() || session.shallow()) {
+        return Err(Error::unsupported("filtered fetch-pack with shallow history"));
+    }
     let ordinary = options.source == Source::Fetch && depth.is_none();
     let updating = options.source == Source::UpdateShallow && depth.is_none();
     let check_objects = options.receive.promisor.is_none();
@@ -484,7 +489,7 @@ fn receive<H: HashKind>(
     } else {
         options.keep
     };
-    let filtered = options.receive.promisor.is_some() && session.supports_filter();
+    let filtered = (options.receive.promisor.is_some() || options.filtered_plumbing) && session.supports_filter();
     let accept_boundary = options.source != Source::Fetch;
     if !session.shallow.is_empty() && options.source == Source::RejectShallow {
         return Err(Error::invalid("source repository is shallow, reject to clone."));
@@ -577,7 +582,11 @@ fn receive<H: HashKind>(
     } else {
         None
     };
-    let installed = if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
+    let installed = if options.filtered_plumbing && filtered && !unfiltered {
+        // fetch-pack does not register a promisor or publish refs. Only the
+        // negotiated blob omissions are allowed, even when unpacking loose.
+        install(options, store, &boundary, stream, keep, &wants, Check::BlobFilter)?
+    } else if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
         // Deepening exposes parents even when the wanted tip is an existing ref.
         if prepared.is_some() && !boundary.original.is_empty() {
             let opened: std::collections::HashSet<_> =
@@ -651,6 +660,24 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for TreePromises<'_, C> {
     }
 }
 
+struct BlobFilterLinks<'a, C>(&'a mut C);
+impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for BlobFilterLinks<'_, C> {
+    fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
+        match self.0.check(id, expected) {
+            Err(e)
+                if expected == fori_core::ObjectKind::Blob && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        self.0.check_parent(commit, parent)
+    }
+}
+
 #[test]
 fn tree_promises_only_cover_missing_tree_links() {
     use fori_core::{ObjectKind, Reason, Sha1};
@@ -666,6 +693,10 @@ fn tree_promises_only_cover_missing_tree_links() {
     assert!(links.check(&id, ObjectKind::Tree).is_ok());
     assert!(links.check(&id, ObjectKind::Blob).is_err());
     assert!(links.check_parent(&id, &id).is_err());
+    let mut blobs = BlobFilterLinks(&mut Missing);
+    assert!(blobs.check(&id, ObjectKind::Blob).is_ok());
+    assert!(blobs.check(&id, ObjectKind::Tree).is_err());
+    assert!(blobs.check_parent(&id, &id).is_err());
 }
 
 fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {
@@ -753,6 +784,7 @@ pub(crate) fn http_fetch(ctx: &mut Context<'_>, args: &[std::ffi::OsString]) -> 
 
 enum Check<'a, 'b, H: HashKind> {
     Normal,
+    BlobFilter,
     TreePromises,
     Track(&'a mut super::shallow::Links<'b, H>),
 }
@@ -799,6 +831,7 @@ fn install<'a, H: HashKind>(
         options.uri_guards.borrow_mut().extend(result.guard);
     }
     let tree_promises = matches!(check, Check::TreePromises);
+    let blob_filter = matches!(check, Check::BlobFilter);
     let mut untracked;
     let links = if let Check::Track(links) = check {
         if keep {
@@ -817,6 +850,8 @@ fn install<'a, H: HashKind>(
             }
             Ok(None)
         })
+    } else if blob_filter {
+        incoming.verify_tips(&mut BlobFilterLinks(links), wants)
     } else if tree_promises {
         incoming.verify_tips(&mut TreePromises(links), wants)
     } else {

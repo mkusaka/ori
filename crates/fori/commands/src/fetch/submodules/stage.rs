@@ -1,6 +1,6 @@
 use super::{
-    Child, Context, Error, HashKind, Id, ObjectStore, Options, Request, Result, children, config, effects, fetch_head,
-    receive, report, revision, transfer, updates,
+    Child, Context, Error, ExitStatus, HashKind, Id, ObjectStore, Options, Request, Result, children, config, effects,
+    fetch_head, receive, report, revision, transfer, updates,
 };
 use crate::transfer::{
     map::{Entry, Listing, Plan},
@@ -53,11 +53,12 @@ pub(crate) struct Pending<H: HashKind> {
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
     stale: Vec<(Vec<u8>, Id<H>)>,
+    prune_widths: super::super::PruneWidths,
     action: Vec<u8>,
     name: Vec<u8>,
     url: Vec<u8>,
     head: Option<Vec<u8>>,
-    widths: Vec<usize>,
+    widths: super::super::DisplayWidths,
     children: Vec<Child<H>>,
 }
 
@@ -154,6 +155,7 @@ pub(super) fn prepare<H: HashKind>(
     if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
         return Err(Error::invalid("tracking reference changed during transfer"));
     }
+    let prune_widths = super::super::prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut options = receive::options::<H>(ctx, true)?;
     options.existing_promises = opts.existing_promises;
     if let Some(filter) = opts.filter {
@@ -221,17 +223,12 @@ pub(super) fn prepare<H: HashKind>(
         packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
         tips.extend(required);
     }
-    let rows = updates::decide(ctx, &store, rows, empty)?;
+    let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check)?;
     if rows.iter().any(|r| r.action == Action::Reject) {
         return Err(Error::invalid("recursive fetch update rejected"));
     }
     check_writes(ctx, &opts, &rows)?;
-    let mut widths = Vec::new();
-    if !opts.quiet && rows.iter().any(|r| matches!(r.action, Action::Advance | Action::Replace)) {
-        let ids = rows.iter().flat_map(|r| [r.old.unwrap_or_else(Id::null), r.new]).collect::<Vec<_>>();
-        widths.resize(ids.len(), 0);
-        store.abbreviations(&ids, revision::minimum(&ctx.repo.config, &store)?, &mut widths)?;
-    }
+    let widths = super::super::display_widths(ctx, &store, &opts, &rows)?;
     let head = if !specs.is_empty() || configured.is_empty() || opts.dry_run {
         None
     } else {
@@ -349,6 +346,7 @@ pub(super) fn prepare<H: HashKind>(
         packs,
         rows: rows.iter().map(Row::own).collect(),
         stale,
+        prune_widths,
         action: action.to_vec(),
         name: remote.name.to_vec(),
         url: remote.url.clone(),
@@ -404,16 +402,20 @@ fn check_rebase<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, before: 
 
 fn inherit_action<H: HashKind>(children: &mut [Child<H>], action: &[u8]) {
     for child in children {
-        child.pending.action.clear();
-        child.pending.action.extend_from_slice(action);
-        inherit_action(&mut child.pending.children, action);
+        if let Ok(pending) = &mut child.pending {
+            pending.action.clear();
+            pending.action.extend_from_slice(action);
+            inherit_action(&mut pending.children, action);
+        }
     }
 }
 
 fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::nested::Downloads) {
     for child in children {
-        downloads.insert(child.repo.layout.git_dir.clone(), child.pending.scratch.path().to_owned());
-        collect(&child.pending.children, downloads);
+        if let Ok(pending) = &child.pending {
+            downloads.insert(child.repo.layout.git_dir.clone(), pending.scratch.path().to_owned());
+            collect(&pending.children, downloads);
+        }
     }
 }
 
@@ -443,7 +445,7 @@ impl<H: HashKind> Pending<H> {
         ctx.out.write_all(&out).map_err(crate::output_error)
     }
 
-    pub(super) fn publish(self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn publish(self, ctx: &Context<'_>, out: &mut Vec<u8>) -> Result<ExitStatus> {
         let refs = effects::refs::store::<H>(ctx)?;
         let store = ctx.objects::<H>()?;
         let mut rows = self.rows.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?;
@@ -504,17 +506,26 @@ impl<H: HashKind> Pending<H> {
             deletions.clear();
         }
         updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode)?;
-        let displayed = super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale)?;
+        let displayed =
+            super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale, &self.prune_widths)?;
         if let Some(head) = self.head {
             updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
         }
         report(out, &self.opts, &rows, &self.url, displayed, &self.widths, &Default::default());
+        let mut failed = Vec::new();
         for child in self.children {
-            child.publish(out)?;
+            child.publish(out, &self.opts, &mut failed)?;
         }
         if self.opts.write_graph {
             super::super::graph_for_updates(ctx, &store, &rows);
         }
-        Ok(())
+        if failed.is_empty() {
+            return Ok(ExitStatus::Success);
+        }
+        eprintln!("Errors during submodule fetch:");
+        for label in failed {
+            eprintln!("\t{}", String::from_utf8_lossy(&label));
+        }
+        Ok(ExitStatus::Failure)
     }
 }

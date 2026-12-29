@@ -189,7 +189,7 @@ impl<H: HashKind, State> Update<'_, H, State> {
 }
 
 impl<H: HashKind> Mapped<'_, H> {
-    fn decide(&self, history: &mut History<'_, H>, store: &ObjectStore<H>) -> Result<Action> {
+    fn decide(&self, history: &mut History<'_, H>, store: &ObjectStore<H>, skip_forced_check: bool) -> Result<Action> {
         let kind = store.header(&self.new)?.0;
         if self.source.starts_with(b"refs/heads/") && kind != ObjectKind::Commit {
             return Err(Error::corrupt("remote branch does not point to a commit"));
@@ -214,7 +214,8 @@ impl<H: HashKind> Mapped<'_, H> {
         if kind != ObjectKind::Commit || store.header(&old)?.0 != ObjectKind::Commit {
             return Ok(Action::New);
         }
-        if history.is_ancestor(old, self.new)? {
+        // Skipping display work must not authorize an unforced branch rewrite.
+        if self.action.force && skip_forced_check || history.is_ancestor(old, self.new)? {
             return Ok(Action::Advance);
         }
         Ok(if self.action.force { Action::Replace } else { Action::Reject })
@@ -226,6 +227,7 @@ pub(crate) fn decide<'a, H: HashKind>(
     store: &ObjectStore<H>,
     rows: Vec<Mapped<'a, H>>,
     empty_tree: Id<H>,
+    skip_forced_check: bool,
 ) -> Result<Vec<Decided<'a, H>>> {
     let mut history = ranges::history(ctx, store)?;
     let mut scratch = Vec::new();
@@ -235,7 +237,7 @@ pub(crate) fn decide<'a, H: HashKind>(
                 row.entry = Entry::Other;
                 Action::New
             } else {
-                row.decide(&mut history, store)?
+                row.decide(&mut history, store, skip_forced_check)?
             };
             if row.entry == Entry::Merge
                 && !row.source.starts_with(b"refs/heads/")

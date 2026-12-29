@@ -660,6 +660,29 @@ def hidden_parent(r):
         assert not r.setup('-C', client, 'for-each-ref', 'refs/heads/visible')
 
 
+def recursive_missing(r):
+    seed(r)
+    r.env.update(GIT_ALLOW_PROTOCOL='file', GIT_DEFAULT_HASH=r.algo,
+                 GIT_DEFAULT_REF_FORMAT=r.setup('rev-parse', '--show-ref-format').decode().strip())
+    r.setup('init', '-q', '-b', 'main', 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'first')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('clone', '-q', '--recurse-submodules', '.', '../client')
+    r.setup('clone', '-q', 'sub', '../other')
+    r.setup('-C', '../other', 'commit', '--allow-empty', '-qm', 'unavailable')
+    missing = r.setup('-C', '../other', 'rev-parse', 'HEAD').strip().decode()
+    r.setup('update-index', '--cacheinfo', '160000,'+missing+',sub')
+    r.setup('commit', '-qm', 'new gitlink')
+    yield step('-C', '../client', 'fetch', '--recurse-submodules', 'origin')
+    for ref in ('origin/main', 'FETCH_HEAD'):
+        assert r.setup('-C', '../client', 'rev-parse', ref) == r.setup('rev-parse', 'HEAD')
+    assert r.setup('-C', '../client/sub', 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+    assert (r.base/'client/.git/modules/sub/FETCH_HEAD').read_bytes() == b''
+    for path in ('../client', '../client/sub'):
+        r.setup('-C', path, 'fsck', '--full', '--strict')
+
+
 def recursive_branch(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
@@ -1449,6 +1472,60 @@ def implicit_head(r):
     assert (r.root/'.git/FETCH_HEAD').read_bytes() == tip+b'\tnot-for-merge\t.\n'
 
 
+def fetch_filters(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '--ref-format='+refs, '../empty')
+    r.setup('-C', '../empty', 'remote', 'add', 'origin', '../repo')
+    yield step('-C', '../empty', 'fetch', '--filter=blob:none', '--filter=tree:1', 'origin')
+    assert r.setup('-C', '../empty', 'config', 'remote.origin.partialclonefilter').strip() == b'combine:blob:none+tree:1'
+    r.setup('-C', '../empty', 'fsck', '--full', '--strict')
+
+
+def fetch_pack_options(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '-q', '--object-format='+r.algo, '--ref-format='+refs, '-b', 'main', '../empty')
+    yield step('-C', '../empty', 'fetch-pack', '-v', '--no-progress', '--filter=blob:limit=0', '../repo', 'HEAD')
+    blob = r.setup('rev-parse', 'HEAD:a').strip()
+    assert blob not in r.setup('-C', '../empty', 'rev-list', '--objects', '--missing=allow-any',
+                               r.setup('rev-parse', 'HEAD').strip().decode())
+    assert not r.setup('-C', '../empty', 'for-each-ref')
+
+
+def fetch_summary_width(r):
+    seed(r)
+    r.setup('clone', '-q', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('tag', 'anchor')
+    yield step('-c', 'core.abbrev=10', 'fetch', 'origin')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'next')
+    yield step('fetch', 'origin', 'main:refs/tags/anchor')
+    assert r.setup('rev-parse', 'anchor') == r.setup('rev-parse', 'HEAD')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('-C', '../source', 'rev-parse', 'HEAD')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'last')
+    r.setup('-C', '../source', 'branch', 'extra')
+    yield step('-c', 'core.abbrev=4', 'fetch', 'origin')
+    yield step('-c', 'core.abbrev=false', 'fetch', '-v', 'origin')
+
+
+def fetch_forced_updates(r):
+    seed(r)
+    r.setup('clone', '-q', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('commit', '--allow-empty', '-qm', 'local tip')
+    for value, flags in [('true', ['--no-show-forced-updates']), ('false', ['--show-forced-updates']), ('false', [])]:
+        r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        yield step('-c', 'fetch.showForcedUpdates='+value, 'fetch', '--porcelain', *flags, 'origin')
+        assert r.setup('rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD^')
+        detail = b'forced-update' if flags == ['--show-forced-updates'] else b'fast-forward'
+        assert r.setup('reflog', 'show', '-1', '--format=%gs', 'origin/main').strip().endswith(b': '+detail)
+    r.setup('update-ref', 'refs/remotes/origin/main', 'HEAD')
+    yield step('-c', 'advice.fetchShowForcedUpdates=false', 'fetch', '--no-show-forced-updates', '-q', 'origin')
+
+
 def fetch_options(r):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -1459,6 +1536,13 @@ def fetch_options(r):
     yield step('fetch', 'origin', '--prefetch', '--porcelain')
     yield step('fetch', 'origin', '--set-upstream', 'main')
     yield step('-c', 'fetch.output=bad', 'fetch', 'origin')
+    yield step('-c', 'fetch.output', 'fetch', 'origin')
+    r.setup('-C', '../source', 'branch', 'topic')
+    r.setup('-C', '../source', 'tag', 'same')
+    yield step('-c', 'fetch.output=compact', 'fetch', '--porcelain', '--no-porcelain', 'origin')
+    yield step('fetch', '--noshallow')
+    for rejected in ('--noshallow', '--no-porcelain'):
+        yield step('pull', rejected, 'origin', 'main')
     r.setup('fsck', '--full', '--strict')
 
 
@@ -1990,6 +2074,23 @@ def prune_display(r):
     r.setup('branch', '-D', 'obsolete')
     yield step('-C', '../display', 'fetch', '--prune', 'origin')
     r.setup('-C', '../display', 'fsck', '--full', '--strict')
+
+
+def prune_width(r):
+    seed(r)
+    r.setup('clone', '-q', '.', '../source')
+    r.setup('remote', 'add', 'origin', '../source')
+    r.setup('fetch', '-q', 'origin')
+    stale = 'refs/remotes/origin/gone'
+    r.setup('update-ref', stale, 'HEAD')
+    r.setup('-C', '../source', 'branch', 'long-branch-name')
+    yield step('-c', 'core.abbrev=10', 'fetch', '--prune', '--dry-run', 'origin')
+    assert r.setup('rev-parse', stale) == r.setup('rev-parse', 'HEAD')
+    yield step('-c', 'core.abbrev=4', 'fetch', '--prune', '--atomic', 'origin')
+    assert not r.setup('for-each-ref', stale)
+    r.setup('update-ref', stale, 'HEAD')
+    yield step('-c', 'core.abbrev=false', 'fetch', '--prune', 'origin')
+    assert not r.setup('for-each-ref', stale)
 
 
 def prune_preview(r):
@@ -3120,6 +3221,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
          'fetch.maintenance': fetch_maintenance,
+         'fetch.recursive-missing': recursive_missing,
+         'fetch.combined-filters': fetch_filters,
+         'fetch.pack-options': fetch_pack_options,
+         'fetch.summary-width': fetch_summary_width,
+         'fetch.forced-updates': fetch_forced_updates,
          'fetch.recursive-policy': recursive_policy,
          'fetch.recursive-all': lambda r: recursive_policy(r, True),
          'push.offline-promisor': offline_promisor,
@@ -3191,6 +3297,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'merge.hook-action': merge_hook_action,
          'transfer.ignored-hook': ignored_hook,
          'transfer.bare': bare_transfer,
+         'fetch.prune-width': prune_width,
          'fetch.prune-preview': prune_preview,
          'transfer.alternate-command': alternate_command,
          'transfer.separate-clone': helper_clone,
