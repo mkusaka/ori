@@ -138,7 +138,8 @@ fn list<H: HashKind>(peer: Peer, opts: &Options, out: &mut dyn Write) -> io::Res
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(&ctx.repo.config, Some(&ctx.repo.layout), &ctx.cwd, ctx.out, args)
+    let layout = &ctx.repo.layout;
+    execute(&ctx.repo.config, Some(layout), transfer::setup_dir(layout, &ctx.cwd), ctx.out, args)
 }
 
 pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {

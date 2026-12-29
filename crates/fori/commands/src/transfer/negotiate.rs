@@ -142,9 +142,9 @@ impl Queue {
                 continue;
             }
             state.common = true;
-            if state.sent {
-                self.parents.extend_from_slice(history.get(pos)?.parents);
-            }
+            // enqueue already parsed every seen commit. Like skipping.c:mark_common,
+            // follow those edges even through a tagged parent still in the queue.
+            self.parents.extend_from_slice(history.get(pos)?.parents);
         }
         Ok(())
     }
@@ -156,7 +156,7 @@ pub(crate) fn only<H: HashKind>(ctx: &crate::Context<'_>, remote: Option<&[u8]>,
     let layout = &ctx.repo.layout;
     let remote = super::config::fetch_remote(config, Some(layout), remote)?;
     let mut output = Vec::new();
-    for id in probe::<H>(ctx, &remote, tips, &[], &[])? {
+    for id in probe_at::<H>(ctx, super::setup_dir(layout, &ctx.cwd), &remote, tips, &[], &[])? {
         output.extend_from_slice(id.hex().as_bytes());
         output.push(b'\n');
     }
@@ -225,6 +225,18 @@ pub(crate) fn probe<H: HashKind>(
     include: &[&[u8]],
     outgoing: &[Id<H>],
 ) -> Result<std::collections::BTreeSet<Id<H>>> {
+    // The negotiation and subsequent push must contact the same endpoint.
+    probe_at(ctx, &ctx.cwd, remote, tips, include, outgoing)
+}
+
+fn probe_at<H: HashKind>(
+    ctx: &crate::Context<'_>,
+    cwd: &std::path::Path,
+    remote: &super::config::Remote<'_>,
+    tips: &[&[u8]],
+    include: &[&[u8]],
+    outgoing: &[Id<H>],
+) -> Result<std::collections::BTreeSet<Id<H>>> {
     let config = &ctx.repo.config;
     let layout = &ctx.repo.layout;
     let algorithm = Algorithm::parse(ctx)?;
@@ -245,7 +257,7 @@ pub(crate) fn probe<H: HashKind>(
     let extra: std::collections::BTreeSet<_> =
         resolve(ctx, &store, include.iter().copied(), true)?.into_iter().collect();
     let options = super::server::Options::select(config, remote.name, &[])?;
-    let peer = options.apply(super::open_remote(config, &ctx.cwd, remote)?)?;
+    let peer = options.apply(super::open_remote(config, cwd, remote)?)?;
     let super::source::Peer::Wire(peer) = peer else { return Err(Error::unsupported("negotiation with bundle")) };
     if !peer.is_v2() {
         // Git transport.c: negotiate-only protocol diagnostic.

@@ -522,7 +522,7 @@ pub(super) fn multiple<H: HashKind>(
         args.push(name.clone());
         let action = super::action(b"fetch", &args);
         let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &[], &configured)?;
-        let mut peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+        let mut peer = transfer::open_remote(config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
         super::automatic_filter(config, &mut child, &mut peer)?;
         let request = Request {
             observed,

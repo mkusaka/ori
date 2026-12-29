@@ -77,7 +77,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
     }
-    let peer = transfer::open(&ctx.repo.config, &ctx.cwd, url)?;
+    let peer = transfer::open(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), url)?;
     if matches!(peer, Peer::Bundle(_)) {
         return Err(Error::invalid("fetch-pack requires an upload-pack service"));
     }

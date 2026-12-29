@@ -1,12 +1,6 @@
 //! Collect missing blobs before opening a transport. Without path filters,
 //! a tree shared by many revisions needs scanning only once.
-use crate::{
-    Context, ExitStatus,
-    effects::refs,
-    ranges, revision,
-    sparse_checkout::Rules,
-    transfer::{self, receive},
-};
+use crate::{Context, ExitStatus, ranges, revision, sparse_checkout::Rules, transfer::promisor};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::TreeIter;
 use fori_history::{Commit, Need, Options, Page};
@@ -148,40 +142,9 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     if let Some((paths, _)) = scan.traced {
         fori_core::trace::number("path-walk", "paths", paths.len());
     }
-    let mut ids: Vec<_> = scan.blobs.into_iter().collect();
-    let mut present = Vec::new();
-    store.probe(&ids, &mut present)?;
-    let mut present = present.into_iter();
-    ids.retain(|_| !present.next().unwrap_or(false));
-    if ids.is_empty() {
-        return Ok(ExitStatus::Success);
-    }
-    if std::env::var_os("GIT_NO_LAZY_FETCH").is_some_and(|v| !matches!(v.as_bytes(), b"0" | b"false" | b"no" | b"off"))
-    {
-        return Err(Error::invalid("lazy fetching disabled; some objects may not be available"));
-    }
-    if ids.len() > 50_000 {
-        return Err(Error::unsupported("backfill multiple batches"));
-    }
-    let mut promisor = None;
-    for name in transfer::config::ordered_names(config) {
-        let remote_name = std::str::from_utf8(name).map_err(|_| Error::unsupported("non-UTF-8 remote name"))?;
-        if transfer::promisor::configured(config, remote_name)?
-            && promisor.replace(name).is_some_and(|prev| prev != name)
-        {
-            return Err(Error::unsupported("multiple promisor remotes"));
-        }
-    }
-    let Some(name) = promisor else { return Err(Error::unsupported("backfill without a promisor remote")) };
-    let remote = transfer::config::fetch_remote(config, Some(&ctx.repo.layout), Some(name))?;
-    let refs = refs::store::<H>(ctx)?;
-    let mut opts = receive::options::<H>(ctx, false)?;
-    opts.missing_blobs();
-    ids.sort_unstable();
-    let peer = transfer::open_remote(config, ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd), &remote)?;
-    let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
-    fori_core::trace::number("promisor", "fetch_count", ids.len());
-    let _pack = receive::fetch(&opts, session, None, &*refs, &store, ids.into_iter())?;
+    // Like builtin/backfill.c:download_batch, use the same remote order, depth
+    // and quarantine checks as any other direct request for promised objects.
+    promisor::ensure(ctx, &store, scan.blobs.into_iter().collect())?;
     Ok(ExitStatus::Success)
 }
 

@@ -142,16 +142,7 @@ pub(super) fn prepare<H: HashKind>(
     }
     let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
-    let stale = if opts.prune == Some(true) {
-        list.stale(
-            &*refs,
-            if specs.is_empty() { &configured } else { &specs },
-            false,
-            opts.refmap && configured.is_empty(),
-        )?
-    } else {
-        Vec::new()
-    };
+    let stale = super::super::stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
     if stale.iter().any(|(name, id)| observed.get(name) != Some(id)) {
         return Err(Error::invalid("tracking reference changed during transfer"));
     }
@@ -189,7 +180,8 @@ pub(super) fn prepare<H: HashKind>(
         backfill = plan.backfill(&list, if specs.is_empty() { &configured } else { &specs }, &store)?;
         let extra = updates::prepare(ctx, &*refs, &backfill, &observed, false, opts.update_head)?;
         if !extra.is_empty() {
-            let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?;
+            let peer =
+                transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), remote)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
             packs.extend(receive::fetch(&options, session, None, &*refs, &store, extra.iter().map(|r| r.new))?);
             tips.extend(extra.iter().map(|r| r.new));
@@ -212,7 +204,7 @@ pub(super) fn prepare<H: HashKind>(
         args.push(OsString::from_vec(remote.name.to_vec()));
         args.extend(required.iter().map(|id| OsString::from(id.to_string())));
         fori_core::trace::builtin("fetch", &args);
-        let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
+        let peer = transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
         let (extra, session) = Listing::<H>::read(peer)?;
         if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised())
             && crate::fetch::refused_ids(&extra, &store, required.iter().copied(), false)?
@@ -240,7 +232,7 @@ pub(super) fn prepare<H: HashKind>(
             .unwrap_or(b"create");
         match FollowHead::parse(follow)? {
             FollowHead::Never => None,
-            FollowHead::Create => list.head.clone(),
+            FollowHead::Create => list.unique_head().map(<[u8]>::to_vec),
             _ => return Err(Error::unsupported("recursive fetch followRemoteHEAD policy")),
         }
     };

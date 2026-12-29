@@ -37,6 +37,59 @@ def competing_tracking(base, cli, trace, table, peer):
     print('reftable' if table else 'files', peer, 'tracking update retained', flush=True)
 
 
+def protected_prune(base, cli, trace, table):
+    r = overlap.Repo(base, cli, trace, table)
+    r.git('branch copied/stale')
+    r.git('branch src/live')
+    r.git('branch copied/live')
+    r.git('worktree add -q ../linked copied/stale')
+    tip = r.oid('copied/stale')
+    receipt = r.dot/'FETCH_HEAD'
+    receipt.write_bytes(b'previous\n')
+    spec = 'refs/heads/src/*:refs/heads/copied/*'
+    for opts in ('', '--atomic --update-head-ok'):
+        p = r.run(f'fetch --prune {opts} . {spec}', exe=cli)
+        assert p.returncode and b'refusing to prune branch' in p.stderr, p.stderr
+        assert r.oid('copied/stale') == tip and receipt.read_bytes() == b'previous\n'
+    if not table and (r.dot/'refs/heads/copied/STALE').exists():
+        r.git('-C ../linked symbolic-ref HEAD refs/heads/copied/STALE')
+        assert r.git('-C ../linked rev-parse HEAD').decode() == tip
+        for args in ('--prune . '+spec, '--atomic --prune . '+spec, '. +main:refs/heads/copied/stale'):
+            p = r.run('fetch '+args, exe=cli)
+            assert p.returncode and b'refusing to' in p.stderr, p.stderr
+            assert r.git('-C ../linked rev-parse HEAD').decode() == tip
+            if '--prune' in args:
+                assert receipt.read_bytes() == b'previous\n'
+        # Acquire the alias only after prune planning, inside the prepared hook.
+        r.git('-C ../linked update-ref --no-deref HEAD '+tip)
+        hook = r.dot/'hooks/reference-transaction'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text('''#!/bin/sh
+if test "$1" = prepared && grep -q refs/heads/copied/stale; then
+    git -c core.hooksPath=/dev/null -C ../linked symbolic-ref HEAD refs/heads/copied/STALE || exit 1
+fi
+''')
+        hook.chmod(0o755)
+        p = r.run('fetch --prune . '+spec, exe=cli)
+        assert p.returncode and b'refusing to' in p.stderr, p.stderr
+        assert r.git('-C ../linked symbolic-ref HEAD') == b'refs/heads/copied/STALE'
+        assert r.git('-C ../linked rev-parse HEAD').decode() == tip
+        assert not list(r.dot.rglob('*.lock'))
+        hook.unlink()
+        print('loose checked-out alias retained before and after prepare PASS', flush=True)
+        r.git('-C ../linked symbolic-ref HEAD refs/heads/copied/stale')
+        receipt.write_bytes(b'previous\n')
+    r.git('worktree remove ../linked')
+    r.git('config remote.self.url .')
+    r.git('config remote.self.fetch '+spec)
+    for args in ('self', '. refs/heads/src/*:refs/heads/*'):
+        p = r.run('fetch --prune '+args, exe=cli)
+        assert p.returncode and b'prune outside' in p.stderr, p.stderr
+        assert r.oid('copied/stale') == tip and receipt.read_bytes() == b'previous\n'
+    r.git('fsck --full --strict')
+    print('reftable' if table else 'files', 'protected branch prune PASS', flush=True)
+
+
 def shallow_retry(base, cli):
     base.mkdir()
     trace = overlap.build_trace(base, io_errors=True)
@@ -90,6 +143,7 @@ def check(base, cli):
     trace = overlap.build_trace(base)
     overlap.require_dynamic(cli, trace, base)
     for table in (False, True):
+        protected_prune(base/('protected'+str(table)), cli, trace, table)
         for peer in ('fetch', 'push'):
             competing_tracking(base/(peer+str(table)), cli, trace, table, peer)
     for name, opts, gate, peer in [

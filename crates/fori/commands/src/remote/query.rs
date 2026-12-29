@@ -49,7 +49,7 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
     let specs = remote.field(cfg, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let store = refs::store::<H>(ctx)?;
     let listing = if prune || !dry {
-        let peer = transfer::open_remote(cfg, &ctx.cwd, &remote)?;
+        let peer = transfer::open_remote(cfg, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
         let (list, session) = Listing::<H>::read(peer)?;
         session.finish().map_err(transfer::transport_error)?;
         Some(list)
@@ -58,8 +58,11 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
     };
     let bare_mirror = ctx.repo.layout.worktree.is_none()
         && matches!(std::fs::symlink_metadata(ctx.repo.layout.common_dir.join("worktrees")), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    let mut stale =
-        listing.as_ref().map(|list| list.stale(&*store, &specs, bare_mirror, false)).transpose()?.unwrap_or_default();
+    let mut stale = listing
+        .as_ref()
+        .map(|list| list.stale(&*store, &specs, transfer::map::Prune::Remote { bare_mirror }))
+        .transpose()?
+        .unwrap_or_default();
     fn short(name: &[u8]) -> &[u8] {
         name.strip_prefix(b"refs/heads/").unwrap_or(name)
     }
@@ -95,12 +98,24 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
         out.extend_from_slice(&transfer::anonymize(&push));
         out.push(b'\n');
     }
-    out.extend_from_slice(b"  HEAD branch: ");
+    out.extend_from_slice(b"  HEAD branch");
     let mut branches = BTreeMap::new();
     if let Some(list) = &listing {
-        out.extend_from_slice(
-            list.head.as_deref().and_then(|s| s.strip_prefix(b"refs/heads/")).unwrap_or(b"(unknown)"),
-        );
+        let heads: Vec<_> = list.head_branches().map(short).collect();
+        match heads.as_slice() {
+            [] => out.extend_from_slice(b": (unknown)"),
+            [head] => {
+                out.extend_from_slice(b": ");
+                out.extend_from_slice(head);
+            }
+            _ => {
+                out.extend_from_slice(b" (remote HEAD is ambiguous, may be one of the following):");
+                for head in heads {
+                    out.extend_from_slice(b"\n    ");
+                    out.extend_from_slice(head);
+                }
+            }
+        }
         for (src, _) in list.advertised() {
             let Some(short) = src.strip_prefix(b"refs/heads/") else { continue };
             for spec in &specs {
@@ -120,7 +135,7 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
             branches.insert(short(&dst).to_vec(), b"stale (use 'git remote prune' to remove)".to_vec());
         }
     } else {
-        out.extend_from_slice(b"(not queried)");
+        out.extend_from_slice(b": (not queried)");
         ranges::ref_pages(&*store, b"refs/", |page| {
             for row in page.rows().filter(|row| row.symbolic.is_none()) {
                 for spec in &specs {
