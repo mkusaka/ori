@@ -53,8 +53,17 @@ impl<H: HashKind> Image<H> {
         Self::open_for_diff_with(bytes, |_| Err(Error::unsupported("split index requires shared base")))
     }
     pub fn open_for_diff_with(bytes: Vec<u8>, shared: impl FnOnce(Id<H>) -> Result<Vec<u8>>) -> Result<Self> {
-        let index = Index::<H>::decode::<false>(bytes, Timestamp::default(), false)?;
+        let index = Index::<H>::decode::<false, false>(bytes, Timestamp::default(), false)?;
         Self::resolve(index, Timestamp::default(), false, shared)
+    }
+    /// Sequential worktree scans need racy slots but build their own directory view.
+    pub fn open_for_scan(
+        bytes: Vec<u8>,
+        timestamp: Timestamp,
+        shared: impl FnOnce(Id<H>) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let index = Index::<H>::decode::<false, true>(bytes, timestamp, false)?;
+        Self::resolve(index, timestamp, false, shared)
     }
     /// Keep the base for subsequent delta writes, distinct from sparse expansion.
     pub fn shared_base(&self) -> Option<&Index<H>> {

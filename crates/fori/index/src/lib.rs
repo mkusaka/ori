@@ -93,9 +93,9 @@ impl<H: HashKind> Index<H> {
         Self::parse_at(bytes, Timestamp::default(), false)
     }
     fn parse_at(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
-        Self::decode::<true>(bytes, time, nanos)
+        Self::decode::<true, true>(bytes, time, nanos)
     }
-    fn decode<const RANGES: bool>(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
+    fn decode<const RANGES: bool, const RACY: bool>(bytes: Vec<u8>, time: Timestamp, nanos: bool) -> Result<Self> {
         let (body, trailer) =
             bytes.split_at_checked(bytes.len().checked_sub(H::LEN).ok_or_else(bad)?).ok_or_else(bad)?;
         let checksum = Id::<H>::from_bytes(trailer).ok_or_else(bad)?;
@@ -108,7 +108,7 @@ impl<H: HashKind> Index<H> {
             return Err(Error::unsupported("index version"));
         }
         let count = word(&mut data)? as usize;
-        let layout = layout::Layout::read::<H, RANGES>(&mut data, body, count, version, time, nanos)?;
+        let layout = layout::Layout::read::<H, RANGES, RACY>(&mut data, body, count, version, time, nanos)?;
         let end = body.len() - data.len();
         let mut extensions = Vec::new();
         while !data.is_empty() {

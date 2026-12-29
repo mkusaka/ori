@@ -19,7 +19,7 @@ pub(super) struct Batches<'a, H: HashKind> {
     widths: Vec<usize>,
     old: Vec<u8>,
     new: Vec<u8>,
-    pub minimum: usize,
+    minimum: usize,
     pub full_raw: bool,
     pub high: bool,
 }
@@ -83,6 +83,13 @@ impl<'a, H: HashKind> Batches<'a, H> {
         }
     }
 
+    pub(super) fn minimum(&mut self) -> Result<usize> {
+        if self.minimum == 0 {
+            self.minimum = crate::revision::auto_minimum(self.store)?;
+        }
+        Ok(self.minimum)
+    }
+
     pub(super) fn render(
         &mut self,
         q: &Queue<H>,
@@ -114,7 +121,8 @@ impl<'a, H: HashKind> Batches<'a, H> {
                     self.ids.extend([p.old.id, p.new.id]);
                 }
                 self.widths.resize(self.ids.len(), 0);
-                self.store.abbreviations(&self.ids, self.minimum, &mut self.widths)?;
+                let minimum = self.minimum()?;
+                self.store.abbreviations(&self.ids, minimum, &mut self.widths)?;
                 self.ids.clear();
             }
             if opts.bodies() {

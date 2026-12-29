@@ -204,12 +204,12 @@ pub(super) fn compare<H: HashKind>(
                             result,
                             work: Some(&bytes),
                         };
-                        let batch = &output.batches;
+                        let batch = &mut output.batches;
                         combined.render(
                             output.store,
                             output.opts,
                             batch.high,
-                            batch.minimum,
+                            batch.minimum()?,
                             batch.full_raw,
                             &mut output.render.patch,
                         )?;

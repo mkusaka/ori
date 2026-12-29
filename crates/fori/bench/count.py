@@ -69,7 +69,7 @@ def trace(lines):
     total = 0
     pending = {}
     for line in lines:
-        m = re.match(r"(\d+)\s+(.*)", line)
+        m = re.match(r"(\d+)\s+(?:\d+\.\d+\s+)?(.*)", line)
         if not m:
             continue
         pid, text = m.groups()

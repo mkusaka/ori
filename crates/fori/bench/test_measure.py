@@ -540,6 +540,13 @@ class Measurement(unittest.TestCase):
             table.index("small/staged (2 jobs)"), table.index("linux/staged (1 job")
         )
 
+    def test_tree_trace(self):
+        repo = Path.cwd()
+        lines = [f'42 123.001 read(3<{repo}/.git/index>, <unfinished ...>',
+                 '42 123.002 <... read resumed>""..., 500) = 500']
+        self.assertEqual(count.trace(lines), dict(bytes_read=500, syscalls=dict(read=1)))
+        self.assertEqual(shards.file_trace.files(lines, repo)['.git/index'], [1, 500, 0])
+
     def test_trace(self):
         data = count.trace(
             [

@@ -92,27 +92,30 @@ impl<H: HashKind> Snapshot<H> {
         Self::read_for_replacement(path, false)
     }
 
+    pub(super) fn read_for_scan(path: &Path) -> Result<Self> {
+        Self::load(path, false, |bytes, time| Image::open_for_scan(bytes, time, |id| read_shared(path, id)))
+    }
+
     pub(super) fn read_for_replacement(path: &Path, allow_empty: bool) -> Result<Self> {
-        Self::load(path, allow_empty, false)
+        Self::load(path, allow_empty, |bytes, time| Image::open_with(bytes, time, false, |id| read_shared(path, id)))
     }
 
     /// Name lookups need validation, not worktree timestamps or eager directory ranges.
     pub(super) fn read_for_lookup(path: &Path) -> Result<Self> {
-        Self::load(path, false, true)
+        Self::load(path, false, |bytes, _| Image::open_for_diff_with(bytes, |id| read_shared(path, id)))
     }
 
-    fn load(path: &Path, allow_empty: bool, lookup: bool) -> Result<Self> {
+    fn load(
+        path: &Path,
+        allow_empty: bool,
+        decode: impl FnOnce(Vec<u8>, fori_index::Timestamp) -> Result<Image<H>>,
+    ) -> Result<Self> {
         // Coarse racy slots form a superset; refine under the configured stat policy.
         Self::read_with(path, |bytes, before| {
             if allow_empty && bytes.is_empty() {
                 return Ok(Image::empty_file());
             }
-            let shared = |id| read_shared(path, id);
-            let image = if lookup {
-                Image::open_for_diff_with(bytes, shared)?
-            } else {
-                Image::open_with(bytes, StatData::from(before).mtime, false, shared)?
-            };
+            let image = decode(bytes, StatData::from(before).mtime)?;
             if let Some(shared) = image.shared_base() {
                 shared.verify_checksum()?;
                 if shared.checksum().is_null()

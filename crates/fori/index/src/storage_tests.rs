@@ -55,6 +55,9 @@ fn order_and_directory_bounds() -> Result<()> {
         assert_eq!(img.directory(b"a/b/"), 3..5);
         assert_eq!(img.directory(b"a/c"), 5..5);
         assert_eq!(img.directory(b"z"), 7..7);
+        let scan = Image::<Sha1>::open_for_scan(img.as_bytes().to_vec(), Timestamp::default(), |_| Err(bad()))?;
+        assert_eq!(scan.directory(b"a/b"), 3..5);
+        assert_eq!(scan.conflicts().map(Slot::index).collect::<Vec<_>>(), [0, 1]);
         let diff = Image::<Sha1>::open_for_diff(img.as_bytes().to_vec())?;
         for dir in [b"".as_slice(), b"a", b"a/b/", b"a/c", b"z"] {
             assert_eq!(img.directory(dir), diff.directory(dir));

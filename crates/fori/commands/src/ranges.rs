@@ -285,6 +285,16 @@ fn walk_with<H: HashKind>(
     arg: &[u8],
     access: Access,
 ) -> Result<Id<H>> {
+    // Like log, keep the ordinary HEAD header and first body on one pack window.
+    if matches!(access, Access::Display)
+        && arg == b"HEAD"
+        && let Some(id) = revision::initial_head(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?)?.id
+    {
+        if history.tip_kind(id)? == ObjectKind::Commit {
+            return Ok(id);
+        }
+        return peel(store, id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"));
+    }
     let resolve = |name: &[u8]| match access {
         Access::Strict => commit(ctx, store, name),
         Access::Display => display_commit(ctx, store, name),

@@ -319,7 +319,7 @@ fn collect<H: HashKind>(
     }
     ctx.root()?;
     let layout = &ctx.repo.layout;
-    let mut base = Snapshot::<H>::read(&layout.index_file)?;
+    let mut base = Snapshot::<H>::read_for_scan(&layout.index_file)?;
     let mut expanded = false;
     let mut sparse_rules = None;
     if draft.is_none()

@@ -172,7 +172,7 @@ impl Layout {
         at..at
     }
 
-    pub(super) fn read<H: HashKind, const RANGES: bool>(
+    pub(super) fn read<H: HashKind, const RANGES: bool, const RACY: bool>(
         data: &mut &[u8],
         bytes: &[u8],
         count: usize,
@@ -284,7 +284,7 @@ impl Layout {
             } else if path.ends_with(b"/") {
                 return Err(bad());
             }
-            if RANGES && (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
+            if RACY && (StatData { mtime, ..StatData::default() }).is_racy(mode, time, nanos) {
                 layout.racy.push(Slot(layout.owner, i));
             }
             layout.rows.push(row);

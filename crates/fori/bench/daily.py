@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 
 import bench
+import count
+import file_trace
 
 
 def executable(path, body):
@@ -106,14 +108,49 @@ def profile(args, folder, exe, label):
     return dict(samples=samples, syscalls=traces)
 
 
+def trees(args, root):
+    results = {}
+    trace = root/'calls'
+    for size in ('go', 'linux'):
+        repo = bench.fixture(size, root, root/'cache')
+        for _, label, _, _, command, save in bench.workloads(repo, root, ['status-clean', 'commit']):
+            count.stabilize_indexes(label)
+            reset = save('saved')
+            key = f'{size}/{label}'
+            results[key] = {}
+            receipts = []
+            for side, binary in [('git', args.a), ('fori', args.b)]:
+                reset()
+                prefix = [] if args.smoke else ['strace', '-f', '-yy', '-ttt', '-s', '0', '-o', trace]
+                output = subprocess.check_output([*prefix, *command(binary)])
+                receipts.append((bench.git('rev-parse', 'HEAD'), bench.git('ls-files', '-s'),
+                                 output if label == 'status-clean' else None))
+                if not args.smoke:
+                    with trace.open(errors='replace') as lines:
+                        row = count.trace(lines)
+                    with trace.open(errors='replace') as lines:
+                        files = file_trace.files(lines, repo)
+                    if not row['syscalls'] or '.git/index' not in files:
+                        raise ValueError(f'{key}: incomplete trace')
+                    row['files'] = {p: files[p] for p in ('.git/index', '.git/config', '.git/HEAD')}
+                    results[key][side] = row
+            if receipts[0] != receipts[1]:
+                raise ValueError(f'{key}: different HEAD, index or status')
+            print(key, 'equal', results[key])
+    return results
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--a', type=Path, required=True)
     parser.add_argument('--b', type=Path, required=True)
     parser.add_argument('--pairs', type=int, default=25)
     parser.add_argument('--smoke', action='store_true')
+    parser.add_argument('--trees', action='store_true')
     parser.add_argument('--out', type=Path, default=Path('daily.json'))
     args = parser.parse_args()
+    if args.trees and args.smoke and not bench.TINY:
+        parser.error('set FORI_BENCH=tiny for a tree smoke check')
     if not args.smoke and (args.pairs < 1 or bench.TINY):
         parser.error('use a full fixture and at least one pair, or --smoke')
     bench.A = args.a = args.a.resolve()
@@ -124,6 +161,12 @@ def main():
         root = Path(tmp).resolve()
         bench.environment(root)
         os.environ.pop('GIT_EDITOR', None)
+        if args.trees:
+            results = trees(args, root)
+            os.chdir(root.parent)
+            if not args.smoke:
+                args.out.write_text(json.dumps(results) + '\n')
+            return
         if args.smoke:
             exe, args.pairs = None, 0
         else:

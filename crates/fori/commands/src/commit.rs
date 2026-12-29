@@ -112,7 +112,7 @@ fn prepare_with_blobs<H: HashKind>(
     all: bool,
     blobs: Option<&mut summary::Blobs<H>>,
 ) -> Result<Candidate<H>> {
-    let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let snapshot = Snapshot::<H>::read_for_scan(&ctx.repo.layout.index_file)?;
     let (locked, updates) = if all {
         add::selected_with_blobs(ctx, snapshot, &[], &[], blobs)?
     } else {

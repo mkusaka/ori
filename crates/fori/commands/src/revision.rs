@@ -56,13 +56,15 @@ pub(super) struct Revision<H: HashKind> {
     pub mode: Option<u32>,
 }
 
+pub(super) fn auto_minimum<H: HashKind>(store: &ObjectStore<H>) -> Result<usize> {
+    // Git odb.c:odb_find_abbrev_len uses half the packed object count's bit length.
+    let count = store.approximate_count()?;
+    Ok((usize::BITS.saturating_sub(count.leading_zeros()) as usize).div_ceil(2).max(7))
+}
+
 pub(super) fn minimum<H: HashKind>(config: &fori_repo::Config, store: &ObjectStore<H>) -> Result<usize> {
     match config.get("core.abbrev") {
-        None | Some(b"auto") => {
-            // Git odb.c:odb_find_abbrev_len uses half the packed object count's bit length.
-            let count = store.approximate_count()?;
-            Ok((usize::BITS.saturating_sub(count.leading_zeros()) as usize).div_ceil(2).max(7))
-        }
+        None | Some(b"auto") => auto_minimum(store),
         Some(b"no") => Ok(usize::MAX),
         Some(value) => {
             let n = number(value)?;

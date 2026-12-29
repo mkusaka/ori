@@ -104,6 +104,8 @@ fn racy_stat_update() -> Result<()> {
             &Default::default(),
         )?
         .write(None, &mut bytes)?;
+    let scan = fori_index::Image::<Sha1>::open_for_scan(bytes.clone(), t, |_| unreachable!())?;
+    assert_eq!(scan.racy().iter().map(|s| s.index()).collect::<Vec<_>>(), [0, 1, 3]);
     let opts =
         WriteOptions { timestamp: t, nanoseconds: true, racily_dirty: &[b"a", b"c", b"d"], ..Default::default() };
     let mut out = Vec::new();

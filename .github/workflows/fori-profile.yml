@@ -234,7 +234,9 @@ jobs:
       - run: command -v strace || sudo apt-get install -y strace
       - shell: bash
         run: |
-          python3 crates/fori/bench/daily.py --a "$FORI_GIT" --b crates/fori/target/release/fori | tee -a "$GITHUB_STEP_SUMMARY"
+          args=()
+          if [[ $GITHUB_REF_NAME == fori-ci/profile-daily-trees-* ]]; then args+=(--trees); fi
+          python3 crates/fori/bench/daily.py --a "$FORI_GIT" --b crates/fori/target/release/fori "${args[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

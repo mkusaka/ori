@@ -769,6 +769,8 @@ fn compare<H: HashKind>(
     let full_raw = command != Command::Diff && opts.abbrev.is_none();
     let minimum = match opts.abbrev {
         Some(n) if n != 0 => n,
+        // A clean worktree diff needs no pack catalog. Still validate explicit widths now.
+        _ if matches!(ctx.repo.config.get("core.abbrev"), None | Some(b"auto")) => 0,
         _ => revision::minimum(&ctx.repo.config, &store)?,
     };
     let high = ctx.repo.config.boolean("core.quotepath", true)?;

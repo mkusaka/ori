@@ -198,6 +198,12 @@ Dispatch **fori profile** with space-separated labels from `bench.py` (or push
 symbols and frame pointers. The summary filters to the candidate's comm, leaving
 setup out of the ranking. The artifact includes raw data, text and the binary.
 
+`fori-ci/profile-daily-trees-*` collects one Linux syscall trace per client for
+clean status and staged commit on each pinned Go and kernel snapshot. It restores
+the same stabilized index before each command and compares HEAD, staged entries
+and status output. In `daily.json`, file triples are successful calls, bytes read
+and mapped lengths, not page faults. This diagnostic does not measure timings.
+
 For short, read-only commands select the `strace` dispatch option, push a
 `fori-ci/profile-strace**` branch, or run `profile_ops.py --strace --size linux`
 with `--a` and `--b` as above. The workflow runs `small` and `linux` separately.

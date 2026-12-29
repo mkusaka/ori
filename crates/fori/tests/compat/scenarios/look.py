@@ -385,6 +385,8 @@ def work_diff(r):
     r.write('file', b'ita')
     r.setup('add', '-N', 'file')
     (r.root / 'binary').unlink()
+    yield step('-c', 'core.abbrev=auto', 'diff', '--raw')
+    yield step('-c', 'core.abbrev=12', 'diff', '--raw')
     for cmd, rev in [('diff-files', ()), ('diff', ()), ('diff-index', ('HEAD',)), ('diff', ('HEAD',))]:
         for flags in [(), ('--raw',), ('--name-status', '-z'), ('--name-only',), ('--stat', '--shortstat'),
                       ('--numstat',), ('-p',), ('--quiet',), ('--exit-code',), ('-U0', '--full-index')]:
@@ -629,6 +631,8 @@ def short_history(r):
     r.setup('tag', 'binary-blob', 'HEAD:binary')
     r.setup('tag', 'snapshot', 'HEAD^{tree}')
     r.setup('repack', '-adq')
+    yield step('diff')
+    yield step('rev-list', '--count', 'HEAD')
     r.write('.mailmap', b'Old <old@a> <test@example.org>\n' +
             b'Ignored <wrong@a> Someone <test@example.org>\n' * 200 +
             b'Correct <correct@a> Test <TEST@example.org>')
