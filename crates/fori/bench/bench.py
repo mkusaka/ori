@@ -296,6 +296,7 @@ class Failed(Exception):
 
 def measure(exe, cmd, data, count, cold, *, faults=False):
     wall = cpu = peak = minor = major = 0
+    system = blocks = voluntary = involuntary = 0
     with data.open("rb") as f:
         if cold:
             os.sync()
@@ -308,7 +309,7 @@ def measure(exe, cmd, data, count, cold, *, faults=False):
         for _ in range(count):
             f.seek(0)
             p = sp.run([exe, *cmd], stdin=f, capture_output=True, check=True)
-            status, elapsed, used, rss, soft, hard = p.stdout.split()
+            status, elapsed, used, rss, soft, hard, kernel, inputs, voluntary_cs, involuntary_cs = p.stdout.split()
             if int(status):
                 raise Failed(int(status), p.stderr.decode(errors="replace"))
             wall += int(elapsed)
@@ -317,9 +318,15 @@ def measure(exe, cmd, data, count, cold, *, faults=False):
             if faults:
                 minor += int(soft)
                 major += int(hard)
+                system += float(kernel)
+                blocks += int(inputs)
+                voluntary += int(voluntary_cs)
+                involuntary += int(involuntary_cs)
     row = dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
     if faults:
-        row.update(minor_faults=minor / count, major_faults=major / count)
+        row.update(minor_faults=minor / count, major_faults=major / count,
+                   system_cpu_s=system / count, input_blocks=blocks / count,
+                   voluntary_switches=voluntary / count, involuntary_switches=involuntary / count)
     return row
 
 
@@ -366,7 +373,7 @@ def pack_members(result):
         return result
 
 
-def run(row, commands, data, restore, args):
+def run(row, commands, data, restore, args, *, faults=False):
     outputs = []
     edits = []
     for cmd, reset in zip(commands, restore):
@@ -449,7 +456,7 @@ def run(row, commands, data, restore, args):
                 server = os.getenv('FORI_SERVER_LOG') if row.get('group') == 'Network' else None
                 if server:
                     Path(server).unlink(missing_ok=True)
-                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'])
+                sample = measure(args.exe, commands[j], data, row['starts'], row['cold'], faults=faults)
                 if server:
                     if Path(server).exists():
                         calls = [list(map(int, line.split())) for line in Path(server).read_text().splitlines()]
@@ -574,11 +581,8 @@ def main():
                         if ref == 'plain':
                             plain = restore
                         restores = (restore, plain)
-                    for cold in (
-                        [False, True]
-                        if LINUX and args.cold and ref != 'watcher' and label in ("head", "status-clean")
-                        else [False]
-                    ):
+                    compare_cold = LINUX and args.cold and ref != 'watcher' and label in ("head", "status-clean")
+                    for cold in ([False, True] if compare_cold else [False]):
                         key = reference('paced' if args.paced else ref)
                         name = f"{size}/{label}/{key}" + ("/cold" if cold else "")
                         print(f"measuring {name}", file=sys.stderr, flush=True)
@@ -592,7 +596,7 @@ def main():
                             state="ok",
                         )
                         try:
-                            run(row, commands, data, restores, args)
+                            run(row, commands, data, restores, args, faults=compare_cold)
                         finally:
                             if ref == 'watcher':
                                 git('-c', 'core.fsmonitor=true', 'fsmonitor--daemon', 'stop')

@@ -97,10 +97,18 @@ impl Table {
     pub(super) fn copy(&self, at: usize, out: &mut [u8]) -> Result<()> {
         if let Some(all) = self.full.get() {
             out.copy_from_slice(all.get(at..).and_then(|s| s.get(..out.len())).ok_or_else(bad)?);
-            Ok(())
-        } else {
-            self.pread(at, out)
+            return Ok(());
         }
+        // A lower-bound probe usually loaded both neighboring IDs. Don't
+        // wait for another reader or charge an uncached scalar to promotion.
+        if let Ok(cache) = self.cache.try_lock()
+            && let Some(bytes) =
+                cache.pages.iter().rev().find_map(|(start, page)| page.get(at.checked_sub(*start)?..)?.get(..out.len()))
+        {
+            out.copy_from_slice(bytes);
+            return Ok(());
+        }
+        self.pread(at, out)
     }
     pub(super) fn read<const N: usize>(&self, at: usize) -> Result<[u8; N]> {
         if let Some(all) = self.full.get() {
