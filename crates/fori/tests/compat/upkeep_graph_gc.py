@@ -1,4 +1,4 @@
-"""Check automatic commit-graph followed by GC, including independent eligibility."""
+"""Check both orders of automatic commit-graph and GC, including independent eligibility."""
 import argparse
 import json
 from pathlib import Path
@@ -10,12 +10,13 @@ from upkeep_faults import private_stamp, receipts, verify
 
 
 TASKS = '--auto --task=commit-graph --task=gc'
+GC_FIRST = '--task=gc --task=commit-graph'
 GRAPH = ('maintenance', 'commit-graph')
 FOREGROUND = ('maintenance foreground', 'gc')
 BACKGROUND = ('maintenance', 'gc')
 
 
-def run(base, kind, tool, case, limit, pressure, *, detach=False):
+def run(base, kind, tool, case, limit, pressure, *, detach=False, reverse=False):
     repo = Repo(base, tool, {}, kind.endswith('reftable'), algorithm=kind.split('-')[0])
     repo.env['GIT_CONFIG_COUNT'] = '0'
     for key, value in [('maintenance.auto', 'false'), ('gc.auto', '1'), ('gc.autoPackLimit', '1'),
@@ -38,6 +39,8 @@ def run(base, kind, tool, case, limit, pressure, *, detach=False):
         peer.write_bytes(b'1 other-host')
         original = private_stamp(peer)
     tasks = '--auto --task=gc' if case == 'single-veto' else TASKS
+    if reverse:
+        tasks = '--auto ' + GC_FIRST
     second_veto = case in ('second-veto', 'single-veto')
     log = repo.dot / 'gc.log'
     if second_veto:
@@ -90,7 +93,7 @@ def run(base, kind, tool, case, limit, pressure, *, detach=False):
             expected_hooks += b'pid\n'
     if ran and pressure:
         expected_hooks += b'locked\n'
-        if write or old:
+        if (write and not reverse) or old:
             expected_hooks += b'graph\n'
         if case in ('busy', 'late'):
             expected_hooks += b'pid\n'
@@ -120,11 +123,13 @@ def run(base, kind, tool, case, limit, pressure, *, detach=False):
         check(regions.count(GRAPH) == 1, ('missing independent graph', regions))
     elif not detach:
         scheduled = collect or second_veto
-        order = ([FOREGROUND] if scheduled else []) + ([GRAPH] if write else []) + ([BACKGROUND] if scheduled else [])
+        order = [FOREGROUND, BACKGROUND] if scheduled else []
+        if write:
+            order.insert(len(order) if reverse else min(1, len(order)), GRAPH)
         check(regions == order, (case, tool.name, 'phase order', regions, order))
     verify(repo, names, expected)
     repo.git('fsck --full --strict')
-    print('PASS graph-gc', kind, tool.name, case, regions, flush=True)
+    print('PASS gc-graph' if reverse else 'PASS graph-gc', kind, tool.name, case, regions, flush=True)
 
 
 def compare(base, kind):
@@ -147,6 +152,9 @@ def compare(base, kind):
     ]:
         for role, tool in [('reference', GIT), ('candidate', FORI)]:
             run(base / (case + role), kind, tool, case, limit, pressure, detach=case == 'detach')
+            if case != 'single-veto':
+                run(base / ('reverse-' + case + role), kind, tool, case, limit, pressure,
+                    detach=case == 'detach', reverse=True)
 
 
 if __name__ == '__main__':
