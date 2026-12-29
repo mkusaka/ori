@@ -511,9 +511,12 @@ def depth(r, ssh=False):
     url = 'fixture:../repo' if ssh else '.'
     yield step('clone', '-q', '--no-local', '--template=', '--ref-format='+refs,
                '--depth=1', url, '../short')
-    for option in ('--deepen=1', '--unshallow'):
+    r.write('a', b'new tip\n')
+    r.setup('commit', '-qam', 'new tip')
+    for option, count in (('--depth=1', b'1'), ('--deepen=1', b'2'), ('--unshallow', b'5')):
         r.setup('-C', '../short', 'fsck', '--full', '--strict')
         yield step('-C', '../short', 'fetch', '--porcelain', option, 'origin')
+        assert r.setup('-C', '../short', 'rev-list', '--count', 'origin/main').strip() == count
     r.setup('-C', '../short', 'fsck', '--full', '--strict')
 
 
@@ -778,7 +781,7 @@ def incomplete_tip(r):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
-def external_tree(r, partial=False):
+def external_tree(r, partial=False, shallow=False):
     seed(r)
     r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
     if partial:
@@ -798,13 +801,18 @@ def external_tree(r, partial=False):
     packs = r.base/'client/.git/objects/pack'
     existing = set(packs.glob('*.idx'))
     upload = 'git -c uploadpack.packObjectsHook=./send-pack upload-pack'
-    yield step('-C', '../client', '-c', 'fetch.unpackLimit=1', 'fetch', '--upload-pack='+upload, 'origin')
+    ref = 'refs/remotes/test/tip'
+    args = ['--depth=1', 'origin', 'HEAD:'+ref] if shallow else ['origin']
+    yield step('-C', '../client', '-c', 'fetch.unpackLimit=1', 'fetch', '--upload-pack='+upload, *args)
+    if shallow:
+        assert not r.setup('-C', '../client', 'for-each-ref', ref)
+        assert not (r.base/'client/.git/shallow').exists()
     assert set(packs.glob('*.idx')) - existing
     assert (r.base/'client/.git/FETCH_HEAD').read_bytes() == b''
     assert r.setup('-C', '../client', 'rev-parse', 'origin/main') == before
 
 
-def partial_closure(r, promised):
+def partial_closure(r, promised, shallow=False):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', '.', '../client')
@@ -819,10 +827,15 @@ def partial_closure(r, promised):
         path = f'.git/objects/{oid[:2]}/{oid[2:]}'
         if not promised or spec == 'HEAD':
             r.write('../client/'+path, (r.cwd/path).read_bytes())
-    header = r.setup('bundle', 'create', '-', 'main').split(b'\n\n', 1)[0]
-    r.write('../empty.bundle', header + b'\n\n' + r.setup('pack-objects', '--stdout'))
     ref = 'refs/remotes/test/main'
-    yield step('-C', '../client', 'fetch', '../empty.bundle', 'main:'+ref)
+    if shallow:
+        yield step('-C', '../client', 'fetch', '--no-filter', '--depth=1', 'origin', 'main:'+ref)
+        blob = r.setup('rev-parse', 'HEAD:a')
+        assert blob.strip()+b' missing' in r.setup('-C', '../client', '--no-lazy-fetch', 'cat-file', '--batch-check', data=blob)
+    else:
+        header = r.setup('bundle', 'create', '-', 'main').split(b'\n\n', 1)[0]
+        r.write('../empty.bundle', header + b'\n\n' + r.setup('pack-objects', '--stdout'))
+        yield step('-C', '../client', 'fetch', '../empty.bundle', 'main:'+ref)
     names = r.setup('-C', '../client', 'for-each-ref', '--format=%(refname)').splitlines()
     assert (ref.encode() in names) == promised
     r.setup('-C', '../client', '--no-lazy-fetch', 'fsck', '--full')
@@ -2491,6 +2504,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.nonlinear': pull_nonlinear,
          'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
          'fetch.external-tree-promisor': lambda r: external_tree(r, partial=True),
+         'fetch.depth-external-tree': lambda r: external_tree(r, shallow=True),
+         'fetch.depth-promised-blob': lambda r: partial_closure(r, True, shallow=True),
          'clone.missing-tip': missing_clone_tip,
          'fetch.negotiation-config': negotiation_config, 'fetch.negotiation-restrict': negotiation_restrict,
          'fetch.stale-promisor-graph': stale_promisor_graph,

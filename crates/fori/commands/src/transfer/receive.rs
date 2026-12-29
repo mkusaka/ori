@@ -291,7 +291,7 @@ fn receive<H: HashKind>(
     let mut boundary = Boundary::<H>::open(options.dir, depth.clone())?;
     let ordinary = options.source == Source::Fetch && depth.is_none();
     let updating = options.source == Source::UpdateShallow && depth.is_none();
-    let check_objects = (ordinary || updating) && options.receive.promisor.is_none();
+    let check_objects = options.receive.promisor.is_none();
     let mut promises = promises::Promises::new(store, ());
     let mut promised = |id: &Id<H>, kind| Ok(options.existing_promises && promises.promised(id, kind)?);
     if options.refetch || options.algorithm == Algorithm::Noop {
@@ -487,13 +487,19 @@ fn receive<H: HashKind>(
     if updating || ordinary && boundary.changed() {
         boundary.exclude_complete(store)?;
     }
-    if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
-        let prepared = crate::effects::shallow::prepare(&boundary)?;
-        let installed = install(options, store, &boundary, stream, keep, &wants, links)?;
-        prepared.commit(store)?;
-        return Ok(Receipt::Success(installed));
-    }
-    let installed = if check_objects {
+    let prepared = if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
+        Some(crate::effects::shallow::prepare(&boundary)?)
+    } else {
+        None
+    };
+    let installed = if check_objects && (ordinary || updating || prepared.is_some() || boundary.changed()) {
+        // Deepening exposes parents even when the wanted tip is an existing ref.
+        if prepared.is_some() && !boundary.original.is_empty() {
+            let opened: std::collections::HashSet<_> =
+                boundary.original.iter().copied().filter(|id| !boundary.current().contains(id)).collect();
+            haves.retain(|id| !opened.contains(id));
+            wants.extend(opened);
+        }
         let mut links = boundary.links(store);
         let installed = install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links))?;
         // Only our own keep protects the verified pack from concurrent retirement.
@@ -513,6 +519,10 @@ fn receive<H: HashKind>(
     } else {
         install(options, store, &boundary, stream, keep, &wants, links)?
     };
+    if let Some(prepared) = prepared {
+        prepared.commit(store)?;
+        return Ok(Receipt::Success(installed));
+    }
     if ordinary && boundary.changed() {
         let mut rejected = Vec::new();
         for id in wants {
