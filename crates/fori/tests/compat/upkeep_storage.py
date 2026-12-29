@@ -355,6 +355,108 @@ def check_detach(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def cruft_singletons(repo, sizes):
+    seed(repo)
+    root = repo.root / '.git/objects'
+    result = {}
+    for i, size in enumerate(sizes):
+        data = hashlib.shake_256(bytes([i])).digest(size)
+        oid = repo.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+        age = 1400000000 + i * 10000
+        os.utime(root / oid[:2] / oid[2:], (age, age))
+        repo.setup('repack', '-dn', '--cruft', '--combine-cruft-below-size=1')
+        table, = set((root / 'pack').glob('*.mtimes')) - result.keys()
+        result[table] = (oid, age)
+    return result
+
+
+def cruft_members(repo):
+    groups = []
+    for table in (repo.root / '.git/objects/pack').glob('*.mtimes'):
+        idx = table.with_suffix('.idx')
+        repo.setup('verify-pack', str(idx))
+        ids = [line.split()[1].decode() for line in repo.setup('show-index', data=idx.read_bytes()).splitlines()]
+        data = table.read_bytes()
+        trailer = hashlib.new(repo.algo).digest_size
+        assert data[-trailer:] == hashlib.new(repo.algo, data[:-trailer]).digest()
+        assert data[12 + len(ids)*4:-trailer] == bytes.fromhex(table.stem[5:])
+        groups.append(sorted((oid, int.from_bytes(data[12+i*4:16+i*4], 'big')) for i, oid in enumerate(ids)))
+    repo.setup('fsck', '--strict', '--full')
+    return sorted(groups)
+
+
+def check_combine_cruft(repo, tool):
+    packs = cruft_singletons(repo, [32, 48, 512, 2048])
+    one, two, boundary, large = packs
+    limit = boundary.with_suffix('.pack').stat().st_size
+    assert two.with_suffix('.pack').stat().st_size < limit < large.with_suffix('.pack').stat().st_size
+    for table in packs:
+        os.utime(table, (1200000000, 1200000000))
+    before = {p: (p.stat().st_ino, p.read_bytes()) for p in boundary.parent.iterdir()}
+    for value in ('-1', 'invalid', ''):
+        code, _, _ = repo.call(tool, ['repack', '-dn', '--cruft', '--combine-cruft-below-size='+value])
+        assert code == 129, (value, code)
+        assert before == {p: (p.stat().st_ino, p.read_bytes()) for p in boundary.parent.iterdir()}
+    candidate(repo, tool, 'repack', '-dn', '--cruft', '--combine-cruft-below-size='+str(limit))
+    assert not one.exists() and not two.exists()
+    for table in (boundary, large):
+        assert table.stat().st_mtime == 1200000000 and before[table] == (table.stat().st_ino, table.read_bytes())
+    assert cruft_members(repo) == sorted([sorted([packs[one], packs[two]]), [packs[boundary]], [packs[large]]])
+    candidate(repo, tool, 'repack', '-dn', '--cruft', '--combine-cruft-below-size', '1k')
+    assert cruft_members(repo) == sorted([sorted([packs[one], packs[two], packs[boundary]]), [packs[large]]])
+    candidate(repo, tool, 'repack', '-dn', '--cruft', '--combine-cruft-below-size=0')
+    assert cruft_members(repo) == [sorted(packs.values())]
+
+
+def check_cruft_rewrite(repo, tool):
+    packs = cruft_singletons(repo, [32, 48])
+    expired, live = packs.values()
+    cmd = ['repack', '-dn', '--cruft', '--max-cruft-size=1M', '--cruft-expiration=@1400005000']
+    candidate(repo, tool, *cmd)
+    assert cruft_members(repo) == [[live]]
+    assert expired[0].encode() not in objects(repo)
+    table, = (repo.root / '.git/objects/pack').glob('*.mtimes')
+    payload = table.read_bytes()
+    os.utime(table, (1200000000, 1200000000))
+    candidate(repo, tool, *cmd)
+    assert table.stat().st_mtime > 1200000000, 'pruning did not refresh the reused cruft table'
+    assert table.read_bytes() == payload and cruft_members(repo) == [[live]]
+    # A local clone can share the original table. Rewriting here must
+    # never freshen the other repository's copy.
+    peer = repo.root / 'shared.mtimes'
+    os.link(table, peer)
+    os.utime(peer, (1200000000, 1200000000))
+    candidate(repo, tool, *cmd)
+    assert peer.stat().st_mtime == 1200000000 and peer.read_bytes() == payload
+    assert cruft_members(repo) == [[live]]
+
+
+def check_combine_expiration(repo, tool):
+    packs = cruft_singletons(repo, [32, 128, 256])
+    expired, first, second = packs.values()
+    candidate(repo, tool, 'repack', '-dn', '--cruft', '--combine-cruft-below-size=1', '--cruft-expiration=@1400005000')
+    assert cruft_members(repo) == [sorted([first, second])]
+    assert expired[0].encode() not in objects(repo)
+
+
+def check_combine_retained(repo, tool):
+    packs = cruft_singletons(repo, [32, 48, 512])
+    one, two, retained = packs
+    oid, _ = packs[retained]
+    repo.setup('update-ref', 'refs/tags/recovered', oid)
+    old = retained.read_bytes()
+    args = ['repack', '--cruft', '-dn', '--combine-cruft-below-size=256']
+    candidate(repo, tool, *args)
+    assert retained.read_bytes() == old
+    assert cruft_members(repo) == sorted([sorted([packs[one], packs[two]]), [packs[retained]]])
+    ordinary = [idx for idx in retained.parent.glob('*.idx') if not idx.with_suffix('.mtimes').exists()]
+    assert any(oid.encode() in repo.setup('show-index', data=idx.read_bytes()) for idx in ordinary)
+    candidate(repo, tool, *args, '--cruft-expiration=never')
+    assert not retained.exists()
+    assert cruft_members(repo) == [sorted([packs[one], packs[two]])]
+    assert repo.setup('cat-file', 'blob', oid) == hashlib.shake_256(bytes([2])).digest(512)
+
+
 def check_cruft_refresh(repo, tool):
     seed(repo)
     git = repo.setup
@@ -3557,6 +3659,10 @@ def main():
                   'bitmap-walk',
                   'repack-walk',
                   'pack-loose',
+                  'combine-cruft',
+                  'combine-expiration',
+                  'combine-retained',
+                  'cruft-rewrite',
                   'cruft-windows',
                   'cruft-tuning',
                   'pack-window',
@@ -3795,6 +3901,14 @@ def main():
                 check_repack_walk(repo, args.fori.resolve())
             elif case == 'pack-window':
                 check_pack_window(repo, args.fori.resolve())
+            elif case == 'combine-cruft':
+                check_combine_cruft(repo, args.fori.resolve())
+            elif case == 'combine-retained':
+                check_combine_retained(repo, args.fori.resolve())
+            elif case == 'combine-expiration':
+                check_combine_expiration(repo, args.fori.resolve())
+            elif case == 'cruft-rewrite':
+                check_cruft_rewrite(repo, args.fori.resolve())
             elif case == 'cruft-windows':
                 check_cruft_windows(repo, args.fori.resolve())
             elif case == 'cruft-tuning':

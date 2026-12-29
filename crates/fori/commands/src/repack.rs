@@ -101,6 +101,7 @@ struct Options {
     filter_limit: u64,
     filter_to: Option<PathBuf>,
     cruft_limit: u64,
+    combine_below: u64,
     cruft_pack: Option<PackOptions>,
     expiry: u64,
     expire_logs: bool,
@@ -151,6 +152,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut opts = Options::defaults(ctx)?;
     let mut bitmap = write_bitmaps(ctx)?;
     let mut cruft = false;
+    let mut explicit_expiration = false;
     let mut keep = false;
     let mut keep_names = HashSet::new();
     let mut geometry = None;
@@ -202,12 +204,27 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             raw if let Some(value) = raw.strip_prefix(b"--max-cruft-size=") => {
                 opts.cruft_limit = cruft_limit(value)?;
             }
+            b"--no-combine-cruft-below-size" => opts.combine_below = 0,
+            raw if raw == b"--combine-cruft-below-size" || raw.starts_with(b"--combine-cruft-below-size=") => {
+                let Some(value) =
+                    raw.strip_prefix(b"--combine-cruft-below-size=").or_else(|| args.next().map(|s| s.as_bytes()))
+                else {
+                    return Ok(ExitStatus::Usage);
+                };
+                // This selects inputs by actual bytes, not the 1 MiB output-size floor.
+                let Some(size) = fori_repo::config_integer(value).ok().and_then(|n| u64::try_from(n).ok()) else {
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.combine_below = size;
+            }
             b"--no-cruft" => cruft = false,
             b"--cruft-expiration" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                explicit_expiration = true;
                 opts.expiry = prune::expiry(value.as_bytes())?;
             }
             value if value.starts_with(b"--cruft-expiration=") => {
+                explicit_expiration = true;
                 opts.expiry = prune::expiry(value.strip_prefix(b"--cruft-expiration=").unwrap_or_default())?;
             }
             b"--no-write-midx" | b"--write-midx" | b"--write-midx=" | b"--write-midx=incremental" => {
@@ -332,6 +349,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("filtered repack layout"));
         }
         opts.filter = Some(filtered::spec(&filters)?);
+    }
+    // Even an explicit 'never' selects a full cruft rewrite.
+    if explicit_expiration {
+        opts.combine_below = 0;
     }
     if opts.expiry != 0 {
         if !cruft {
@@ -936,6 +957,25 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         {
             return Err(Error::unsupported("special pack sidecars"));
         }
+        if opts.selection == Selection::Cruft
+            && opts.combine_below != 0
+            && pack.size() >= opts.combine_below
+            && let Some(stamp) = times
+            && !bases.contains(&pack.path)
+            && unmarked(&pack.path)
+        {
+            cruft::Ages::check(&pack, stamp)?;
+            pack.verify_source()?;
+            // Exclude these objects only from the cruft output. A resurrected
+            // object still belongs in the new ordinary pack.
+            for row in 0..pack.catalog.count() {
+                let id = pack.catalog.id(row)?;
+                if !seen.contains(&id) {
+                    skip.insert(id);
+                }
+            }
+            continue;
+        }
         if opts.selection == Selection::Incremental
             && let Some(stamp) = times
         {
@@ -1528,6 +1568,14 @@ fn apply<H: HashKind>(
     let mut published_cruft = HashSet::new();
     let mut cruft_packs = Vec::new();
     let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
+    let mut age_sources = HashMap::new();
+    if !pending.is_empty() {
+        for old in &plan.old {
+            if let Some(stamp) = old.ages {
+                age_sources.insert(old.pack.catalog.checksum(), (&old.pack, stamp));
+            }
+        }
+    }
     while let Some(mut cruft) = pending.pop() {
         let install = |pack| {
             store.install_repack_bounded(
@@ -1539,10 +1587,8 @@ fn apply<H: HashKind>(
                 |sum| {
                     // An existing cruft source retains its own ages until the
                     // collision check below selects the replacement encoding.
-                    if let Some(old) = plan.old.iter().find(|old| old.pack.catalog.checksum() == sum)
-                        && let Some(stamp) = old.ages
-                    {
-                        if !old.pack.source_unchanged() || !stamp.matches(&old.pack.path.with_extension("mtimes")) {
+                    if let Some(&(old, stamp)) = age_sources.get(&sum) {
+                        if !old.source_unchanged() || !stamp.matches(&old.path.with_extension("mtimes")) {
                             return Err(Error::invalid("cruft source changed during repack"));
                         }
                         return Ok(None);
@@ -1560,15 +1606,22 @@ fn apply<H: HashKind>(
         };
         // Even a singleton needs a distinct name when its ages change. Never
         // replace a peer's table; only retry a collision with a pinned source.
-        if let Some(old) = plan.old.iter().find(|old| old.pack.catalog.checksum() == result.checksum)
-            && let Some(stamp) = old.ages
-            && cruft.changed(&old.pack.path.with_extension("mtimes"), stamp)?
+        if let Some(&(old, stamp)) = age_sources.get(&result.checksum)
+            && cruft.changed(&old.path.with_extension("mtimes"), stamp)?
         {
             let pack = PackOptions { version_three: true, ..tuning.clone() };
             result = install(&pack)?.ok_or_else(|| Error::invalid("alternate cruft pack exceeded limit"))?;
         }
         let path = dir.join(format!("pack-{}.mtimes", result.checksum));
-        let stamp = cruft.existing(&path, result.checksum)?.ok_or_else(|| Error::invalid("missing cruft ages"))?;
+        let mut stamp = cruft.existing(&path, result.checksum)?.ok_or_else(|| Error::invalid("missing cruft ages"))?;
+        if opts.expiry != 0
+            && let Some(&(old, original)) = age_sources.get(&result.checksum)
+        {
+            if stamp != original || !old.source_unchanged() || !unmarked(&old.path) {
+                return Err(Error::invalid("cruft source changed during pruning"));
+            }
+            stamp = cruft.refresh(&path, stamp, options.fsync_index.then_some(options.fsync_method))?;
+        }
         published_cruft.insert(result.checksum);
         copies.push((path, stamp));
         cruft_packs.push((result, cruft.ids));
