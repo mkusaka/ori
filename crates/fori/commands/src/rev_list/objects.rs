@@ -37,7 +37,7 @@ struct Pending<H: HashKind> {
     depth: usize,
 }
 
-pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, promised_only: bool) -> Result<Vec<fori_odb::PackIndex<H>>> {
+pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, marker: Option<&str>) -> Result<Vec<fori_odb::PackIndex<H>>> {
     let mut indexes = Vec::new();
     for dir in store.dirs() {
         let pack = dir.join("pack");
@@ -49,7 +49,7 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, promised_only: bool) ->
         for entry in entries {
             let path = entry.map_err(|e| Error::io("list", &pack, e))?.path();
             if path.extension().is_some_and(|ext| ext == "idx") && path.with_extension("pack").is_file() {
-                if promised_only && !path.with_extension("promisor").is_file() {
+                if marker.is_some_and(|ext| !path.with_extension(ext).is_file()) {
                     continue;
                 }
                 let bytes = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
@@ -615,7 +615,7 @@ impl<H: HashKind> Objects<H> {
     fn check_promises(&mut self, store: &ObjectStore<H>, ctx: &Context<'_>) -> Result<()> {
         let mut buf = Vec::new();
         if crate::fsck::has_promisor(ctx)? {
-            for pack in packs(store, true)? {
+            for pack in packs(store, Some("promisor"))? {
                 pack.verify_checksum()?;
                 for i in 0..pack.count() {
                     let id = pack.id(i)?;

@@ -58,6 +58,8 @@ pub(crate) fn show<H: HashKind>(
     args: &[OsString],
 ) -> Result<ExitStatus> {
     let (args, paths) = args.split_at(args.iter().position(|s| s == "--").unwrap_or(args.len()));
+    let mut patch = false;
+    let path_args = paths;
     let paths = if let [_, paths @ ..] = paths
         && !paths.is_empty()
     {
@@ -72,7 +74,8 @@ pub(crate) fn show<H: HashKind>(
     } else {
         None
     };
-    let mut arg = None;
+    let mut targets = Vec::new();
+    let mut abbrev = None;
     let mut grep = super::search::Query::default();
     let mut messages = super::search::Query::default();
     let mut all = false;
@@ -94,7 +97,7 @@ pub(crate) fn show<H: HashKind>(
         match value {
             b"--no-color" => (),
             b"-p" | b"--patch" => patch = true,
-            b"--no-patch" => patch = false,
+            b"-s" | b"--no-patch" => patch = false,
             _ if grep.option(value) => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
                 messages.terms.push((super::search::Field::Message, pattern));
@@ -127,6 +130,9 @@ pub(crate) fn show<H: HashKind>(
                 branches.push(fori_repo::Pattern::new(&pattern, false, false));
             }
             b"--abbrev-commit" => abbreviate = true,
+            _ if let Some(n) = value.strip_prefix(b"--abbrev=") => {
+                abbrev = Some(revision::number(n)?.clamp(4, H::LEN * 2))
+            }
             b"-n" | b"--max-count" => {
                 limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
             }
@@ -149,8 +155,8 @@ pub(crate) fn show<H: HashKind>(
             _ if value.starts_with(b"--max-count=") => {
                 limit = revision::number(value.strip_prefix(b"--max-count=").unwrap_or_default())?
             }
-            _ if value.starts_with(b"-") || arg.is_some() => return Err(Error::unsupported("reflog show option")),
-            _ => arg = Some(value),
+            _ if value.starts_with(b"-") => return Err(Error::unsupported("reflog show option")),
+            _ => targets.push(value),
         }
     }
     let template = template.unwrap_or(if abbreviate { b"%h %gD: %gs" } else { b"%H %gD: %gs" });
@@ -158,19 +164,16 @@ pub(crate) fn show<H: HashKind>(
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
     let diff = if patch {
-        let diff = super::LogDiff::parse(ctx, &["-p".into()])?;
-        if paths.is_some()
-            || multiline.is_none()
-            || diff.child_patches()
-            || ctx.repo.layout.common_dir.join("shallow").exists()
-            || ctx.repo.layout.common_dir.join("info/grafts").exists()
-        {
-            return Err(Error::unsupported("reflog patch options or rewritten ancestry"));
+        if multiline.is_none() {
+            return Err(Error::unsupported("custom reflog patch format"));
         }
-        Some((diff, ctx.repo.config.boolean("log.showroot", true)?))
+        let mut options = vec![OsString::from("-p")];
+        options.extend_from_slice(path_args);
+        Some(super::LogDiff::parse(ctx, &options)?)
     } else {
         None
     };
+    let root = patch && ctx.repo.config.boolean("log.showroot", true)?;
     // Reflog patterns form a separate header group, not commit message terms.
     messages.syntax = grep.syntax;
     messages.fold = grep.fold;
@@ -192,35 +195,17 @@ pub(crate) fn show<H: HashKind>(
     let mut changes = Vec::new();
     let mut parent_bytes = Vec::new();
     let mut first = true;
-    let input = arg.unwrap_or(b"HEAD");
-    let previous;
-    let input = if input.starts_with(b"@{-") {
-        previous = crate::refs::branch_name(ctx, input)?;
-        previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
-    } else {
-        input
-    };
-    let (label, start, cutoff) = crate::reflog::selector(input, |date| {
-        crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
-    })?;
-    let current;
-    let label = if label.is_empty() {
-        current = refs.resolve(RefName::new(b"HEAD")?)?.name;
-        &current
-    } else {
-        label
-    };
     let mut logs = Vec::new();
-    let mut add = |full: &[u8]| -> Result<()> {
-        let reference = RefName::new(full)?;
-        if refs.reflog_exists(reference)? {
-            logs.push((full.to_vec(), refs.reflog(reference)?));
-        }
-        Ok(())
-    };
-    let multiple = all || !branches.is_empty();
-    if multiple {
-        if arg.is_some() || (all && ctx.repo.layout.common_dir.join("worktrees").is_dir()) {
+    if all || !branches.is_empty() {
+        let mut add = |full: &[u8]| -> Result<()> {
+            let reference = RefName::new(full)?;
+            if refs.reflog_exists(reference)? {
+                let label = if all { full } else { full.strip_prefix(b"refs/heads/").unwrap_or(full) };
+                logs.push((full.to_vec(), refs.reflog(reference)?, label.to_vec(), None, None));
+            }
+            Ok(())
+        };
+        if !targets.is_empty() || (all && ctx.repo.layout.common_dir.join("worktrees").is_dir()) {
             return Err(Error::unsupported("combined or linked reflog walk"));
         }
         crate::ranges::ref_pages(refs, b"refs/", |page| {
@@ -240,25 +225,54 @@ pub(crate) fn show<H: HashKind>(
             add(b"HEAD")?;
         }
     } else {
-        let full = crate::reflog::resolve(refs, label)?;
-        add(&full)?;
-        if let Some(n) = start.filter(|&n| n != 0)
-            && logs.first().is_none_or(|(_, log)| log.at_index(n).is_none())
-        {
-            let count = logs.first().map_or(0, |(_, log)| log.entries().count());
-            let name = String::from_utf8_lossy(&full);
-            return Err(Error::invalid(if count == 0 {
-                format!("log for {name} is empty")
+        if targets.is_empty() {
+            targets.push(b"HEAD");
+        }
+        for input in targets {
+            let previous;
+            let input = if input.starts_with(b"@{-") {
+                previous = crate::refs::branch_name(ctx, input)?;
+                previous.strip_prefix(b"refs/heads/").unwrap_or(&previous)
             } else {
-                format!("log for '{name}' only has {count} entries")
-            }));
+                input
+            };
+            let (label, start, cutoff) = crate::reflog::selector(input, |date| {
+                crate::rev_list::time(date).or_else(|_| crate::reflog::absolute_date(date))
+            })?;
+            let current;
+            let label = if label.is_empty() {
+                current = refs.resolve(RefName::new(b"HEAD")?)?.name;
+                &current
+            } else {
+                label
+            };
+            let full = crate::reflog::resolve(refs, label)?;
+            let reference = RefName::new(&full)?;
+            let log = refs.reflog_exists(reference)?.then(|| refs.reflog(reference)).transpose()?;
+            if let Some(n) = start.filter(|&n| n != 0)
+                && log.as_ref().is_none_or(|log| log.at_index(n).is_none())
+            {
+                let count = log.as_ref().map_or(0, |log| log.entries().count());
+                let name = String::from_utf8_lossy(&full);
+                return Err(Error::invalid(if count == 0 {
+                    format!("log for {name} is empty")
+                } else {
+                    format!("log for '{name}' only has {count} entries")
+                }));
+            }
+            if let Some(log) = log {
+                logs.push((full, log, label.to_vec(), start, cutoff));
+            }
         }
     }
     if logs.is_empty() {
         return Ok(ExitStatus::Success);
     }
     let store = ctx.display_objects::<H>()?;
-    let minimum = revision::minimum(&ctx.repo.config, &store)?;
+    let minimum = match abbrev {
+        Some(n) => n,
+        None => revision::minimum(&ctx.repo.config, &store)?,
+    };
     let mut line = Vec::new();
     let mut raw = Vec::new();
     let output_encoding = super::Encoding::parse(
@@ -274,7 +288,7 @@ pub(crate) fn show<H: HashKind>(
     // by date. Clocks can run backwards. Ties retain ref iteration order.
     let mut cursors: Vec<_> = logs
         .iter()
-        .map(|(_, log)| {
+        .map(|(_, log, _, start, cutoff)| {
             let skip = cutoff
                 .map_or(start.unwrap_or(0), |time| log.entries().rev().take_while(|e| e.timestamp > time).count());
             log.entries().rev().enumerate().skip(skip).peekable()
@@ -292,14 +306,8 @@ pub(crate) fn show<H: HashKind>(
         if let Some((_, next)) = cursor.peek() {
             pending.push((next.timestamp, std::cmp::Reverse(pos)));
         }
-        let full = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?.0.as_slice();
-        let label = if all {
-            full
-        } else if multiple {
-            full.strip_prefix(b"refs/heads/").unwrap_or(full)
-        } else {
-            label
-        };
+        let (full, _, label, start, cutoff) = logs.get(pos).ok_or_else(|| Error::invalid("missing reflog"))?;
+        let label = label.as_slice();
         if limit == 0 {
             break;
         }
@@ -402,12 +410,20 @@ pub(crate) fn show<H: HashKind>(
         if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
-            if let Some((diff, root)) = &diff {
+            if let Some(diff) = &diff {
+                // Each visit compares the commit with its real parent, never the preceding log entry.
                 let mut parents = entry.commit.parents();
                 let parent = parents.next();
-                if parents.next().is_none() && (parent.is_some() || *root) {
+                if parents.next().is_none() && (parent.is_some() || root) {
                     changes.clear();
-                    diff.render(&store, minimum, parent, entry.commit.tree, &mut changes)?;
+                    diff.render_follow(
+                        Some(ctx),
+                        &crate::show::Trees::new(&store),
+                        minimum,
+                        (parent, entry.commit.tree),
+                        &mut changes,
+                        None,
+                    )?;
                     if !changes.is_empty() {
                         body.push(b'\n');
                         body.extend_from_slice(&changes);

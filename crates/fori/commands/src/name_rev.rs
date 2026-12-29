@@ -41,6 +41,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--all" => o.all = true,
             b"--name-only" => o.name_only = true,
             b"--always" => o.always = true,
+            b"--no-refs" => o.include.clear(),
+            b"--no-exclude" => o.exclude.clear(),
             b"--no-undefined" => o.no_undefined = true,
             b"--undefined" => o.no_undefined = false,
             b"--peel-tag" => o.peel = true,

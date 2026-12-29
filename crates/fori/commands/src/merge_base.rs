@@ -7,6 +7,7 @@ use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 enum Mode {
     Many,
     Octopus,
+    Independent,
     Ancestor,
     Fork,
 }
@@ -31,6 +32,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 continue;
             }
             b"--octopus" => Mode::Octopus,
+            b"--independent" => Mode::Independent,
             b"--is-ancestor" => Mode::Ancestor,
             b"--fork-point" => Mode::Fork,
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("merge-base option")),
@@ -50,7 +52,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::invalid("options '--is-ancestor' and '--all' cannot be used together"));
         }
         (Mode::Ancestor, n) if n != 2 => return Err(Error::invalid("--is-ancestor takes exactly two commits")),
-        (Mode::Octopus, 0) => return Ok(ExitStatus::Failure),
+        (Mode::Independent, _) if all => {
+            return Err(Error::invalid("options '--independent' and '--all' cannot be used together"));
+        }
+        (Mode::Octopus | Mode::Independent, 0) => return Ok(ExitStatus::Failure),
         _ => {}
     }
     match ctx.repo.layout.format {
@@ -89,6 +94,16 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
     let Some((&first, rest)) = tips.split_first() else { return Ok(ExitStatus::Usage) };
     let bases = match mode {
         Mode::Octopus => history.octopus(&tips)?,
+        Mode::Independent => {
+            // Child-first even with clock skew; print surviving tips in argument order.
+            let options =
+                fori_history::Options { order: fori_history::Order::Topo, maximal_only: true, ..Default::default() };
+            let mut roots = history.walk(&tips, options)?.collect::<Result<std::collections::HashSet<_>>>()?;
+            for id in tips.iter().filter(|id| roots.remove(*id)) {
+                ctx.line(id.hex().as_bytes())?;
+            }
+            return Ok(ExitStatus::Success);
+        }
         Mode::Ancestor => {
             let Some(&tip) = rest.first() else { return Ok(ExitStatus::Usage) };
             return Ok(if history.is_ancestor(first, tip)? { ExitStatus::Success } else { ExitStatus::Failure });

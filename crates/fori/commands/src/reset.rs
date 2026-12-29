@@ -6,7 +6,7 @@ use crate::{
         index::{self, Action, LockedIndex, Updates},
         refs,
     },
-    revision,
+    revision::{self, ambiguity::Hint},
     stage::{Snapshot, Store},
     switch,
 };
@@ -122,7 +122,8 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             args = paths;
         } else {
             let name = arg.as_bytes();
-            let revision = arg == "HEAD" || revision::resolve::<H>(ctx, name).is_ok();
+            let hint = if rest.is_empty() { Hint::Committish } else { Hint::Treeish };
+            let revision = arg == "HEAD" || revision::resolve_as::<H>(ctx, name, hint, false).is_ok();
             // Without --, a missing literal must not silently unstage a deleted file.
             let mut escaped = false;
             let pattern = name.starts_with(b":(")
@@ -266,7 +267,8 @@ fn checked<H: HashKind>(
     let (mut next, reference) = if opts.rev == b"HEAD" {
         (old, Some(resolved.name))
     } else {
-        let rev = revision::resolve::<H>(ctx, opts.rev)?;
+        let hint = if opts.paths.is_empty() { Hint::Committish } else { Hint::Treeish };
+        let rev = revision::resolve_as::<H>(ctx, opts.rev, hint, false)?;
         (Some(rev.id), rev.name)
     };
     let paths = !opts.paths.is_empty();

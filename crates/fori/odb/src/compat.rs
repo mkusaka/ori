@@ -55,9 +55,13 @@ impl<'a, H: HashKind, C: HashKind> CompatMap<'a, H, C> {
     }
 
     pub fn storage(&self, other: Id<C>) -> Result<Id<H>> {
+        Ok(self.read(other)?.0)
+    }
+
+    pub fn read(&self, other: Id<C>) -> Result<(Id<H>, ObjectKind, Vec<u8>)> {
         let id = *self.reverse.get(&other).ok_or_else(invalid)?;
-        self.convert(id)?;
-        Ok(id)
+        let (_, kind, bytes) = self.convert(id)?;
+        Ok((id, kind, bytes))
     }
 
     pub fn convert(&self, root: Id<H>) -> Result<(Id<C>, ObjectKind, Vec<u8>)> {

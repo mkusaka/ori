@@ -22,6 +22,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct Listing<'a> {
     pub(crate) walk: Options,
+    anchors: Vec<&'a [u8]>,
     pub(crate) no_walk: Option<bool>,
     pub(crate) revs: Vec<&'a [u8]>,
     pub(crate) count: bool,
@@ -31,6 +32,7 @@ pub(crate) struct Listing<'a> {
     in_order: bool,
     verify: bool,
     unpacked: bool,
+    exclude_kept: bool,
     cherry_pick: bool,
     cherry_mark: bool,
     only_left: Option<bool>,
@@ -49,6 +51,7 @@ pub(crate) struct Listing<'a> {
     header: Option<crate::log::Encoding>,
     search: Option<crate::log::MessageFilter>,
     pretty: Option<crate::pretty::Format>,
+    no_commit_header: bool,
     parents: bool,
     abbrev_commit: bool,
     abbrev: Option<usize>,
@@ -135,6 +138,10 @@ impl<'a> Listing<'a> {
                 b"--sparse" | b"--dense" => opts.sparse = arg == b"--sparse",
                 b"--simplify-merges" => opts.simplify_merges = true,
                 b"--ancestry-path" => opts.ancestry_path = true,
+                _ if let Some(name) = arg.strip_prefix(b"--ancestry-path=") => {
+                    opts.ancestry_path = true;
+                    list.anchors.push(name);
+                }
                 b"--merges" => opts.parents.min = 2,
                 b"--no-merges" => opts.parents.max = Some(1),
                 b"--no-min-parents" => opts.parents.min = 0,
@@ -228,6 +235,19 @@ impl<'a> Listing<'a> {
             opts.paths.push(full);
         }
         Ok(list)
+    }
+
+    pub(crate) fn bind_anchors<H: HashKind>(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &fori_odb::ObjectStore<H>,
+        history: &mut fori_history::History<'_, H>,
+    ) -> Result<()> {
+        for name in &self.anchors {
+            let id = ranges::display_tip(ctx, store, history, name)?;
+            self.walk.ancestry_anchors.push(history.position(id)?);
+        }
+        Ok(())
     }
 
     pub(crate) fn has_paths(&self) -> bool {
@@ -331,6 +351,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let bound = bind_options(ctx, args)?;
     let args = bound.as_ref();
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
+    if flags.clone().filter(|arg| *arg == "--graph" || *arg == "--no-graph").last().is_some_and(|arg| arg == "--graph")
+        && flags
+            .clone()
+            .filter(|arg| {
+                matches!(arg.as_bytes(), b"--do-walk" | b"--no-walk" | b"--no-walk=sorted" | b"--no-walk=unsorted")
+            })
+            .last()
+            .is_some_and(|arg| arg != "--do-walk")
+    {
+        return Err(Error::invalid("options '--no-walk' and '--graph' cannot be used together"));
+    }
     if flags.clone().any(|arg| matches!(arg.as_bytes(), b"--bisect" | b"--bisect-all" | b"--bisect-vars")) {
         return match ctx.repo.layout.format {
             Format::Sha1 => bisection::run::<Sha1>(ctx, args),
@@ -407,6 +438,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::invalid("options '--parents' and '--children' cannot be used together"));
     }
     let mut abbrev_commit = false;
+    let mut colour = None;
     let mut abbrev = None;
     let mut query = crate::log::MessageQuery::default();
     let special = flags.clone().any(|arg| {
@@ -421,6 +453,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 | b"--in-commit-order"
                 | b"--verify-objects"
                 | b"--unpacked"
+                | b"--no-kept-objects"
                 | b"--cherry"
                 | b"--cherry-mark"
                 | b"--cherry-pick"
@@ -453,7 +486,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 {
                     let mut format = crate::pretty::Format::default();
                     format.select(&ctx.repo.config, style)?;
-                    if format.custom().is_none() || format.decorations() {
+                    if format.custom().is_some() && !format.decorations() {
+                        // Unlike log, rev-list leaves the source placeholder literal.
+                        format.source = b"%S".to_vec();
+                    } else if !matches!(format.style.as_slice(), b"oneline" | b"short" | b"raw") {
                         return Err(Error::unsupported("rev-list pretty style"));
                     }
                     modes.pretty = Some(format);
@@ -462,6 +498,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 b"--in-commit-order" => modes.in_order = true,
                 b"--verify-objects" => modes.verify = true,
                 b"--unpacked" => modes.unpacked = true,
+                b"--no-kept-objects" => modes.exclude_kept = true,
                 b"--boundary" => modes.boundary = true,
                 b"--cherry-pick" => modes.cherry_pick = true,
                 b"--cherry-mark" => modes.cherry_mark = true,
@@ -487,6 +524,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
                 b"--header" | b"--parents" | b"--children" | b"--filter-provided-objects" => (),
                 b"--use-bitmap-index" | b"--test-bitmap" | b"--disk-usage" => (),
+                b"--no-commit-header" => modes.no_commit_header = true,
+                b"--commit-header" => modes.no_commit_header = false,
+                b"--color" | b"--color=always" => colour = Some(true),
+                b"--no-color" | b"--color=never" => colour = Some(false),
                 b"--abbrev-commit" => abbrev_commit = true,
                 b"--no-abbrev-commit" => abbrev_commit = false,
                 b"--no-abbrev" => abbrev = Some(usize::MAX),
@@ -529,6 +570,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     list.search = query.compile(ctx, false)?;
     list.pretty = modes.pretty;
+    if let Some(fmt) = &mut list.pretty {
+        fmt.abbrev = abbrev_commit;
+        fmt.show_parents = parents;
+        list.no_commit_header = modes.no_commit_header || fmt.custom().is_none();
+        if let Some(enabled) = colour {
+            fmt.colour = ctx.colour("diff")?.force(enabled);
+        }
+    } else if modes.no_commit_header || colour.is_some() {
+        return Err(Error::unsupported("rev-list formatting without pretty"));
+    }
     if (list.search.is_some() || list.pretty.is_some())
         && (children
             || list.objects
@@ -547,7 +598,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     list.verify = modes.verify;
     list.objects |= list.verify;
-    list.unpacked = modes.unpacked;
+    list.exclude_kept = modes.exclude_kept && !modes.unpacked;
+    list.unpacked = modes.unpacked || modes.exclude_kept;
     if list.unpacked && (list.walk.max_count.is_some() || list.walk.skip != 0 || children || list.no_walk.is_some()) {
         return Err(Error::unsupported("limited unpacked revision walk"));
     }
@@ -566,7 +618,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if (list.cherry_mark || list.cherry_pick || list.only_left.is_some() || list.boundary)
         && (list.objects
             || list.unpacked
-            || parents
+            || parents && (!list.boundary || list.nul)
             || children
             || header
             || quiet
@@ -591,14 +643,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.disk_usage = disk_usage;
     list.bitmap = bitmap
         && list.search.is_none()
-        && !filtered
+        && !print_omitted
+        && selection.as_ref().is_none_or(|rules| rules.sparse.is_empty() && rules.depth.unwrap_or(0) == 0)
         && !list.revs.contains(&b"--indexed-objects".as_slice())
         && !disk_usage
         && !list.sides
         && !list.has_paths()
         && list.walk == Options::default()
         && !list.in_order
-        && !list.unpacked
         && list.no_walk.is_none();
     if (list.bitmap || disk_usage || test_bitmap)
         && (header || parents || children || missing != objects::Missing::Error || list.sides || abbrev_commit || quiet)
@@ -637,7 +689,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     list.parents = parents;
     list.abbrev_commit = abbrev_commit;
     list.abbrev = abbrev;
-    if header {
+    if header || list.pretty.is_some() {
         let config = &ctx.repo.config;
         let encoding =
             config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8");
@@ -763,6 +815,7 @@ fn show<H: HashKind>(
                 if rest.iter().all(|other| other == id)
                     && range.negative.is_empty()
                     && !filtered
+                    && !list.unpacked
                     && objects.as_ref().is_none_or(|o| o.commits_only()) =>
             {
                 Some(*id)
@@ -823,6 +876,7 @@ fn show<H: HashKind>(
     }
     let mut total = 0usize;
     let mut left_count = 0usize;
+    list.bind_anchors(ctx, &store, &mut history)?;
     list.filter(&mut history, &store);
     if marked {
         return marks::show(ctx, &store, &mut history, list, &range, &left);
@@ -889,14 +943,22 @@ fn show<H: HashKind>(
     let mut abbreviations = store.abbreviation_reader();
     let mut widths = Vec::new();
     let mut bytes = Vec::new();
-    let mut packs = if list.unpacked { objects::packs(&store, false)? } else { Vec::new() };
-    if let Some(o) = &mut objects {
+    let mut packs =
+        if list.unpacked { objects::packs(&store, list.exclude_kept.then_some("keep"))? } else { Vec::new() };
+    // Kept packs suppress commit roots, not shared trees reached from other commits.
+    if let Some(o) = &mut objects
+        && !list.exclude_kept
+    {
         o.packs = std::mem::take(&mut packs);
     }
     let mut limit = if list.count && !list.unpacked && list.search.is_none() { 256 } else { 1 };
     let mut grep_line = Vec::new();
     let plain = crate::pretty::Format::default();
-    let short = if list.pretty.is_some() { revision::minimum(&ctx.repo.config, &store)? } else { 0 };
+    let short = match (&list.pretty, list.abbrev) {
+        (None, _) => 0,
+        (_, Some(n)) => n.min(H::LEN * 2),
+        _ => revision::minimum(&ctx.repo.config, &store)?,
+    };
     let mut rewritten = Vec::new();
     let verbose = list.header.is_some() || list.parents || list.pretty.is_some();
     let need = if list.objects || verbose || list.search.is_some() {
@@ -922,7 +984,7 @@ fn show<H: HashKind>(
             && let Some(id) = page.ids().first()
         {
             let mut packed = false;
-            for index in objects.as_ref().map_or(&packs, |o| &o.packs) {
+            for index in objects.as_ref().filter(|_| !list.exclude_kept).map_or(&packs, |o| &o.packs) {
                 if index.find(id)?.is_some() {
                     packed = true;
                     break;
@@ -971,6 +1033,7 @@ fn show<H: HashKind>(
             abbreviations.widths(commits, minimum, &mut widths)?;
         }
         for (index, id) in commits.iter().enumerate() {
+            let start = bytes.len();
             if list.pretty.is_some() {
                 bytes.extend_from_slice(b"commit ");
             }
@@ -995,20 +1058,28 @@ fn show<H: HashKind>(
                 }
             }
             bytes.push(if list.nul { 0 } else { b'\n' });
-            if let Some(fmt) = &list.pretty {
+            if let (Some(fmt), Some(codec)) = (&list.pretty, &list.header) {
+                if list.no_commit_header {
+                    bytes.truncate(start);
+                }
+                let encoding = commit.encoding();
+                let raw = codec.convert(encoding, raw, &mut converted)?;
                 let entry = crate::pretty::Entry {
                     id: *id,
                     raw,
-                    encoding: commit.encoding(),
-                    commit,
+                    encoding,
+                    commit: fori_history::Commit::<H>::parse(raw)?,
                     store: &store,
                     minimum: short,
                     width: None,
                     refs: &[],
                     notes: &[],
                 };
+                let body = bytes.len();
                 entry.render_with_parents(fmt, &mut bytes, list.parents.then_some(rewritten.as_slice()))?;
-                bytes.push(b'\n');
+                if bytes.len() != body {
+                    bytes.push(b'\n');
+                }
             } else if let Some(encoding) = &list.header {
                 let raw = encoding.convert(commit.encoding(), raw, &mut converted)?;
                 let (headers, message) = raw.split_at(memchr::memmem::find(raw, b"\n\n").unwrap_or(raw.len()));
@@ -1041,6 +1112,8 @@ fn show<H: HashKind>(
     }
     if let Some(mut o) = objects {
         if list.count
+            && !filtered
+            && !list.unpacked
             && range.negative.is_empty()
             && let Some(index) = &index
         {

@@ -71,6 +71,54 @@ def bitmap(r):
     yield step('rev-list', '--objects', '--use-bitmap-index', 'HEAD')
 
 
+def bitmap_layers(r):
+    seed(r)
+    for name in ('base', 'tip'):
+        r.write('a', name.encode())
+        r.setup('commit', '-qam', name)
+        r.setup('tag', name)
+        r.setup('repack', '-d', '--no-write-bitmap-index')
+        r.setup('multi-pack-index', 'write', '--bitmap', '--incremental')
+    for name in ('base', 'tip'):
+        yield step('rev-list', '--test-bitmap', name)
+        yield step('rev-list', '--use-bitmap-index', '--objects', '--count', name)
+    yield step('rev-list', '--use-bitmap-index', '--objects', '--filter=blob:none', 'tip')
+    yield step('rev-list', '--use-bitmap-index', '--objects', '--filter=tree:1', 'tip')
+
+
+def kept(r):
+    seed(r)
+    r.setup('repack', '-ad')
+    pack = next((r.root / '.git/objects/pack').glob('pack-*.pack'))
+    pack.with_suffix('.keep').touch()
+    r.setup('commit', '--allow-empty', '-qm', 'outside')
+    yield step('rev-list', '--objects', '--no-kept-objects', 'HEAD')
+
+
+def reflog_patches(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    for ref in ('HEAD', 'HEAD^', 'HEAD', 'HEAD^'):
+        r.setup('update-ref', 'refs/heads/repeated', ref)
+    yield step('log', '-g', '-p', 'repeated')
+    yield step('log', '-g', '-p', 'main', 'repeated')
+    yield step('log', '-g', '--abbrev=12', '--format=%gD %h', 'repeated@{1}', 'main')
+    yield step('reset', 'HEAD^{tree}', '--', 'a')
+
+
+def pretty_headers(r):
+    seed(r)
+    r.setup('config', 'i18n.commitEncoding', 'ISO-8859-1')
+    r.setup('commit', '--allow-empty', '-qF', '-', data=b'caf\xe9\n')
+    r.setup('config', '--unset', 'i18n.commitEncoding')
+    yield step('rev-list', '--format=%e %S %s', 'HEAD')
+    yield step('rev-list', '--pretty=format:%b', 'HEAD')
+    yield step('rev-list', '--no-commit-header', '--abbrev=4', '--format=%h %s', 'HEAD')
+    yield step('rev-list', '--pretty=short', '--no-commit-header', 'HEAD')
+    yield step('rev-list', '--color', '--format=%C(auto,green)%s%C(reset)', 'HEAD')
+
+
 def separate_common(r):
     # No index: an external admin directory is compared byte-for-byte, including stat timestamps.
     r.setup('init', '-q', '--separate-git-dir=../admin')
@@ -118,6 +166,9 @@ def rewritten(r):
     yield step('rev-list', '--maximal-only', 'HEAD', 'HEAD^')
     yield step('rev-list', '-z', '--boundary', 'HEAD^..HEAD')
     yield step('rev-list', '--reverse', '--boundary', 'HEAD^..HEAD')
+    yield step('rev-list', '--reverse', '--boundary', '--parents', '--full-history', 'HEAD~2..HEAD', '--', 'a')
+    yield step('rev-list', '--graph', '--no-walk', 'HEAD')
+    yield step('name-rev', '--refs=refs/heads/main', '--no-refs', '--refs=refs/tags/*', '--name-only', 'HEAD')
 
 
 def lines(r):
@@ -146,6 +197,11 @@ def cherry(r):
     for arg in ('--cherry-mark', '--cherry-pick', '--left-only', '--right-only'):
         yield step('rev-list', '--left-right', arg, 'main...side')
     yield step('rev-list', '--cherry-mark', '--left-right', '--count', 'main...side')
+    yield step('merge-base', '--independent', 'main^', 'side', 'main', 'side')
+    yield step('log', '--format=%s', '--ancestry-path=side', 'main~2..main', 'side')
+    yield step('rev-list', '--ancestry-path=main^', 'main~2..main', 'side')
+    r.setup('merge', '-q', '-s', 'ours', '--no-edit', 'side')
+    yield step('log', '--format=%P %s', '--parents', '--ancestry-path', 'main^..main', '--', 'a')
 
 
 def object_modes(r):
@@ -262,6 +318,10 @@ cases = {
     'revision.selectors': selectors,
     'revision.counts': counts,
     'revision.bitmap': bitmap,
+    'revision.bitmap-layers': bitmap_layers,
+    'revision.kept': kept,
+    'revision.reflog-patches': reflog_patches,
+    'revision.pretty-headers': pretty_headers,
     'revision.bitmap-damage': bitmap_damage,
     'revision.pseudo-count': pseudo_count,
     'revision.separate-common': separate_common,

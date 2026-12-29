@@ -500,6 +500,13 @@ fn files_payload_is_relative_to_common_directory() {
     }
 }
 
+#[derive(PartialEq)]
+enum Extensions {
+    Standard,
+    RefDirs,
+    CompatReader,
+}
+
 impl Repository {
     /// The default `objects` directory remains a discovery marker even for
     /// repositories using a separate, relative files object database.
@@ -561,7 +568,13 @@ impl Repository {
     /// A submodule has its own .git or gitfile. Never search its parents or
     /// borrow the superproject's paths, even when supplied via environment.
     pub fn discover_child(cwd: &Path, args: &[OsString]) -> Result<Self> {
-        Self::open(cwd, &DiscoverOptions { overrides: args, ..Default::default() }, true, Selection::default(), false)
+        Self::open(
+            cwd,
+            &DiscoverOptions { overrides: args, ..Default::default() },
+            true,
+            Selection::default(),
+            Extensions::Standard,
+        )
     }
     /// Read a retained child gitdir after its checkout has gone away. The
     /// caller supplies a validated absolute directory below `modules`.
@@ -571,7 +584,7 @@ impl Repository {
             &DiscoverOptions { git_dir: Some(dir), overrides: args, ..Default::default() },
             true,
             Selection::default(),
-            false,
+            Extensions::Standard,
         )
     }
     /// Report the discovery before applying policy, including rejected bare repositories.
@@ -579,25 +592,31 @@ impl Repository {
         let _ = IMPLICIT_BARE.set(observer);
     }
     pub fn discover_with(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
-        Self::open(cwd, options, false, Selection::default(), false)
+        Self::open(cwd, options, false, Selection::default(), Extensions::Standard)
+    }
+
+    /// Only for a prevalidated reader, never for general command dispatch.
+    pub fn discover_compat_reader(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        Self::open(cwd, options, false, Selection::default(), Extensions::CompatReader)
     }
     /// Only for commands which route all reference accesses through Layout::ref_dirs.
     pub fn discover_with_ref_dirs(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
-        Self::open(cwd, options, false, Selection::default(), true)
+        Self::open(cwd, options, false, Selection::default(), Extensions::RefDirs)
     }
     /// For read-only commands with a known configuration dependency set.
     /// `cwd` must be physical, from current_dir or canonicalized after -C.
     /// Never use the resulting partial configuration for mutations.
     pub fn discover_for_query(cwd: &Path, options: &DiscoverOptions<'_>, keep: &dyn Fn(&[u8]) -> bool) -> Result<Self> {
-        Self::open(cwd, options, false, Selection(Some(keep)), false)
+        Self::open(cwd, options, false, Selection(Some(keep)), Extensions::Standard)
     }
     fn open(
         cwd: &Path,
         options: &DiscoverOptions<'_>,
         nested: bool,
         selection: Selection<'_>,
-        alternate: bool,
+        extensions: Extensions,
     ) -> Result<Self> {
+        let compat_reader = extensions == Extensions::CompatReader;
         let args = options.overrides;
         let cwd = if selection.0.is_some() && cwd.is_absolute() { cwd.to_owned() } else { real(cwd)? };
         let absorbed = nested && options.git_dir.is_some();
@@ -660,6 +679,7 @@ impl Repository {
             return Err(Error::unsupported("repository format version"));
         }
         let mut format = Format::Sha1;
+        let mut compat = None;
         let mut ref_storage = RefStorage::Files;
         let mut ref_payload = None;
         let mut payload = None;
@@ -673,6 +693,13 @@ impl Repository {
                         b"objectformat" if version == 1 => {
                             format = Format::from_name(v.unwrap_or_default())
                                 .ok_or_else(|| Error::unsupported("object format"))?
+                        }
+                        b"compatobjectformat" if compat_reader && version == 1 => {
+                            let other = Format::from_name(v.unwrap_or_default())
+                                .ok_or_else(|| Error::invalid("invalid compatibility object format"))?;
+                            if compat.replace(other).is_some() {
+                                return Err(Error::invalid("duplicate compatibility object format"));
+                            }
                         }
                         b"refstorage" => {
                             let (storage, dir) = reference_backend(v.unwrap_or_default())?;
@@ -731,7 +758,7 @@ impl Repository {
             ref_payload = dir.map(Path::to_owned);
         }
         let ref_dirs = match ref_payload {
-            Some(dir) if alternate => Some(alternate_dirs(&f.git, &f.common, &dir)?),
+            Some(dir) if extensions == Extensions::RefDirs => Some(alternate_dirs(&f.git, &f.common, &dir)?),
             Some(_) => return Err(Error::unsupported("reference storage URI or backend")),
             None => None,
         };
@@ -822,8 +849,16 @@ impl Repository {
         } else {
             None
         };
+        if compat_reader
+            && (compat.is_none()
+                || compat == Some(format)
+                || c.all("extensions.compatobjectformat").count() != 1
+                || c.get("extensions.compatobjectformat").and_then(Format::from_name) != compat)
+        {
+            return Err(Error::invalid("inconsistent compatibility object format"));
+        }
         Ok(Self {
-            optional_locks: !absorbed,
+            optional_locks: !absorbed && !compat_reader,
             no_replace_objects: false,
             dot_git_here,
             discovered_head: head,

@@ -1122,7 +1122,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         None
     } else {
         let overrides = ranges::display_replacements(ctx, &*refs)?;
-        Some(ranges::history_with(ctx, &store, overrides)?.for_display())
+        let mut history = ranges::history_with(ctx, &store, overrides)?.for_display();
+        list.bind_anchors(ctx, &store, &mut history)?;
+        Some(history)
     };
     let mut page = Page::default();
     let width = Id::<H>::null().hex().as_bytes().len();

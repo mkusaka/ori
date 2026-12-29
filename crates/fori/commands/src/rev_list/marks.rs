@@ -37,7 +37,8 @@ pub(super) fn show<H: HashKind>(
     };
     let mut raw = Vec::new();
     let mut scratch = Vec::new();
-    for id in history.excluding(&range.tips, &range.negative, list.walk)? {
+    let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
+    for id in &mut walk {
         let id = id?;
         let side = left.contains(&id);
         if list.only_left.is_some_and(|wanted| side != wanted) {
@@ -58,6 +59,7 @@ pub(super) fn show<H: HashKind>(
     }
     let mut rows = Vec::new();
     let mut edges = Vec::new();
+    let mut parents = Vec::new();
     let mut shown = HashSet::new();
     let mut equal = 0;
     let mut lhs = 0;
@@ -80,8 +82,12 @@ pub(super) fn show<H: HashKind>(
         rows.push((id, mark));
         if list.boundary {
             shown.insert(id);
-            store.read(&id, &mut raw)?;
-            edges.extend(Commit::<H>::parse(&raw)?.parents().take(if first { 1 } else { usize::MAX }));
+            if walk.rewritten_parents(id, &mut parents)? {
+                edges.extend_from_slice(&parents);
+            } else {
+                store.read(&id, &mut raw)?;
+                edges.extend(Commit::<H>::parse(&raw)?.parents().take(if first { 1 } else { usize::MAX }));
+            }
         }
     }
     if list.boundary {
@@ -106,6 +112,12 @@ pub(super) fn show<H: HashKind>(
                 ctx.out.write_all(&[mark]).map_err(output_error)?;
             }
             ctx.out.write_all(id.hex().as_bytes()).map_err(output_error)?;
+            if list.parents {
+                walk.rewritten_parents(id, &mut parents)?;
+                for parent in &parents {
+                    write!(ctx.out, " {parent}").map_err(output_error)?;
+                }
+            }
             ctx.out.write_all(if list.nul { b"\0" } else { b"\n" }).map_err(output_error)?;
             if list.nul && mark == b'-' {
                 ctx.out.write_all(b"boundary=yes\0").map_err(output_error)?;

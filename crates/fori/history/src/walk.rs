@@ -44,6 +44,7 @@ pub struct Options {
     pub exclude_first_parent: bool,
     pub simplify_merges: bool,
     pub ancestry_path: bool,
+    pub ancestry_anchors: Vec<Position>,
 }
 
 pub struct Walk<'h, 'a, H: HashKind> {

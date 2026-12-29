@@ -5,6 +5,7 @@ commands/src/archive.rs fs::write
 commands/src/archive/remote.rs File::create
 commands/src/bugreport.rs File::create_new file.write_all fs::create_dir_all
 commands/src/bundle/create.rs Lock::take lock.commit lock.write_all
+commands/src/cat_file/compat/tests.rs fs::create_dir fs::remove_dir_all fs::write
 commands/src/clean/dirs.rs fs::unlinkat
 commands/src/credential/cache.rs DirBuilder::new
 commands/src/credential/cache/daemon.rs .write fs::remove_file

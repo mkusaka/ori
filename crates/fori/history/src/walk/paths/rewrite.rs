@@ -52,20 +52,30 @@ impl<H: HashKind> Paths<H> {
         if !rewrite && !options.ancestry_path {
             return Ok(());
         }
-        if options.ancestry_path && negative.is_empty() {
+        if options.ancestry_path && negative.is_empty() && options.ancestry_anchors.is_empty() {
             return Err(Error::invalid("ancestry path requires a bottom commit"));
         }
         let order = postorder(history, tips, excluded, options.first_parent)?;
         if options.ancestry_path {
-            let mut connected = HashSet::new();
-            for &id in negative {
-                connected.insert(history.position(id)?);
+            let mut connected: HashSet<_> = options.ancestry_anchors.iter().copied().collect();
+            let mut ancestors = connected.clone();
+            if connected.is_empty() {
+                for &id in negative {
+                    connected.insert(history.position(id)?);
+                }
+            } else {
+                // An explicit anchor admits its ancestors too, but not their other descendants.
+                for &pos in order.iter().rev() {
+                    if ancestors.contains(&pos) {
+                        ancestors.extend(history.get(pos)?.parents.iter().copied());
+                    }
+                }
             }
             for &pos in &order {
                 let parents = history.get(pos)?.parents;
                 if parents.iter().any(|p| connected.contains(p)) {
                     connected.insert(pos);
-                } else {
+                } else if !ancestors.contains(&pos) {
                     excluded.insert(pos);
                     self.irrelevant.insert(pos);
                 }
@@ -111,11 +121,15 @@ impl<H: HashKind> Paths<H> {
                 _ => relevant.next(),
             };
             if !options.simplify_merges {
-                if choice.follow.len() > 1 && options.full_history {
+                // An ancestry limit can leave a merge with just one relevant parent.
+                if choice.follow.len() > 1
+                    && options.full_history
+                    && (!options.ancestry_path || relevant.next().is_some())
+                {
                     choice.show = true;
                 }
                 if !choice.show
-                    && let Some(&p) = parents.first()
+                    && let Some(p) = parent.or_else(|| parents.first().copied())
                 {
                     representatives.insert(pos, p);
                 }

@@ -1,3 +1,4 @@
+pub(crate) mod compat;
 mod filter;
 mod mailmap;
 mod remote;
@@ -357,6 +358,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     opts.process(ctx, &store)?;
     Ok(ExitStatus::Success)
 }
+fn pretty_tree<H: HashKind>(ctx: &mut Context<'_>, data: &[u8]) -> Result<()> {
+    let high = ctx.repo.config.boolean("core.quotepath", true)?;
+    let mut line = Vec::new();
+    for entry in fori_diff::TreeIter::<H>::new(data) {
+        let entry = entry?;
+        let item = entry.item;
+        let ty = match item.mode {
+            0o040000 => "tree",
+            0o160000 => "commit",
+            _ => "blob",
+        };
+        line.clear();
+        write!(line, "{:06o} {ty} {}\t", item.mode, item.id).map_err(output_error)?;
+        fori_diff::quote_path(&mut line, entry.name, high);
+        ctx.line(&line)?;
+    }
+    Ok(())
+}
+
 fn single<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &ObjectStore<H>,
@@ -424,21 +444,7 @@ fn single<H: HashKind>(
         b"-p" if store.header(&id)?.0 == ObjectKind::Tree => {
             let mut data = Vec::new();
             store.read(&id, &mut data)?;
-            let high = ctx.repo.config.boolean("core.quotepath", true)?;
-            let mut line = Vec::new();
-            for entry in fori_diff::TreeIter::<H>::new(&data) {
-                let entry = entry?;
-                let item = entry.item;
-                let ty = match item.mode {
-                    0o040000 => "tree",
-                    0o160000 => "commit",
-                    _ => "blob",
-                };
-                line.clear();
-                write!(line, "{:06o} {ty} {}\t", item.mode, item.id).map_err(output_error)?;
-                fori_diff::quote_path(&mut line, entry.name, high);
-                ctx.line(&line)?;
-            }
+            pretty_tree::<H>(ctx, &data)?;
         }
         b"-p" => {
             store.stream(&id, &mut ctx.out)?;
