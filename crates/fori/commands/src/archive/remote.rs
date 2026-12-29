@@ -37,7 +37,13 @@ fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> i
         }
     }
 }
-pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run(
+    config: &Config,
+    root: &Path,
+    cwd: &Path,
+    out: &mut dyn Write,
+    args: &[OsString],
+) -> Result<ExitStatus> {
     let mut args = args.iter();
     let mut remote = None;
     let mut output = None;
@@ -99,7 +105,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
     }
     Packet::Flush.encode(&mut request).map_err(output_error)?;
     let mut server = Command::new("git-upload-archive");
-    server.current_dir(cwd);
+    server.current_dir(root);
     let mut child = Upload::local_version(server, &path, Version::V0).map_err(transfer::transport_error)?;
     child.input.write_all(&request).map_err(transfer::transport_error)?;
     let mut file = if let Some(name) = output {

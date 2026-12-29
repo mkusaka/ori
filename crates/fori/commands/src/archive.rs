@@ -16,12 +16,15 @@ use std::{
 struct Entry<H: HashKind> {
     id: Id<H>,
     mode: u32,
+    binary: Option<bool>,
     name: Vec<u8>,
     data: Vec<u8>,
 }
 pub(crate) fn diagnostics_zip(files: Vec<(Vec<u8>, Vec<u8>)>) -> Result<Vec<u8>> {
-    let entries: Vec<_> =
-        files.into_iter().map(|(name, data)| Entry { id: Id::<Sha1>::null(), mode: 0o100644, name, data }).collect();
+    let entries: Vec<_> = files
+        .into_iter()
+        .map(|(name, data)| Entry { id: Id::<Sha1>::null(), mode: 0o100644, binary: None, name, data })
+        .collect();
     let stamp = u64::try_from(jiff::Timestamp::now().as_second()).map_err(|_| Error::invalid("archive time"))?;
     zip::encode(&entries, None, stamp, 6)
 }
@@ -42,23 +45,36 @@ struct Options<'a> {
     time: Option<u64>,
     verbose: bool,
 }
-fn list(out: &mut dyn Write) -> Result<ExitStatus> {
-    out.write_all(b"tar\ntgz\ntar.gz\nzip\n").map_err(output_error)?;
+fn list(config: &fori_repo::Config, out: &mut dyn Write) -> Result<ExitStatus> {
+    out.write_all(b"tar\ntgz\ntar.gz\n").map_err(output_error)?;
+    let mut seen = vec![b"tgz".as_slice(), b"tar.gz"];
+    for (_, key, value) in config.entries() {
+        if let Some(name) = key.strip_prefix(b"tar.").and_then(|k| k.strip_suffix(b".command"))
+            && value.is_some()
+            && !name.is_empty()
+            && !seen.contains(&name)
+        {
+            seen.push(name);
+            out.write_all(name).and_then(|()| out.write_all(b"\n")).map_err(output_error)?;
+        }
+    }
+    out.write_all(b"zip\n").map_err(output_error)?;
     Ok(ExitStatus::Success)
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if remote::requested(args) {
-        return remote::run(&ctx.config, &ctx.cwd, ctx.out, args);
+        return remote::run(&ctx.config, &ctx.cwd, &ctx.cwd, ctx.out, args);
     }
     if matches!(args,[s] if s=="--list"||s=="-l") {
-        list(ctx.out)
+        list(&ctx.config, ctx.out)
     } else {
         Err(Error::unsupported("archive outside repository"))
     }
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if remote::requested(args) {
-        return remote::run(&ctx.repo.config, &ctx.cwd, ctx.out, args);
+        let root = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd);
+        return remote::run(&ctx.repo.config, root, &ctx.cwd, ctx.out, args);
     }
     let mut opts = Options {
         kind: Kind::Tar,
@@ -69,13 +85,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         time: None,
         verbose: false,
     };
+    let mut listing = false;
     let mut fmt = None;
     let mut tree = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
-            b"--list" | b"-l" => return list(ctx.out),
+            b"--list" | b"-l" => listing = true,
             b"-v" | b"--verbose" => opts.verbose = true,
+            b"--end-of-options" if listing && args.len() == 0 => break,
             b"--" => {
                 opts.paths.extend(args.map(|s| s.as_bytes()));
                 break;
@@ -93,6 +111,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             name if tree.is_none() => tree = Some(name),
             path => opts.paths.push(path),
         }
+    }
+    if listing {
+        if tree.is_some() || !opts.paths.is_empty() {
+            return Err(Error::invalid("extra archive parameter"));
+        }
+        return list(&ctx.repo.config, ctx.out);
     }
     let Some(tree) = tree else {
         return Ok(ExitStatus::Usage);
@@ -168,7 +192,8 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     let time = opts.time.unwrap_or(time);
     let commit = origin.as_ref().map(|entry| entry.id);
     let mut filtered = Vec::new();
-    let mut entries = collect(&objects, tree, &opts, Attributes::open(&ctx.repo)?, origin.as_ref(), &mut filtered)?;
+    let mut entries =
+        collect(&objects, tree, &opts, &ctx.repo.config, Attributes::open(&ctx.repo)?, origin.as_ref(), &mut filtered)?;
     // Filters are observable. Finish attribute/pathspec preflight for the
     // entire tree before starting the first process or opening the output.
     if !filtered.is_empty() {
@@ -236,6 +261,7 @@ fn collect<H: HashKind>(
     objects: &ObjectStore<H>,
     root: Id<H>,
     opts: &Options<'_>,
+    config: &fori_repo::Config,
     mut attrs: Attributes,
     origin: Option<&pretty::Entry<'_, H>>,
     filtered: &mut Vec<(usize, Vec<u8>)>,
@@ -246,13 +272,26 @@ fn collect<H: HashKind>(
     let mut reader = objects.reader();
     let mut tree = Vec::new();
     let mut attribute_data = Vec::new();
+    let limit = usize::try_from(config.integer("core.maxtreedepth", 2048)?)
+        .map_err(|_| Error::invalid("invalid maximum tree depth"))?;
+    let mut directories = Vec::new();
     while let Some(event) = todo.pop() {
         let Some((path, item)) = event else {
             attrs.pop();
+            if let Some(has_leaf) = directories.pop()
+                && let Some(parent) = directories.last_mut()
+            {
+                if has_leaf {
+                    *parent = true;
+                } else {
+                    out.pop();
+                }
+            }
             continue;
         };
         let dir = matches!(item.mode, 0o040000 | 0o160000);
         let mut substitute = false;
+        let mut binary = None;
         if !path.is_empty() {
             RepoPath::new(&path)?;
             let mut keep = opts.paths.is_empty();
@@ -267,9 +306,31 @@ fn collect<H: HashKind>(
             if !keep {
                 continue;
             }
+            // Git flushes queued directories before checking export-ignore on a leaf.
+            if item.mode != 0o040000
+                && let Some(parent) = directories.last_mut()
+            {
+                *parent = true;
+            }
             let a = attrs.query(&path, dir);
             if matches!(a.get(b"export-ignore"), Attribute::Set) {
                 continue;
+            }
+            if opts.kind == Kind::Zip && !dir {
+                binary = match a.get(b"diff") {
+                    Attribute::Set => Some(false),
+                    Attribute::Unset => Some(true),
+                    Attribute::Value(driver) => {
+                        let key = [b"diff.".as_slice(), driver, b".binary"].concat();
+                        config
+                            .entries()
+                            .rev()
+                            .find(|(_, k, _)| *k == key)
+                            .map(|(_, _, value)| fori_repo::config_boolean(value))
+                            .transpose()?
+                    }
+                    Attribute::Unspecified => None,
+                };
             }
             substitute = matches!(a.get(b"export-subst"), Attribute::Set);
             if item.mode & 0o170000 == 0o100000
@@ -289,6 +350,10 @@ fn collect<H: HashKind>(
         }
         let mut data = Vec::new();
         if item.mode == 0o040000 {
+            if directories.len() > limit {
+                return Err(Error::invalid("exceeded maximum allowed tree depth"));
+            }
+            directories.push(false);
             if reader.read(&item.id, &mut tree)? != ObjectKind::Tree {
                 return Err(Error::corrupt("expected archive tree"));
             }
@@ -338,7 +403,7 @@ fn collect<H: HashKind>(
         if dir && !path.is_empty() {
             name.push(b'/');
         }
-        out.push(Entry { id: item.id, mode: item.mode, name, data });
+        out.push(Entry { id: item.id, mode: item.mode, binary, name, data });
     }
     if found.contains(&false) {
         return Err(Error::invalid("archive pathspec did not match"));
@@ -381,6 +446,22 @@ mod tests {
     }
 
     #[test]
+    fn zip_diff_overrides_content_detection() -> Result<()> {
+        for (binary, data) in [(true, b'x'), (false, 0)] {
+            let entry = Entry::<Sha1> {
+                id: Id::null(),
+                mode: 0o100644,
+                binary: Some(binary),
+                name: vec![b'f'],
+                data: vec![data],
+            };
+            let bytes = zip::encode(&[entry], None, 1_000_000_000, 0)?;
+            let offset = bytes.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+            assert_eq!(bytes[offset + 36], u8::from(!binary));
+        }
+        Ok(())
+    }
+    #[test]
     fn damaged_entry_fields() {
         let mut seed = 11u32;
         for i in 0..4096 {
@@ -396,7 +477,7 @@ mod tests {
                 3 => 0o040000,
                 _ => seed,
             };
-            let entries = [Entry::<Sha1> { id: Id::null(), mode, name, data: vec![b'x'; i % 127] }];
+            let entries = [Entry::<Sha1> { id: Id::null(), mode, binary: None, name, data: vec![b'x'; i % 127] }];
             let stamp = if i % 2 == 0 { u64::from(seed) } else { u64::MAX - u64::from(seed) };
             let _ = tar::encode(&entries, Some(Id::null()), stamp, 2);
             let _ = zip::encode(&entries, Some(Id::null()), stamp, 0);

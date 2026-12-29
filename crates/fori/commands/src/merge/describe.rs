@@ -99,6 +99,7 @@ pub(super) fn describe<H: HashKind>(
         Some(s) if s.starts_with(b"refs/heads/") => b"branch".as_slice(),
         Some(s) if s.starts_with(b"refs/remotes/") => b"remote-tracking branch",
         Some(s) if s.starts_with(b"refs/tags/") => b"tag",
+        None if source.id != next => b"tag",
         _ if source.name.is_none() || opts.message.is_some() || opts.squash => b"commit",
         _ => return Err(Error::unsupported("merge source description")),
     };

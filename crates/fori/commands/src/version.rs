@@ -3,6 +3,10 @@ use fori_core::Result;
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if matches!(args, [arg] if matches!(arg.as_bytes(), b"--git-completion-helper" | b"--git-completion-helper-all")) {
+        ctx.out.write_all(b"--build-options --no-build-options\n").map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     let mut details = false;
     for arg in args {
         match arg.as_bytes() {

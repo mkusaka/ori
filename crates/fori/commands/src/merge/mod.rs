@@ -49,14 +49,14 @@ pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
         Some(b"zdiff3") => Style::ZDiff3,
         _ => return Err(Error::invalid("unknown conflict style")),
     };
-    let enabled = if config.get("merge.renames").is_some() {
+    let enabled = if config.raw("merge.renames").is_some() {
         config.boolean("merge.renames", true)?
     } else {
         config.get("diff.renames") == Some(b"copies") || config.boolean("diff.renames", true)?
     };
     let renames = if enabled {
-        let directories = match config.get("merge.directoryrenames") {
-            None | Some(b"conflict") => DirectoryRenames::Conflict,
+        let directories = match config.raw("merge.directoryrenames") {
+            None | Some(Some(b"conflict")) => DirectoryRenames::Conflict,
             _ if config.boolean("merge.directoryrenames", false)? => DirectoryRenames::Apply,
             _ => DirectoryRenames::Disabled,
         };
@@ -71,6 +71,17 @@ pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
     let max_depth = usize::try_from(config.integer("core.maxtreedepth", 2048)?)
         .map_err(|_| Error::invalid("invalid core.maxTreeDepth"))?;
     Ok(Options { style, renames, max_depth, ..Options::default() })
+}
+
+#[test]
+fn valueless_rename_settings_override_defaults() -> Result<()> {
+    let mut config = Config::default();
+    config.parse(
+        fori_repo::Source { scope: fori_repo::Scope::Local, file: None },
+        b"[diff]\nrenames = false\n[merge]\nrenames\ndirectoryRenames\n",
+    )?;
+    assert_eq!(settings(&config)?.renames.map(|r| r.directories), Some(DirectoryRenames::Apply));
+    Ok(())
 }
 
 struct Source<'a, 'out, H: HashKind, F> {

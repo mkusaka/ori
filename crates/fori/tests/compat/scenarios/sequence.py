@@ -365,6 +365,8 @@ def described_merge(r):
     r.setup('switch', '-q', 'main')
     yield step('merge', '--no-commit', '--log', 'rel')
     r.setup('merge', '--abort')
+    yield step('merge', '--no-commit', '--no-ff', '--log', r.setup('rev-parse', 'rel').strip().decode())
+    r.setup('merge', '--abort')
     yield step('merge', '--no-edit', '--log=1', '--into-name', 'destination', 'topic')
 
 

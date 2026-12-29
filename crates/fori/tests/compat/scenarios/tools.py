@@ -25,13 +25,14 @@ def correction(r):
 
 
 def build_details(r):
+    yield step('version', '--git-completion-helper')
     yield step('version', '--build-options')
     yield step('--version', '--build-options')
     yield step('version', '--build-options', '--no-build-options')
 
 
 def build_fields(r, args, data):
-    if '--no-build-options' in args:
+    if '--no-build-options' in args or '--git-completion-helper' in args:
         return data
     lines = data.splitlines()
     for key in (b'cpu', b'SHA-1', b'SHA-256', b'zlib', b'rust'):

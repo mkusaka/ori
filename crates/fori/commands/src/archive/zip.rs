@@ -118,7 +118,8 @@ pub(super) fn encode<H: HashKind>(
         u32s(&mut directory, &[0x02014b50]);
         u16s(&mut directory, &[creator]);
         directory.extend_from_slice(out.get(start + 4..).ok_or_else(large)?);
-        let text = !matches!(entry.mode, 0o040000 | 0o160000) && !data.iter().take(8000).any(|&b| b == 0);
+        let text = !matches!(entry.mode, 0o040000 | 0o160000)
+            && !entry.binary.unwrap_or_else(|| fori_diff::text::is_binary(data));
         u16s(&mut directory, &[0, 0, u16::from(text)]);
         u32s(&mut directory, &[attr, offset]);
         for dest in [&mut out, &mut directory] {

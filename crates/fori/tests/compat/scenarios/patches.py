@@ -170,6 +170,15 @@ def archive(r):
     yield step('archive', '--format=zip', '-0', 'HEAD')
     yield step('archive', '--format=tgz', '-0', 'HEAD')
     yield step('archive', '--format=tar', 'HEAD', 'sub')
+    yield step('archive', '--list', 'HEAD')
+    yield step('-c', 'tar.tar.foo.command=cat', 'archive', '--list')
+    yield step('-c', 'core.maxTreeDepth=0', 'archive', 'HEAD')
+    yield step('-C', 'sub', '-c', 'remote.local.url=.', 'archive', '--remote=local', 'HEAD')
+    r.write('parent/ignored/file', b'ignored\n')
+    r.setup('add', 'parent')
+    r.setup('commit', '-qm', 'nested directory')
+    r.write('.git/info/attributes', b'sub/text export-ignore\nparent/ignored/ export-ignore\n')
+    yield step('archive', 'HEAD')
 
 
 def tar_id(r):
