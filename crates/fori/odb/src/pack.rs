@@ -553,7 +553,7 @@ impl<H: HashKind> ObjectStore<H> {
             // Only after a failed chain walk, try replacing a damaged ancestor
             // by its verified loose copy. OFS deltas need the reverse index.
             if RECOVER && !seen.is_empty() {
-                let base = idx.id(idx.physical(pos)?.0)?;
+                let base = idx.id(idx.storage_position(pos, self.options.in_memory_reverse_index, None)?.0)?;
                 let mut bytes = Vec::new();
                 for dir in self.dirs() {
                     bytes.clear();

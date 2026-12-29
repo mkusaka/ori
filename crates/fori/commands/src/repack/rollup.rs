@@ -47,8 +47,8 @@ impl Published {
         // retire only bare files named by the exact superseded generation.
         let chain = dir.join("multi-pack-index.d/multi-pack-index-chain");
         let flat = dir.join("multi-pack-index");
-        let Ok(_chain) = Lock::take(&chain, FileMode::Normal) else { return Ok(()) };
-        let Ok(_flat) = Lock::take(&flat, FileMode::Normal) else { return Ok(()) };
+        let Ok(chain_lock) = Lock::take(&chain, FileMode::Normal) else { return Ok(()) };
+        let Ok(flat_lock) = Lock::take(&flat, FileMode::Normal) else { return chain_lock.close().map(drop) };
         while let Some(path) = self.obsolete.pop() {
             if !self.stamp.matches(&chain) || Stamp::get(&flat)?.is_some() {
                 break;
@@ -57,6 +57,9 @@ impl Published {
             fs::remove_file(&path).map_err(|e| Error::io("retire MIDX layer", &path, e))?;
             self.files.retain(|(p, _)| *p != path);
         }
+        // Finish retiring the superseded generation before reporting a delayed close error.
+        flat_lock.close()?;
+        chain_lock.close()?;
         Ok(())
     }
 }
@@ -187,7 +190,7 @@ impl<H: HashKind> Tip<H> {
         let maps = self.maps.map(|m| m.encode(sum, order.into_iter())).transpose()?;
         let sync = ctx.storage()?.fsync_pack_metadata.then_some(ctx.storage()?.fsync_method);
         let mut lock = Lock::take(&self.chain, FileMode::Normal)?;
-        let _flat = Lock::take(&flat, FileMode::Normal)?;
+        let _flat = Lock::take(&flat, FileMode::Normal)?.close()?;
         let check = || -> Result<()> {
             if !self.prior.matches(&self.chain)
                 || Stamp::get(&flat)?.is_some()

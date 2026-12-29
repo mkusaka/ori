@@ -207,7 +207,9 @@ pub(crate) fn install_rows<H: HashKind>(
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
     let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
-    install_index_files(temp, count, checksum, dir, opts, mode, |idx, _| build_sidecars(rows, checksum, idx, opts))
+    install_index_files(temp, count, checksum, dir, opts, mode, |idx, _| {
+        build_sidecars(rows, checksum, idx, opts, None)
+    })
 }
 
 pub(crate) fn build_sidecars<H: HashKind>(
@@ -215,10 +217,13 @@ pub(crate) fn build_sidecars<H: HashKind>(
     checksum: Id<H>,
     sibling: &Path,
     opts: &ReceiveOptions,
-) -> Result<(TempFile, Option<TempFile>)> {
+    ages: Option<Vec<u8>>,
+) -> Result<(TempFile, Option<TempFile>, Option<TempFile>)> {
     let (index, reverse) = indexes(rows, opts.index_v1, opts.inline_limit())?;
     let reverse = if opts.no_reverse_index { None } else { Some(sidecar(sibling, reverse, checksum)?) };
-    Ok((sidecar(sibling, index, checksum)?, reverse))
+    let index = sidecar(sibling, index, checksum)?;
+    let mtimes = ages.map(|data| sidecar(sibling, data, checksum)).transpose()?;
+    Ok((index, reverse, mtimes))
 }
 
 /// Both in-memory and spilled indexes enter the same publication protocol.
@@ -229,7 +234,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     dir: &Path,
     opts: &ReceiveOptions,
     mode: i32,
-    build: impl FnOnce(&Path, &Path) -> Result<(TempFile, Option<TempFile>)>,
+    build: impl FnOnce(&Path, &Path) -> Result<(TempFile, Option<TempFile>, Option<TempFile>)>,
 ) -> Result<ReceivedPack<H>> {
     let pack = opts.pack_path.clone().unwrap_or_else(|| dir.join(format!("pack-{checksum}.pack")));
     let idx = opts.output.clone().unwrap_or_else(|| pack.with_extension("idx"));
@@ -249,7 +254,11 @@ pub(crate) fn install_index_files<H: HashKind>(
     if let Some(temp) = temp {
         files.push((temp, pack.clone()));
     }
-    let (index, reverse) = build(&idx, &rev)?;
+    let (index, reverse, mtimes) = build(&idx, &rev)?;
+    let cruft = mtimes.is_some();
+    if let Some(mtimes) = mtimes {
+        files.push((mtimes, pack.with_extension("mtimes")));
+    }
     if let Some(reverse) = reverse {
         files.push((reverse, rev));
     }
@@ -358,6 +367,12 @@ pub(crate) fn install_index_files<H: HashKind>(
             }
             guard = Some(KeepGuard { path: Some(path), file, expected });
         }
+    }
+    // A concurrent receiver waiting on the pack must not expose its index
+    // before the cruft ages have been linked.
+    if cruft {
+        let (file, path) = files.next().ok_or_else(invalid)?;
+        link(file, &path, false)?;
     }
     drop(publishing);
     if let Some((file, path)) = marker {

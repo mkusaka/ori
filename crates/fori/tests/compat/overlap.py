@@ -942,6 +942,8 @@ def tip_rollup(r):
 
     def peer():
         check(chain.read_bytes() != prior, 'chain not replaced')
+        if r.exe != GIT:
+            check((r.packs / 'multi-pack-index.lock').is_file(), 'released flat lock before chain publication')
         check(all(p.exists() for p in sources), 'retirement before chain publication')
         r.git('multi-pack-index verify')
         if r.name == 'tip-rollup':
@@ -974,6 +976,7 @@ def tip_rollup(r):
     r.overlap(cmd, 'after-rename multi-pack-index-chain', 'branch peer HEAD', pause_candidate=True,
               receipt=peer, success=(True if r.name == 'tip-rollup' else None, True))
     if r.name == 'tip-rollup':
+        check(not (r.packs / 'multi-pack-index.lock').exists(), 'leaked flat lock after rollup')
         check(not any(p.exists() for p in sources), 'did not retire replaced inputs')
     elif r.exe != GIT:
         for path, receipt in receipts.items():
@@ -1185,6 +1188,23 @@ def pending_object(r):
     r.git('cat-file -e ' + oid)
 
 
+@case('cruft-index-last')
+def cruft_index_last(r):
+    oid = r.git('hash-object -w --stdin', b'cruft').decode()
+    loose = r.dot / 'objects' / oid[:2] / oid[2:]
+    os.utime(loose, (1750000000,) * 2)
+
+    def inspect():
+        table, = r.packs.glob('*.mtimes')
+        check(not table.with_suffix('.idx').exists(), 'visible cruft index before age publication completed')
+        check(int.from_bytes(table.read_bytes()[12:16], 'big') == 1750000000, 'wrong cruft age')
+        check(loose.exists(), 'retired loose input before index publication')
+
+    point = 'after-rename .mtimes' if r.exe == GIT else 'after-link .mtimes'
+    r.overlap('repack --cruft -dn', point, 'branch peer', pause_candidate=True, receipt=inspect)
+    check(r.git('cat-file blob ' + oid) == b'cruft', 'lost cruft object')
+
+
 @case('gc-cruft-size')
 @case('gc-cruft-config')
 @case('cruft-size')
@@ -1304,6 +1324,21 @@ def kept_geometry(r):
     r.overlap(cmd, 'after-rename multi-pack-index', 'branch peer', pause_candidate=True, receipt=peer)
     check(kept.stat().st_ino == inode and marker.read_text() == 'peer', 'lost kept input or peer marker')
     r.git('rev-list --test-bitmap HEAD')
+
+
+@case('bitmap-to-midx')
+@case('midx-to-plain')
+def replace_bitmap(r):
+    to_midx = r.name == 'bitmap-to-midx'
+    r.git('repack -adb' if to_midx else 'repack -adbm')
+    old, = r.packs.glob('*.bitmap')
+    r.commit('three')
+    cmd = 'repack -bm' if to_midx else 'repack -Ad --write-midx'
+    r.overlap(cmd, 'after-rename multi-pack-index', 'branch peer', pause_candidate=True)
+    check(not old.exists(), 'superseded bitmap retained')
+    r.git('multi-pack-index verify')
+    if to_midx:
+        r.git('rev-list --test-bitmap HEAD')
 
 
 @case('partial-bitmap-peer')

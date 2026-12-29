@@ -233,6 +233,7 @@ impl Context<'_> {
                 fsync_loose: opts.fsync_loose,
                 shared_repository: opts.shared_repository,
                 delta_cache_bytes: opts.delta_cache_bytes,
+                in_memory_reverse_index: !self.repo.config.boolean("pack.readreverseindex", true)?,
             },
         )
     }

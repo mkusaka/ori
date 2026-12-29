@@ -99,6 +99,7 @@ struct Options {
     filter_limit: u64,
     filter_to: Option<PathBuf>,
     cruft_limit: u64,
+    cruft_pack: Option<PackOptions>,
     expiry: u64,
     expire_logs: bool,
     incremental_gc: bool,
@@ -117,6 +118,8 @@ impl Options {
                 compression: storage.pack_compression,
                 threads: storage.pack_threads.unwrap_or(0),
                 window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
+                window_memory: usize::try_from(cfg.integer("pack.windowmemory", 0)?)
+                    .map_err(|_| Error::invalid("pack.windowMemory"))?,
                 depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
                 delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
                 ..Default::default()
@@ -154,6 +157,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut dropping = false;
     let mut dry = false;
     let mut explicit_bitmap = false;
+    let mut path_walk = None;
     let mut islands = false;
     let mut incremental = false;
     let mut args = args.iter();
@@ -173,8 +177,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             raw if let Some(value) = raw.strip_prefix(b"--filter-to=") => external = Some(value),
             raw if let Some(value) = raw.strip_prefix(b"--filter=") => filters.push(value),
             b"--pack-kept-objects" => opts.pack_kept = true,
+            b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
             raw if let Some(value) = raw.strip_prefix(b"--max-pack-size=") => opts.filter_limit = cruft_limit(value)?,
             raw if let Some(value) = raw.strip_prefix(b"--window=") => opts.pack.window = revision::number(value)?,
+            raw if let Some(value) = raw.strip_prefix(b"--window-memory=") => {
+                opts.pack.window_memory =
+                    usize::try_from(fori_repo::config_integer(value)?).map_err(|_| Error::invalid("window memory"))?;
+            }
             raw if let Some(value) = raw.strip_prefix(b"--depth=") => opts.pack.depth = revision::number(value)?,
             b"--keep-pack" => {
                 let Some(name) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -246,7 +255,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.filter_limit != 0 && external.is_none() {
         return Err(Error::unsupported("ordinary pack size limit"));
     }
-    let kept_geometry = geometry.is_some() && opts.midx && bitmap && !incremental && !cruft && !opts.local;
+    let kept_geometry = geometry.is_some() && !incremental && !cruft && !opts.local;
     if opts.pack_kept && ((filters.is_empty() && !kept_geometry) || dropping) {
         return Err(Error::unsupported("pack-kept-objects without a repack filter"));
     }
@@ -337,9 +346,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.selection == Selection::Loosen {
             return Err(Error::invalid("--cruft and -A are incompatible"));
         }
-        if cfg.entries().any(|(_, key, _)| key.starts_with(b"repack.cruft")) {
-            return Err(Error::unsupported("cruft tuning"));
-        }
         opts.selection = Selection::Cruft;
     }
     if keep {
@@ -393,6 +399,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.selection = Selection::Geometric(factor);
     }
+    let by_path = opts.selection == Selection::All && opts.shallow.is_none() && opts.filter.is_none() && !incremental;
+    if path_walk == Some(true) && !by_path {
+        return Err(Error::unsupported("path walk repack layout"));
+    }
+    opts.pack.preserve_order = by_path && path_walk.unwrap_or(cfg.boolean("pack.usepathwalk", false)?);
     if !keep_names.is_empty() {
         opts.bases = BasePacks::Named(keep_names);
     }
@@ -627,6 +638,23 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     let cfg = &ctx.repo.config;
     let storage = ctx.storage()?;
     let mut store = ctx.objects::<H>()?;
+    if opts.selection == Selection::Cruft {
+        let mut cruft = opts.pack.clone();
+        if let Some(raw) = cfg.get("repack.cruftwindowmemory") {
+            cruft.window_memory = usize::try_from(fori_repo::config_integer(raw)?)
+                .map_err(|_| Error::invalid("repack.cruftWindowMemory"))?;
+        }
+        for (key, value) in [
+            ("repack.cruftwindow", &mut cruft.window),
+            ("repack.cruftdepth", &mut cruft.depth),
+            ("repack.cruftthreads", &mut cruft.threads),
+        ] {
+            if let Some(raw) = cfg.get(key) {
+                *value = revision::number(raw).map_err(|_| Error::invalid(format!("invalid value for {key}")))?;
+            }
+        }
+        opts.cruft_pack = Some(cruft);
+    }
     if opts.islands || cfg.boolean("repack.usedeltaislands", false)? && cfg.get("pack.island").is_some() {
         if opts.selection != Selection::All || opts.shallow.is_some() || opts.filter.is_some() {
             return Err(Error::unsupported("delta island repack layout"));
@@ -701,6 +729,7 @@ struct Plan<H: HashKind> {
     tip: Option<rollup::Tip<H>>,
     existing: Option<Existing<H>>,
     bitmap: Option<bitmap::Bitmaps>,
+    stale_bitmaps: Vec<(PathBuf, Stamp)>,
 }
 
 fn omit_cruft<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
@@ -732,17 +761,36 @@ fn partial_bitmap<H: HashKind>(
     ids: &mut Vec<Id<H>>,
     exclude_cruft: bool,
     retiring: &[Old<H>],
+    mut stale: Option<&mut Vec<(PathBuf, Stamp)>>,
 ) -> Result<(Vec<Id<H>>, bool)> {
     // Caller-named packs may supply bitmap edges, never retirement authority.
     let mut packs = prune_packed::midx_catalogs::<H>(&ctx.repo.layout.objects_dir.join("pack"))?;
     packs.retain(|p| !retiring.iter().any(|old| old.pack.path == p.path));
     for pack in &mut packs {
-        if Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
-            || Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
-        {
+        if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
             return Err(Error::unsupported("partial MIDX bitmap sidecars"));
         }
         pack.verify_source()?;
+        let path = pack.path.with_extension("bitmap");
+        if let Some(stamp) = Stamp::get(&path)? {
+            use std::io::Read;
+            let Some(files) = stale.as_deref_mut() else {
+                return Err(Error::unsupported("partial MIDX bitmap sidecars"));
+            };
+            let sum = pack.catalog.checksum();
+            if !unmarked(&pack.path) || path.file_name() != Some(OsStr::new(&format!("pack-{sum}.bitmap"))) {
+                return Err(Error::unsupported("protected pack bitmap"));
+            }
+            fori_odb::verify_bitmap_checksum::<H>(&path)?;
+            let mut header = vec![0; 12 + H::LEN];
+            fs::File::open(&path)
+                .and_then(|mut f| f.read_exact(&mut header))
+                .map_err(|e| Error::io("read bitmap", &path, e))?;
+            if !header.starts_with(b"BITM\0\x01") || header.get(12..) != Some(sum.as_bytes()) || !stamp.matches(&path) {
+                return Err(Error::corrupt("mismatched pack bitmap"));
+            }
+            files.push((path, stamp));
+        }
     }
     if exclude_cruft {
         omit_cruft(&mut packs)?;
@@ -778,10 +826,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     {
         crate::refs::verify_stores::<H>(ctx, false)?;
     }
-    let mut midx = opts.midx.then(|| Writer::prepare(ctx, root, opts.bitmap)).transpose()?;
-    if opts.bitmap
-        && let Some(writer) = &mut midx
-    {
+    let replace_bitmap = opts.bitmap || retire;
+    let mut midx = opts.midx.then(|| Writer::prepare(ctx, root, replace_bitmap)).transpose()?;
+    if replace_bitmap && let Some(writer) = &mut midx {
         writer.capture_bitmap(store, root, None)?;
     }
     let existing = if retire && !opts.midx && !opts.rollup { Existing::inspect(store, root)? } else { None };
@@ -818,7 +865,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         let midx_ids = if opts.bitmap
             && let Some(writer) = &mut midx
         {
-            Some(partial_bitmap(ctx, store, writer, &mut ids, exclude_cruft, &[])?)
+            Some(partial_bitmap(ctx, store, writer, &mut ids, exclude_cruft, &[], None)?)
         } else {
             None
         };
@@ -863,10 +910,12 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     } else {
         prune::mark_for_pack(store, ctx, opts.expire_logs, &mut seen, None)?
     };
+    let replace_pack_bitmaps = opts.selection == Selection::Incremental && opts.bitmap && opts.midx && !opts.delete;
     for mut pack in packs {
         let times = Stamp::get(&pack.path.with_extension("mtimes"))?;
         let bitmap = Stamp::get(&pack.path.with_extension("bitmap"))?;
-        if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() || (bitmap.is_some() && !retire && opts.bitmap)
+        if Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
+            || (bitmap.is_some() && !retire && opts.bitmap && !replace_pack_bitmaps)
         {
             return Err(Error::unsupported("special pack sidecars"));
         }
@@ -1015,20 +1064,52 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     // the marking sets before allocating either of them.
     drop(seen);
     drop(skip);
+    if opts.pack.preserve_order {
+        // Only change placement. The retention walk also includes index and operation roots.
+        let _phase = fori_core::trace::region("pack-objects", "path-walk");
+        let mut roots = Vec::new();
+        crate::fsck::reference_roots(ctx, &crate::fsck::worktrees(&ctx.repo.layout)?, true, |id, _| roots.push(id))?;
+        let mut hints = crate::pack_objects::Hints::by_path();
+        let mut history = fori_history::History::new(store, Default::default());
+        crate::pack_objects::closure_with_hints(store, &mut history, &roots, &mut HashSet::new(), Some(&mut hints))?;
+        ids.sort_by_cached_key(|id| hints.names.get(id).copied().unwrap_or_default());
+    }
     let mut bitmap =
         (write_bitmap && !partial).then(|| bitmap::Bitmaps::prepare(ctx, store, &ids, &old)).transpose()?;
     let mut midx_ids = None;
+    let mut stale_bitmaps = Vec::new();
     if let Some(writer) = &mut midx {
         if partial {
             if store.dirs().nth(1).is_some() {
                 return Err(Error::unsupported("partial MIDX bitmap exclusions"));
             }
-            midx_ids = Some(partial_bitmap(ctx, store, writer, &mut ids, false, &old)?);
+            midx_ids = Some(partial_bitmap(
+                ctx,
+                store,
+                writer,
+                &mut ids,
+                false,
+                &old,
+                replace_pack_bitmaps.then_some(&mut stale_bitmaps),
+            )?);
         } else {
             writer.bitmap = bitmap.take();
         }
     }
-    Ok(Plan { ids, loose, old, cruft, blobs: ages.blobs, filtered, midx, midx_ids, existing, bitmap, tip: None })
+    Ok(Plan {
+        ids,
+        loose,
+        old,
+        cruft,
+        blobs: ages.blobs,
+        filtered,
+        midx,
+        midx_ids,
+        existing,
+        bitmap,
+        stale_bitmaps,
+        tip: None,
+    })
 }
 
 // Keep the longest geometric suffix. A rolled-up prefix can itself be too
@@ -1321,7 +1402,9 @@ fn apply<H: HashKind>(
     } else {
         Some(
             store
-                .install_repack_bounded(&plan.ids, &opts.pack, &options, &sources, opts.filter_limit, None)?
+                .install_repack_bounded(&plan.ids, &opts.pack, &options, (&sources, None), opts.filter_limit, |_| {
+                    Ok(None)
+                })?
                 .ok_or_else(|| Error::unsupported("split primary filtered pack"))?,
         )
     };
@@ -1373,9 +1456,29 @@ fn apply<H: HashKind>(
     let mut pending = plan.cruft.into_iter().filter(|c| !c.ids.is_empty()).collect::<Vec<_>>();
     while let Some(mut cruft) = pending.pop() {
         let install = |pack| {
-            store.install_repack_bounded(&cruft.ids, pack, &options, &sources, opts.cruft_limit, plan.blobs.as_ref())
+            store.install_repack_bounded(
+                &cruft.ids,
+                pack,
+                &options,
+                (&sources, plan.blobs.as_ref()),
+                opts.cruft_limit,
+                |sum| {
+                    // An existing cruft source retains its own ages until the
+                    // collision check below selects the replacement encoding.
+                    if let Some(old) = plan.old.iter().find(|old| old.pack.catalog.checksum() == sum)
+                        && let Some(stamp) = old.ages
+                    {
+                        if !old.pack.source_unchanged() || !stamp.matches(&old.pack.path.with_extension("mtimes")) {
+                            return Err(Error::invalid("cruft source changed during repack"));
+                        }
+                        return Ok(None);
+                    }
+                    Ok(Some(cruft.rows()))
+                },
+            )
         };
-        let Some(mut result) = install(&opts.pack)? else {
+        let tuning = opts.cruft_pack.as_ref().unwrap_or(&opts.pack);
+        let Some(mut result) = install(tuning)? else {
             cruft.ids.sort_unstable();
             pending.push(cruft.split()?);
             pending.push(cruft);
@@ -1387,13 +1490,11 @@ fn apply<H: HashKind>(
             && let Some(stamp) = old.ages
             && cruft.changed(&old.pack.path.with_extension("mtimes"), stamp)?
         {
-            let pack = PackOptions { version_three: true, ..opts.pack.clone() };
+            let pack = PackOptions { version_three: true, ..tuning.clone() };
             result = install(&pack)?.ok_or_else(|| Error::invalid("alternate cruft pack exceeded limit"))?;
         }
-        let storage = ctx.storage()?;
-        let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
         let path = dir.join(format!("pack-{}.mtimes", result.checksum));
-        let stamp = cruft.publish(&path, result.checksum, sync)?;
+        let stamp = cruft.existing(&path, result.checksum)?.ok_or_else(|| Error::invalid("missing cruft ages"))?;
         published_cruft.insert(result.checksum);
         copies.push((path, stamp));
         cruft_packs.push((result, cruft.ids));
@@ -1447,6 +1548,9 @@ fn apply<H: HashKind>(
     } else {
         None
     };
+    if let Some(stamp) = published {
+        crate::multi_pack_index::cleanup_sidecars::<H>(&dir, stamp, plan.stale_bitmaps);
+    }
     let mut replacements = Vec::new();
     if !plan.old.is_empty() {
         let check = fori_core::trace::region("fori-repack", "replacement-check");

@@ -26,6 +26,7 @@ struct Plan {
     stdin_packs: bool,
     cruft: Option<u64>,
     loosen: Option<u64>,
+    pack_loose: bool,
     follow: bool,
     path_walk: bool,
     name_hash_v2: bool,
@@ -100,9 +101,12 @@ pub(super) fn run_with_boundary(
         ..Default::default()
     };
     let mut write_bitmap = false;
+    let mut path_walk = None;
     let opts = &mut plan.opts;
     opts.compression = storage.pack_compression;
     opts.threads = storage.pack_threads.unwrap_or(0);
+    opts.window_memory = usize::try_from(ctx.repo.config.integer("pack.windowmemory", 0)?)
+        .map_err(|_| Error::invalid("pack.windowMemory"))?;
     opts.window = usize::try_from(ctx.repo.config.integer("pack.window", 10)?.max(0))
         .map_err(|_| Error::invalid("pack.window"))?;
     opts.depth =
@@ -152,6 +156,9 @@ pub(super) fn run_with_boundary(
             bytes if bytes.starts_with(b"--missing=") => return Err(Error::invalid("invalid value for --missing")),
             b"--exclude-promisor-objects" => plan.exclude_promisor = true,
             b"--unpacked" => plan.unpacked = true,
+            b"--pack-loose-unreachable" | b"--no-pack-loose-unreachable" => {
+                plan.pack_loose = arg == "--pack-loose-unreachable"
+            }
             b"--incremental" => plan.incremental = true,
             b"--thin" => {
                 opts.thin = true;
@@ -192,9 +199,12 @@ pub(super) fn run_with_boundary(
                     }
                 };
             }
-            b"--path-walk" => plan.path_walk = true,
-            b"--no-path-walk" => plan.path_walk = false,
+            b"--path-walk" | b"--no-path-walk" => path_walk = Some(arg == "--path-walk"),
             bytes if let Some(value) = bytes.strip_prefix(b"--window=") => opts.window = nonnegative(value)?,
+            bytes if let Some(value) = bytes.strip_prefix(b"--window-memory=") => {
+                opts.window_memory =
+                    usize::try_from(fori_repo::config_integer(value)?).map_err(|_| Error::invalid("window memory"))?;
+            }
             bytes if let Some(value) = bytes.strip_prefix(b"--depth=") => opts.depth = nonnegative(value)?,
             bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
             bytes if bytes.starts_with(b"--compression=") => {
@@ -235,8 +245,22 @@ pub(super) fn run_with_boundary(
         }
         plan.revs = true;
     }
+    if plan.pack_loose {
+        if plan.exclude_promisor || plan.filter.is_some() || plan.loosen.is_some() || write_bitmap {
+            return Err(Error::unsupported("partial loose object selection"));
+        }
+        plan.revs = true;
+    }
     plan.revs |=
         plan.all || plan.reflog || plan.indexed || (!plan.stdin_packs && (plan.unpacked || plan.exclude_promisor));
+    plan.path_walk = match path_walk {
+        Some(value) => value,
+        None => {
+            plan.revs
+                && !args.iter().any(|a| a == "--use-bitmap-index")
+                && ctx.repo.config.boolean("pack.usepathwalk", false)?
+        }
+    };
     if plan.path_walk && !plan.revs {
         return Err(Error::unsupported("path walk without revisions"));
     }
@@ -731,6 +755,19 @@ fn select<H: HashKind>(
         } else {
             walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.hints), include, mode)?
         };
+    }
+    if plan.pack_loose {
+        // Add physical loose entries, not a new traversal through their dependencies.
+        let mut selected = selection.ids.iter().copied().collect::<HashSet<_>>();
+        crate::count_objects::loose_files(&ctx.repo.layout.objects_dir, |_, id| {
+            if let Some(id) = id
+                && selected.insert(id)
+                && include(&id)?
+            {
+                selection.ids.push(id);
+            }
+            Ok(())
+        })?;
     }
     if plan.include_tag && !selection.ids.is_empty() {
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;

@@ -126,10 +126,18 @@ impl<H: HashKind> Drop for Transaction<'_, H> {
             let _ = fs::remove_file(path);
         }
         if let Some(dir) = &self.dir {
-            let _ = fs::remove_dir(dir);
+            remove_private_dir(dir, io::stderr());
         }
     }
 }
+fn remove_private_dir(dir: &Path, mut warnings: impl Write) {
+    if let Err(e) = fs::remove_dir(dir)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        let _ = writeln!(warnings, "warning: unable to remove '{}': {e}", dir.display());
+    }
+}
+
 impl<H: HashKind> Transaction<'_, H> {
     fn private_dir(&mut self) -> Result<&Path> {
         use std::os::unix::fs::DirBuilderExt;
