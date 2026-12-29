@@ -41,6 +41,7 @@ struct Options<'a> {
     guess: Option<bool>,
     quiet: bool,
     checkout: bool,
+    plain_create: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -116,7 +117,10 @@ fn detach_path(path: &[u8]) -> Error {
 }
 
 fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<ExitStatus> {
-    let mut opts = Options { checkout, ..Options::default() };
+    // Only the exact `checkout -b <branch>` form gets switch -c's
+    // implicit-HEAD shortcut; even an extra -q makes checkout write.
+    let plain_create = !checkout || matches!(args, [flag, _] if flag == "-b");
+    let mut opts = Options { checkout, plain_create, ..Options::default() };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -411,7 +415,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let mut changes = Vec::new();
     let report = !opts.quiet && !opts.discard && !opts.orphan && (opts.create.is_none() || from != Some(to));
-    let force = opts.create.is_none() || opts.orphan;
+    let force = !opts.plain_create || opts.create.is_none() || opts.name.is_some() || opts.orphan;
     let mut retry = false;
     let mut conflict = false;
     let extra = Extras {
@@ -420,13 +424,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         changes: report.then_some(&mut changes),
         destination: Some(&target),
         retry: opts.merge.then_some(&mut retry),
-        preserve_ignored: opts.preserve_ignored,
+        preserve_ignored: opts.preserve_ignored && !opts.force,
     };
     if !install(ctx, &objects, from, to, operation, force, extra)? {
         let Some(base) = from.filter(|_| retry) else { return Ok(ExitStatus::Failure) };
         let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
         let labels = [label, target.label.as_slice(), b"local".as_slice()];
-        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, labels)? else {
+        let ignored = if opts.preserve_ignored { Ignored::Preserve } else { Ignored::Overwrite };
+        let Some(unmerged) = crate::stash::switch_with_local(ctx, &*store, &objects, base, to, labels, ignored)? else {
             return Ok(ExitStatus::Failure);
         };
         conflict = unmerged;
@@ -507,6 +512,7 @@ pub(super) fn post_checkout<H: HashKind>(
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Operation {
     Switch,
+    Integrate,
     ReadTree,
     Discard,
     DiscardTracked,
@@ -535,15 +541,38 @@ fn clear_after_switch<H: HashKind>(
     refs::cleanup_auto_merge(ctx, store, committer)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Ignored {
+    Preserve,
+    Overwrite,
+}
+
+pub(super) fn fast_forward<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Option<Id<H>>,
+    to: Id<H>,
+    preserve_ignored: bool,
+) -> Result<bool> {
+    let ignored = if preserve_ignored { Ignored::Preserve } else { Ignored::Overwrite };
+    transition(ctx, objects, from, to, (Operation::Integrate, ignored), true)
+}
+
+/// Git builtin/pull.c:pull_into_void calls checkout_fast_forward with
+/// overwrite_ignore=0. Protect ignored files in the checkout plan itself.
+pub(super) fn initial_pull<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, to: Id<H>) -> Result<bool> {
+    transition(ctx, objects, None, to, (Operation::Integrate, Ignored::Preserve), false)
+}
+
 pub(super) fn transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     from: Option<Id<H>>,
     to: Id<H>,
-    operation: Operation,
+    policy: (Operation, Ignored),
     force_write: bool,
 ) -> Result<bool> {
-    transition_with(ctx, objects, from, to, operation, force_write, None)
+    transition_with(ctx, objects, from, to, policy, force_write, None)
 }
 
 pub(super) fn transition_with<H: HashKind>(
@@ -551,7 +580,7 @@ pub(super) fn transition_with<H: HashKind>(
     objects: &ObjectStore<H>,
     from: Option<Id<H>>,
     to: Id<H>,
-    operation: Operation,
+    (operation, ignored): (Operation, Ignored),
     force_write: bool,
     overlay: Option<crate::merge::Overlay<'_, H>>,
 ) -> Result<bool> {
@@ -562,7 +591,14 @@ pub(super) fn transition_with<H: HashKind>(
         to,
         operation,
         force_write,
-        Extras { overlay, changes: None, destination: None, retry: None, preserve_ignored: false, observed: None },
+        Extras {
+            overlay,
+            changes: None,
+            destination: None,
+            retry: None,
+            preserve_ignored: ignored == Ignored::Preserve,
+            observed: None,
+        },
     )
 }
 
@@ -699,6 +735,7 @@ fn install<H: HashKind>(
     let mut cached = current.map(|slot| base.index.entry(slot)).transpose()?;
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
+    let mut missing_parent = b"".as_slice();
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
     let mut prime = true;
@@ -819,7 +856,7 @@ fn install<H: HashKind>(
         } else if let Some(Some(file)) = observed {
             Some(file)
         } else {
-            match work.stat(state.path) {
+            match work.stat_candidate(state.path, &mut missing_parent) {
                 Ok(actual) => actual,
                 Err(error) => {
                     let Some(parent) = work.blocker(state.path)? else { return Err(error) };
@@ -939,7 +976,7 @@ fn install<H: HashKind>(
             {
                 *retry = true;
             } else {
-                report(&reasons);
+                report(&reasons, operation == Operation::Integrate);
             }
             return Ok(false);
         }
@@ -1051,24 +1088,25 @@ fn below_removal<H: HashKind>(name: &[u8], earlier: &[PathState<'_, H>]) -> bool
     })
 }
 
-fn report(reasons: &[(RepoPath<'_>, Refusal)]) {
+fn report(reasons: &[(RepoPath<'_>, Refusal)], merge: bool) {
+    let (action, verb) = if merge { ("merge", "merge") } else { ("checkout", "switch branches") };
     for untracked in [false, true] {
         let mut items = reasons.iter().filter(|(_, reason)| (*reason == Refusal::Untracked) == untracked).peekable();
         if items.peek().is_none() {
             continue;
         }
         if untracked {
-            eprintln!("error: The following untracked working tree files would be overwritten by checkout:");
+            eprintln!("error: The following untracked working tree files would be overwritten by {action}:");
         } else {
-            eprintln!("error: Your local changes to the following files would be overwritten by checkout:");
+            eprintln!("error: Your local changes to the following files would be overwritten by {action}:");
         }
         for (path, _) in items {
             eprintln!("\t{}", String::from_utf8_lossy(path.as_bytes()));
         }
         if untracked {
-            eprintln!("Please move or remove them before you switch branches.");
+            eprintln!("Please move or remove them before you {verb}.");
         } else {
-            eprintln!("Please commit your changes or stash them before you switch branches.");
+            eprintln!("Please commit your changes or stash them before you {verb}.");
         }
     }
     eprintln!("Aborting");

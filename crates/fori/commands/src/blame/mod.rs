@@ -31,6 +31,7 @@ struct Options {
     copy_score: Option<usize>,
     copy_level: usize,
     whitespace: bool,
+    diff_options: fori_diff::text::Options<'static>,
     email: bool,
     filename: bool,
     silent: bool,
@@ -54,6 +55,10 @@ impl Options {
             blank_boundary: ctx.repo.config.boolean("blame.blankboundary", false)?,
             ..Default::default()
         };
+        opts.diff_options.indent_heuristic = ctx.repo.config.boolean("diff.indentheuristic", true)?;
+        if let Some(value) = ctx.repo.config.get("diff.algorithm") {
+            opts.algorithm(value)?;
+        }
         let mut args = args.iter();
         let mut words = Vec::new();
         while let Some(arg) = args.next() {
@@ -63,6 +68,15 @@ impl Options {
                     break;
                 }
                 b"--first-parent" => opts.first = true,
+                b"--indent-heuristic" => opts.diff_options.indent_heuristic = true,
+                b"--no-indent-heuristic" => opts.diff_options.indent_heuristic = false,
+                b"--minimal" => opts.diff_options.minimal = true,
+                b"--diff-algorithm" => {
+                    opts.algorithm(args.next().ok_or_else(|| Error::invalid("missing diff algorithm"))?.as_bytes())?
+                }
+                value if value.starts_with(b"--diff-algorithm=") => {
+                    opts.algorithm(value.strip_prefix(b"--diff-algorithm=").unwrap_or_default())?
+                }
                 b"--reverse" => opts.reverse = true,
                 b"--root" => opts.show_root = true,
                 b"--no-root" => opts.show_root = false,
@@ -156,11 +170,23 @@ impl Options {
         Ok(opts)
     }
 
+    fn algorithm(&mut self, name: &[u8]) -> Result<()> {
+        use fori_diff::text::Algorithm;
+        self.diff_options.minimal = name.eq_ignore_ascii_case(b"minimal");
+        self.diff_options.algorithm = match name.to_ascii_lowercase().as_slice() {
+            b"default" | b"myers" | b"minimal" => Algorithm::Myers,
+            b"patience" => Algorithm::Patience(&[]),
+            b"histogram" => Algorithm::Histogram,
+            _ => return Err(Error::invalid("unknown diff algorithm")),
+        };
+        Ok(())
+    }
+
     fn diff(&self) -> fori_diff::text::Options<'static> {
         use fori_diff::text::{Options, Whitespace};
         Options {
             whitespace: if self.whitespace { Whitespace::IgnoreAll } else { Whitespace::Exact },
-            ..Default::default()
+            ..self.diff_options
         }
     }
 
@@ -346,6 +372,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let store = ctx.objects::<H>()?;
     let revision = opts.revision.as_deref().unwrap_or(b"HEAD");
     let mut history = ranges::history(ctx, &store)?;
+    let mut excluded = std::collections::HashSet::new();
     let (start, end) = if opts.reverse {
         if opts.revision.is_none() {
             return Err(Error::invalid("reverse blame needs a starting revision"));
@@ -355,6 +382,17 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             (a, b.strip_prefix(b"..").filter(|v| !v.is_empty()).unwrap_or(b"HEAD"))
         });
         (start, Some(ranges::commit(ctx, &store, end)?))
+    } else if let Some(i) = memchr::memmem::find(revision, b"..") {
+        let (left, rest) = revision.split_at(i);
+        if rest.starts_with(b"...") {
+            return Err(Error::unsupported("symmetric blame range"));
+        }
+        let left = if left.is_empty() { b"HEAD" } else { left };
+        let base = ranges::commit(ctx, &store, left)?;
+        // All parents reachable from the lower endpoint are boundaries,
+        // including those reached via a different side of a merge.
+        excluded = history.ancestors(&[base], None)?;
+        (rest.strip_prefix(b"..").filter(|v| !v.is_empty()).unwrap_or(b"HEAD"), None)
     } else {
         (revision, None)
     };
@@ -417,7 +455,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         lines = passed;
     }
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
-    let mut trace = trace::Trace { store: &store, reader, history, reverse, ignored, opts: &opts };
+    let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
     credits.extend(trace.run(position, &opts.path, blob, &data, lines, image.as_ref())?);
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
     ctx.out.write_all(&output).map_err(output_error)?;

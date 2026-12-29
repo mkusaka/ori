@@ -92,6 +92,7 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
     }
     let mut porcelain = false;
     let mut branch = None;
+    let mut ahead_behind = None;
     let mut short = !preview && ctx.repo.config.boolean("status.short", false)?;
     let mut paths = Vec::new();
     let mut literal = false;
@@ -134,8 +135,8 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
             }
             b"--show-stash" => opts.stash = true,
             b"--no-show-stash" => opts.stash = false,
-            b"--ahead-behind" => opts.ahead_behind = true,
-            b"--no-ahead-behind" => opts.ahead_behind = false,
+            b"--ahead-behind" => ahead_behind = Some(true),
+            b"--no-ahead-behind" => ahead_behind = Some(false),
             b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
             b"--renames" | b"--find-renames" | b"-M" => {
                 opts.renames.mode = crate::diff_tree::options::Detection::Renames
@@ -169,6 +170,10 @@ fn report(ctx: &mut Context<'_>, args: &[OsString], preview: bool, stage_all: bo
     opts.branch = match branch {
         Some(value) => value,
         None => !porcelain && !opts.nul && ctx.repo.config.boolean("status.branch", false)?,
+    };
+    opts.ahead_behind = match ahead_behind {
+        Some(value) => value,
+        None => porcelain || opts.nul || ctx.repo.config.boolean("status.aheadbehind", true)?,
     };
     opts.long = !short && !porcelain && !opts.nul;
     if opts.long {

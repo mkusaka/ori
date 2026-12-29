@@ -23,6 +23,12 @@ impl Fixture {
         self.compare(&["clean", "-n"])?;
         self.driver(&["clean", "-f"])?;
         assert!(!self.dir.join("loose").exists());
+        fs::create_dir_all(self.dir.join("empty/empty"))?;
+        self.compare(&["clean", "-ndx"])?;
+        assert!(self.dir.join("empty/empty").is_dir());
+        let clean = self.driver(&["clean", "-fdx"])?;
+        assert_eq!(clean.stdout, b"Removing empty/\n");
+        assert!(!self.dir.join("empty").exists());
         assert!(self.dir.join("b").exists());
         self.install("post-index-change", r#"test ! -e .git/index.lock && test ! -e b && test -z "$("$FORI_GIT" ls-files)" && echo ok >.git/rm-order"#)?;
         self.driver(&["rm", "-f", "b"])?;

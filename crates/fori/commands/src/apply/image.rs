@@ -26,6 +26,8 @@ struct Row<'a> {
 pub(super) struct Image<'a> {
     rows: Vec<Row<'a>>,
     pub errors: usize,
+    pub blank_eof: bool,
+    pub incomplete: bool,
     pub position: usize,
 }
 fn fuzzy(mut a: &[u8], mut b: &[u8]) -> bool {
@@ -60,24 +62,33 @@ struct Search<'a, 'data> {
 impl Search<'_, '_> {
     fn find(&self, rows: &[Row<'_>], rules: &Rules) -> Option<std::ops::Range<usize>> {
         let count = self.lines.iter().filter(|line| line.kind != Kind::Add).count();
-        let last = rows.len().checked_sub(count)?;
-        let begin = self.begin && !(rules.overlap && self.end && last != 0);
-        if begin && self.end && last != 0 {
+        // With --whitespace=fix a patch can describe blank lines which
+        // have already been trimmed from the preimage. A nonblank part
+        // still has to match: do not anchor on a run of virtual blanks.
+        let blanks = if rules.whitespace == Whitespace::Fix && rules.style.eof() {
+            self.lines
+                .iter()
+                .rev()
+                .filter(|line| line.kind != Kind::Add)
+                .take_while(|line| line.bytes.trim_ascii().is_empty())
+                .count()
+        } else {
+            0
+        };
+        let optional = if blanks < count { blanks } else { 0 };
+        let last = rows.len().checked_sub(count - optional)?;
+        let first = if self.end { rows.len().saturating_sub(count) } else { 0 };
+        let begin = self.begin && !(rules.overlap && self.end && first != 0);
+        if begin && first != 0 {
             return None;
         }
-        let center = if begin {
-            0
-        } else if self.end {
-            last
-        } else {
-            self.position.min(last)
-        };
-        let distance = if begin || self.end { 0 } else { center.max(last - center) };
+        let center = if begin { 0 } else { self.position.clamp(first, last) };
+        let distance = if begin { 0 } else { (center - first).max(last - center) };
         for offset in 0..=distance {
             let forward = center.checked_add(offset).filter(|&at| at <= last);
-            let backward = center.checked_sub(offset).filter(|_| offset != 0);
+            let backward = center.checked_sub(offset).filter(|&at| offset != 0 && at >= first);
             for at in forward.into_iter().chain(backward) {
-                let range = at..at.checked_add(count)?;
+                let range = at..at.checked_add(count)?.min(rows.len());
                 let actual = rows.get(range.clone())?;
                 let expected = self.lines.iter().filter(|line| line.kind != Kind::Add);
                 if actual.iter().zip(expected).all(|(row, line)| {
@@ -106,6 +117,8 @@ impl<'a> Image<'a> {
                 .map(|bytes| Row { bytes: Cow::Borrowed(bytes), patched: false })
                 .collect(),
             errors: 0,
+            blank_eof: false,
+            incomplete: false,
             position: 0,
         }
     }
@@ -161,16 +174,25 @@ impl<'a> Image<'a> {
         for line in lines {
             let bytes = match line.kind {
                 Kind::Remove => {
-                    current.next().ok_or_else(invalid)?;
+                    if current.next().is_none() && !line.bytes.trim_ascii().is_empty() {
+                        return Err(invalid());
+                    }
                     blank = 0;
                     continue;
                 }
                 Kind::Common => {
-                    let row = current.next().ok_or_else(invalid)?;
-                    if !row.bytes.trim_ascii().is_empty() {
-                        blank = 0;
+                    if let Some(row) = current.next() {
+                        if !row.bytes.trim_ascii().is_empty() {
+                            blank = 0;
+                        }
+                        row.bytes.clone()
+                    } else if !line.bytes.trim_ascii().is_empty() {
+                        return Err(invalid());
+                    } else if rules.ignore_space {
+                        Cow::Borrowed(line.bytes)
+                    } else {
+                        rules.style.clean(line.bytes, crlf)
                     }
-                    row.bytes.clone()
                 }
                 Kind::Add => {
                     if line.bytes.trim_ascii().is_empty() {
@@ -180,6 +202,7 @@ impl<'a> Image<'a> {
                     }
                     let fixed = rules.style.clean(line.bytes, crlf);
                     if fixed != line.bytes {
+                        self.incomplete |= !line.bytes.ends_with(b"\n") && fixed.ends_with(b"\n");
                         self.errors = self.errors.saturating_add(1);
                     }
                     if rules.whitespace == Whitespace::Fix { fixed } else { Cow::Borrowed(line.bytes) }
@@ -188,6 +211,7 @@ impl<'a> Image<'a> {
             rows.push(Row { bytes, patched: !rules.overlap });
         }
         if rules.style.eof() && blank != 0 && range.end == self.rows.len() {
+            self.blank_eof = true;
             self.errors = self.errors.saturating_add(1);
             if rules.whitespace == Whitespace::Fix {
                 rows.truncate(rows.len().saturating_sub(blank));

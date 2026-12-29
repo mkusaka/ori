@@ -61,20 +61,33 @@ fn parse_format(mut fmt: &[u8]) -> Result<Vec<Field<'_>>> {
     Ok(fields)
 }
 const DEFAULT: &[u8] = b"%(objectname) %(objecttype) %(objectsize)";
+fn usage(reason: impl std::fmt::Display) -> ExitStatus {
+    let _ = writeln!(
+        io::stderr().lock(),
+        "{reason}\n\nusage: git cat-file <type> <object>\n   or: git cat-file (-e | -p | -t | -s) <object>\n   or: git cat-file (--batch | --batch-check | --batch-command) [--batch-all-objects]"
+    );
+    ExitStatus::Usage
+}
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    if let [op] = args
-        && matches!(op.as_bytes(), b"-e" | b"-p" | b"-s" | b"-t")
-    {
-        let _ = writeln!(
-            io::stderr().lock(),
-            "fatal: <object> required with '{}'\n\nusage: git cat-file <type> <object>\n   or: git cat-file (-e | -p | -t | -s) <object>\n   or: git cat-file (--batch | --batch-check | --batch-command) [--batch-all-objects]",
-            op.to_string_lossy()
-        );
-        return Ok(ExitStatus::Usage);
-    }
     let mut mode = None;
+    let mut batch = false;
+    let mut batch_only = None;
+    let mut path = false;
+    let mut operands = 0usize;
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
         let option = arg.as_bytes();
+        match option.split(|&b| b == b'=').next().unwrap_or_default() {
+            b"--batch" | b"--batch-check" | b"--batch-command" => {
+                if batch {
+                    return Ok(usage("error: only one batch option may be specified"));
+                }
+                batch = true;
+            }
+            b"--buffer" | b"--follow-symlinks" | b"--batch-all-objects" | b"-Z" | b"-z" => batch_only = Some(arg),
+            b"--path" => path = true,
+            _ if !option.starts_with(b"-") => operands += 1,
+            _ => (),
+        }
         if matches!(option, b"-e" | b"-p" | b"-s" | b"-t" | b"--textconv" | b"--filters" | b"--batch-all-objects")
             && let Some(first) = mode.replace(option)
             && first != option
@@ -86,6 +99,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 arg.to_string_lossy()
             );
             return Ok(ExitStatus::Usage);
+        }
+    }
+    let conversion = matches!(mode, Some(b"--textconv" | b"--filters"));
+    if path && !conversion {
+        return Ok(usage("fatal: '--path=<path|tree-ish>' needs '--filters' or '--textconv'"));
+    }
+    if !batch && let Some(arg) = batch_only {
+        return Ok(usage(format_args!("fatal: '{}' requires a batch mode", arg.to_string_lossy())));
+    }
+    if let Some(key) = mode
+        && key != b"--batch-all-objects"
+    {
+        let key = String::from_utf8_lossy(key);
+        if batch && !conversion {
+            return Ok(usage(format_args!("fatal: '{key}' is incompatible with batch mode")));
+        }
+        if !batch && !path && !args.iter().any(|arg| arg == "--") {
+            if operands == 0 {
+                let kind = if conversion { "rev" } else { "object" };
+                return Ok(usage(format_args!("fatal: <{kind}> required with '{key}'")));
+            }
+            if operands > 1 {
+                return Ok(usage("fatal: too many arguments"));
+            }
         }
     }
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {

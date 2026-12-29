@@ -17,7 +17,10 @@ use std::io::Write;
 fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>) -> Result<()> {
     let mut words = line.splitn(3, |b| *b == b' ');
     let verb = words.next().unwrap_or_default();
-    if matches!(verb, b"exec" | b"x" | b"break" | b"b" | b"noop" | b"update-ref" | b"u") {
+    if matches!(
+        verb,
+        b"exec" | b"x" | b"break" | b"b" | b"noop" | b"update-ref" | b"u" | b"label" | b"l" | b"reset" | b"t"
+    ) {
         out.extend_from_slice(b"#    ");
         out.extend_from_slice(line);
         out.push(b'\n');
@@ -156,9 +159,6 @@ impl<H: HashKind> Resolution<H> {
             for i in completed.saturating_sub(2)..completed {
                 command(machine, journal.line(i)?, &mut template)?;
             }
-            if completed > 2 {
-                template.extend_from_slice(b"#  (see more in file .git/rebase-merge/done)\n");
-            }
             let remaining = journal.count().saturating_sub(completed);
             match remaining {
                 0 => template.extend_from_slice(b"# No commands remaining.\n"),
@@ -169,15 +169,19 @@ impl<H: HashKind> Resolution<H> {
             for i in (completed..journal.count()).take(2) {
                 command(machine, journal.line(i)?, &mut template)?;
             }
-            if purpose == Purpose::Reword {
-                template.extend_from_slice(b"# You are currently editing a commit while rebasing branch '");
+            if branch == b"detached HEAD" {
+                template.extend_from_slice(b"# You are currently rebasing.\n#\n");
             } else {
-                template.extend_from_slice(b"# You are currently rebasing branch '");
+                if purpose == Purpose::Reword {
+                    template.extend_from_slice(b"# You are currently editing a commit while rebasing branch '");
+                } else {
+                    template.extend_from_slice(b"# You are currently rebasing branch '");
+                }
+                template.extend_from_slice(branch.strip_prefix(b"refs/heads/").unwrap_or(branch));
+                template.extend_from_slice(b"' on '");
+                template.extend_from_slice(short);
+                template.extend_from_slice(b"'.\n#\n");
             }
-            template.extend_from_slice(branch.strip_prefix(b"refs/heads/").unwrap_or(branch));
-            template.extend_from_slice(b"' on '");
-            template.extend_from_slice(short);
-            template.extend_from_slice(b"'.\n#\n");
             resolution::changes(ctx, machine.objects, parent, &mut template)?;
         }
         Ok(Self { tree, author, template, purpose, parent })

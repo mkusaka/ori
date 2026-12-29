@@ -111,7 +111,8 @@ def attempt(opts,site=None,delay=None):
             mutations = list(sites(trace))
             return (list(sites(trace, True)), mutations) if opts.sample else mutations
         if proc.returncode != -signal.SIGKILL:
-            if delay is not None and (proc.returncode == 0 or (opts.recipe and proc.returncode == 1)):
+            if proc.returncode == 0 or (opts.recipe and proc.returncode == 1):
+                print('not injected', site or delay, 'exit', proc.returncode, flush=True)
                 return False
             raise RuntimeError((site,proc.returncode,out,err))
         # No writer remains in this isolated fixture. Report stale locks before
@@ -195,10 +196,12 @@ if __name__=='__main__':
         sys.exit(0)
     if options.site:
         name, occurrence = options.site.split(':')
-        attempt(options, site=(name, int(occurrence)))
+        if not attempt(options, site=(name, int(occurrence))):
+            raise SystemExit('not injected: 1; no syscall kill')
         sys.exit(0)
     if options.sample:
         traces = {}
+        missed = recovered = 0
         for i in range(options.sample):
             options.command = target or rng.choice(WRITERS+LINKED)
             options.recipe = None if options.command in WRITERS else options.command
@@ -209,12 +212,24 @@ if __name__=='__main__':
                 # Keep any call eligible, but do not let startup reads drown
                 # out the much smaller set of publication boundaries.
                 all_sites, mutations = traces[options.command]
-                site = rng.choice(mutations if mutations and i%2 == 0 else all_sites)
-                print('inject', site, flush=True)
-                attempt(options, site=site)
-            elif not any(attempt(options, delay=rng.uniform(0, .003)) for _ in range(5)):
-                raise SystemExit('no timed kill')
-        print('recovered', options.sample, 'kills')
+                candidates = mutations if mutations and i%2 == 0 else all_sites
+            # The initial execve can be observed but not interrupted. Other
+            # call counts may change between the trace and a fresh fixture.
+            for _ in range(5):
+                if sys.platform.startswith('linux'):
+                    site = rng.choice(candidates)
+                    print('inject', site, flush=True)
+                    killed = attempt(options, site=site)
+                else:
+                    killed = attempt(options, delay=rng.uniform(0, .003))
+                if killed:
+                    recovered += 1
+                    break
+                missed += 1
+            else:
+                raise SystemExit(f'not injected: {missed}; only {recovered}/{options.sample} kills')
+        print('not injected:', missed)
+        print('recovered', recovered, 'kills')
         sys.exit(0)
     kills = [attempt(options,delay=rng.uniform(0,.003)) for _ in range(options.trials)]
     if not any(kills):
@@ -224,6 +239,8 @@ if __name__=='__main__':
         steps = attempt(options)
         if not steps:
             raise SystemExit('trace had no mutation sites')
-        for step in steps:
-            attempt(options,site=step)
-        print('syscall kills recovered by upstream with strict fsck:',len(steps),flush=True)
+        recovered = sum(attempt(options,site=step) for step in steps)
+        print('not injected:', len(steps) - recovered)
+        if not recovered:
+            raise SystemExit('no syscall kill')
+        print('syscall kills recovered by upstream with strict fsck:',recovered,flush=True)

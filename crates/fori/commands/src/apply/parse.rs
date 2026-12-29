@@ -36,7 +36,12 @@ fn path(value: &[u8], options: &Options, extended: bool) -> Result<Vec<u8>> {
     let mut name = unquote(value, &mut decoded)?;
     let strip = options.strip.saturating_sub(usize::from(extended));
     for _ in 0..strip {
-        let n = name.iter().position(|&b| b == b'/').ok_or_else(bad)?;
+        let n = name.iter().position(|&b| b == b'/').ok_or_else(|| {
+            Error::invalid(format!(
+                "git diff header lacks filename information when removing {} leading pathname components",
+                options.strip
+            ))
+        })?;
         name = name.get(n + 1..).ok_or_else(bad)?;
     }
     RepoPath::new(name)?;
@@ -92,11 +97,12 @@ fn same_name(header: &[u8], options: &Options) -> Result<Vec<u8>> {
     Err(bad())
 }
 fn mode(value: &[u8]) -> Result<u32> {
-    let mode = std::str::from_utf8(value).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(bad)?;
-    match mode {
-        0o100644 | 0o100755 => Ok(mode),
+    let invalid = || Error::invalid(format!("invalid mode: {}", String::from_utf8_lossy(value)));
+    let mode = std::str::from_utf8(value).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
+    match mode & !0o7777 {
+        0o100000 => Ok(if mode & 0o100 != 0 { 0o100755 } else { 0o100644 }),
         0o120000 | 0o160000 => Err(Error::unsupported("patch for symbolic link or submodule")),
-        _ => Err(bad()),
+        _ => Err(invalid()),
     }
 }
 fn extended<'a>(patch: &mut Patch<'a>, s: &'a [u8], opts: &Options) -> Result<bool> {
@@ -164,20 +170,39 @@ fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()
             return Err(Error::unsupported("reverse copy"));
         }
         std::mem::swap(&mut p.old, &mut p.new);
-        std::mem::swap(&mut p.before, &mut p.after);
+        // An index-line mode is an expectation, not a chmod. Reversing
+        // the patch must not turn it into an explicit destination mode.
+        if p.after.is_some() {
+            std::mem::swap(&mut p.before, &mut p.after);
+        }
         p.index = p.index.map(|(a, b)| (b, a));
     }
     p.name()?;
     Ok(())
 }
-pub(super) fn parse<'a>(mut input: &'a [u8], opts: &Options) -> Result<Vec<Patch<'a>>> {
+pub(super) fn parse<'a>(input: &'a [u8], opts: &Options) -> Result<Vec<Patch<'a>>> {
+    named(input, opts, b"<stdin>")
+}
+pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &[u8]) -> Result<Vec<Patch<'a>>> {
+    let original = input;
+    // Compute line numbers on the error path only. All slices here are
+    // unconsumed suffixes of this particular input, not patch line counts.
+    let at = |rest: &[u8]| {
+        let prefix = original.get(..original.len().saturating_sub(rest.len())).unwrap_or_default();
+        let number = prefix.iter().filter(|&&b| b == b'\n').count() + 1;
+        format!("{}:{number}", String::from_utf8_lossy(source))
+    };
     let mut patches = Vec::new();
     while !input.is_empty() {
         let (first, rest) = line(input);
         let header = first.strip_prefix(b"diff --git ");
         if header.is_none() && !(first.starts_with(b"--- ") && rest.starts_with(b"+++ ")) {
             if first.starts_with(b"@@ -") {
-                return Err(bad());
+                return Err(Error::invalid(format!(
+                    "patch fragment without header at {}: {}",
+                    at(input),
+                    String::from_utf8_lossy(first)
+                )));
             }
             input = rest;
             continue;
@@ -187,7 +212,16 @@ pub(super) fn parse<'a>(mut input: &'a [u8], opts: &Options) -> Result<Vec<Patch
             input = rest;
             while !input.is_empty() {
                 let (s, tail) = line(input);
-                if !extended(&mut p, s, opts)? {
+                let recognized = extended(&mut p, s, opts).map_err(|e| {
+                    if let fori_core::Reason::Invalid(msg) = e.reason()
+                        && let Some(mode) = msg.strip_prefix("invalid mode: ")
+                    {
+                        Error::invalid(format!("invalid mode at {}: {mode}\n", at(input)))
+                    } else {
+                        e
+                    }
+                })?;
+                if !recognized {
                     break;
                 }
                 input = tail;
@@ -201,9 +235,25 @@ pub(super) fn parse<'a>(mut input: &'a [u8], opts: &Options) -> Result<Vec<Patch
         }
         if let Some(rest) = input.strip_prefix(b"--- ") {
             let (a, rest) = line(rest);
-            let (b, rest) = line(rest.strip_prefix(b"+++ ").ok_or_else(bad)?);
-            let old = side(a, opts)?;
-            let new = side(b, opts)?;
+            let (b, rest) = line(rest.strip_prefix(b"+++ ").ok_or_else(|| {
+                Error::invalid(format!("git diff header lacks filename information at {}", at(rest)))
+            })?);
+            // Early Git rewrites omit the a/ and b/ prefixes on both
+            // marker lines. Accept them only if the git header agrees.
+            let (old, new) = if let Some(header) = header
+                && opts.strip == 1
+                && a == b
+                && !a.contains(&b'/')
+                && p.score != 0
+            {
+                let name = same_name(header, opts)?;
+                if path(a, opts, true)? != name {
+                    return Err(bad());
+                }
+                (Some(name.clone()), Some(name))
+            } else {
+                (side(a, opts)?, side(b, opts)?)
+            };
             if p.old.is_some() && p.old != old || p.new.is_some() && p.new != new || old.is_none() && new.is_none() {
                 return Err(bad());
             }
@@ -211,8 +261,15 @@ pub(super) fn parse<'a>(mut input: &'a [u8], opts: &Options) -> Result<Vec<Patch
             p.new = new;
             input = rest;
             while input.starts_with(b"@@ ") {
-                p.hunks.push(hunk::parse(&mut input, opts.reverse, opts.recount)?);
+                let start = input;
+                p.hunks.push(
+                    hunk::parse(&mut input, opts.reverse, opts.recount)
+                        .map_err(|_| Error::invalid(format!("corrupt patch at {}", at(start))))?,
+                );
             }
+        }
+        if p.hunks.is_empty() && !p.rename && !p.copy && p.after.is_none() {
+            return Err(Error::invalid(format!("patch with only garbage at {}", at(input))));
         }
         finish(&mut p, header, opts)?;
         patches.push(p);

@@ -82,6 +82,7 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
         };
     }
     let mut files = Vec::new();
+    let explicit_space = args.iter().any(|arg| arg.as_bytes().starts_with(b"--whitespace="));
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
@@ -119,7 +120,13 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
                 } else {
                     digits
                 };
-                let n = revision::number(digits)?;
+                let n = revision::number(digits).map_err(|_| {
+                    Error::invalid(format!(
+                        "option -{} expects a non-negative integer, got '{}'",
+                        char::from(*key),
+                        String::from_utf8_lossy(digits)
+                    ))
+                })?;
                 if *key == b'p' {
                     opts.strip = n;
                 } else {
@@ -154,7 +161,10 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
     if opts.reject && opts.target != Target::Worktree {
         return Err(Error::unsupported("reject with index"));
     }
-    if files.len() > 1 {
+    if opts.check && !opts.apply && ctx.repo.config.get("apply.whitespace").is_none() && !explicit_space {
+        opts.rules.whitespace = Whitespace::Ignore;
+    }
+    if files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled()) {
         return Err(Error::unsupported("multiple patch inputs"));
     }
     Ok((opts, files))
@@ -167,26 +177,41 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if processing {
         check_settings(ctx, &opts)?;
     }
-    let mut input = Vec::new();
-    if let Some(file) = files.first().filter(|s| s.as_bytes() != b"-") {
-        let path = ctx.cwd.join(file);
-        input = std::fs::read(&path).map_err(|e| Error::io("read patch", path, e))?;
-    } else {
-        io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read patch", "stdin", e))?;
-    }
-    let mut patches = parse::parse(&input, &opts)?;
-    if opts.reverse {
-        patches.reverse();
-    }
-    let report = opts.stats.render(&patches, ctx.repo.config.boolean("core.quotepath", true)?)?;
-    let status = if processing {
-        match ctx.repo.layout.format {
-            Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
-            Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+    let mut report = Vec::new();
+    let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+    let mut status = ExitStatus::Success;
+    let stdin = OsString::from("-");
+    for file in files.iter().copied().chain(files.is_empty().then_some(&stdin)) {
+        let mut input = Vec::new();
+        let name = if file.as_bytes() == b"-" {
+            io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read patch", "stdin", e))?;
+            b"<stdin>".as_slice()
+        } else {
+            let path = ctx.cwd.join(file);
+            input = std::fs::read(&path).map_err(|e| Error::io("read patch", path, e))?;
+            file.as_bytes()
+        };
+        let mut patches = match parse::named(&input, &opts, name) {
+            Ok(patches) => patches,
+            Err(error) => {
+                let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
+                ctx.out.write_all(&report).map_err(crate::output_error)?;
+                writeln!(io::stderr().lock(), "error: {message}").map_err(crate::output_error)?;
+                return Ok(ExitStatus::Fatal);
+            }
+        };
+        if opts.reverse {
+            patches.reverse();
         }
-    } else {
-        ExitStatus::Success
-    };
+        report.extend(opts.stats.render(&patches, quote)?);
+        if processing {
+            status = match ctx.repo.layout.format {
+                Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
+                Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+            };
+            break;
+        }
+    }
     ctx.out.write_all(&report).map_err(crate::output_error)?;
     Ok(status)
 }
@@ -224,6 +249,17 @@ impl Plan {
     ) -> Result<()> {
         let name = p.name()?;
         let Source { identity: before, mode: prior, bytes: data } = source;
+        if let (Some(expected), Some(actual), Some(name)) = (p.before, prior, p.old.as_deref())
+            && expected != actual
+            && !opts.quiet
+        {
+            writeln!(
+                self.notes,
+                "warning: {} has type {actual:o}, expected {expected:o}",
+                String::from_utf8_lossy(name)
+            )
+            .map_err(crate::output_error)?;
+        }
         if opts.target == Target::Both
             && before.is_none()
             && let (Some(old), Some(mode)) = (&p.old, prior)
@@ -312,6 +348,14 @@ impl Plan {
                 for n in failed {
                     writeln!(self.results, "Rejected hunk #{n}.").map_err(crate::output_error)?;
                 }
+            }
+        }
+        if !opts.quiet && opts.rules.whitespace != Whitespace::Ignore {
+            if image.blank_eof {
+                writeln!(self.notes, "{path}: new blank line at EOF.").map_err(crate::output_error)?;
+            }
+            if image.incomplete {
+                writeln!(self.notes, "{path}: no newline at the end of file.").map_err(crate::output_error)?;
             }
         }
         self.errors = self.errors.saturating_add(image.errors);

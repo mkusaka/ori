@@ -62,7 +62,27 @@ impl<H: HashKind> Objects<H> {
                 inverted = !inverted;
                 continue;
             }
-            if inverted || arg.starts_with(b"^") {
+            // The commit walk peels range ends, but --objects must also
+            // retain the tag objects named by the positive side(s).
+            if !arg.starts_with(b":/")
+                && !arg.starts_with(b"-")
+                && let Some(at) = arg.windows(2).position(|p| p == b"..")
+            {
+                let (left, rest) = arg.split_at(at);
+                let symmetric = rest.starts_with(b"...");
+                let right = rest.get(if symmetric { 3 } else { 2 }..).unwrap_or_default();
+                for (name, excluded) in [(left, inverted == symmetric), (right, inverted)] {
+                    if !name.is_empty() {
+                        result.tag_end(ctx, store, name, excluded, &mut buf)?;
+                    }
+                }
+                continue;
+            }
+            if let Some(name) = arg.strip_prefix(b"^") {
+                result.tag_end(ctx, store, name, !inverted, &mut buf)?;
+                continue;
+            }
+            if inverted {
                 continue;
             }
             match arg {
@@ -93,6 +113,26 @@ impl<H: HashKind> Objects<H> {
         result.total = 0;
         result.count = list.count || list.quiet;
         Ok(result)
+    }
+    fn tag_end(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        name: &[u8],
+        excluded: bool,
+        buf: &mut Vec<u8>,
+    ) -> Result<()> {
+        let mut id = revision::resolve::<H>(ctx, name)?.id;
+        if !excluded {
+            self.tags.push(id);
+            return Ok(());
+        }
+        while !self.seen.contains(&id) && store.header(&id)?.0 == ObjectKind::Tag {
+            self.seen.insert(id);
+            store.read(&id, buf)?;
+            id = Tag::<H>::parse(buf)?.target;
+        }
+        Ok(())
     }
     fn record(&mut self, id: Id<H>) {
         self.total = self.total.saturating_add(1);

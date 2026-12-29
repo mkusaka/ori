@@ -288,7 +288,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         )?;
     }
     let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
-    if !switch::transition(ctx, &objects, Some(old), target, switch::Operation::Switch, true)? {
+    // Git passes this flag to checkout_fast_forward, but ort always
+    // allows replacement of ignored files on a divergent merge.
+    if !switch::fast_forward(ctx, &objects, Some(old), target, opts.preserve_ignored)? {
         if let Some(saved) = saved {
             saved.apply(ctx)?;
         }

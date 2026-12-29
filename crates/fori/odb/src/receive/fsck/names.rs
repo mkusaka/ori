@@ -1,4 +1,4 @@
-use super::{Fsck, Result, Special};
+use super::{HashKind, Report, Result, Special};
 
 // Ignored characters from Git utf8.c:next_hfs_char.
 fn hfs(name: &[u8], canonical: &[u8]) -> bool {
@@ -37,7 +37,7 @@ fn alias(name: &[u8], long: &[u8], prefix: &[u8; 6]) -> bool {
         && matches!(right,[b'~',b'1'..=b'9',more @ ..] if more.iter().all(u8::is_ascii_digit))
 }
 
-pub(super) fn classify(name: &[u8], symlink: bool, policy: &Fsck) -> Result<Option<Special>> {
+pub(super) fn classify<H: HashKind>(name: &[u8], symlink: bool, policy: &Report<'_, H>) -> Result<Option<Special>> {
     let mut git = is_git(name) || hfs(name, b".git");
     let mut modules = alias(name, b".gitmodules", b"gi7eba") || hfs(name, b".gitmodules");
     if let Some(i) = memchr::memrchr(b'\\', name) {

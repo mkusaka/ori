@@ -53,6 +53,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             .is_some_and(|value| fori_repo::config_boolean(Some(value.as_bytes())).unwrap_or(false));
     let mut fmt =
         Format { colour, decorate: auto, use_map: ctx.repo.config.boolean("log.mailmap", true)?, ..Default::default() };
+    fmt.abbrev = ctx.repo.config.boolean("log.abbrevcommit", false)?;
     if let Some(value) = ctx.repo.config.get("log.decorate") {
         fmt.decorate = match value {
             b"auto" => auto,
@@ -70,7 +71,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let mut minimum = None;
     let mut notes = notes::Selection::default();
     let mut no_patch = false;
-    let mut follow = false;
+    let mut follow = None;
     let mut output = false;
     let mut zero = false;
     let mut iter = args.iter();
@@ -88,6 +89,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 fmt.style = b"oneline".to_vec();
                 fmt.abbrev = true;
             }
+            b"--expand-tabs" => fmt.tabs = Some(8),
+            b"--no-expand-tabs" => fmt.tabs = Some(0),
+            _ if arg.starts_with(b"--expand-tabs=") => {
+                let width = revision::number(arg.strip_prefix(b"--expand-tabs=").unwrap_or_default())?;
+                if width > 16_384 {
+                    return Err(Error::invalid("tab width too large"));
+                }
+                fmt.tabs = Some(width);
+            }
             b"--abbrev-commit" => fmt.abbrev = true,
             b"--no-abbrev-commit" => fmt.abbrev = false,
             b"--no-decorate" | b"--decorate=no" => fmt.decorate = false,
@@ -97,7 +107,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 fmt.full = arg == b"--decorate=full";
             }
             _ if arg.starts_with(b"--encoding=") => encoding = arg.strip_prefix(b"--encoding=").unwrap_or_default(),
-            b"--follow" if !show => follow = true,
+            b"--follow" if !show => follow = Some(true),
+            b"--no-follow" if !show => follow = Some(false),
             b"--notes" => {
                 notes.enabled = Some(true);
                 notes.defaults = true;
@@ -139,6 +150,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             | b"--no-renames"
             | b"--full-index"
             | [b'-', b'M' | b'C', ..] => diff.push(a.clone()),
+            _ if arg.starts_with(b"--inter-hunk-context=") || arg.starts_with(b"--stat-") => diff.push(a.clone()),
             _ if arg.starts_with(b"--abbrev=") => {
                 minimum = Some(revision::number(arg.strip_prefix(b"--abbrev=").unwrap_or_default())?.max(4))
             }
@@ -171,6 +183,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         }
     }
     let list = Listing::parse(ctx, &walk)?;
+    let follow = follow.unwrap_or(
+        !show && list.walk.paths.len() == 1 && !list.walk.reverse && ctx.repo.config.boolean("log.follow", false)?,
+    );
     if fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
         let source = list.revs.first().copied().unwrap_or(b"HEAD");
         let source = source
@@ -367,6 +382,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
     let mut patch = Vec::new();
     let mut note = Vec::new();
     let mut converted = Vec::new();
+    // Empty --format= suppresses the entire heading, including the
+    // separator before patch/stat output. --pretty=format: still separates.
+    let heading = opts.fmt.style != b"tformat:";
     let mut widths = Vec::new();
     let abbreviate = opts.fmt.abbrev
         || opts.fmt.style == b"reference"
@@ -423,9 +441,11 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                 refs: names.get(&id).map(Vec::as_slice).unwrap_or_default(),
                 notes: &note,
             };
-            entry.render(&opts.fmt, &mut out)?;
-            if !opts.fmt.multiline() && !opts.fmt.separator {
-                out.push(opts.term);
+            if heading {
+                entry.render(&opts.fmt, &mut out)?;
+                if !opts.fmt.multiline() && !opts.fmt.separator {
+                    out.push(opts.term);
+                }
             }
             if let Some(diff) = &opts.diff
                 && (!merge || opts.show)
@@ -438,9 +458,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, opts: Option
                     diff.render(&store, minimum, parent, entry.commit.tree, &mut patch)?;
                 }
                 if !patch.is_empty() || opts.show && merge {
-                    if !merge && opts.fmt.style != b"oneline" && diff.stat_patch() {
+                    if heading && !merge && opts.fmt.style != b"oneline" && diff.stat_patch() {
                         out.extend_from_slice(b"---\n");
-                    } else if opts.fmt.style != b"oneline" || merge {
+                    } else if heading && (opts.fmt.style != b"oneline" || merge) {
                         out.push(b'\n');
                     }
                     out.extend_from_slice(&patch);

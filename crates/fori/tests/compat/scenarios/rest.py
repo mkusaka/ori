@@ -161,6 +161,45 @@ def mktag(r):
     yield step('-c', 'fsck.extraHeaderEntry=ignore', 'mktag', data=headers + tagger + b'extra field\n' + body)
 
 
+def submodule_foreach(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    for path in ('lib/one', 'lib/one/inner', 'two words'):
+        r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, path)
+        r.setup('-C', path, '-c', 'maintenance.auto=false', 'commit', '-qm', path, '--allow-empty')
+    r.write('lib/one/.gitmodules', b'[submodule "inner"]\n path = inner\n url = ./inner\n')
+    r.setup('-C', 'lib/one', 'add', '.gitmodules', 'inner')
+    r.setup('-C', 'lib/one', '-c', 'maintenance.auto=false', 'commit', '-qm', 'nested')
+    r.write('.gitmodules', b'[submodule "first"]\n path = lib/one\n url = ./one\n'
+                           b'[submodule "second"]\n path = two words\n url = ./two\n')
+    r.setup('add', '.gitmodules', 'lib/one', 'two words')
+    show = 'echo "$name:$path:$sm_path:$displaypath:$sha1:$GIT_DIR"'
+    yield step('submodule', 'foreach', '--recursive', show)
+    yield step('submodule', 'foreach', '--quiet', 'echo', 'two words', '--quiet')
+    yield step('-C', 'lib', 'submodule', 'foreach', '--recursive', show)
+    yield step('submodule', 'foreach', '--recursive', 'read x; echo "$x"', data=b'one\ninner\ntwo\n')
+    yield step('submodule', 'foreach', 'exit 3')
+    r.setup('submodule', 'absorbgitdirs')
+    yield step('-C', 'lib/one', '--git-dir=.git', 'rev-parse', '--git-dir')
+    yield step('submodule', 'foreach', '--recursive', show)
+
+
+def submodule_init(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode('ascii')
+    r.write('.gitmodules', b'[submodule "child"]\n\tpath = lib/one\n\turl = https://example.com/one\n\tupdate = merge\n')
+    r.setup('add', '.gitmodules')
+    r.setup('update-index', '--add', '--cacheinfo', '160000,' + oid + ',lib/one')
+    yield step('submodule', 'status')
+    yield step('submodule--helper', 'gitdir', 'child')
+    yield step('submodule', 'init', '--', 'lib/one')
+    assert r.setup('config', '--get', 'submodule.child.url') == b'https://example.com/one\n'
+    assert r.setup('config', '--get', 'submodule.child.update') == b'merge\n'
+    yield step('submodule--helper', 'init')
+    yield step('submodule', '--cached', 'status')
+    yield step('submodule--helper', 'status', '--quiet')
+
+
 def server_info(r):
     seed(r)
     r.setup('tag', '-a', '-m', 'advertised', 'annotated')
@@ -256,7 +295,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
          'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,

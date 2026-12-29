@@ -1,0 +1,144 @@
+//! Clean is the one consumer that needs even leafless subtrees. Determine
+//! which directories will be empty before unlinking anything, so -n and -f
+//! report the same roots. Never recursively delete an unexamined subtree.
+use super::{Context, FileStat, HashKind, Options, Snapshot, add, work_path};
+use fori_core::{Error, Result};
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
+    io::Errno,
+};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
+
+const OPEN: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
+
+pub(super) struct Directory {
+    pub(super) name: Vec<u8>,
+    device: i128,
+    inode: u64,
+}
+impl Directory {
+    pub(super) fn remove(&self, root: &Path) -> Result<()> {
+        let p = work_path::parent(root, &self.name)?;
+        let stat = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
+        if i128::from(stat.st_dev) != self.device
+            || stat.st_ino != self.inode
+            || FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+        {
+            return Err(Error::invalid("directory changed before removal"));
+        }
+        fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).map_err(|e| Error::io("remove directory", p.leaf, e.into()))
+    }
+}
+struct Walk<'a, H: HashKind> {
+    repo: &'a fori_repo::Repository,
+    base: &'a Snapshot<H>,
+    opts: &'a Options,
+    rules: &'a fori_repo::Ignore,
+    files: &'a [(&'a [u8], FileStat)],
+    dirs: Vec<Directory>,
+    path: Vec<u8>,
+}
+impl<H: HashKind> Walk<'_, H> {
+    fn visit(&mut self, fd: &OwnedFd, depth: usize) -> Result<bool> {
+        if depth > 256 {
+            return Err(Error::unsupported("deep clean directory"));
+        }
+        let len = self.path.len();
+        let mut empty = true;
+        let entries =
+            Dir::read_from(fd).map_err(|e| Error::io("open directory", OsStr::from_bytes(&self.path), e.into()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("read directory", OsStr::from_bytes(&self.path), e.into()))?;
+            let name = entry.file_name().to_bytes();
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            if name.eq_ignore_ascii_case(b".git") {
+                empty = false;
+                continue;
+            }
+            self.path.truncate(len);
+            if len != 0 {
+                self.path.push(b'/');
+            }
+            self.path.extend_from_slice(name);
+            if self.files.binary_search_by(|(p, _)| p.cmp(&self.path.as_slice())).is_ok() {
+                continue;
+            }
+            if !matches!(entry.file_type(), FileType::Directory | FileType::Unknown) {
+                empty = false;
+                continue;
+            }
+            let prefix = &self.repo.layout.prefix;
+            if self.opts.specs.is_empty() && !self.path.starts_with(prefix) && !prefix.starts_with(&self.path) {
+                empty = false;
+                continue;
+            }
+            let leaf = OsStr::from_bytes(name);
+            let stat = fs::statat(fd, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat directory", leaf, e.into()))?;
+            if FileType::from_raw_mode(stat.st_mode) != FileType::Directory
+                || self.base.index.cursor().get(&self.path, 0)?.is_some()
+            {
+                empty = false;
+                continue;
+            }
+            let selected = if self.opts.specs.is_empty() {
+                self.path.starts_with(prefix)
+            } else {
+                self.opts.specs.iter().any(|s| add::matches(s, &self.path))
+            };
+            let ignored = !self.opts.all
+                && (self.rules.check(&self.path, true).is_some_and(|m| m.ignored)
+                    || fori_work::ignored_directory(self.repo, &self.path)?);
+            if ignored && !self.opts.ignored {
+                empty = false;
+                continue;
+            }
+            let child =
+                fs::openat(fd, leaf, OPEN, Mode::empty()).map_err(|e| Error::io("open directory", leaf, e.into()))?;
+            match fs::statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => (),
+                Ok(_) => {
+                    empty = false;
+                    continue;
+                }
+                Err(e) => return Err(Error::io("inspect nested repository", leaf, e.into())),
+            }
+            let removable = self.visit(&child, depth + 1)?;
+            self.path.push(b'/');
+            let tracked = !self.base.index.directory(&self.path).is_empty();
+            let protected = prefix.starts_with(&self.path);
+            self.path.pop();
+            if removable && selected && !tracked && !protected && (!self.opts.ignored || ignored) {
+                self.dirs.push(Directory {
+                    name: self.path.clone(),
+                    device: i128::from(stat.st_dev),
+                    inode: stat.st_ino,
+                });
+            } else {
+                empty = false;
+            }
+        }
+        self.path.truncate(len);
+        Ok(empty)
+    }
+}
+pub(super) fn plan<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options,
+    base: &Snapshot<H>,
+    files: &[(&[u8], FileStat)],
+    rules: &fori_repo::Ignore,
+) -> Result<Vec<Directory>> {
+    if !opts.dirs && opts.specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let root = ctx.root()?;
+    let fd = fs::open(root, OPEN, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
+    let mut walk = Walk { repo: &ctx.repo, base, opts, rules, files, dirs: Vec::new(), path: Vec::new() };
+    walk.visit(&fd, 0)?;
+    Ok(walk.dirs)
+}

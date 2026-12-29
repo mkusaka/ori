@@ -13,6 +13,7 @@ struct Options {
     dry: bool,
     force: bool,
     verbose: bool,
+    destination_dir: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -39,6 +40,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
         } else {
+            opts.destination_dir = word.ends_with(b"/");
             paths.push(add::normalize(&ctx.repo.layout.prefix, word)?);
         }
     }
@@ -73,6 +75,12 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         {
             dest.push(b'/');
             dest.extend_from_slice(src.leaf.as_bytes());
+        } else if opts.destination_dir {
+            return Err(Error::invalid(format!(
+                "destination directory does not exist, source={}, destination={}/",
+                String::from_utf8_lossy(from),
+                String::from_utf8_lossy(to)
+            )));
         }
     }
     if from == dest {

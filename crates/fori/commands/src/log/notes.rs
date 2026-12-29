@@ -112,7 +112,7 @@ impl<H: HashKind> Source<H> {
                 out.push(b')');
             }
             out.extend_from_slice(b":\n");
-            crate::pretty::indent(buf, out);
+            crate::pretty::indent(buf, 0, out);
         }
         Ok(())
     }

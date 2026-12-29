@@ -454,7 +454,9 @@ impl Options<'_> {
             } else if fs::read_dir(root).map_err(|e| Error::io("inspect", root, e))?.next().is_some() {
                 return Err(Error::invalid("clone destination no longer empty"));
             }
-            if !self.bare && (!fresh || self.separate.is_some()) {
+            if let Some(worktree) = &self.worktree {
+                pending.push(PendingClone::create(worktree)?);
+            } else if !self.bare && (!fresh || self.separate.is_some()) {
                 pending.push(PendingClone::create(&git)?);
             }
         }
@@ -529,6 +531,7 @@ impl Options<'_> {
             if !self.bare {
                 set(b"core.logallrefupdates", b"true")?;
                 if let Some(worktree) = &self.worktree {
+                    let worktree = worktree.canonicalize().map_err(|e| Error::io("resolve worktree", worktree, e))?;
                     set(b"core.worktree", worktree.as_os_str().as_bytes())?;
                 }
             }

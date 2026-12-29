@@ -342,13 +342,13 @@ fn maintain<H: HashKind>(
     // simply omit the last copy of an object. Prove coverage independently.
     let mut need = HashSet::new();
     for pack in &mut unused {
-        pack.verify(store)?;
+        pack.verify()?;
         for pos in 0..pack.catalog.count() {
             need.insert(pack.catalog.id(pos)?);
         }
     }
     for pack in &mut retained {
-        pack.verify(store)?;
+        pack.verify()?;
         for pos in 0..pack.catalog.count() {
             need.remove(&pack.catalog.id(pos)?);
         }

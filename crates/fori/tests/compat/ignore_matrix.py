@@ -67,6 +67,12 @@ def matrix(r, tool):
                           '*.tmp', 't*.tmp', '*', 'never*'])
     r.write('.gitignore', b'data/**\n!data/**/\n!data/**/*.txt\n')
     compare(r, tool, ['check-ignore', '-vn', 'data', 'data/', 'data/sub/', 'data/sub/a', 'data/sub/a.txt'])
+    (r.root/'.gitignore').unlink()
+    r.write('patterns', b'*\n')
+    (r.root/'.gitignore').symlink_to('patterns')
+    (r.root/'nested').mkdir()
+    (r.root/'nested/.gitignore').symlink_to('patterns')
+    compare(r, tool, ['check-ignore', 'nested/file'], diagnostic=True)
     r.setup('fsck', '--full', '--strict')
 
 

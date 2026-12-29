@@ -368,7 +368,10 @@ impl<H: HashKind> Inventory<H> {
                         }
                         continue;
                     }
-                    Err(err) => self.corrupt(err),
+                    Err(err) => {
+                        eprintln!("error in {} {id}: {}", kind.name(), Inspection::<H>::diagnostic(&err, &bytes));
+                        self.errors |= 1;
+                    }
                 }
             }
             // An invalid object can still name other objects. Do not report

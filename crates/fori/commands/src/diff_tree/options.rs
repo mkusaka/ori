@@ -27,6 +27,9 @@ pub(super) struct Options {
     pub names: Names,
     pub patch: bool,
     pub stat: bool,
+    pub stat_width: usize,
+    pub stat_name: usize,
+    pub stat_graph: usize,
     pub merge_summary: Option<bool>,
     pub numstat: bool,
     pub shortstat: bool,
@@ -126,6 +129,11 @@ impl Options {
             }
             options.unified.context =
                 usize::try_from(config.integer("diff.context", 3)?).map_err(|_| Error::invalid("diff context"))?;
+            options.unified.inter_hunk = usize::try_from(config.integer("diff.interhunkcontext", 0)?)
+                .map_err(|_| Error::invalid("invalid inter-hunk context"))?;
+            options.stat_width = std::env::var("COLUMNS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+            options.stat_name = usize::try_from(config.integer("diff.statnamewidth", 0)?).unwrap_or(0);
+            options.stat_graph = usize::try_from(config.integer("diff.statgraphwidth", 0)?).unwrap_or(0);
         }
         let mut no_prefix = porcelain && config.boolean("diff.noprefix", false)?;
         let mut mnemonic = command == Command::Diff && config.boolean("diff.mnemonicprefix", false)?;
@@ -208,6 +216,19 @@ impl Options {
                     match key {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
                         b"--diff-algorithm" => set_algorithm(&mut options, value)?,
+                        b"--inter-hunk-context" => options.unified.inter_hunk = number(value)?,
+                        b"--stat-width" => {
+                            options.stat = true;
+                            options.stat_width = number(value)?;
+                        }
+                        b"--stat-name-width" => {
+                            options.stat = true;
+                            options.stat_name = number(value)?;
+                        }
+                        b"--stat-graph-width" => {
+                            options.stat = true;
+                            options.stat_graph = number(value)?;
+                        }
                         b"--unified" => {
                             options.patch = true;
                             options.unified.context = number(value)?;
@@ -271,6 +292,16 @@ impl Options {
         let paths = Pathspec::parse(&ctx.repo.layout.prefix, implicit.unwrap_or(iter.as_slice()))?;
         if paths.needs_attributes() {
             return Err(Error::unsupported("diff attribute pathspec"));
+        }
+        if options.patch
+            && let Some(value) = std::env::var_os("GIT_DIFF_OPTS")
+        {
+            let raw = value.as_bytes();
+            if let Some(n) = raw.strip_prefix(b"-U").or_else(|| raw.strip_prefix(b"--unified="))
+                && let Ok(n) = number(n)
+            {
+                options.unified.context = n;
+            }
         }
         options.prefixes = if no_prefix {
             Some((b"", b""))

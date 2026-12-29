@@ -65,11 +65,11 @@ impl Fsck {
         self.levels.insert(name, severity);
         Ok(())
     }
-    pub fn issue(&self, name: &'static str) -> Result<()> {
+    fn level(&self, name: &'static str) -> Level {
         if self.suppress {
-            return Ok(());
+            return Level::Ignore;
         }
-        let level = self.levels.get(name).copied().unwrap_or(match name {
+        self.levels.get(name).copied().unwrap_or(match name {
             // index-pack selects FSCK_OPTIONS_MISSING_GITMODULES: warnings
             // become errors, informational diagnostics remain warnings.
             "extraheaderentry" => Level::Ignore,
@@ -81,8 +81,10 @@ impl Fsck {
             | "gitmodulesparse"
             | "mailmapsymlink" => Level::Warn,
             _ => Level::Error,
-        });
-        match level {
+        })
+    }
+    pub fn issue(&self, name: &'static str) -> Result<()> {
+        match self.level(name) {
             Level::Error => Err(Error::corrupt(name)),
             Level::Warn => {
                 use std::io::Write;
@@ -174,7 +176,25 @@ const MESSAGES: &[&str] = &[
     "gitattributeslinelength",
 ];
 
-fn ident(line: &[u8], policy: &Fsck) -> Result<()> {
+// Only an fsck inspection owns the object context for diagnostics.
+// Receiving a pack still reports the original policy keys verbatim.
+struct Report<'a, H: HashKind> {
+    policy: &'a Fsck,
+    object: Option<(&'a Id<H>, ObjectKind)>,
+}
+impl<H: HashKind> Report<'_, H> {
+    fn issue(&self, name: &'static str) -> Result<()> {
+        let Some((id, kind)) = self.object else { return self.policy.issue(name) };
+        match self.policy.level(name) {
+            Level::Ignore => (),
+            Level::Warn => eprintln!("warning in {} {id}: {}", kind.name(), inspect::description(name)),
+            Level::Error => return Err(Error::corrupt(name)),
+        }
+        Ok(())
+    }
+}
+
+fn ident<H: HashKind>(line: &[u8], policy: &Report<'_, H>) -> Result<()> {
     let Some(open) = memchr::memchr2(b'<', b'>', line) else {
         return policy.issue("missingemail");
     };
@@ -230,7 +250,7 @@ fn field<'a>(line: Option<&'a [u8]>, key: &[u8]) -> Result<&'a [u8]> {
 }
 fn commit<H: HashKind>(
     data: &[u8],
-    policy: &Fsck,
+    policy: &Report<'_, H>,
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
     let mut lines = headers(data)?.peekable();
@@ -260,7 +280,11 @@ fn commit<H: HashKind>(
     }
     Ok(())
 }
-fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
+fn tag<H: HashKind>(
+    data: &[u8],
+    policy: &Report<'_, H>,
+    mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
+) -> Result<()> {
     let mut lines = headers(data)?.peekable();
     let object = field(lines.next(), b"object ").map_err(|_| Error::corrupt("missingobject"))?;
     let id = Id::parse(object).map_err(|_| Error::corrupt("badobjectsha1"))?;
@@ -290,7 +314,7 @@ fn tag<H: HashKind>(data: &[u8], policy: &Fsck, mut link: impl FnMut(Id<H>, Obje
 
 fn tree<H: HashKind>(
     mut data: &[u8],
-    policy: &Fsck,
+    policy: &Report<'_, H>,
     special: &mut BTreeSet<(Id<H>, Special)>,
     mut link: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
 ) -> Result<()> {
@@ -313,14 +337,14 @@ fn tree<H: HashKind>(
             policy.issue("zeropaddedfilemode")?;
         }
         if !(matches!(mode, 0o100644 | 0o100755 | 0o120000 | 0o160000 | 0o40000)
-            || policy.allow_legacy_mode && mode == 0o100664)
+            || policy.policy.allow_legacy_mode && mode == 0o100664)
         {
             policy.issue("badfilemode")?;
         }
         if id.is_null() {
             policy.issue("nullsha1")?;
         }
-        if name.len() > policy.max_path.unwrap_or(4096) {
+        if name.len() > policy.policy.max_path.unwrap_or(4096) {
             policy.issue("largepathname")?;
         }
         if name.contains(&b'/') {
@@ -401,6 +425,7 @@ impl<H: HashKind> Resolver<'_, H> {
             let data = self.reconstruct(items, key)?;
             let source = (kind == ObjectKind::Commit).then_some(&id);
             let mut link = |target, expected| check(source, target, expected);
+            let policy = &Report { policy, object: None };
             match kind {
                 ObjectKind::Tree => tree(&data, policy, &mut special, &mut link)?,
                 ObjectKind::Commit => commit(&data, policy, &mut link)?,

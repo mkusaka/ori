@@ -133,6 +133,46 @@ def divergence(r, conflict):
     r.setup('commit', '-qam', 'main')
 
 
+def ignored(mode):
+    def run(r):
+        r.write('.gitignore', b'ignored\n')
+        r.write('b', b'b\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'topic')
+        r.write('ignored', b'incoming\n')
+        r.setup('add', '-f', 'ignored')
+        r.setup('commit', '-qm', 'incoming')
+        if mode == 'revert':
+            r.setup('rm', 'ignored')
+            r.setup('commit', '-qm', 'removed')
+            args = ['revert', '--no-edit', 'HEAD']
+        else:
+            r.setup('switch', '-q', 'main')
+            if mode.startswith(('div', 'rebase')):
+                r.write('c', b'c\n')
+                r.setup('add', 'c')
+                r.setup('commit', '-qm', 'main')
+            if mode.startswith('rebase'):
+                args = ['rebase']
+            elif mode == 'pick':
+                args = ['cherry-pick', '--no-edit']
+            else:
+                args = ['merge', '--no-edit', '--no-stat']
+            if mode.endswith('stash'):
+                r.write('b', b'dirty\n')
+                args.append('--autostash')
+            if mode.endswith('keep'):
+                args.append('--no-overwrite-ignore')
+            args.append('topic')
+        r.write('ignored', b'valuable\n')
+        yield step(*args)
+        assert (r.root / 'ignored').read_bytes() == (b'valuable\n' if mode == 'ffkeep' else b'incoming\n')
+        if mode.endswith('stash'):
+            assert (r.root / 'b').read_bytes() == b'dirty\n'
+    return run
+
+
 def autostash_blocked(divergent):
     def run(r):
         r.write('a', b'initial\n')
@@ -383,6 +423,22 @@ def rebase_editor_failure(r):
         assert not (r.root / '.git/rebase-merge').exists()
 
 
+def merge_stat_config(r):
+    divergence(r, False)
+    r.setup('branch', 'base', 'main~')
+    for key, style in [('stat', 'diffstat'), ('diffstat', 'false'), ('stat', 'future')]:
+        r.setup('reset', '-q', '--hard', 'base')
+        r.setup('config', 'merge.' + key, style)
+        yield step('merge', 'topic')
+        r.setup('config', '--unset', 'merge.' + key)
+
+
+def rebase_fork_tag(r):
+    r.setup('commit', '--allow-empty', '-qm', 'one')
+    r.setup('tag', 'B')
+    yield step('rebase', '--merge', '--fork-point', '--onto', 'B', 'B')
+
+
 def rebase_dots(r):
     r.setup('commit', '--allow-empty', '-qm', 'one')
     r.setup('branch', 'B')
@@ -529,7 +585,14 @@ def rebase_autostash(conflict):
 def rebase_apply_recover(control):
     def run(r):
         divergence(r, True)
+        if control == '--skip':
+            r.write('cow', b'moo\n')
+            r.setup('add', 'cow')
+            r.setup('commit', '-qm', 'this should not be skipped')
         interrupted(r, 'rebase', '--apply', 'topic')
+        if control == '--continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
         yield step('rebase', control)
         assert not (r.root / '.git/rebase-apply').exists()
     return run
@@ -538,7 +601,13 @@ def rebase_apply_recover(control):
 def rebase_labels(control):
     def run(r):
         divergence(r, True)
-        if control == 'start':
+        if control == 'detached':
+            r.setup('switch', '-q', '--detach')
+            interrupted(r, 'rebase', '--rebase-merges', 'topic')
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            yield step('rebase', '--continue')
+        elif control == 'start':
             yield step('rebase', '--rebase-merges', 'topic')
             r.setup('rebase', '--abort')
         else:
@@ -860,15 +929,20 @@ def range_skip(r):
     yield step('cherry-pick', '--skip')
 
 
-cases = {'merge.divblocked': autostash_blocked(True), 'merge.ffblocked': autostash_blocked(False),
+cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
+            ('ff', 'ffstash', 'ffkeep', 'div', 'divstash', 'divkeep', 'pick', 'revert', 'rebase', 'rebasestash')},
+         'merge.divblocked': autostash_blocked(True), 'merge.ffblocked': autostash_blocked(False),
          **{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean', 'abort', 'quit')},
          'sequence.rebase-edit-branch': rebase_edit(False), 'sequence.rebase-edit-detached': rebase_edit(True),
          **{'sequence.rules-' + mode: replay_rules(mode) for mode in ('removed', 'add', 'drop', 'diradd', 'dirdrop')},
+         'merge.stat-config': merge_stat_config, 'sequence.rebase-fork-tag': rebase_fork_tag,
          'sequence.rebase-editor-failure': rebase_editor_failure,
          'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
          'sequence.rebase-apply-quit': rebase_apply_recover('--quit'),
+         'sequence.rebase-apply-skip': rebase_apply_recover('--skip'),
+         'sequence.rebase-apply-continue': rebase_apply_recover('--continue'),
          'sequence.rebase-dots': rebase_dots, 'sequence.deferred': deferred,
-         **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip')},
+         **{'sequence.rebase-labels-' + op: rebase_labels(op) for op in ('start', 'abort', 'quit', 'continue', 'skip', 'detached')},
          'sequence.rebase-graph': rebase_graph,
          'sequence.rebase-reword': rebase_message(False), 'sequence.rebase-squash': rebase_message(True),
          'sequence.rebase-fixup': rebase_fixup(False), 'sequence.rebase-autosquash': rebase_fixup(True),

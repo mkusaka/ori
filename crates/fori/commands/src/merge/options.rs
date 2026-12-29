@@ -17,6 +17,7 @@ pub(super) struct Options<'a> {
     pub commit: bool,
     pub squash: bool,
     pub autostash: bool,
+    pub preserve_ignored: bool,
     pub edit: bool,
     pub verify: bool,
     pub quiet: bool,
@@ -31,7 +32,15 @@ pub(super) struct Options<'a> {
 
 pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Options<'a>> {
     let config = &ctx.repo.config;
-    let mut stat = config.boolean("merge.stat", true)?;
+    // The last spelling wins. Git treats future style names as diffstat,
+    // and parses only textual booleans here, not arbitrary integers.
+    let mut stat = match config.entries().rev().find(|(_, k, _)| matches!(*k, b"merge.stat" | b"merge.diffstat")) {
+        Some((_, _, Some(b"compact"))) => return Err(Error::unsupported("compact merge summary")),
+        Some((_, _, Some(value))) => {
+            ![b"".as_slice(), b"off", b"false", b"no"].iter().any(|word| value.eq_ignore_ascii_case(word))
+        }
+        _ => true,
+    };
     let mut quiet = false;
     let mut ours = false;
     let mut log = match config.get("merge.log") {
@@ -47,6 +56,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         _ => FastForward::Never,
     };
     let mut autostash = config.boolean("merge.autostash", false)?;
+    let mut preserve_ignored = false;
     if config.get("pull.twohead").is_some() {
         return Err(Error::unsupported("merge configuration"));
     }
@@ -75,8 +85,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
             b"--ff" => ff = FastForward::Allow,
             b"--no-ff" => ff = FastForward::Never,
             b"-q" | b"--quiet" => quiet = true,
-            b"-n" | b"--no-stat" => stat = false,
-            b"--stat" => stat = true,
+            b"-n" | b"--no-stat" | b"--no-summary" => stat = false,
+            b"--stat" | b"--summary" => stat = true,
             b"--log" => log = 20,
             b"--no-log" => log = 0,
             _ if arg.starts_with(b"--log=") => {
@@ -88,6 +98,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
             b"--squash" => squash = true,
             b"--no-squash" => squash = false,
             b"--autostash" => autostash = true,
+            b"--overwrite-ignore" => preserve_ignored = false,
+            b"--no-overwrite-ignore" => preserve_ignored = true,
             b"--no-autostash" => autostash = false,
             b"--no-edit" => edit = Some(false),
             b"--edit" | b"-e" => edit = Some(true),
@@ -172,6 +184,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
         commit,
         squash,
         autostash,
+        preserve_ignored,
         edit,
         verify,
         quiet,

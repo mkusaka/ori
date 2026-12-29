@@ -123,10 +123,13 @@ impl Stats {
             let digits = digits.max(if self.binary { 3 } else { 1 });
             // Reserve the separators and the right margin. Long paths can use
             // five eighths of the line before the histogram has to shrink.
-            let available = 74usize.saturating_sub(digits);
-            let reserved = self.largest.min(24usize.saturating_sub(digits).max(6));
-            let longest = self.longest.min(available.saturating_sub(reserved));
-            let bars = available.saturating_sub(longest);
+            let width = if opts.stat_width == 0 { 80 } else { opts.stat_width }.max(22usize.saturating_add(digits));
+            let available = width.saturating_sub(6).saturating_sub(digits);
+            let max_graph = if opts.stat_graph == 0 { self.largest } else { self.largest.min(opts.stat_graph) };
+            let max_name = if opts.stat_name == 0 { self.longest } else { self.longest.min(opts.stat_name) };
+            let reserved = max_graph.min(available.saturating_sub(width.saturating_mul(5) / 8).max(6));
+            let longest = max_name.min(available.saturating_sub(reserved));
+            let bars = max_graph.min(available.saturating_sub(longest));
             let red = opts.colour.slot("old", b"\x1b[31m");
             let green = opts.colour.slot("new", b"\x1b[32m");
             let reset = opts.colour.reset();

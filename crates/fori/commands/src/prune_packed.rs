@@ -1,7 +1,7 @@
 //! Retire loose duplicates only against verified, local, still installed packs.
 use crate::{Context, ExitStatus, count_objects};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
-use fori_odb::{Inspection, ObjectStore, PackIndex, ReceiveOptions};
+use fori_odb::{Inspection, ObjectStore, PackIndex};
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io;
@@ -60,6 +60,11 @@ impl Stamp {
     }
     pub(super) fn matches(self, path: &Path) -> bool {
         Self::get(path).is_ok_and(|now| now == Some(self))
+    }
+    pub(super) fn published_from(self, metadata: &fs::Metadata) -> bool {
+        // Publishing a hard link changes ctime, but not mtime or identity.
+        let before = Self::from_metadata(metadata);
+        self == Self { changed: self.changed, ..before }
     }
     pub(super) fn seconds(self) -> i64 {
         self.modified.0
@@ -133,16 +138,11 @@ impl<H: HashKind> Pack<H> {
     pub(super) fn pinned(&self) -> bool {
         self.pin.as_ref().is_some_and(|pin| pin.stamp.matches(&pin.path)) && self.unchanged()
     }
-    pub(super) fn verify(&mut self, store: &ObjectStore<H>) -> Result<()> {
+    pub(super) fn verify(&mut self) -> Result<()> {
         if !self.verified {
             // Compare the scanned pack against the very index that will
             // authorize removal. Don't allocate a second copy of the index.
-            let options = ReceiveOptions { pack_path: Some(self.path.clone()), ..Default::default() };
-            let mut links = store;
-            let result = store
-                .receive_file(&options)
-                .and_then(|file| file.verify(&mut links))
-                .and_then(|verified| verified.verify_index(&self.catalog));
+            let result = self.catalog.verify_contents();
             if !self.unchanged() {
                 let stale = io::Error::new(io::ErrorKind::Interrupted, "pack changed during verification");
                 return Err(Error::io("verify pack", &self.path, stale));
@@ -250,7 +250,7 @@ pub(super) fn duplicates_with<H: HashKind>(
                 continue;
             }
             let Some(stamp) = Stamp::get(path)? else { break };
-            if let Err(err) = pack.verify(&store) {
+            if let Err(err) = pack.verify() {
                 if !pack.unchanged() {
                     // No longer a basis for deletion. Leave the loose copy alone.
                     break;
@@ -336,6 +336,16 @@ mod tests {
         let other = ObjectStore::<Sha1>::open(&root, &StoreOptions::default())?;
         other.receive_pack(pack.as_slice(), &ReceiveOptions::default())?;
         assert_eq!(inspect_candidate(&store, &path, &id)?, None);
+        let copy = || store.write_loose_copy(id, ObjectKind::Blob, b"written during gc", Some(100));
+        let first = copy()?.ok_or("copy was not published")?;
+        assert!(Stamp::get(&path)?.is_some_and(|stamp| stamp.published_from(&first)));
+        assert!(copy()?.is_none());
+        fs::rename(&path, root.join("original"))?;
+        let second = copy()?.ok_or("replacement was not published")?;
+        let current = Stamp::get(&path)?.ok_or("missing loose copy")?;
+        assert!(!current.published_from(&first));
+        assert!(current.published_from(&second));
+        fs::remove_file(&path)?;
         fs::write(&path, b"corrupt")?;
         assert!(inspect_candidate(&store, &path, &id).is_err());
         fs::remove_dir_all(&root)?;

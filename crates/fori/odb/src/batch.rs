@@ -44,6 +44,9 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(ids)
     }
     pub fn storage(&self, id: &Id<H>) -> Result<(u64, Id<H>)> {
+        if *id == self.empty_tree {
+            return Ok((0, Id::null()));
+        }
         let bad = || Error::corrupt("invalid pack offset");
         for refresh in [false, true] {
             for idx in self.indexes(refresh)?.iter() {

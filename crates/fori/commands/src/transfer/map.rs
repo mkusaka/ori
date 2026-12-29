@@ -216,6 +216,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
         explicit: &[Spec<'a>],
         configured: &[Spec<'a>],
         tags: Tags,
+        local: Option<&fori_odb::ObjectStore<H>>,
     ) -> Result<Self> {
         let mut plan = Self::default();
         let default = [Spec::fetch(b"HEAD")?];
@@ -279,7 +280,23 @@ impl<'a, H: HashKind> Plan<'a, H> {
         let primary = plan.rows.len();
         if tags == Tags::All || tags == Tags::Auto && !plan.destinations.is_empty() {
             let tag = Spec::fetch(b"refs/tags/*:refs/tags/*")?;
-            let wanted: HashSet<_> = plan.rows.iter().map(|row| row.id).collect();
+            let mut wanted: HashSet<_> = plan.rows.iter().map(|row| row.id).collect();
+            // Git builtin/fetch.c:find_non_local_tags includes targets
+            // already present *before* transfer in advertisement order.
+            // Only newly reachable targets belong to the later backfill.
+            if tags == Tags::Auto
+                && let Some(store) = local
+            {
+                let targets: Vec<_> = list
+                    .tips()
+                    .filter(|tip| tag.matches(tip.name) && !excluded(specs, tip.name))
+                    .map(|tip| tip.peeled.unwrap_or(tip.id))
+                    .filter(|id| !wanted.contains(id))
+                    .collect();
+                let mut present = Vec::new();
+                store.probe(&targets, &mut present)?;
+                wanted.extend(targets.into_iter().zip(present).filter_map(|(id, found)| found.then_some(id)));
+            }
             for tip in list.tips().filter(|tip| tag.matches(tip.name)) {
                 if !excluded(specs, tip.name) && (tags == Tags::All || wanted.contains(&tip.peeled.unwrap_or(tip.id))) {
                     plan.add(tag, tip.name, tip.id, if tags == Tags::Auto { Entry::AutoTag } else { Entry::Other })?;

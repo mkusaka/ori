@@ -137,6 +137,26 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     {
         return Err(Error::invalid("destination already exists and is not an empty directory"));
     }
+    // Git builtin/clone.c: GIT_WORK_TREE makes the destination the
+    // administrative directory, without installing a .git pointer file.
+    if !opts.init.bare
+        && let Some(value) = std::env::var_os("GIT_WORK_TREE")
+    {
+        let worktree = cwd.join(&value);
+        if worktree.exists() || worktree.is_symlink() {
+            return Err(Error::invalid(format!("working tree '{}' already exists.", value.to_string_lossy())));
+        }
+        if opts.init.separate.is_some()
+            || opts.recursive
+            || dest.exists()
+            || dest.starts_with(&worktree)
+            || worktree.starts_with(&dest)
+        {
+            return Err(Error::unsupported("combined clone destinations with GIT_WORK_TREE"));
+        }
+        opts.init.git_dir = Some(dest.clone());
+        opts.init.worktree = Some(worktree);
+    }
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
     RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
     let mut url = transfer::config::fetch_url(config, None, Some(raw))?;
@@ -151,10 +171,17 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             if opts.depth.is_some() {
                 eprintln!("warning: --depth is ignored in local clones; use file:// instead.");
             }
-            let repo = Repository::discover(&dir, &[])?;
+            // The caller's GIT_WORK_TREE describes the destination, not the source.
+            let repo = Repository::discover_with(
+                &dir,
+                &fori_repo::DiscoverOptions {
+                    worktree: std::env::var_os("GIT_WORK_TREE").map(|_| dir.as_path()),
+                    ..Default::default()
+                },
+            )?;
             let layout = &repo.layout;
             let root = dir.canonicalize().map_err(|e| Error::io("resolve", &dir, e))?;
-            if layout.worktree.as_ref() != Some(&root) && layout.git_dir != root {
+            if layout.git_dir != root && (layout.worktree.as_ref() != Some(&root) || !root.join(".git").exists()) {
                 return Err(Error::invalid("not a local repository"));
             }
             if layout.partial_clone.is_some()
@@ -245,7 +272,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     };
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
     let selection = Spec::fetch(&mapping)?;
-    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags)? };
+    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags, None)? };
     let origin = init::Origin {
         name: remote.name,
         url: &remote.url,
@@ -260,8 +287,15 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     }
     let (git, _, pending) = init.create(cwd, &dest, config)?;
     let mut ctx = Context {
-        repo: Repository::discover(&dest, overrides)?,
-        cwd: dest.clone(),
+        repo: if let Some(worktree) = &init.worktree {
+            Repository::discover_with(
+                worktree,
+                &fori_repo::DiscoverOptions { git_dir: Some(&git), worktree: Some(worktree), overrides },
+            )?
+        } else {
+            Repository::discover(&dest, overrides)?
+        },
+        cwd: init.worktree.clone().unwrap_or(dest),
         out,
         optional_locks: true,
         overrides: overrides.to_vec(),
@@ -446,7 +480,8 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         && let Some(id) = checkout
     {
         let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-        if !switch::transition(&ctx, &store, None, tree, switch::Operation::Switch, true)? {
+        if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Switch, switch::Ignored::Overwrite), true)?
+        {
             return Ok(ExitStatus::Failure);
         }
         let status = switch::post_checkout(&ctx, None, id, true)?;

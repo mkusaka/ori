@@ -1,4 +1,4 @@
-use super::{Fsck, Level, Special, commit, tag, tree};
+use super::{Fsck, Level, Report, Special, commit, tag, tree};
 use crate::ObjectStore;
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use std::collections::BTreeSet;
@@ -35,7 +35,54 @@ impl Fsck {
     }
 }
 
+// Git fsck.c: tree, ident and tag messages; fsck.h: canonical message IDs.
+pub(super) fn description(key: &str) -> &str {
+    match key {
+        "zeropaddedfilemode" => "zeroPaddedFilemode: contains zero-padded file modes",
+        "badfilemode" => "badFilemode: contains bad file modes",
+        "nullsha1" => "nullSha1: contains entries pointing to null sha1",
+        "fullpathname" => "fullPathname: contains full pathnames",
+        "emptyname" => "emptyName: contains empty pathname",
+        "hasdot" => "hasDot: contains '.'",
+        "hasdotdot" => "hasDotdot: contains '..'",
+        "hasdotgit" => "hasDotgit: contains '.git'",
+        "largepathname" => "largePathname: contains excessively large pathname",
+        "duplicateentries" => "duplicateEntries: contains duplicate file entries",
+        "treenotsorted" => "treeNotSorted: not properly sorted",
+        "missingemail" => "missingEmail: invalid author/committer line - missing email",
+        "badname" => "badName: invalid author/committer line - bad name",
+        "missingnamebeforeemail" => {
+            "missingNameBeforeEmail: invalid author/committer line - missing space before email"
+        }
+        "missingspacebeforeemail" => {
+            "missingSpaceBeforeEmail: invalid author/committer line - missing space before email"
+        }
+        "missingspacebeforedate" => "missingSpaceBeforeDate: invalid author/committer line - missing space before date",
+        "bademail" => "badEmail: invalid author/committer line - bad email",
+        "baddate" => "badDate: invalid author/committer line - bad date",
+        "baddateoverflow" => "badDateOverflow: invalid author/committer line - date causes integer overflow",
+        "badtimezone" => "badTimezone: invalid author/committer line - bad time zone",
+        "nulincommit" => "nulInCommit: NUL byte in the commit object body",
+        "badtagname" => "badTagName: invalid 'tag' name: wrong name format",
+        "missingtaggerentry" => "missingTaggerEntry: invalid format - expected 'tagger' line",
+        "extraheaderentry" => "extraHeaderEntry: invalid format - extra header(s) after 'tagger'",
+        "invalid incoming pack" => "badTree: cannot be parsed as a tree",
+        _ => key,
+    }
+}
+
 impl<H: HashKind> Inspection<H> {
+    pub fn diagnostic(error: &Error, bytes: &[u8]) -> String {
+        match error.reason() {
+            fori_core::Reason::Corrupt(key) if key == "nulInHeader" => {
+                let offset = memchr::memchr(0, bytes).unwrap_or(bytes.len());
+                format!("nulInHeader: unterminated header: NUL at offset {offset}")
+            }
+            fori_core::Reason::Corrupt(key) => description(key).to_owned(),
+            _ => error.to_string(),
+        }
+    }
+
     /// Check this specific file even when a packed copy shadows it.
     pub fn loose(path: &Path, id: &Id<H>, output: &mut impl std::io::Write) -> Result<ObjectKind> {
         crate::loose::read(path, id, Some(output)).map(|(kind, _)| kind)
@@ -50,6 +97,7 @@ impl<H: HashKind> Inspection<H> {
     ) -> Result<()> {
         let silent = Fsck { suppress: true, ..Default::default() };
         let policy = if self.policy.skipped(id) { &silent } else { &self.policy };
+        let policy = &Report { policy, object: Some((id, kind)) };
         match kind {
             ObjectKind::Commit => commit(bytes, policy, link),
             ObjectKind::Tree => tree(bytes, policy, &mut self.files, link),

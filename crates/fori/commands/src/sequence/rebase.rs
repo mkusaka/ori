@@ -144,6 +144,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
     })
 }
 
+mod apply;
 mod continue_pick;
 mod control;
 mod edit;
@@ -419,12 +420,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     if request.fork_point {
         let reference = revision::resolve::<H>(ctx, request.upstream)?;
         let name = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
-        let log = refs.reflog(RefName::new(&name)?)?;
+        let name = RefName::new(&name)?;
         let mut candidates = Vec::new();
-        for (i, entry) in log.entries().enumerate() {
-            for id in (i == 0).then_some(entry.old).into_iter().chain([entry.new]) {
-                if !id.is_null() && matches!(objects.header(&id), Ok((ObjectKind::Commit, _))) {
-                    candidates.push(id);
+        // A tag or a newly created branch can have no reflog. The graph
+        // then uses the current tip as the sole fork-point candidate.
+        if refs.reflog_exists(name)? {
+            let log = refs.reflog(name)?;
+            for (i, entry) in log.entries().enumerate() {
+                for id in (i == 0).then_some(entry.old).into_iter().chain([entry.new]) {
+                    if !id.is_null() && matches!(objects.header(&id), Ok((ObjectKind::Commit, _))) {
+                        candidates.push(id);
+                    }
                 }
             }
         }
@@ -547,7 +553,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             {
                 return Err(Error::invalid("repository changed while stashing"));
             }
-            if !switch::transition(ctx, &objects, None, old, switch::Operation::Discard, true)? {
+            if !switch::transition(
+                ctx,
+                &objects,
+                None,
+                old,
+                (switch::Operation::Discard, switch::Ignored::Overwrite),
+                true,
+            )? {
                 return Ok(ExitStatus::Failure);
             }
             let short = revision::abbreviated(&objects, id, &hex, machine.minimum)?;
@@ -662,7 +675,16 @@ impl<H: HashKind> Chain<H> {
         // Continuing a resolution already published the index. A redundant
         // checkout would erase REUC; only another pick or reset may do that.
         let already_visible = resume.as_ref().is_some_and(|saved| !saved.skip) && (observed || self.picks.is_empty());
-        if !already_visible && !switch::transition(ctx, objects, Some(before.tree), visible, operation, true)? {
+        if !already_visible
+            && !switch::transition(
+                ctx,
+                objects,
+                Some(before.tree),
+                visible,
+                (operation, switch::Ignored::Overwrite),
+                true,
+            )?
+        {
             return Ok(ExitStatus::Failure);
         }
         let mut rewritten = Vec::new();
@@ -756,7 +778,14 @@ impl<H: HashKind> Chain<H> {
                 install(&pick)?;
                 let tree = pick.plan.merged.root;
                 if pick.plan.merged.plan.clean() && tree != visible {
-                    if !switch::transition(ctx, objects, Some(visible), tree, switch::Operation::Switch, true)? {
+                    if !switch::transition(
+                        ctx,
+                        objects,
+                        Some(visible),
+                        tree,
+                        (switch::Operation::Switch, switch::Ignored::Overwrite),
+                        true,
+                    )? {
                         return Ok(ExitStatus::Failure);
                     }
                     visible = tree;

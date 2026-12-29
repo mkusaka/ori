@@ -6,7 +6,7 @@ use crate::{
     effects::refs,
     merge, revision,
     stage::{Snapshot, Store},
-    switch::{Operation, transition},
+    switch::{Ignored, Operation, transition},
 };
 use fori_core::{Error, HashKind, Id, Result};
 use fori_odb::ObjectStore;
@@ -20,6 +20,7 @@ pub(crate) fn switch_with_local<H: HashKind>(
     old: Id<H>,
     target: Id<H>,
     labels: [&[u8]; 3],
+    ignored: Ignored,
 ) -> Result<Option<bool>> {
     let name = RefName::new(b"CHECKOUT_AUTOSTASH_HEAD")?;
     if store.resolve(name)?.id.is_some() {
@@ -55,8 +56,8 @@ pub(crate) fn switch_with_local<H: HashKind>(
     let edit =
         Edit { name, expected: Expected::Missing, follow: Follow::NoDeref, change: Change::Set(id), message: b"" };
     refs::publish(ctx, store, &[edit], false)?;
-    if !transition(ctx, objects, None, old, Operation::Discard, true)?
-        || !transition(ctx, objects, Some(old), target, Operation::Switch, true)?
+    if !transition(ctx, objects, None, old, (Operation::Discard, Ignored::Overwrite), true)?
+        || !transition(ctx, objects, Some(old), target, (Operation::Switch, ignored), true)?
     {
         return Err(Error::invalid("checkout failed; changes saved in CHECKOUT_AUTOSTASH_HEAD"));
     }

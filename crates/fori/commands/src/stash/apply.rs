@@ -102,6 +102,7 @@ pub(super) fn run<H: HashKind>(
             if ours == base { b"Version stash was based on" } else { b"Updated upstream" },
             b"Stashed changes",
         ];
+        let mut failed = false;
         if base == commit.tree {
             // merge_ort_nonrecursive short-circuits before AUTO_MERGE when
             // the stashed tree is the base (typically an untracked-only stash).
@@ -113,11 +114,15 @@ pub(super) fn run<H: HashKind>(
         } else {
             let (result, _) =
                 merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, commit.tree]), &options)?;
-            if !merge::checkout::publish(ctx, &objects, ours, &result, options.labels)? || !result.plan.clean() {
-                return Ok(ExitStatus::Failure);
-            }
+            failed = !merge::checkout::publish(ctx, &objects, ours, &result, options.labels)? || !result.plan.clean();
         }
-        if let Some(tree) = reset {
+        // Git goes directly to restore_untracked on merge conflicts. Leave
+        // stages intact and keep the stash, but still recover its third tree.
+        if failed {
+            if index {
+                eprintln!("Index was not unstashed.");
+            }
+        } else if let Some(tree) = reset {
             crate::read_tree::run(ctx, &["--reset".into(), tree.hex().as_str().into()])?;
         } else {
             unstage(ctx, &Store(&objects), ours)?;
@@ -125,13 +130,20 @@ pub(super) fn run<H: HashKind>(
         if let Some(tree) = extra
             && !super::untracked::restore(ctx, &objects, tree)?
         {
-            return Ok(ExitStatus::Failure);
+            eprintln!("error: could not restore untracked files from stash");
+            failed = true;
         }
         if !quiet {
             let status = crate::status::run(ctx, &[])?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
+        }
+        if failed {
+            if verb == b"pop" {
+                ctx.line(b"The stash entry is kept in case you need it again.")?;
+            }
+            return Ok(ExitStatus::Failure);
         }
     }
     if remove {

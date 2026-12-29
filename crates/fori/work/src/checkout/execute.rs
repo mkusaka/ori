@@ -148,10 +148,30 @@ impl Worktree {
     /// Observe the same leaf that `execute` will address. A blocking parent
     /// isn't a missing file: the driver must plan its removal separately.
     pub fn stat(&self, name: RepoPath<'_>) -> Result<Option<crate::FileStat>> {
+        self.stat_candidate(name, &mut &[][..])
+    }
+
+    /// Sorted checkout candidates often share an absent parent. Remember
+    /// only negative directory lookups during planning, never permission or
+    /// not-a-directory failures. Execution still opens parents no-follow and
+    /// creates files exclusively, even if a directory appeared meanwhile.
+    pub fn stat_candidate<'a>(&self, name: RepoPath<'a>, missing: &mut &'a [u8]) -> Result<Option<crate::FileStat>> {
         let bytes = name.as_bytes();
-        match self.at(bytes, |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)) {
+        if !missing.is_empty() && bytes.starts_with(missing) {
+            return Ok(None);
+        }
+        let mut leaf_seen = false;
+        match self.at(bytes, |dir, leaf| {
+            leaf_seen = true;
+            fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
+        }) {
             Ok(stat) => Ok(Some(stat.into())),
-            Err(Errno::NOENT) => Ok(None),
+            Err(Errno::NOENT) => {
+                if !leaf_seen && let Some(end) = bytes.iter().rposition(|b| *b == b'/') {
+                    *missing = bytes.get(..=end).ok_or_else(|| Error::invalid("checkout parent"))?;
+                }
+                Ok(None)
+            }
             Err(e) => Err(Error::io("inspect checkout path", path(bytes), e.into())),
         }
     }
@@ -336,11 +356,36 @@ impl Worktree {
                 })
                 .map_err(|e| Error::io("create symbolic link", path(name), e.into()));
         }
+        self.regular(name, mode, data, parallel, &mut None)
+    }
+
+    // Hold at most one directory per worker, only within the borrowed page.
+    // Never carry a parent across a filter callback or delayed response.
+    fn regular<'a>(
+        &self,
+        name: &'a [u8],
+        mode: u32,
+        data: &[u8],
+        parallel: bool,
+        parent: &mut Option<(&'a [u8], OwnedFd)>,
+    ) -> Result<StatData> {
         let perms = Mode::from_raw_mode(if mode == 0o100755 { 0o777 } else { 0o666 });
         let create = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
-        let fd = self
-            .at(name, |dir, leaf| fs::openat(dir, leaf, create, perms))
-            .map_err(|e| Error::io("create file", path(name), e.into()))?;
+        let (dir, leaf) = if let Some(split) = name.iter().rposition(|&b| b == b'/') {
+            let (prefix, tail) = name.split_at(split);
+            let leaf = tail.strip_prefix(b"/").ok_or_else(|| Error::invalid("checkout file name"))?;
+            if parent.as_ref().is_none_or(|(p, _)| *p != prefix) {
+                let fd = self
+                    .at(prefix, |dir, part| fs::openat(dir, part, flags() | OFlags::DIRECTORY, Mode::empty()))
+                    .map_err(|e| Error::io("create file", path(name), e.into()))?;
+                *parent = Some((prefix, fd));
+            }
+            let (_, fd) = parent.as_ref().ok_or_else(|| Error::invalid("missing checkout parent"))?;
+            (fd.as_fd(), leaf)
+        } else {
+            (self.root.as_fd(), name)
+        };
+        let fd = fs::openat(dir, leaf, create, perms).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let mut file = File::from(fd);
         if let Err(error) = file.write_all(data) {
             // parallel-checkout.c unlinks a worker's partial output; entry.c
@@ -383,8 +428,14 @@ impl Worktree {
         // A per-file error must not cancel later checkout-index requests.
         // Keep the earliest failure in input order regardless of worker count.
         let mut failure = None;
+        let mut parent = None;
         for (((name, item), body), stat) in files.iter().zip(bodies).zip(stats) {
-            match self.write(name.as_bytes(), item.mode, body.as_ref(), parallel) {
+            let result = if matches!(item.mode, 0o100644 | 0o100755) {
+                self.regular(name.as_bytes(), item.mode, body.as_ref(), parallel, &mut parent)
+            } else {
+                self.write(name.as_bytes(), item.mode, body.as_ref(), parallel)
+            };
+            match result {
                 Ok(written) => *stat = written,
                 Err(error) => {
                     failure.get_or_insert(error);

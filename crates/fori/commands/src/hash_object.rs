@@ -43,7 +43,9 @@ fn parse(args: &[OsString]) -> Result<Option<Options<'_>>> {
             [b'-', b't', rest @ ..] | [b'-', b'w', b't', rest @ ..] => {
                 o.write |= arg.starts_with(b"-w");
                 let Some(t) = (if rest.is_empty() { args.next() } else { Some(rest) }) else { return Ok(None) };
-                o.kind = Some(ObjectKind::from_name(t).ok_or_else(|| Error::invalid("invalid object type"))?);
+                o.kind = Some(ObjectKind::from_name(t).ok_or_else(|| {
+                    Error::invalid(format!("invalid object type \"{}\"", String::from_utf8_lossy(t)))
+                })?);
             }
             [b'-', _, ..] => return Ok(None),
             _ => o.files.push(arg),
@@ -54,6 +56,14 @@ fn parse(args: &[OsString]) -> Result<Option<Options<'_>>> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some(o) = parse(args)? else { return Ok(ExitStatus::Usage) };
+    if let Some(value) = ctx.repo.config.get("core.bigfilethreshold")
+        && ctx.repo.config.integer("core.bigfilethreshold", 0)? < 0
+    {
+        return Err(Error::invalid(format!(
+            "bad numeric config value '{}' for 'core.bigfilethreshold': invalid unit",
+            String::from_utf8_lossy(value)
+        )));
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => repository::<Sha1>(ctx, o),
         Format::Sha256 => repository::<Sha256>(ctx, o),
@@ -169,7 +179,11 @@ fn diagnostic(key: &str, kind: ObjectKind) -> &str {
         "badtimezone" => "badTimezone: invalid author/committer line - bad time zone",
         "unterminatedHeader" => "unterminatedHeader: unterminated header",
         "nulInHeader" => "nulInHeader: NUL byte in the header",
-        "invalid incoming pack" if kind == ObjectKind::Tree => "badTree: cannot be parsed as a tree",
+        "duplicateentries" => "duplicateEntries: contains duplicate file entries",
+        "treenotsorted" => "treeNotSorted: not properly sorted",
+        "invalid incoming pack" | "emptyname" | "badtree" if kind == ObjectKind::Tree => {
+            "badTree: cannot be parsed as a tree"
+        }
         _ => key,
     }
 }
@@ -213,8 +227,16 @@ fn process<H: HashKind>(
             if let Err(error) = policy.inspection::<H>(true).check(&Id::null(), kind, &data, |_, _| Ok(())) {
                 let fori_core::Reason::Corrupt(key) = error.reason() else { return Err(error) };
                 let mut stderr = io::stderr().lock();
-                if kind == ObjectKind::Tree && key == "invalid incoming pack" && data.len() < H::LEN + 3 {
-                    let _ = writeln!(stderr, "error: too-short tree object");
+                if kind == ObjectKind::Tree && matches!(key.as_ref(), "invalid incoming pack" | "badtree" | "emptyname")
+                {
+                    let detail = if key == "emptyname" {
+                        "empty filename in tree entry"
+                    } else if data.len() < H::LEN + 3 || !data.contains(&0) {
+                        "too-short tree object"
+                    } else {
+                        "malformed mode in tree entry"
+                    };
+                    let _ = writeln!(stderr, "error: {detail}");
                 }
                 let detail = diagnostic(key, kind);
                 let _ = writeln!(stderr, "error: object fails fsck: {detail}");

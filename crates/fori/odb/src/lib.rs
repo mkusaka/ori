@@ -56,6 +56,9 @@ pub struct ObjectStore<H: HashKind> {
     alternates: Vec<PathBuf>,
     options: StoreOptions,
     packs: pack::Packs<H>,
+    // Git's in-memory object source supplies this tree even before the
+    // first write. It does not add a physical entry to enumeration.
+    empty_tree: Id<H>,
 }
 
 fn unquote(line: &[u8]) -> Option<Vec<u8>> {
@@ -137,7 +140,8 @@ impl<H: HashKind> ObjectStore<H> {
             }
         }
         alternatives(&root, &mut alternates, &root, 0)?;
-        Ok(Self { root, alternates, options: options.clone(), packs: pack::Packs::default() })
+        let empty_tree = fori_core::hash_object(ObjectKind::Tree, b"")?;
+        Ok(Self { root, alternates, options: options.clone(), packs: pack::Packs::default(), empty_tree })
     }
 
     pub fn dirs(&self) -> impl Iterator<Item = &Path> {
@@ -151,6 +155,12 @@ impl<H: HashKind> Reader<'_, H> {
         mut output: Option<&mut W>,
         mut prefix: impl FnMut(&mut W, ObjectKind, u64) -> Result<()>,
     ) -> Result<(ObjectKind, u64)> {
+        if *id == self.store.empty_tree {
+            if let Some(out) = output {
+                prefix(out, ObjectKind::Tree, 0)?;
+            }
+            return Ok((ObjectKind::Tree, 0));
+        }
         for refresh in [false, true] {
             // Once the caller has seen a prefix or any bytes, retrying would
             // splice two answers into one (or repeat a failed output write).
@@ -209,6 +219,9 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(self.indexes(false)?.iter().fold(0usize, |n, index| n.saturating_add(index.count)))
     }
     pub fn contains(&self, id: &Id<H>) -> Result<bool> {
+        if *id == self.empty_tree {
+            return Ok(true);
+        }
         for dir in self.dirs() {
             let path = loose_path(dir, id);
             if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {

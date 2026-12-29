@@ -197,7 +197,13 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
                     ignore_file.push(b'/');
                 }
                 ignore_file.extend_from_slice(b".gitignore");
-                cleaner.read_raw(&ignore_file, &mut data)?;
+                if cleaner.read_raw_stat(&ignore_file, &mut data)?.is_some_and(|s| s.mode & 0o170000 == 0o120000) {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "warning: unable to access '{}': Too many levels of symbolic links",
+                        String::from_utf8_lossy(&ignore_file)
+                    );
+                }
                 rules.push(base, OsStr::from_bytes(&ignore_file).into(), &data);
                 active.push(end);
             }

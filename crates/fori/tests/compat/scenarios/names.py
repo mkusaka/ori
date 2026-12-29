@@ -237,6 +237,9 @@ def invalid_tags(r):
     yield step('tag', '-m', 'invalid', 'HEAD')
     yield step('tag', '--', '-bad')
     yield step('tag', 'invalid..tag')
+    yield step('tag', '-d')
+    for option in ('--contains', '--no-contains', '--merged', '--no-merged', '--points-at'):
+        yield step('tag', option, 'missing')
     yield step('show-ref')
 
 
@@ -654,6 +657,11 @@ def packing(r):
     yield step('pack-refs', '--all', '--prune')
     yield step('refs', 'optimize', '--all')
     yield step('show-ref', '-d')
+    if not (r.cwd / '.git/reftable').is_dir():
+        r.setup('update-ref', 'refs/e-delete-0/foo', 'HEAD')
+        r.setup('pack-refs', '--all')
+        (r.cwd / '.git/refs/e-delete-0/foo/bar/baz').mkdir(parents=True)
+        yield step('update-ref', '--stdin', data=b'delete refs/e-delete-0/foo\n')
 
 
 def tags(r):

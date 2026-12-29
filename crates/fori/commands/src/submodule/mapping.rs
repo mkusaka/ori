@@ -1,91 +1,108 @@
 //! Parse the untrusted manifest as data only: never resolve includes, run
 //! update commands or feed its keys to the repository config loader.
 use crate::index_pack;
-use fori_core::{Error,RepoPath,Result};
-use fori_repo::{Config,Scope,Source};
-use rustix::fs::{open,Mode,OFlags};
-use std::{collections::HashMap,ffi::OsStr,fs,io::Read,os::unix::ffi::OsStrExt,path::{Path,PathBuf}};
+use fori_core::{Error, RepoPath, Result};
+use fori_repo::{Config, Scope, Source};
+use rustix::fs::{Mode, OFlags, open};
+use std::{
+    collections::HashMap,
+    ffi::OsStr,
+    fs,
+    io::Read,
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
 
-const MAX_SIZE:u64=16*1024*1024;
+const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
-pub(super) fn read(root:&Path)->Result<Option<Config>> {
-    let path=root.join(".gitmodules");
-    let fd=match open(&path,OFlags::RDONLY|OFlags::NOFOLLOW|OFlags::NONBLOCK|OFlags::CLOEXEC,Mode::empty()) {
-        Ok(fd)=>fd,
-        Err(rustix::io::Errno::NOENT)=>return Ok(None),
-        Err(e)=>return Err(Error::io("open",&path,e.into())),
+pub(super) fn read(root: &Path) -> Result<Option<Config>> {
+    let path = root.join(".gitmodules");
+    let fd = match open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(e) => return Err(Error::io("open", &path, e.into())),
     };
-    let file=fs::File::from(fd);
-    if !file.metadata().map_err(|e| Error::io("inspect",&path,e))?.is_file(){return Err(Error::invalid("expected a regular .gitmodules file"));}
-    let mut bytes=Vec::new();
-    if file.take(MAX_SIZE+1).read_to_end(&mut bytes).map_err(|e|Error::io("read",&path,e))? as u64>MAX_SIZE {
+    let file = fs::File::from(fd);
+    if !file.metadata().map_err(|e| Error::io("inspect", &path, e))?.is_file() {
+        return Err(Error::invalid("expected a regular .gitmodules file"));
+    }
+    let mut bytes = Vec::new();
+    if file.take(MAX_SIZE + 1).read_to_end(&mut bytes).map_err(|e| Error::io("read", &path, e))? as u64 > MAX_SIZE {
         return Err(Error::invalid(".gitmodules too large"));
     }
     parse(&bytes).map(Some)
 }
 
-pub(super) fn parse(bytes:&[u8])->Result<Config>{
-    if bytes.contains(&0){return Err(Error::invalid("NUL in .gitmodules"));}
-    index_pack::modules(bytes,&fori_odb::Fsck::default())?;
-    let mut cfg=Config::default();
-    cfg.parse(Source{scope:Scope::Local,file:None},bytes)?;
+pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
+    if bytes.contains(&0) {
+        return Err(Error::invalid("NUL in .gitmodules"));
+    }
+    index_pack::modules(bytes, &fori_odb::Fsck::default())?;
+    let mut cfg = Config::default();
+    cfg.parse(Source { scope: Scope::Local, file: None }, bytes)?;
     Ok(cfg)
 }
 
-pub(super) fn validate(raw:&[u8])->Result<()> {
-    RepoPath::checked(raw,true,true)?;
+pub(super) fn validate(raw: &[u8]) -> Result<()> {
+    RepoPath::checked(raw, true, true)?;
     if raw.starts_with(b"-") || raw.contains(&b'\\') || raw.contains(&b':') || raw.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid submodule name or path"));
     }
     Ok(())
 }
 
-pub(super) fn directory(root:&Path,raw:&[u8])->Result<PathBuf>{
+pub(super) fn directory(root: &Path, raw: &[u8]) -> Result<PathBuf> {
     validate(raw)?;
-    let mut path=root.to_owned();
-    for part in raw.split(|&c|c==b'/') {
+    let mut path = root.to_owned();
+    for part in raw.split(|&c| c == b'/') {
         path.push(OsStr::from_bytes(part));
-        match fs::symlink_metadata(&path){
-            Ok(m) if m.is_dir()=>(),
-            Ok(_)=>return Err(Error::invalid("submodule path is not a directory")),
-            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>(),
-            Err(e)=>return Err(Error::io("inspect",&path,e)),
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() => (),
+            Ok(_) => return Err(Error::invalid("submodule path is not a directory")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("inspect", &path, e)),
         }
     }
     Ok(path)
 }
 
 #[derive(Default)]
-pub(super) struct Mapping<'a>{
-    pub name:&'a [u8],
-    pub path:Option<&'a [u8]>,
-    pub url:Option<&'a [u8]>,
-    pub update:Option<&'a [u8]>,
+pub(super) struct Mapping<'a> {
+    pub name: &'a [u8],
+    pub path: Option<&'a [u8]>,
+    pub url: Option<&'a [u8]>,
+    pub update: Option<&'a [u8]>,
 }
 
-pub(super) fn by_path(cfg:&Config)->Result<HashMap<&[u8],Mapping<'_>>>{
-    let mut entries=HashMap::new();
-    for (_,key,value) in cfg.entries(){
-        let Some(rest)=key.strip_prefix(b"submodule.") else {continue};
-        let Some(dot)=rest.iter().rposition(|&c|c==b'.') else {continue};
-        let (name,field)=rest.split_at(dot);
+pub(super) fn by_path(cfg: &Config) -> Result<HashMap<&[u8], Mapping<'_>>> {
+    let mut entries = HashMap::new();
+    for (_, key, value) in cfg.entries() {
+        let Some(rest) = key.strip_prefix(b"submodule.") else { continue };
+        let Some(dot) = rest.iter().rposition(|&c| c == b'.') else { continue };
+        let (name, field) = rest.split_at(dot);
         validate(name)?;
-        let entry=entries.entry(name).or_insert_with(||Mapping{name,..Default::default()});
-        let dest=match field {
-            b".path"=>&mut entry.path,
-            b".url"=>&mut entry.url,
-            b".update"=>&mut entry.update,
-            _=>continue,
+        let entry = entries.entry(name).or_insert_with(|| Mapping { name, ..Default::default() });
+        let dest = match field {
+            b".path" => &mut entry.path,
+            b".url" => &mut entry.url,
+            b".update" => &mut entry.update,
+            _ => continue,
         };
-        let value=value.ok_or_else(||Error::invalid("missing submodule value"))?;
-        if value.is_empty() || value.iter().any(u8::is_ascii_control) || dest.replace(value).is_some(){return Err(Error::invalid("invalid or duplicate submodule value"));}
+        let value = value.ok_or_else(|| Error::invalid("missing submodule value"))?;
+        if value.is_empty() || value.iter().any(u8::is_ascii_control) || dest.replace(value).is_some() {
+            return Err(Error::invalid("invalid or duplicate submodule value"));
+        }
     }
-    let mut paths=HashMap::new();
-    for entry in entries.into_values(){
-        let Some(path)=entry.path else {continue};
+    let mut paths = HashMap::new();
+    for entry in entries.into_values() {
+        let Some(path) = entry.path else { continue };
         validate(path)?;
-        if !matches!(entry.update,None|Some(b"checkout"|b"merge"|b"rebase"|b"none")){return Err(Error::invalid("invalid submodule update strategy"));}
-        if paths.insert(path,entry).is_some(){return Err(Error::invalid("ambiguous submodule path"));}
+        if !matches!(entry.update, None | Some(b"checkout" | b"merge" | b"rebase" | b"none")) {
+            return Err(Error::invalid("invalid submodule update strategy"));
+        }
+        if paths.insert(path, entry).is_some() {
+            return Err(Error::invalid("ambiguous submodule path"));
+        }
     }
     Ok(paths)
 }
@@ -94,11 +111,28 @@ pub(super) fn by_path(cfg:&Config)->Result<HashMap<&[u8],Mapping<'_>>>{
 mod tests {
     use super::*;
     #[test]
-    fn untrusted_manifest(){
-        for raw in [b"../escape".as_slice(),b".GiT/x",b"/absolute",b"nested/../sibling",b"-option",b"C:\\dir",b"a//b",b"x\narg"] {assert!(validate(raw).is_err());}
-        for line in ["update = !echo unsafe", "url = -option", "path = ../outside", "url = https://host/%0afoo", "path = .git/config"] {
-            let text=format!("[submodule \"m\"]\n{line}\n");
-            assert!(parse(text.as_bytes()).and_then(|cfg|by_path(&cfg).map(drop)).is_err(),"{line}");
+    fn untrusted_manifest() {
+        for raw in [
+            b"../escape".as_slice(),
+            b".GiT/x",
+            b"/absolute",
+            b"nested/../sibling",
+            b"-option",
+            b"C:\\dir",
+            b"a//b",
+            b"x\narg",
+        ] {
+            assert!(validate(raw).is_err());
+        }
+        for line in [
+            "update = !echo unsafe",
+            "url = -option",
+            "path = ../outside",
+            "url = https://host/%0afoo",
+            "path = .git/config",
+        ] {
+            let text = format!("[submodule \"m\"]\n{line}\n");
+            assert!(parse(text.as_bytes()).and_then(|cfg| by_path(&cfg).map(drop)).is_err(), "{line}");
         }
     }
 }

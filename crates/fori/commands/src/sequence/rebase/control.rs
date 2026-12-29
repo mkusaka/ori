@@ -31,7 +31,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
         // Abort and quit use only the backend-independent basic state.
         // Never treat an ordinary am session as a rebase.
-        if !matches!(command, b"--abort" | b"--quit") {
+        if !matches!(command, b"--abort" | b"--quit" | b"--skip" | b"--continue") {
             return Err(Error::unsupported("apply backend rebase recovery"));
         }
     }
@@ -91,7 +91,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let old = revision::tree(&objects, original, &mut Vec::new())?;
         merge::preflight::target(ctx, &objects, tree, old, None)?;
         let restore = saved.map(|id| merge::restore::Restore::plan(ctx, &objects, id, old)).transpose()?;
-        if !switch::transition(ctx, &objects, Some(tree), old, switch::Operation::Discard, true)? {
+        if !switch::transition(
+            ctx,
+            &objects,
+            Some(tree),
+            old,
+            (switch::Operation::Discard, switch::Ignored::Overwrite),
+            true,
+        )? {
             return Ok(ExitStatus::Failure);
         }
         let hex = original.hex();
@@ -112,6 +119,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         labels.finish(ctx, &*refs)?;
         remove()?;
         return Ok(ExitStatus::Success);
+    }
+    if apply {
+        let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree } };
+        return session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip");
     }
     let amend = read(&dir, "amend")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     for name in [
@@ -159,8 +170,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if !skip && tree != base && ids.first().is_some_and(|s| s.mode != super::fold::Mode::Pick) {
         return Err(Error::unsupported("fixup of unresolved commit"));
     }
-    if !skip && tree != base && (amend.is_some() || target.is_none()) {
-        return Err(Error::unsupported("staged amendment or detached resolution"));
+    if !skip && tree != base && amend.is_some() {
+        return Err(Error::unsupported("staged amendment"));
     }
     let mut chain = prepare(ctx, &machine, &request, Ready { tip, tree: base }, pending, (&ids, &journal), base)?;
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;

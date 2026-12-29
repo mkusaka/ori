@@ -177,7 +177,7 @@ fn checked<H: HashKind>(
             };
             let applied = match scanned {
                 Some(scanned) => switch::discard_scanned(ctx, &objects, tree, scanned)?,
-                None => switch::transition(ctx, &objects, from, tree, op, true)?,
+                None => switch::transition(ctx, &objects, from, tree, (op, switch::Ignored::Overwrite), true)?,
             };
             if !applied {
                 return Err(Error::invalid(format!(

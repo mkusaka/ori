@@ -1,4 +1,4 @@
-use super::options::{Options, Output};
+use super::options::{Groups, Options, Output, Term};
 use crate::output_error;
 use fori_core::Result;
 use memchr::{memchr, memrchr};
@@ -20,7 +20,7 @@ pub(super) struct Candidate<'a> {
 impl Options {
     fn next(&self, line: &[u8], start: usize) -> Result<Option<Range<usize>>> {
         let mut best: Option<Range<usize>> = None;
-        for (_, pattern) in self.groups.iter().flatten() {
+        for pattern in &self.patterns {
             if let Some(span) = pattern.find(line, start)?
                 && best
                     .as_ref()
@@ -56,19 +56,26 @@ impl Options {
         Ok(())
     }
 
-    fn select(&self, line: &[u8], mut seen: Option<&mut [bool]>) -> Result<Option<usize>> {
+    fn evaluate(&self, groups: &Groups, line: &[u8], mut seen: Option<&mut [bool]>, col: &mut usize) -> Result<bool> {
         let mut any = false;
-        let mut col = usize::MAX;
-        for (i, group) in self.groups.iter().enumerate() {
+        for (i, group) in groups.iter().enumerate() {
             let mut all = true;
-            for (not, pattern) in group {
-                let found = pattern.find(line, 0)?;
-                if found.is_some() == *not {
+            for (not, term) in group {
+                let hit = match term {
+                    Term::Leaf(id) => {
+                        let p =
+                            self.patterns.get(*id).ok_or_else(|| fori_core::Error::invalid("missing grep pattern"))?;
+                        let found = p.find(line, 0)?;
+                        if let Some(span) = &found {
+                            *col = (*col).min(span.start);
+                        }
+                        found.is_some()
+                    }
+                    Term::Nested(nested) => self.evaluate(nested, line, None, col)?,
+                };
+                if hit == *not {
                     all = false;
                     break;
-                }
-                if let Some(span) = found {
-                    col = col.min(span.start);
                 }
             }
             any |= all;
@@ -79,6 +86,12 @@ impl Options {
                 break;
             }
         }
+        Ok(any)
+    }
+
+    fn select(&self, line: &[u8], seen: Option<&mut [bool]>) -> Result<Option<usize>> {
+        let mut col = usize::MAX;
+        let any = self.evaluate(&self.groups, line, seen, &mut col)?;
         Ok((any != self.invert).then_some(if col == usize::MAX { 1 } else { col.saturating_add(1) }))
     }
 
@@ -128,8 +141,19 @@ impl Options {
     // Reject an entire file before attribute lookup, binary detection and
     // path quoting. A proven miss can still produce output for -L.
     pub(super) fn candidate<'a>(&self, data: &'a [u8]) -> Option<Candidate<'a>> {
-        let possible = self.invert || self.groups.iter().any(|g| g.iter().all(|(neg, p)| *neg || p.possible(data)));
+        let possible = self.invert || self.possible(&self.groups, data);
         (possible || (!self.all && self.output == Output::Names(false))).then_some(Candidate { data, possible })
+    }
+
+    fn possible(&self, groups: &Groups, data: &[u8]) -> bool {
+        groups.iter().any(|g| {
+            g.iter().all(|(neg, term)| {
+                *neg || match term {
+                    Term::Leaf(id) => self.patterns.get(*id).is_none_or(|p| p.possible(data)),
+                    Term::Nested(nested) => self.possible(nested, data),
+                }
+            })
+        })
     }
 
     pub(super) fn search(

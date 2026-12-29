@@ -65,7 +65,9 @@ pub struct Counts {
 }
 
 impl<H: HashKind> History<'_, H> {
-    pub(crate) fn ancestors(&mut self, tips: &[Id<H>], stop: Option<Position>) -> Result<HashSet<Position>> {
+    /// Ancestors including the tips. With a stop, only membership of that
+    /// position is guaranteed: the traversal can terminate as soon as it is found.
+    pub fn ancestors(&mut self, tips: &[Id<H>], stop: Option<Position>) -> Result<HashSet<Position>> {
         let floor = match stop {
             Some(p) => self.get(p)?.generation,
             None => 0,

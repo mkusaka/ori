@@ -354,6 +354,45 @@ while read old new ref; do echo "$1:$ref:$state" >>hook-log; done
         r.setup('fsck', '--full', '--strict')
 
 
+def existing_tag_targets(r):
+    # Git t5515: br-config-explicit fetches into a clone after dropping
+    # its branches and tags, not into an empty object database.
+    r.env.update(GIT_AUTHOR_NAME='A U Thor', GIT_AUTHOR_EMAIL='author@example.com',
+                 GIT_COMMITTER_NAME='C O Mitter', GIT_COMMITTER_EMAIL='committer@example.com',
+                 GIT_AUTHOR_DATE='2006-06-26 00:00:00 +0000', GIT_COMMITTER_DATE='2006-06-26 00:00:00 +0000')
+    content = b''
+    for name in ('one', 'two', 'three', 'main'):
+        content += (('original' if name == 'one' else name)+'\n').encode()
+        r.write('file', content)
+        r.setup('add', 'file')
+        r.setup('commit', '-qm', name.title())
+        if name != 'main':
+            r.setup('branch', name)
+        if name == 'one':
+            r.setup('tag', 'tag-one')
+            r.setup('tag', 'tag-one-tree', 'HEAD^{tree}')
+        else:
+            r.setup('tag', '-a', '-m', 'Tag '+name.title(), 'tag-'+name)
+        if name == 'three':
+            r.setup('tag', '-a', '-m', 'Tag Three file', 'tag-three-file', 'HEAD^{tree}:file')
+    r.setup('checkout', '-q', 'three')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('clone', '-q', '--ref-format='+refs, '.', 'cloned')
+    def dst(*args):
+        return r.setup('-C', 'cloned', *args)
+    dst('config', 'remote.origin.url', '../.git/')
+    dst('config', 'remote.config-explicit.url', '../.git/')
+    for branch in ('main','one','two','three'):
+        src = branch if branch == 'two' else 'refs/heads/'+branch
+        dst('config', '--add', 'remote.config-explicit.fetch', src+':remotes/rem/'+branch)
+    dst('config', 'branch.br-config-explicit.remote', 'config-explicit')
+    dst('symbolic-ref', 'HEAD', 'refs/heads/br-config-explicit')
+    for ref in dst('for-each-ref', '--format=%(refname)', 'refs/heads', 'refs/remotes/rem', 'refs/tags').splitlines():
+        dst('update-ref', '-d', ref.decode())
+    yield step('-C', 'cloned', 'fetch')
+    dst('fsck', '--full', '--strict')
+
+
 def legacy_remote(r):
     seed(r)
     r.setup('clone', '--no-local', '-q', '.', '../source')
@@ -469,6 +508,21 @@ def init_templates(r):
     yield step('-C', '../work', 'init', '-q', '--template=')
     yield step('-C', '../work', 'init', '-q', '--template=', '--separate-git-dir=../moved/.git')
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
+
+
+def clone_worktree(r):
+    r.write('file', b'incoming\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'initial')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    (r.base/'admin').mkdir()
+    r.env['GIT_WORK_TREE'] = '../worktree'
+    yield step('clone', '--template=', '--ref-format='+refs, '.', '../admin/.git')
+    del r.env['GIT_WORK_TREE']
+    assert (r.base/'admin/.git/config').is_file() and (r.base/'worktree/file').read_bytes() == b'incoming\n'
+    assert not (r.base/'worktree/.git').exists()
+    r.setup('--git-dir=../admin/.git', 'fsck', '--full', '--strict')
+    assert not r.setup('--git-dir=../admin/.git', 'status', '--porcelain')
 
 
 def clone_repo(r, ssh=False):
@@ -590,6 +644,23 @@ def mapped(r, ssh=False):
     r.setup('-C', '../source', 'branch', '-D', 'nested/topic')
     r.setup('config', 'remote.up.prune', 'true')
     yield step('fetch', '--porcelain', 'up')
+    r.setup('fsck', '--full', '--strict')
+
+
+def initial_obstruction(r, ignored=False):
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
+    for name in ('a', 'b'):
+        r.write('../src/'+name, b'incoming\n')
+    r.setup('-C', '../src', 'add', 'a', 'b')
+    r.setup('-C', '../src', 'commit', '-qm', 'initial')
+    r.setup('remote', 'add', 'origin', '../src')
+    r.write('a', b'local\n')
+    if ignored:
+        r.write('.git/info/exclude', b'/a\n')
+    yield step('pull', '-q', '--ff-only', '--no-stat', 'origin', 'main')
+    assert (r.root/'a').read_bytes() == b'local\n' and not (r.root/'b').exists()
+    assert not r.setup('for-each-ref', 'refs/heads') and not r.setup('ls-files')
+    assert r.setup('rev-parse', 'origin/main') == r.setup('-C', '../src', 'rev-parse', 'HEAD')
     r.setup('fsck', '--full', '--strict')
 
 
@@ -783,7 +854,7 @@ if test -f veto; then exit 1; fi
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.worktree': clone_worktree, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
@@ -793,10 +864,12 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
+         'fetch.existing-tag-targets': existing_tag_targets,
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
+         'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
          'fetch.uploadpack': custom_upload,
          'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),

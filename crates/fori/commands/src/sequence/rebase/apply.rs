@@ -1,0 +1,188 @@
+//! Recover the final am resolution and an independently applicable tail.
+//! Rebase mail identifies the original commit in its envelope, unlike am.
+use super::{Action, Hook, Options, Ready, Replay, message, plan, record, rewrite, update};
+use crate::{Context, ExitStatus, effects::sequence as state, merge, revision, sequence::resume::read, switch};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_history::Commit;
+use fori_odb::ObjectStore;
+use fori_refs::{Change, Expected, RefName, RefStore};
+use std::{fs, path::Path};
+
+pub(super) struct Session<'a, H: HashKind> {
+    pub dir: &'a Path,
+    pub branch: &'a [u8],
+    pub original: Id<H>,
+    pub onto: Id<H>,
+    pub before: Ready<H>,
+}
+impl<H: HashKind> Session<'_, H> {
+    pub(super) fn resume(
+        self,
+        ctx: &mut Context<'_>,
+        objects: &ObjectStore<H>,
+        refs: &dyn RefStore<H>,
+        index: &fori_index::Image<H>,
+        skip: bool,
+    ) -> Result<ExitStatus> {
+        let Self { dir, branch, original, onto, before } = self;
+        let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
+        let next = revision::number(required("next")?.trim_ascii())?;
+        let last = revision::number(required("last")?.trim_ascii())?;
+        if next == 0 || next > last || last > 9999 {
+            return Err(Error::unsupported("apply mail numbering"));
+        }
+        if !required("apply-opt")?.trim_ascii().is_empty()
+            || read(dir, "autostash")?.is_some()
+            || crate::rerere::enabled(ctx)?
+            || ctx.repo.config.boolean("commit.gpgsign", false)?
+        {
+            return Err(Error::unsupported("apply rebase options"));
+        }
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        for hook in ["applypatch-msg", "pre-applypatch", "post-applypatch"] {
+            if hooks.find(hook).is_some() || hooks.configured(hook)?.next().is_some() {
+                return Err(Error::unsupported("apply rebase hooks"));
+            }
+        }
+        let source = Id::<H>::parse(required("original-commit")?.trim_ascii())?;
+        if refs.resolve(RefName::new(b"REBASE_HEAD")?)?.id != Some(source)
+            || Id::<H>::parse(required("abort-safety")?.trim_ascii())? != before.tip
+        {
+            return Err(Error::invalid("apply rebase head changed"));
+        }
+        let quiet = required("quiet")?.trim_ascii() == b"t";
+        let mut rewritten = read(dir, "rewritten")?.unwrap_or_default();
+        let minimum = revision::minimum(&ctx.repo.config, objects)?;
+        let hex = onto.hex();
+        let short = revision::abbreviated(objects, onto, &hex, minimum)?;
+        let mut raw = Vec::new();
+        objects.read(&source, &mut raw)?;
+        let commit = Commit::<H>::parse(&raw)?;
+        let author =
+            commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing rebase author"))?;
+        let text = required("final-commit")?;
+        let (base, mut pending) =
+            if skip { (before.tree, Default::default()) } else { plan::preview_index(ctx, objects, index)? };
+        if !skip && base == before.tree {
+            return Err(Error::invalid("No changes - did you forget to use 'git add'?"));
+        }
+        let machine = Replay {
+            objects,
+            refs,
+            action: Action::Pick,
+            opts: Options::default(),
+            minimum,
+            strategy: merge::settings(&ctx.repo.config)?,
+            rerere: false,
+        };
+        let attrs = fori_index::Image::empty();
+        let mut integrate = merge::replay_trees(&ctx.repo, objects, &attrs, base)?;
+        let mut tail = Vec::new();
+        let mut tree = base;
+        for number in next.saturating_add(1)..=last {
+            let mail = required(&format!("{number:04}"))?;
+            let name = mail
+                .strip_prefix(b"From ")
+                .and_then(|s| s.split(|b| *b == b' ').next())
+                .ok_or_else(|| Error::corrupt("invalid rebase envelope"))?;
+            let id = Id::<H>::parse(name)?;
+            let step = plan::prepare(ctx, &machine, tree, id, &mut pending, &mut integrate)?;
+            if !step.merged.plan.clean() || !step.output.is_empty() || step.merged.root == tree {
+                return Err(Error::unsupported("apply tail requires three-way resolution"));
+            }
+            tree = step.merged.root;
+            tail.push((number, id, step));
+        }
+        drop(integrate);
+        let mut tip = before.tip;
+        if skip {
+            if !switch::transition(
+                ctx,
+                objects,
+                None,
+                before.tree,
+                (switch::Operation::Merge, switch::Ignored::Overwrite),
+                true,
+            )? {
+                return Ok(ExitStatus::Failure);
+            }
+            // The outer reset and the am child each clear branch state.
+            for _ in 0..2 {
+                switch::clear_state(ctx, refs, &ctx.repo.config.committer()?)?;
+            }
+        } else {
+            if !quiet {
+                ctx.line(&[b"Applying: ".as_slice(), message::subject(&text)].concat())?;
+            }
+            let candidate = crate::commit::prepare(ctx, objects, false)?;
+            if candidate.tree != base {
+                return Err(Error::invalid("index changed during rebase"));
+            }
+            tip = publish(ctx, &machine, tip, base, author, &text)?;
+        }
+        rewrite(&mut rewritten, source, tip);
+        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+        let mut visible = base;
+        for (number, id, step) in tail {
+            let mut bytes = Vec::new();
+            if objects.read(&id, &mut bytes)? != ObjectKind::Commit {
+                return Err(Error::corrupt("invalid rebase source"));
+            }
+            let original = Commit::<H>::parse(&bytes)?;
+            let author = original
+                .headers()
+                .find_map(|h| h.value(b"author"))
+                .ok_or_else(|| Error::corrupt("missing mail author"))?;
+            for (file, value) in
+                [("next", number.to_string()), ("abort-safety", tip.to_string()), ("original-commit", id.to_string())]
+            {
+                state::state(ctx, &format!("rebase-apply/{file}"), format!("{value}\n").as_bytes())?;
+            }
+            state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
+            state::operation_head(ctx, refs, b"REBASE_HEAD", Some(id))?;
+            if !quiet {
+                ctx.line(&[b"Applying: ".as_slice(), message::subject(original.message())].concat())?;
+            }
+            step.install(objects, &pending)?;
+            if !switch::transition(
+                ctx,
+                objects,
+                Some(visible),
+                step.merged.root,
+                (switch::Operation::Integrate, switch::Ignored::Preserve),
+                true,
+            )? {
+                return Ok(ExitStatus::Failure);
+            }
+            visible = step.merged.root;
+            tip = publish(ctx, &machine, tip, visible, author, original.message())?;
+            rewrite(&mut rewritten, id, tip);
+            state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+        }
+        state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
+        let _ = ctx.hook(Hook::Rebased(&rewritten));
+        if branch != b"detached HEAD" {
+            let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", short].concat();
+            update(ctx, refs, branch, Expected::Id(original), Change::Set(tip), &log)?;
+            let log = [b"rebase (finish): returning to ".as_slice(), branch].concat();
+            update(ctx, refs, b"HEAD", Expected::Id(tip), Change::Symbolic(RefName::new(branch)?), &log)?;
+        }
+        state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
+        state::finish_merge(ctx, refs)?;
+        fs::remove_dir_all(dir).map_err(|e| Error::io("remove", dir, e))?;
+        Ok(ExitStatus::Success)
+    }
+}
+fn publish<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    parent: Id<H>,
+    tree: Id<H>,
+    author: &[u8],
+    text: &[u8],
+) -> Result<Id<H>> {
+    let id = record::write(ctx, machine.objects, tree, &[parent], author, text)?;
+    let log = [b"rebase (pick): ".as_slice(), message::subject(text)].concat();
+    update(ctx, machine.refs, b"HEAD", Expected::Id(parent), Change::Set(id), &log)?;
+    Ok(id)
+}

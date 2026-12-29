@@ -272,7 +272,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Err(Error::invalid("HEAD changed during initial pull"));
         }
         let tree = revision::tree(&objects, next, &mut Vec::new())?;
-        if !switch::transition(ctx, &objects, None, tree, switch::Operation::Switch, false)? {
+        if !switch::initial_pull(ctx, &objects, tree)? {
             return Ok(ExitStatus::Failure);
         }
         let edit = Edit {

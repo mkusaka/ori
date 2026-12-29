@@ -5,7 +5,7 @@ use fori_odb::{ObjectStore, Prefix};
 use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
 
-mod push;
+pub(super) mod push;
 
 pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
     refs_with_sync(layout, false)

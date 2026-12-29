@@ -347,10 +347,29 @@ fn list<H: HashKind>(
     let mut points = Vec::new();
     let mut tests = Vec::new();
     for &(test, name) in &q.tests {
-        if test == Test::Point {
-            points.push(revision::resolve::<H>(ctx, name)?.id);
+        let result = if test == Test::Point {
+            revision::resolve::<H>(ctx, name).map(|r| r.id)
         } else {
-            tests.push((test, ranges::commit(ctx, &store, name)?));
+            ranges::commit(ctx, &store, name)
+        };
+        match result {
+            Ok(id) if test == Test::Point => points.push(id),
+            Ok(id) => tests.push((test, id)),
+            Err(e)
+                if q.tags.is_some()
+                    && matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") =>
+            {
+                let name = String::from_utf8_lossy(name);
+                match test {
+                    Test::Merged | Test::Unmerged => {
+                        return Err(Error::invalid(format!("malformed object name {name}")));
+                    }
+                    Test::Point => eprintln!("error: malformed object name '{name}'"),
+                    _ => eprintln!("error: malformed object name {name}"),
+                }
+                return Ok(ExitStatus::Usage);
+            }
+            Err(e) => return Err(e),
         }
     }
     if needs_tracking || !tests.is_empty() {

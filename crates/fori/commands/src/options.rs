@@ -57,6 +57,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let mut pagination = None;
     let mut bare = false;
     let mut exec_path = None;
+    let mut attr_source = None;
     let (name, driver) = loop {
         let Some(arg) = args.next() else {
             crate::help::overview(out)?;
@@ -127,6 +128,11 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             bytes if bytes.starts_with(b"--work-tree=") => {
                 worktree = bytes.strip_prefix(b"--work-tree=").map(|v| Path::new(OsStr::from_bytes(v)).to_owned())
             }
+            value if value.starts_with(b"--attr-source=") => {
+                let mut source = OsString::from("--source=");
+                source.push(OsStr::from_bytes(value.strip_prefix(b"--attr-source=").unwrap_or_default()));
+                attr_source = Some(source);
+            }
             b"--bare" => bare = true,
             b"--no-optional-locks" => optional_locks = false,
             b"--no-pager" | b"-P" => pagination = Some(false),
@@ -146,6 +152,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             }
             name => match COMMANDS.iter().find(|(key, _)| *key == name) {
                 Some((_, driver)) => break (name, *driver),
+                None if attr_source.is_some() => {
+                    return Err(Error::unsupported("attribute source for external command"));
+                }
                 None => {
                     let options = DiscoverOptions {
                         git_dir: git_dir.as_deref().map(Path::new),
@@ -164,6 +173,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    if attr_source.is_some() && !matches!(name, b"check-attr" | b"grep") {
+        return Err(Error::unsupported("global attribute source"));
+    }
     if name == b"rev-parse" {
         if let [flag, rest @ ..] = args.as_slice()
             && flag == "--parseopt"
@@ -228,13 +240,27 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                     && worktree.is_none()
                     && matches!(error.reason(),fori_core::Reason::Invalid(message) if message=="not a git repository") =>
             {
+                if name == b"grep" && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some()) {
+                    return Err(Error::invalid("cannot use --attr-source or GIT_ATTR_SOURCE without repo"));
+                }
                 return standalone(fallback, out);
             }
             Err(error) => return Err(error),
         },
     };
     // Git git.c:run_builtin normalizes argv after discovery, using the local policy.
-    let args = fori_repo::precompose_args(&repo.config, args.as_slice())?;
+    let mut sourced;
+    let words = if let Some(source) = attr_source {
+        if name != b"check-attr" {
+            return Err(Error::unsupported("grep with global attribute source"));
+        }
+        sourced = vec![source];
+        sourced.extend_from_slice(args.as_slice());
+        &sourced[..]
+    } else {
+        args.as_slice()
+    };
+    let args = fori_repo::precompose_args(&repo.config, words)?;
     repo.optional_locks = optional_locks;
     let root = repo.layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(&cwd);
     let pager = crate::pager::select(&repo.config, name, &args, pagination, root)?;

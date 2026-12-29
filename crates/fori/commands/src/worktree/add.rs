@@ -110,8 +110,8 @@ enum RelativeLinks {
 
 // Repository format comes from the common config alone, never a command
 // override. An unknown v0 extension could make a v1 repository unreadable.
-fn link_format(ctx: &Context<'_>) -> Result<Option<RelativeLinks>> {
-    if !ctx.repo.config.boolean("worktree.userelativepaths", false)? {
+fn link_format(ctx: &Context<'_>, relative: bool) -> Result<Option<RelativeLinks>> {
+    if !relative {
         return Ok(None);
     }
     let file = ctx.repo.layout.common_dir.join("config");
@@ -134,6 +134,30 @@ fn link_format(ctx: &Context<'_>) -> Result<Option<RelativeLinks>> {
     }))
 }
 
+fn has_refs<H: HashKind>(store: &dyn RefStore<H>, prefix: &[u8]) -> Result<bool> {
+    let mut page = fori_refs::RefPage::default();
+    store.read_batch(fori_refs::Query::Prefix { prefix, after: None }, &mut page)?;
+    Ok(page.rows().next().is_some())
+}
+
+fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path) -> Result<()> {
+    if !ctx.repo.config.boolean("advice.worktreeaddorphan", true)? {
+        return Ok(());
+    }
+    let path = path.strip_prefix(&ctx.cwd).unwrap_or(path);
+    let flag = branch.map(|b| format!(" -b {}", b.to_string_lossy())).unwrap_or_default();
+    eprintln!("hint: If you meant to create a worktree containing a new unborn branch");
+    eprintln!("hint: (branch with no commits) for this repository, you can do so");
+    eprintln!(
+        "hint: using the --orphan flag:\nhint:\nhint:     git worktree add --orphan{flag} {}\nhint:",
+        path.display()
+    );
+    if ctx.repo.config.get("advice.worktreeaddorphan").is_none() {
+        eprintln!("hint: Disable this message with \"git config set --global advice.worktreeAddOrphan false\"");
+    }
+    Ok(())
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut detach, mut replace, mut checkout, mut quiet) = (false, false, true, false);
     let mut create = None;
@@ -145,11 +169,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let mut reason = None;
     let mut track = None;
     let mut guess = ctx.repo.config.boolean("worktree.guessremote", false)?;
+    let mut relative = ctx.repo.config.boolean("worktree.userelativepaths", false)?;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {
             b"--detach" | b"-d" => detach = true,
             b"--orphan" => orphan = true,
+            b"--relative-paths" => relative = true,
+            b"--no-relative-paths" => relative = false,
             b"--force" | b"-f" => force = force.saturating_add(1),
             b"-ff" => force = 2,
             b"--checkout" => checkout = true,
@@ -199,7 +226,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if reason.is_some() && !locked {
         return Err(Error::invalid("the option '--reason' requires '--lock'"));
     }
-    let relative = link_format(ctx)?;
+    let relative = link_format(ctx, relative)?;
     for key in ["core.sparsecheckout", "extensions.worktreeconfig", "submodule.recurse"] {
         if ctx.repo.config.boolean(key, false)? {
             return Err(Error::unsupported("worktree add configuration"));
@@ -219,6 +246,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let mut start = rev.unwrap_or(OsStr::new("HEAD"));
     let mut branch_name = None;
+    let explicit_branch = create;
     let remote;
     if !detach && create.is_none() && !orphan {
         let short = rev.unwrap_or(basename);
@@ -247,12 +275,32 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     if track.is_some() && create.is_none() {
         return Err(Error::invalid("--track requires a new branch"));
     }
-    if !orphan
-        && create.is_some()
-        && start == "HEAD"
-        && rev.is_none()
-        && store.resolve(RefName::new(b"HEAD")?)?.id.is_none()
-    {
+    if !orphan && start == "HEAD" && store.resolve(RefName::new(b"HEAD")?)?.id.is_none() {
+        let local = has_refs(&*store, b"refs/heads/")?;
+        if local && !quiet {
+            eprintln!("warning: HEAD points to an invalid (or orphaned) reference.\n");
+        }
+        let check_remote = !local && !detach && rev.is_none() && explicit_branch.is_none() && guess;
+        let fetched = check_remote && has_refs(&*store, b"refs/remotes/")?;
+        if check_remote
+            && !fetched
+            && force == 0
+            && ctx
+                .repo
+                .config
+                .entries()
+                .any(|(_, key, _)| key.starts_with(b"remote.") && (key.ends_with(b".url") || key.ends_with(b".fetch")))
+        {
+            return Err(Error::invalid(
+                "No local or remote refs exist despite at least one remote\npresent, stopping; use 'add -f' to override or fetch a remote first",
+            ));
+        }
+        if local || fetched || detach || rev.is_some() {
+            if !quiet && rev.is_none() {
+                orphan_hint(ctx, explicit_branch, &path)?;
+            }
+            return Err(Error::invalid("invalid reference: HEAD"));
+        }
         if !quiet {
             eprintln!("No possible source branch, inferring '--orphan'");
         }
@@ -419,7 +467,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         };
         if orphan {
             let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-            crate::switch::transition(&child, &objects, None, empty, crate::switch::Operation::Discard, true)?;
+            crate::switch::transition(
+                &child,
+                &objects,
+                None,
+                empty,
+                (crate::switch::Operation::Discard, crate::switch::Ignored::Overwrite),
+                true,
+            )?;
             crate::switch::clear_state(&child, &*child_store, &committer)?;
         } else {
             let mut options = vec![OsString::from("--hard")];

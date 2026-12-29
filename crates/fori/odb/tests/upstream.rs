@@ -275,6 +275,19 @@ fn loose<H: HashKind>() -> Test {
     let opts =
         StoreOptions { shared_repository: -0o660, fsync_loose: true, compression: Some(9), ..Default::default() };
     let store = ObjectStore::<H>::open(repo.objects(), &opts)?;
+    let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
+    assert!(store.contains(&empty)?);
+    assert_eq!(store.header(&empty)?, (ObjectKind::Tree, 0));
+    let mut body = vec![1];
+    assert_eq!(store.reader().read(&empty, &mut body)?, ObjectKind::Tree);
+    assert!(body.is_empty());
+    assert_eq!(store.storage(&empty)?, (0, Id::null()));
+    assert!(store.all_ids()?.is_empty());
+    let answer = repo.git(
+        &["cat-file", "--batch-check=%(objecttype) %(objectsize) %(objectsize:disk)"],
+        format!("{empty}\n").as_bytes(),
+    );
+    assert_eq!(answer, b"tree 0 0\n");
     let mut tx = store.transaction();
     let staged = tx.write(ObjectKind::Blob, b"filtered")?;
     assert!(!store.contains(&staged)?);

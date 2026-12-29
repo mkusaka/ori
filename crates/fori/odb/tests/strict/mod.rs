@@ -59,9 +59,22 @@ fn check<H: HashKind>() -> Test {
     let source = Repo::new::<H>("strict-source")?;
     let target = Repo::new::<H>("strict-target")?;
     let store = ObjectStore::<H>::open(target.objects(), &Default::default())?;
-    let tree = source.git(&["mktree"], b"");
-    let tree = Id::<H>::parse(tree.trim_ascii())?;
     let who = "A <a@example.org> 1000000000 +0000";
+    // The empty tree is virtual. Both receivers must accept a commit
+    // referring to it without the tree being sent in the pack.
+    let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
+    let body = format!("tree {empty}\nauthor {who}\ncommitter {who}\n\nempty\n");
+    let id = source.git(&["hash-object", "-t", "commit", "-w", "--stdin"], body.as_bytes());
+    let pack = source.git(&["pack-objects", "--stdout"], &id);
+    let oracle = Repo::new::<H>("strict-virtual")?;
+    oracle.git(&["index-pack", "--stdin", "--strict"], &pack);
+    let opts = ReceiveOptions { strict: true, ..Default::default() };
+    drop(store.receive(&pack[..], &opts)?.verify_tips(&mut &store, &[Id::parse(id.trim_ascii())?])?);
+    // Preserve the missing-tree checks below with a real, nonempty tree.
+    let linked = Id::<H>::parse(id.trim_ascii())?;
+    let entry = [b"160000 sub\0".as_slice(), linked.as_bytes()].concat();
+    let tree = source.git(&["hash-object", "-t", "tree", "-w", "--stdin"], &entry);
+    let tree = Id::<H>::parse(tree.trim_ascii())?;
     let commit = format!("tree {tree}\nauthor {who}\ncommitter {who}\n\nmessage\n");
     let raw = source.git(&["hash-object", "-t", "commit", "-w", "--stdin"], commit.as_bytes());
     let commit = Id::<H>::parse(raw.trim_ascii())?;
@@ -79,7 +92,7 @@ fn check<H: HashKind>() -> Test {
     let shallow = source.git(&["pack-objects", "--stdout"], format!("{tip}\n{tree}\n").as_bytes());
     assert!(store.receive(&shallow[..], &opts)?.verify_tips(&mut &store, &[tip]).is_err());
     drop(store.receive(&shallow[..], &opts)?.verify_tips(&mut boundary, &[tip])?);
-    assert_eq!(store.write(ObjectKind::Tree, b"")?, tree);
+    assert_eq!(store.write(ObjectKind::Tree, &entry)?, tree);
     assert!(store.receive(&pack[..], &Default::default())?.verify_tips(&mut &store, &[Id::null()]).is_err());
     let checked = store.receive(&pack[..], &opts)?.verify_tips(&mut &store, &[commit, tree])?;
     assert!(checked.contains(&commit));

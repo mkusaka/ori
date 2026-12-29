@@ -120,6 +120,30 @@ impl<H: HashKind> View<'_, H> {
         Err(Error::corrupt("too many symbolic reference levels"))
     }
 
+    // Stack additions are reserved for update targets, not for every stack
+    // consulted during resolution. A checked-out branch also logs to HEAD.
+    fn stacks(&self, tx: &Transaction<'_, H>) -> Result<(bool, bool)> {
+        let mut shared = false;
+        let mut private = false;
+        for edit in tx.edits {
+            let original = edit.name.as_bytes();
+            let name = if edit.follow == Follow::Dereference {
+                let (aliases, terminal, _) = self.follow(original)?;
+                for alias in aliases {
+                    private |= local(alias);
+                    shared |= !local(alias);
+                }
+                terminal
+            } else {
+                original
+            };
+            private |= local(name)
+                || matches!(self.current.refs.get(b"HEAD".as_slice()), Some((_, Target::Symbolic(s))) if s == name);
+            shared |= !local(name);
+        }
+        Ok((shared, private))
+    }
+
     fn plan(
         &self,
         tx: &Transaction<'_, H>,
@@ -475,14 +499,24 @@ impl<H: HashKind> Reftable<H> {
             return Ok(prepared);
         }
         let shared = self.common.as_deref().unwrap_or(self);
-        let list = self.settings.timeout.take(&shared.dir.join("tables.list"))?;
+        let linked = self.common.is_some();
+        let (need_shared, need_private) = if linked {
+            View { current: self.snapshot()?.as_ref(), shared: shared.snapshot()?.as_ref() }.stacks(&tx)?
+        } else {
+            (true, false)
+        };
+        let list = need_shared.then(|| self.settings.timeout.take(&shared.dir.join("tables.list"))).transpose()?;
         let current_lock =
-            self.common.as_ref().map(|_| self.settings.timeout.take(&self.dir.join("tables.list"))).transpose()?;
+            need_private.then(|| self.settings.timeout.take(&self.dir.join("tables.list"))).transpose()?;
         let snapshot = shared.snapshot()?;
-        let current = if current_lock.is_some() { self.snapshot()? } else { snapshot.clone() };
+        let current = linked.then(|| self.snapshot()).transpose()?;
+        let current = current.as_ref().unwrap_or(&snapshot);
+        let view = View { current, shared: &snapshot };
+        if linked && view.stacks(&tx)? != (need_shared, need_private) {
+            return Err(Error::invalid("reference target changed during update"));
+        }
         let overflow = || Error::corrupt("update index overflow");
-        let index = snapshot.max.checked_add(1).ok_or_else(overflow)?;
-        let view = View { current: &current, shared: &snapshot };
+        let index = if need_shared { snapshot.max } else { current.max }.checked_add(1).ok_or_else(overflow)?;
         let (mut delta, lines) = view.plan(&tx, index, self.settings, None)?;
         let mut publications = Vec::new();
         if let Some(lock) = current_lock {
@@ -495,9 +529,13 @@ impl<H: HashKind> Reftable<H> {
                 let key = if line.is_some() { Reverse(local_index) } else { rev };
                 private.logs.insert((name, key), line);
             }
-            publications.push(self.pending(lock, &current, local_index, &private, self.settings)?);
+            publications.push(self.pending(lock, current, local_index, &private, self.settings)?);
         }
-        publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
+        if let Some(list) = list {
+            publications.push(shared.pending(list, &snapshot, index, &delta, self.settings)?);
+        } else if !delta.refs.is_empty() || !delta.logs.is_empty() {
+            return Err(Error::invalid("unlocked shared reference update"));
+        }
         if tx.edits.first().is_some_and(|edit| !local(edit.name.as_bytes())) {
             publications.reverse();
         }

@@ -92,6 +92,7 @@ mod stage;
 mod stash;
 mod status;
 mod stripspace;
+mod submodule;
 mod switch;
 mod tag;
 mod transfer;
@@ -270,6 +271,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"show-ref", show_ref::run),
     (b"stash", stash::run),
     (b"status", status::run),
+    (b"submodule", submodule::run),
+    (b"submodule--helper", submodule::helper),
     (b"add", add::run),
     (b"sparse-checkout", sparse_checkout::run),
     (b"stage", add::run),

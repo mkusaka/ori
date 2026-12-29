@@ -113,15 +113,19 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
     /// the directory and attribute layers for subsequent queries. Missing paths,
     /// symlinks and other nonregular files leave the output empty.
     pub fn read_raw(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<bool> {
+        Ok(self.read_raw_stat(name, out)?.is_some_and(|stat| stat.mode & 0o170000 == 0o100000))
+    }
+    /// Like `read_raw`, but report the observed type even when the file was
+    /// skipped. Callers can diagnose a symlink without a second lookup.
+    pub fn read_raw_stat(&mut self, name: &[u8], out: &mut Vec<u8>) -> Result<Option<FileStat>> {
         out.clear();
-        let Some(leaf) = self.find_parent(name)? else { return Ok(false) };
+        let Some(leaf) = self.find_parent(name)? else { return Ok(None) };
         let fd = self.fd()?;
-        let Some(stat) = crate::tracked::measure(fd, leaf)? else { return Ok(false) };
-        if stat.mode & 0o170000 != 0o100000 {
-            return Ok(false);
+        let Some(stat) = crate::tracked::measure(fd, leaf)? else { return Ok(None) };
+        if stat.mode & 0o170000 == 0o100000 {
+            stable_read(fd, leaf, name, &stat, out, false)?;
         }
-        stable_read(fd, leaf, name, &stat, out, false)?;
-        Ok(true)
+        Ok(Some(stat))
     }
     #[must_use]
     pub fn for_add(mut self) -> Self {

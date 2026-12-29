@@ -117,6 +117,10 @@ fn direct<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatu
             let name = String::from_utf8_lossy(name.as_bytes());
             Err(Error::invalid(format!("update_ref failed for ref '{name}': {e}")))
         }
+        Err(e) if e.to_string().starts_with("Unable to create '") => {
+            let name = String::from_utf8_lossy(name.as_bytes());
+            Err(Error::invalid(format!("update_ref failed for ref '{name}': cannot lock ref '{name}': {e}")))
+        }
         result => result.map(|()| ExitStatus::Success),
     }
 }

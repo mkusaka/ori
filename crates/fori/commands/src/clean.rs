@@ -1,5 +1,6 @@
 //! Plan only from the untracked listing. Never recursively unlink a directory:
 //! a nested repository or an ignored file may survive inside it.
+mod dirs;
 use crate::{Context, ExitStatus, add, output_error, stage::Snapshot, work_path};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_work::{FileStat, Untracked, scan};
@@ -65,14 +66,42 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("clean sparse index"));
     }
+    // An absent skip-worktree ignore file still protects untracked files.
+    // Load the fallback before planning even a single removal.
+    let mut rules = fori_repo::Ignore::default();
+    if !opts.all {
+        rules = fori_repo::Ignore::open(&ctx.repo)?;
+        let mut cursor = base.index.cursor();
+        let mut data = Vec::new();
+        while let Some(e) = cursor.advance()? {
+            if !e.flags.skip_worktree || e.stage != 0 || !(e.path == b".gitignore" || e.path.ends_with(b"/.gitignore"))
+            {
+                continue;
+            }
+            let path = std::ffi::OsStr::from_bytes(e.path);
+            if fori_work::Cleaner::new(&ctx.repo, &base.index)?.stat(e.path)?.is_some() {
+                continue;
+            }
+            data.clear();
+            if ctx.objects::<H>()?.read(&e.id, &mut data)? != fori_core::ObjectKind::Blob {
+                return Err(Error::corrupt("non-blob ignore file"));
+            }
+            rules.push(e.path.strip_suffix(b"/.gitignore").unwrap_or_default(), path.into(), &data);
+        }
+    }
+    let filtered =
+        || fori_work::scan_with_ignore(&ctx.repo, &base.index, Untracked::All, rules.clone()).map(|(scan, _)| scan);
     let list =
-        scan(&ctx.repo, &base.index, if opts.all || opts.ignored { Untracked::Unfiltered } else { Untracked::All })?;
-    let ordinary = opts.ignored.then(|| scan(&ctx.repo, &base.index, Untracked::All)).transpose()?;
+        if opts.all || opts.ignored { scan(&ctx.repo, &base.index, Untracked::Unfiltered)? } else { filtered()? };
+    let ordinary = opts.ignored.then(filtered).transpose()?;
     let visible: Vec<_> = ordinary.iter().flat_map(|s| s.untracked.iter()).collect();
     let prefix = ctx.repo.layout.prefix.as_slice();
     let mut plan = Vec::new();
     for name in list.untracked.iter() {
-        if !name.starts_with(prefix) || name.ends_with(b"/") || visible.binary_search(&name).is_ok() {
+        if (opts.specs.is_empty() && !name.starts_with(prefix))
+            || name.ends_with(b"/")
+            || visible.binary_search(&name).is_ok()
+        {
             continue;
         }
         if !opts.specs.is_empty() && !opts.specs.iter().any(|spec| add::matches(spec, name)) {
@@ -96,18 +125,38 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         }
         plan.push((name, file));
     }
+    let dirs = dirs::plan(ctx, opts, &base, &plan, &rules)?;
+    let mut reports: Vec<_> =
+        plan.iter().map(|(path, _)| (*path, false)).chain(dirs.iter().map(|d| (d.name.as_slice(), true))).collect();
+    reports.sort_unstable();
     if !base.unchanged(&ctx.repo.layout.index_file) {
         return Err(Error::invalid("index changed during clean"));
     }
-    let mut line = Vec::new();
-    for (name, file) in plan {
-        if !opts.dry {
-            work_path::remove(&root, name, file, if opts.dirs { prefix } else { name })?;
+    if !opts.dry {
+        for (name, file) in plan {
+            work_path::remove(&root, name, file, name)?;
         }
-        if !opts.quiet {
+        for directory in &dirs {
+            directory.remove(&root)?;
+        }
+    }
+    if !opts.quiet {
+        let mut line = Vec::new();
+        let mut reported = None;
+        for (name, directory) in reports {
+            if reported.is_some_and(|parent| add::matches(parent, name)) {
+                continue;
+            }
+            if directory {
+                reported = Some(name);
+            }
             line.clear();
             line.extend_from_slice(if opts.dry { b"Would remove " } else { b"Removing " });
-            fori_diff::quote_path(&mut line, name.strip_prefix(prefix).unwrap_or(name), quote);
+            let mut relative = crate::rev_parse::relative(&ctx.cwd, &root.join(std::ffi::OsStr::from_bytes(name)));
+            if directory {
+                relative.push(b'/');
+            }
+            fori_diff::quote_path(&mut line, &relative, quote);
             line.push(b'\n');
             ctx.out.write_all(&line).map_err(output_error)?;
         }

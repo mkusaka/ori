@@ -46,16 +46,31 @@ pub(super) struct Options {
     pub max: Option<usize>,
     pub depth: Option<usize>,
     pub threads: usize,
-    pub groups: Vec<Vec<(bool, Pattern)>>,
+    pub groups: Groups,
+    pub patterns: Vec<Pattern>,
     pub paths: Vec<OsString>,
     pub revisions: Vec<OsString>,
+}
+
+pub(super) type Groups = Vec<Vec<(bool, Term)>>;
+
+pub(super) enum Term {
+    Leaf(usize),
+    Nested(Groups),
+}
+
+enum Input {
+    Pattern(Vec<u8>),
+    Open,
+    Close,
 }
 
 #[derive(Default)]
 struct Parser {
     opts: Options,
     settings: Settings,
-    atoms: Vec<(bool, bool, Vec<u8>)>,
+    atoms: Vec<(bool, bool, Input)>,
+    depth: usize,
     and: bool,
     not: bool,
     pending: bool,
@@ -64,11 +79,33 @@ struct Parser {
 impl Parser {
     fn atom(&mut self, bytes: &[u8]) {
         for part in bytes.split(|&b| b == b'\n') {
-            self.atoms.push((self.and, self.not, part.to_vec()));
+            self.atoms.push((self.and, self.not, Input::Pattern(part.to_vec())));
             self.and = false;
             self.not = false;
             self.pending = false;
         }
+    }
+
+    fn bracket(&mut self, opening: bool) -> Result<()> {
+        let input = if opening {
+            if self.depth >= 32 {
+                return Err(Error::unsupported("grep expression nesting"));
+            }
+            self.depth = self.depth.saturating_add(1);
+            Input::Open
+        } else {
+            self.depth =
+                self.depth.checked_sub(1).ok_or_else(|| Error::invalid("incomplete pattern expression group: )"))?;
+            if self.pending {
+                return Err(Error::invalid("missing grep operand"));
+            }
+            Input::Close
+        };
+        self.atoms.push((self.and, self.not, input));
+        self.and = false;
+        self.not = false;
+        self.pending = opening;
+        Ok(())
     }
 
     fn file(&mut self, cwd: &Path, bytes: &[u8]) -> Result<()> {
@@ -176,16 +213,39 @@ impl Parser {
             self.atom(arg.as_bytes());
             rest = tail;
         }
+        if self.depth != 0 {
+            return Err(Error::invalid("unmatched ( for expression group"));
+        }
         if self.atoms.is_empty() || self.pending {
             return Err(Error::invalid("missing grep pattern"));
         }
-        for (and, not, bytes) in self.atoms {
+        // Keep the original grouping rather than distributing AND over OR:
+        // distribution can grow exponentially and changes --all-match.
+        let mut stack = Vec::new();
+        let mut groups = Groups::new();
+        for (and, not, input) in self.atoms {
+            let (and, not, term) = match input {
+                Input::Pattern(bytes) => {
+                    let id = self.opts.patterns.len();
+                    self.opts.patterns.push(Pattern::compile(&bytes, self.settings)?);
+                    (and, not, Term::Leaf(id))
+                }
+                Input::Open => {
+                    stack.push((and, not, std::mem::take(&mut groups)));
+                    continue;
+                }
+                Input::Close => {
+                    let (and, not, previous) = stack.pop().ok_or_else(|| Error::invalid("missing grep group"))?;
+                    (and, not, Term::Nested(std::mem::replace(&mut groups, previous)))
+                }
+            };
             if !and {
-                self.opts.groups.push(Vec::new());
+                groups.push(Vec::new());
             }
-            let group = self.opts.groups.last_mut().ok_or_else(|| Error::invalid("missing grep operand"))?;
-            group.push((not, Pattern::compile(&bytes, self.settings)?));
+            let group = groups.last_mut().ok_or_else(|| Error::invalid("missing grep operand"))?;
+            group.push((not, term));
         }
+        self.opts.groups = groups;
         if let Some(i) = rest.iter().position(|a| a == "--") {
             let (revs, paths) = rest.split_at(i);
             self.opts.revisions.extend_from_slice(revs);
@@ -219,6 +279,11 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
                 args.next();
             }
             break;
+        }
+        if matches!(bytes, b"(" | b")") {
+            p.bracket(bytes == b"(")?;
+            args.next();
+            continue;
         }
         let Some(flags) = bytes.strip_prefix(b"-") else { break };
         args.next();

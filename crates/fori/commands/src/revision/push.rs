@@ -41,7 +41,11 @@ fn refspec(config: &Config, remote: &[u8], key: &[u8], source: &[u8]) -> Result<
     Ok(found)
 }
 
-pub(super) fn target(config: &Config, branch: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn target(config: &Config, branch: &[u8]) -> Result<Vec<u8>> {
+    destination(config, branch).map(|(_, name)| name)
+}
+
+pub(crate) fn destination<'a>(config: &'a Config, branch: &[u8]) -> Result<(&'a [u8], Vec<u8>)> {
     let setting = |suffix: &[u8]| {
         config.entries().rev().find_map(|(_, key, value)| {
             (key.strip_prefix(b"branch.")?.strip_suffix(suffix)? == branch).then_some(value).flatten()
@@ -63,7 +67,7 @@ pub(super) fn target(config: &Config, branch: &[u8]) -> Result<Vec<u8>> {
         }
     };
     if remote == b"." {
-        return Ok(dest.to_vec());
+        return Ok((remote, dest.to_vec()));
     }
-    refspec(config, remote, b".fetch", dest)?.ok_or_else(missing)
+    Ok((remote, refspec(config, remote, b".fetch", dest)?.ok_or_else(missing)?))
 }

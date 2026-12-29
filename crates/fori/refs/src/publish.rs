@@ -172,6 +172,11 @@ pub(crate) fn parents(path: &Path) -> Result<()> {
     fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e))
 }
 fn unlink(path: &Path) -> Result<()> {
+    // A directory can coexist with a packed ref of the same name. It is
+    // not a loose ref and its children must survive deletion of the ref.
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+        return Ok(());
+    }
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -665,7 +670,8 @@ impl<H: HashKind> Files<H> {
                 if let Some(parent) = bytes.get(..i).and_then(|p| RefName::new(p).ok())
                     && matches!(self.read(parent), Ok(Some(_)))
                 {
-                    return conflict(bytes, parent.as_bytes());
+                    let loose = self.path(parent, false).is_ok_and(|p| p.is_file());
+                    return conflict(bytes, parent.as_bytes(), loose);
                 }
             }
         }
@@ -679,16 +685,16 @@ impl<H: HashKind> Files<H> {
         let data = self.packed()?;
         let packed = PackedRefs::<H>::parse(&data)?;
         if let Some(child) = packed.scan(&prefix).next() {
-            return Err(conflict(bytes, child.name.as_bytes()));
+            return Err(conflict(bytes, child.name.as_bytes(), false));
         }
         if let Some(child) = names.iter().find(|n| n.starts_with(&prefix)) {
-            return Err(conflict(bytes, child));
+            return Err(conflict(bytes, child, false));
         }
         for i in memchr::memchr_iter(b'/', bytes) {
             if let Some(parent) = bytes.get(..i)
                 && (names.contains(parent) || packed.get(RefName::new(parent)?).is_some())
             {
-                return Err(conflict(bytes, parent));
+                return Err(conflict(bytes, parent, false));
             }
         }
         remove_empty_tree(&self.path(name, false)?).map_err(|e| {
@@ -696,17 +702,18 @@ impl<H: HashKind> Files<H> {
             if self.overlay(&prefix, false, &mut refs, &mut BTreeSet::new()).is_ok()
                 && let Some((child, _)) = refs.first_key_value()
             {
-                return conflict(bytes, child);
+                return conflict(bytes, child, true);
             }
             e
         })
     }
 }
 
-fn conflict(name: &[u8], existing: &[u8]) -> Error {
+fn conflict(name: &[u8], existing: &[u8], loose: bool) -> Error {
     let name = String::from_utf8_lossy(name);
     let existing = String::from_utf8_lossy(existing);
-    Error::invalid(format!("cannot lock ref '{name}': '{existing}' exists; cannot create '{name}'"))
+    let reason = format!("'{existing}' exists; cannot create '{name}'");
+    if loose { Error::invalid(format!("cannot lock ref '{name}': {reason}")) } else { Error::invalid(reason) }
 }
 
 fn remove_empty_tree(path: &Path) -> Result<()> {

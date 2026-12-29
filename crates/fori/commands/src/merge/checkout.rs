@@ -61,5 +61,13 @@ pub(crate) fn installed<H: HashKind>(
     labels: [&[u8]; 3],
 ) -> Result<bool> {
     let overlay = Overlay { ours, plan: &merged.plan, root: merged.root, labels };
-    switch::transition_with(ctx, objects, Some(ours), merged.root, switch::Operation::Switch, true, Some(overlay))
+    switch::transition_with(
+        ctx,
+        objects,
+        Some(ours),
+        merged.root,
+        (switch::Operation::Integrate, switch::Ignored::Overwrite),
+        true,
+        Some(overlay),
+    )
 }

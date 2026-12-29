@@ -3,7 +3,7 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::{DIRECTORY, TreeIter};
 use fori_index::Image;
 use fori_odb::{Batch, Body};
-use fori_work::SnapshotAttributes;
+use fori_work::{Cleaner, SnapshotAttributes};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -16,9 +16,26 @@ impl<H: HashKind> Search<'_, H> {
     pub(super) fn cached(&self, image: &Image<H>, paths: &[&[u8]], ids: &[Id<H>], out: &mut Matches) -> Result<()> {
         self.opts.parallel(ids, out, |start, chunk, result| {
             let mut reader = self.store.reader();
-            let mut attrs = SnapshotAttributes::from_index(self.repo, image, |id, data| reader.read(id, data))?;
             let names = paths.iter().skip(start).copied();
-            self.blobs(names, chunk, b"", |path, cache| self.kind(attrs.query(path, false)?, cache), result)
+            if self.repo.layout.worktree.is_none() {
+                let mut attrs = SnapshotAttributes::from_index(self.repo, image, |id, data| reader.read(id, data))?;
+                return self.blobs(
+                    names,
+                    chunk,
+                    b"",
+                    |path, cache| self.kind(attrs.query(path, false)?, cache),
+                    result,
+                );
+            }
+            // The data comes from the index, but attributes still prefer
+            // the working tree, falling back to the corresponding index blob.
+            let mut attrs = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, data| {
+                if reader.read(id, data)? != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected attribute blob"));
+                }
+                Ok(())
+            })?;
+            self.blobs(names, chunk, b"", |path, cache| self.kind(attrs.checkout_attributes(path)?, cache), result)
         })
     }
 
@@ -27,10 +44,22 @@ impl<H: HashKind> Search<'_, H> {
         let mut ids = Vec::new();
         self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids)?;
         self.opts.parallel(&ids, out, |start, chunk, result| {
-            let mut reader = self.store.reader();
-            let mut attrs = SnapshotAttributes::from_tree(self.repo, tree, |id, data| reader.read(id, data))?;
             let paths = names.spans.iter().skip(start).filter_map(|r| names.bytes.get(r.clone()));
-            self.blobs(paths, chunk, prefix, |path, cache| self.kind(attrs.query(path, false)?, cache), result)
+            if self.repo.layout.worktree.is_none() {
+                let mut reader = self.store.reader();
+                let mut attrs = SnapshotAttributes::from_tree(self.repo, tree, |id, data| reader.read(id, data))?;
+                return self.blobs(
+                    paths,
+                    chunk,
+                    prefix,
+                    |path, cache| self.kind(attrs.query(path, false)?, cache),
+                    result,
+                );
+            }
+            // Explicit tree searches do not preload the index for attributes.
+            let empty = Image::<H>::empty();
+            let mut attrs = Cleaner::new(self.repo, &empty)?;
+            self.blobs(paths, chunk, prefix, |path, cache| self.kind(attrs.checkout_attributes(path)?, cache), result)
         })
     }
 

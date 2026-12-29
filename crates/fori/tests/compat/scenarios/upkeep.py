@@ -231,19 +231,17 @@ def repack(r):
 
 
 def midx(r):
-    # t5319: a real zero-object pack is distinct from no pack at all.
-    refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
-    r.setup('init', '-q', '--bare', '--object-format=' + r.algo, '--ref-format=' + refs, '../empty.git')
-    r.setup('-C', '../empty.git', 'pack-objects', 'objects/pack/pack', data=b'')
-    directory = r.root.parent / 'empty.git/objects/pack'
-    before = set(directory.iterdir())
-    for extra in [(), ('--bitmap',)]:
-        yield step('-C', '../empty.git', 'multi-pack-index', 'write', *extra)
-        assert set(directory.iterdir()) == before
-    seed(r)
     yield step('multi-pack-index', 'verify')
     yield step('multi-pack-index', 'write')
+    # A real zero-object pack is distinct from no pack at all.
     stem = '.git/objects/pack/pack'
+    r.setup('pack-objects', stem, data=b'')
+    directory = r.root / '.git/objects/pack'
+    before = set(directory.iterdir())
+    for extra in [(), ('--bitmap',)]:
+        yield step('multi-pack-index', 'write', *extra)
+        assert set(directory.iterdir()) == before
+    seed(r)
     digest = r.setup('pack-objects', '--all', stem).strip().decode()
     yield step('multi-pack-index', 'write')
     r.setup('multi-pack-index', 'verify')

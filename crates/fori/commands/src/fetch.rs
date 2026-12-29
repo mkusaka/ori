@@ -389,7 +389,7 @@ fn fetch<H: HashKind>(
         }
         options.promisor(Vec::new());
     }
-    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags)?;
+    let plan = Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))?;
     let mut rows = updates::prepare(ctx, &*refs, &plan, opts.force, opts.update_head)?;
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.

@@ -60,6 +60,14 @@ def ref_batch(r):
     yield step('update-ref', '--stdin', data=b'symref-create refs/heads/alias refs/heads/one\n')
 
 
+def quoted_transaction(r):
+    seed(r)
+    yield step('update-ref', '--stdin', data=b'create "refs/heads/one" "ma\\151n"\n')
+    yield step('update-ref', '--stdin', data=b'update refs/heads/two "main" ""\n')
+    yield step('update-ref', '--stdin', data=b'delete refs/heads/one\ncreate "refs/heads/bad"junk HEAD\n')
+    yield step('update-ref', '--stdin', data=b'symref-delete refs/heads/two\n')
+
+
 def explicit_transaction(r):
     seed(r)
     hook = r.write('.git/hooks/reference-transaction', b'#!/bin/sh\necho "$1" >>trace\ncat >>trace\n')
@@ -1071,10 +1079,20 @@ def worktree_remote(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def worktree_bad_head(r):
+    seed(r)
+    r.setup('symbolic-ref', 'HEAD', 'refs/heads/badbranch')
+    for flags in [(), ('-b', 'foo'), ('--detach',), ('-q',)]:
+        yield step('worktree', 'add', *flags, '../foo')
+        assert not (r.base / 'foo').exists()
+
+
 def worktree_unborn(r):
     for flags in [('-b', 'a', '-B', 'b'), ('--detach', '-b', 'a'), ('--orphan', '--detach'),
                   ('--orphan', '--no-checkout'), ('--orphan', '--track')]:
         yield step('worktree', 'add', *flags, '../foo')
+    r.setup('remote', 'add', 'upstream', '../upstream')
+    yield step('worktree', 'add', '--guess-remote', '../foo')
     yield step('worktree', 'add', '../foo')
     yield step('worktree', 'remove', '-f', '../foo')
 
@@ -1102,6 +1120,9 @@ def worktree_relative(r):
     branches(r)
     r.setup('config', 'worktree.useRelativePaths', 'true')
     yield step('worktree', 'add', '--detach', '../linkwt')
+    yield step('worktree', 'add', '--detach', '--no-relative-paths', '../absolute')
+    r.setup('config', 'worktree.useRelativePaths', 'false')
+    yield step('worktree', 'add', '--detach', '--relative-paths', '../relative')
     yield step('worktree', 'list', '--porcelain', '-z')
     r.cwd = r.base / 'linkwt'
     yield step('status', '--porcelain')
@@ -1189,8 +1210,8 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.hooks': reset_hooks, 'reset.nonrecursive': reset_nonrecursive, 'checkout-index.filters': filters,
          'worktree.move-destination': worktree_move_destination, 'worktree.remove-refresh': worktree_remove_refresh,
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
-         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn,
-         'update-ref.explicit': explicit_transaction,
+         'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bad-head': worktree_bad_head,
+         'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage,

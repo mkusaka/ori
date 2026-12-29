@@ -362,7 +362,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
-        let (ids, old) = geometry(store, root, factor, retire)?;
+        let (ids, old) = geometry::<H>(root, factor, retire)?;
         let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
         return Ok(Plan { ids, old, refs, midx, bitmap: None, cruft: None, loose: HashMap::new() });
     }
@@ -396,7 +396,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
             if retire {
                 let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
-                pack.verify(store)?;
+                pack.verify()?;
                 old.push(Old { pack, reverse, ages: times });
             }
         }
@@ -495,7 +495,7 @@ fn split(weights: &[usize], factor: usize) -> Result<usize> {
 }
 
 type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>);
-fn geometry<H: HashKind>(store: &ObjectStore<H>, root: &Path, factor: usize, retire: bool) -> Result<Rollup<H>> {
+fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
     let mut retained = HashSet::new();
     for pack in catalogs::<H>(&root.join("pack"))? {
@@ -521,7 +521,7 @@ fn geometry<H: HashKind>(store: &ObjectStore<H>, root: &Path, factor: usize, ret
             set.insert(pack.catalog.id(pos)?);
         }
         if retire && i < cut {
-            pack.verify(store)?;
+            pack.verify()?;
             old.push(Old::for_expiry(pack)?);
         }
     }
@@ -683,10 +683,12 @@ fn apply<H: HashKind>(
         let kind = reader.read(&id, &mut data)?;
         let mut path = PathBuf::new();
         prune::loose_path(&ctx.repo.layout.objects_dir, id, &mut path)?;
-        let missing = Stamp::get(&path)?.is_none();
-        store.write_loose_copy(id, kind, &data, age)?;
+        let published = store.write_loose_copy(id, kind, &data, age)?;
         let stamp = Stamp::get(&path)?.ok_or_else(|| Error::invalid("loose copy vanished"))?;
-        if missing && let Some(limit) = &mut horizon {
+        if let Some(metadata) = published
+            && stamp.published_from(&metadata)
+            && let Some(limit) = &mut horizon
+        {
             limit.created(id, stamp);
         }
         copies.push((path, stamp));
@@ -723,7 +725,7 @@ fn apply<H: HashKind>(
             if let Some(slot) = plan.old.iter().position(|old| old.pack.path == new.path && old.pack.unchanged()) {
                 new = plan.old.swap_remove(slot).pack;
             }
-            new.verify(store)?;
+            new.verify()?;
             for id in ids {
                 if new.catalog.find(id)?.is_none() {
                     return Err(Error::corrupt("replacement missing object"));

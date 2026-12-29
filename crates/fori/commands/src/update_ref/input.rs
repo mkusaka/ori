@@ -121,8 +121,8 @@ fn parse<'a, H: HashKind>(
         if matches!(*command, b"create" | b"update") && rest.is_empty() {
             return Err(Error::invalid(format!("{cmd} {label}: missing <new-oid>")));
         }
-        if *command == b"symref-verify" && !no_deref {
-            return Err(Error::invalid("symref-verify: cannot operate with deref mode"));
+        if matches!(*command, b"symref-verify" | b"symref-delete") && !no_deref {
+            return Err(Error::invalid(format!("{cmd}: cannot operate with deref mode")));
         }
         if let Some(excess) = rest.get(extra(command)?..)
             && !excess.is_empty()
@@ -170,7 +170,7 @@ fn parse<'a, H: HashKind>(
             (b"symref-verify", [old]) if no_deref => (Change::Verify, Expected::Symbolic(RefName::new(old)?)),
             _ => return Err(Error::invalid("invalid update-ref input command")),
         };
-        let follow = if no_deref || command.starts_with(b"symref-") { Follow::NoDeref } else { Follow::Dereference };
+        let follow = if no_deref { Follow::NoDeref } else { Follow::Dereference };
         no_deref = options.immediate;
         edits.push(Edit { name, change, expected: old, follow, message: options.message });
     }

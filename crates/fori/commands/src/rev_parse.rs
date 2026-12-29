@@ -181,7 +181,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--git-dir" => {
                 let path = if let Some(dir) = &ctx.git_dir {
-                    dir.as_bytes()
+                    // A gitfile points at the directory the caller must enter.
+                    if ctx.cwd.join(dir).is_file() { layout.git_dir.as_os_str().as_bytes() } else { dir.as_bytes() }
                 } else if ctx.repo.dot_git_here() {
                     b".git"
                 } else if layout.git_dir == ctx.cwd {

@@ -18,7 +18,27 @@ impl<H: HashKind> PackStat<H> {
     /// Standalone verification has no local object database for collision checks.
     /// Never treat the caller's working directory as an object store.
     pub fn verify_file(index: &PackIndex<H>, diagnostic: Option<&mut Option<Vec<Self>>>) -> Result<Vec<Self>> {
-        let file = std::fs::File::open(&index.path).map_err(|e| Error::io("open", &index.path, e))?;
+        let batch = index.scan_file()?;
+        let result = batch.verify_index(index);
+        if result.is_err()
+            && let Some(out) = diagnostic
+        {
+            *out = batch.stats().ok();
+        }
+        result
+    }
+}
+
+impl<H: HashKind> PackIndex<H> {
+    /// Independently inflate and hash the on-disk pack, including its
+    /// deltas. Unlike receiving a foreign pack, this must not compare every
+    /// existing object to itself or allocate per-object display statistics.
+    pub fn verify_contents(&self) -> Result<()> {
+        self.scan_file()?.check_index(self)
+    }
+
+    fn scan_file(&self) -> Result<Batch<H>> {
+        let file = std::fs::File::open(&self.path).map_err(|e| Error::io("open", &self.path, e))?;
         let mut batch = scan::<H>(&file, std::io::sink(), false)?;
         let mut resolver = Resolver {
             file: &file,
@@ -30,14 +50,7 @@ impl<H: HashKind> PackStat<H> {
         if !resolver.resolve(&mut batch.items, 4)? {
             return Err(Error::corrupt("unresolved pack delta"));
         }
-        drop(resolver);
-        let result = batch.verify_index(index);
-        if result.is_err()
-            && let Some(out) = diagnostic
-        {
-            *out = batch.stats().ok();
-        }
-        result
+        Ok(batch)
     }
 }
 
@@ -55,6 +68,11 @@ impl<H: HashKind> Verified<'_, H> {
 
 impl<H: HashKind> Batch<H> {
     fn verify_index(&self, index: &PackIndex<H>) -> Result<Vec<PackStat<H>>> {
+        self.check_index(index)?;
+        self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))
+    }
+
+    fn check_index(&self, index: &PackIndex<H>) -> Result<()> {
         index.verify_checksum()?;
         let batch = self;
         if batch.checksum != index.checksum() || batch.items.len() != index.count() {
@@ -72,7 +90,7 @@ impl<H: HashKind> Batch<H> {
                 return Err(invalid());
             }
         }
-        self.with_offsets(|base| index.find(base)?.ok_or_else(invalid))
+        Ok(())
     }
 
     /// Print statistics even when the sidecars cannot be trusted. Never

@@ -202,7 +202,14 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
 // ORIG_HEAD or removes another sequencer's state.
 fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Id<H>) -> Result<()> {
     let tree = revision::tree(objects, target, &mut Vec::new())?;
-    if !crate::switch::transition(ctx, objects, None, tree, crate::switch::Operation::Merge, true)? {
+    if !crate::switch::transition(
+        ctx,
+        objects,
+        None,
+        tree,
+        (crate::switch::Operation::Merge, crate::switch::Ignored::Overwrite),
+        true,
+    )? {
         return Err(Error::invalid("failed to clean index"));
     }
     Ok(())

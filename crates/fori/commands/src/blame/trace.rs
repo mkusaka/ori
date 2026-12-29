@@ -164,6 +164,7 @@ pub(super) struct Trace<'a, H: HashKind> {
     pub reader: Reader<'a, H>,
     pub history: History<'a, H>,
     pub reverse: Option<Reverse>,
+    pub excluded: HashSet<Position>,
     pub ignored: HashSet<Id<H>>,
     pub opts: &'a Options,
 }
@@ -172,7 +173,7 @@ impl<H: HashKind> Trace<'_, H> {
     fn parents(&mut self, origin: &Origin<H>, data: &[u8], scratch: &mut Vec<u8>) -> Result<(bool, Vec<Origin<H>>)> {
         let commit = self.history.get(origin.position)?;
         if self.reverse.is_none() {
-            if self.opts.since.is_some_and(|cut| commit.time < cut) {
+            if self.excluded.contains(&origin.position) || self.opts.since.is_some_and(|cut| commit.time < cut) {
                 return Ok((true, Vec::new()));
             }
             if commit.parents.is_empty() {
@@ -259,7 +260,12 @@ impl<H: HashKind> Trace<'_, H> {
                     let mut body = Vec::new();
                     read(&mut self.reader, parent.blob, ObjectKind::Blob, &mut body)?;
                     let current = job.data.as_deref().unwrap_or(data);
-                    let appended = if self.opts.whitespace { None } else { spans::append(&body, current) };
+                    let appended =
+                        if self.opts.whitespace || !matches!(diff.algorithm, fori_diff::text::Algorithm::Myers) {
+                            None
+                        } else {
+                            spans::append(&body, current)
+                        };
                     let edits = match &appended {
                         Some(edit) => std::slice::from_ref(edit),
                         None => workspace.diff(&body, current, diff),

@@ -125,7 +125,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             Operation::ReadTree
         };
         let to = root.ok_or_else(|| Error::invalid("missing checkout tree"))?;
-        return if transition(ctx, &objects, earlier.pop().flatten(), to, op, true)? {
+        return if transition(ctx, &objects, earlier.pop().flatten(), to, (op, crate::switch::Ignored::Overwrite), true)?
+        {
             Ok(ExitStatus::Success)
         } else {
             Ok(ExitStatus::Fatal)

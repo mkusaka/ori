@@ -94,7 +94,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opt.file.is_some() && !opt.messages.is_empty() {
         return Err(Error::invalid("only one -F or -m option is allowed"));
     }
-    if opt.list || opt.names.is_empty() {
+    if opt.list || opt.names.is_empty() && !opt.delete {
         if opt.delete || opt.force || opt.annotate || opt.log || opt.cleanup.is_some() {
             return Ok(ExitStatus::Usage);
         }
@@ -102,6 +102,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if !opt.filters.is_empty() || (opt.delete && (opt.force || opt.annotate || opt.log || opt.cleanup.is_some())) {
         return Ok(ExitStatus::Usage);
+    }
+    if opt.delete && opt.names.is_empty() {
+        return Ok(ExitStatus::Success);
     }
     if !opt.delete && opt.sign.is_none() {
         opt.sign = Some(

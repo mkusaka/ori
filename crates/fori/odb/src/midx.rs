@@ -40,10 +40,13 @@ impl Chunks {
         let mut chunks = Self::default();
         for i in 0..count {
             let at = 12 + i * 12;
+            if word(data, at)? == 0 {
+                return Err(Error::corrupt("terminating chunk id appears earlier than expected"));
+            }
             let start = usize::try_from(wide(data, at + 4)?).map_err(|_| invalid())?;
             let stop = usize::try_from(wide(data, at + 16)?).map_err(|_| invalid())?;
             if start < 24 + 12 * count || stop > end || start > stop {
-                return Err(invalid());
+                return Err(Error::corrupt("improper chunk offset(s)"));
             }
             let span = start..stop;
             match &bytes(data, at)? {
@@ -54,6 +57,10 @@ impl Chunks {
                 b"OIDF" => chunks.fanout = Some(span),
                 _ => (),
             }
+        }
+        let last = word(data, 12 + 12 * count)?;
+        if last != 0 {
+            return Err(Error::corrupt(format!("final chunk has non-zero id {last:x}")));
         }
         Ok(chunks)
     }
@@ -67,25 +74,39 @@ impl MultiIndex {
         let Some(data) = Table::open(&dir.join("multi-pack-index"))? else { return Ok(None) };
         let header = data.read::<12>(0)?;
         let [a, b, c, d, version, hash, chunks, bases] = bytes(&header, 0)?;
-        if [a, b, c, d] != *b"MIDX"
-            || !matches!(version, 1 | 2)
-            || hash != if H::LEN == 20 { 1 } else { 2 }
-            || bases != 0
-        {
+        let signature = u32::from_be_bytes([a, b, c, d]);
+        if signature != u32::from_be_bytes(*b"MIDX") {
+            return Err(Error::corrupt(format!(
+                "multi-pack-index signature 0x{signature:08x} does not match signature 0x4d494458"
+            )));
+        }
+        if !matches!(version, 1 | 2) {
+            return Err(Error::corrupt(format!("multi-pack-index version {version} not recognized")));
+        }
+        let expected = if H::LEN == 20 { 1 } else { 2 };
+        if hash != expected {
+            return Err(Error::corrupt(format!(
+                "multi-pack-index hash version {hash} does not match version {expected}"
+            )));
+        }
+        if bases != 0 {
             return Err(invalid());
         }
         let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let count_packs = word(&header, 8)?;
         let n = usize::from(chunks);
         let chunks = data.with(0..24 + 12 * n, |toc| Chunks::parse(toc, end, n))?;
-        let fanout = chunks.fanout.ok_or_else(invalid)?;
+        let missing = |name| Error::corrupt(format!("multi-pack-index required {name} chunk missing or corrupted"));
+        let pack_names = chunks.pack_names.ok_or_else(|| missing("pack-name"))?;
+        let fanout = chunks.fanout.ok_or_else(|| missing("OID fanout"))?;
         if fanout.len() != 1024 {
             return Err(invalid());
         }
-        let fan = Fanout::parse(&data.read::<1024>(fanout.start)?)?;
+        let fan =
+            Fanout::parse(&data.read::<1024>(fanout.start)?).map_err(|_| Error::corrupt("oid fanout out of order"))?;
         let count = fan.count();
-        let names = chunks.names.ok_or_else(invalid)?;
-        let offsets = chunks.offsets.ok_or_else(invalid)?;
+        let names = chunks.names.ok_or_else(|| missing("OID lookup"))?;
+        let offsets = chunks.offsets.ok_or_else(|| missing("object offsets"))?;
         let large = chunks.large;
         if count.checked_mul(H::LEN) != Some(names.len())
             || count.checked_mul(8) != Some(offsets.len())
@@ -93,12 +114,24 @@ impl MultiIndex {
         {
             return Err(invalid());
         }
-        let packs = data.with(chunks.pack_names.ok_or_else(invalid)?, |raw| {
+        let packs = data.with(pack_names, |raw| {
             let mut packs = Vec::new();
+            let mut previous = None;
             for name in raw.split(|b| *b == 0).take(count_packs) {
                 if name.is_empty() || name.contains(&b'/') {
                     return Err(invalid());
                 }
+                if version == 1
+                    && let Some(old) = previous
+                    && old >= name
+                {
+                    return Err(Error::corrupt(format!(
+                        "multi-pack-index pack names out of order: '{}' before '{}'",
+                        String::from_utf8_lossy(old),
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                previous = Some(name);
                 let pack = dir.join(std::ffi::OsStr::from_bytes(name)).with_extension("pack");
                 packs.push(indexes.iter().position(|idx| idx.path == pack));
             }

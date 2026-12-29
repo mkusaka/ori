@@ -261,6 +261,18 @@ def check_source_pin(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_empty_midx(repo, tool):
+    refs = repo.setup('rev-parse', '--show-ref-format').strip().decode()
+    repo.setup('init', '-q', '--bare', '--object-format=' + repo.algo, '--ref-format=' + refs, '../empty.git')
+    repo.setup('-C', '../empty.git', 'pack-objects', 'objects/pack/pack', data=b'')
+    directory = repo.base / 'empty.git/objects/pack'
+    before = set(directory.iterdir())
+    for extra in [(), ('--bitmap',)]:
+        for binary in (repo.git, tool):
+            candidate(repo, binary, '-C', '../empty.git', 'multi-pack-index', 'write', *extra)
+            assert set(directory.iterdir()) == before
+
+
 def check_packs(repo, tool, case):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -292,14 +304,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention', 'empty-midx']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'retention':
+            if case == 'empty-midx':
+                check_empty_midx(repo, args.fori.resolve())
+            elif case == 'retention':
                 check_retention(repo, args.fori.resolve())
             elif case == 'cruft-expiry':
                 check_cruft_expiry(repo, args.fori.resolve())

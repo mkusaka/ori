@@ -164,6 +164,89 @@ fn relocation_veto_preserves_only_existing_parents() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn linked_reftable_locks_only_stacks_with_updates() -> Test {
+    let repo = fixture("sha1", true, "linked-locks")?;
+    repo.git(&["worktree", "add", "-q", "-b", "topic", "linked"]);
+    let common = repo.0.join(".git");
+    let private = common.join("worktrees/linked");
+    let store = fori_refs::Reftable::<Sha1>::with_common_dir(&private, &common);
+    let id = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or("missing linked HEAD")?;
+    let locks = [&common, &private].map(|d| d.join("reftable/tables.list.lock"));
+    for (name, expected) in [
+        ("refs/heads/other", [true, false]),
+        ("ORIG_HEAD", [false, true]),
+        ("refs/worktree/other", [false, true]),
+        ("refs/heads/topic", [true, true]),
+    ] {
+        for busy in [false, true] {
+            for (lock, needed) in locks.iter().zip(expected) {
+                if busy && !needed {
+                    fs::write(lock, b"foreign")?;
+                }
+            }
+            let edits = [Edit {
+                name: RefName::new(name.as_bytes())?,
+                expected: Expected::Any,
+                change: Change::Set(id),
+                follow: Follow::Dereference,
+                message: b"review",
+            }];
+            let prepared = store.prepare(Transaction {
+                edits: &edits,
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: None,
+            })?;
+            for (lock, needed) in locks.iter().zip(expected) {
+                assert_eq!(lock.try_exists()?, busy || needed, "{name}: {lock:?}");
+            }
+            prepared.commit()?;
+            for (lock, needed) in locks.iter().zip(expected) {
+                if busy && !needed {
+                    assert_eq!(fs::read(lock)?, b"foreign");
+                    fs::remove_file(lock)?;
+                } else {
+                    assert!(!lock.try_exists()?);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn empty_reftable_transaction_runs_hooks_without_locking_the_stack() -> Test {
+    let repo = fixture("sha1", true, "empty-transaction")?;
+    let git_dir = repo.0.join(".git");
+    let dir = git_dir.join("reftable");
+    let store = fori_refs::Reftable::<Sha1>::new(&git_dir);
+    let lock = dir.join("tables.list.lock");
+    let before = fs::read(dir.join("tables.list"))?;
+    for foreign in [false, true] {
+        if foreign {
+            fs::write(&lock, b"other writer")?;
+        }
+        let mut hook = Recorder::default();
+        let prepared = store.prepare(Transaction {
+            edits: &[],
+            committer: b"Test <test@example.org> 1700000000 +0000",
+            logs: LogPolicy::Normal,
+            hook: Some(&mut hook),
+        })?;
+        assert_eq!(lock.try_exists()?, foreign);
+        prepared.commit()?;
+        assert_eq!(hook.0, b"preparing\nprepared\ncommitted\n");
+        assert_eq!(fs::read(dir.join("tables.list"))?, before);
+        if foreign {
+            assert_eq!(fs::read(&lock)?, b"other writer");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn partial_fetch_keeps_locked_rows_in_every_phase() -> Test {
     for both in [false, true] {
         let repo = fixture("sha1", false, if both { "all-locked" } else { "one-locked" })?;

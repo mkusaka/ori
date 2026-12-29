@@ -13,6 +13,7 @@ pub(crate) struct Format {
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
     pub(crate) notes_disabled: bool,
+    pub(crate) tabs: Option<usize>,
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
     pub(crate) decorate: bool,
@@ -131,11 +132,27 @@ fn subject(s: &[u8], out: &mut Vec<u8>) {
         out.extend_from_slice(line.trim_ascii_end());
     }
 }
-pub(crate) fn indent(msg: &[u8], out: &mut Vec<u8>) {
+fn expand(line: &[u8], tabs: usize, out: &mut Vec<u8>) {
+    if tabs == 0 || !line.contains(&b'\t') {
+        out.extend_from_slice(line);
+        return;
+    }
+    for part in line.split_inclusive(|&c| c == b'\t') {
+        if let Some(text) = part.strip_suffix(b"\t") {
+            out.extend_from_slice(text);
+            let width = std::str::from_utf8(text).map_or(text.len(), |s| s.chars().count());
+            out.extend(std::iter::repeat_n(b' ', tabs - width % tabs));
+        } else {
+            out.extend_from_slice(part);
+        }
+    }
+}
+
+pub(crate) fn indent(msg: &[u8], tabs: usize, out: &mut Vec<u8>) {
     for line in msg.trim_ascii_end().split(|&b| b == b'\n') {
         let line = line.trim_ascii_end();
         out.extend_from_slice(b"    ");
-        out.extend_from_slice(line);
+        expand(line, tabs, out);
         out.push(b'\n');
     }
 }
@@ -354,6 +371,7 @@ impl<H: HashKind> Entry<'_, H> {
         let (author, committer) =
             if fmt.use_map { (fmt.map.apply(author), fmt.map.apply(committer)) } else { (author, committer) };
         let style = fmt.style.as_slice();
+        let tabs = fmt.tabs.unwrap_or(if matches!(style, b"" | b"medium" | b"full" | b"fuller") { 8 } else { 0 });
         if style == b"reference" {
             out.extend_from_slice(commit_colour);
             self.oid(self.id, true, out)?;
@@ -384,10 +402,12 @@ impl<H: HashKind> Entry<'_, H> {
                     if start.starts_with(b"From ") {
                         out.push(b'>');
                     }
-                    out.extend_from_slice(line);
+                    expand(line, tabs, out);
                 }
             } else {
-                out.extend_from_slice(body);
+                for line in body.split_inclusive(|&c| c == b'\n') {
+                    expand(line, tabs, out);
+                }
             }
             return Ok(());
         }
@@ -409,7 +429,7 @@ impl<H: HashKind> Entry<'_, H> {
         if style == b"raw" {
             let len = self.raw.len().saturating_sub(msg.len());
             out.extend_from_slice(self.raw.get(..len).unwrap_or_default());
-            indent(msg, out);
+            indent(msg, tabs, out);
             return Ok(());
         }
         if self.commit.parents().nth(1).is_some() {
@@ -434,7 +454,7 @@ impl<H: HashKind> Entry<'_, H> {
             out.push(b'\n');
         }
         out.push(b'\n');
-        indent(if style == b"short" { title } else { msg }, out);
+        indent(if style == b"short" { title } else { msg }, tabs, out);
         out.extend_from_slice(self.notes);
         Ok(())
     }

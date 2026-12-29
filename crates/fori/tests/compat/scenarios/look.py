@@ -352,6 +352,44 @@ def unmerged(r):
         yield step('ls-files', *args)
 
 
+def tabs_tags(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'sub\tject\n\nbody\ttab')
+    r.setup('tag', '-a', '-m', 'annotated', 'v1')
+    for rev in ['v1..v1', 'HEAD..v1', 'v1...HEAD', 'v1^...v1', 'v1^..v1']:
+        yield step('rev-list', '--objects', rev)
+    for fmt in ['medium', 'short', 'full', 'fuller', 'raw', 'email', 'oneline', 'format:%B']:
+        yield step('show', '-s', '--pretty='+fmt)
+        yield step('show', '-s', '--expand-tabs=4', '--pretty='+fmt)
+    yield step('log', '--no-expand-tabs', '-1')
+
+
+def diff_config(r):
+    seed(r)
+    r.write('a', b'start\none\nmiddle\ntwo\nend\n')
+    r.setup('commit', '-qam', 'before')
+    r.write('a', b'start\nONE\nmiddle\nTWO\nend\n')
+    yield step('-c', 'diff.interHunkContext=1', 'diff', '-U0')
+    yield step('diff', '-U0', '--inter-hunk-context=1')
+    yield step('-c', 'diff.interHunkContext=invalid', 'diff', '-U0')
+    r.env['GIT_DIFF_OPTS'] = '--unified=0'
+    yield step('diff-index', '-C', '-p', 'HEAD')
+    del r.env['GIT_DIFF_OPTS']
+    r.write('a', b'a\n'*101)
+    r.write('long'*25, b'b\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'more')
+    for columns in ['80', '25', '10', '120']:
+        r.env['COLUMNS'] = columns
+        for config in ['diff.statGraphWidth=8', 'diff.statNameWidth=12', 'diff.statNameWidth=0']:
+            yield step('-c', config, 'show', '--stat', '--format=')
+    yield step('-c', 'log.abbrevCommit=true', 'log', '-2')
+    r.setup('mv', 'a', 'renamed')
+    r.setup('commit', '-qm', 'renamed')
+    yield step('-c', 'log.follow=true', 'log', '--oneline', '--', 'renamed')
+    yield step('-c', 'log.follow=true', 'log', '--oneline', '--no-follow', '--', 'renamed')
+
+
 def note_refs(r):
     seed(r)
     r.setup('notes', '--ref=x', 'add', '-m', 'my note')
@@ -633,7 +671,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

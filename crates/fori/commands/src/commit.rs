@@ -179,8 +179,11 @@ fn partial<H: HashKind>(
         add::selected(ctx, base, &specs, &removed)?
     };
     let mut checked = locked.check(ctx, updates)?;
+    // The published index needs its own TREE, including changes deliberately
+    // omitted from the temporary commit index (builtin/commit.c:537).
+    let staged = checked.tree(ctx, objects)?;
     let (tree, temporary) = if opts.include {
-        (checked.tree(ctx, objects)?, None)
+        (staged, None)
     } else {
         let (tree, temp) = checked.partial(ctx, objects, undo)?;
         (tree, Some(temp))

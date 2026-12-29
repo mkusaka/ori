@@ -266,11 +266,18 @@ impl<H: HashKind> ObjectStore<H> {
             return Ok(id);
         }
         let path = self.destination(&id)?;
-        self.encode(kind, data.len() as u64, data, Some((id, path)), None)
+        self.encode(kind, data.len() as u64, data, Some((id, path)), None, None)
     }
     /// Materialize a packed object before retiring its pack. Normal writes
     /// only freshen an existing pack, which would not leave a loose copy.
-    pub fn write_loose_copy(&self, id: Id<H>, kind: ObjectKind, data: &[u8], mtime: Option<u32>) -> Result<()> {
+    /// Returns pre-link metadata only if this call published the copy.
+    pub fn write_loose_copy(
+        &self,
+        id: Id<H>,
+        kind: ObjectKind,
+        data: &[u8],
+        mtime: Option<u32>,
+    ) -> Result<Option<fs::Metadata>> {
         struct Compare<'a>(&'a [u8]);
         impl Write for Compare<'_> {
             fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -285,19 +292,20 @@ impl<H: HashKind> ObjectStore<H> {
             return Err(Error::corrupt("object ID mismatch"));
         }
         let path = self.destination(&id)?;
+        let mut published = None;
         if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-            self.encode(kind, data.len() as u64, data, Some((id, path.clone())), mtime)?;
+            self.encode(kind, data.len() as u64, data, Some((id, path.clone())), mtime, Some(&mut published))?;
         }
         let mut compare = Compare(data);
         let (actual, _) = super::loose::read(&path, &id, Some(&mut compare))?;
         if actual != kind || !compare.0.is_empty() {
             return Err(Error::corrupt("different loose object"));
         }
-        Ok(())
+        Ok(published)
     }
 
     pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
-        self.encode(kind, size, input, None, None)
+        self.encode(kind, size, input, None, None, None)
     }
     fn finish(&self, temp: &TempFile) -> Result<()> {
         shared(temp.path(), self.options.shared_repository)?;
@@ -313,6 +321,7 @@ impl<H: HashKind> ObjectStore<H> {
         mut input: impl Read,
         known: Option<(Id<H>, PathBuf)>,
         mtime: Option<u32>,
+        publication: Option<&mut Option<fs::Metadata>>,
     ) -> Result<Id<H>> {
         // Until a stream has been hashed its fanout directory is unknown.
         let dir = known.as_ref().and_then(|(_, path)| path.parent()).unwrap_or(&self.root);
@@ -352,8 +361,18 @@ impl<H: HashKind> ObjectStore<H> {
             temp.file().set_modified(time).map_err(|e| Error::io("set loose object age", temp.path(), e))?;
         }
         self.finish(&temp)?;
+        let identity = publication
+            .is_some()
+            .then(|| temp.file().metadata())
+            .transpose()
+            .map_err(|e| Error::io("stat", temp.path(), e))?;
         match temp.persist_new(&path) {
-            Ok(()) => Ok(id),
+            Ok(()) => {
+                if let Some(slot) = publication {
+                    *slot = identity;
+                }
+                Ok(id)
+            }
             Err(e) if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {
                 super::loose::read(&path, &id, Some(&mut io::sink()))?;
                 Ok(id)
