@@ -351,6 +351,22 @@ pub(crate) fn publish_tracking<H: HashKind>(
     tracking: &[Edit<'_, H>],
     updates: &[Edit<'_, H>],
 ) -> Result<()> {
+    publish_tracking_with(ctx, refs, tracking, updates, || Ok(()))
+}
+
+pub(crate) fn prunes_branch<H: HashKind>(deletions: &[Edit<'_, H>]) -> bool {
+    deletions.iter().any(|edit| edit.name.as_bytes().starts_with(b"refs/heads/"))
+}
+
+// Only touch a deferred receipt after the prepared hook and locked checks,
+// never by restoring an old snapshot over a concurrent writer's FETCH_HEAD.
+pub(crate) fn publish_tracking_with<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    tracking: &[Edit<'_, H>],
+    updates: &[Edit<'_, H>],
+    receipt: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     if tracking.is_empty() {
         return effects::refs::publish(ctx, refs, updates, false);
     }
@@ -375,7 +391,7 @@ pub(crate) fn publish_tracking<H: HashKind>(
                 )));
             }
         }
-        Ok(())
+        receipt()
     })
 }
 
@@ -386,6 +402,7 @@ pub(crate) fn publish<H: HashKind>(
     rows: &[Decided<'_, H>],
     deletions: &[Edit<'_, H>],
     mode: Publication,
+    prune_receipt: impl FnOnce() -> Result<()>,
 ) -> Result<Vec<fori_refs::Rejection>> {
     let message = |detail: &[u8]| [prefix, b": ", detail].concat();
     let head = message(b"storing head");
@@ -418,7 +435,7 @@ pub(crate) fn publish<H: HashKind>(
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
     match mode {
-        Publication::Atomic => publish_tracking(ctx, refs, deletions, &edits).map(|()| Vec::new()),
+        Publication::Atomic => publish_tracking_with(ctx, refs, deletions, &edits, prune_receipt).map(|()| Vec::new()),
         Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
         Publication::Each => effects::refs::publish_partial(ctx, refs, &edits),
     }
