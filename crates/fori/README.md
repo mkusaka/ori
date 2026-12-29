@@ -4,6 +4,7 @@ A fast Git client in Rust that shares the same `.git` with upstream Git 2.98.0. 
 
 | Document | What it says |
 |---|---|
+| [HANDOFF.md](HANDOFF.md), [RESUME.md](RESUME.md) | Priorities and setup on a fresh clone |
 | [STATUS.md](STATUS.md) | What works, what was measured, what is being checked now, what is known to be wrong |
 | [PLAN.md](PLAN.md) | What comes next and why, open decisions, when it is finished |
 | [DESIGN.md](DESIGN.md) | Goal, architecture, order of changes on disk |
