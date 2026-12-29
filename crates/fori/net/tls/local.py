@@ -69,6 +69,35 @@ def partial():
     assert not (root / 'accepted/contacted').exists()
     run('--no-lazy-fetch', '-C', 'server', 'cat-file', '-e', blob, fail=True)
     print('accepted promisor supplied checkout without populating server')
+    run('-C', 'server', 'config', 'promisor.sendFields', 'partialCloneFilter')
+    rule = 'promisor.acceptFromServerUrl=cdn=' + root.as_uri() + '/*'
+    run('clone', '-c', rule, '-c', 'remote.cdn.url=' + (root / 'taken').as_uri(),
+        '-c', 'remote.cdn.promisor=true', '-c', 'remote.cdn.uploadpack=touch contacted',
+        '-c', 'promisor.storeFields=partialCloneFilter', '--filter=blob:none', (root / 'server').as_uri(),
+        'created', exe=cli, trace='auto-peer')
+    assert run('-C', 'created', 'config', 'remote.cdn.url') == (root / 'taken').as_uri().encode()
+    assert not (root / 'created/contacted').exists()
+    assert run('-C', 'created', 'config', 'remote.cdn-1.url') == source.as_uri().encode()
+    assert run('-C', 'created', 'config', 'remote.cdn-1.advertisedas') == b'lop'
+    assert run('-C', 'created', 'config', 'remote.cdn-1.partialclonefilter') == b'blob:none'
+    assert (root / 'created/added').read_text() == 'added\n'
+    run('-C', 'created', 'config', 'promisor.acceptFromServer', 'All')
+    run('-C', 'created', 'config', 'remote.lop.url', source.as_uri())
+    run('-C', 'created', 'config', 'remote.lop.promisor', 'true')
+    run('-C', 'created', 'ls-remote', 'origin', exe=cli, trace='untrusted')
+    # The installed upload-pack also writes its own outgoing advertisement to this trace.
+    assert b'ls-remote> promisor-remote=' not in (root / 'untrusted').read_bytes()
+    run('-C', 'created', '-c', 'promisor.acceptFromServer=KnownUrl', 'ls-remote', 'origin', exe=cli, trace='local-url')
+    assert b'ls-remote> promisor-remote=' not in (root / 'local-url').read_bytes()
+    for spec, accepted in [('blob:none', True), ('blob:limit=1', False)]:
+        run('-c', 'remote.lop.url=' + source.as_uri(), '-c', 'remote.lop.promisor=true',
+            '-c', 'remote.lop.partialCloneFilter=' + spec, '-c', 'promisor.acceptFromServer=KnownUrl',
+            '-c', 'promisor.checkFields=partialCloneFilter', 'ls-remote', (root / 'server').as_uri(),
+            exe=cli, trace='fields')
+        packets = (root / 'fields').read_bytes()
+        assert (b'ls-remote> promisor-remote=lop' in packets) == accepted
+        (root / 'fields').unlink()
+    print('allowlisted peer: collision suffix, filter storage and matching, local-only trust refusal passed')
     args = ('-C', 'server', 'pack-objects', '--revs', '--stdout', '--filter=blob:limit=1')
     base['GIT_NO_LAZY_FETCH'] = '1'
     assert b'lazy fetching disabled' in run(*args, data=b'HEAD\n', exe=cli, fail=True)
@@ -108,6 +137,23 @@ if __name__ == '__main__':
         assert b'Server does not allow request for unadvertised object' in error
         print('detached single branch: no wildcard; unadvertised v0 ID refused')
         run('-C', 'src', 'config', 'uploadpack.allowFilter', 'true')
+        run('-C', 'src', 'branch', 'base', parent)
+        run('-C', 'src', 'bundle', 'create', '../slice.bundle', 'main', '--not', 'base', exe=cli)
+        assert run('-C', 'src', 'bundle', 'list-heads', '../slice.bundle') == tip + b' refs/heads/main'
+        run('-C', 'src', 'bundle', 'verify', '../slice.bundle')
+        run('-C', 'src', 'branch', '-D', 'base')
+        service = 'test -z "$GIT_PROTOCOL" && git-upload-archive'
+        assert run('archive', '--exec=' + service, '--remote=src', 'HEAD', exe=cli) == run('archive', '--remote=src', 'HEAD')
+        url = (root / 'src').as_uri()
+        run('init', '-q', 'filtered')
+        run('-C', 'filtered', 'fetch', '--filter=blob:none', url, 'main:refs/heads/other', exe=cli)
+        assert run('-C', 'filtered', 'config', 'remote.' + url + '.promisor') == b'true'
+        assert run('-C', 'filtered', 'rev-parse', 'other') == tip
+        assert b'?' in run('-C', 'filtered', 'rev-list', '--objects', '--missing=print', 'other')
+        run('-C', 'filtered', 'fsck')
+        run('clone', '--no-local', '-c', 'remote.origin.vcs=testgit', 'src', 'unsupported', exe=cli, fail=True)
+        assert not (root / 'unsupported').exists()
+        print('negated bundle, custom archive and unnamed filtered fetch passed')
         for spec, message in [('main:absent', b'unable to access sparse blob'), ('main', b'unable to parse sparse filter data')]:
             err = run('-C', 'src', 'pack-objects', '--stdout', '--revs', '--filter=sparse:oid=' + spec,
                       data=b'HEAD\n', exe=cli, fail=True)

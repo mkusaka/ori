@@ -113,6 +113,14 @@ impl Upload {
     pub fn local(command: Command, path: &Path) -> io::Result<Self> {
         Self::local_version(command, path, Version::V2)
     }
+    /// Only the client-selected service is shell text; the repository stays a separate argument.
+    pub fn custom_service(program: &OsStr) -> Command {
+        let mut script = program.to_owned();
+        script.push(" \"$@\"");
+        let mut shell = Command::new("/bin/sh");
+        shell.arg("-c").arg(script).arg(program);
+        shell
+    }
     pub fn local_version(mut command: Command, path: &Path, version: Version) -> io::Result<Self> {
         check(path.as_os_str())?;
         version.apply(command.arg(path));

@@ -23,7 +23,7 @@ pub enum Endpoint {
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<OsString> {
+pub fn decode(bytes: &[u8]) -> Result<OsString> {
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some((&b, tail)) = rest.split_first() {
@@ -203,11 +203,7 @@ impl Endpoint {
         let upload = match self {
             Self::Local(path) | Self::File(path) => {
                 let mut command = if let Service::Custom(_, program) = service {
-                    let mut script = program.to_owned();
-                    script.push(" \"$@\"");
-                    let mut shell = Command::new("/bin/sh");
-                    shell.arg("-c").arg(script).arg(program);
-                    shell
+                    Upload::custom_service(program)
                 } else {
                     Command::new(service.program())
                 };

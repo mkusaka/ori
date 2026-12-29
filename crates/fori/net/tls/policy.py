@@ -43,6 +43,8 @@ class Server(BaseHTTPRequestHandler):
         output = subprocess.check_output([git, 'http-backend'], input=body, env=env, stderr=subprocess.PIPE)
         headers, data = output.split(b'\r\n\r\n', 1)
         self.send_response(200)
+        if name == 'fori' and mode == 'protected':
+            self.send_header('Authentication-Info', 'nextnonce=' + password)
         for line in headers.split(b'\r\n'):
             key, value = line.decode().split(': ', 1)
             self.send_header(key, value)
@@ -53,7 +55,11 @@ class Server(BaseHTTPRequestHandler):
 
 
 def run(exe, *args):
-    result = subprocess.run([exe, *args], env=base, cwd=root, capture_output=True, timeout=15)
+    env = base if exe == git else dict(base, GIT_TRACE_CURL='1', GIT_TRACE_REDACT='0')
+    result = subprocess.run([exe, *args], env=env, cwd=root, capture_output=True, timeout=15)
+    if exe != git and mode == 'protected':
+        assert b'Basic <redacted>' in result.stderr
+        assert b'Send data: <redacted>' in result.stderr and b'Recv data: <redacted>' in result.stderr
     assert all(s.encode() not in result.stdout + result.stderr for s in (password, expected))
     return result
 

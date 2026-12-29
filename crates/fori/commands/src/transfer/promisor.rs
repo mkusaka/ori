@@ -6,6 +6,152 @@ use fori_core::{Error, HashKind, Id, Reason, Result};
 use fori_odb::ObjectStore;
 use std::os::unix::ffi::OsStrExt;
 
+pub(crate) fn literal_url(url: &[u8]) -> bool {
+    [b"file:///".as_slice(), b"https://", b"http://", b"git://", b"ssh://"].iter().any(|p| url.starts_with(p))
+        && !url.iter().any(|b| b.is_ascii_control() || b"@?#\\\"".contains(b))
+        && std::str::from_utf8(url).is_ok()
+}
+
+fn protected<'a>(config: &'a fori_repo::Config, key: &'a [u8]) -> impl DoubleEndedIterator<Item = &'a [u8]> {
+    use fori_repo::Scope;
+    config.entries().filter_map(move |(source, name, value)| {
+        if name == key && matches!(source.scope, Scope::System | Scope::Global | Scope::Command) { value } else { None }
+    })
+}
+
+type CloneSettings<'a> = (&'a [u8], &'a mut Vec<(Vec<u8>, Vec<u8>)>);
+
+// Only clone can install new peers, in its still-private configuration. Match exact URLs or a
+// literal directory followed by /*, never a wildcard authority or a path with traversal.
+pub(crate) fn negotiate(
+    config: &fori_repo::Config,
+    peer: &mut fori_net::session::Negotiated,
+    mut clone: Option<CloneSettings<'_>>,
+) -> Result<()> {
+    let known = protected(config, b"promisor.acceptfromserver").next_back().is_some_and(|mode| {
+        [b"all".as_slice(), b"knownname", b"knownurl"].iter().any(|m| mode.eq_ignore_ascii_case(m))
+    });
+    let check = protected(config, b"promisor.checkfields").next_back();
+    let store = protected(config, b"promisor.storefields").next_back();
+    let mut rules = Vec::new();
+    if clone.is_some() {
+        for raw in protected(config, b"promisor.acceptfromserverurl") {
+            let (name, pattern) = if let Some(at) = raw.iter().position(|&c| c == b'=') {
+                let name = &raw[..at];
+                if name.is_empty() || name.starts_with(b"-") || crate::remote::validate(name).is_err() {
+                    if name.iter().all(|b| b.is_ascii_alphanumeric() || b" ._-".contains(b)) {
+                        eprintln!(
+                            "warning: invalid remote name '{}' before '=' sign in promisor.acceptFromServerUrl",
+                            String::from_utf8_lossy(name)
+                        );
+                    }
+                    continue;
+                }
+                (Some(name), &raw[at + 1..])
+            } else {
+                (None, raw)
+            };
+            if let Ok(path) = fori_net::endpoint::decode(pattern) {
+                rules.push((name, path));
+            }
+        }
+    }
+    if !known && rules.is_empty() {
+        return Ok(());
+    }
+    let mut used = std::collections::HashSet::new();
+    peer.accept_promisors(|name, url, filter| {
+        if !literal_url(url)
+            || name.starts_with('-')
+            || crate::remote::validate(name.as_bytes()).is_err()
+            || !fori_net::endpoint::Endpoint::parse(url)
+                .is_ok_and(|endpoint| matches!(super::allowed(config, endpoint.protocol(), true), Ok(true)))
+        {
+            return false;
+        }
+        let current = config.get(&format!("remote.{name}.url"));
+        let configured = current == Some(url)
+            && protected(config, format!("remote.{name}.url").as_bytes()).next_back() == Some(url)
+            && protected(config, format!("remote.{name}.promisor").as_bytes())
+                .next_back()
+                .is_some_and(|v| matches!(fori_repo::config_boolean(Some(v)), Ok(true)))
+            && matches!(config.boolean(&format!("remote.{name}.promisor"), false), Ok(true))
+            && config::urls(config, name.as_bytes(), false, false).is_ok_and(|urls| urls.as_slice() == [url]);
+        let current_filter = config.get(&format!("remote.{name}.partialclonefilter"));
+        if check.is_some_and(|key| {
+            !key.eq_ignore_ascii_case(b"partialclonefilter")
+                || filter.is_none()
+                || filter != current_filter
+                || filter != protected(config, format!("remote.{name}.partialclonefilter").as_bytes()).next_back()
+        }) {
+            return false;
+        }
+        let rule = rules.iter().find(|(_, path)| {
+            let pat = path.as_bytes();
+            !url.contains(&b'%')
+                && !url.split(|&b| b == b'/').any(|p| matches!(p, b".." | b"."))
+                && (pat == url
+                    || pat
+                        .strip_suffix(b"*")
+                        .is_some_and(|p| p.ends_with(b"/") && !p.ends_with(b"://") && url.starts_with(p)))
+        });
+        if !configured
+            && (rule.is_none()
+                || current.is_some()
+                || !config::urls(config, url, false, true).is_ok_and(|urls| urls.as_slice() == [url]))
+            || !known && rule.is_none()
+        {
+            return false;
+        }
+        let Some((origin, edits)) = &mut clone else { return configured };
+        let mut local = name.as_bytes().to_vec();
+        if !configured {
+            let Some((preferred, _)) = rule else { return false };
+            let base = preferred.unwrap_or(name.as_bytes());
+            let Some(candidate) = (0..100)
+                .map(|n| if n == 0 { base.to_vec() } else { [base, b"-", n.to_string().as_bytes()].concat() })
+                .find(|candidate| {
+                    if candidate == origin || used.contains(candidate) {
+                        return false;
+                    }
+                    let prefix = [b"remote.".as_slice(), candidate, b"."].concat();
+                    !config.entries().any(|(_, key, value)| {
+                        key.strip_prefix(prefix.as_slice())
+                            .is_some_and(|field| field != b"fetch" && !(field == b"url" && value == Some(url)))
+                    })
+                })
+            else {
+                return false;
+            };
+            local = candidate;
+            used.insert(local.clone());
+            for (suffix, value) in
+                [(b".url".as_slice(), url), (b".promisor", b"true"), (b".advertisedas", name.as_bytes())]
+            {
+                edits.push(([b"remote.".as_slice(), &local, suffix].concat(), value.to_vec()));
+            }
+        }
+        if store.is_some_and(|key| key.eq_ignore_ascii_case(b"partialclonefilter"))
+            && let Some(filter) = filter
+            && filter != current_filter.unwrap_or_default()
+            && receive::blob_filter(filter).is_ok()
+        {
+            if let Some(old) = current_filter
+                && [old, filter].iter().all(|v| v.starts_with(b"blob:") && receive::blob_filter(v).is_ok())
+            {
+                eprintln!(
+                    "warning: Storing new filter from server for remote '{name}': '{}' -> '{}'",
+                    String::from_utf8_lossy(old),
+                    String::from_utf8_lossy(filter)
+                );
+            }
+            edits.push(([b"remote.".as_slice(), &local, b".partialclonefilter"].concat(), filter.to_vec()));
+        }
+        true
+    })
+    .map_err(transport_error)
+}
+
 /// `false` means no pack was installed. All IDs in a successful request
 /// are verified before installation. A secondary remote can supply an
 /// object absent from the original clone remote, which Git tries last.

@@ -191,7 +191,15 @@ fn redacted_headers(first: String, headers: &hyper::HeaderMap) -> Vec<u8> {
         } else if value.is_sensitive()
             || matches!(
                 key.as_str(),
-                "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "location" | "www-authenticate"
+                "authorization"
+                    | "proxy-authorization"
+                    | "cookie"
+                    | "set-cookie"
+                    | "location"
+                    | "www-authenticate"
+                    | "proxy-authenticate"
+                    | "authentication-info"
+                    | "proxy-authentication-info"
             )
         {
             data.extend_from_slice(b"<redacted>");
@@ -717,8 +725,8 @@ where
                 tx.ready().await.map_err(io::Error::other)?;
                 if self.strict {
                     trace_header(true, format!("{} {} HTTP/1.1", request.method(), request.uri()), request.headers());
-                    for part in bytes.chunks(16384) {
-                        fori_core::trace::curl(true, false, part);
+                    if !bytes.is_empty() {
+                        fori_core::trace::curl(true, false, b"<redacted>");
                     }
                 }
                 let response = tx.send_request(request).await.map_err(io::Error::other)?;
@@ -741,8 +749,8 @@ where
                         _ => url.path(),
                     };
                     trace_header(true, format!("{} {target} HTTP/2", req.method()), req.headers());
-                    for part in bytes.chunks(16384) {
-                        fori_core::trace::curl(true, false, part);
+                    if !bytes.is_empty() {
+                        fori_core::trace::curl(true, false, b"<redacted>");
                     }
                 }
                 let response = tx.send_request(req).await.map_err(io::Error::other)?;

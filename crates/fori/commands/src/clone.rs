@@ -50,6 +50,7 @@ struct Options<'a> {
     shared: bool,
     bundle_uri: Option<&'a [u8]>,
     settings: Vec<(&'a [u8], &'a [u8])>,
+    advertised: Vec<(Vec<u8>, Vec<u8>)>,
     dissociate: bool,
     borrowed: bool,
     references: Vec<(&'a Path, bool)>,
@@ -380,6 +381,10 @@ fn prepare<'a>(
     let custom_storage = Repository::object_payload(storage.unwrap_or(b"files"))?.is_some();
     let mut fallback = false;
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
+    let vcs = [b"remote.".as_slice(), name, b".vcs"].concat();
+    if config.entries().any(|(_, key, _)| key == vcs) {
+        return Err(Error::unsupported("remote helper configured via remote.*.vcs"));
+    }
     crate::remote::validate(name)?;
     // An existing repository named `foo:bar` is local, not scp syntax.
     let candidate = cwd.join(path(raw));
@@ -521,8 +526,11 @@ fn prepare<'a>(
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
     } else {
-        let peer = transfer::contact(config, cwd, &remote.url, opts.upload, opts.family, None, opts.verbose)?
+        let mut peer = transfer::contact(config, cwd, &remote.url, opts.upload, opts.family, None, opts.verbose)?
             .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
+        if let Peer::Wire(wire) = &mut peer {
+            transfer::promisor::negotiate(config, wire, Some((name, &mut opts.advertised)))?;
+        }
         let peer = server.apply(peer)?;
         (peer.format(), Source::Remote(Box::new(peer)))
     };
@@ -828,6 +836,12 @@ fn download<'a, H: HashKind>(
             )?;
         }
     }
+    for (key, value) in &opts.advertised {
+        config::edit::apply(
+            &git.join("config"),
+            config::Request::Pair { key, value: Some(value), matcher: config::Matcher::Any, all: false, append: false },
+        )?;
+    }
     // This is the private repository just initialized by this operation,
     // not a second discovery of an untrusted source directory.
     let worktree = (!bare).then(|| init.worktree.as_deref().unwrap_or(&dest));
@@ -875,7 +889,22 @@ fn download<'a, H: HashKind>(
         None => Vec::new(),
     };
     let accepted = match &session {
-        Some(transfer::source::Download::Wire(wire)) => wire.accepted_promisors().to_vec(),
+        Some(transfer::source::Download::Wire(wire)) => wire
+            .accepted_promisors()
+            .split(|&b| b == b';')
+            .map(|name| {
+                opts.advertised
+                    .iter()
+                    .find_map(|(key, value)| {
+                        if value != name {
+                            return None;
+                        }
+                        key.strip_prefix(b"remote.")?.strip_suffix(b".advertisedas")
+                    })
+                    .unwrap_or(name)
+            })
+            .collect::<Vec<_>>()
+            .join(&b';'),
         _ => Vec::new(),
     };
     let mut options = receive::options::<H>(&ctx, true)?;

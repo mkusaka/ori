@@ -256,7 +256,7 @@ impl Negotiated {
     }
 
     /// Only acknowledge simple names already trusted by the caller. Never echo URLs or tokens.
-    pub fn accept_promisors(&mut self, trusted: impl Fn(&str, &[u8]) -> bool) -> io::Result<()> {
+    pub fn accept_promisors(&mut self, mut trusted: impl FnMut(&str, &[u8], Option<&[u8]>) -> bool) -> io::Result<()> {
         use std::os::unix::ffi::OsStrExt;
         let Greeting::V2 { promisors, .. } = &self.greeting else { return Ok(()) };
         let mut reply = Vec::new();
@@ -268,7 +268,13 @@ impl Negotiated {
                 continue;
             }
             let Ok(url) = crate::endpoint::decode(url) else { continue };
-            if trusted(std::str::from_utf8(name).map_err(io::Error::other)?, url.as_bytes()) {
+            let filter = fields.find_map(|field| field.strip_prefix(b"partialCloneFilter="));
+            let filter = filter.and_then(|s| crate::endpoint::decode(s).ok());
+            if trusted(
+                std::str::from_utf8(name).map_err(io::Error::other)?,
+                url.as_bytes(),
+                filter.as_deref().map(OsStrExt::as_bytes),
+            ) {
                 reply.push(name);
             }
         }

@@ -217,17 +217,7 @@ pub(super) fn contact(
     let version = version(config)?;
     let wire = |mut peer: Negotiated| {
         peer.set_diagnostics(diagnostics::fetch_style(config, url));
-        if config.get("promisor.acceptfromserver").is_some_and(|mode| {
-            [b"all".as_slice(), b"knownname", b"knownurl"].iter().any(|m| mode.eq_ignore_ascii_case(m))
-        }) && config.raw("promisor.checkfields").is_none()
-        {
-            // Even with opt-in, do not let an advertisement configure a new download endpoint.
-            peer.accept_promisors(|name, advertised| {
-                config.get(&format!("remote.{name}.url")) == Some(advertised)
-                    && matches!(config.boolean(&format!("remote.{name}.promisor"), false), Ok(true))
-            })
-            .map_err(transport_error)?;
-        }
+        promisor::negotiate(config, &mut peer, None)?;
         Ok(Some(Peer::Wire(peer)))
     };
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {

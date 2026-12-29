@@ -144,8 +144,9 @@ impl Read for Blocking<'_> {
             Some(speed) => block_on(speed.read(self.0, out))?,
             None => block_on(self.0.read(out))?,
         };
-        if let Some(data) = out.get(..n).filter(|s| !s.is_empty()) {
-            fori_core::trace::curl(false, false, data);
+        // Raw chunks can split a promisor token or URI across reads, before packet redaction.
+        if n != 0 {
+            fori_core::trace::curl(false, false, b"<redacted>");
         }
         Ok(n)
     }

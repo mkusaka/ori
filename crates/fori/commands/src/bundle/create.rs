@@ -57,10 +57,15 @@ impl<H: HashKind> Selection<H> {
         let mut options = fori_history::Options::default();
         let mut stdin = false;
         let mut ignore_missing = false;
+        let mut negate = false;
         let mut pending = args.iter().cloned().rev().collect::<Vec<_>>();
         while let Some(arg) = pending.pop() {
             match arg.as_bytes() {
                 b"--objects" => (),
+                b"--not" => negate = !negate,
+                b"--all" | b"--branches" | b"--tags" | b"--stdin" if negate => {
+                    return Err(Error::unsupported("negated bundle revision option"));
+                }
                 b"--max-count" | b"--since" => {
                     let value = pending.pop().ok_or_else(|| Error::invalid("missing bundle option value"))?;
                     pending.push(OsString::from_vec([arg.as_bytes(), b"=", value.as_bytes()].concat()));
@@ -125,14 +130,20 @@ impl<H: HashKind> Selection<H> {
                     }
                 }
                 [b'-', ..] => return Err(Error::unsupported("bundle revision option")),
-                [b'^', name @ ..] => match revision::resolve::<H>(ctx, name) {
-                    Ok(rev) => result.exclude.push(rev.id),
-                    Err(e)
-                        if ignore_missing
-                            && matches!(e.reason(), fori_core::Reason::Invalid(s) if s == "Needed a single revision") =>
-                        {}
-                    Err(e) => return Err(e),
-                },
+                name if negate && name.windows(2).any(|w| matches!(w, b".." | b"^!")) => {
+                    return Err(Error::unsupported("negated bundle range"));
+                }
+                [b'^', name @ ..] if negate => result.add(ctx, name)?,
+                name if negate || name.starts_with(b"^") => {
+                    match revision::resolve::<H>(ctx, name.strip_prefix(b"^").unwrap_or(name)) {
+                        Ok(rev) => result.exclude.push(rev.id),
+                        Err(e)
+                            if ignore_missing
+                                && matches!(e.reason(), fori_core::Reason::Invalid(s) if s == "Needed a single revision") =>
+                            {}
+                        Err(e) => return Err(e),
+                    }
+                }
                 spec if let Some(name) = spec.strip_suffix(b"^!") => {
                     result.add(ctx, name)?;
                     let store = ctx.objects::<H>()?;

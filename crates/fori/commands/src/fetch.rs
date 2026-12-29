@@ -457,8 +457,12 @@ fn execute_for<H: HashKind>(
             .map(|name| config.boolean(&format!("remote.{name}.promisor"), false))
             .transpose()?
             .unwrap_or(false);
-    if opts.filter.is_some() && !promisor && !config::names(config).contains(remote.name) {
-        return Err(Error::unsupported("filtered fetch without named remote"));
+    // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
+    if opts.filter.is_some()
+        && !config::names(config).contains(remote.name)
+        && (!transfer::promisor::literal_url(remote.name) || remote.name != remote.url)
+    {
+        return Err(Error::unsupported("filtered fetch without a safe remote URL"));
     }
     opts.register = opts.filter.is_some() && (!promisor || configured_filter.is_none());
     if opts.register && !promisor && !opts.dry_run {

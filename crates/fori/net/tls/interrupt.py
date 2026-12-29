@@ -3,6 +3,7 @@ import hashlib
 import os
 from pathlib import Path
 import shlex
+import shutil
 import socketserver
 import ssl
 import subprocess
@@ -208,6 +209,8 @@ def check(cli, root, transport):
                     phases += ['uri-list', 'uri-first', 'uri-second', 'uri-complete']
                 else:
                     phases.append('complete')
+                if transport == 'https' and op != 'clone':
+                    shutil.copytree(root / repo, root / (repo + '-start'))
                 for phase in phases:
                     (root / 'case').write_text(op + ' ' + phase)
                     marker = root / 'reached'
@@ -231,6 +234,16 @@ def check(cli, root, transport):
                         elif op == 'fetch':
                             head = root / 'empty/.git/FETCH_HEAD'
                             assert not head.exists() or not head.read_bytes()
+                        if transport == 'https':
+                            # Reconnect against the failed operation's actual directory, not a fresh fixture.
+                            complete = 'uri-complete' if phase.startswith('uri-') else 'complete'
+                            (root / 'case').write_text(op + ' ' + complete)
+                            retry = subprocess.run([cli, *args], cwd=root, env=env, capture_output=True, timeout=12)
+                            assert retry.returncode == 0, (op, phase, 'retry', retry.returncode)
+                            assert setup('-C', repo, 'rev-parse', 'refs/remotes/origin/main').strip() == oid
+                            shutil.rmtree(root / repo)
+                            if op != 'clone':
+                                shutil.copytree(root / (repo + '-start'), root / repo)
                 print(transport, op, 'clean refusals:', ','.join(phases[:-1]), 'control passed', flush=True)
         finally:
             if bridge:

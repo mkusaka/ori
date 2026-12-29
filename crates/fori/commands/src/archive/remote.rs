@@ -46,6 +46,7 @@ pub(super) fn run(
 ) -> Result<ExitStatus> {
     let mut args = args.iter();
     let mut remote = None;
+    let mut service = None;
     let mut output = None;
     let mut end = false;
     let mut forwarded = Vec::new();
@@ -55,6 +56,14 @@ pub(super) fn run(
         let s = arg.as_bytes();
         if !end {
             match s {
+                b"--exec" => {
+                    service = Some(args.next().ok_or_else(|| Error::invalid("missing archive service"))?.as_os_str());
+                    continue;
+                }
+                s if let Some(value) = s.strip_prefix(b"--exec=") => {
+                    service = Some(OsStr::from_bytes(value));
+                    continue;
+                }
                 b"--remote" => {
                     remote = Some(args.next().ok_or_else(|| Error::invalid("missing archive remote"))?.as_bytes());
                     continue;
@@ -106,7 +115,7 @@ pub(super) fn run(
     let name = remote.ok_or_else(|| Error::invalid("missing archive remote"))?;
     let urls = transfer::config::urls(config, name, false, true)?;
     let url = urls.first().ok_or_else(|| Error::invalid("missing archive URL"))?;
-    let Endpoint::Local(path) = Endpoint::parse(url)? else {
+    let (Endpoint::Local(path) | Endpoint::File(path)) = Endpoint::parse(url)? else {
         return Err(Error::unsupported("nonlocal upload-archive"));
     };
     if !transfer::allowed(config, "file", true)? {
@@ -120,7 +129,12 @@ pub(super) fn run(
         Packet::Data(&[b"argument ", arg, b"\n"].concat()).encode(&mut request).map_err(output_error)?;
     }
     Packet::Flush.encode(&mut request).map_err(output_error)?;
-    let mut server = Command::new("git-upload-archive");
+    let mut server = match service {
+        Some(program) if program.is_empty() => return Err(Error::invalid("empty archive service")),
+        Some(program) => Upload::custom_service(program),
+        None => Command::new("git-upload-archive"),
+    };
+    fori_core::child::prepare_path(&mut server);
     server.current_dir(root);
     let mut child = Upload::local_version(server, &path, Version::V0).map_err(transfer::transport_error)?;
     child.input.write_all(&request).map_err(transfer::transport_error)?;
