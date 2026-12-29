@@ -199,7 +199,7 @@ impl Rpc {
                 if let Some(speed) = &mut speed {
                     speed.reset();
                 }
-                let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service)?);
+                let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service.discovery())?);
                 (target, body, prefix)
             }
             None => {

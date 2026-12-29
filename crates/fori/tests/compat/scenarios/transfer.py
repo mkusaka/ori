@@ -1691,11 +1691,16 @@ def recursive_mixed_names(r):
     assert not (r.base/'mixed/.git/ignored').exists()
 
 
-def recursive_clone(r, options=None):
+def clone_source(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     template = r.write('../templates/info/exclude', b'ignore-me\n').parent.parent
     r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    return refs
+
+
+def recursive_clone(r, options=None):
+    refs = clone_source(r)
     r.setup('clone', '-q', '.', 'sub')
     r.setup('-C', 'sub', 'remote', 'remove', 'origin')
     r.setup('submodule', 'add', './sub', 'sub')
@@ -1721,6 +1726,29 @@ def recursive_clone(r, options=None):
         assert not r.setup('-C', path, 'status', '--porcelain')
     assert r.setup('-C', '../recursive/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD:sub')
     assert (r.root/'../recursive/.git/modules/sub/info/exclude').read_bytes() == b'ignore-me\n'
+
+
+def shallow_children(r, parent_depth, child_depth):
+    clone_source(r)
+    r.setup('clone', '-q', '.', 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child tip')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'pin child')
+    r.setup('commit', '--allow-empty', '-qm', 'parent tip')
+    flags = ['--depth=2'] if parent_depth else ['--single-branch']
+    if child_depth:
+        flags.extend(['--no-shallow-submodules', '--shallow-submodules'])
+    else:
+        flags.extend(['--shallow-submodules', '--no-shallow-submodules'])
+    yield step('-c', 'protocol.file.allow=always', 'clone', '-q', '--recurse-submodules',
+               r.cwd.as_uri(), *flags, '../recursive')
+    for path, count in [('../recursive', 2 if parent_depth else 3), ('../recursive/sub', 1 if child_depth else 2)]:
+        assert int(r.setup('-C', path, 'rev-list', '--count', 'HEAD')) == count
+        r.setup('-C', path, 'fsck', '--full', '--strict')
+    assert r.setup('-C', '../recursive/sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD:sub')
+    assert (r.base/'recursive/.git/modules/sub/shallow').exists() == child_depth
+    assert (r.base/'recursive/.git/shallow').exists() == parent_depth
+    assert (r.base/'recursive/sub/a').read_bytes() == b'first\n'
 
 
 def separate_clone(r):
@@ -2123,6 +2151,74 @@ def clone_settings(r):
     assert get('--get-all', 'demo.item') == b'\na=b\n'
     assert get('--bool', 'demo.enabled') == b'true\n'
     assert r.setup('-C', '../configured', 'rev-parse', 'refs/extra/tip') == r.setup('rev-parse', 'HEAD')
+
+
+def clone_resets(r, flags):
+    clone_source(r)
+    r.setup('tag', 'first')
+    r.setup('branch', 'other')
+    r.setup('commit', '--allow-empty', '-qm', 'second')
+    r.setup('config', 'uploadpack.allowfilter', 'true')
+    yield step('clone', '-q', *flags, r.cwd.as_uri(), '../reset')
+    def get(*args):
+        return r.setup('-C', '../reset', *args)
+    assert get('rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+    assert get('rev-list', '--count', 'HEAD') == b'2\n'
+    assert get('rev-parse', 'origin/other', 'first') == r.setup('rev-parse', 'other', 'first')
+    assert get('remote') == b'origin\n'
+    assert (r.base/'reset/a').read_bytes() == b'first\n'
+    assert not (r.base/'reset/.git/shallow').exists()
+    assert not list((r.base/'reset/.git/objects/pack').glob('*.promisor'))
+    get('fsck', '--strict')
+
+
+def clone_attached(r):
+    clone_source(r)
+    r.setup('branch', 'release=next')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    yield step('clone', '-q', '-bwrong', '-brelease=next', '-oupstream', '-j1', '-ugit-upload-pack',
+               '-cdemo.key=a=b', r.cwd.as_uri(), '../attached')
+    def get(*args):
+        return r.setup('-C', '../attached', *args)
+    assert get('rev-parse', 'HEAD') == r.setup('rev-parse', 'release=next')
+    assert get('symbolic-ref', 'HEAD') == b'refs/heads/release=next\n'
+    assert get('config', 'branch.release=next.remote') == b'upstream\n'
+    assert get('config', 'demo.key') == b'a=b\n'
+    get('fsck', '--strict')
+
+
+def clone_reset_config(r):
+    clone_source(r)
+    r.write('../abandoned/info/exclude', b'not selected\n')
+    yield step('clone', '-q', '--config', 'demo.first=value', '-cdemo.second=old', '--no-config',
+               '-cdemo.second=new', '--template=../abandoned', '--no-template',
+               '--separate-git-dir=../unused', '--no-separate-git-dir', '.', '../configured')
+    assert not (r.base/'unused').exists()
+    assert (r.base/'configured/.git').is_dir()
+    assert r.setup('-C', '../configured', 'config', '--get-regexp', '^demo\\.') == b'demo.second new\n'
+    assert (r.base/'configured/.git/info/exclude').read_bytes() == b'ignore-me\n'
+
+
+def clone_hardlinks(r):
+    clone_source(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode()
+    path = '.git/objects/' + oid[:2] + '/' + oid[2:]
+    yield step('clone', '-q', '--no-hardlinks', '--hardlinks', '.', '../linked')
+    assert (r.base/'linked'/path).samefile(r.root/path)
+    yield step('clone', '-q', '--hardlinks', '--no-hardlinks', '.', '../copied')
+    assert not (r.base/'copied'/path).samefile(r.root/path)
+    assert (r.base/'copied'/path).read_bytes() == (r.root/path).read_bytes()
+
+
+def clone_depth_replace(r):
+    clone_source(r)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    yield step('clone', '-q', '--depth=1', '--shallow-exclude=missing', '--no-shallow-exclude',
+               '--depth', '2', r.cwd.as_uri(), '../short')
+    assert r.setup('-C', '../short', 'rev-list', '--count', 'HEAD') == b'2\n'
+    assert (r.base/'short/.git/shallow').read_bytes() == r.setup('rev-parse', 'HEAD^')
+    r.setup('-C', '../short', 'fsck', '--strict')
 
 
 def clone_dissociate(r):
@@ -3919,6 +4015,21 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.unpack-keep': unpack_keep, 'fetch.unpack-override': unpack_override,
          'fetch.unpack-zero': unpack_zero, 'fetch.unpack-strict': unpack_strict, 'fetch.unpack-threshold': unpack_threshold,
          'fetch.existing-tag-targets': existing_tag_targets, 'fetch.ext': external_transport,
+         'clone.shallow-both': lambda r: shallow_children(r, True, True),
+         'clone.shallow-child': lambda r: shallow_children(r, False, True),
+         'clone.shallow-parent': lambda r: shallow_children(r, True, False),
+         'clone.reset-layout': lambda r: clone_resets(r, ['--mirror', '--no-mirror', '--bare', '--no-bare', '-n', '--checkout']),
+         'clone.reset-refs': lambda r: clone_resets(r, ['-o', 'other', '--no-origin', '-b', 'other', '--no-branch', '--no-tags', '--tags']),
+         'clone.reset-depth': lambda r: clone_resets(r, ['--depth=1', '--no-depth', '--shallow-since=yesterday', '--no-shallow-since']),
+         'clone.reset-excludes': lambda r: clone_resets(r, ['--shallow-exclude=other', '--shallow-exclude=missing', '--no-shallow-exclude']),
+         'clone.reset-filter': lambda r: clone_resets(r, ['--filter=blob:none', '--filter=tree:0', '--no-filter']),
+         'clone.reset-auto': lambda r: clone_resets(r, ['--filter=auto', '--no-filter']),
+         'clone.reset-seed': lambda r: clone_resets(r, ['--bundle-uri=missing', '--no-bundle-uri', '--server-option=test', '--no-server-option']),
+         'clone.reset-service': lambda r: clone_resets(r, ['--upload-pack=unused', '--no-upload-pack', '--jobs=2', '--no-jobs']),
+         'clone.reset-config': clone_reset_config,
+         'clone.attached': clone_attached,
+         'clone.hardlinks': clone_hardlinks,
+         'clone.replace-depth': clone_depth_replace,
          'clone.sticky': sticky_clone, 'clone.recursive-options': lambda r: recursive_clone(r, 'storage'),
          'clone.recursive-filter': lambda r: recursive_clone(r, 'filter'), 'clone.mixed-names': recursive_mixed_names,
          'ls-remote.ext-config': external_config, 'remote.legacy-rename': legacy_rename,

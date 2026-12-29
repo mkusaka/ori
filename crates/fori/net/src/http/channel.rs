@@ -80,6 +80,48 @@ impl crate::http_settings::Settings {
         }
     }
 
+    /// The v2 capability listing belongs to upload-pack, not to the archive client.
+    fn archive_channel(self, cwd: &Path, url: &[u8]) -> io::Result<Channel> {
+        let mut channel = Channel::start(cwd, url, Version::V2, 3, self)?;
+        relay(Reader::new(&mut channel), &mut io::sink(), true)?;
+        if channel.read(&mut [0])? != 0 {
+            return Err(crate::invalid("trailing archive discovery data"));
+        }
+        Ok(channel.streaming_pack())
+    }
+
+    pub fn archive<T>(
+        self,
+        cwd: &Path,
+        url: &[u8],
+        request: &[u8],
+        receive: impl FnOnce(&mut dyn Read) -> io::Result<T>,
+    ) -> io::Result<T> {
+        let mut channel = self.archive_channel(cwd, url)?;
+        channel.send(|body| body.write_all(request))?;
+        let result = receive(&mut channel)?;
+        channel.finish()?;
+        Ok(result)
+    }
+
+    /// Unlike upload-pack there is one request, then ACK/flush and sidebands/flush.
+    pub fn stateless_archive(
+        self,
+        cwd: &Path,
+        url: &[u8],
+        input: &mut impl BufRead,
+        out: &mut dyn Write,
+    ) -> io::Result<()> {
+        let mut channel = self.archive_channel(cwd, url)?;
+        out.write_all(b"\n")?;
+        out.flush()?;
+        channel.send(|body| archive_packets(input.take(64 << 20), body, true))?;
+        archive_packets(&mut channel, out, false)?;
+        channel.finish()?;
+        out.write_all(b"0002")?;
+        out.flush()
+    }
+
     /// Download a single resource without service discovery or a Git preamble.
     pub fn download(self, cwd: &Path, url: &[u8], out: &mut impl Write) -> io::Result<()> {
         let mut input = Channel::start(cwd, url, Version::V0, 2, self)?.streaming_pack();
@@ -87,6 +129,60 @@ impl crate::http_settings::Settings {
         copy_resource(input.by_ref().take(1 << 30), out)?;
         input.finish()
     }
+}
+
+fn archive_packets(input: impl Read, out: &mut dyn Write, request: bool) -> io::Result<()> {
+    let mut reader = Reader::new(input);
+    let mut buf = Vec::new();
+    if !request {
+        let ack = reader.read_untraced()?;
+        if !matches!(ack, Packet::Data(b"ACK\n" | b"ACK")) {
+            return Err(crate::invalid("missing archive ACK"));
+        }
+        ack.encode(&mut buf)?;
+        if reader.read_untraced()? != Packet::Flush {
+            return Err(crate::invalid("missing archive flush"));
+        }
+        Packet::Flush.encode(&mut buf)?;
+    }
+    loop {
+        let packet = reader.read_untraced()?;
+        match packet {
+            Packet::Data(data) if !request => {
+                crate::packet::sideband(data)?;
+            }
+            Packet::Data(data) if data.starts_with(b"argument ") => (),
+            Packet::Flush => (),
+            _ => return Err(crate::invalid("invalid archive packet")),
+        }
+        packet.encode(&mut buf)?;
+        out.write_all(&buf)?;
+        if packet == Packet::Flush {
+            return Ok(());
+        }
+        buf.clear();
+    }
+}
+
+#[test]
+fn archive_packet_boundaries() -> io::Result<()> {
+    let request = b"0012argument HEAD\n0000";
+    let response = b"0008ACK\n00000009\x01data0000";
+    for (bytes, sending) in [(request.as_slice(), true), (response.as_slice(), false)] {
+        let mut copied = Vec::new();
+        archive_packets(bytes, &mut copied, sending)?;
+        assert_eq!(copied, bytes);
+        for end in 0..bytes.len() {
+            assert!(archive_packets(&bytes[..end], &mut io::sink(), sending).is_err());
+        }
+    }
+    for malformed in
+        [b"0009NACK\n00000000".as_slice(), b"0008ACK\n00010000", b"0008ACK\n00000002", b"0008ACK\n00000006\x04x0000"]
+    {
+        assert!(archive_packets(malformed, &mut io::sink(), false).is_err());
+    }
+    assert!(archive_packets(b"0002".as_slice(), &mut io::sink(), true).is_err());
+    Ok(())
 }
 
 // A short pipe read is not a disk write boundary. Coalesce decoded chunks so

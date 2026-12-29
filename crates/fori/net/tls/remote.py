@@ -88,12 +88,47 @@ def check(cli, root):
             subprocess.run([cli, command, resource], cwd=root, env=env, check=True, timeout=10,
                            input=f'get {resource} {scheme}.bin\n\n'.encode(), capture_output=True)
             assert (root / (scheme + '.bin')).read_bytes() == RESOURCE
-            for args in [('ls-remote', url, 'HEAD'), ('clone', '-q', url, scheme)]:
+            archive = subprocess.check_output([git, '-C', 'peer', 'archive', 'HEAD'], cwd=root, env=env, timeout=15)
+            for args in [('ls-remote', url, 'HEAD'), ('clone', '-q', url, scheme), ('archive', '--remote='+url, 'HEAD')]:
                 result = subprocess.run([git, '-c', 'protocol.version=2', *args], cwd=root, timeout=15,
                                         env=dict(env, GIT_EXEC_PATH=str(helpers), CLI=str(cli)), capture_output=True)
                 assert result.returncode == 0 and b'helper-called' in result.stderr, result.stderr
                 if args[0] == 'ls-remote':
                     assert result.stdout == oid + b'\tHEAD\n'
+                if args[0] == 'archive':
+                    assert result.stdout == archive
+                    native = subprocess.run([cli, *args], cwd=root, timeout=15, env=env, capture_output=True, check=True)
+                    assert native.stdout == archive
+                    print(command, 'Git helper and native archive bytes passed')
+            output = root / 'saved.tar'
+            args = [cli, 'archive', '--remote='+url, '--output=saved.tar', 'HEAD']
+            legacy = subprocess.run([cli, '-c', 'protocol.version=1', *args[1:]], cwd=root, env=env,
+                                    timeout=15, capture_output=True)
+            assert legacy.returncode == 128 and not output.exists()
+            assert legacy.stderr == b"fatal: can't connect to subservice git-upload-archive\n"
+            peer = http.roots[str(root)]
+            for fault in (lambda body: body[:-1], lambda body: body + b'0002'):
+                peer.archive_fault = fault
+                result = subprocess.run(args, cwd=root, env=env, timeout=15, capture_output=True)
+                assert result.returncode and not output.exists() and not list(root.glob('tmp_fori_*'))
+
+            def race(body):
+                output.write_bytes(b'peer')
+                return body
+
+            peer.archive_fault = race
+            result = subprocess.run(args, cwd=root, env=env, timeout=15, capture_output=True)
+            assert result.returncode and output.read_bytes() == b'peer' and not list(root.glob('tmp_fori_*'))
+            output.unlink()
+            peer.archive_fault = None
+            trace = root / 'archive-trace'
+            traced = dict(env, GIT_TRACE_PACKET=str(trace), GIT_TRACE_REDACT='0')
+            subprocess.run(args, cwd=root, env=traced, timeout=15, capture_output=True, check=True)
+            packets = trace.read_bytes()
+            assert b'version 2' in packets and b'argument HEAD' not in packets and b'ustar' not in packets
+            assert output.read_bytes() == archive
+            output.unlink()
+            print(command, 'archive truncation, trailing data, competing creation and clean retry passed')
             assert setup('-C', scheme, 'rev-parse', 'HEAD') == oid
             assert (root / scheme / 'file').read_bytes() == RESOURCE
             print(command, 'get and Git v2 ls-remote and clone passed')

@@ -39,6 +39,7 @@ struct Options<'a> {
     active: Vec<OsString>,
     jobs: Option<usize>,
     remote_submodules: bool,
+    shallow_submodules: bool,
     also_filter: Option<bool>,
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
@@ -151,7 +152,9 @@ fn prepare<'a>(
     let mut opts = Options::default();
     let mut reject_shallow = None;
     let mut single = None;
-    let mut shallow = None;
+    let mut depth = None;
+    let mut since = None;
+    let mut exclusions = Vec::new();
     let mut args = args.iter().map(|s| s.as_bytes());
     // Options can follow the source URL. Only -- ends option parsing.
     let mut operands = Vec::with_capacity(2);
@@ -163,24 +166,24 @@ fn prepare<'a>(
             operands.push(arg);
             continue;
         }
-        let mut split = arg.splitn(2, |&b| b == b'=');
-        let key = split.next().unwrap_or_default();
-        let value = split.next();
+        // Only long options consume '=' as a separator. Short options take the entire suffix.
+        let (key, value) = match arg {
+            [b'-', b'b' | b'o' | b'j' | b'c' | b'u', _, ..] => (&arg[..2], Some(&arg[2..])),
+            _ => {
+                let mut split = arg.splitn(2, |&b| b == b'=');
+                (split.next().unwrap_or_default(), split.next())
+            }
+        };
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing clone option value"));
         match key {
             b"-o" | b"--origin" => opts.origin = Some(required()?),
             b"-b" | b"--branch" => opts.branch = Some(required()?),
             b"--template" => opts.init.template = Some(path(required()?)),
             b"-j" | b"--jobs" => opts.jobs = Some(modules::jobs(required()?)?),
-            _ if value.is_none()
-                && let Some(n) = key.strip_prefix(b"-j") =>
-            {
-                opts.jobs = Some(modules::jobs(n)?)
-            }
             b"--dissociate" if value.is_none() => opts.dissociate = true,
             b"--no-dissociate" if value.is_none() => opts.dissociate = false,
-            _ if key == b"--config" || key.starts_with(b"-c") => {
-                let setting = if key.len() > 2 && key.starts_with(b"-c") { &arg[2..] } else { required()? };
+            b"--config" | b"-c" => {
+                let setting = required()?;
                 let mut fields = setting.splitn(2, |&b| b == b'=');
                 let name = fields.next().unwrap_or_default();
                 let value = fields.next().unwrap_or(b"true");
@@ -225,11 +228,9 @@ fn prepare<'a>(
                     None => filter,
                 });
             }
-            b"--depth" | b"--shallow-since" | b"--shallow-exclude" => {
-                if shallow.replace((key, required()?)).is_some() {
-                    return Err(Error::unsupported("combined shallow options"));
-                }
-            }
+            b"--depth" => depth = Some(required()?),
+            b"--shallow-since" => since = Some(required()?),
+            b"--shallow-exclude" => exclusions.push(required()?),
             b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
             b"--server-option" => opts.server.push(required()?.to_vec()),
             b"--ref-storage-format" | b"--ref-format" => {
@@ -246,12 +247,24 @@ fn prepare<'a>(
             }
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
             b"--" => break,
-            b"--bare" => opts.init.bare = true,
-            b"--mirror" => {
-                opts.mirror = true;
-                opts.init.bare = true;
-                opts.no_tags = true;
+            b"--bare" | b"--no-bare" => opts.init.bare = key == b"--bare",
+            b"--mirror" | b"--no-mirror" => opts.mirror = key == b"--mirror",
+            b"--no-depth" => depth = None,
+            b"--no-shallow-since" => since = None,
+            b"--no-shallow-exclude" => exclusions.clear(),
+            b"--no-filter" => {
+                opts.filter = None;
+                opts.auto_filter = false;
             }
+            b"--no-config" => opts.settings.clear(),
+            b"--no-template" => opts.init.template = None,
+            b"--no-separate-git-dir" => opts.init.separate = None,
+            b"--no-upload-pack" => opts.upload = None,
+            b"--no-jobs" => opts.jobs = None,
+            b"--no-branch" => opts.branch = None,
+            b"--no-origin" => opts.origin = None,
+            b"--no-server-option" => opts.server.clear(),
+            b"--no-bundle-uri" => opts.bundle_uri = None,
             b"--progress" | b"--no-progress" => opts.progress = Some(key == b"--progress"),
             b"-q" | b"--quiet" => {
                 opts.init.quiet = true;
@@ -264,13 +277,17 @@ fn prepare<'a>(
             b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
             b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
             b"-n" | b"--no-checkout" => opts.no_checkout = true,
+            b"--checkout" => opts.no_checkout = false,
             b"--sparse" => opts.sparse = true,
             b"--no-sparse" => opts.sparse = false,
             b"--single-branch" => single = Some(true),
             b"--no-single-branch" => single = Some(false),
-            b"--no-tags" => opts.no_tags = true,
+            b"--tags" | b"--no-tags" => opts.no_tags = key == b"--no-tags",
             b"-l" | b"--local" => opts.local = Some(true),
             b"--no-local" => opts.local = Some(false),
+            b"--shallow-submodules" | b"--no-shallow-submodules" => {
+                opts.shallow_submodules = key == b"--shallow-submodules"
+            }
             b"--remote-submodules" => opts.remote_submodules = true,
             b"--no-remote-submodules" => opts.remote_submodules = false,
             b"--also-filter-submodules" => opts.also_filter = Some(true),
@@ -278,11 +295,16 @@ fn prepare<'a>(
             b"--no-recurse-submodules" | b"--no-recursive" => opts.active.clear(),
             b"--reject-shallow" => reject_shallow = Some(true),
             b"--no-reject-shallow" => reject_shallow = Some(false),
-            b"--no-hardlinks" => opts.copy = true,
+            b"--hardlinks" | b"--no-hardlinks" => opts.copy = key == b"--no-hardlinks",
             b"-s" | b"--shared" => opts.shared = true,
             b"--no-shared" => opts.shared = false,
             _ => return Err(Error::unsupported("clone option")),
         }
+    }
+    // Git derives the implied settings from the final mirror flag, not each occurrence.
+    if opts.mirror {
+        opts.init.bare = true;
+        opts.no_tags = true;
     }
     if !opts.settings.is_empty() {
         let mut settings = Vec::new();
@@ -331,6 +353,14 @@ fn prepare<'a>(
     if args.next().is_some() {
         return Ok(None);
     }
+    // Scalar values replace earlier values; exclusions accumulate until explicitly cleared.
+    let shallow = match (depth, since, exclusions.as_slice()) {
+        (None, None, []) => None,
+        (Some(n), None, []) => Some((b"--depth".as_slice(), n)),
+        (None, Some(date), []) => Some((b"--shallow-since".as_slice(), date)),
+        (None, None, [name]) => Some((b"--shallow-exclude".as_slice(), *name)),
+        _ => return Err(Error::unsupported("combined shallow options")),
+    };
     if let Some((key, value)) = shallow {
         if opts.bundle_uri.is_some() {
             return Err(Error::invalid(
@@ -808,7 +838,7 @@ fn create<H: HashKind>(
     let also_filter = opts.also_filter.unwrap_or(request.config.boolean("clone.filtersubmodules", false)?);
     let policy = modules::Policy {
         jobs: opts.jobs,
-        depth: None,
+        depth: opts.shallow_submodules.then_some(std::num::NonZeroU32::MIN),
         remote: opts.remote_submodules,
         single: opts.single,
         refs: opts.init.refs,

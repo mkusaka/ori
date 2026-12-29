@@ -116,6 +116,15 @@ impl<R: Read> Reader<R> {
         self.input
     }
     pub fn read(&mut self) -> io::Result<Packet<'_>> {
+        self.read_packet(true)
+    }
+
+    /// Archive arguments and sidebands can contain arbitrary private file contents.
+    pub fn read_untraced(&mut self) -> io::Result<Packet<'_>> {
+        self.read_packet(false)
+    }
+
+    fn read_packet(&mut self, trace: bool) -> io::Result<Packet<'_>> {
         let n = loop {
             let mut prefix = [0; 4];
             read_part(&mut self.input, &mut prefix, true)?;
@@ -134,7 +143,8 @@ impl<R: Read> Reader<R> {
         let body = &self.storage[..n.saturating_sub(4)];
         if self.banded && n >= 4 {
             // URI data is traced only after origin validation and path redaction.
-            if !body.windows(3).any(|w| w == b"://")
+            if trace
+                && !body.windows(3).any(|w| w == b"://")
                 && let Some(send) = fori_core::trace::packet_sink()
             {
                 send(false, body);
@@ -142,7 +152,7 @@ impl<R: Read> Reader<R> {
             return Ok(Packet::Data(&body[1..]));
         }
         let received = packet(n, body);
-        if let Some(send) = fori_core::trace::packet_sink() {
+        if trace && let Some(send) = fori_core::trace::packet_sink() {
             send(
                 false,
                 if body.starts_with(b"promisor-remote=") {
