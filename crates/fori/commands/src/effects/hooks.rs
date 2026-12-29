@@ -3,7 +3,7 @@ use crate::Context;
 use fori_core::{Result, child};
 use fori_refs::Phase;
 use fori_repo::Hooks;
-use std::{ffi::OsStr, path::Path, process::Command};
+use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path, process::Command};
 
 pub(crate) enum Hook<'a> {
     Explicit(crate::hook::Event<'a>, &'a [&'a OsStr], Option<&'a Path>),
@@ -24,7 +24,7 @@ pub(crate) enum Hook<'a> {
     PostCheckout(&'a str, &'a str, bool),
     WorktreeCheckout(&'a str, &'a str),
     PostCommit,
-    PostMerge(bool),
+    PostMerge(bool, &'a [u8]),
     PreMergeCommit(bool),
     PrepareMergeMessage(&'a OsStr, bool),
     MergeMessage(&'a OsStr, bool),
@@ -75,7 +75,7 @@ impl Context<'_> {
             }
             Hook::CommitMessage(p, m) => ("commit-msg", &[m], Some(p), None, true),
             Hook::PostCommit => ("post-commit", &[], Some(&self.repo.layout.index_file), None, false),
-            Hook::PostMerge(squash) => ("post-merge", &[flag(squash)], None, None, false),
+            Hook::PostMerge(squash, _) => ("post-merge", &[flag(squash)], None, None, false),
             Hook::PreMergeCommit(_) => ("pre-merge-commit", &[], merge_index, None, true),
             Hook::PrepareMergeMessage(m, _) => {
                 ("prepare-commit-msg", &[m, OsStr::new("merge")], merge_index, None, true)
@@ -109,8 +109,12 @@ impl Context<'_> {
         let hooks = Hooks::new(&self.repo)?;
         let root = layout.worktree.as_deref().unwrap_or(&layout.git_dir);
         let worktree = matches!(event, Hook::WorktreeCheckout(..));
+        let action = if let Hook::PostMerge(_, action) = event { Some(action) } else { None };
         Dispatch { name, args, input, veto, event }.run(root, hooks, |cmd| {
             self.repo.child_env(cmd);
+            if let Some(action) = action {
+                cmd.env("GIT_REFLOG_ACTION", OsStr::from_bytes(action));
+            }
             if worktree {
                 cmd.env_remove("GIT_DIR").env_remove("GIT_WORK_TREE");
             }

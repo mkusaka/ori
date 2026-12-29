@@ -1992,6 +1992,18 @@ def prune_display(r):
     r.setup('-C', '../display', 'fsck', '--full', '--strict')
 
 
+def prune_preview(r):
+    seed(r)
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('fetch', '-q', 'origin')
+    name = 'refs/remotes/origin/stale'
+    r.setup('update-ref', name, 'HEAD')
+    yield step('fetch', '--atomic', '--prune', '--dry-run', '--porcelain', 'origin')
+    assert r.setup('rev-parse', name) == r.setup('rev-parse', 'HEAD')
+    yield step('fetch', '--atomic', '--prune', '--porcelain', 'origin')
+    assert not r.setup('for-each-ref', name)
+
+
 def prune_order(r):
     seed(r)
     r.setup('remote', 'add', 'origin', '.')
@@ -2436,6 +2448,78 @@ def push_fetch_first(r):
         b'refs/heads/main', r.setup('rev-parse', 'HEAD').strip(),
         b'refs/heads/main', r.setup('-C', '../peer', 'rev-parse', 'HEAD').strip()]
     yield step('-c', 'advice.pushFetchFirst=false', 'push', '../peer', 'main')
+
+
+def merge_hook_action(r):
+    seed(r)
+    r.setup('switch', '-qc', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.setup('switch', '-q', 'main')
+    r.write('.git/hooks/post-merge', b'#!/bin/sh\necho "$GIT_REFLOG_ACTION:$1" >observed\n').chmod(0o755)
+    yield step('merge', '--ff-only', 'topic')
+    assert (r.root/'observed').read_bytes() == b'merge topic:0\n'
+
+
+def ignored_hook(r):
+    seed(r)
+    r.write('.git/hooks/reference-transaction', b'#!/bin/sh\nexit 1\n').chmod(0o644)
+    yield step('update-ref', 'refs/heads/topic', 'HEAD')
+    yield step('-c', 'advice.ignoredHook=false', 'update-ref', 'refs/heads/other', 'HEAD')
+
+
+def bare_peer(r, path='../peer'):
+    r.setup('init', '-q', '--bare', '--object-format=' + r.algo, path)
+    r.setup('push', '-q', path, 'main')
+
+
+def bare_transfer(r):
+    seed(r)
+    path = '../peer/.git'
+    bare_peer(r, path)
+    yield step('-C', path, '--bare', 'update-server-info')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('-C', path, '--bare', 'fetch', '../../repo', 'main:refs/heads/new')
+    assert r.setup('-C', path, 'rev-parse', 'new') == r.setup('rev-parse', 'HEAD')
+
+
+def alternate_command(r):
+    seed(r)
+    r.setup('clone', '-q', '--shared', '.', '../copy')
+    r.write('../copy/enumerate', b'#!/bin/sh\ngit --git-dir="$1" rev-parse HEAD\n').chmod(0o755)
+    r.setup('-C', '../copy', 'config', 'core.alternateRefsCommand', './enumerate')
+    yield step('-C', '../copy', 'rev-list', '--alternate-refs')
+
+
+def helper_clone(r):
+    seed(r)
+    r.env['GIT_DIR'] = '.git'
+    yield step('clone', '--no-checkout', '--separate-git-dir', str(r.base/'admin'), '--', '../missing', str(r.base/'child'))
+    del r.env['GIT_DIR']
+    assert not (r.base/'admin').exists() and not (r.base/'child').exists()
+
+
+def push_mismatch(r):
+    seed(r)
+    bare_peer(r)
+    r.setup('remote', 'add', 'origin', '../peer')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/old')
+    yield step('-c', 'push.default=simple', 'push')
+    r.setup('config', '--add', 'branch.main.merge', 'refs/heads/main')
+    yield step('-c', 'push.default=upstream', 'push')
+    r.setup('switch', '-q', '--detach')
+    yield step('push', 'origin')
+
+
+def push_rejection_advice(r):
+    seed(r)
+    r.setup('tag', 'existing')
+    bare_peer(r)
+    r.setup('push', '-q', '../peer', 'tag', 'existing')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('tag', '-f', 'existing')
+    yield step('push', '../peer', 'tag', 'existing')
+    yield step('-c', 'advice.pushAlreadyExists=false', 'push', '../peer', 'tag', 'existing')
 
 
 def push_default_errors(r):
@@ -3104,6 +3188,14 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.apply-replay': pull_apply_replay,
          'pull.apply-autostash': lambda r: pull_apply_replay(r, True),
          'push.snapshot': push_snapshot,
+         'merge.hook-action': merge_hook_action,
+         'transfer.ignored-hook': ignored_hook,
+         'transfer.bare': bare_transfer,
+         'fetch.prune-preview': prune_preview,
+         'transfer.alternate-command': alternate_command,
+         'transfer.separate-clone': helper_clone,
+         'push.mismatch': push_mismatch,
+         'push.rejection-advice': push_rejection_advice,
          'push.default-errors': push_default_errors,
          'push.fetch-first': push_fetch_first,
          'fetch.staged-branch': staged_branch,

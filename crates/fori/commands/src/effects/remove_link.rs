@@ -68,19 +68,23 @@ impl Populated {
         {
             return Err(Error::invalid("submodule repository not safely relocated"));
         }
-        for (path, child) in self.nested {
+        let mut children: Vec<_> = self.nested.into_iter().map(Some).collect();
+        self.contents.clear_submodule(&self.fd, &mut |slot, fd| {
+            let (path, child) = children
+                .get_mut(slot)
+                .and_then(Option::take)
+                .ok_or_else(|| Error::invalid("missing nested submodule"))?;
             let name = OsStr::from_bytes(&path);
             let expected = fs::fstat(&child.fd).map_err(|e| Error::io("inspect", name, e.into()))?;
-            let now = fs::statat(&self.fd, name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|e| Error::io("inspect", name, e.into()))?;
+            let now = fs::fstat(fd).map_err(|e| Error::io("inspect", name, e.into()))?;
             if (expected.st_dev, expected.st_ino) != (now.st_dev, now.st_ino) {
                 return Err(Error::invalid("nested submodule changed"));
             }
-            child.clear(&dir.join(name))?;
-            fs::unlinkat(&self.fd, name, AtFlags::REMOVEDIR)
-                .map_err(|e| Error::io("remove nested submodule", name, e.into()))?;
+            child.clear(&dir.join(name))
+        })?;
+        if children.iter().any(Option::is_some) {
+            return Err(Error::invalid("nested submodule disappeared"));
         }
-        self.contents.clear_submodule(&self.fd)?;
         if FileStat::from(gitfile()?) != FileStat::from(pointer) {
             return Err(Error::invalid("gitfile changed during removal"));
         }
@@ -177,7 +181,7 @@ fn directory<H: HashKind>(
             if item.mode != 0o160000 {
                 continue;
             }
-            if item.stage != 0 || item.path.contains(&b'/') || absorb.is_some() {
+            if item.stage != 0 || absorb.is_some() {
                 return Err(Error::unsupported("complex nested submodule removal"));
             }
             let (bytes, _) = submodule::manifest_contents(child.root()?)?

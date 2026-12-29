@@ -346,6 +346,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             },
         }
     };
+    let bare_transfer = bare
+        && matches!(name, b"fetch" | b"update-server-info")
+        && git_dir.is_none()
+        && worktree.is_none()
+        && env::var_os("GIT_WORK_TREE").is_none();
+    if bare_transfer {
+        git_dir = Some(cwd.clone().into_os_string());
+    }
     let trace = |config: &fori_repo::Config, layout: Option<&fori_repo::Layout>, words: &[OsString]| {
         if let Ok(command) = std::str::from_utf8(name) {
             let setup = layout.map(|layout| crate::trace::Setup { layout, cwd: &cwd, explicit: git_dir.as_deref() });
@@ -373,7 +381,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         return Err(Error::unsupported("forwarding config keys containing equals via -c"));
     }
     let init = matches!(name, b"init" | b"init-db");
-    if bare && !init {
+    if bare && !init && !bare_transfer {
         return Err(Error::unsupported("global bare repository override"));
     }
     let standalone = |run: crate::StandaloneDriver, out: &mut dyn Write| {
@@ -474,7 +482,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let diff_help = name == b"diff" && matches!(args.as_slice(), [arg] if arg == "-h");
     let (driver, mut repo) = match driver {
         Needs::Nothing(run) => {
-            if !init && (git_dir.is_some() || worktree.is_some()) {
+            // A submodule helper can inherit GIT_DIR while giving clone both destination paths.
+            let separate_clone = name == b"clone"
+                && worktree.is_none()
+                && env::var_os("GIT_WORK_TREE").is_none()
+                && matches!(args.as_slice(), [no_checkout, separate, admin, end, _, dest]
+                    if no_checkout == "--no-checkout" && separate == "--separate-git-dir" && end == "--"
+                        && Path::new(admin).is_absolute() && Path::new(dest).is_absolute());
+            if !init && !separate_clone && (git_dir.is_some() || worktree.is_some()) {
                 return Err(Error::unsupported("explicit repository for standalone command"));
             }
             return standalone(run, out);

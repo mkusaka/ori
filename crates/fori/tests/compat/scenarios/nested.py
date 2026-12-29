@@ -243,6 +243,26 @@ def nested_move_remove(r):
     yield step('ls-files', '--stage')
 
 
+def remove_deep(r):
+    module_worktree(r)
+    r.setup('submodule', 'absorbgitdirs')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'dir/sub/inside/inner')
+    r.setup('-C', 'dir/sub/inside/inner', 'commit', '--allow-empty', '-qm', 'leaf')
+    r.setup('-C', 'dir/sub', 'submodule', 'add', './inside/inner', 'inside/inner')
+    r.setup('-C', 'dir/sub', 'commit', '-qm', 'nested')
+    r.setup('submodule', 'absorbgitdirs')
+    r.setup('commit', '-qam', 'nested')
+    r.env['GIT_DIR'] = '.git'
+    yield step('submodule', 'foreach', '--quiet', '--recursive', 'echo "$displaypath"')
+    del r.env['GIT_DIR']
+    local = r.write('dir/sub/inside/inner/local', b'keep\n')
+    yield step('rm', 'dir/sub')
+    assert local.read_bytes() == b'keep\n'
+    local.unlink()
+    yield step('rm', 'dir/sub')
+    assert not (r.root/'dir/sub').exists()
+
+
 def remove_populated(r):
     module_worktree(r)
     yield step('rm', 'dir/sub')
@@ -564,6 +584,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.move-gitlink': move_gitlink,
          'nested.move-parent': move_parent,
          'nested.move-modules': move_modules,
+         'nested.remove-deep': remove_deep,
          'nested.remove-populated': remove_populated,
          'nested.move-remove': nested_move_remove,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,

@@ -499,12 +499,12 @@ impl<H: HashKind> Pending<H> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let displayed = super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale)?;
         if !self.opts.atomic && !self.opts.dry_run && !deletions.is_empty() {
             updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
             deletions.clear();
         }
         updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode)?;
+        let displayed = super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale)?;
         if let Some(head) = self.head {
             updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
         }

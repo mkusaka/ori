@@ -611,6 +611,32 @@ fn push_url<H: HashKind>(
                     String::from_utf8_lossy(remote.name)
                 )));
             }
+            b"simple" | b"upstream" | b"tracking" | b"current" if branch.is_none() => {
+                return Err(Error::invalid(format!(
+                    "You are not currently on a branch.\nTo push the history leading to the current (detached HEAD)\nstate now, use\n\n    git push {} HEAD:<name-of-remote-branch>\n",
+                    String::from_utf8_lossy(remote.name)
+                )));
+            }
+            b"simple" | b"upstream" | b"tracking" if remote.merge.len() > 1 => {
+                return Err(Error::invalid(format!(
+                    "The current branch {} has multiple upstream branches, refusing to push.",
+                    String::from_utf8_lossy(branch.unwrap_or_default())
+                )));
+            }
+            b"simple" if let [target] = remote.merge.as_slice() => {
+                let target = String::from_utf8_lossy(target.strip_prefix(b"refs/heads/").unwrap_or(target));
+                let name = String::from_utf8_lossy(remote.name);
+                let mut message = format!(
+                    "The upstream branch of your current branch does not match\nthe name of your current branch.  To push to the upstream branch\non the remote, use\n\n    git push {name} HEAD:{target}\n\nTo push to the branch of the same name on the remote, use\n\n    git push {name} HEAD\n"
+                );
+                if config.get("push.default").is_none() {
+                    message.push_str("\nTo choose either option permanently, see push.default in 'git help config'.\n");
+                }
+                if config.get("branch.autosetupmerge") != Some(b"simple") {
+                    message.push_str("\nTo avoid automatically configuring an upstream branch when its name\nwon't match the local branch, see option 'simple' of branch.autoSetupMerge\nin 'git help config'.\n");
+                }
+                return Err(Error::invalid(message));
+            }
             _ => return Err(Error::unsupported("push default or missing upstream")),
         };
         Some(spec)
@@ -1083,45 +1109,54 @@ fn push_url<H: HashKind>(
         return Ok(result);
     }
     let rejected = rows.iter().find(|r| r.decision == Decision::Reject(b"non-fast-forward"));
-    let fetch_first = rejected.is_none()
-        && rows.iter().any(|r| r.decision == Decision::Reject(b"fetch first"))
-        && !rows.iter().any(|r| r.decision == Decision::Reject(b"already exists"));
-    if rejected.is_some() || fetch_first {
-        let current = rejected.is_some_and(|row| row.change.name == head);
-        let key = if fetch_first {
-            "advice.pushfetchfirst"
-        } else if current {
-            "advice.pushnonffcurrent"
-        } else {
-            "advice.pushnonffmatching"
-        };
-        if config.boolean(key, true)?
-            && config.boolean("advice.pushupdaterejected", true)?
-            && config.boolean("advice.pushnonfastforward", true)?
-        {
-            // Git builtin/push.c: rejected non-fast-forward advice.
-            let hint = |message: &str| {
-                let colour = String::from_utf8_lossy(advice.slot("hint", b"\x1b[33m"));
-                let reset = String::from_utf8_lossy(advice.reset());
-                for line in message.lines() {
-                    eprintln!("{colour}{line}{reset}");
-                }
-            };
-            if fetch_first {
-                hint(
-                    "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
-                );
-            } else if current {
-                hint(
-                    "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
-                );
-            } else {
-                hint(
-                    "hint: Updates were rejected because a pushed branch tip is behind its remote\nhint: counterpart. If you want to integrate the remote changes, use 'git pull'\nhint: before pushing again.",
-                );
+    let has = |reason| rows.iter().any(|r| r.decision == Decision::Reject(reason));
+    let key = match rejected {
+        Some(row) if row.change.name == head => "advice.pushnonffcurrent",
+        Some(_) => "advice.pushnonffmatching",
+        None if has(b"already exists") => "advice.pushalreadyexists",
+        None if has(b"fetch first") => "advice.pushfetchfirst",
+        None if has(b"needs force") => "advice.pushneedsforce",
+        None if has(b"remote ref updated since checkout") => "advice.pushrefneedsupdate",
+        None => return Ok(result),
+    };
+    if config.boolean(key, true)?
+        && config.boolean("advice.pushupdaterejected", true)?
+        && config.boolean("advice.pushnonfastforward", true)?
+    {
+        // Git builtin/push.c: rejected non-fast-forward advice.
+        let hint = |message: &str| {
+            let colour = String::from_utf8_lossy(advice.slot("hint", b"\x1b[33m"));
+            let reset = String::from_utf8_lossy(advice.reset());
+            for line in message.lines() {
+                eprintln!("{colour}{line}{reset}");
             }
-            hint("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
+        };
+        if key == "advice.pushalreadyexists" {
+            hint("hint: Updates were rejected because the tag already exists in the remote.");
+            return Ok(result);
+        } else if key == "advice.pushneedsforce" {
+            hint(
+                "hint: You cannot update a remote ref that points at a non-commit object,\nhint: or update a remote ref to make it point at a non-commit object,\nhint: without using the '--force' option.",
+            );
+            return Ok(result);
+        } else if key == "advice.pushrefneedsupdate" {
+            hint(
+                "hint: Updates were rejected because the tip of the remote-tracking branch has\nhint: been updated since the last checkout. If you want to integrate the\nhint: remote changes, use 'git pull' before pushing again.",
+            );
+        } else if key == "advice.pushfetchfirst" {
+            hint(
+                "hint: Updates were rejected because the remote contains work that you do not\nhint: have locally. This is usually caused by another repository pushing to\nhint: the same ref. If you want to integrate the remote changes, use\nhint: 'git pull' before pushing again.",
+            );
+        } else if key == "advice.pushnonffcurrent" {
+            hint(
+                "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
+            );
+        } else {
+            hint(
+                "hint: Updates were rejected because a pushed branch tip is behind its remote\nhint: counterpart. If you want to integrate the remote changes, use 'git pull'\nhint: before pushing again.",
+            );
         }
+        hint("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
     }
     Ok(result)
 }

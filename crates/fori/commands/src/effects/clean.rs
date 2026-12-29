@@ -41,6 +41,7 @@ struct Entry {
     name: Range<usize>,
     id: Identity,
     directory: bool,
+    nested: Option<usize>,
 }
 
 /// Preorder, with a terminator for each directory. Names are single
@@ -78,7 +79,7 @@ impl Contents {
         let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
         let git = fs::stat(&layout.git_dir).map_err(|e| Error::io("stat", &layout.git_dir, e.into()))?;
         let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
-        if !plan.collect(dir, root, scope, &protected, 0)?
+        if !plan.collect(dir, root, scope, &protected, 0, &mut Vec::new())?
             || plan.entries.len() <= 1 && !matches!(scope, Scope::Submodule(_))
         {
             return Ok(None);
@@ -94,6 +95,7 @@ impl Contents {
         scope: Scope<'_>,
         protected: &[(i128, u64)],
         depth: usize,
+        prefix: &mut Vec<u8>,
     ) -> Result<bool> {
         if depth > 32 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
             return Ok(false);
@@ -109,10 +111,7 @@ impl Contents {
             if self.entries.len() >= 100_000 || self.names.len() > 8 * 1024 * 1024 || bytes.ends_with(b".lock") {
                 return Ok(false);
             }
-            if let Scope::Submodule(nested) = scope {
-                if depth == 0 && nested.contains(&bytes) {
-                    continue;
-                }
+            if let Scope::Submodule(_) = scope {
                 if depth == 0 && bytes == b".git" {
                     marker = true;
                     continue;
@@ -160,12 +159,25 @@ impl Contents {
             }
             let start = self.names.len();
             self.names.extend_from_slice(bytes);
-            self.entries.push(Some(Entry { name: start..self.names.len(), id: child, directory }));
-            if directory {
+            let nested = match scope {
+                Scope::Submodule(paths) => {
+                    paths.iter().position(|path| path.strip_prefix(prefix.as_slice()) == Some(bytes))
+                }
+                _ => None,
+            };
+            if nested.is_some() && !directory {
+                return Ok(false);
+            }
+            self.entries.push(Some(Entry { name: start..self.names.len(), id: child, directory, nested }));
+            if directory && nested.is_none() {
                 let sub = child.open(dir, name, OFlags::DIRECTORY)?;
-                if !self.collect(&sub, child, scope, protected, depth + 1)? {
+                let len = prefix.len();
+                prefix.extend_from_slice(bytes);
+                prefix.push(b'/');
+                if !self.collect(&sub, child, scope, protected, depth + 1, prefix)? {
                     return Ok(false);
                 }
+                prefix.truncate(len);
             }
         }
         self.entries.push(None);
@@ -178,26 +190,40 @@ impl Contents {
         self.entries.iter().flatten().filter(|e| !e.directory && e.id.file.nlink > 1).map(|e| (e.id.device, e.id.inode))
     }
 
-    pub(super) fn clear_submodule(&self, dir: &OwnedFd) -> Result<()> {
+    pub(super) fn clear_submodule(
+        &self,
+        dir: &OwnedFd,
+        nested: &mut dyn FnMut(usize, &OwnedFd) -> Result<()>,
+    ) -> Result<()> {
         let now = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
         if (now.device, now.inode) != (self.root.device, self.root.inode) {
             return Err(Error::invalid("submodule replaced"));
         }
-        self.unlink(dir, &mut self.entries.iter())
+        self.unlink(dir, &mut self.entries.iter(), nested)
     }
 
     pub(crate) fn remove(&self, parent: &OwnedFd, leaf: &OsStr) -> Result<()> {
         let dir = self.root.open(parent, leaf, OFlags::DIRECTORY)?;
-        self.unlink(&dir, &mut self.entries.iter())
+        self.unlink(&dir, &mut self.entries.iter(), &mut |_, _| Err(Error::invalid("unexpected nested repository")))
     }
 
-    fn unlink(&self, dir: &OwnedFd, entries: &mut std::slice::Iter<'_, Option<Entry>>) -> Result<()> {
+    fn unlink(
+        &self,
+        dir: &OwnedFd,
+        entries: &mut std::slice::Iter<'_, Option<Entry>>,
+        nested: &mut dyn FnMut(usize, &OwnedFd) -> Result<()>,
+    ) -> Result<()> {
         while let Some(Some(entry)) = entries.next() {
             let name =
                 OsStr::from_bytes(self.names.get(entry.name.clone()).ok_or_else(|| Error::invalid("clean component"))?);
             let flags = if entry.directory {
                 let child = entry.id.open(dir, name, OFlags::DIRECTORY)?;
-                self.unlink(&child, entries)?;
+                // A populated gitlink owns a separate inventory, never traverse its gitfile here.
+                if let Some(slot) = entry.nested {
+                    nested(slot, &child)?;
+                } else {
+                    self.unlink(&child, entries, nested)?;
+                }
                 let now = Identity::at(dir, name)?;
                 if (now.device, now.inode) != (entry.id.device, entry.id.inode) {
                     return Err(Error::invalid("nested directory replaced"));

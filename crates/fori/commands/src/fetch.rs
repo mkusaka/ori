@@ -976,6 +976,7 @@ fn fetch<H: HashKind>(
         Vec::new()
     };
     let mut deletions = Vec::with_capacity(stale.len());
+    let mut displayed = false;
     for (name, _) in &stale {
         let name = RefName::qualified(name)?;
         deletions.push(Edit {
@@ -986,7 +987,7 @@ fn fetch<H: HashKind>(
             message: b"fetch: prune",
         });
     }
-    let displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
+    // A prepared deletion can still abort: report_prune() runs after it commits, or for a dry run.
     // A graph row is not proof that the commit still exists after an alternate changes.
     if (opts.existing_promises || opts.filter.is_some()) && !opts.refetch {
         let history = crate::ranges::history(ctx, &store)?;
@@ -1025,6 +1026,7 @@ fn fetch<H: HashKind>(
             fetch_head::<H>(ctx, &[], &remote.url, false)?;
         }
         updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
+        displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
         deletions.clear();
     }
     // Legacy servers must explicitly allow requests by object ID. Only
@@ -1171,7 +1173,12 @@ fn fetch<H: HashKind>(
             Publication::Each
         };
         let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode) {
-            Ok(paths) => paths,
+            Ok(paths) => {
+                if !deletions.is_empty() {
+                    displayed = report_prune(out, &opts, &remote.url, &*refs, &stale)?;
+                }
+                paths
+            }
             Err(error) if opts.atomic => {
                 // REF_TRANSACTION_ERROR_NAME_CONFLICT aborts the entire atomic fetch.
                 if matches!(error.reason(), fori_core::Reason::Invalid(msg) if msg.contains(" exists; cannot create '"))

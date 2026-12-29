@@ -45,7 +45,33 @@ pub(crate) fn alternate_refs<H: HashKind>(
         {
             continue;
         }
-        if config.get("core.alternaterefscommand").is_some() || prefixes.iter().any(|b| b"*?[".contains(b)) {
+        if let Some(script) = config.get("core.alternaterefscommand") {
+            // Git odb.c: pass the alternate as data, outside the calling repository's environment.
+            use std::{
+                ffi::OsStr,
+                process::{Command, Stdio},
+            };
+            let root = ctx.repo.layout.worktree.as_ref().unwrap_or(&ctx.repo.layout.git_dir);
+            let mut cmd = Command::new("/bin/sh");
+            let mut line = OsString::from(OsStr::from_bytes(script));
+            line.push(" \"$@\"");
+            cmd.current_dir(root).arg("-c").arg(line).arg(OsStr::from_bytes(script)).arg(base).stderr(Stdio::inherit());
+            for key in crate::rev_parse::LOCAL_ENV.split(|&b| b == b'\n').filter(|s| !s.is_empty()) {
+                cmd.env_remove(OsStr::from_bytes(key));
+            }
+            let output =
+                fori_core::child::output(&mut cmd).map_err(|e| Error::io("enumerate alternate refs", root, e))?;
+            for line in output.stdout.split_inclusive(|&b| b == b'\n') {
+                let line = line.strip_suffix(b"\n").unwrap_or(line);
+                let Some(id) = Id::<H>::from_hex(line) else {
+                    eprintln!("warning: invalid line while parsing alternate refs: {}", String::from_utf8_lossy(line));
+                    break;
+                };
+                target.push(id);
+            }
+            continue;
+        }
+        if prefixes.iter().any(|b| b"*?[".contains(b)) {
             return Err(Error::unsupported("custom alternate ref enumeration"));
         }
         let refs: Box<dyn RefStore<H>> = if base.join("reftable").is_dir() {

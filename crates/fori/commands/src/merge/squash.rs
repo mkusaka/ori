@@ -47,10 +47,10 @@ pub(super) fn message<H: HashKind>(
     Ok(out)
 }
 
-pub(super) fn publish(ctx: &mut Context<'_>, text: &[u8], stats: &[u8]) -> Result<()> {
+pub(super) fn publish(ctx: &mut Context<'_>, text: &[u8], stats: &[u8], action: &[u8]) -> Result<()> {
     ctx.line(b"Squash commit -- not updating HEAD")?;
     sequence::state(ctx, "SQUASH_MSG", text)?;
     ctx.out.write_all(stats).map_err(crate::output_error)?;
-    ctx.hook(Hook::PostMerge(true))?;
+    ctx.hook(Hook::PostMerge(true, action))?;
     Ok(())
 }

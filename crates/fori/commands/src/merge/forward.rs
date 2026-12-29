@@ -734,7 +734,7 @@ fn execute<H: HashKind>(
             return Ok(ExitStatus::Success);
         }
         if let Some(text) = squash {
-            super::squash::publish(ctx, &text, &[])?;
+            super::squash::publish(ctx, &text, &[], &reflog_action(&opts))?;
             if !clean {
                 sequence::state(ctx, "MERGE_MSG", &message)?;
             }
@@ -844,7 +844,7 @@ fn execute<H: HashKind>(
         if !opts.quiet {
             ctx.line(text)?;
         }
-        super::squash::publish(ctx, &message, &stats)?;
+        super::squash::publish(ctx, &message, &stats, &reflog_action(&opts))?;
         if let Some(saved) = saved {
             super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
             saved.restored();
@@ -866,6 +866,14 @@ fn execute<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
+fn reflog_action(opts: &Options<'_>) -> Vec<u8> {
+    let name = if opts.fetched.is_some() { b"FETCH_HEAD".as_slice() } else { opts.name };
+    std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
+        || opts.action.map_or_else(|| [b"merge ".as_slice(), name].concat(), <[u8]>::to_vec),
+        |s| s.as_bytes().to_vec(),
+    )
+}
+
 fn finish<H: HashKind>(
     ctx: &mut Context<'_>,
     store: &dyn fori_refs::RefStore<H>,
@@ -875,16 +883,11 @@ fn finish<H: HashKind>(
     text: &[u8],
     stats: &[u8],
 ) -> Result<()> {
-    let name = opts.name;
     let head = RefName::new(b"HEAD")?;
     if !opts.quiet {
         ctx.line(text)?;
     }
-    let name = if opts.fetched.is_some() { b"FETCH_HEAD".as_slice() } else { name };
-    let action = std::env::var_os("GIT_REFLOG_ACTION").map_or_else(
-        || opts.action.map_or_else(|| [b"merge ".as_slice(), name].concat(), <[u8]>::to_vec),
-        |s| s.as_bytes().to_vec(),
-    );
+    let action = reflog_action(opts);
     let message = [action.as_slice(), b": ", text].concat();
     let update = Edit {
         name: head,
@@ -898,6 +901,6 @@ fn finish<H: HashKind>(
         auto.notify::<H>(ctx, opts.quiet);
     }
     ctx.out.write_all(stats).map_err(crate::output_error)?;
-    ctx.hook(Hook::PostMerge(false))?;
+    ctx.hook(Hook::PostMerge(false, &action))?;
     Ok(())
 }

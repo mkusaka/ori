@@ -10,6 +10,7 @@ use std::{
 
 pub struct Hooks<'a> {
     directory: Option<PathBuf>,
+    repo: Option<&'a Repository>,
     disabled: HashSet<&'a [u8]>,
     commands: Vec<(&'a [u8], &'a OsStr)>,
     events: Vec<(&'a [u8], &'a [u8], Scope)>,
@@ -60,13 +61,13 @@ impl<'a> Hooks<'a> {
             Some(path) => layout.worktree.as_ref().unwrap_or(&layout.git_dir).join(path),
             None => layout.common_dir.join("hooks"),
         };
-        Self::load(Some(directory), &repo.config)
+        Self::load(Some(directory), &repo.config, Some(repo))
     }
     /// Without a repository only configuration can supply hook commands.
     pub fn standalone(config: &'a Config) -> Result<Self> {
-        Self::load(None, config)
+        Self::load(None, config, None)
     }
-    fn load(directory: Option<PathBuf>, config: &'a Config) -> Result<Self> {
+    fn load(directory: Option<PathBuf>, config: &'a Config, repo: Option<&'a Repository>) -> Result<Self> {
         let mut events = Vec::new();
         let mut commands = HashMap::new();
         let mut disabled = HashSet::new();
@@ -148,7 +149,7 @@ impl<'a> Hooks<'a> {
                 );
             }
         }
-        let mut hooks = Self { directory, disabled, commands: Vec::new(), jobs, events };
+        let mut hooks = Self { directory, repo, disabled, commands: Vec::new(), jobs, events };
         for &(name, event, _) in &hooks.events {
             if !parallel.contains(name) {
                 hooks.jobs.insert(event, 1);
@@ -202,6 +203,31 @@ impl<'a> Hooks<'a> {
             return None;
         }
         let p = self.directory.as_ref()?.join(name);
-        (p.is_file() && accessat(CWD, &p, Access::EXEC_OK, AtFlags::empty()).is_ok()).then_some(p)
+        if !p.is_file() {
+            return None;
+        }
+        match accessat(CWD, &p, Access::EXEC_OK, AtFlags::empty()) {
+            Ok(()) => return Some(p),
+            Err(rustix::io::Errno::ACCESS) => (),
+            Err(_) => return None,
+        }
+        // Several phases can look up the same hook during one transaction.
+        let repo = self.repo?;
+        if repo.config.boolean("advice.ignoredhook", true).unwrap_or(true)
+            && repo.ignored_hooks.lock().ok()?.insert(name.to_owned())
+        {
+            let path = match repo.config.path("core.hookspath").ok().flatten() {
+                Some(dir) => dir.join(name),
+                None => p
+                    .strip_prefix(repo.layout.worktree.as_ref().unwrap_or(&repo.layout.git_dir))
+                    .unwrap_or(&p)
+                    .to_owned(),
+            };
+            eprintln!(
+                "hint: The '{}' hook was ignored because it's not set as executable.\nhint: You can disable this warning with `git config set advice.ignoredHook false`.",
+                path.display()
+            );
+        }
+        None
     }
 }
