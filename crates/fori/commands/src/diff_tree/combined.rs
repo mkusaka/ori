@@ -12,7 +12,8 @@ use std::io::Write;
 
 pub(super) struct Combined<'a, H: HashKind> {
     pub path: &'a [u8],
-    pub parents: [Item<H>; 2],
+    pub parents: &'a [Item<H>],
+    pub sources: &'a [&'a [u8]],
     pub result: Item<H>,
     pub work: Option<&'a [u8]>,
 }
@@ -30,7 +31,6 @@ impl<H: HashKind> Combined<'_, H> {
         if opts.quiet {
             return Ok(());
         }
-        let [a, b] = self.parents;
         let c = self.result;
         let oid = |id: Id<H>, out: &mut Vec<u8>| -> Result<()> {
             let hex = id.hex();
@@ -40,8 +40,11 @@ impl<H: HashKind> Combined<'_, H> {
         };
         if opts.names != Names::None {
             if opts.names == Names::Raw {
-                write!(out, "::{:06o} {:06o} {:06o} ", a.mode, b.mode, c.mode).map_err(output_error)?;
-                for id in [a.id, b.id, c.id] {
+                out.extend(std::iter::repeat_n(b':', self.parents.len()));
+                for item in self.parents.iter().chain([&c]) {
+                    write!(out, "{:06o} ", item.mode).map_err(output_error)?;
+                }
+                for id in self.parents.iter().chain([&c]).map(|i| i.id) {
                     let start = out.len();
                     oid(id, out)?;
                     if opts.ellipsis && out.len() - start < H::LEN * 2 {
@@ -51,8 +54,10 @@ impl<H: HashKind> Combined<'_, H> {
                 }
             }
             if opts.names != Names::Only {
-                for parent in self.parents {
-                    out.push(if self.work.is_some() {
+                for (i, parent) in self.parents.iter().enumerate() {
+                    out.push(if self.sources.get(i).is_some_and(|p| *p != self.path) {
+                        b'R'
+                    } else if self.work.is_some() {
                         b'M'
                     } else if parent.mode == 0 {
                         b'A'
@@ -63,6 +68,14 @@ impl<H: HashKind> Combined<'_, H> {
                     });
                 }
                 out.push(if opts.z { 0 } else { b'\t' });
+                for source in self.sources.iter().filter(|_| opts.combined_paths) {
+                    if opts.z {
+                        out.extend_from_slice(source);
+                    } else {
+                        quote_path(out, source, high);
+                    }
+                    out.push(if opts.z { 0 } else { b'\t' });
+                }
             }
             if opts.z {
                 out.extend_from_slice(self.path);
@@ -75,6 +88,7 @@ impl<H: HashKind> Combined<'_, H> {
         if !opts.patch {
             return Ok(());
         }
+        let &[a, b] = self.parents else { return Err(Error::unsupported("octopus combined patch")) };
         out.extend_from_slice(if opts.non_dense { b"diff --combined " } else { b"diff --cc " });
         quote_path(out, self.path, high);
         out.extend_from_slice(b"\nindex ");
@@ -149,15 +163,23 @@ impl<H: HashKind> Combined<'_, H> {
             out.extend_from_slice(b"Binary files differ\n");
             return Ok(());
         }
-        for (mark, prefix, absent) in [(b"--- ", b"a/", a.mode == 0 && b.mode == 0), (b"+++ ", b"b/", c.mode == 0)] {
+        let mut header = |mark: &[u8], prefix: &[u8], path: &[u8], absent: bool| {
             out.extend_from_slice(mark);
             if absent {
                 out.extend_from_slice(b"/dev/null");
             } else {
-                quote_path(out, &[prefix.as_slice(), self.path].concat(), high);
+                quote_path(out, &[prefix, path].concat(), high);
             }
             out.push(b'\n');
+        };
+        if !opts.combined_paths {
+            header(b"--- ", b"a/", self.path, a.mode == 0 && b.mode == 0);
+        } else {
+            for (source, parent) in self.sources.iter().zip(self.parents) {
+                header(b"--- ", b"a/", source, parent.mode == 0);
+            }
         }
+        header(b"+++ ", b"b/", self.path, c.mode == 0);
         if c.mode != 0 || self.work.is_none() {
             hunks([&left, &right], &result, opts, out)?;
         }
@@ -245,6 +267,7 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
             continue;
         }
         body.clear();
+        let mut comment = None;
         let mut from = None;
         while let Some(row) = rows.peek() {
             let [_, _, at] = coords;
@@ -253,6 +276,10 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
             }
             if at >= start {
                 from.get_or_insert(coords);
+            } else if !row.removed
+                && row.text.first().is_some_and(|b| b.is_ascii_alphabetic() || matches!(b, b'_' | b'$'))
+            {
+                comment = Some(row.text);
             }
             for (bit, n) in [1, 2].into_iter().zip(coords.iter_mut()) {
                 let marked = row.mask & bit != 0;
@@ -287,7 +314,16 @@ fn hunks(old: [&[u8]; 2], result: &[u8], opts: &Options, out: &mut Vec<u8>) -> R
             for ((a, b), sign) in from.into_iter().zip(coords).zip(['-', '-', '+']) {
                 write!(out, " {sign}{},{}", a.saturating_add(1), b.saturating_sub(a)).map_err(output_error)?;
             }
-            out.extend_from_slice(b" @@@\n");
+            out.extend_from_slice(b" @@@");
+            // combine-diff.c uses the final non-space offset as the byte count.
+            if let Some(line) = comment
+                && let Some(end) = line[..line.len().min(40)].iter().rposition(|b| !b.is_ascii_whitespace())
+                && end != 0
+            {
+                out.push(b' ');
+                out.extend_from_slice(&line[..end]);
+            }
+            out.push(b'\n');
             out.extend_from_slice(&body);
         }
     }

@@ -197,7 +197,13 @@ pub(super) fn compare<H: HashKind>(
                         output.flush()?;
                         let result = Item { mode, id: Id::null() };
                         let path = output.opts.display_path(path);
-                        let combined = super::combined::Combined { path, parents, result, work: Some(&bytes) };
+                        let combined = super::combined::Combined {
+                            path,
+                            parents: &parents,
+                            sources: &[],
+                            result,
+                            work: Some(&bytes),
+                        };
                         let batch = &output.batches;
                         combined.render(
                             output.store,

@@ -331,10 +331,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name, None),
         };
     }
-    if command == Command::Diff && revs.len() >= 3 {
-        let [result, left, right] = revs.as_slice() else {
-            return Err(Error::unsupported("octopus combined diff"));
-        };
+    if command == Command::Diff
+        && (revs.len() >= 3 || matches!(revs.as_slice(), [arg] if !arg.contains(&b':') && arg.ends_with(b"^!")))
+    {
         if dest.is_some()
             || opts.cached
             || opts.reverse
@@ -348,10 +347,12 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         {
             return Err(Error::unsupported("combined diff options"));
         }
+        // Porcelain raw records abbreviate by default, unlike diff-tree.
+        opts.abbrev.get_or_insert(0);
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
         return match ctx.repo.layout.format {
-            Format::Sha1 => diff.three::<Sha1>(ctx, [result, left, right]),
-            Format::Sha256 => diff.three::<Sha256>(ctx, [result, left, right]),
+            Format::Sha1 => diff.multi::<Sha1>(ctx, &revs),
+            Format::Sha256 => diff.multi::<Sha256>(ctx, &revs),
         };
     }
     // A later child can refuse. Keep recursive output private and skip the
@@ -406,34 +407,33 @@ struct Output<'a, H: HashKind> {
     header: Option<Id<H>>,
     changed: bool,
 }
-impl<H: HashKind> Output<'_, H> {
-    // Object search includes changed directories, unlike ordinary recursive diffs.
-    fn directories(&mut self, before: Option<Id<H>>, after: Option<Id<H>>) -> Result<()> {
-        let Some(object) = &self.opts.find_object else { return Ok(()) };
-        let mut pending = vec![(Vec::new(), before, after, 0)];
-        while let Some((prefix, old, new, depth)) = pending.pop() {
-            if depth > self.opts.max_depth {
-                return Err(Error::invalid("maximum tree depth exceeded"));
-            }
-            top_level(self.store, old, new, |c| {
-                if c.before.or(c.after).is_some_and(|i| i.mode == 0o040000) {
-                    let mut path = prefix.clone();
-                    path.extend_from_slice(c.path);
-                    if [c.before, c.after].into_iter().flatten().any(|item| item.id.as_bytes() == object) {
-                        if self.opts.patch || self.opts.summary() {
-                            return Err(Error::unsupported("tree object patch or stat"));
-                        }
-                        self.push(Change { path: &path, ..c })?;
-                    }
-                    path.push(b'/');
-                    pending.push((path, c.before.map(|i| i.id), c.after.map(|i| i.id), depth + 1));
-                }
-                Ok(())
-            })?;
+impl Options {
+    fn walk<H: HashKind>(
+        &self,
+        store: &impl fori_diff::ReadTrees<H>,
+        before: Option<Id<H>>,
+        after: Option<Id<H>>,
+        mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
+    ) -> Result<()> {
+        if !self.show_trees && self.find_object.is_none() {
+            return tree_to_tree_with_limit(store, before, after, self.max_depth, emit);
         }
-        Ok(())
+        fori_diff::tree_to_tree_with_directories(store, before, after, self.max_depth, |c| {
+            if c.before.or(c.after).is_some_and(|i| i.mode == fori_diff::DIRECTORY) {
+                if let Some(object) = &self.find_object
+                    && ![c.before, c.after].into_iter().flatten().any(|item| item.id.as_bytes() == object)
+                {
+                    return Ok(());
+                }
+                if self.patch || self.summary() {
+                    return Err(Error::unsupported("tree object patch or stat"));
+                }
+            }
+            emit(c)
+        })
     }
-
+}
+impl<H: HashKind> Output<'_, H> {
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
         let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
@@ -523,13 +523,16 @@ impl<H: HashKind> Output<'_, H> {
             let paths = &self.queue.paths;
             self.queue.pairs.sort_by_cached_key(|p| opts.rank(paths.get(p.path.clone()).unwrap_or_default()));
         }
-        if let Some((path, skip)) = &opts.rotate {
-            let pos = self
-                .queue
-                .pairs
-                .iter()
-                .position(|p| self.queue.paths.get(p.path.clone()) == Some(path.as_slice()))
-                .ok_or_else(|| Error::invalid("no such path in the diff"))?;
+        if let Some((path, skip, strict)) = &opts.rotate {
+            let pos = self.queue.pairs.iter().position(|p| {
+                let name = self.queue.paths.get(p.path.clone()).unwrap_or_default();
+                name == path || !strict && name > path.as_slice()
+            });
+            let pos = match pos {
+                Some(pos) => pos,
+                None if *strict => return Err(Error::invalid("no such path in the diff")),
+                None => self.queue.pairs.len(),
+            };
             if *skip {
                 self.queue.pairs.drain(..pos);
             } else {
@@ -714,6 +717,11 @@ fn compare<H: HashKind>(
             range.add(ctx, &store, &mut history, arg)?;
             let (old, new) = match (range.negative.as_slice(), range.tips.as_slice()) {
                 ([a], [b]) | ([a], [_, b]) => (*a, *b),
+                ([], [_, _]) => return Err(Error::invalid(format!("{}: no merge base", String::from_utf8_lossy(arg)))),
+                ([a, ..], [_, b]) => {
+                    eprintln!("warning: {}: multiple merge bases, using {a}", String::from_utf8_lossy(arg));
+                    (*a, *b)
+                }
                 _ => return Err(Error::unsupported("diff range without unique merge base")),
             };
             (Some(tree(old)?), Some(tree(new)?))
@@ -898,9 +906,7 @@ fn compare<H: HashKind>(
             |change| output.push(change),
         )?;
     } else if opts.recursive {
-        output.directories(before, after)?;
-        tree_to_tree_with_limit(&DisplayTrees(&store), before, after, opts.max_depth, |c| output.push(c))
-            .map_err(after_fetch)?;
+        opts.walk(&DisplayTrees(&store), before, after, |c| output.push(c)).map_err(after_fetch)?;
     } else {
         top_level(&store, before, after, |c| output.push(c))?;
     }
@@ -1099,17 +1105,29 @@ impl LogDiff {
         }
         output.flush()
     }
-    fn three<H: HashKind>(&self, ctx: &mut Context<'_>, [result, left, right]: [&[u8]; 3]) -> Result<ExitStatus> {
+    fn multi<H: HashKind>(&self, ctx: &mut Context<'_>, revs: &[&[u8]]) -> Result<ExitStatus> {
         let store = ctx.objects::<H>()?;
         let minimum = match self.opts.abbrev {
             Some(n) if n != 0 => n,
             _ => revision::minimum(&ctx.repo.config, &store)?,
         };
-        let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
-        let parents = [resolve(left)?, resolve(right)?];
-        let tree = revision::tree(&store, resolve(result)?, &mut Vec::new())?;
+        let (result, parents) = if let [arg] = revs {
+            let mut range = crate::ranges::Range::default();
+            let mut history = crate::ranges::history(ctx, &store)?;
+            range.add(ctx, &store, &mut history, arg)?;
+            let [tip] = range.tips.as_slice() else { return Err(Error::invalid("expected a commit")) };
+            if range.negative.len() < 2 {
+                return Err(Error::unsupported("non-merge parent exclusion"));
+            }
+            (*tip, range.negative)
+        } else {
+            let (result, rest) = revs.split_first().ok_or_else(|| Error::invalid("missing result tree"))?;
+            let resolve = |name| revision::resolve::<H>(ctx, name).map(|rev| rev.id);
+            (resolve(result)?, rest.iter().map(|name| resolve(name)).collect::<Result<Vec<_>>>()?)
+        };
+        let tree = revision::tree(&store, result, &mut Vec::new())?;
         let mut patch = Vec::new();
-        self.combined(&store, minimum, tree, || parents.into_iter(), &mut patch)?;
+        self.combined(&store, minimum, tree, || parents.iter().copied(), &mut patch)?;
         self.opts.write_output(ctx.out, &patch)?;
         Ok(ExitStatus::Success)
     }
@@ -1133,50 +1151,38 @@ impl LogDiff {
         out: &mut Vec<u8>,
     ) -> Result<()> {
         let mut candidates = Queue::default();
-        let mut second = Vec::new();
+        let mut others = Vec::new();
         let mut data = Vec::new();
         if self.opts.patch || self.opts.names != Names::None {
             for (ordinal, parent) in parents().enumerate() {
                 let base = revision::tree(store, parent, &mut data)?;
+                let mut side = Queue::default();
+                self.opts.walk(&stage::Store(store), Some(base), Some(tree), |c| {
+                    if self.paths.matches(c.path, None)? {
+                        side.add(c, false);
+                    }
+                    Ok(())
+                })?;
+                // Rename each parent independently before intersecting result paths.
+                if self.opts.detection == Detection::Renames {
+                    side.detect(store, self.opts.detection, self.opts.threshold, self.opts.limit)?;
+                }
+                side.pairs.sort_unstable_by(|a, b| side.paths.get(a.path.clone()).cmp(&side.paths.get(b.path.clone())));
                 if ordinal == 0 {
-                    tree_to_tree_with_limit(&stage::Store(store), Some(base), Some(tree), self.opts.max_depth, |c| {
-                        if self.paths.matches(c.path, None)? {
-                            candidates.add(c, false);
-                        }
-                        Ok(())
-                    })?;
-                    candidates.pairs.sort_unstable_by(|a, b| {
-                        candidates.paths.get(a.path.clone()).cmp(&candidates.paths.get(b.path.clone()))
-                    });
+                    candidates = side;
                 } else {
-                    let mut common = vec![None; candidates.pairs.len()];
-                    tree_to_tree_with_limit(&stage::Store(store), Some(base), Some(tree), self.opts.max_depth, |c| {
-                        if let Ok(i) = candidates
-                            .pairs
-                            .binary_search_by(|p| candidates.paths.get(p.path.clone()).unwrap_or_default().cmp(c.path))
-                            && let Some(flag) = common.get_mut(i)
-                        {
-                            *flag = Some(c.before.unwrap_or(fori_diff::Item { mode: 0, id: Id::null() }));
-                        }
-                        Ok(())
-                    })?;
-                    second.clear();
-                    let mut common = common.into_iter();
-                    candidates.pairs.retain(|_| {
-                        if let Some(item) = common.next().flatten() {
-                            second.push(item);
-                            true
-                        } else {
-                            false
-                        }
+                    candidates.pairs.retain(|p| {
+                        side.pairs
+                            .binary_search_by(|q| {
+                                side.paths.get(q.path.clone()).cmp(&candidates.paths.get(p.path.clone()))
+                            })
+                            .is_ok()
                     });
+                    others.push(side);
                 }
                 if candidates.pairs.is_empty() {
                     break;
                 }
-            }
-            if !candidates.pairs.is_empty() && parents().count() > 2 {
-                return Err(Error::unsupported("octopus combined patch"));
             }
         }
         if self.opts.summary() {
@@ -1219,26 +1225,44 @@ impl LogDiff {
         if !out.is_empty() && !candidates.pairs.is_empty() {
             out.push(b'\n');
         }
-        let mut pairs = candidates.pairs.iter().zip(second);
-        let mut ordered = Vec::new();
         if self.opts.order.is_some() {
-            ordered.extend(pairs.by_ref());
-            ordered.sort_by_cached_key(|(pair, _)| {
-                self.opts.rank(candidates.paths.get(pair.path.clone()).unwrap_or_default())
-            });
+            candidates
+                .pairs
+                .sort_by_cached_key(|pair| self.opts.rank(candidates.paths.get(pair.path.clone()).unwrap_or_default()));
         }
-        for (pair, other) in ordered.into_iter().chain(pairs) {
+        let mut items = Vec::new();
+        let mut sources = Vec::new();
+        for pair in &candidates.pairs {
+            let path = queue::name(&candidates.paths, pair.path.clone())?;
+            items.clear();
+            sources.clear();
+            let rest = others.iter().map(|side| -> Result<_> {
+                let i = side
+                    .pairs
+                    .binary_search_by(|p| side.paths.get(p.path.clone()).cmp(&Some(path)))
+                    .map_err(|_| Error::corrupt("missing combined path"))?;
+                Ok((side, &side.pairs[i]))
+            });
+            for parent in std::iter::once(Ok((&candidates, pair))).chain(rest) {
+                let (side, parent) = parent?;
+                items.push(parent.old);
+                if self.opts.combined_paths || self.opts.detection == Detection::Renames {
+                    sources.push(self.opts.display_path(queue::name(
+                        &side.paths,
+                        parent.from.clone().unwrap_or_else(|| parent.path.clone()),
+                    )?));
+                }
+            }
             if let Some(id) = &self.opts.find_object
-                && ![pair.old, other, pair.new].iter().any(|item| item.mode != 0 && item.id.as_bytes() == id)
+                && !items.iter().chain([&pair.new]).any(|item| item.mode != 0 && item.id.as_bytes() == id)
             {
                 continue;
             }
-            let path = queue::name(&candidates.paths, pair.path.clone())?;
             if !path.starts_with(&self.opts.relative) {
                 continue;
             }
             let path = self.opts.display_path(path);
-            combined::Combined { path, parents: [pair.old, other], result: pair.new, work: None }.render(
+            combined::Combined { path, parents: &items, sources: &sources, result: pair.new, work: None }.render(
                 store,
                 &self.opts,
                 self.high,
@@ -1296,8 +1320,7 @@ impl LogDiff {
             q.pairs.clear();
             q.pairs.push(selected);
         } else {
-            output.directories(before, Some(tree))?;
-            tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
+            self.opts.walk(trees, before, Some(tree), |c| output.push(c))?;
         }
         if trees.single && !output.changed && self.opts.bodies() && !output.queue.pairs.is_empty() {
             output.batches.reader = trees.take_reader()?;

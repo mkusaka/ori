@@ -81,7 +81,7 @@ impl StatusFilter {
 pub(super) struct Options {
     pub statuses: StatusFilter,
     pub merge_base: bool,
-    pub rotate: Option<(Vec<u8>, bool)>,
+    pub rotate: Option<(Vec<u8>, bool, bool)>,
     pub irreversible: bool,
     pub anchors: Vec<Vec<u8>>,
     pub colour: crate::colour::Palette,
@@ -96,6 +96,8 @@ pub(super) struct Options {
     pub moved: super::colour::moved::Settings,
     pub non_dense: bool,
     pub combined_tree: bool,
+    pub combined_paths: bool,
+    pub show_trees: bool,
     pub worktree_stage: Option<u8>,
     pub remerge: bool,
     pub line_prefix: Vec<u8>,
@@ -445,14 +447,9 @@ impl Options {
                     options.combined_tree = false;
                 }
                 b"--remerge-diff" if command == Command::Tree => options.remerge = true,
-                b"-t"
-                    if command == Command::Tree
-                        && args
-                            .iter()
-                            .take_while(|a| *a != "--")
-                            .any(|a| a.as_bytes().starts_with(b"--find-object=")) =>
-                {
-                    options.recursive = true
+                b"-t" if command == Command::Tree => {
+                    options.show_trees = true;
+                    options.recursive = true;
                 }
                 _ if command == Command::Tree
                     && let Some(value) = arg.strip_prefix(b"--find-object=") =>
@@ -468,6 +465,7 @@ impl Options {
                         }
                     });
                 }
+                b"--combined-all-paths" if command == Command::Tree => options.combined_paths = true,
                 b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff) => {
                     options.separate = false;
                     options.combined_tree = true;
@@ -575,11 +573,11 @@ impl Options {
                     options.explicit_algorithm = true;
                     options.unified.diff.minimal = false;
                 }
-                _ if command == Command::Diff
+                _ if matches!(command, Command::Diff | Command::Log)
                     && (arg.starts_with(b"--rotate-to=") || arg.starts_with(b"--skip-to=")) =>
                 {
                     let path = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
-                    options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to=")));
+                    options.rotate = Some((path.to_vec(), arg.starts_with(b"--skip-to="), command == Command::Diff));
                 }
                 b"--root" => options.root = true,
                 b"--no-commit-id" => options.no_id = true,
@@ -855,6 +853,20 @@ impl Options {
                 .map(|line| fori_repo::Pattern::new(line, false, false))
                 .collect();
             options.order = (!order.is_empty()).then_some(order);
+        }
+        if options.show_trees
+            && options.find_object.is_none()
+            && (options.patch
+                || options.summary()
+                || options.detection != Detection::Off
+                || options.tree_levels.is_some())
+        {
+            return Err(Error::unsupported("recursive tree entries with patch, stat, rename or depth options"));
+        }
+        if options.combined_paths
+            && (!options.combined_tree || revs.len() != 1 || options.detection == Detection::Copies)
+        {
+            return Err(Error::unsupported("combined paths require one merge and no copy detection"));
         }
         if options.remerge && (options.separate || options.combined_tree)
             || options.find_object.is_some() && (options.pickaxe.is_some() || options.pickaxe_all)

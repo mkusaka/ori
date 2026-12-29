@@ -271,6 +271,60 @@ def am_messages(r):
     assert r.setup('show', ':staged') == b'preserve\n'
 
 
+def am_attributes(r):
+    r.setup('commit', '-qm', 'base', '--allow-empty')
+    r.write('docs/.gitattributes', b'*.txt text\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'rules')
+    r.write('src/f', b'outside rule scope\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'source')
+    letters = r.setup('format-patch', '-2', '--stdout')
+    r.setup('reset', '-q', '--hard', 'HEAD~2')
+    yield step('am', data=letters)
+    yield step('ls-files', '-s')
+
+
+def am_sparse_structural(r):
+    r.write('in/a', b'base\n')
+    r.write('out/b', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('in/a', b'new\n')
+    r.setup('commit', '-qam', 'first')
+    r.write('out/new', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'second')
+    mail = r.setup('format-patch', '-2', '--stdout')
+    r.setup('reset', '-q', '--hard', 'HEAD~2')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    # The runner checks the original raw state on refusal, including the first letter.
+    yield step('am', data=mail)
+
+
+def patch_worktrees(r):
+    r.write('in/a', b'base\n')
+    r.write('out/b', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('in/a', b'new\n')
+    r.setup('commit', '-qam', 'change')
+    patch = r.setup('diff', 'HEAD^', 'HEAD')
+    r.write('out/b', b'outside\n')
+    r.setup('commit', '-qam', 'outside')
+    mail = r.setup('format-patch', '-2', '--stdout')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked', 'HEAD~2')
+    r.setup('reset', '-q', '--hard', 'HEAD~2')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    for prefix in [(), ('-C', '../linked')]:
+        yield step(*prefix, 'apply', '--index', data=patch)
+        yield step(*prefix, 'apply', '--index', '-R', data=patch)
+        yield step(*prefix, 'am', data=mail)
+        yield step(*prefix, 'ls-files', '-st', '--sparse')
+        assert r.setup(*prefix, 'show', 'HEAD:in/a') == b'new\n'
+        assert r.setup(*prefix, 'show', 'HEAD:out/b') == b'outside\n'
+
+
 def am_selection(r):
     r.setup('commit', '--allow-empty', '-qm', 'base')
     r.write('series/list', b'# This series applies on GIT commit HEAD\nparts/first\n')
@@ -408,6 +462,12 @@ def remerge(r):
     left = commit(b'left\n', '-p', 'HEAD')
     right = commit(b'right\n', '-p', 'HEAD')
     result = commit(b'resolved\n', '-p', left, '-p', right)
+    yield step('diff', result + '^!', '--')
+    yield step('diff-tree', '-r', '-t', '--name-status', left, result)
+    yield step('diff-tree', '-t', '-c', '--name-status', result)
+    yield step('show', '--patience', '--anchored=left', left)
+    for option in ('--skip-to=dir/a', '--rotate-to=dir/a'):
+        yield step('log', option, '--raw', left)
     yield step('diff-tree', '-r', '-p', '--remerge-diff', '--no-commit-id', result)
     yield step('log', '--format=%s', '-t', '--find-object=HEAD:dir')
     yield step('diff-tree', '-t', '--name-status', '--find-object=' + left + ':dir', left)
@@ -420,6 +480,25 @@ def remerge(r):
     yield step('show', '--oneline', '--remerge-diff', '--diff-filter=U', result)
     yield step('show', '--remerge-diff', '--find-object=HEAD', result)
     yield step('show', '--remerge-diff', '-Sabsent', '--all')
+
+
+def combined_paths(r):
+    def record(name, content, *parents):
+        r.setup('read-tree', '--empty')
+        r.write(name, content)
+        r.setup('add', name)
+        tree = r.setup('write-tree').strip().decode()
+        return r.setup('commit-tree', tree, *parents, data=b'message\n').strip().decode()
+    text = b'common line\n' * 12
+    a = record('one\ttab', text + b'left\n')
+    b = record('two', text + b'right\n')
+    merge = record('result', text + b'combined\n', '-p', a, '-p', b)
+    for args in [('-c', '--raw'), ('-c', '--raw', '-z'), ('--cc',)]:
+        yield step('diff-tree', *args, '-M', '--combined-all-paths', merge)
+    yield step('diff', a + '...' + b)
+    other = record('result', text + b'other\n', '-p', b, '-p', a)
+    yield step('diff', merge + '...' + other)
+    yield step('diff', '--cc', '--raw', merge, a, b, other)
 
 
 def clipped_log(r):
@@ -849,6 +928,17 @@ def identities(r):
     yield step('shortlog', '-nse', data=r.setup('log'))
 
 
+def commit_trailers(r):
+    r.write('sub/file', b'base\n')
+    r.setup('add', '.')
+    yield step('-C', 'sub', '-c', 'trailer.note.cmd=test -f sub/file && echo found',
+               'commit', '-qm', 'subject', '--trailer', 'note=one two')
+    yield step('-c', 'trailer.fix.command=echo default', '-c', 'trailer.key.ifexists=replace',
+               '-c', 'trailer.key.cmd=echo updated', 'commit', '-q', '--allow-empty',
+               '-m', 'subject\n\nKey: old', '--trailer', 'Key=new')
+    yield step('log', '--format=%B')
+
+
 def trailer_edit(r):
     r.write('msg', b'Subject\n\nKey: old\n')
     yield step('-c', 'trailer.key.cmd=echo value', 'interpret-trailers', '--in-place', '--trailer', 'key=a b', 'msg')
@@ -959,6 +1049,11 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-outputs': mail_outputs,
          'patches.am-messages': am_messages,
          'patches.am-selection': am_selection,
+         'patches.am-attributes': am_attributes,
+         'patches.worktrees': patch_worktrees,
+         'patches.am-sparse-structural': am_sparse_structural,
+         'patches.combined-paths': combined_paths,
+         'patches.commit-trailers': commit_trailers,
          'patches.diff-sources': diff_sources,
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,

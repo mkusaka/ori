@@ -563,6 +563,11 @@ pub(super) fn dispatch(ctx: &mut Context<'_>, args: &[OsString], mode: Mode) -> 
                 diff.push(iter.next().ok_or_else(|| Error::invalid("missing output indicator"))?.clone());
             }
             _ if arg.starts_with(b"--output-indicator-")
+                || arg.starts_with(b"--rotate-to=")
+                || arg.starts_with(b"--skip-to=")
+                || arg.starts_with(b"--anchored=")
+                || arg.starts_with(b"--diff-algorithm=")
+                || matches!(arg, b"--patience" | b"--histogram" | b"--minimal")
                 || arg.starts_with(b"--color-moved")
                 || arg.starts_with(b"--no-color-moved")
                 || arg.starts_with(b"--ws-error-highlight=") =>

@@ -25,6 +25,17 @@ pub fn tree_to_tree_with_limit<H: HashKind>(
     walk(store, old, new, &mut Vec::new(), &mut emit, max_depth, &mut Vec::new())
 }
 
+/// Emit changed directories before their children, in tree order (`diff-tree -t`).
+pub fn tree_to_tree_with_directories<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    old: Option<Id<H>>,
+    new: Option<Id<H>>,
+    max_depth: usize,
+    mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
+) -> Result<()> {
+    walk_selected::<_, _, true>(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), |_| true)
+}
+
 /// Emit a changed directory as one entry when the caller stops descent.
 /// The repository depth limit still guards every tree actually read.
 pub fn tree_to_tree_bounded<H: HashKind>(
@@ -35,7 +46,7 @@ pub fn tree_to_tree_bounded<H: HashKind>(
     descend: impl Fn(&[u8]) -> bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    walk_selected(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), descend)
+    walk_selected::<_, _, false>(store, (old, new), &mut Vec::new(), &mut emit, max_depth, &mut Vec::new(), descend)
 }
 
 pub(super) type Buffers = (Vec<u8>, Vec<u8>);
@@ -75,6 +86,7 @@ impl Frame {
         path: &mut Vec<u8>,
         emit: &mut impl FnMut(Change<'_, H>) -> Result<()>,
         display_duplicates: bool,
+        show_directories: bool,
         descend: &impl Fn(&[u8]) -> bool,
     ) -> Result<Option<Pair<H>>> {
         let mut left = Side::resume(&self.buffers.0, &mut self.left, display_duplicates)?;
@@ -94,11 +106,14 @@ impl Frame {
             let entry = before.or(after).ok_or_else(bad)?;
             path.truncate(self.base);
             path.extend_from_slice(entry.name);
-            if entry.item.mode == DIRECTORY && descend(path) {
+            let visit = entry.item.mode == DIRECTORY && descend(path);
+            if !visit || show_directories {
+                emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
+            }
+            if visit {
                 path.push(b'/');
                 return Ok(Some((before.map(|e| e.item.id), after.map(|e| e.item.id))));
             }
-            emit(Change { unmerged: false, path, before: before.map(|e| e.item), after: after.map(|e| e.item) })?;
         }
     }
 }
@@ -133,10 +148,10 @@ pub(super) fn walk<H: HashKind, R: ReadTrees<H>>(
     max_depth: usize,
     pool: &mut Vec<Buffers>,
 ) -> Result<()> {
-    walk_selected(store, (old, new), path, emit, max_depth, pool, |_| true)
+    walk_selected::<_, _, false>(store, (old, new), path, emit, max_depth, pool, |_| true)
 }
 
-fn walk_selected<H: HashKind, R: ReadTrees<H>>(
+fn walk_selected<H: HashKind, R: ReadTrees<H>, const DIRECTORIES: bool>(
     store: &R,
     (old, new): Pair<H>,
     path: &mut Vec<u8>,
@@ -162,7 +177,7 @@ fn walk_selected<H: HashKind, R: ReadTrees<H>>(
             stack.push(Frame::load(store, pair, path.len(), pool.pop().unwrap_or_default())?);
         }
         let Some(frame) = stack.last_mut() else { break };
-        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, &descend)?;
+        next = frame.visit(path, emit, R::DISPLAY_DUPLICATES, DIRECTORIES, &descend)?;
         if next.is_none() {
             pool.push(stack.pop().ok_or_else(bad)?.buffers);
         }
@@ -194,6 +209,16 @@ mod tests {
             }
             append_entry(out, TreeEntry { item: Item { mode: 0o100644, id }, name: b"z" })
         }
+    }
+    #[test]
+    fn directories_precede_their_children() -> Result<()> {
+        let mut names = Vec::new();
+        tree_to_tree_with_directories(&Deep, None, Some(tree(1)), 1, |c| {
+            names.push(c.path.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(names, [b"a".as_slice(), b"a/z", b"z"]);
+        Ok(())
     }
     #[test]
     fn inclusive_depth_and_sibling_order() -> Result<()> {

@@ -162,7 +162,7 @@ fn configured<'a>(config: &'a Config, cwd: Option<&'a Path>) -> Result<(Options<
                     b".cmd" | b".command" => {
                         if cwd.is_none() || !matches!(source.scope, Scope::System | Scope::Global | Scope::Command) {
                             return Err(Error::unsupported(
-                                "trailer command outside protected configuration or interpret-trailers",
+                                "trailer command outside protected configuration or supported command",
                             ));
                         }
                         let driver =
@@ -193,14 +193,28 @@ pub(crate) fn check_commit(config: &Config) -> Result<()> {
     configured(config, None).map(|_| ())
 }
 
-/// Apply commit's --trailer arguments in memory using the same config snapshot.
+/// Tag and replay have no command execution point in their publication plan.
 pub(crate) fn commit(config: &Config, args: &[Vec<u8>], message: &mut Vec<u8>) -> Result<()> {
-    let (mut opts, default) = configured(config, None)?;
+    record(config, None, args, Some(message))
+}
+
+/// Validate before hooks, then execute only when the final draft is ready.
+pub(crate) fn record(
+    config: &Config,
+    root: Option<&Path>,
+    args: &[Vec<u8>],
+    message: Option<&mut Vec<u8>>,
+) -> Result<()> {
+    let (mut opts, default) = configured(config, root)?;
+    opts.automatic(default)?;
     opts.no_divider = true;
     for arg in args {
         opts.add.push((arg, opts.policy(arg, default)?));
     }
-    process(&opts, std::mem::take(message), message)
+    if let Some(message) = message {
+        process(&opts, std::mem::take(message), message)?;
+    }
+    Ok(())
 }
 
 pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
@@ -262,14 +276,7 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
         return Ok(ExitStatus::Usage);
     }
     if !only_input {
-        let mut automatic = Vec::new();
-        for driver in &o.commands {
-            if driver.legacy.is_some() {
-                automatic.push((driver.alias, o.policy(driver.alias, default)?));
-            }
-        }
-        automatic.extend(o.add);
-        o.add = automatic;
+        o.automatic(default)?;
     }
     if in_place {
         if files.is_empty() {
@@ -318,6 +325,19 @@ struct Field<'a> {
     value: Cow<'a, [u8]>,
 }
 impl<'a> Options<'a> {
+    fn automatic(&mut self, default: Policy) -> Result<()> {
+        let mut automatic = Vec::new();
+        for driver in &self.commands {
+            if driver.legacy.is_some() {
+                automatic.push((driver.alias, self.policy(driver.alias, default)?));
+            }
+        }
+        if !automatic.is_empty() {
+            automatic.extend(std::mem::take(&mut self.add));
+            self.add = automatic;
+        }
+        Ok(())
+    }
     fn policy(&self, arg: &'a [u8], mut policy: Policy) -> Result<Policy> {
         let name = self.field(arg, true).map_or_else(|| self.canonical(arg.trim_ascii()), |field| field.key);
         for &(alias, key, value) in &self.rules {

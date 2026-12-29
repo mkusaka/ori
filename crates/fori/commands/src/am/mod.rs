@@ -457,6 +457,7 @@ fn execute<'a, H: HashKind>(
         letters.push(letter);
     }
     let mut steps = Vec::new();
+    let mut attributes = std::collections::HashSet::new();
     for (n, letter) in letters.iter().enumerate() {
         let retry = n == 0 && opts.action == Action::Retry;
         let patch = if n == 0 && matches!(opts.action, Action::Continue | Action::AllowEmpty) {
@@ -480,6 +481,7 @@ fn execute<'a, H: HashKind>(
                 &options.apply,
                 opts.action == Action::Skip,
                 n == 0 && opts.action != Action::Skip,
+                &mut attributes,
             )?))
         };
         steps.push((letter, patch));

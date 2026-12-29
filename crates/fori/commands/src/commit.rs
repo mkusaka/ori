@@ -310,7 +310,7 @@ fn record<H: HashKind>(
     merge: Option<&[u8]>,
 ) -> Result<ExitStatus> {
     if !opts.trailers.is_empty() {
-        crate::mail::check_commit_trailers(&ctx.repo.config)?;
+        crate::mail::record_trailers(&ctx.repo.config, Some(ctx.root()?), &opts.trailers, None)?;
     }
     let rerere = crate::rerere::enabled(ctx)?;
     if rerere {

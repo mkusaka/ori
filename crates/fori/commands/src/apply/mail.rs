@@ -67,7 +67,7 @@ pub(crate) struct MailPatch<'a> {
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, false, false, &[], false, false)
+        Self::prepare::<H>(ctx, raw, false, None, &[], false, false)
     }
     pub(crate) fn for_am<H: HashKind>(
         ctx: &Context<'_>,
@@ -76,18 +76,20 @@ impl<'a> MailPatch<'a> {
         args: &[OsString],
         after_skip: bool,
         first: bool,
+        attributes: &mut HashSet<Vec<u8>>,
     ) -> Result<Self> {
-        Self::prepare::<H>(ctx, raw, three, true, args, after_skip, first)
+        Self::prepare::<H>(ctx, raw, three, Some(attributes), args, after_skip, first)
     }
     fn prepare<H: HashKind>(
         ctx: &Context<'_>,
         raw: &'a [u8],
         three: bool,
-        resumable: bool,
+        mut attributes: Option<&mut HashSet<Vec<u8>>>,
         args: &[OsString],
         after_skip: bool,
         first: bool,
     ) -> Result<Self> {
+        let resumable = attributes.is_some();
         let (mut opts, _) = options(&ctx.repo.config, args)?;
         opts.target = Target::Both;
         let mut fallback = if three {
@@ -127,6 +129,15 @@ impl<'a> MailPatch<'a> {
         {
             follow_rename(ctx, &index, &store, patch)?;
         }
+        // Check collapsed paths before am publishes its journal or an earlier letter.
+        let index = if super::sparse_plan(ctx, &index, fallback.as_ref().unwrap_or(&opts), &patches)?.is_some() {
+            if patches.iter().any(parse::Patch::gitlink) || opts.reject {
+                return Err(Error::unsupported("complex sparse mail patch"));
+            }
+            crate::sparse_checkout::expand_snapshot(ctx, index)?.0
+        } else {
+            index
+        };
         let mut cursor = index.index.cursor();
         let mut touched = HashSet::new();
         let mut deleted = HashSet::new();
@@ -164,14 +175,43 @@ impl<'a> MailPatch<'a> {
                     deleted.insert(name);
                 }
                 let replacement = patch.gitlink() && patch.old.is_none() && deleted.remove(name);
-                if (!touched.insert(name) && !replacement)
-                    || name.rsplit(|&b| b == b'/').next() == Some(b".gitattributes".as_slice())
+                if !touched.insert(name) && !replacement {
+                    return Err(Error::unsupported("am overlapping paths"));
+                }
+                // No later patch may depend on a rule we have not projected yet.
+                if let Some(changed) = &attributes
+                    && !changed.is_empty()
+                    && (changed.contains(b"".as_slice())
+                        || super::obstructions::parents(name).any(|dir| changed.contains(&dir.to_ascii_lowercase())))
                 {
-                    return Err(Error::unsupported("am overlapping paths or attributes"));
+                    return Err(Error::unsupported("am path below changed attributes"));
+                }
+                if name.rsplit(|&b| b == b'/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitattributes")) {
+                    let Some(changed) = &mut attributes else {
+                        return Err(Error::unsupported("patch changes attributes"));
+                    };
+                    if patches.len() != 1
+                        || patch.rename
+                        || patch.gitlink()
+                        || three
+                        || opts.reject
+                        || patch.after == Some(0o120000)
+                    {
+                        return Err(Error::unsupported("am mixed or non-regular attributes change"));
+                    }
+                    let dir = super::obstructions::parents(name).last().unwrap_or_default();
+                    changed.insert(dir.to_ascii_lowercase());
                 }
                 if let Some(entry) = entry
                     && (entry.flags.intent_to_add
                         || entry.flags.skip_worktree
+                            && (!resumable
+                                || three
+                                || opts.reject
+                                || patch.old != patch.new
+                                || patch.gitlink()
+                                || !ctx.repo.config.boolean("core.sparsecheckout", false)?
+                                || super::files::stat(ctx.root()?, name)?.is_some())
                         || !matches!(entry.mode, 0o100644 | 0o100755 | 0o160000))
                 {
                     return Err(Error::unsupported("am index entry"));

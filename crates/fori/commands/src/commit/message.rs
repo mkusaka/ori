@@ -432,7 +432,7 @@ impl Options {
             message.extend_from_slice(&tail);
         }
         if !self.trailers.is_empty() {
-            crate::mail::commit_trailers(config, &self.trailers, message)?;
+            crate::mail::record_trailers(config, Some(ctx.root()?), &self.trailers, Some(message))?;
         }
         Ok(())
     }

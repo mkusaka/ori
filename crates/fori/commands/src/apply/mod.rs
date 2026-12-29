@@ -817,13 +817,14 @@ fn preflight<H: HashKind>(
     }
     Ok(result)
 }
-fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
-    let root = if options.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
-    let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let store = ctx.objects::<H>()?;
-    let target = options.target;
+fn sparse_plan<H: HashKind>(
+    ctx: &Context<'_>,
+    index: &Snapshot<H>,
+    options: &Options,
+    patches: &[parse::Patch<'_>],
+) -> Result<Option<crate::sparse_checkout::Rules>> {
     let mut expand = false;
-    if target != Target::Worktree && index.index.has_sparse_directories() {
+    if options.target != Target::Worktree && index.index.has_sparse_directories() {
         let mut cursor = index.index.cursor();
         'paths: for path in patches.iter().flat_map(|patch| patch.old.iter().chain(&patch.new)) {
             for i in memchr::memchr_iter(b'/', path) {
@@ -835,10 +836,20 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         }
     }
     let sparse = index.sparse_rules(ctx, expand)?;
+    if sparse.is_some()
+        && (options.three || options.intent || options.mail_subject.is_some() || patches.iter().any(|p| p.old != p.new))
+    {
+        return Err(Error::unsupported("structural patch in a sparse directory"));
+    }
+    Ok(sparse)
+}
+fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
+    let root = if options.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
+    let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let store = ctx.objects::<H>()?;
+    let target = options.target;
+    let sparse = sparse_plan(ctx, &index, &options, patches)?;
     if sparse.is_some() {
-        if options.three || options.intent || options.mail_subject.is_some() || patches.iter().any(|p| p.old != p.new) {
-            return Err(Error::unsupported("structural patch in a sparse directory"));
-        }
         index = crate::sparse_checkout::expand_snapshot(ctx, index)?.0;
     }
     let mut cursor = index.index.cursor();
