@@ -83,6 +83,7 @@ PAINT = "crates/fori/history/src/reach/paint.rs"
 MERGE_REGION = "crates/fori/diff/src/text/merge/region.rs"
 DELTA_OPERAND = "crates/fori/odb/src/delta/operand.rs"
 DELTA_HEADER = "crates/fori/odb/src/delta/header.rs"
+INDEX_NAME = "crates/fori/index/src/layout/name.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -477,6 +478,25 @@ PROOFS = [
         ("sizes", DELTA_HEADER, "let target = size(input)?;", "let target = source;", "postcondition not satisfied"),
         ("sizes", DELTA_HEADER, "Some((source, target))", "Some((target, source))", "postcondition not satisfied"),
         ("sizes", DELTA_HEADER, "Some((source, target))", "None", "postcondition not satisfied"),
+    ]),
+    ("F17", "verus", "compat/verify/fori_name.rs", set(), [
+        ("path", INDEX_NAME, "names.split_at_checked(start)", "names.split_at_checked(0)", "postcondition not satisfied"),
+        ("path", INDEX_NAME, "tail.split_at_checked(len)", "tail.split_at_checked(start)", "postcondition not satisfied"),
+        ("path", INDEX_NAME, "    Some(name)", "    Some(tail)", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "keep.checked_add(suffix)", "keep.checked_add(0)", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "len > limit.saturating_sub(used)", "len >= limit.saturating_sub(used)",
+         "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "len > limit.saturating_sub(used)", "len > limit", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "return Err(Failure::Limit);", "return Err(Failure::Invalid);", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "used.checked_sub(previous)", "used.checked_sub(keep)", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "Ok((start..start + keep, len))", "Ok((start..used, len))", "postcondition not satisfied"),
+        ("expanded", INDEX_NAME, "Ok((start..start + keep, len))", "Ok((start..start + keep, suffix))",
+         "postcondition not satisfied"),
+        ("next", INDEX_NAME, "8 - ((header + len) % 8)", "(8 - ((header + len) % 8)) % 8", "invariant not satisfied before loop"),
+        ("next", INDEX_NAME, "8 - ((header + len) % 8)", "8 - (len % 8)", "postcondition not satisfied"),
+        ("next", INDEX_NAME, "if padding[i] != 0", "if padding[i] == 0", "postcondition not satisfied"),
+        ("next", INDEX_NAME, "if padding[i] != 0", "if padding[i] > 1", "invariant not satisfied at end of loop body"),
+        ("next", INDEX_NAME, "    Some(next)", "    Some(tail)", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
