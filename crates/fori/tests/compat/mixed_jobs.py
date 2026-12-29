@@ -49,6 +49,8 @@ def io_jobs(linux):
     # the most expensive writer. Assign the longest tasks to the lightest job.
     tasks = [(IO_COST.get(name, 10), kind, name) for name in IO_WRITERS for kind in KINDS]
     tasks.sort(key=lambda task: -task[0])
+    # With one Linux slot the volume was still unassigned after five writer jobs.
+    yield dict(os='ubuntu-24.04', shard='volume', writers='')
     # The first three macOS shards in mixed-io-2 spent 14–17 minutes in trials alone.
     for system, count in ((linux, 6), ('macos-26', 24)):
         loads = [0] * count
@@ -63,7 +65,6 @@ def io_jobs(linux):
         for i, job in enumerate(jobs):
             groups = '\n'.join(' '.join([kind, *names]) for kind, names in job.items())
             yield dict(os=system, shard=i, writers=groups)
-    yield dict(os='ubuntu-24.04', shard='volume', writers='')
 
 
 # Combined GF and FG seconds in mixed-sequence-2, by hash and ref backend.
