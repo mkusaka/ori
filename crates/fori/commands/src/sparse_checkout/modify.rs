@@ -179,7 +179,7 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     let rules = Rules::patterns(&data, cone, fold);
     let base = if selective && expanded {
         let (base, _) = super::convert::expand_to(ctx, base, (!hidden).then_some(&rules))?;
-        if hidden && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+        if hidden && super::advise_expansion(ctx)? {
             super::expansion_advice(ctx);
         }
         // A newly included directory may have hidden a file named on the command line.

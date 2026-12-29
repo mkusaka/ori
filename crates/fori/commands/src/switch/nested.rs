@@ -263,6 +263,15 @@ impl<'a, H: HashKind> Batch<'a, H> {
         if !self.force && next.is_some_and(|target| head == target.id) && old == next {
             return Ok(true);
         }
+        if crate::submodule::children::partial(&child.repo)
+            && (reconnect
+                || migrate.is_some()
+                || repair.is_some()
+                || next.is_none()
+                || !matches!(self.phase, Phase::Root | Phase::Check(_, None, _) | Phase::Apply(_, None)))
+        {
+            return Err(Error::unsupported("recursive partial checkout"));
+        }
         let from = revision::tree(&objects, head, &mut Vec::new())?;
         let to = match next {
             Some(target) => revision::tree(&objects, target.id, &mut Vec::new())?,

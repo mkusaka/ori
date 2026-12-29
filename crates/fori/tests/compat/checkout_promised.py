@@ -75,8 +75,64 @@ def exercise(base, algorithm, table):
         r.git('--no-lazy-fetch fsck --strict', cwd=dest)
 
 
+def nested_restore(base):
+    r = Repo(base, FORI, {}, False)
+    r.env.pop('GIT_NO_LAZY_FETCH')
+    r.env.update(GIT_CONFIG_COUNT='3', GIT_CONFIG_KEY_2='protocol.file.allow', GIT_CONFIG_VALUE_2='always')
+    src = base/'child'
+    r.git('init -q ../child')
+    for root in (src, r.root):
+        r.git('config uploadpack.allowFilter true', cwd=root)
+        r.git('config uploadpack.allowAnySHA1InWant true', cwd=root)
+    for version in ('old', 'new'):
+        (src/'file').write_text(version)
+        r.git('add file', cwd=src)
+        r.git('commit -qm ' + version, cwd=src)
+    names = ('a-sub', 'b-sub')
+    for name in names:
+        r.git(['submodule', 'add', src.as_uri(), name])
+        r.git('checkout -q HEAD^', cwd=r.root/name)
+    r.git('commit -qam old')
+    for name in names:
+        r.git('checkout -q -', cwd=r.root/name)
+    (r.root/'one').write_text('parent')
+    r.git('commit -qam new')
+    r.git(['clone', '--filter=blob:none', '--also-filter-submodules', '--recurse-submodules', r.root.as_uri(), '../copy'])
+    copy = base/'copy'
+    cmd = 'restore --recurse-submodules --source=HEAD^ :/'
+    old = r.git('rev-parse HEAD^', cwd=src)
+    blob = r.git('rev-parse HEAD^:file', cwd=src).decode()
+    for name in names:
+        check(r.run('--no-lazy-fetch cat-file -e ' + blob, cwd=copy/name).returncode, 'old blob already present')
+
+    def state():
+        return [(r.git('rev-parse HEAD', cwd=root), index.read_bytes(), path.read_bytes()) for root, index, path in
+                [(copy, copy/'.git/index', copy/'one'),
+                 *((copy/name, copy/'.git/modules'/name/'index', copy/name/'file') for name in names)]]
+
+    before = state()
+    r.git('remote set-url origin ../offline', cwd=copy/names[-1])
+    p = r.run(cmd, exe=FORI, cwd=copy)
+    check(p.returncode and state() == before, ('offline child changed an earlier checkout', p.stderr))
+    r.git(['remote', 'set-url', 'origin', src.as_uri()], cwd=copy/names[-1])
+    trace = base/'packets'
+    r.env['GIT_TRACE_PACKET'] = str(trace)
+    p = r.run(cmd, exe=FORI, cwd=copy)
+    del r.env['GIT_TRACE_PACKET']
+    check(not p.returncode, p.stderr)
+    parent, *children = state()
+    check(parent[:2] == before[0][:2] and parent[2] == b'one\n', 'wrong parent restore')
+    check(all(head == old and data == b'old' for head, _, data in children), 'wrong child restore')
+    wants = [line for line in trace.read_text().splitlines() if 'upload-pack< want ' + blob in line]
+    check(len(wants) == 1, ('expected only the second child to fetch', wants))
+    for root in (copy, *(copy/name for name in names)):
+        r.git('--no-lazy-fetch fsck --strict', cwd=root)
+
+
 if __name__ == '__main__':
     with TemporaryDirectory() as tmp:
+        nested_restore(Path(tmp)/'nested')
+        print('recursive restore checked both partial children before updating either')
         for algo in ('sha1', 'sha256'):
             for backend in (False, True):
                 exercise(Path(tmp)/f'{algo}-{backend}', algo, backend)

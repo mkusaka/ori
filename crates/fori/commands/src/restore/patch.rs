@@ -368,7 +368,7 @@ fn select<H: HashKind>(
     if expand && work.is_some() && (files.len() > 1 || files.iter().any(|file| file.stat.is_some())) {
         return Err(Error::unsupported("multiple or populated excluded worktree patches"));
     }
-    let advise = expand && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+    let advise = expand && crate::sparse_checkout::advise_expansion(ctx)?;
     if files.is_empty() {
         ctx.line(b"No changes.")?;
         return Ok(ExitStatus::Success);
@@ -724,7 +724,7 @@ fn interact<H: HashKind>(
                 && file.old.is_some()
                 && file.new.is_some()
             {
-                if ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+                if crate::sparse_checkout::advise_expansion(ctx)? {
                     crate::sparse_checkout::expansion_advice(ctx);
                 }
                 eprintln!("error: {}: No such file or directory", String::from_utf8_lossy(path));

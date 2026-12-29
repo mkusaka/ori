@@ -58,12 +58,34 @@ def editor(base, trace, algorithm, table):
     check(not r.errors, r.errors)
 
 
+def read_tree_editor(base, trace):
+    for name in ('two', 'three'):
+        r = Repo(base/name, FORI, trace, False)
+        r.git('switch -qc topic')
+        for leaf in ('one', 'two', 'three'):
+            (r.root/leaf).write_bytes(b'incoming\n')
+        r.git('add .')
+        r.git('commit -qm incoming')
+        r.git('switch -q main')
+        before = (r.dot/'index').read_bytes()
+        path = r.root/name
+        r.overlap('read-tree -mu HEAD HEAD topic', 'after-create index.lock', 'rev-parse HEAD',
+                  pause_candidate=True, held=['index.lock'], receipt=lambda: path.write_bytes(b'peer'),
+                  success=(False, True))
+        check((r.dot/'index').read_bytes() == before and r.oid() == r.b, 'published stale read-tree')
+        check(path.read_bytes() == b'peer' and (r.root/'one').read_bytes() == b'one\n', 'lost editor change')
+        r.verify()
+        check(not r.errors, r.errors)
+
+
 def main():
     with TemporaryDirectory() as tmp:
         root = Path(tmp)
         trace = build_trace(root)
         for exe in (FORI, GIT):
             require_dynamic(exe, trace, root)
+        read_tree_editor(root/'read-tree', trace)
+        print('Three-tree checkout kept late edits and additions')
         for algorithm in ('sha1', 'sha256'):
             for table in (False, True):
                 base = root / f'{algorithm}-{table}'

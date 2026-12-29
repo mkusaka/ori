@@ -95,10 +95,14 @@ impl Rules {
     }
 }
 
+pub(super) fn advise_expansion(ctx: &Context<'_>) -> Result<bool> {
+    crate::advice(&ctx.repo.config, "advice.sparseindexexpanded")
+}
+
 /// Git advice.c:advise_on_updating_sparse_paths. The names are original
 /// pathspecs, separated by newlines, not the matched worktree entries.
 pub(super) fn rejected(ctx: &Context<'_>, names: &[u8]) -> Result<()> {
-    let advice = ctx.repo.config.boolean("advice.updatesparsepath", true)?;
+    let advice = crate::advice(&ctx.repo.config, "advice.updatesparsepath")?;
     let mut err = io::stderr().lock();
     writeln!(err, "The following paths and/or pathspecs matched paths that exist\noutside of your sparse-checkout definition, so will not be\nupdated in the index:").map_err(output_error)?;
     err.write_all(names).map_err(output_error)?;

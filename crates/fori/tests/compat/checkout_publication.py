@@ -24,6 +24,69 @@ def directory_blocker(base):
     check((link/'keep').read_text() == 'local' and (r.root/'two').read_text() == 'edited', 'partial restore')
 
 
+def read_tree_conversion(base):
+    r = Repo(base, FORI, {}, False)
+    r.git('switch -qc topic')
+    (r.root/'one').write_bytes(b'changed\n')
+    (r.root/'three').write_bytes(b'\xe2\x82\xac\n')
+    r.git('add .')
+    r.git('commit -qm incoming')
+    r.git('switch -q main')
+    before = (r.dot/'index').read_bytes()
+    (r.dot/'info/attributes').write_text('three working-tree-encoding=ISO-8859-1\n')
+    p = r.run('read-tree -mu HEAD HEAD topic', exe=FORI)
+    check(p.returncode and b'outside Latin-1' in p.stderr, p.stderr)
+    check((r.dot/'index').read_bytes() == before and (r.root/'one').read_bytes() == b'one\n', 'partial checkout')
+    check(not (r.root/'three').exists(), 'invalid output')
+    r.git('fsck --strict')
+
+
+def stash_reset(base, trace):
+    seed = Repo(base/'seed', FORI, trace, True)
+    (seed.root/'two').write_bytes(b'saved\n')
+    (seed.root/'extra').write_bytes(b'untracked edit\n')
+    args = [FORI, 'stash', 'push', '-q', '-u', '-m', 'saved']
+    control = Repo(base/'control', FORI, trace, True, seed=seed)
+    p, sites = io_errors.run(trace, control.base, control.root, args, control.env, b'', None, 'push-quiet')
+    check(not p.returncode, p.stderr)
+    tip = control.oid('stash')
+    site = next(s for s in reversed(sites) if s[0] == 'write' and s[2] == '.git/index.lock')
+    r = Repo(base/'fault', FORI, trace, True, seed=seed)
+    p, _ = io_errors.run(trace, r.base, r.root, args, r.env, b'', (*site, errno.EIO), 'push-quiet')
+    check(p.returncode == 128 and tip.encode() in p.stderr and r.oid('stash') == tip, p.stderr)
+    check(r.oid('stash^') == r.b == r.oid() and r.git('show stash:two') == b'saved', tip)
+    check(r.git('show stash^3:extra') == b'untracked edit' and not (r.root/'extra').exists(), tip)
+    check((r.root/'two').read_bytes() == b'two\n' and r.oid(':two') == r.oid('HEAD:two'), 'lost reset output')
+    r.run(args[1:], exe=FORI).check_returncode()
+    check(r.oid('stash') == tip and r.git('reflog show --format=%H stash') == tip.encode(), 'duplicate stash')
+    r.git('fsck --strict')
+
+
+def staged_removal(base):
+    r = Repo(base, FORI, {}, False)
+    r.git('switch -qc topic')
+    (r.root/'one').write_bytes(b'incoming\n')
+    (r.root/'three').write_bytes(b'tracked\n')
+    r.git('add three')
+    r.git('commit -qam incoming')
+    tip = r.oid()
+    r.git('rm three')
+    (r.root/'one').write_bytes(b'dirty\n')
+    loose = r.root/'three'
+    loose.write_bytes(b'local\0replacement\n')
+    p = r.run('checkout -m main', exe=FORI)
+    check(p.returncode == 128 and b'CHECKOUT_AUTOSTASH_HEAD' in p.stderr, p.stderr)
+    saved = r.oid('CHECKOUT_AUTOSTASH_HEAD')
+    check(r.oid(saved + '^') == tip and r.git('show ' + saved + ':one') == b'dirty', saved)
+    check(r.git('show ' + saved + ':three') == b'local\0replacement', saved)
+    check(not r.git('ls-tree ' + saved + '^2 -- three'), 'saved index lost deletion')
+    retry = r.run('checkout -m main', exe=FORI)
+    check(retry.returncode and r.oid('CHECKOUT_AUTOSTASH_HEAD') == saved, retry.stderr)
+    check(r.oid() == tip and not r.git('ls-files three'), 'lost staged deletion')
+    check(loose.read_bytes() == b'local\0replacement\n' and (r.root/'one').read_bytes() == b'dirty\n', 'lost edit')
+    r.git('fsck --strict')
+
+
 def conflicted_retry(base, trace):
     seed = Repo(base/'seed', FORI, trace, False)
     seed.git('switch -qc topic')
@@ -249,6 +312,8 @@ if __name__ == '__main__':
         trace = build_trace(root, io_errors=True)
         require_dynamic(FORI, trace, root)
         directory_blocker(root/'blocker')
+        read_tree_conversion(root/'read-tree')
+        print('three-tree conversion failed before replacing any files')
         for linked in (False, True):
             destination_close(root/f'destination-{linked}', trace, linked)
         detached_cleanup(root/'detached', trace)
@@ -259,6 +324,10 @@ if __name__ == '__main__':
         print('merge addition retried without replacing an empty peer file')
         reset_cleanup(root/'reset', trace)
         print('reset cleanup distinguished failed and committed HEAD updates')
+        stash_reset(root/'stash', trace)
+        print('failed stash reset retained tracked output and the exact original stash on retry')
+        staged_removal(root/'staged')
+        print('blocked merge checkout retained the staged deletion and both local edits')
         conflicted_retry(root/'conflict', trace)
         print('conflicted checkout retry named the saved edit')
         interrupted_output(root/'output', trace)
