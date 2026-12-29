@@ -85,6 +85,7 @@ fn run(optional: &mut bool) -> io::Result<()> {
         0 => Some(Service::Upload),
         1 => Some(Service::Receive),
         2 if version == 0 => None,
+        3 if version == 2 => Some(Service::Archive),
         _ => return Err(bad()),
     };
     let version = match version {

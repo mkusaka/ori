@@ -130,12 +130,21 @@ fn gzip(input: &[u8]) -> io::Result<Bytes> {
 pub enum Service {
     Upload,
     Receive,
+    Archive,
 }
 impl Service {
+    // Upload-archive has no advertisement. Git probes upload-pack for v2 instead.
+    pub(crate) fn discovery(self) -> Self {
+        match self {
+            Self::Archive => Self::Upload,
+            other => other,
+        }
+    }
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Upload => "git-upload-pack",
             Self::Receive => "git-receive-pack",
+            Self::Archive => "git-upload-archive",
         }
     }
 
@@ -728,7 +737,7 @@ where
                         builder = builder.header("transfer-encoding", "chunked");
                     }
                     bytes.clone()
-                } else if self.strict && matches!(self.service, Service::Upload) && bytes.len() > 1024 {
+                } else if self.strict && !matches!(self.service, Service::Receive) && bytes.len() > 1024 {
                     builder = builder.header("content-encoding", "gzip");
                     gzip(bytes)?
                 } else {
@@ -852,7 +861,7 @@ where
     }
     /// Only a redirect that preserves the entire service suffix can rebase the RPC.
     pub async fn discover(&self, base: &Uri, limit: Duration) -> io::Result<(Uri, Body)> {
-        let suffix = format!("/info/refs?service={}", self.service.name());
+        let suffix = format!("/info/refs?service={}", self.service.discovery().name());
         if base.query().is_some() {
             return Err(unsupported("query on repository base"));
         }
@@ -995,7 +1004,8 @@ where
                                 .and_then(|v| v.split(';').next())
                                 .unwrap_or_default()
                                 .trim();
-                            if !media.eq_ignore_ascii_case(&self.service.media(suffix)) {
+                            let service = if op.rpc() { self.service } else { self.service.discovery() };
+                            if !media.eq_ignore_ascii_case(&service.media(suffix)) {
                                 if op.rpc() {
                                     return Err(bad_rpc(response, deadline).await);
                                 }

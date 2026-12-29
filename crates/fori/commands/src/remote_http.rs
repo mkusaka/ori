@@ -55,6 +55,11 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 out.write_all(b"stateless-connect\n").map_err(output_error)?;
             }
             out.write_all(b"get\n\n").map_err(output_error)?;
+        } else if named && line == b"stateless-connect git-upload-archive" {
+            transfer::http::authenticated(config, cwd, url)?
+                .stateless_archive(cwd, &transfer::anonymize(url), &mut input, out)
+                .map_err(transfer::transport_error)?;
+            return Ok(ExitStatus::Success);
         } else if named && line == b"stateless-connect git-upload-pack" {
             transfer::http::authenticated(config, cwd, url)?
                 .stateless_connect(cwd, &transfer::anonymize(url), &mut input, out)

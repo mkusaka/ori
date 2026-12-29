@@ -22,11 +22,11 @@ pub(super) fn requested(args: &[OsString]) -> bool {
 fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> io::Result<ExitStatus> {
     let mut reader = Reader::new(input);
     let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid upload-archive response");
-    if !matches!(reader.read()?, Packet::Data(b"ACK\n" | b"ACK")) || reader.read()? != Packet::Flush {
+    if !matches!(reader.read_untraced()?, Packet::Data(b"ACK\n" | b"ACK")) || reader.read_untraced()? != Packet::Flush {
         return Err(bad());
     }
     loop {
-        match reader.read()? {
+        match reader.read_untraced()? {
             Packet::Flush => return Ok(ExitStatus::Success),
             Packet::Data(bytes) => match packet::sideband(bytes)? {
                 Band::Pack(data) => out.write_all(data)?,
@@ -140,6 +140,40 @@ pub(super) fn run(
         Packet::Data(&[b"argument ", arg, b"\n"].concat()).encode(&mut request).map_err(output_error)?;
     }
     Packet::Flush.encode(&mut request).map_err(output_error)?;
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
+        if service.is_some_and(|s| s != "git-upload-archive") {
+            return Err(Error::unsupported("custom HTTP archive service"));
+        }
+        if !matches!(transfer::version(config)?, Version::V2) {
+            return Err(Error::invalid("can't connect to subservice git-upload-archive"));
+        }
+        let settings = transfer::http::authenticated(config, cwd, url)?;
+        let target = output.map(|name| cwd.join(OsStr::from_bytes(name)));
+        // Do not expose a partial archive or overwrite a file created during the transfer.
+        if let Some(path) = &target
+            && path.try_exists().map_err(|e| Error::io("check archive", path, e))?
+        {
+            return Err(Error::invalid("HTTP archive output already exists"));
+        }
+        let mut staged = None;
+        let status = settings
+            .archive(cwd, &transfer::anonymize(url), &request, |input| {
+                let dest: &mut dyn Write = if let Some(path) = &target {
+                    let dir = path.parent().ok_or_else(|| io::Error::other("missing archive directory"))?;
+                    staged.insert(fori_core::TempFile::new(dir, fori_core::FileMode::Normal).map_err(io::Error::other)?)
+                } else {
+                    out
+                };
+                receive(input, dest, &mut io::stderr().lock())
+            })
+            .map_err(transfer::transport_error)?;
+        if status == ExitStatus::Success
+            && let (Some(file), Some(path)) = (staged, target)
+        {
+            file.persist_new(&path)?;
+        }
+        return Ok(status);
+    }
     let mut child = match endpoint {
         Endpoint::Local(path) | Endpoint::File(path) => {
             let mut server = service.map_or_else(|| Command::new("git-upload-archive"), Upload::custom_service);

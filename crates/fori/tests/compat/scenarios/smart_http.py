@@ -58,7 +58,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
-        if not r or suffix not in ('info/refs', 'git-upload-pack', 'git-receive-pack'):
+        if not r or suffix not in ('info/refs', 'git-upload-pack', 'git-receive-pack', 'git-upload-archive'):
             return self.send_error(404)
         data = self.payload()
         if suffix == 'git-upload-pack' and hasattr(r, 'requests'):
@@ -70,6 +70,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', '0')
             self.end_headers()
             return
+        if hasattr(r, 'archive_calls'):
+            r.archive_calls.append((self.command, suffix, url.query, self.headers.get('Content-Type')))
         if getattr(r, 'cookies', False) and 'session=known' not in self.headers.get('Cookie', ''):
             return self.send_error(403)
         if getattr(r, 'extra', False) and self.headers.get('X-Example') != 'yes':
@@ -93,6 +95,8 @@ class Handler(BaseHTTPRequestHandler):
                                 input=data, capture_output=True, timeout=15)
         raw, body = result.stdout.split(b'\r\n\r\n', 1)
         headers = dict(line.split(': ', 1) for line in raw.decode().split('\r\n'))
+        if suffix == 'git-upload-archive' and getattr(r, 'archive_fault', None):
+            body = r.archive_fault(body)
         if getattr(r, 'thin', None) and suffix == 'git-upload-pack' and b'000dpackfile\n' in body:
             prefix, section, _ = body.partition(b'000dpackfile\n')
             body = prefix + section + f'{len(r.thin)+5:04x}'.encode() + b'\x01' + r.thin + b'0000'
@@ -145,6 +149,28 @@ def peer(r):
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
     r.setup('-C', '../peer/.git', 'config', '--remove-section', 'remote.origin')
     r.setup('-C', '../peer/.git', 'config', 'http.receivepack', 'true')
+
+
+def archive(r, mode):
+    peer(r)
+    r.archive_calls = []
+    with backend(r) as url:
+        if mode == 'zip':
+            r.auth = 'all'
+            ask = r.write('../ask', b'#!/bin/sh\necho pass\n')
+            ask.chmod(0o755)
+            r.env['GIT_ASKPASS'] = str(ask)
+            protected = url.replace('http://', 'http://user@')
+            yield step('archive', '--remote='+protected, '--output=remote.zip', 'HEAD')
+            assert (r.cwd/'remote.zip').read_bytes() == r.setup('archive', '--format=zip', 'HEAD')
+        elif mode == 'error':
+            yield step('archive', '--remote='+url, 'unknown')
+        else:
+            r.redirect = True
+            # Exercise compressed request handling after discovery rebases the service URL.
+            yield step('archive', '--remote='+url+'/alias', '--prefix='+'export/'*160, 'HEAD', '--', 'a')
+        assert r.archive_calls == [('GET', 'info/refs', 'service=git-upload-pack', None),
+                                   ('POST', 'git-upload-archive', '', 'application/x-git-upload-archive-request')]
 
 
 def smart(r):
@@ -380,6 +406,9 @@ def filtered_delta(r):
         r.setup('clone', '-q', '--no-checkout', '--filter=blob:none', url, '../copy')
         # Compare the repaired pack byte-for-byte without compressor-specific matches.
         r.setup('-C', '../copy', 'config', 'core.compression', '0')
+        # The two temporary URLs compress differently in clone reflogs. Keep both
+        # stacks on the compacting side of the threshold and compare every record.
+        r.setup('-C', '../copy', 'config', 'reftable.geometricFactor', '4')
         r.write('data', original + b'new line\n')
         r.setup('commit', '-qam', 'next')
         r.setup('push', '-q', '../peer/.git', 'main')
@@ -458,6 +487,9 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+         'http.archive-zip': lambda r: archive(r, 'zip'),
+         'http.archive-redirect': lambda r: archive(r, 'redirect'),
+         'http.archive-error': lambda r: archive(r, 'error'),
          'http.checkout-tree': checkout_tree,
          'http.tagged-blob': tagged_blob,
          'http.tagged-bare': lambda r: tagged_blob(r, '--bare'),

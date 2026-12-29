@@ -136,7 +136,7 @@ pub(crate) fn check_url(config: &Config, url: &[u8]) -> Result<()> {
     connection(config, url).map(|_| ())
 }
 
-fn version(config: &Config) -> Result<Version> {
+pub(crate) fn version(config: &Config) -> Result<Version> {
     let default = env::var_os("GIT_TEST_PROTOCOL_VERSION").filter(|v| !v.is_empty());
     match config.raw("protocol.version").or_else(|| default.as_deref().map(|v| Some(v.as_bytes()))) {
         Some(Some(b"0")) => Ok(Version::V0),
