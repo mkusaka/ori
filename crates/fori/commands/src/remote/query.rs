@@ -83,26 +83,9 @@ fn query<H: HashKind>(ctx: &Context<'_>, name: &[u8], prune: bool, dry: bool, ou
             out.extend_from_slice(dst.strip_prefix(b"refs/remotes/").unwrap_or(dst));
             out.push(b'\n');
         }
-        let mut dangling = Vec::new();
-        ranges::ref_pages(&*store, b"refs/", |page| {
-            for row in page.rows() {
-                if let Some(target) = row.symbolic
-                    && stale
-                        .binary_search_by(|(dst, _)| short(dst).cmp(short(target)).then(dst.as_slice().cmp(target)))
-                        .is_ok()
-                {
-                    dangling.push((row.name.to_vec(), target.to_vec()));
-                }
-            }
-            Ok(())
-        })?;
+        transfer::map::dangling(&*store, &stale, dry, b" ", out)?;
         if !dry {
             refs::publish(ctx, &*store, &edits, false)?;
-        }
-        for (sym, target) in dangling {
-            let verb = if dry { b" will become".as_slice() } else { b" has become" };
-            let when = if dry { b" is deleted\n".as_slice() } else { b" was deleted\n" };
-            out.extend_from_slice(&[b" ".as_slice(), &sym, verb, b" dangling after ", &target, when].concat());
         }
         return Ok(());
     }

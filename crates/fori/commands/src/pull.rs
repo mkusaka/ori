@@ -259,7 +259,8 @@ fn target<H: HashKind>(
 fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostash: bool) -> Result<bool> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let Some(tip) = tip else {
-        if !image.index.is_empty() {
+        // An empty index written by switch --orphan is not an unborn index.
+        if image.metadata.is_some() || !image.index.is_empty() {
             return Err(Error::invalid("Updating an unborn branch with changes added to the index."));
         }
         return Ok(true);

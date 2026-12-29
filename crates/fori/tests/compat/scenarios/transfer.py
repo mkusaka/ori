@@ -1041,6 +1041,18 @@ def fetch_packets(r, *args):
             del r.env['GIT_TRACE_PACKET']
 
 
+def refetch_changed(r):
+    seed(r)
+    r.setup('branch', 'stable')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('clone', '-q', '--no-local', '--no-checkout', '--filter=blob:none', '.', '../client')
+    r.setup('-C', '../client', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '--refetch', 'origin')
+    wants = [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line]
+    assert wants == [r.setup('rev-parse', 'main').strip()], wants
+
+
 def fetch_want_order(r):
     seed(r)
     r.setup('commit', '--allow-empty', '-qm', 'second')
@@ -1168,6 +1180,64 @@ def parallel_receipts(r):
     yield step('fetch', '--jobs=2', '--multiple', 'slow', 'fast')
     rows = (r.root/'.git/FETCH_HEAD').read_bytes().splitlines()
     assert len(rows) == 2 and rows[0].endswith(b'../fast') and rows[1].endswith(b'../slow'), rows
+
+
+def fetch_maintenance(r):
+    import tempfile
+    from pathlib import Path
+    seed(r)
+    r.setup('remote', 'add', 'source', '.')
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp).resolve()/'trace'
+        for flags, expected in [(('--no-auto-maintenance',), 0), ((), 1), (('-q',), 1)]:
+            trace.write_bytes(b'')
+            r.env['GIT_TRACE'] = str(trace)
+            yield step('-c', 'maintenance.auto=true', '-c', 'maintenance.autoDetach=false',
+                       'fetch', *flags, 'source')
+            del r.env['GIT_TRACE']
+            data = trace.read_bytes()
+            assert data.count(b'built-in: git maintenance') == expected, data
+            if expected:
+                quiet = b'--quiet' if flags else b'--no-quiet'
+                assert b'maintenance run --auto '+quiet in data, data
+
+
+def fetch_readonly(r):
+    seed(r)
+    r.setup('clone', '--no-local', '-q', '.', '../source')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'next')
+    r.setup('remote', 'add', 'source', '../source')
+    dot = r.root/'.git'
+    dirs = [dot, dot/'objects', dot/'objects/pack']
+    modes = [d.stat().st_mode for d in dirs]
+    try:
+        for d in dirs:
+            d.chmod(0o555)
+        yield step('fetch', 'source')
+    finally:
+        for d, mode in zip(dirs, modes):
+            d.chmod(mode)
+
+
+def fetch_linked_branch(r):
+    seed(r)
+    r.setup('worktree', 'add', '-qb', 'topic', '../linked')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--atomic', '.', '+main:topic')
+    assert not (r.root/'.git/FETCH_HEAD').read_bytes()
+    assert r.setup('rev-parse', 'topic') == r.setup('rev-parse', 'main^')
+
+
+def fetch_renamed_default(r):
+    seed(r)
+    r.setup('remote', 'add', 'source', '.')
+    r.setup('fetch', '-q', 'source')
+    r.setup('remote', 'set-head', 'source', 'main')
+    r.setup('branch', '-m', 'trunk')
+    yield step('fetch', '--prune', '--dry-run', 'source')
+    yield step('fetch', '--prune', 'source')
+    yield step('pull', '--ff-only', 'source', 'main')
 
 
 def fetch_parallel_actions(r):
@@ -2119,6 +2189,14 @@ def pull_verify_initial(r):
     assert (r.root/'.git/FETCH_HEAD').read_bytes()
 
 
+def pull_orphan_index(r):
+    seed(r)
+    r.setup('switch', '-q', '--orphan', 'empty')
+    assert not r.setup('ls-files') and (r.root/'.git/index').exists()
+    yield step('pull', '--rebase', '.', 'main')
+    assert not (r.root/'.git/FETCH_HEAD').exists()
+
+
 def pull_into_unborn(r):
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../src')
     r.write('../src/tracked', b'new content\n')
@@ -2908,6 +2986,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.reftable-conflict': lambda r: fetch_directory_conflict(r, 'reftable'),
          'fetch.policy': fetch_policy,
          'fetch.parallel-actions': fetch_parallel_actions,
+         'fetch.maintenance': fetch_maintenance,
+         'fetch.linked-branch': fetch_linked_branch,
+         'fetch.readonly': fetch_readonly,
+         'fetch.renamed-default': fetch_renamed_default,
+         'fetch.refetch-changed': refetch_changed,
+         'pull.orphan-index': pull_orphan_index,
          'fetch.parallel-receipts': parallel_receipts,
          'fetch.custom-prune': custom_prune,
          'fetch.negotiation-include': negotiation_include,

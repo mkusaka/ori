@@ -279,6 +279,11 @@ pub(crate) fn try_fetch<H: HashKind>(
 ) -> Result<Receipt<H>> {
     // fetch-pack sorts by advertised name; keep the update and FETCH_HEAD order intact.
     let mut wanted: Vec<_> = rows.iter().filter(|row| !row.virtual_tree(empty)).collect();
+    // transport_fetch_refs skips unchanged destinations, but sends the whole
+    // map if all destinations match (notably an explicit filter refresh).
+    if options.refetch && wanted.iter().any(|row| row.old != Some(row.new)) {
+        wanted.retain(|row| row.old != Some(row.new));
+    }
     wanted.sort_unstable_by_key(|row| row.source);
     let tips = wanted.into_iter().map(|row| row.new).collect();
     let mut alternates = Vec::new();

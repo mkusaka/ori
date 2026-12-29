@@ -102,12 +102,19 @@ pub(crate) fn prepare<'a, H: HashKind>(
         if let Some(name) = dest {
             let bytes = name.as_bytes();
             if bytes.starts_with(b"refs/heads/") {
-                if !update_head && layout.worktree.is_some() {
+                let checked_out = |path: &std::path::Path| {
+                    Error::invalid(format!(
+                        "refusing to fetch into branch '{}' checked out at '{}'",
+                        String::from_utf8_lossy(bytes),
+                        path.display()
+                    ))
+                };
+                if !update_head && let Some(root) = &layout.worktree {
                     if head.is_none() {
                         head = Some(refs.resolve(RefName::new(b"HEAD")?)?.name);
                     }
                     if head.as_deref() == Some(bytes) {
-                        return Err(Error::invalid("refusing to fetch into checked out branch"));
+                        return Err(checked_out(root));
                     }
                 }
                 if !update_head
@@ -116,9 +123,9 @@ pub(crate) fn prepare<'a, H: HashKind>(
                         .join("worktrees")
                         .try_exists()
                         .map_err(|e| Error::io("stat", "worktrees", e))?
-                    && crate::branch::change::in_use(ctx, refs, bytes)?.is_some()
+                    && let Some((root, _)) = crate::branch::change::in_use(ctx, refs, bytes)?
                 {
-                    return Err(Error::invalid("refusing to fetch into checked out branch"));
+                    return Err(checked_out(&root));
                 }
             } else if !bytes.starts_with(b"refs/")
                 || bytes.starts_with(b"refs/bisect/")

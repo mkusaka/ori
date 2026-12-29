@@ -60,6 +60,28 @@ fn custom_prune_requires_an_unprotected_namespace() {
     }
 }
 
+pub(crate) fn dangling<H: HashKind>(
+    refs: &dyn fori_refs::RefStore<H>,
+    stale: &[(Vec<u8>, Id<H>)],
+    dry: bool,
+    indent: &[u8],
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let removed: HashSet<_> = stale.iter().map(|(name, _)| name.as_slice()).collect();
+    let verb = if dry { b" will become".as_slice() } else { b" has become" };
+    let when = if dry { b" is deleted\n".as_slice() } else { b" was deleted\n" };
+    crate::ranges::ref_pages(refs, b"refs/", |page| {
+        for row in page.rows() {
+            if let Some(target) = row.symbolic
+                && removed.contains(target)
+            {
+                out.extend_from_slice(&[indent, row.name, verb, b" dangling after ", target, when].concat());
+            }
+        }
+        Ok(())
+    })
+}
+
 #[derive(Default)]
 pub(crate) struct Listing<H: HashKind> {
     names: Vec<u8>,
@@ -395,7 +417,13 @@ impl<'a, H: HashKind> Plan<'a, H> {
             let selected = if spec.wildcard() {
                 None
             } else {
-                Some(list.resolve(spec.source).ok_or_else(|| Error::invalid("couldn't find remote ref"))?.name)
+                Some(
+                    list.resolve(spec.source)
+                        .ok_or_else(|| {
+                            Error::invalid(format!("couldn't find remote ref {}", String::from_utf8_lossy(spec.source)))
+                        })?
+                        .name,
+                )
             };
             for tip in list.tips() {
                 if !selected.map_or_else(|| spec.matches(tip.name), |name| name == tip.name) {

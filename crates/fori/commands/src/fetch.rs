@@ -577,7 +577,7 @@ fn execute_for<H: HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
-    let maintenance = maintenance_options(ctx, &opts, false)?;
+    let maintenance = maintenance_options(ctx, &opts)?;
     let upload = match opts.upload.as_deref() {
         Some(program) => Some(program),
         None => remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes),
@@ -603,17 +603,15 @@ fn execute_for<H: HashKind>(
         return Ok(status);
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
-    maintain(ctx, maintenance);
+    if status == ExitStatus::Success {
+        maintain(ctx, maintenance);
+    }
     Ok(status)
 }
 
-fn maintenance_options(ctx: &Context<'_>, opts: &Options, many: bool) -> Result<Option<(bool, bool)>> {
+fn maintenance_options(ctx: &Context<'_>, opts: &Options) -> Result<Option<(bool, bool)>> {
     let config = &ctx.repo.config;
-    if opts.no_auto_gc
-        || opts.dry_run
-        || !(many || config.get("maintenance.strategy").is_some_and(|v| v.eq_ignore_ascii_case(b"gc")))
-        || !config.boolean("maintenance.auto", true)?
-    {
+    if opts.no_auto_gc || opts.dry_run || !config.boolean("maintenance.auto", true)? {
         return Ok(None);
     }
     let key = if config.raw("maintenance.autodetach").is_some() { "maintenance.autodetach" } else { "gc.autodetach" };
@@ -638,7 +636,7 @@ fn maintain(ctx: &mut Context<'_>, maintenance: Option<(bool, bool)>) {
 }
 
 fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
-    let maintenance = maintenance_options(ctx, opts, true)?;
+    let maintenance = maintenance_options(ctx, opts)?;
     let status = fetch_many(ctx, opts, names, inherited)?;
     if opts.write_graph {
         match ctx.repo.layout.format {
@@ -646,7 +644,9 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited
             Format::Sha256 => write_graph::<Sha256>(ctx, None),
         }
     }
-    maintain(ctx, maintenance);
+    if status == ExitStatus::Success {
+        maintain(ctx, maintenance);
+    }
     Ok(status)
 }
 
@@ -910,18 +910,21 @@ fn fetch<H: HashKind>(
     } else {
         Plan::select(&list, remote, &specs, &configured, opts.tags, Some(&store))
     };
-    let plan = match selection {
-        Ok(plan) => plan,
-        Err(err) => {
-            // Git opens FETCH_HEAD before constructing its ref map. Defer
-            // that truncation until we know this isn't a preflight refusal.
-            if matches!(err.reason(), fori_core::Reason::Invalid(_)) && !opts.append && !opts.dry_run && !opts.no_head {
-                fetch_head::<H>(ctx, &[], &remote.url, false)?;
-            }
-            return Err(err);
+    // Git opens FETCH_HEAD before constructing and checking the ref map.
+    // Never truncate it for a preflight refusal of an unsupported operation.
+    let map_error = |err: Error| {
+        if matches!(err.reason(), fori_core::Reason::Invalid(_))
+            && !opts.append
+            && !opts.dry_run
+            && !opts.no_head
+            && let Err(open) = fetch_head::<H>(ctx, &[], &remote.url, false)
+        {
+            return open;
         }
+        err
     };
-    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head)?;
+    let plan = selection.map_err(map_error)?;
+    let mut rows = updates::prepare(ctx, &*refs, &plan, &observed, opts.force, opts.update_head).map_err(map_error)?;
     let connectivity = if opts.depth.is_none() && opts.filter.is_none() && !opts.existing_promises && !rows.is_empty() {
         crate::rev_list::FetchCheck::prepare(ctx, &*refs)?
     } else {
@@ -971,6 +974,11 @@ fn fetch<H: HashKind>(
                 );
             }
         }
+    }
+    if !opts.quiet && !stale.is_empty() {
+        let mut warnings = Vec::new();
+        transfer::map::dangling(&*refs, &stale, opts.dry_run, b"   ", &mut warnings)?;
+        let _ = io::stderr().write_all(&warnings);
     }
     // A graph row is not proof that the commit still exists after an alternate changes.
     if (opts.existing_promises || opts.filter.is_some()) && !opts.refetch {
@@ -1445,8 +1453,11 @@ fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error)
         && !opts.append
         && let Err(open) = fetch_head::<H>(ctx, &[], b"", false)
     {
-        if matches!(open.reason(), fori_core::Reason::Io { .. }) {
-            eprintln!("error: {open}");
+        if let fori_core::Reason::Io { action, path, source } = open.reason() {
+            let path = path.strip_prefix(&ctx.cwd).unwrap_or(path);
+            let message = source.to_string();
+            let reason = message.split_once(" (os error ").map_or(message.as_str(), |(text, _)| text);
+            eprintln!("error: cannot {action} '{}': {reason}", path.display());
             return Ok(ExitStatus::Negative);
         }
         return Err(open);
