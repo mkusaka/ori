@@ -24,6 +24,7 @@ struct Plan {
     honor_keep: bool,
     keep: HashSet<OsString>,
     stdin_packs: bool,
+    follow: bool,
     path_walk: bool,
     missing: Missing,
     exclude_promisor: bool,
@@ -34,6 +35,7 @@ struct Plan {
     index_v1: bool,
     index_offset_limit: Option<u32>,
     bitmaps: bool,
+    write_bitmap: bool,
     progress: bool,
     prefix: Option<OsString>,
     limit: u64,
@@ -111,6 +113,10 @@ pub(super) fn run_with_boundary(
                 plan.keep.insert(std::ffi::OsStr::from_bytes(name).to_owned());
             }
             b"--stdin-packs" => plan.stdin_packs = true,
+            b"--stdin-packs=follow" => {
+                plan.stdin_packs = true;
+                plan.follow = true;
+            }
             b"--missing=error" => plan.missing = Missing::Error,
             b"--missing=allow-any" => plan.missing = Missing::Any,
             b"--missing=allow-promisor" => plan.missing = Missing::Promisor,
@@ -159,13 +165,17 @@ pub(super) fn run_with_boundary(
             _ => return Ok(ExitStatus::Usage),
         }
     }
-    if write_bitmap && !plan.stdout {
-        return Err(Error::unsupported("named pack bitmap output"));
+    plan.write_bitmap = write_bitmap && !plan.stdout && plan.all;
+    if plan.write_bitmap {
+        plan.bitmaps = false;
     }
     plan.revs |=
         plan.all || plan.reflog || plan.indexed || (!plan.stdin_packs && (plan.unpacked || plan.exclude_promisor));
     if plan.path_walk && !plan.revs {
         return Err(Error::unsupported("path walk without revisions"));
+    }
+    if plan.follow && plan.incremental {
+        return Err(Error::unsupported("incremental pack follow"));
     }
     if plan.stdin_packs && plan.filter.is_some() {
         return Err(Error::invalid("options '--stdin-packs' and '--filter' cannot be used together"));
@@ -202,6 +212,9 @@ pub(super) fn run_with_boundary(
         plan.limit = u64::try_from(ctx.repo.config.integer("pack.packsizelimit", 0)?)
             .map_err(|_| Error::invalid("invalid pack.packSizeLimit"))?;
     }
+    if plan.write_bitmap && (plan.limit != 0 || plan.filter.is_some() || crate::fsck::has_promisor(ctx)?) {
+        return Err(Error::unsupported("split or partial pack bitmap"));
+    }
     if (1..1_048_576).contains(&plan.limit) {
         eprintln!("warning: minimum pack size limit is 1 MiB");
         plan.limit = 1_048_576;
@@ -217,6 +230,7 @@ struct Selection<H: HashKind> {
     ids: Vec<Id<H>>,
     bases: Vec<Id<H>>,
     hints: Hints<H>,
+    no_delta: bool,
 }
 
 #[derive(Default)]
@@ -246,7 +260,7 @@ pub(super) fn name_hash(prefix: u32, path: &[u8]) -> u32 {
         .fold(prefix, |hash, &b| (hash >> 2).wrapping_add(u32::from(b) << 24))
 }
 
-fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus> {
+fn produce<H: HashKind>(ctx: &mut Context<'_>, mut plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let metrics = fori_core::trace::wants_metrics();
     let bitmap_reuse = (plan.progress || metrics)
@@ -265,6 +279,11 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         let _enumerate = fori_core::trace::region("pack-objects", "enumerate-objects");
         select(ctx, &store, &plan, io::stdin().lock())?
     };
+    if selection.no_delta {
+        // The producer currently controls delta search per output, not per path.
+        plan.opts.window = 0;
+        plan.opts.reuse_deltas = false;
+    }
     if plan.non_empty && selection.ids.is_empty() {
         return Ok(ExitStatus::Success);
     }
@@ -331,7 +350,7 @@ fn select<H: HashKind>(
     if plan.path_walk {
         selection.hints.paths = Some(HashMap::new());
     }
-    let mut sources = sources::Sources::load(ctx, store, plan, &mut input, &mut selection.ids)?;
+    let mut sources = sources::Sources::load(ctx, store, plan, &mut input, &mut selection)?;
     let packed =
         ((plan.unpacked && !plan.stdin_packs) || plan.incremental).then(|| store.pack_membership()).transpose()?;
     let include = |id: &Id<H>| -> Result<bool> {
@@ -592,6 +611,7 @@ enum Walk<'a> {
     Filtered(&'a Filters),
     Unpacked,
     Have,
+    Follow(&'a mut dyn FnMut(&[u8]) -> Result<()>),
     Boundary,
 }
 impl Walk<'_> {
@@ -599,7 +619,8 @@ impl Walk<'_> {
     // not nominate an absent ancestor as a thin base, or suppress errors
     // if the same object is required by a positive traversal.
     fn unavailable(&self, error: &Error) -> bool {
-        matches!(self, Self::Have | Self::Boundary) && matches!(error.reason(), fori_core::Reason::Missing(_))
+        matches!(self, Self::Have | Self::Boundary | Self::Follow(_))
+            && matches!(error.reason(), fori_core::Reason::Missing(_))
     }
 }
 
@@ -610,13 +631,14 @@ fn walk<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     mut names: Option<&mut Hints<H>>,
     include: impl Fn(&Id<H>) -> Result<bool>,
-    mode: Walk<'_>,
+    mut mode: Walk<'_>,
 ) -> Result<Vec<Id<H>>> {
     let filter = match mode {
         Walk::Filtered(f) => Some(f),
         _ => None,
     };
     let sparse = filter.is_some_and(Filters::sparse);
+    let paths = sparse || matches!(mode, Walk::Follow(_));
     let mut explicit = HashSet::new();
     let mut result = Vec::new();
     let mut trees = VecDeque::new();
@@ -734,7 +756,7 @@ fn walk<H: HashKind>(
         for entry in fori_diff::TreeIter::<H>::new(&bytes) {
             let entry = entry?;
             let item = entry.item;
-            if sparse {
+            if paths {
                 path.truncate(base);
                 path.extend_from_slice(entry.name);
             }
@@ -744,7 +766,7 @@ fn walk<H: HashKind>(
                         Some(hints) => hints.child(prefix, entry.name, true)?,
                         None => 0,
                     };
-                    if sparse {
+                    if paths {
                         path.push(b'/');
                     }
                     let child = (item.id, hash, Some(next), path.clone());
@@ -773,6 +795,9 @@ fn walk<H: HashKind>(
                                 _ => (),
                             }
                         }
+                    }
+                    if let Walk::Follow(check) = &mut mode {
+                        check(&path)?;
                     }
                     seen.insert(item.id);
                     result.push(item.id);

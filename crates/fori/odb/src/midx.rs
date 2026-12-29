@@ -12,6 +12,11 @@ struct Unavailable {
 }
 
 pub(super) struct MultiIndex {
+    layers: Vec<Layer>,
+    incremental: bool,
+}
+
+struct Layer {
     data: Table,
     packs: Vec<Option<usize>>,
     unavailable: std::collections::BTreeMap<usize, Unavailable>,
@@ -109,7 +114,7 @@ fn display_path(path: &Path) -> &Path {
 impl MultiIndex {
     #[cfg(test)]
     pub(super) fn bytes_read(&self) -> usize {
-        self.data.bytes_read()
+        self.layers.iter().map(|layer| layer.data.bytes_read()).sum()
     }
     pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Index<H>]) -> Result<Option<Self>> {
         Self::read(dir, indexes, None)
@@ -117,11 +122,59 @@ impl MultiIndex {
 
     fn read<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
         let path = dir.join("multi-pack-index");
-        let Some(data) = Table::open(&path)? else { return Ok(None) };
+        if let Some(data) = Table::open(&path)? {
+            return Ok(Layer::read(dir, &path, data, indexes, report)?
+                .map(|layer| Self { layers: vec![layer], incremental: false }));
+        }
+        let directory = dir.join("multi-pack-index.d");
+        let chain = directory.join("multi-pack-index-chain");
+        let Some(table) = Table::open(&chain)? else { return Ok(None) };
+        let raw = table.all()?.strip_suffix(b"\n").ok_or_else(invalid)?;
+        let mut seen = std::collections::HashSet::new();
+        let mut layers = Vec::new();
+        for line in raw.split(|&b| b == b'\n') {
+            let sum = Id::<H>::from_hex(line).ok_or_else(invalid)?;
+            if !seen.insert(sum) {
+                return Err(invalid());
+            }
+            let path = directory.join(format!("multi-pack-index-{sum}.midx"));
+            let data = Table::open(&path)?.ok_or_else(invalid)?;
+            let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
+            data.with(end..data.len(), |trailer| if trailer == sum.as_bytes() { Ok(()) } else { Err(invalid()) })?;
+            layers.push(Layer::read(dir, &path, data, indexes, report)?.ok_or_else(invalid)?);
+        }
+        Ok(Some(Self { layers, incremental: true }))
+    }
+
+    pub(super) fn bulk(&self) -> Result<()> {
+        for layer in &self.layers {
+            layer.data.all()?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+        for layer in &self.layers {
+            if let Some(hit) = layer.find(id)? {
+                return Ok(Some(hit));
+            }
+        }
+        Ok(None)
+    }
+}
+
+impl Layer {
+    fn read<H: HashKind>(
+        dir: &Path,
+        path: &Path,
+        data: Table,
+        indexes: &[Index<H>],
+        report: Option<fn(&str)>,
+    ) -> Result<Option<Self>> {
         if let Some(report) = report
             && data.len() < 12 + H::LEN
         {
-            report(&format!("multi-pack-index file {} is too small", display_path(&path).display()));
+            report(&format!("multi-pack-index file {} is too small", display_path(path).display()));
             return Ok(None);
         }
         let header = data.read::<12>(0)?;
@@ -249,10 +302,7 @@ impl MultiIndex {
         })?;
         Ok(Some(Self { data, packs, unavailable, names, offsets, large, count, fan }))
     }
-    pub(super) fn bulk(&self) -> Result<()> {
-        self.data.all().map(|_| ())
-    }
-    pub(super) fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
+    fn find<H: HashKind>(&self, id: &Id<H>) -> Result<Option<(usize, u64)>> {
         let (row, matched) = self.fan.search(&self.data, id.as_bytes(), self.names.start, H::LEN)?;
         if !matched {
             return Ok(None);

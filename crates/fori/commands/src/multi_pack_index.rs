@@ -10,12 +10,17 @@ use std::io::{self, BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
+mod chain;
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut dir = None;
     let mut action: Option<&[u8]> = None;
     let mut bitmap = false;
     let mut progress = false;
     let mut stdin_packs = false;
+    let mut incremental = false;
+    let mut detached = false;
+    let mut base = None;
     let mut preferred = None;
     let mut batch = 0;
     let mut args = args.iter();
@@ -36,7 +41,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 fori_core::trace::mode(&arg.to_string_lossy());
                 action = Some(arg.as_bytes());
             }
-            b"--no-incremental" if action == Some(b"write") => (),
+            b"--incremental" | b"--no-incremental" if action == Some(b"write") => incremental = arg == "--incremental",
+            b"--no-write-chain-file" | b"--write-chain-file" if action == Some(b"write") => {
+                detached = arg == "--no-write-chain-file"
+            }
+            value if action == Some(b"write") && value.starts_with(b"--base=") => base = value.strip_prefix(b"--base="),
             value if action == Some(b"repack") && (value == b"--batch-size" || value.starts_with(b"--batch-size=")) => {
                 let Some(raw) = value.strip_prefix(b"--batch-size=").or_else(|| args.next().map(|s| s.as_bytes()))
                 else {
@@ -62,6 +71,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     let action = match action {
+        Some(b"write") if detached && !incremental => {
+            return Err(Error::invalid("cannot use --no-write-chain-file without --incremental"));
+        }
+        Some(b"write") if base.is_some() && !detached => {
+            return Err(Error::invalid("cannot use --base without --no-write-chain-file"));
+        }
+        Some(b"write") if incremental => {
+            if stdin_packs || preferred.is_some() || base.is_some_and(|b| b != b"none") {
+                return Err(Error::unsupported("incremental MIDX selection"));
+            }
+            Action::Layer { bitmap, detached, reset: base.is_some() }
+        }
         Some(b"write") => Action::Write { preferred, bitmap, stdin_packs },
         Some(b"verify") => Action::Verify,
         Some(b"expire") => Action::Expire,
@@ -76,8 +97,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, &dir, action, progress),
-        Format::Sha256 => execute::<Sha256>(ctx, &dir, action, progress),
+        Format::Sha1 => dispatch::<Sha1>(ctx, &dir, action, progress),
+        Format::Sha256 => dispatch::<Sha256>(ctx, &dir, action, progress),
     }
 }
 
@@ -104,9 +125,99 @@ fn object_dir(cwd: &Path, value: &OsStr) -> Result<std::path::PathBuf> {
 
 enum Action<'a> {
     Write { preferred: Option<&'a [u8]>, bitmap: bool, stdin_packs: bool },
+    Layer { bitmap: bool, detached: bool, reset: bool },
     Verify,
     Expire,
     Repack(u64),
+}
+
+fn dispatch<H: HashKind>(ctx: &mut Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {
+    if let Action::Layer { bitmap, detached, reset } = action {
+        let store = ctx.objects::<H>()?;
+        if !store.dirs().any(|root| root == dir) {
+            return Err(Error::unsupported("unknown MIDX object directory"));
+        }
+        return write_layer(ctx, &store, dir, bitmap, detached, reset);
+    }
+    execute::<H>(ctx, dir, action, progress)
+}
+
+fn write_layer<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &ObjectStore<H>,
+    root: &Path,
+    bitmap: bool,
+    detached: bool,
+    reset: bool,
+) -> Result<ExitStatus> {
+    let storage = ctx.storage()?;
+    let dir = root.join("pack");
+    let flat = dir.join("multi-pack-index");
+    let layers = dir.join("multi-pack-index.d");
+    let chain = layers.join("multi-pack-index-chain");
+    let prior = Stamp::get(&chain)?;
+    if storage.shared_repository != 0 || Stamp::get(&flat)?.is_some() {
+        return Err(Error::unsupported("shared or monolithic MIDX conversion"));
+    }
+    let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
+    let packs = catalogs::<H>(&dir)?;
+    if packs.is_empty() {
+        eprintln!("error: no pack files to index.");
+        return Ok(ExitStatus::Code(255));
+    }
+    let mut base = HashSet::new();
+    let mut names = Vec::new();
+    let mut indexed = HashSet::new();
+    if prior.is_some() && !reset {
+        names = fs::read(&chain).map_err(|e| Error::io("read", &chain, e))?;
+        indexed.extend(store.visit_multi_pack_index(root, |id, _| {
+            base.insert(id);
+        })?);
+    }
+    let layer = chain::prepare(ctx, store, &packs, &base, &indexed, bitmap)?;
+    match fs::create_dir(&layers) {
+        Ok(()) => (),
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && layers.symlink_metadata().is_ok_and(|m| m.is_dir()) => (),
+        Err(e) => return Err(Error::io("create", &layers, e)),
+    }
+    let Some(chain::Layer { sum, bytes, bitmap }) = layer else { return Ok(ExitStatus::Success) };
+    let lock = if detached { None } else { Some(Lock::take(&chain, FileMode::Normal)?) };
+    let check = || {
+        if Stamp::get(&chain)? != prior || Stamp::get(&flat)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
+            return Err(Error::invalid("MIDX inputs changed during publication"));
+        }
+        Ok(())
+    };
+    check()?;
+    // A detached writer can race a chain writer. Relink only byte-identical layers.
+    let install = |extension: &str, data: &[u8]| {
+        let path = layers.join(format!("multi-pack-index-{sum}.{extension}"));
+        if let Some(stamp) = Stamp::get(&path)? {
+            if fs::read(&path).map_err(|e| Error::io("read", &path, e))? != data || !stamp.matches(&path) {
+                return Err(Error::invalid("existing MIDX layer differs"));
+            }
+        } else {
+            bitmap::install(&path, data, sync)?;
+        }
+        Ok(())
+    };
+    install("midx", &bytes)?;
+    if let Some(data) = bitmap {
+        install("bitmap", &data)?;
+    }
+    if let Some(mut lock) = lock {
+        names.extend_from_slice(sum.hex().as_bytes());
+        names.push(b'\n');
+        lock.write_all(&names).map_err(|e| Error::io("write", &chain, e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &chain, e))?;
+        }
+        check()?;
+        lock.commit()?;
+    } else {
+        ctx.line(sum.hex().as_bytes())?;
+    }
+    Ok(ExitStatus::Success)
 }
 
 fn execute<H: HashKind>(ctx: &Context<'_>, dir: &Path, action: Action<'_>, progress: bool) -> Result<ExitStatus> {

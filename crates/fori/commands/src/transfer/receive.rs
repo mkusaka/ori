@@ -7,7 +7,7 @@ use super::{
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_net::protocol::{BlobFilter, Depth};
-use fori_odb::{FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
+use fori_odb::{Connectivity, FsckScope, ObjectStore, ReceiveOptions, ReceivedPack};
 use fori_refs::RefStore;
 
 pub(crate) struct Options<'a> {
@@ -70,7 +70,7 @@ impl Options<'_> {
     /// their trees are complete. Fetch only the specified raw IDs.
     pub(crate) fn missing_blobs(&mut self) {
         self.algorithm = Algorithm::Noop;
-        self.filter = BlobFilter::Omit;
+        self.filter = BlobFilter::OMIT;
         self.keep = Keep::Always;
         self.promisor(Vec::new());
     }
@@ -103,15 +103,7 @@ pub(crate) fn check_upgrade(config: &fori_repo::Config) -> Result<()> {
 }
 
 pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
-    if value == b"blob:none" {
-        return Ok(BlobFilter::Omit);
-    }
-    value
-        .strip_prefix(b"blob:limit=")
-        .filter(|s| s.iter().all(u8::is_ascii_digit))
-        .and_then(|s| std::str::from_utf8(s).ok()?.parse().ok())
-        .map(BlobFilter::Limit)
-        .ok_or_else(|| Error::unsupported("partial clone filter"))
+    BlobFilter::parse(value)
 }
 
 pub(crate) fn register(ctx: &Context<'_>, name: &[u8], filter: BlobFilter) -> Result<()> {
@@ -163,7 +155,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
         dir: &ctx.repo.layout.common_dir,
         receive: options,
         algorithm: Algorithm::parse(config)?,
-        filter: BlobFilter::Omit,
+        filter: BlobFilter::OMIT,
         refetch: false,
         existing_promises: false,
         keep,
@@ -418,7 +410,10 @@ fn receive<H: HashKind>(
         dated.sort_unstable();
         haves.extend(dated.into_iter().map(|(_, id)| id));
     }
-    let stream = if !session.shallow.is_empty() && !explicit_http_depth {
+    let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
+    let links =
+        if filtered && !unfiltered && options.filter.omits_trees() { Check::TreePromises } else { Check::Normal };
+    let stream = if unfiltered {
         for id in std::mem::take(&mut session.shallow) {
             boundary.change(id, true).map_err(transport_error)?;
         }
@@ -470,13 +465,13 @@ fn receive<H: HashKind>(
     }
     if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
         let prepared = crate::effects::shallow::prepare(&boundary)?;
-        let installed = install(options, store, &boundary, stream, keep, &wants, None)?;
+        let installed = install(options, store, &boundary, stream, keep, &wants, links)?;
         prepared.commit(store)?;
         return Ok(Receipt::Success(installed));
     }
     let installed = if check_objects {
         let mut links = boundary.links(store);
-        let installed = install(options, store, &boundary, stream, keep, &wants, Some(&mut links))?;
+        let installed = install(options, store, &boundary, stream, keep, &wants, Check::Track(&mut links))?;
         // Only our own keep protects the verified pack from concurrent retirement.
         let stops = if options.existing_promises { &[][..] } else { &haves[..] };
         let result = if matches!(&installed, Installation::InstalledPack(pack) if pack.kept) {
@@ -492,7 +487,7 @@ fn receive<H: HashKind>(
         }
         installed
     } else {
-        install(options, store, &boundary, stream, keep, &wants, None)?
+        install(options, store, &boundary, stream, keep, &wants, links)?
     };
     if ordinary && boundary.changed() {
         let mut rejected = Vec::new();
@@ -513,6 +508,31 @@ fn receive<H: HashKind>(
     Ok(Receipt::Success(installed))
 }
 
+// Only a negotiated tree-omitting filter can promise absent tree links.
+struct TreePromises<'a, 'b, H: HashKind>(&'a mut super::shallow::Links<'b, H>);
+impl<H: HashKind> Connectivity<H> for TreePromises<'_, '_, H> {
+    fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
+        match self.0.check(id, expected) {
+            Err(e)
+                if expected == fori_core::ObjectKind::Tree && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
+            {
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        self.0.check_parent(commit, parent)
+    }
+}
+
+enum Check<'a, 'b, H: HashKind> {
+    Normal,
+    TreePromises,
+    Track(&'a mut super::shallow::Links<'b, H>),
+}
+
 fn install<'a, H: HashKind>(
     options: &Options<'_>,
     store: &'a ObjectStore<H>,
@@ -520,7 +540,7 @@ fn install<'a, H: HashKind>(
     mut stream: fori_net::session::Pack,
     keep: Keep,
     wants: &[Id<H>],
-    tracking: Option<&mut super::shallow::Links<'a, H>>,
+    check: Check<'_, 'a, H>,
 ) -> Result<Installation<H>> {
     // Choose the installation mode from the transmitted count, before
     // resolving thin bases. The receiver still checks the entire header.
@@ -540,8 +560,9 @@ fn install<'a, H: HashKind>(
     };
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
+    let tree_promises = matches!(check, Check::TreePromises);
     let mut untracked;
-    let links = if let Some(links) = tracking {
+    let links = if let Check::Track(links) = check {
         if keep {
             links.track(wants);
         }
@@ -552,6 +573,8 @@ fn install<'a, H: HashKind>(
     };
     let verified = if options.existing_promises {
         incoming.verify_tips(&mut promises::Promises::new(store, links), wants)?
+    } else if tree_promises {
+        incoming.verify_tips(&mut TreePromises(links), wants)?
     } else {
         incoming.verify_tips(links, wants)?
     };

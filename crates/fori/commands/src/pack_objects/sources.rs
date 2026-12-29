@@ -44,18 +44,25 @@ impl<H: HashKind> Sources<H> {
         store: &ObjectStore<H>,
         plan: &Plan,
         input: &mut impl BufRead,
-        ids: &mut Vec<Id<H>>,
+        selection: &mut super::Selection<H>,
     ) -> Result<Self> {
+        let ids = &mut selection.ids;
         let mut sources = Self::default();
         let promises = (plan.exclude_promisor || plan.missing == Missing::Promisor) && fsck::has_promisor(ctx)?;
         let mut positive = BTreeSet::new();
         let mut negative = BTreeSet::new();
+        let mut open = BTreeSet::new();
+        let mut closed = HashSet::new();
         if plan.stdin_packs {
             for line in input.split(b'\n') {
                 let line = line.map_err(|e| Error::io("read pack list", "stdin", e))?;
                 let name = line.strip_suffix(b"\r").unwrap_or(&line);
                 if let Some(name) = name.strip_prefix(b"^") {
                     negative.insert(name.to_vec());
+                } else if plan.follow
+                    && let Some(name) = name.strip_prefix(b"!")
+                {
+                    open.insert(name.to_vec());
                 } else if !name.is_empty() {
                     positive.insert(name.to_vec());
                 }
@@ -72,7 +79,9 @@ impl<H: HashKind> Sources<H> {
             for mut pack in prune_packed::midx_catalogs::<H>(&dir.join("pack"))? {
                 let name = pack.path.file_name().ok_or_else(|| Error::invalid("missing pack name"))?;
                 let include = positive.contains(name.as_bytes());
-                let exclude = negative.contains(name.as_bytes());
+                let traverse = open.contains(name.as_bytes());
+                let stop = negative.contains(name.as_bytes());
+                let exclude = traverse || stop;
                 if include || exclude {
                     found.insert(name.as_bytes().to_vec());
                 }
@@ -98,12 +107,17 @@ impl<H: HashKind> Sources<H> {
                         }
                     }
                 }
-                if omit {
-                    sources.excluded.push(pack);
-                } else if include && !plan.incremental {
+                if plan.follow && !open.is_empty() && stop {
+                    for row in 0..pack.catalog.count() {
+                        closed.insert(pack.catalog.id(row)?);
+                    }
+                } else if traverse || (include && !plan.incremental && (!omit || plan.follow)) {
                     for row in 0..pack.catalog.count() {
                         ids.push(pack.catalog.id(row)?);
                     }
+                }
+                if omit {
+                    sources.excluded.push(pack);
                 }
             }
         }
@@ -119,7 +133,7 @@ impl<H: HashKind> Sources<H> {
             }
             sources.promised.insert(id);
         }
-        if let Some(name) = positive.union(&negative).find(|name| !found.contains(*name)) {
+        if let Some(name) = positive.union(&negative).chain(&open).find(|name| !found.contains(*name)) {
             return Err(Error::invalid(format!("could not find pack '{}'", String::from_utf8_lossy(name))));
         }
         if plan.stdin_packs && plan.unpacked {
@@ -135,6 +149,68 @@ impl<H: HashKind> Sources<H> {
                 }
                 Ok(())
             })?;
+        }
+        if plan.stdin_packs {
+            if plan.exclude_promisor {
+                closed.extend(sources.promised.iter().copied());
+            }
+            let mut commits = Vec::new();
+            let mut extra = Vec::new();
+            let mut reader = store.reader();
+            for &id in ids.iter() {
+                if reader.header(&id)?.0 == ObjectKind::Commit {
+                    commits.push(id);
+                } else if plan.follow {
+                    extra.push(id);
+                }
+            }
+            // Visit commits first so a subtree also listed on stdin keeps its full path.
+            let mut history = crate::ranges::history_with(ctx, store, crate::ranges::replacements(ctx)?)?;
+            let mut hints = 0usize;
+            let members = if plan.follow { HashSet::new() } else { ids.iter().copied().collect() };
+            let snapshot = (plan.follow && ctx.repo.layout.worktree.is_some())
+                .then(|| crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file))
+                .transpose()?;
+            let mut attrs = snapshot
+                .as_ref()
+                .map(|s| {
+                    fori_work::Cleaner::with_blobs(&ctx.repo, &s.index, |id, bytes| store.read(id, bytes).map(|_| ()))
+                })
+                .transpose()?;
+            let mut check = |path: &[u8]| {
+                if !selection.no_delta
+                    && let Some(attrs) = &mut attrs
+                {
+                    selection.no_delta = attrs.checkout_attributes(path)?.get(b"delta") == fori_repo::Attribute::Unset;
+                }
+                Ok(())
+            };
+            if plan.follow {
+                ids.clear();
+            }
+            for roots in [&commits, &extra] {
+                let reached = super::walk(
+                    store,
+                    &mut history,
+                    roots,
+                    &mut closed,
+                    Some(&mut selection.hints),
+                    |id| {
+                        if plan.follow { store.contains(id) } else { Ok(members.contains(id)) }
+                    },
+                    if plan.follow { super::Walk::Follow(&mut check) } else { super::Walk::Have },
+                )?;
+                if plan.follow {
+                    ids.extend(reached);
+                } else {
+                    for id in reached {
+                        if reader.header(&id)?.0 != ObjectKind::Commit {
+                            hints += 1;
+                        }
+                    }
+                }
+            }
+            fori_core::trace::number("pack-objects", "stdin_packs_hints", hints);
         }
         Ok(sources)
     }

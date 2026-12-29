@@ -973,6 +973,67 @@ def pack_members(repo, tool, *flags, data=b''):
     return results[1]
 
 
+def check_pack_follow(repo, tool):
+    seed(repo)
+    stem = '.git/objects/pack/pack'
+    tree = repo.setup('rev-parse', 'HEAD^{tree}')
+    blob = repo.setup('ls-tree', 'HEAD').split()[2]
+    digest = repo.setup('pack-objects', stem, data=tree).strip()
+    line = b'pack-'+digest+b'.pack\n'
+    assert pack_members(repo, tool, '--stdin-packs=follow', data=line) == sorted([blob, tree.strip()])
+    assert pack_members(repo, tool, '--stdin-packs=follow', data=b'!'+line) == [blob]
+    assert not pack_members(repo, tool, '--stdin-packs=follow', data=b'^'+line)
+
+
+def check_incremental_midx(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-ad')
+    write = ['multi-pack-index', 'write', '--incremental']
+    candidate(repo, tool, *write, '--bitmap')
+    directory = repo.root/'.git/objects/pack/multi-pack-index.d'
+    chain = directory/'multi-pack-index-chain'
+    first = chain.read_bytes()
+    assert len(first.splitlines()) == 1
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    repo.setup('commit', '--allow-empty', '-qm', 'second')
+    repo.setup('pack-objects', '.git/objects/pack/pack', data=repo.setup('rev-parse', 'HEAD', 'HEAD^'))
+    lock = chain.with_suffix('.lock')
+    lock.write_bytes(b'peer')
+    before = set(directory.iterdir())
+    assert repo.call(tool, write)[0] and chain.read_bytes() == first
+    assert lock.read_bytes() == b'peer' and set(directory.iterdir()) == before
+    lock.unlink()
+    code, layer, err = repo.call(tool, [*write, '--no-write-chain-file'])
+    assert not code and layer and first == chain.read_bytes(), err
+    path = directory/('multi-pack-index-'+layer.strip().decode()+'.midx')
+    inode = path.stat().st_ino
+    candidate(repo, tool, *write)
+    assert path.stat().st_ino == inode and chain.read_bytes() == first+layer
+    candidate(repo, tool, *write)
+    assert chain.read_bytes() == first+layer
+    for binary in (repo.git, tool):
+        candidate(repo, binary, 'multi-pack-index', 'verify')
+        candidate(repo, binary, 'cat-file', '-p', 'HEAD^')
+        candidate(repo, binary, 'cat-file', '-p', 'HEAD')
+    chain.write_bytes(first+first)
+    assert repo.call(tool, ['multi-pack-index', 'verify'])[0]
+    chain.write_bytes(first+layer)
+    data = path.read_bytes()
+    path.chmod(0o644)
+    path.write_bytes(data[:-1]+bytes([data[-1] ^ 1]))
+    assert repo.call(tool, ['multi-pack-index', 'verify'])[0]
+
+
+def check_named_bitmap(repo, tool):
+    seed(repo)
+    repo.setup('commit', '--allow-empty', '-qm', 'second')
+    candidate(repo, tool, 'pack-objects', '--all', '--write-bitmap-index', '.git/objects/pack/pack')
+    bitmap, = (repo.root/'.git/objects/pack').glob('*.bitmap')
+    repo.setup('verify-pack', str(bitmap.with_suffix('.idx')))
+    for tip in ('HEAD', 'HEAD^'):
+        repo.setup('rev-list', '--test-bitmap', tip)
+
+
 def check_pack_sources(repo, tool):
     seed(repo)
     repo.setup('commit', '--allow-empty', '-qm', 'reflog only')
@@ -1004,6 +1065,36 @@ def check_pack_sources(repo, tool):
     repo.setup('-C', '../alternate', 'prune-packed')
     repo.write('.git/objects/info/alternates', b'../../../alternate/objects\n')
     assert pack_members(repo, tool, '--local', '--honor-pack-keep', data=b''.join(ids)) == [ids[3].strip()]
+
+
+def check_wire_filters(repo, tool):
+    seed(repo)
+    repo.write('sub/file', b'content')
+    repo.write('pattern', b'/sub/\n')
+    repo.setup('add', '.')
+    repo.setup('commit', '-qm', 'subtree')
+    repo.setup('config', 'uploadpack.allowFilter', 'true')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    for i, spec in enumerate(('tree:0', 'tree:1', 'sparse:oid=HEAD:pattern', 'object:type=commit',
+                              'combine:tree:1+blob:none')):
+        members = []
+        for j, binary in enumerate((repo.git, tool)):
+            dest = f'../filtered-{i}-{j}'
+            candidate(repo, binary, 'clone', '--no-local', '--no-checkout', '--filter='+spec, '.', dest)
+            assert repo.setup('-C', dest, 'config', 'remote.origin.partialclonefilter').strip() == spec.encode()
+            members.append(objects_at(repo, dest))
+        assert members[0] == members[1], (spec, members)
+    repo.setup('commit', '--allow-empty', '-qm', 'next')
+    for j, binary in enumerate((repo.git, tool)):
+        candidate(repo, binary, '-C', f'../filtered-0-{j}', 'fetch', 'origin')
+    assert objects_at(repo, '../filtered-0-0') == objects_at(repo, '../filtered-0-1')
+    for invalid in ('tree:x', 'object:type=bad', 'combine:tree:1+', 'sparse:oid=x\nwant bad'):
+        status, _, _ = repo.call(tool, ['clone', '--no-local', '--filter='+invalid, '.', '../invalid'])
+        assert status and not (repo.base/'invalid').exists(), invalid
+
+
+def objects_at(repo, dest):
+    return set(repo.setup('-C', dest, 'cat-file', '--batch-all-objects', '--batch-check=%(objectname)').splitlines())
 
 
 def check_pack_filters(repo, tool):
@@ -1325,7 +1416,7 @@ def main():
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
     cases.extend(['cruft-geometry', 'local-cruft', 'precious', 'filter-options', 'schedules', 'auto-temp', 'local-tag',
-                  'pack-sources', 'pack-missing', 'pack-filters'])
+                  'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
@@ -1340,6 +1431,14 @@ def main():
                 check_local_tag(repo, args.fori.resolve())
             elif case == 'filter-options':
                 check_filter_options(repo, args.fori.resolve())
+            elif case == 'wire-filters':
+                check_wire_filters(repo, args.fori.resolve())
+            elif case == 'pack-follow':
+                check_pack_follow(repo, args.fori.resolve())
+            elif case == 'incremental-midx':
+                check_incremental_midx(repo, args.fori.resolve())
+            elif case == 'named-bitmap':
+                check_named_bitmap(repo, args.fori.resolve())
             elif case == 'pack-sources':
                 check_pack_sources(repo, args.fori.resolve())
             elif case == 'pack-missing':

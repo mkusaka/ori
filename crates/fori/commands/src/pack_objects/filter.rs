@@ -1,5 +1,6 @@
 use crate::{Context, cat_file::Filter, revision};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
+use fori_net::protocol::{BlobFilter, FilterPart};
 use fori_repo::Ignore;
 
 #[derive(Default)]
@@ -13,38 +14,29 @@ pub(super) struct Filters {
 
 impl Filters {
     pub(super) fn add(&mut self, ctx: &Context<'_>, raw: &[u8]) -> Result<()> {
-        if let Some(parts) = raw.strip_prefix(b"combine:") {
-            for part in parts.split(|&b| b == b'+') {
-                if part.contains(&b'%') || part.starts_with(b"combine:") {
-                    return Err(Error::unsupported("escaped or nested combined pack filter"));
-                }
-                self.single(ctx, part)?;
+        for part in BlobFilter::parts(raw) {
+            match part? {
+                FilterPart::Tree(n) => self.depth = Some(self.depth.map_or(n, |old| old.min(n))),
+                FilterPart::Type(kind) => self.predicates.push(Filter::Type(kind)),
+                FilterPart::BlobLimit(n) => self.predicates.push(Filter::BlobLimit(n)),
+                FilterPart::Sparse(spec) => self.add_patterns(ctx, spec)?,
             }
-            Ok(())
-        } else {
-            self.single(ctx, raw)
         }
+        Ok(())
     }
 
-    fn single(&mut self, ctx: &Context<'_>, raw: &[u8]) -> Result<()> {
-        if let Some(value) = raw.strip_prefix(b"tree:") {
-            let n = revision::number(value)?;
-            self.depth = Some(self.depth.map_or(n, |old| old.min(n)));
-        } else if let Some(spec) = raw.strip_prefix(b"sparse:oid=") {
-            let data = match ctx.repo.layout.format {
-                Format::Sha1 => patterns::<Sha1>(ctx, spec)?,
-                Format::Sha256 => patterns::<Sha256>(ctx, spec)?,
-            };
-            self.non_cone |= data.split(|&b| b == b'\n').any(|line| {
-                !matches!(line, b"" | b"/*" | b"!/*/")
-                    && !(line.starts_with(b"/") && line.ends_with(b"/") && !line.iter().any(|b| b"*?[\\".contains(b)))
-            });
-            let mut rules = Ignore::new(ctx.repo.config.boolean("core.ignorecase", false)?);
-            rules.push(b"", Default::default(), &data);
-            self.patterns.push(rules);
-        } else {
-            self.predicates.push(Filter::parse(raw)?.ok_or_else(|| Error::invalid("unsupported pack filter"))?);
-        }
+    fn add_patterns(&mut self, ctx: &Context<'_>, spec: &[u8]) -> Result<()> {
+        let data = match ctx.repo.layout.format {
+            Format::Sha1 => patterns::<Sha1>(ctx, spec)?,
+            Format::Sha256 => patterns::<Sha256>(ctx, spec)?,
+        };
+        self.non_cone |= data.split(|&b| b == b'\n').any(|line| {
+            !matches!(line, b"" | b"/*" | b"!/*/")
+                && !(line.starts_with(b"/") && line.ends_with(b"/") && !line.iter().any(|b| b"*?[\\".contains(b)))
+        });
+        let mut rules = Ignore::new(ctx.repo.config.boolean("core.ignorecase", false)?);
+        rules.push(b"", Default::default(), &data);
+        self.patterns.push(rules);
         Ok(())
     }
 

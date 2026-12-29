@@ -1,4 +1,4 @@
-use super::{MultiIndex, bytes, invalid, wide, word};
+use super::{Layer, MultiIndex, bytes, invalid, wide, word};
 use crate::{ObjectStore, PackIndex};
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::cmp::Reverse;
@@ -26,15 +26,26 @@ impl<H: HashKind> ObjectStore<H> {
             let path = dir.join(name);
             path.try_exists().map_err(|e| Error::io("stat", &path, e))
         };
-        if !exists("multi-pack-index")? {
-            if exists("multi-pack-index.d/multi-pack-index-chain")? {
-                return Err(Error::unsupported("incremental multi-pack-index verification"));
-            }
+        if !exists("multi-pack-index")? && !exists("multi-pack-index.d/multi-pack-index-chain")? {
             return Ok(Vec::new());
         }
         let catalog = self.indexes(false)?;
         let indexes = catalog.iter().as_slice();
         let midx = MultiIndex::load(&dir, indexes)?.ok_or_else(invalid)?;
+        let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
+        let mut packs = Vec::new();
+        for layer in &midx.layers {
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?);
+        }
+        Ok(packs)
+    }
+
+    fn verify_layer(
+        midx: &Layer,
+        indexes: &[super::Index<H>],
+        dir: &Path,
+        visit: &mut impl FnMut(Id<H>, Id<H>),
+    ) -> Result<Vec<Id<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let (body, checksum) = midx.data.all()?.split_at(end);
         let mut digest = H::File::default();
@@ -123,7 +134,17 @@ impl<H: HashKind> PackIndex<H> {
         version: u8,
         preferred: Option<&[u8]>,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, |_| false)
+        Self::encode_index(indexes, version, preferred, None, |_| false, |_| false)
+    }
+
+    /// A layer has its own pack slots, but cannot repeat an object in its base.
+    pub fn encode_multi_pack_layer<'a>(
+        indexes: impl Iterator<Item = &'a Self>,
+        version: u8,
+        preferred: Option<&[u8]>,
+        in_base: impl Fn(Id<H>) -> bool,
+    ) -> Result<Vec<u8>> {
+        Self::encode_index(indexes, version, preferred, None, |_| false, in_base)
     }
 
     /// Prefer fresh copies over rows inherited from the last index, even
@@ -134,7 +155,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         inherited: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
-        Self::encode_index(indexes, version, preferred, None, inherited)
+        Self::encode_index(indexes, version, preferred, None, inherited, |_| false)
     }
 
     /// Return the exact pseudo-pack permutation encoded in RIDX alongside
@@ -145,7 +166,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: &[u8],
     ) -> Result<(Vec<u8>, Vec<usize>)> {
         let mut inverse = Vec::new();
-        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse), |_| false)?;
+        let bytes = Self::encode_index(indexes, version, Some(preferred), Some(&mut inverse), |_| false, |_| false)?;
         Ok((bytes, inverse))
     }
 
@@ -155,6 +176,7 @@ impl<H: HashKind> PackIndex<H> {
         preferred: Option<&[u8]>,
         inverse: Option<&mut Vec<usize>>,
         inherited: impl Fn(Id<H>) -> bool,
+        in_base: impl Fn(Id<H>) -> bool,
     ) -> Result<Vec<u8>> {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
@@ -205,7 +227,7 @@ impl<H: HashKind> PackIndex<H> {
         let mut last = None;
         while let Some(Reverse((id, secondary, time, slot, row))) = queue.pop() {
             let pack = packs.get(slot).ok_or_else(invalid)?;
-            if last != Some(id) {
+            if last != Some(id) && !in_base(id) {
                 let bucket = usize::from(*id.as_bytes().first().ok_or_else(invalid)?);
                 *fan.get_mut(bucket).ok_or_else(invalid)? += 1;
                 names.extend_from_slice(id.as_bytes());
@@ -296,7 +318,7 @@ impl<H: HashKind> PackIndex<H> {
     }
 }
 
-impl MultiIndex {
+impl Layer {
     fn fanout(&self) -> Result<&[u8]> {
         let mut fan = None;
         let data = self.data.all()?;

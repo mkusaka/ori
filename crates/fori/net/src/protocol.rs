@@ -144,19 +144,99 @@ impl Depth {
     }
 }
 
-/// Blob-only filters retain complete commit and tree connectivity.
+/// One predicate in a list-objects filter. Sparse references are resolved by the sender.
+pub enum FilterPart<'a> {
+    Tree(usize),
+    BlobLimit(u64),
+    Sparse(&'a [u8]),
+    Type(fori_core::ObjectKind),
+}
+
+/// A single validated packet argument, also used for partialclonefilter.
 #[derive(Clone, Copy, Debug)]
-pub enum BlobFilter {
-    Omit,
-    Limit(u64),
+pub struct BlobFilter {
+    // Keep the existing copyable fetch, clone and submodule options bounded.
+    wire: [u8; 120],
+    trees: bool,
+}
+
+impl BlobFilter {
+    pub const OMIT: Self = {
+        let mut wire = [0; 120];
+        wire.split_at_mut(9).0.copy_from_slice(b"blob:none");
+        Self { wire, trees: false }
+    };
+
+    pub fn parse(raw: &[u8]) -> fori_core::Result<Self> {
+        let invalid = || fori_core::Error::invalid("invalid filter-spec");
+        let mut result = Self { wire: [0; 120], trees: false };
+        if !raw.iter().all(u8::is_ascii_graphic) {
+            return Err(invalid());
+        }
+        result
+            .wire
+            .get_mut(..raw.len())
+            .ok_or_else(|| fori_core::Error::unsupported("long filter specification"))?
+            .copy_from_slice(raw);
+        for part in Self::parts(raw) {
+            result.trees |= match part? {
+                FilterPart::Tree(_) => true,
+                FilterPart::Type(kind) => kind != fori_core::ObjectKind::Tree,
+                _ => false,
+            };
+        }
+        Ok(result)
+    }
+
+    fn bytes(&self) -> &[u8] {
+        self.wire.split(|&b| b == 0).next().unwrap_or_default()
+    }
+
+    /// Local walks resolve sparse names themselves and have no packet size bound.
+    pub fn parts(raw: &[u8]) -> impl Iterator<Item = fori_core::Result<FilterPart<'_>>> {
+        let parts = raw.strip_prefix(b"combine:");
+        parts.unwrap_or(raw).split(move |&b| parts.is_some() && b == b'+').map(move |part| {
+            let invalid =
+                || fori_core::Error::invalid(format!("invalid filter-spec '{}'", String::from_utf8_lossy(part)));
+            if parts.is_some() && (part.contains(&b'%') || part.starts_with(b"combine:")) {
+                return Err(fori_core::Error::unsupported("escaped or nested combined filter"));
+            }
+            if let Some(depth) = part.strip_prefix(b"tree:") {
+                let n = std::str::from_utf8(depth).ok().and_then(|s| s.parse().ok()).ok_or_else(invalid)?;
+                Ok(FilterPart::Tree(n))
+            } else if part == b"blob:none" {
+                Ok(FilterPart::BlobLimit(0))
+            } else if let Some(size) = part.strip_prefix(b"blob:limit=") {
+                let (digits, shift) = match size {
+                    [n @ .., b'k' | b'K'] => (n, 10),
+                    [n @ .., b'm' | b'M'] => (n, 20),
+                    [n @ .., b'g' | b'G'] => (n, 30),
+                    _ => (size, 0),
+                };
+                let n = std::str::from_utf8(digits)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .and_then(|n| n.checked_mul(1 << shift))
+                    .ok_or_else(invalid)?;
+                Ok(FilterPart::BlobLimit(n))
+            } else if let Some(oid) = part.strip_prefix(b"sparse:oid=").filter(|s| !s.is_empty()) {
+                Ok(FilterPart::Sparse(oid))
+            } else if let Some(kind) = part.strip_prefix(b"object:type=") {
+                Ok(FilterPart::Type(fori_core::ObjectKind::from_name(kind).ok_or_else(invalid)?))
+            } else {
+                Err(invalid())
+            }
+        })
+    }
+
+    pub fn omits_trees(&self) -> bool {
+        self.trees
+    }
 }
 
 impl std::fmt::Display for BlobFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Omit => f.write_str("blob:none"),
-            Self::Limit(n) => write!(f, "blob:limit={n}"),
-        }
+        f.write_str(std::str::from_utf8(self.bytes()).map_err(|_| std::fmt::Error)?)
     }
 }
 

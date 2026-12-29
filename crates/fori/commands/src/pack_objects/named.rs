@@ -1,5 +1,5 @@
 use super::{Plan, Selection};
-use crate::Context;
+use crate::{Context, prune_packed::Stamp, repack::bitmap};
 use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use fori_odb::{ObjectStore, PackStats, ReceiveOptions};
 use std::collections::HashSet;
@@ -24,11 +24,20 @@ pub(super) fn write<H: HashKind>(
         no_reverse_index: !storage.write_reverse_index,
         ..Default::default()
     };
-    if plan.limit != 0 {
+    if plan.limit != 0 || plan.write_bitmap {
         // The writer deduplicates within a pack, not across output files.
         let mut seen = HashSet::new();
         selection.ids.retain(|id| seen.insert(*id));
     }
+    let maps = if plan.write_bitmap {
+        // No prior pack hash caches to inherit for a standalone output.
+        Some(
+            bitmap::Bitmaps::for_midx(ctx, store, &selection.ids, &[])?
+                .ok_or_else(|| Error::unsupported("incomplete named bitmap closure"))?,
+        )
+    } else {
+        None
+    };
     let mut remaining = selection.ids.as_slice();
     let mut total = PackStats::default();
     let mut encoding = plan.opts.clone();
@@ -77,8 +86,27 @@ pub(super) fn write<H: HashKind>(
             file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
             let mut name = prefix.to_owned();
             name.push(format!("-{checksum}.pack"));
-            options.pack_path = Some(ctx.cwd.join(name));
+            let path = ctx.cwd.join(name);
+            let sidecar = path.with_extension("bitmap");
+            let prior = if maps.is_some() { Stamp::get(&sidecar)? } else { None };
+            options.pack_path = Some(path.clone());
             store.receive_pack(file.file(), &options)?;
+            if let Some(maps) = &maps {
+                let idx = path.with_extension("idx");
+                let bytes = std::fs::read(&idx).map_err(|e| Error::io("read", &idx, e))?;
+                let index = fori_odb::PackIndex::<H>::parse(path, bytes)?;
+                index.verify_checksum()?;
+                if index.checksum() != checksum || index.count() != ids.len() {
+                    return Err(Error::invalid("named pack changed before bitmap publication"));
+                }
+                let data = maps.encode(checksum, index.reverse()?.iter().map(|&(_, row)| row))?;
+                let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
+                if let Some(stamp) = prior {
+                    bitmap::replace(&sidecar, &data, sync, stamp)?;
+                } else {
+                    bitmap::install(&sidecar, &data, sync)?;
+                }
+            }
             ctx.line(checksum.hex().as_bytes())?;
             total.objects += stats.objects;
             total.candidates += stats.candidates;
