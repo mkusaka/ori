@@ -15,7 +15,7 @@ env:
 jobs:
   random:
     if: ${{ !startsWith(github.ref_name, 'fori-ci/search-exact-') }}
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
@@ -39,7 +39,7 @@ jobs:
     timeout-minutes: 25
     # Hosted macOS does not expose the retired-instruction counter.
     # Cachegrind accounts for all workers even without access to a PMU.
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04' }}
     steps:
       - *checkout
       - uses: ./crates/fori/ci

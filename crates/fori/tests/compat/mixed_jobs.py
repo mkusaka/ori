@@ -38,13 +38,13 @@ IO_COST = {
 }
 
 
-def io_jobs():
+def io_jobs(linux):
     from writers import IO_WRITERS
     # Keep a writer's baseline and retries together, not all four formats of
     # the most expensive writer. Assign the longest tasks to the lightest job.
     tasks = [(IO_COST.get(name, 10), kind, name) for name in IO_WRITERS for kind in KINDS]
     tasks.sort(key=lambda task: -task[0])
-    for system, count in zip(SYSTEMS[:2], (6, 12)):
+    for system, count in ((linux, 6), ('macos-26', 12)):
         loads = [0] * count
         jobs = [{} for _ in loads]
         for cost, kind, name in tasks:
@@ -60,7 +60,8 @@ def io_jobs():
     yield dict(os='ubuntu-24.04', shard='volume', writers='')
 
 
-def plan(event, part, kinds, systems, seeds, ref=''):
+def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
+    linux = 'ubuntu-24.04' if x64 else 'ubuntu-24.04-arm'
     parts = ('races', 'kills', 'series')
     if (event == 'push' and ref.startswith('fori-ci/mixed-sequence-')) or (event != 'push' and part == 'sequence'):
         from sequence_interrupt import CASES
@@ -68,7 +69,7 @@ def plan(event, part, kinds, systems, seeds, ref=''):
         return {'sequence': {'include': [dict(kind=k, case=c, producer=p)
                                          for k in selected for c in CASES for p in ('GF', 'FG')]}}
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
-        return {'io': {'include': list(io_jobs())}}
+        return {'io': {'include': list(io_jobs(linux))}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):
         from writers import WRITERS
         # Keep every baseline and all its site replays on the same runner.
@@ -76,9 +77,9 @@ def plan(event, part, kinds, systems, seeds, ref=''):
     if event == 'push':
         kinds, seeds = '', 170
         if ref.startswith('fori-ci/mixed-series-'):
-            parts, systems = ('series',), SYSTEMS[0]
+            parts, systems = ('series',), linux
         else:
-            parts, systems = ('races', 'kills'), ' '.join(SYSTEMS[:2])
+            parts, systems = ('races', 'kills'), f'{linux} macos-26'
     elif part not in (*parts, 'all') or seeds < 1:
         raise ValueError('expected a mixed part and a positive series count')
     elif part != 'all':
@@ -86,6 +87,8 @@ def plan(event, part, kinds, systems, seeds, ref=''):
     kinds = select(kinds, KINDS)
     systems = select(systems, SYSTEMS)
     pairs = [dict(kind=k, os=s) for k in kinds for s in systems]
+    if event == 'push' and x64:
+        pairs.append(dict(kind='sha256-reftable', os='ubuntu-24.04-arm'))
     matrices = {}
     for name in parts:
         rows = pairs
@@ -144,7 +147,7 @@ def main():
         return series(command, args.seed, args.count)
     matrices = plan(os.environ['GITHUB_EVENT_NAME'], os.environ.get('PART', 'all'),
                     os.environ.get('KINDS', ''), os.environ.get('SYSTEMS', ''), int(os.environ.get('SEEDS') or 170),
-                    os.environ.get('GITHUB_REF_NAME', ''))
+                    os.environ.get('GITHUB_REF_NAME', ''), x64=bool(os.environ.get('FORI_LINUX_X64')))
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for name, matrix in matrices.items():
             print(name, len(matrix['include']), 'jobs')

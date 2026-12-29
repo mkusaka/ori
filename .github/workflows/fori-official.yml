@@ -21,7 +21,9 @@ jobs:
   build:
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
-    runs-on: ubuntu-24.04-arm
+    # The TLS cost comparison is a timing benchmark, not a correctness check.
+    # Consumers must run on the architecture that produced official-build.
+    runs-on: ${{ !startsWith(github.ref_name, 'fori-ci/official-tls-') && (vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM) || 'ubuntu-24.04-arm' }}
     timeout-minutes: 29
     steps:
       - &checkout
@@ -64,7 +66,7 @@ jobs:
           retention-days: 2
   compare:
     needs: build
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ !startsWith(github.ref_name, 'fori-ci/official-tls-') && vars.FORI_LINUX_X64 || vars.FORI_LINUX_ARM || 'ubuntu-24.04-arm' }}
     timeout-minutes: 29
     strategy:
       # Runners are few and shared with other runs.
