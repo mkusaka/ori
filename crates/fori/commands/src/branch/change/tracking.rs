@@ -102,13 +102,28 @@ pub(crate) fn plan<H: HashKind>(
     if mode == Mode::None {
         return Ok(None);
     }
+    let full = revision::resolve::<H>(ctx, start)?.name;
+    resolved(config, name, start, requested, full.as_deref())
+}
+
+pub(super) fn resolved(
+    config: &Config,
+    name: &[u8],
+    start: &[u8],
+    requested: Mode,
+    full: Option<&[u8]>,
+) -> Result<Option<Tracking>> {
+    let mode = requested.configured(config)?;
+    if mode == Mode::None {
+        return Ok(None);
+    }
     let invalid = || {
         Error::invalid(format!(
             "cannot set up tracking information; starting point '{}' is not a branch",
             String::from_utf8_lossy(start)
         ))
     };
-    let Some(full) = revision::resolve::<H>(ctx, start)?.name else {
+    let Some(full) = full else {
         return if matches!(requested, Mode::Direct | Mode::Inherit) { Err(invalid()) } else { Ok(None) };
     };
     let local = full.strip_prefix(b"refs/heads/");
@@ -117,13 +132,13 @@ pub(crate) fn plan<H: HashKind>(
         let Some(remote) = field(config, branch, b".remote") else { return Ok(None) };
         let Some(merge) = field(config, branch, b".merge") else { return Ok(None) };
         (remote, merge.to_vec())
-    } else if let Some((remote, merge)) = mappings(config, None, &full)? {
+    } else if let Some((remote, merge)) = mappings(config, None, full)? {
         if mode == Mode::Simple && merge.strip_prefix(b"refs/heads/") != Some(name) {
             return Ok(None);
         }
         (remote, merge)
     } else if local.is_some() && matches!(mode, Mode::Direct | Mode::Always) {
-        (b".".as_slice(), full)
+        (b".".as_slice(), full.to_vec())
     } else if mode == Mode::Direct {
         return Err(invalid());
     } else {

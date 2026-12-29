@@ -77,10 +77,11 @@ fn per_tree_config(dir: &Path) -> Result<Option<(fori_repo::Config, Vec<u8>)>> {
 }
 
 pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
-    enumerate(ctx, false)
+    enumerate(ctx, None)
 }
 
-fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
+fn enumerate(ctx: &Context<'_>, prune: Option<bool>) -> Result<Vec<Registration>> {
+    let pruning = prune.is_some();
     let layout = &ctx.repo.layout;
     let dir = layout.common_dir.clone();
     // A linked worktree sees the shared config, but not the main worktree's
@@ -116,7 +117,13 @@ fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
     for item in entries {
         let item = item.map_err(|e| Error::io("list worktrees", &directory, e))?;
         let dir = item.path();
+        let skip = |reason: &str| {
+            if prune == Some(true) {
+                eprintln!("Skipping worktrees/{}: {reason}", item.file_name().to_string_lossy());
+            }
+        };
         if !item.file_type().map_err(|e| Error::io("inspect worktree", &dir, e))?.is_dir() {
+            skip("not a valid directory");
             continue;
         }
         let link = if pruning {
@@ -128,10 +135,26 @@ fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
                 continue;
             }
             let regular = crate::effects::registration::link_data;
+            let link = match regular(&dir.join("gitdir")) {
+                Ok(None) => {
+                    skip("gitdir file does not exist");
+                    continue;
+                }
+                Ok(Some(link)) if !link.is_empty() => link,
+                Ok(Some(_)) => {
+                    skip("invalid gitdir file");
+                    continue;
+                }
+                Err(_) => {
+                    skip("unable to read gitdir file");
+                    continue;
+                }
+            };
             if regular(&dir.join("commondir"))?.as_deref() != Some(b"../..") {
+                skip("unverified common directory");
                 continue;
             }
-            regular(&dir.join("gitdir"))?
+            Some(link)
         } else {
             read(&dir.join("gitdir"))?
         };
@@ -143,6 +166,7 @@ fn enumerate(ctx: &Context<'_>, pruning: bool) -> Result<Vec<Registration>> {
         if root.file_name() == Some(OsStr::new(".git")) {
             root.pop();
         } else if pruning {
+            skip("invalid gitdir file");
             continue;
         }
         if root.is_relative() {
@@ -261,10 +285,8 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
     for wt in registrations(ctx)? {
         let mut path = Vec::new();
         fori_diff::quote_path(&mut path, wt.root.as_os_str().as_bytes(), quote);
-        if !path.is_ascii() {
-            return Err(Error::unsupported("unquoted worktree display width"));
-        }
-        width = width.max(path.len());
+        let columns = crate::shortlog::columns(&path, true);
+        width = width.max(columns);
         let mut label = Vec::new();
         let mut short = Vec::new();
         if wt.bare {
@@ -300,13 +322,14 @@ fn display<H: HashKind>(ctx: &mut Context<'_>, verbose: bool) -> Result<ExitStat
                 });
             }
         }
-        rows.push((path, short, label));
+        rows.push((path, columns, short, label));
     }
-    for (mut path, short, label) in rows {
-        path.resize(width.saturating_add(1), b' ');
+    for (mut path, columns, short, label) in rows {
+        let padded = path.len() + (width - columns) + 1;
+        path.resize(padded, b' ');
         if !short.is_empty() {
             path.extend_from_slice(&short);
-            path.resize(width.saturating_add(abbrev).saturating_add(2), b' ');
+            path.resize(padded + abbrev + 1, b' ');
         }
         path.extend_from_slice(&label);
         ctx.line(&path)?;

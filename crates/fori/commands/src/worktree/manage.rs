@@ -237,7 +237,21 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
                 _ => return Err(Error::unsupported("worktree prune option")),
             }
         }
-        for wt in super::enumerate(ctx, true)?.iter().filter(|wt| !wt.main) {
+        let trees = super::enumerate(ctx, Some(dry || verbose))?;
+        let mut roots = std::collections::HashMap::new();
+        for wt in &trees {
+            *roots.entry(&wt.root).or_insert(0usize) += 1;
+        }
+        for wt in trees.iter().filter(|wt| !wt.main) {
+            if roots.get(&wt.root) != Some(&1) {
+                if (dry || verbose) && linked_dir(&wt.root).as_ref().ok() != Some(&wt.dir) {
+                    eprintln!(
+                        "Skipping worktrees/{}: duplicate entry",
+                        wt.dir.file_name().unwrap_or_default().to_string_lossy()
+                    );
+                }
+                continue;
+            }
             let file = wt.root.join(".git");
             if let Err(err) = file.symlink_metadata() {
                 if !matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) {

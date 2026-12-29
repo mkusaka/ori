@@ -32,7 +32,7 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         }
         _ => (b"".as_slice(), args),
     };
-    let mut plan = check(ctx, args)?;
+    let Some(mut plan) = check(ctx, args)? else { return Ok(ExitStatus::Failure) };
     if !prefix.is_empty() {
         for entry in &mut plan.0 {
             entry.display.splice(..0, prefix.iter().copied());
@@ -44,7 +44,7 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
 
 pub(crate) struct Plan(Vec<Migration>);
 
-pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Plan> {
+pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Plan>> {
     let paths = match args {
         [dash, paths @ ..] if dash == "--" => paths,
         _ if args.iter().any(|a| a.as_bytes().starts_with(b"-")) => {
@@ -53,11 +53,11 @@ pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Plan> {
         _ => args,
     };
     let mut plan = Vec::new();
-    match ctx.repo.layout.format {
+    let matched = match ctx.repo.layout.format {
         Format::Sha1 => visit::<Sha1>(ctx, paths, ctx.root()?, &mut plan, 0)?,
         Format::Sha256 => visit::<Sha256>(ctx, paths, ctx.root()?, &mut plan, 0)?,
-    }
-    Ok(Plan(plan))
+    };
+    Ok(matched.then_some(Plan(plan)))
 }
 
 impl Plan {
@@ -115,7 +115,7 @@ fn visit<H: HashKind>(
     top: &Path,
     plan: &mut Vec<Migration>,
     depth: u8,
-) -> Result<()> {
+) -> Result<bool> {
     if depth >= 32 {
         return Err(Error::invalid("submodule recursion too deep"));
     }
@@ -206,7 +206,7 @@ fn visit<H: HashKind>(
         }
         plan.push(Migration { source, target, config, replacement, display: rev_parse::relative(top, &dir) });
     }
-    selection.finish()
+    selection.matched(paths)
 }
 
 impl Migration {

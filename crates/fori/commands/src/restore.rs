@@ -358,7 +358,7 @@ fn select<'a, H: HashKind>(
     }
     for (arg, matched) in opts.paths.iter().zip(checks) {
         if !matched && !arg.as_bytes().starts_with(b":!") && !arg.as_bytes().starts_with(b":(exclude") {
-            eprintln!("error: pathspec '{}' did not match any file(s) known to git", arg.to_string_lossy());
+            crate::work_path::unmatched(arg)?;
             failed = true;
         }
     }

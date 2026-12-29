@@ -1,6 +1,7 @@
 //! Resolve paths from the superproject index, not from an untrusted manifest.
 mod absorb;
 mod add;
+pub(crate) use add::move_link;
 pub(crate) mod children;
 pub(crate) mod deinit;
 mod edit;
@@ -250,7 +251,7 @@ fn execute<H: HashKind>(
         }
         links.push((entry, module, key, active, resolved));
     }
-    if !selection.matched(paths) {
+    if !selection.matched(paths)? {
         return Ok(false);
     }
     if op == Operation::Status || links.is_empty() {

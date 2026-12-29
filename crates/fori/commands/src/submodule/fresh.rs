@@ -31,12 +31,17 @@ pub(super) struct Fresh<H: HashKind> {
 
 fn local_path(config: &Config, source: &[u8]) -> Result<PathBuf> {
     use fori_net::endpoint::Endpoint;
-    if !source.iter().any(u8::is_ascii_control)
+    // Inspect the endpoint that clone will use, but retain the original URL in config.
+    let actual = transfer::config::fetch_url(config, None, Some(source))?;
+    // Clone currently preserves the original spelling only for scheme URLs.
+    if actual != source && !source.windows(3).any(|w| w == b"://") {
+        return Err(Error::unsupported("submodule clone would lose the original URL and reflog spelling"));
+    }
+    if !source.iter().chain(&actual).any(u8::is_ascii_control)
         && transfer::allowed(config, "file", false)?
-        && transfer::config::fetch_url(config, None, Some(source))? == source
-        && let Ok(Endpoint::Local(path) | Endpoint::File(path)) = Endpoint::parse(source)
+        && let Ok(Endpoint::Local(path) | Endpoint::File(path)) = Endpoint::parse(&actual)
         && path.is_absolute()
-        && (source.starts_with(b"/") || source.starts_with(b"file:///"))
+        && (actual.starts_with(b"/") || actual == source && source.starts_with(b"file:///"))
     {
         return Ok(path);
     }

@@ -1,4 +1,5 @@
 mod merged;
+mod recursive;
 mod relocate;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, ranges, revision};
@@ -31,7 +32,9 @@ pub(super) fn handles(args: &[OsString]) -> bool {
         match arg.as_bytes() {
             b"--list" | b"--show-current" | b"--all" | b"--remotes" => list = true,
             b"--quiet" | b"--track" | b"--no-track" | b"--track=direct" | b"--track=inherit" => (),
-            b"--delete"
+            b"--recurse-submodules"
+            | b"--no-recurse-submodules"
+            | b"--delete"
             | b"--set-upstream"
             | b"--dry-run"
             | b"--delete-merged"
@@ -62,6 +65,7 @@ pub(super) fn handles(args: &[OsString]) -> bool {
 
 #[derive(Default)]
 struct Options<'a> {
+    recurse: Option<bool>,
     delete: bool,
     remote: bool,
     merged: Vec<&'a [u8]>,
@@ -87,6 +91,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.names.extend(args);
                 break;
             }
+            b"--recurse-submodules" | b"--no-recurse-submodules" => opts.recurse = Some(arg == b"--recurse-submodules"),
             b"--delete" => opts.delete = true,
             b"--set-upstream" => {
                 return Err(Error::invalid(
@@ -153,6 +158,24 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             _ => opts.names.push(arg),
+        }
+    }
+    if opts.recurse == Some(true) {
+        if !ctx.repo.config.boolean("submodule.propagatebranches", false)? {
+            return Err(Error::invalid(
+                "branch with --recurse-submodules can only be used if submodule.propagateBranches is enabled",
+            ));
+        }
+        if opts.delete
+            || opts.copy
+            || opts.rename
+            || opts.describe
+            || opts.unset
+            || opts.upstream.is_some()
+            || !opts.merged.is_empty()
+            || opts.names.is_empty()
+        {
+            return Err(Error::invalid("--recurse-submodules can only be used to create branches"));
         }
     }
     match ctx.repo.layout.format {
@@ -229,12 +252,10 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     if opts.delete {
         return delete(ctx, &*store, opts);
     }
-    // Do not publish only the superproject when propagation is implicit.
-    if ctx.repo.config.boolean("submodule.recurse", false)?
-        && ctx.repo.config.boolean("submodule.propagatebranches", false)?
-    {
-        return Err(Error::unsupported("recursive branch propagation"));
-    }
+    let recurse = opts.recurse.unwrap_or(
+        ctx.repo.config.boolean("submodule.recurse", false)?
+            && ctx.repo.config.boolean("submodule.propagatebranches", false)?,
+    );
     let [short, rest @ ..] = opts.names.as_slice() else { return Ok(ExitStatus::Usage) };
     if rest.len() > 1 {
         return Ok(ExitStatus::Usage);
@@ -281,6 +302,23 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
     };
     let message = [prefix, start].concat();
     let edit = update.edit(name, Follow::Dereference, &message);
+    if recurse {
+        let mut children = Vec::new();
+        let upstream = if opts.track == Mode::None || start.windows(3).any(|part| part == b"...") {
+            None
+        } else {
+            revision::resolve::<H>(ctx, start)?.name
+        };
+        recursive::plan(ctx, id, opts, short, upstream.as_deref(), &mut children, 0)?;
+        refs::publish_with(ctx, &*store, &[edit], opts.log, || recursive::publish(&mut children, name, opts.log))?;
+        if let Some(plan) = tracking {
+            let status = plan.install_branch(ctx, short, opts.quiet)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        }
+        return recursive::finish(ctx, children, short, opts.quiet);
+    }
     refs::publish_named(ctx, &*store, edit, opts.log)?;
     if let Some(plan) = tracking {
         return plan.install_branch(ctx, short, opts.quiet);

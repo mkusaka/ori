@@ -29,6 +29,7 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    editor::warn_auto(ctx);
     let Some(mut opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
@@ -246,11 +247,7 @@ impl<H: HashKind> Selection<H> {
                 && !removed.iter().any(|p| add::matches(spec, p))
             {
                 unmatched = true;
-                let _ = writeln!(
-                    std::io::stderr().lock(),
-                    "error: pathspec '{}' did not match any file(s) known to git",
-                    raw.to_string_lossy()
-                );
+                crate::work_path::unmatched(raw)?;
             }
         }
         if unmatched {

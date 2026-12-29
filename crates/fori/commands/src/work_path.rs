@@ -8,6 +8,15 @@ use rustix::{
 };
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
+pub(super) fn unmatched(arg: &OsStr) -> Result<()> {
+    use std::io::Write;
+    let mut err = std::io::stderr().lock();
+    for bytes in [b"error: pathspec '".as_slice(), arg.as_bytes(), b"' did not match any file(s) known to git\n"] {
+        err.write_all(bytes).map_err(crate::output_error)?;
+    }
+    Ok(())
+}
+
 pub(super) struct Parent<'a> {
     pub dir: OwnedFd,
     pub leaf: &'a OsStr,

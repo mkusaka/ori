@@ -58,8 +58,15 @@ fn directory_updates<H: HashKind>(
 ) -> Result<working::Updates<H>> {
     let index = &base.index;
     let entries = index.directory(from);
-    if entries.is_empty() || index.cursor().get(from, 0)?.is_some() {
-        return Err(Error::unsupported("move untracked directory or submodule"));
+    if index.cursor().get(from, 0)?.is_some() {
+        return Err(Error::unsupported("move tracked file replaced by directory"));
+    }
+    if entries.is_empty() {
+        return Err(Error::invalid(format!(
+            "source directory is empty, source={}, destination={}",
+            String::from_utf8_lossy(from),
+            String::from_utf8_lossy(dest)
+        )));
     }
     if dest.strip_prefix(from).is_some_and(|part| part.starts_with(b"/")) {
         return Err(Error::invalid("can not move directory into itself"));
@@ -171,9 +178,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         return Err(Error::unsupported("move with sparse or unmerged index"));
     }
     if directory {
-        let updates = directory_updates(ctx, &base, from, &dest)?;
-        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        checked.publish_paths(ctx, || {
+        let rename = || {
             let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
             if stat.st_dev != now.st_dev || stat.st_ino != now.st_ino || stat.st_mode != now.st_mode {
@@ -181,7 +186,15 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             }
             fori_core::check_interrupt();
             fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
-                .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+                .map_err(|e| Error::io("rename", src.leaf, e.into()))
+        };
+        if base.index.cursor().get(from, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+            return crate::submodule::move_link(ctx, base, from, &dest, rename);
+        }
+        let updates = directory_updates(ctx, &base, from, &dest)?;
+        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_paths(ctx, || {
+            rename()?;
             Ok(Vec::new())
         })?;
         return Ok(ExitStatus::Success);

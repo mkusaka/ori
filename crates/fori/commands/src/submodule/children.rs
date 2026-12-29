@@ -69,6 +69,7 @@ pub(crate) fn context<'a>(
     }
 }
 
+#[derive(Default)]
 pub(crate) struct Children(HashMap<Vec<u8>, Vec<u8>>);
 
 pub(crate) fn partial(repo: &Repository) -> bool {
@@ -233,7 +234,8 @@ pub(crate) use super::absorb::Plan as Absorb;
 pub(crate) fn absorb(ctx: &Context<'_>, path: &[u8]) -> Result<Absorb> {
     use std::os::unix::ffi::OsStrExt;
     if ctx.repo.layout.prefix.is_empty() && !path.iter().any(|b| b"*?[:".contains(b)) {
-        return super::absorb::check(ctx, &[std::ffi::OsStr::from_bytes(path).to_owned()]);
+        return super::absorb::check(ctx, &[std::ffi::OsStr::from_bytes(path).to_owned()])?
+            .ok_or_else(|| Error::invalid("submodule no longer tracked"));
     }
     Err(Error::unsupported("non-literal submodule absorption"))
 }

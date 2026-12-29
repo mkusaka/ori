@@ -112,6 +112,29 @@ fn orphan_hint(ctx: &Context<'_>, branch: Option<&OsStr>, path: &std::path::Path
     Ok(())
 }
 
+// Only the registration ID is sanitized, never the checkout path or branch.
+fn registration_name(basename: &OsStr) -> Vec<u8> {
+    let mut name = Vec::new();
+    for &byte in basename.as_bytes() {
+        match byte {
+            b'.' if name.last() == Some(&b'.') => continue,
+            b'{' if name.last() == Some(&b'@') => name.push(b'-'),
+            0..=32 | 127 | b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\' => name.push(b'-'),
+            _ => name.push(byte),
+        }
+    }
+    if let Some(first @ b'.') = name.first_mut() {
+        *first = b'-';
+    }
+    while name.ends_with(b".lock") {
+        name.truncate(name.len() - b".lock".len());
+    }
+    if name.ends_with(b".") {
+        name.pop();
+    }
+    name
+}
+
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let (mut detach, mut replace, mut checkout, mut quiet) = (false, false, true, false);
     let mut create = None;
@@ -154,6 +177,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 create = Some(name.as_os_str());
             }
             s if s.starts_with(b"-") => return Err(Error::unsupported("worktree add option")),
+            b"" if path.is_none() => return Err(Error::invalid("invalid worktree name")),
             _ if path.is_none() => path = Some(ctx.cwd.join(arg)),
             _ if rev.is_none() => rev = Some(arg.as_os_str()),
             _ => return Ok(ExitStatus::Usage),
@@ -174,8 +198,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             return Err(Error::invalid("option '--orphan' and commit-ish cannot be used together"));
         }
     }
-    if !basename.as_bytes().iter().all(|b| b.is_ascii_alphanumeric() || b"._-".contains(b)) || basename == ".git" {
-        return Err(Error::unsupported("worktree name normalization"));
+    let registration = registration_name(basename);
+    if basename.as_bytes().eq_ignore_ascii_case(b".git")
+        || basename.as_bytes().iter().any(u8::is_ascii_control)
+        || registration.is_empty()
+    {
+        return Err(Error::unsupported("unsafe worktree name"));
     }
     if reason.is_some() && !locked {
         return Err(Error::invalid("the option '--reason' requires '--lock'"));
@@ -183,9 +211,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let relative = link_format(ctx, relative)?;
     let inherited = inherited_config(ctx)?;
     let config = &ctx.repo.config;
-    if config.boolean("submodule.recurse", false)? {
-        return Err(Error::unsupported("worktree add configuration"));
-    }
     // Read before creating the branch or registration. The child must use
     // its own copy even when the caller requested --no-checkout.
     let patterns = if config.boolean("core.sparsecheckout", false)? {
@@ -362,7 +387,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     let common = &ctx.repo.layout.common_dir;
     let existing = candidate.clear()?;
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
-    let mut pending = Pending::begin(common, basename, reason)?;
+    let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;
     let root = pending.prepare(parent, &path, existing)?;
     let link = root.join(".git");
     let (backlink, target) = links(ctx, relative, &root, pending.dir())?;
@@ -444,7 +469,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             )?;
             crate::switch::clear_state(&child, &*child_store, &committer)?;
         } else {
-            let mut options = vec![OsString::from("--hard")];
+            let mut options = vec![OsString::from("--hard"), OsString::from("--no-recurse-submodules")];
             if quiet {
                 options.push(OsString::from("-q"));
             }

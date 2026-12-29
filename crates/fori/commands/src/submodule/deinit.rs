@@ -142,7 +142,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             }
         }
     }
-    if !selection.matched(paths) {
+    if !selection.matched(paths)? {
         return Ok(ExitStatus::Failure);
     }
     // Even creating and dropping a lock changes directory timestamps. All

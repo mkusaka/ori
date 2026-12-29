@@ -12,6 +12,73 @@ use std::{
     process::Command,
 };
 
+// Only the last setting selects auto, but clearing it can expose earlier values.
+pub(super) fn warn_auto(ctx: &Context<'_>) {
+    use std::env;
+    let settings = || {
+        ctx.repo.config.entries().filter_map(|(source, key, value)| {
+            let key = match key {
+                b"core.commentchar" => "core.commentChar",
+                b"core.commentstring" => "core.commentString",
+                _ => return None,
+            };
+            Some((source, key, value == Some(b"auto")))
+        })
+    };
+    let Some((_, key, true)) = settings().next_back() else { return };
+    if env::var_os("GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN")
+        .is_some_and(|v| fori_repo::config_boolean(Some(v.as_bytes())).unwrap_or(false))
+    {
+        return;
+    }
+    eprintln!("warning: Support for '{key}=auto' is deprecated and will be removed in Git 3.0");
+    let home = env::var_os("HOME").map(std::path::PathBuf::from);
+    let global = env::var_os("GIT_CONFIG_GLOBAL")
+        .map(std::path::PathBuf::from)
+        .or_else(|| home.as_ref().map(|h| h.join(".gitconfig")));
+    let mut files = Vec::new();
+    let mut file_auto = false;
+    for (source, key, auto) in settings() {
+        let Some(file) = source.file.as_ref() else { continue };
+        file_auto = auto;
+        if let Some((_, _, repeated)) = files.iter_mut().find(|(path, name, _)| *path == file && *name == key) {
+            *repeated = true;
+        } else {
+            files.push((file, key, false));
+        }
+    }
+    if !file_auto {
+        return;
+    }
+    let layout = &ctx.repo.layout;
+    let mut last = String::new();
+    eprintln!("hint:\nhint: To use the default comment string (#) please run\nhint:");
+    for (file, key, repeated) in files {
+        let scope = if file == &layout.git_dir.join("config") {
+            String::new()
+        } else if file == &layout.common_dir.join("config.worktree") {
+            "--worktree ".into()
+        } else if Some(file) == global.as_ref() {
+            "--global ".into()
+        } else {
+            let (prefix, path) =
+                home.as_ref().and_then(|h| file.strip_prefix(h).ok()).map_or(("", file.as_path()), |rest| ("~/", rest));
+            let path = path.to_string_lossy();
+            if path.bytes().all(|c| c.is_ascii_alphanumeric() || b"_./-".contains(&c)) {
+                format!("--file {prefix}{path} ")
+            } else {
+                format!("--file {prefix}'{}' ", path.replace('\'', "'\\''"))
+            }
+        };
+        let all = if repeated { "--all " } else { "" };
+        eprintln!("hint:     git config unset {scope}{all}{key}");
+        last = format!("{scope}{key}");
+    }
+    eprintln!(
+        "hint:\nhint: To set a custom comment string please run\nhint:\nhint:     git config set {last} <comment string>\nhint:\nhint: where '<comment string>' is the string you wish to use."
+    );
+}
+
 pub(super) struct Editor {
     program: OsString,
     prefix: Vec<u8>,

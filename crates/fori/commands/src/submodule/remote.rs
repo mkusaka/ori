@@ -61,15 +61,13 @@ fn lookup(ctx: &Context<'_>, parent: &Repository, path: &[u8], depth: u8) -> Res
 }
 
 pub(super) fn name<'a>(ctx: &Context<'_>, child: &'a Repository, raw_url: Option<&[u8]>) -> Result<&'a [u8]> {
-    if child.config.entries().any(|(_, key, _)| key.starts_with(b"url.") && key.ends_with(b".insteadof")) {
-        return Err(Error::unsupported("submodule remote URL rewriting"));
-    }
     let mut remote = None;
     if let Some(raw) = raw_url {
         let resolved = url::resolve(ctx, raw)?;
-        for (_, key, value) in child.config.entries() {
-            if value == Some(resolved.as_ref())
-                && let Some(name) = key.strip_prefix(b"remote.").and_then(|k| k.strip_suffix(b".url"))
+        let expected = crate::transfer::config::fetch_url(&child.config, None, Some(&resolved))?;
+        for (_, key, _) in child.config.entries() {
+            if let Some(name) = key.strip_prefix(b"remote.").and_then(|k| k.strip_suffix(b".url"))
+                && crate::transfer::config::urls(&child.config, name, false, false)?.contains(&expected)
             {
                 remote = Some(name);
                 break;

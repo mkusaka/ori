@@ -360,19 +360,14 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
 
     fn finish(&self) -> Result<ExitStatus> {
         let mut failed = false;
-        let mut err = std::io::stderr().lock();
         for (arg, matched) in self.opts.paths.iter().zip(&self.required) {
             if !matched {
                 failed = true;
-                for bytes in
-                    [b"error: pathspec '".as_slice(), arg.as_bytes(), b"' did not match any file(s) known to git\n"]
-                {
-                    err.write_all(bytes).map_err(output_error)?;
-                }
+                crate::work_path::unmatched(arg)?;
             }
         }
         if failed {
-            err.write_all(b"Did you forget to 'git add'?\n").map_err(output_error)?;
+            std::io::stderr().write_all(b"Did you forget to 'git add'?\n").map_err(output_error)?;
             return Ok(ExitStatus::Failure);
         }
         Ok(ExitStatus::Success)

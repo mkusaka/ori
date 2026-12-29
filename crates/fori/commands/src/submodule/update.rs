@@ -21,11 +21,12 @@ use std::{
 mod batch;
 mod recursive;
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Strategy {
     Checkout,
     Merge,
     Rebase,
+    Command(OsString),
 }
 
 #[derive(Default)]
@@ -54,6 +55,7 @@ struct Move<H: HashKind, T = Destination<H>> {
 struct Plan<H: HashKind> {
     opts: Options,
     changes: Vec<Move<H>>,
+    strategy: Option<Strategy>,
     clones: Vec<Fresh<H>>,
     descendants: Option<recursive::Descendants<H>>,
     register: bool,
@@ -128,6 +130,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let mut plan = Plan::<H> {
         opts,
         changes: Vec::new(),
+        strategy: None,
         clones: Vec::new(),
         descendants: None,
         register: false,
@@ -138,6 +141,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     if plan.descendants.is_none() && !plan.changes.is_empty() && (!plan.clones.is_empty() || plan.register) {
         return Err(Error::unsupported("mixed submodule update and registration or clone"));
+    }
+    // A merge, rebase or user command can change the checkout arbitrarily. It
+    // must be the only transition, after validating the entire selection.
+    if plan.strategy.is_some() && (plan.changes.len() != 1 || plan.descendants.is_some()) {
+        return Err(Error::unsupported("multiple submodule strategy transitions"));
     }
     let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
@@ -177,6 +185,44 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 id
             }
         };
+        if let Some(strategy) = plan.strategy.take() {
+            let id = target.to_string();
+            let mut args = Vec::new();
+            if plan.opts.quiet {
+                args.push(OsString::from("-q"));
+            }
+            args.push(id.clone().into());
+            let (status, message) = match strategy {
+                Strategy::Merge => (crate::merge::run(&mut child, &args)?, format!("merged in '{id}'")),
+                Strategy::Rebase => (crate::sequence::rebase::run(&mut child, &args)?, format!("rebased into '{id}'")),
+                Strategy::Command(command) => {
+                    let mut cmd = std::process::Command::new("/bin/sh");
+                    let mut script = command.clone();
+                    script.push(" \"$@\"");
+                    cmd.arg("-c").arg(script).arg(&command).arg(&id).current_dir(child.root()?);
+                    child.repo.child_env(&mut cmd);
+                    let status =
+                        fori_core::child::status(&mut cmd, "submodule").map_err(|e| Error::io("run", &command, e))?;
+                    let message = format!("'{} {id}'", command.to_string_lossy());
+                    if !status.success() {
+                        return Err(Error::invalid(format!(
+                            "Execution of {message} failed in submodule path '{}'",
+                            String::from_utf8_lossy(&display)
+                        )));
+                    }
+                    (ExitStatus::Success, message)
+                }
+                Strategy::Checkout => return Err(Error::invalid("unexpected checkout strategy")),
+            };
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            if !plan.opts.quiet {
+                writeln!(child.out, "Submodule path '{}': {message}", String::from_utf8_lossy(&display))
+                    .map_err(output_error)?;
+            }
+            continue;
+        }
         let mut args = vec![OsString::from("-q"), OsString::from("--detach")];
         if plan.opts.force {
             args.push("-f".into());
@@ -234,13 +280,21 @@ impl<H: HashKind> Plan<H> {
         let modules = mapping::by_path(&cfg)?;
         let mut selection = Selection::new(ctx, paths)?;
         let mut pending = Vec::new();
+        let mut last_conflict = None;
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
             if !selection.selected(entry.path)? || entry.mode != 0o160000 {
                 continue;
             }
             if entry.stage != 0 {
-                return Err(Error::unsupported("update unmerged submodule"));
+                if last_conflict != Some(entry.path) {
+                    let path = root.join(std::ffi::OsStr::from_bytes(entry.path));
+                    self.warnings.extend_from_slice(b"Skipping unmerged submodule ");
+                    self.warnings.extend_from_slice(&rev_parse::relative(&ctx.cwd, &path));
+                    self.warnings.push(b'\n');
+                    last_conflict = Some(entry.path);
+                }
+                continue;
             }
             let dir = mapping::directory(root, entry.path)?;
             let display = rev_parse::relative(&ctx.cwd, &dir);
@@ -276,7 +330,7 @@ impl<H: HashKind> Plan<H> {
                 self.register = true;
                 active = true;
             }
-            let strategy = match (self.opts.strategy, update.or(module.update)) {
+            let strategy = match (self.opts.strategy.clone(), update.or(module.update)) {
                 (Some(strategy), _) => strategy,
                 (_, Some(b"none")) => {
                     self.warnings.extend_from_slice(b"Skipping submodule '");
@@ -287,6 +341,10 @@ impl<H: HashKind> Plan<H> {
                 (_, Some(b"merge")) => Strategy::Merge,
                 (_, Some(b"rebase")) => Strategy::Rebase,
                 (_, Some(b"checkout") | None) => Strategy::Checkout,
+                // Never take executable text from the tracked manifest.
+                (_, Some([b'!', command @ ..])) if update.is_some() && !command.is_empty() => {
+                    Strategy::Command(std::ffi::OsStr::from_bytes(command).to_owned())
+                }
                 _ => return Err(Error::unsupported("custom submodule update strategy")),
             };
             if !active {
@@ -297,7 +355,8 @@ impl<H: HashKind> Plan<H> {
                 return Err(Error::invalid(format!("cannot clone submodule '{name}' without a URL")));
             }
             if foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_none() {
-                if depth != 0
+                if matches!(strategy, Strategy::Command(_))
+                    || depth != 0
                     || self.opts.remote
                     || self.opts.recursive && (!self.opts.init || !self.changes.is_empty())
                 {
@@ -326,7 +385,10 @@ impl<H: HashKind> Plan<H> {
             if !matches!(strategy, Strategy::Checkout)
                 && (self.opts.force || self.opts.remote || head != Some(entry.id))
             {
-                return Err(Error::unsupported("merge or rebase in a populated submodule"));
+                if self.opts.remote || self.opts.recursive || head.is_none() {
+                    return Err(Error::unsupported("remote, recursive or unborn submodule strategy"));
+                }
+                self.strategy = Some(strategy);
             }
             let target = if self.opts.remote {
                 let branch_key = format!("{key}.branch");
@@ -371,7 +433,7 @@ impl<H: HashKind> Plan<H> {
                     Ok((ObjectKind::Commit, _)) => Destination::Local(target),
                     Ok(_) => return Err(Error::invalid("submodule target is not a commit")),
                     Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
-                        if self.opts.no_fetch {
+                        if self.opts.no_fetch || self.strategy.is_some() {
                             return Err(Error::unsupported("submodule update requires fetch"));
                         }
                         Destination::Fetch(UpdateTarget::Pinned(target))
@@ -391,7 +453,7 @@ impl<H: HashKind> Plan<H> {
                 self.visit(&child, &[], depth + 1)?;
             }
         }
-        if !selection.matched(paths) {
+        if !selection.matched(paths)? {
             return Ok(false);
         }
         if depth == 0 {

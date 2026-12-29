@@ -64,6 +64,20 @@ impl Fixture {
         assert!(!self.command(true)?.args(remove).output()?.status.success());
         assert_eq!(fs::read(self.dir.join("linked/sub/valuable"))?, b"keep");
         fs::rename(self.dir.join("linked"), self.dir.join("gone"))?;
+        self.write(".git/worktrees/stray", b"keep")?;
+        fs::create_dir(self.dir.join(".git/worktrees/no-link"))?;
+        self.setup(&["worktree", "add", "-q", "--detach", "other"])?;
+        let backlink = fs::read(self.dir.join(".git/worktrees/linked/gitdir"))?;
+        fs::copy(self.dir.join(".git/worktrees/other/gitdir"), self.dir.join(".git/worktrees/linked/gitdir"))?;
+        let out = self.driver(&["worktree", "prune", "--verbose"])?;
+        let reasons = String::from_utf8(out.stderr)?;
+        for reason in ["stray: not a valid directory", "no-link: gitdir file does not exist", "linked: duplicate entry"]
+        {
+            assert!(reasons.contains(reason), "{reasons}");
+        }
+        assert_eq!(fs::read(self.dir.join(".git/worktrees/stray"))?, b"keep");
+        assert!(self.dir.join(".git/worktrees/no-link").is_dir());
+        self.write(".git/worktrees/linked/gitdir", &backlink)?;
         let retained = ".git/worktrees/linked/modules/child";
         fs::create_dir_all(self.dir.join(retained))?;
         self.write(&format!("{retained}/valuable"), b"keep")?;

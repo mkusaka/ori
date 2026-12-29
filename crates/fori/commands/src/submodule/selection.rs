@@ -65,20 +65,14 @@ impl Selection {
             Ok(config.raw(&format!("submodule.{name}.url")).is_some())
         }
     }
-    pub(super) fn matched(self, paths: &[OsString]) -> bool {
+    pub(super) fn matched(self, paths: &[OsString]) -> Result<bool> {
         let mut ok = true;
         for ((_, matched), arg) in self.requested.into_iter().zip(paths) {
             if !matched {
-                eprintln!("error: pathspec '{}' did not match any file(s) known to git", arg.to_string_lossy());
+                crate::work_path::unmatched(arg)?;
                 ok = false;
             }
         }
-        ok
-    }
-    pub(super) fn finish(self) -> Result<()> {
-        if self.requested.iter().any(|(_, matched)| !*matched) {
-            return Err(Error::unsupported("unmatched submodule pathspec"));
-        }
-        Ok(())
+        Ok(ok)
     }
 }

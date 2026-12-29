@@ -2175,6 +2175,146 @@ def linked_modules(r):
     assert (r.base / 'linked/sub/a').read_bytes() == b'one'
 
 
+def registered_child(r):
+    module_source(r)
+    for text in ('one', 'two'):
+        r.write('../child/a', text.encode())
+        r.setup('-C', '../child', 'add', 'a')
+        r.setup('-C', '../child', 'commit', '-qm', text)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'sub')
+    r.setup('commit', '-qm', 'register')
+
+
+def module_duplicate(r):
+    registered_child(r)
+    before = (r.root / '.gitmodules').read_bytes()
+    yield step('submodule', 'add', '../different', 'sub')
+    assert (r.root / '.gitmodules').read_bytes() == before
+    assert r.setup('rev-parse', ':sub') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+
+
+def module_move(r):
+    registered_child(r)
+    r.write('sub/loose', b'preserve')
+    yield step('mv', 'sub', 'moved')
+    assert (r.root / 'moved/loose').read_bytes() == b'preserve'
+    assert r.setup('-C', 'moved', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':moved')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.sub.path') == b'moved\n'
+    r.write('loose/file', b'untracked')
+    yield step('mv', 'loose', 'other')
+    assert (r.root / 'loose/file').read_bytes() == b'untracked'
+
+
+def module_update_strategy(r, strategy):
+    registered_child(r)
+    r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
+    r.setup('config', 'submodule.sub.update', strategy)
+    branch = r.setup('-C', 'sub', 'symbolic-ref', 'HEAD')
+    yield step('submodule', 'update', 'sub')
+    assert r.setup('-C', 'sub', 'symbolic-ref', 'HEAD') == branch
+    assert r.setup('-C', 'sub', 'rev-parse', 'HEAD') == r.setup('rev-parse', ':sub')
+
+
+def module_update_command(r):
+    registered_child(r)
+    r.setup('-C', 'sub', 'reset', '--hard', 'HEAD^')
+    r.setup('config', 'submodule.sub.update', '!echo >called; false')
+    yield step('submodule', 'update', 'sub', 'missing')
+    assert not (r.root / 'sub/called').exists()
+    yield step('submodule', 'update', 'sub')
+    assert (r.root / 'sub/called').is_file()
+
+
+def module_branch(r):
+    registered_child(r)
+    r.setup('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'z')
+    r.setup('commit', '-qm', 'second')
+    yield step('branch', '--recurse-submodules', 'topic')
+    r.setup('config', 'submodule.propagateBranches', 'true')
+    r.setup('-C', 'z', 'branch', 'topic')
+    yield step('branch', '--recurse-submodules', 'topic')
+    for path in ('.', 'sub'):
+        assert not r.setup('-C', path, 'branch', '--list', 'topic')
+    r.setup('-C', 'z', 'branch', '-D', 'topic')
+    yield step('branch', '--recurse-submodules', 'topic')
+    for path in ('sub', 'z'):
+        assert r.setup('-C', path, 'rev-parse', 'topic') == r.setup('rev-parse', 'topic:' + path)
+    yield step('branch', '--recurse-submodules', '-D', 'topic')
+
+
+def module_tracking(r):
+    registered_child(r)
+    r.setup('config', 'submodule.propagateBranches', 'true')
+    r.setup('remote', 'add', 'origin', '../parent')
+    r.setup('update-ref', 'refs/remotes/origin/future', 'HEAD')
+    assert not r.setup('-C', 'sub', 'branch', '-r', '--list', 'origin/future')
+    yield step('branch', '--recurse-submodules', 'tracked', 'origin/future')
+    assert r.setup('-C', 'sub', 'config', 'branch.tracked.remote') == b'origin\n'
+    assert r.setup('-C', 'sub', 'config', 'branch.tracked.merge') == b'refs/heads/future\n'
+
+
+def module_alias(r, scheme):
+    seed(r)
+    module_source(r)
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'one')
+    r.env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='url.' + str(r.base) + '/.insteadOf',
+                 GIT_CONFIG_VALUE_0=scheme, GIT_CONFIG_KEY_1='protocol.file.allow', GIT_CONFIG_VALUE_1='always')
+    url = scheme + 'child'
+    if scheme == 'local:':
+        r.setup('submodule', 'add', url, 'sub')
+    else:
+        yield step('submodule', 'add', url, 'sub')
+    assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == url.encode() + b'\n'
+    assert r.setup('-C', 'sub', 'reflog', 'show', '--format=%gs', 'HEAD') == b'clone: from ' + url.encode() + b'\n'
+    r.setup('-C', 'sub', 'remote', 'rename', 'origin', 'upstream')
+    yield step('submodule', 'update', '--remote', '--no-fetch')
+
+
+def module_unmerged(r):
+    registered_child(r)
+    one = r.setup('-C', 'sub', 'rev-parse', 'HEAD^').strip()
+    two = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+    r.setup('update-index', '--force-remove', 'sub')
+    r.setup('update-index', '--index-info', data=b'160000 ' + one + b' 2\tsub\n160000 ' + two + b' 3\tsub\n')
+    yield step('submodule', 'update', 'sub')
+    assert r.setup('ls-files', '-u').count(b'\tsub\n') == 2
+
+
+def worktree_registration(r):
+    registered_child(r)
+    yield step('worktree', 'add', '', 'HEAD')
+    yield step('-c', 'submodule.recurse=true', 'worktree', 'add', '--detach', '../.  weird*..?.lock.lock')
+    assert (r.root / '.git/worktrees/---weird-.-/HEAD').is_file()
+    assert not (r.base / '.  weird*..?.lock.lock/sub/.git').exists()
+    yield step('worktree', 'list', '--porcelain')
+
+
+def worktree_columns(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '--detach', '../wide-界')
+    r.setup('worktree', 'add', '-q', '--detach', '../narrower')
+    yield step('-c', 'core.quotePath=false', 'worktree', 'list')
+
+
+def module_path_errors(r):
+    registered_child(r)
+    for verb in ('status', 'init', 'update', 'sync', 'deinit', 'absorbgitdirs'):
+        yield step('submodule', verb, 'sub/inside', 'missing/')
+    for verb in ('restore', 'checkout', 'commit'):
+        yield step(verb, '--', 'sub/inside')
+    yield step('ls-files', '--error-unmatch', 'sub/inside')
+
+
+def comment_advice(r):
+    seed(r)
+    r.setup('config', 'core.commentChar', '!')
+    r.write('../comments', b'[core]\ncommentString = :\ncommentString = %\ncommentChar = auto\n')
+    r.setup('config', 'include.path', '~/comments')
+    yield step('commit', '--allow-empty', '-qm', 'notice')
+    r.env['GIT_AUTO_COMMENT_CHAR_CONFIG_WARNING_GIVEN'] = 'true'
+    yield step('commit', '--allow-empty', '-qm', 'quiet')
+
+
 def normalized_module(r):
     seed(r)
     module_source(r)
@@ -2405,6 +2545,20 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.patch-scope': stash_patch_scope, 'stash.intent': stash_intent,
          'worktree.move-links': worktree_move_links, 'ls-files.monitor-flags': monitor_flags,
          'worktree.linked-modules': linked_modules,
+         'submodule.move-link': module_move,
+         'submodule.duplicate-link': module_duplicate,
+         'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),
+         'submodule.update-rebase': lambda r: module_update_strategy(r, 'rebase'),
+         'submodule.update-command': module_update_command,
+         'submodule.branch-plan': module_branch,
+         'submodule.branch-tracking': module_tracking,
+         'submodule.path-errors': module_path_errors,
+         'submodule.unmerged-update': module_unmerged,
+         'submodule.url-alias': lambda r: module_alias(r, 'local://'),
+         'submodule.remote-alias': lambda r: module_alias(r, 'local:'),
+         'worktree.columns': worktree_columns,
+         'worktree.registration-name': worktree_registration,
+         'commit.comment-advice': comment_advice,
          'submodule.unknown-paths': unknown_module,
          'submodule.normalized-path': normalized_module,
          'submodule.contains': module_contains,

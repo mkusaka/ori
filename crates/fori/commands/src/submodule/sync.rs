@@ -105,7 +105,7 @@ impl Plan {
                 self.add::<H>(ctx, e.path, module.name, module.url.unwrap_or_default(), base, depth)?;
             }
         }
-        Ok(selection.matched(paths))
+        selection.matched(paths)
     }
 
     pub(super) fn prepare(&self) -> Result<Configs> {
