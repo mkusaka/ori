@@ -517,6 +517,15 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 # Git starts receive-pack via a system shell that drops DYLD variables.
                 receiver = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), 'git-receive-pack'])
                 args[1:1] = ['-c', 'remote.origin.receivepack=' + receiver]
+            if writer in ('difftool', 'difftool-writeback') and volume is None:
+                # macOS system shells strip loader variables; pass them to the checked child explicitly.
+                tool = shlex.join(['env', *(f'{k}={v}' for k, v in opts.trace_env.items()), str(opts.io_editor)])
+                if writer == 'difftool':
+                    r.git('config difftool.trustExitCode true')
+                    tool += ' observe "$REMOTE"'
+                else:
+                    tool += ' writeback "$REMOTE/two" && mkdir -p ../edited'
+                r.git(['config', 'difftool.mixed.cmd', tool])
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             receipts = writers.acknowledged(r)
@@ -531,6 +540,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 p = run_full(base, r.root, args, env, data)
             else:
                 p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
+            if (not oracle and opts.fori != opts.upstream and writer in ('merge-pending', 'merge-driver')
+                    and io_site and io_site[0] in ('write', 'close')
+                    and io_site[2] in {f'.git/{name}.lock' for name in writers.MERGE_STATE}):
+                if not p.returncode or any(os.path.lexists(r.dot/name) for name in writers.MERGE_STATE):
+                    raise RuntimeError('published incomplete merge state after failed draft')
             if io_site and io_site[0] in ('close', 'unlink', 'rmdir') and not p.returncode:
                 print('successful fault', 'Git' if oracle else 'fori', writer, io_site, flush=True)
             if io_site and writer == 'fetch' and not p.returncode and (
@@ -598,6 +612,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         if observed not in ({tip, published} if interrupted else {published}):
             raise RuntimeError(('unexpected tip', observed, tip, published))
         retry_error = retry = None
+        committed_reset = False
         pending = None
         for phase in ('before', 'after'):
             if r.oid('keep-tip') != tip or r.oid() != observed:
@@ -640,20 +655,36 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                         raise RuntimeError('failed stash rename lost restored work')
                 if not interrupted or (phase == 'after' and not retry_error):
                     writers.check_publication(r, writer)
+                check_tables = (not oracle and writer in writers.TRACKING_FETCH and io_site
+                                and io_site[2].startswith(('.git/reftable/', '.git/modules/sub/reftable/')))
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
-                    writers.check_first_failure(r, writer, p)
-                    if io_site and io_site[0] in ('write', 'close') and io_site[2] == '.git/reftable/tables.list.lock':
-                        tables = r.dot/'reftable'
-                        listed = (tables/'tables.list').read_text().splitlines()
-                        if any(path.name not in listed for path in tables.glob('*.ref')):
-                            raise RuntimeError('failed list draft stranded a table')
+                    writers.check_first_failure(r, writer, p, io_site)
+                    reset_table = io_site and io_errors.reset_table_site(opts, writer, io_site[2])
+                    if reset_table:
+                        committed_reset = writers.check_reset_commit(r, writer, p, tip, published)
+                    if reset_table or (io_site and io_site[0] in ('write', 'close')
+                                       and io_site[2] == '.git/reftable/tables.list.lock'):
+                        check_tables = True
+                if check_tables:
+                    writers.check_listed_tables(r)
+                    if writer == 'module-fetch':
+                        writers.check_listed_tables(r, child=True)
+                        r.git('-C sub fsck --full --strict')
                 if writer == 'graph-expire':
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
             if phase == 'before':
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
-                if not oracle and writer == 'linked-remove' and io_site and io_errors.retired_unlink(io_site[0], io_site[2]):
+                if committed_reset:
+                    # Repeating reset overwrites ORIG_HEAD. Retry only the failed maintenance.
+                    if p.returncode == 1:
+                        retry = r.run('pack-refs --auto', exe=r.exe)
+                        if retry.returncode or r.oid('ORIG_HEAD') != tip or r.oid() != published:
+                            raise RuntimeError(('failed post-reset compaction', retry.stderr[:200]))
+                        writers.check_locks(r)
+                    print(writer, 'verified committed reset; no second reset', flush=True)
+                elif not oracle and writer == 'linked-remove' and io_site and io_errors.retired_unlink(io_site[0], io_site[2]):
                     # The client already retried the failed cleanup. A second remove targets a missing worktree.
                     if p.returncode:
                         raise RuntimeError('transient retirement failure did not recover')

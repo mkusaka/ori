@@ -191,6 +191,7 @@ struct RefHook<'a, 'b, H: HashKind> {
     kinds: Vec<Option<ObjectKind>>,
     peeled: Vec<(usize, fori_core::Id<H>)>,
     veto: bool,
+    committed: bool,
     initial: bool,
     rejected: Option<Vec<Rejected>>,
 }
@@ -217,8 +218,11 @@ impl<H: HashKind> TransactionHook for RefHook<'_, '_, H> {
     }
 
     fn run(&mut self, phase: Phase, input: &[u8]) -> Result<()> {
-        if self.initial && matches!(phase, Phase::Committed) {
-            return Ok(());
+        if matches!(phase, Phase::Committed) {
+            self.committed = true;
+            if self.initial {
+                return Ok(());
+            }
         }
         if self.ctx.hook(Hook::Reference(phase, input))? == Outcome::Veto {
             let phase = match phase {
@@ -277,6 +281,7 @@ impl<'a, 'b, H: HashKind> Move<'a, 'b, H> {
             kinds: Vec::with_capacity(edits.len()),
             peeled: Vec::new(),
             veto: false,
+            committed: false,
             initial: false,
             rejected: None,
         };
@@ -585,6 +590,14 @@ pub(crate) fn try_publish_as<H: HashKind>(
     if proposal.hook.veto {
         result?;
         return Err(Error::invalid("ref update vetoed"));
+    }
+    // Compaction can fail after publication. A fresh HEAD read could already see a peer's update.
+    if result.is_err()
+        && proposal.hook.committed
+        && let [Edit { name, change: Change::Set(id), expected: Expected::Id(old), .. }] = edits
+        && name.as_bytes() == b"HEAD"
+    {
+        eprintln!("warning: HEAD was updated to {id} (previously {old}); do not retry");
     }
     Ok(result)
 }
