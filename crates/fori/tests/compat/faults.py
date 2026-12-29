@@ -381,6 +381,8 @@ def mac_migration_error(r, args, key):
 
 
 def check_migration_error(r, cmd, p, before, keys, key, original):
+    if os.path.lexists(r.dot/'config.lock'):
+        raise RuntimeError(('stranded migration config lock', p.stderr[-300:]))
     stages = [path for path in r.dot.glob('ref_migration.*') if path.name != 'ref_migration.foreign']
     current = r.git('rev-parse --show-ref-format')
     if p.returncode < 0 or (not p.returncode and (stages or current == original)):
@@ -518,6 +520,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             receipts = writers.acknowledged(r)
+            stash_rename = (not oracle and writer in ('stash-drop', 'stash-pop') and io_site
+                            and io_site[0] == 'rename' and io_site[2] == '.git/refs/stash')
+            if stash_rename:
+                stash_log = (r.dot/'logs/refs/stash').read_bytes()
             if writer == 'refs-migrate':
                 before = migration_state(r)
             if volume is not None:
@@ -626,10 +632,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                       writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
-                if (phase == 'before' and not oracle and writer in ('stash-drop', 'stash-pop') and io_site
-                        and io_site[0] == 'rename' and io_site[2] == '.git/refs/stash'
-                        and r.git('rev-parse refs/stash') != receipts[1][b'refs/stash']):
-                    raise RuntimeError('failed stash rename changed the selected entry')
+                if stash_rename and (phase == 'before' or writer == 'stash-pop'):
+                    if (r.git('rev-parse refs/stash') != receipts[1][b'refs/stash']
+                            or (r.dot/'logs/refs/stash').read_bytes() != stash_log):
+                        raise RuntimeError('failed stash rename changed the selected entry or its log')
+                    if writer == 'stash-pop' and (r.root/'two').read_bytes() != b'saved\n':
+                        raise RuntimeError('failed stash rename lost restored work')
                 if not interrupted or (phase == 'after' and not retry_error):
                     writers.check_publication(r, writer)
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
@@ -645,12 +653,19 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if phase == 'before':
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
-                # A positional retry after a committed drop would delete the next entry.
-                if interrupted_io and writer in ('stash-drop', 'stash-pop') and r.git('rev-parse refs/stash') == r.older:
+                if not oracle and writer == 'linked-remove' and io_site and io_errors.retired_unlink(io_site[0], io_site[2]):
+                    # The client already retried the failed cleanup. A second remove targets a missing worktree.
+                    if p.returncode:
+                        raise RuntimeError('transient retirement failure did not recover')
                     writers.check_publication(r, writer)
-                    if not oracle and p.returncode and writer == 'stash-drop' and (
-                            receipts[1][b'refs/stash'] not in p.stderr or b'git stash list' not in p.stderr):
-                        raise RuntimeError('missing late deletion warning')
+                # A positional retry after a committed drop would delete the next entry.
+                elif interrupted_io and writer in ('stash-drop', 'stash-pop') and r.git('rev-parse refs/stash') == r.older:
+                    writers.check_publication(r, writer)
+                    if not oracle and p.returncode:
+                        if receipts[1][b'refs/stash'] not in p.stderr or b'git stash list' not in p.stderr:
+                            raise RuntimeError('missing late deletion warning')
+                        if writer == 'stash-pop':
+                            r.pop_committed = True
                     print(writer, 'deletion committed; verified surviving stash, no second deletion', flush=True)
                 elif interrupted_io:
                     # Compare a fresh invocation from the very same interrupted state.
@@ -660,13 +675,23 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                                 and r.run('symbolic-ref -q HEAD').returncode == 1
                                 and r.git('reflog -1 --format=%gs HEAD') == b'rebase (start): checkout topic'
                                 and b'rebase --continue' in p.stderr and b'rebase --abort' in p.stderr)
-                    if detached:
+                    applied = (not oracle and writer == 'stash-pop' and io_site
+                               and io_site[0] == 'close' and io_site[2] == '.git/reftable/tables.list.lock'
+                               and (r.root/'two').read_bytes() == b'saved\n' and r.oid(':two') == r.oid('HEAD:two'))
+                    if detached or applied:
                         copy = shutil.copytree(r.root, base/'restart', symlinks=True)
                         peer = r.run(cmd, data, cwd=copy)
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if retry.returncode < 0:
                         raise RuntimeError(('retry signal', retry.returncode))
+                    if applied:
+                        if retry.returncode != 128 or peer.returncode != retry.returncode:
+                            raise RuntimeError(('different retry after stash restoration', peer.returncode, retry.returncode))
+                        for tree in (copy, r.root):
+                            if ((tree/'two').read_bytes() != b'saved\n' or r.git('rev-parse refs/stash', cwd=tree)
+                                    != receipts[1][b'refs/stash']):
+                                raise RuntimeError('retry changed restored work or dropped the selected stash')
                     if retry.returncode:
                         reason = 'retry'
                         if (detached and retry.returncode == peer.returncode == 128 and b'rebase-merge' in peer.stderr
@@ -678,6 +703,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     elif r.oid() != published:
                         raise RuntimeError('retry did not publish expected tip')
                     observed = r.oid()
+                    if writer == 'mergetool' and not retry_error and hasattr(r, 'merge_input'):
+                        writers.check_merge_backup(r, retry)
                     if writer == 'refs-migrate' and not retry_error:
                         if migration_state(r) != before or r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
                             raise RuntimeError('retry changed refs or reflogs or failed to switch formats')
@@ -697,6 +724,17 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             raise RuntimeError('failed continuation')
         writers.check_peer(r, writer, tip, site or (interrupted and retry_error))
         if io:
+            if stash_rename and writer == 'stash-pop':
+                # Only this isolated fixture can safely drop the verified entry by position.
+                if p.returncode != 128 or not retry_error or retry_error[1] != 128:
+                    raise RuntimeError('expected refused pop retry after restoration')
+                drop = r.run('stash drop stash@{0}', exe=r.exe)
+                if drop.returncode:
+                    raise RuntimeError(('failed explicit stash recovery', drop.returncode, drop.stderr[:160]))
+                writers.check_acknowledged(r, receipts, writer)
+                writers.check_publication(r, writer)
+                r.git('fsck --full --strict')
+                print('stash-pop retry refused (128); explicit drop preserved older stash and restored work', flush=True)
             if writer == 'rebase-ff' and retry_error and interrupted and not oracle:
                 # Verify explicit recovery separately; keep the identical retry's result.
                 writers.check_rebase_restart(r, tip, receipts)

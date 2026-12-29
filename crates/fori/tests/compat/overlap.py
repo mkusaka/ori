@@ -157,7 +157,7 @@ static const char *at_path(int, const char *, char *);
 WRAP(unlinkat)(int fd, const char *p, int flags) {
     char buf[4096];
     size_t len = strlen(p);
-    const char *path = len >= 5 && !strcmp(p+len-5,".lock") ? at_path(fd,p,buf) : p;
+    const char *path = (getenv("OV_IO_UNLINK_AT") || (len >= 5 && !strcmp(p+len-5,".lock"))) ? at_path(fd,p,buf) : p;
     if (getenv("OV_IO_UNLINK") && event("unlink",path)) return -1;
     const char *dir = getenv("OV_DELETE_DIR");
     int saved = errno;

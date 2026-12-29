@@ -101,12 +101,21 @@ impl OwnedFile {
         !self.path.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| identity(m) == parent.id))
     }
 
+    fn check_identity(&self) -> io::Result<()> {
+        let stat = match self.path.symlink_metadata() {
+            Err(e) if e.raw_os_error() == Some(rustix::io::Errno::IO.raw_os_error()) => self.path.symlink_metadata()?,
+            result => result?,
+        };
+        if identity(stat) != self.id {
+            return Err(io::Error::other("file was replaced; leaving it in place"));
+        }
+        Ok(())
+    }
+
     fn unlink(&self) -> io::Result<()> {
         use rustix::fs::{AtFlags, statat};
         let Some(parent) = &self.parent else {
-            if identity(self.path.symlink_metadata()?) != self.id {
-                return Err(io::Error::other("file was replaced; leaving it in place"));
-            }
+            self.check_identity()?;
             return fs::remove_file(&self.path);
         };
         let reopened;
@@ -121,7 +130,11 @@ impl OwnedFile {
             }
         };
         let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing lock name"))?;
-        let stat = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        let inspect = || statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW);
+        let stat = match inspect() {
+            Err(rustix::io::Errno::IO) => inspect()?,
+            result => result?,
+        };
         if (i128::from(stat.st_dev), stat.st_ino) != (i128::from(self.id.0), self.id.1)
             && (!self.editable || self.moved())
         {
@@ -209,6 +222,11 @@ impl Guard {
         live().remove(&self.1);
     }
 
+    /// Install a previously closed draft without replacing an existing destination.
+    pub fn persist_new(self, to: &Path) -> Result<()> {
+        self.publish(to, true)
+    }
+
     fn publish(&self, to: &Path, new: bool) -> Result<()> {
         check_interrupt();
         let mut files = live();
@@ -219,6 +237,7 @@ impl Guard {
             return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
         }
         if new {
+            slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?;
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
             // The caller reports this failure; Drop must not retry against a different file.
             slot.remove().unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
@@ -298,7 +317,16 @@ impl TempFile {
                 .map_err(|e| Error::io("create", &path, e))?;
             (file, None)
         };
-        let id = identity(file.metadata().map_err(|e| Error::io("stat newly created file", &path, e))?);
+        let id = match file.metadata() {
+            Ok(stat) => identity(stat),
+            Err(e) => {
+                // Retry only to identify our draft for cleanup, never infer ownership from the path.
+                if let Ok(stat) = file.metadata() {
+                    OwnedFile { path: path.clone().into(), parent, id: identity(stat), editable: false }.cleanup();
+                }
+                return Err(Error::io("stat newly created file", &path, e));
+            }
+        };
         // A relocated lock and a new registration can have the same original pathname.
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let guard = Guard(path.into(), NEXT.fetch_add(1, Ordering::Relaxed));
@@ -343,7 +371,7 @@ impl TempFile {
     }
 
     pub fn persist_new(self, to: &Path) -> Result<()> {
-        self.close()?.publish(to, true)
+        self.close()?.persist_new(to)
     }
 }
 

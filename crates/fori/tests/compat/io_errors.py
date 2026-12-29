@@ -24,17 +24,30 @@ EQUIVALENT = {
 }
 
 
+ROLLUP_LOCKS = ('.git/objects/pack/multi-pack-index.lock',
+                '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain.lock')
+RETIRED = '.git/.fori-stage-#/retired'
+
+
+def retired_unlink(op, path):
+    return op == 'unlink' and (path == RETIRED or path.startswith(RETIRED + '/'))
+
+
 def unordered_leaf(op, path):
     # Loose publication order follows a hash map; target the actual object.
     if op == 'link' and re.fullmatch(r'[0-9a-f]{38}|[0-9a-f]{62}', path):
         return True
     if op == 'close' and re.fullmatch(r'\.git/reftable/0x[0-9a-f]+-0x[0-9a-f]+-#\.ref\.lock', path):
         return True
+    if op == 'close' and path.removesuffix(' (deleted)') in ('.git/refs/stash.lock', '.git/logs/refs/stash.lock'):
+        return True
     if op == 'rename' and path == '.git/refs/stash':
         return True
     # Journal retirement walks a directory, after an optional index refresh.
     if op == 'close' and path.startswith(('.git/rebase-merge/', '.git/rebase-apply/', '.git/sequencer/')):
         return path.endswith('.lock')
+    if retired_unlink(op, path):
+        return True
     # Directory enumeration changes with each table's random filename.
     return op == 'unlink' and (path == 'tables.list' or re.fullmatch(r'0x[0-9a-f]+-0x[0-9a-f]+-#\.ref', path))
 
@@ -91,16 +104,19 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         env['GIT_EDITOR'] = shlex.join(['env', *(f'{k}={v}' for k, v in trace.items())]) + ' ' + env['GIT_EDITOR']
     if writer in writers.UNLINK_ONLY:
         env['OV_IO_UNLINK'] = '1'
+    if writer == 'linked-remove':
+        # Distinguish HEAD from logs/HEAD and private retirement from live removal.
+        env['OV_IO_UNLINK_AT'] = '1'
     if writer == 'send-pack':
         env['OV_IO_SEND'] = '1'
     if site:
         op, nth, path, error = site
         if full:
-            assert op == 'write' and error == errno.ENOSPC
+            assert (op == 'write' and error == errno.ENOSPC) or (writer == 'linked-remove' and retired_unlink(op, path))
             env['OV_IO_FULL'] = '1'
         if unordered_leaf(op, path):
-            leaf = path.replace('#', '????????')
-            env['OV_IO_LEAF'] = str(root / leaf) if op in ('close', 'rename') else leaf
+            leaf = path.replace(RETIRED, '.git/.fori-stage-*-*/retired').replace('#', '????????')
+            env['OV_IO_LEAF'] = str(root / leaf) if op in ('close', 'rename') or retired_unlink(op, path) else leaf
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
@@ -109,6 +125,10 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         raise RuntimeError('missing clone pack link')
     if site and (not hit.is_dir() or len(events) < nth or events[nth-1] != site[:3]):
         raise RuntimeError(('missed or shifted injection', site, events[nth-1:nth], p.stderr[:160]))
+    if site and writer == 'linked-remove' and retired_unlink(op, path):
+        paths = list(records(log, root))
+        if nth != 1 or len(paths) != 2 or paths[0] != paths[1]:
+            raise RuntimeError(('expected a single retry of the same retired path', paths))
     if p.returncode < 0 or p.returncode == 125:
         raise RuntimeError(('signal or tracer failure', p.returncode, p.stderr[:160]))
     return p, events
@@ -147,6 +167,25 @@ int main(int argc, char **argv) {
     return 0;
 }
 '''
+
+
+def check_pop_compaction():
+    root = 'repo/.git/reftable/'
+    stack = root + 'tables.list'
+    a = '0x00000000000a-0x00000000000a-SALT.ref'
+    b = '0x00000000000b-0x00000000000b-SALT.ref'
+    ab = '0x00000000000a-0x00000000000b-SALT.ref'
+    auto, stash, deleted = ('ref', b'AUTO_MERGE'), ('ref', b'refs/stash'), ('log', b'refs/stash', 7)
+    header = {'version': 1, 'width': 20}
+    first = {**header, 'range': (10, 10), auto: (0, 1, ('tree',))}
+    last = {**header, 'range': (11, 11), stash: (0, 1, ('older',)), deleted: None}
+    both = {**first, **last, 'range': (10, 11), stash: (1, 1, ('older',))}
+    expected = {stack: (33188, (ab + '\n').encode()), root + ab: (33188, both)}
+    actual = {stack: (33188, (a + '\n' + b + '\n').encode()), root + a: (33188, first), root + b: (33188, last)}
+    assert writers.uncompacted_pop(expected, actual)
+    assert not writers.uncompacted_pop(expected, dict(actual, extra=b''))
+    del last[deleted]
+    assert not writers.uncompacted_pop(expected, actual)
 
 
 def controls(trace, base):
@@ -192,6 +231,11 @@ def controls(trace, base):
     for writer in ('am-apply', 'pop-untracked', 'stash-pop'):
         assert list(purposes(refresh, writer))[1:] == list(purposes(apply, writer))
     assert list(purposes([('write', 1, FULL_DISK['linked-add'])], 'linked-add')) == [('write', '../linked/two', 1)]
+    guard = ('close', 1, '.git/reftable/tables.list.lock')
+    held = ('close', 1, '.git/reftable/0x00000000000a-0x00000000000a-#.ref.lock')
+    early, _, late = purposes([guard, held, guard])
+    assert early != late == list(purposes([held, guard]))[-1]
+    check_pop_compaction()
     assert list(replays('add-path', [('write', 1, index)])) == [
         (('write', 1, index), ('write', index, 1), full) for full in (True, False)]
     chunks = [('write', n, index) for n in range(1, 5)]
@@ -214,6 +258,14 @@ def controls(trace, base):
         except RuntimeError:
             continue
         raise RuntimeError('accepted unrelated retry difference')
+    assert not retired_unlink('unlink', '.git/worktrees/linked/gitdir.lock')
+    assert not retired_unlink('unlink', RETIRED + '-foreign/HEAD')
+    try:
+        compare(0, None, None, None, Counter())
+    except RuntimeError as exc:
+        assert str(exc) == 'success without matching Git site'
+    else:
+        raise RuntimeError('accepted unmatched success')
     counts = Counter()
     compare(128, ('retry', 1), None, (1, ('retry', 128)), counts)
     assert counts == {'both refused': 1}
@@ -231,6 +283,7 @@ def purposes(events, writer=None):
     # One index image can take several writes; a discarded lock is not a
     # publication. For reftable, identify the transaction by its update range.
     table = None
+    held = set()
     index = 0
     counts = Counter()
     before_patch = writer in ('am-apply', 'pop-untracked', 'stash-pop')
@@ -251,6 +304,8 @@ def purposes(events, writer=None):
         if writer == 'linked-remove' and op == 'unlink' and path in ('one', 'two', '.git'):
             # unlinkat uses bare names under the pinned checkout directory.
             path = '../linked/' + path
+        if op == 'close' and path.startswith('.git/reftable/0x') and path.endswith('.ref.lock'):
+            held.add(path)
         if op in ('link', 'rename') and path.startswith('.git/reftable/0x') and path.endswith('.ref'):
             table = path
         if not table and op == 'write' and path == '.git/reftable/tables.list.lock':
@@ -261,6 +316,11 @@ def purposes(events, writer=None):
             yield op, path, table
             if op == 'rename':
                 table = None
+        elif op == 'close' and path == '.git/reftable/tables.list.lock' and held:
+            # A compaction releases the list guard after locking its input tables.
+            # Do not pair that close with an earlier check that found no work.
+            yield op, path, frozenset(held)
+            held.clear()
         elif writer == 'remote' and path == '.git/config.lock' and op == 'write':
             # One config replacement can be split over several writes in Git.
             yield op, path, counts['rename', path[:-5]] + 1
@@ -335,6 +395,32 @@ def check_edge_output(opts, base, table):
     print('PASS import-checkpoint pack edges close', flush=True)
 
 
+def persistent_retirement(opts, site):
+    import overlap
+    # Git has no private retirement stage. Prove that success on a transient
+    # error required the retry, and that the same permanent error is reported.
+    with tempfile.TemporaryDirectory() as td:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False, seed=opts.io_seed)
+        cmd, data = writers.prepare(r, 'linked-remove')
+        r.git('branch keep-tip')
+        receipts = writers.acknowledged(r)
+        directory = (r.dot/'worktrees/linked').stat()
+        (r.root/'two').write_bytes(b'unrelated edit\n')
+        result, _ = run(opts.trace_env, r.base, r.root, overlap.argv(r.exe, cmd), r.env, data,
+                        site, 'linked-remove', full=True)
+        retained, = r.dot.glob('.fori-stage-*/retired')
+        failed = r.root / next(records(r.base/'io.log', r.root))[1]
+        if (result.returncode != 128 or os.fsencode(retained) not in result.stderr
+                or not os.path.samestat(directory, retained.lstat()) or (r.root/'two').read_bytes() != b'unrelated edit\n'
+                or not failed.is_relative_to(retained) or not failed.exists() or r.oid() != r.b
+                or os.path.lexists(r.base/'linked') or os.path.lexists(r.dot/'worktrees/linked')):
+            raise RuntimeError(('unreported or incomplete retirement', result.returncode, result.stderr[:200]))
+        if any(not p.is_relative_to(retained) for p in r.base.rglob('*.lock')):
+            raise RuntimeError('live lock after failed retirement')
+        writers.check_acknowledged(r, receipts, 'linked-remove')
+        r.git('fsck --full --strict')
+
+
 def effects(opts, trial):
     import overlap
     failures = planned = passed = 0
@@ -372,6 +458,13 @@ def effects(opts, trial):
                     raise RuntimeError(('missing mandatory publication site', required))
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
+                if writer == 'linked-remove' and opts.fori != opts.upstream:
+                    if ('unlink', 1, RETIRED + '/gitdir.lock') not in candidate:
+                        raise RuntimeError('missing private registration cleanup')
+                if writer == 'repack-rollup' and opts.fori != opts.upstream:
+                    closes = Counter(path.removesuffix(' (deleted)') for op, _, path in candidate if op == 'close')
+                    if any(closes[path] != 2 for path in ROLLUP_LOCKS):
+                        raise RuntimeError(('missing rollup publication or cleanup guard', closes))
                 if writer == 'repack-bitmap' and not any(op == 'link' and path.endswith('.bitmap')
                                                         and i >= 2 and candidate[i-2][0] == 'fsync'
                                                         for i, (op, _, path) in enumerate(candidate)):
@@ -392,8 +485,12 @@ def effects(opts, trial):
                     site = (op, nth, path, error)
                     try:
                         diagnostics = []
+                        retirement = writer == 'linked-remove' and retired_unlink(op, path)
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
-                                                  baseline=baseline if op == 'write' else None)
+                                                  baseline=baseline if op == 'write' or retirement else None)
+                        if (not code and opts.fori != opts.upstream and writer == 'repack-rollup' and op == 'close'
+                                and path.removesuffix(' (deleted)') in ROLLUP_LOCKS):
+                            raise RuntimeError('ignored rollup lock close')
                         if not code and (op, path) == required:
                             raise RuntimeError('ignored mandatory publication error')
                         if not code and writer == 'clone-claimed' and op == 'close' and path.endswith('/ä'):
@@ -412,7 +509,12 @@ def effects(opts, trial):
                             raise RuntimeError('ignored journal close')
                         if writer == 'module-add' and path in ('.git/index', '.git/index.lock') and (not code or retry_error):
                             raise RuntimeError(('submodule registration retry failed', code, retry_error))
-                        if retry_error and retry_error[0] == 'rebase-detached':
+                        if retirement:
+                            if code or retry_error:
+                                raise RuntimeError('transient retirement failure did not recover')
+                            persistent_retirement(opts, site)
+                            retries['retirement retry and permanent failure verified'] += 1
+                        elif retry_error and retry_error[0] == 'rebase-detached':
                             # check_rebase_restart already verified the original branch and explicit continuation.
                             retries[writers.ACCEPTED_RETRY['rebase-detached']] += 1
                         elif writer in ('stash-drop', 'stash-pop') and op == 'rename' and path == '.git/refs/stash':
