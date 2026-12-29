@@ -1780,6 +1780,19 @@ def check_group_bitmap(repo, tool):
     for binary in (repo.git, tool):
         code, out, err = repo.call(binary, [*args, '--use-bitmap-index'])
         assert not code and sorted(out.splitlines()) == expected, (code, err)
+    for stale in (False, True):
+        if stale:
+            repo.setup('commit', '--allow-empty', '-qm', 'late')
+        args = ['rev-list', '--objects', '--count', '--all']
+        expected = repo.setup(*args)
+        trace.unlink()
+        repo.env['GIT_TRACE2_EVENT'] = str(trace)
+        code, out, err = repo.call(tool, [*args, '--use-bitmap-index'])
+        del repo.env['GIT_TRACE2_EVENT']
+        assert not code and out == expected, (code, out, expected, err)
+        events = map(json.loads, trace.read_text().splitlines())
+        counters = {e['key']: int(e['value']) for e in events if e.get('category') == 'bitmap' and 'key' in e}
+        assert counters['pseudo_merges_satisfied'] == 2 and counters['pseudo_merges_cascades'] == 1, counters
 
 
 def check_named_bitmap(repo, tool):

@@ -100,7 +100,7 @@ odb/src/receive/publish.rs .persist .persist_new File::create_new TempFile::new*
 odb/src/receive/stages.rs TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir fs::remove_file import:utimensat linkat utimensat
-odb/src/write/tests.rs .set_modified TempFile::new fs::create_dir*2 fs::remove_dir*6 fs::remove_file*5 fs::symlink fs::write*2
+odb/src/write/tests.rs .set_modified TempFile::new fs::create_dir*2 fs::remove_dir*6 fs::remove_file*6 fs::symlink fs::write*2
 refs/src/files/batch.rs fs::create_dir fs::create_dir_all fs::remove_dir_all fs::remove_file fs::write*2
 refs/src/log.rs Lock::take*2 fs::remove_file
 refs/src/pack.rs .persist*2 TempFile::create fs::remove_file tmp.write_all*5

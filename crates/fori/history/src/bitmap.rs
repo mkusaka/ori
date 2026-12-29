@@ -154,15 +154,24 @@ fn groups(data: &[u8], flags: u16, objects: usize, entries: usize) -> Result<Vec
     Ok(result)
 }
 
+#[derive(Default)]
 pub struct Bitmap<H: HashKind> {
     // Only single-layer indexes; incremental layers use the ordinary walk.
     groups: Vec<(Vec<u8>, Vec<u8>)>,
     positions: BTreeMap<Id<H>, (u8, usize)>,
     expected: Option<Vec<u64>>,
+    roots: BTreeMap<Id<H>, usize>,
+    rows: Vec<(usize, Vec<u8>)>,
 }
 
 impl<H: HashKind> Bitmap<H> {
-    pub fn open(store: &ObjectStore<H>, test: Option<Id<H>>, use_midx: bool, read_ridx: bool) -> Result<Option<Self>> {
+    pub fn open(
+        store: &ObjectStore<H>,
+        test: Option<Id<H>>,
+        use_midx: bool,
+        read_ridx: bool,
+        frontier: bool,
+    ) -> Result<Option<Self>> {
         for dir in store.dirs() {
             let pack = dir.join("pack");
             let layers = pack.join("multi-pack-index.d");
@@ -187,7 +196,7 @@ impl<H: HashKind> Bitmap<H> {
                     |id, _| names.push(id),
                     |sum, count| sums.push((sum, count)),
                 )?;
-                let mut bitmap = Self { positions: BTreeMap::new(), groups: Vec::new(), expected: None };
+                let mut bitmap = Self::default();
                 for (sum, count) in sums {
                     let path = layers.join(format!("multi-pack-index-{sum}.bitmap"));
                     if !path.is_file() {
@@ -206,6 +215,7 @@ impl<H: HashKind> Bitmap<H> {
                         names.get(..end).ok_or_else(invalid)?,
                         |pos| order.get(pos).copied(),
                         test,
+                        false,
                     )?;
                     if bitmap.indexed() {
                         break;
@@ -258,10 +268,10 @@ impl<H: HashKind> Bitmap<H> {
                     }
                     midx(store, dir, checksum, read_ridx)?
                 };
-                let mut bitmap = Self { positions: BTreeMap::new(), groups: Vec::new(), expected: None };
+                let mut bitmap = Self::default();
                 let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);
                 bitmap.groups = groups(&data, flags, names.len(), entries)?;
-                bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test)?;
+                bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test, frontier)?;
                 return Ok(Some(bitmap));
             }
         }
@@ -275,6 +285,7 @@ impl<H: HashKind> Bitmap<H> {
         names: &[Id<H>],
         physical: impl Fn(usize) -> Option<Id<H>>,
         test: Option<Id<H>>,
+        frontier: bool,
     ) -> Result<()> {
         let positions = &mut self.positions;
         let start = positions.len();
@@ -303,7 +314,9 @@ impl<H: HashKind> Bitmap<H> {
         if positions.len() != names.len() {
             return Err(invalid());
         }
-        let Some(tip) = test else { return Ok(()) };
+        if test.is_none() && !frontier {
+            return Ok(());
+        }
         let mut rows = Vec::new();
         for i in 0..entries {
             let index = word(&mut input)?;
@@ -313,7 +326,11 @@ impl<H: HashKind> Bitmap<H> {
             if index < start {
                 return Err(invalid());
             }
-            if names.get(index).ok_or_else(invalid)? == &tip {
+            let id = *names.get(index).ok_or_else(invalid)?;
+            if frontier {
+                self.roots.insert(id, i);
+            }
+            if Some(id) == test {
                 words.fill(0);
                 let mut cursor = i;
                 loop {
@@ -328,47 +345,116 @@ impl<H: HashKind> Bitmap<H> {
                 return Ok(());
             }
         }
+        if frontier {
+            self.rows = rows.into_iter().map(|(base, bytes)| (base, bytes.to_vec())).collect();
+        }
         Ok(())
     }
 
-    pub fn fill(&self, commits: &[Id<H>], mut include: impl FnMut(Id<H>, ObjectKind) -> Result<()>) -> Result<()> {
-        let mut satisfied = 0;
-        if !self.groups.is_empty() {
-            let mut reached = vec![0u64; self.positions.len().div_ceil(64)];
-            for id in commits {
+    pub fn fill(
+        &self,
+        tips: &[Id<H>],
+        store: &ObjectStore<H>,
+        trees: &mut Vec<Id<H>>,
+        mut include: impl FnMut(Id<H>, ObjectKind) -> Result<()>,
+    ) -> Result<usize> {
+        let mut covered = vec![0u64; self.positions.len().div_ceil(64)];
+        let mut mask = vec![0u64; covered.len()];
+        let mut used = vec![false; self.groups.len()];
+        let mut hits = 0;
+        let mut cascades = 0;
+        // Start with just the positive frontier. A group's closure can unlock
+        // another group, or make a later commit bitmap redundant.
+        let mut frontier = tips.to_vec();
+        let mut visited = std::collections::HashSet::new();
+        let mut reached = covered.clone();
+        let mut buf = Vec::new();
+        while !frontier.is_empty() {
+            for id in &frontier {
                 if let Some(&(_, pos)) = self.positions.get(id) {
                     reached[pos / 64] |= 1 << (pos % 64);
                 }
             }
-            let mut mask = vec![0u64; reached.len()];
-            let mut covered = vec![0u64; reached.len()];
-            for (members, closure) in &self.groups {
-                mask.fill(0);
-                xor(members, &mut mask)?;
-                if mask.iter().zip(&reached).any(|(m, r)| m & !r != 0) {
+            let mut changed = false;
+            loop {
+                let mut progress = false;
+                for ((members, closure), done) in self.groups.iter().zip(&mut used) {
+                    if *done {
+                        continue;
+                    }
+                    mask.fill(0);
+                    xor(members, &mut mask)?;
+                    if mask.iter().zip(&reached).any(|(m, r)| m & !r != 0) {
+                        continue;
+                    }
+                    mask.fill(0);
+                    xor(closure, &mut mask)?;
+                    for ((word, known), bits) in covered.iter_mut().zip(&mut reached).zip(&mask) {
+                        *word |= bits;
+                        *known |= bits;
+                    }
+                    *done = true;
+                    progress = true;
+                }
+                if !progress {
+                    break;
+                }
+                changed = true;
+            }
+            cascades += usize::from(changed);
+            for id in &frontier {
+                let Some(mut cursor) = self.roots.get(id).copied() else { continue };
+                let &(_, pos) = self.positions.get(id).ok_or_else(invalid)?;
+                if covered[pos / 64] & (1 << (pos % 64)) != 0 {
                     continue;
                 }
                 mask.fill(0);
-                xor(closure, &mut mask)?;
-                for (word, bits) in covered.iter_mut().zip(&mask) {
-                    *word |= bits;
-                }
-                satisfied += 1;
-            }
-            for (&id, &(kind, pos)) in &self.positions {
-                if covered[pos / 64] & (1 << (pos % 64)) != 0 {
-                    match kind {
-                        1 => include(id, ObjectKind::Tree)?,
-                        2 => include(id, ObjectKind::Blob)?,
-                        _ => (),
+                loop {
+                    let (prev, bytes) = self.rows.get(cursor).ok_or_else(invalid)?;
+                    xor(bytes, &mut mask)?;
+                    if *prev == cursor {
+                        break;
                     }
+                    cursor = *prev;
+                }
+                if mask[pos / 64] & (1 << (pos % 64)) == 0 {
+                    return Err(invalid());
+                }
+                for ((word, known), bits) in covered.iter_mut().zip(&mut reached).zip(&mask) {
+                    *word |= bits;
+                    *known |= bits;
+                }
+                hits += 1;
+            }
+            for id in std::mem::take(&mut frontier) {
+                if self.positions.get(&id).is_some_and(|&(_, pos)| covered[pos / 64] & (1 << (pos % 64)) != 0)
+                    || !visited.insert(id)
+                {
+                    continue;
+                }
+                if store.read(&id, &mut buf)? != ObjectKind::Commit {
+                    return Err(invalid());
+                }
+                let commit = crate::Commit::<H>::parse(&buf)?;
+                trees.push(commit.tree);
+                frontier.extend(commit.parents());
+            }
+        }
+        let mut count = visited.len();
+        for (&id, &(kind, pos)) in &self.positions {
+            if covered[pos / 64] & (1 << (pos % 64)) != 0 {
+                match kind {
+                    0 if !visited.contains(&id) => count += 1,
+                    1 => include(id, ObjectKind::Tree)?,
+                    2 => include(id, ObjectKind::Blob)?,
+                    _ => (),
                 }
             }
         }
-        fori_core::trace::number("bitmap", "pseudo_merges_satisfied", satisfied);
-        // The complete commit walk supplies membership; no cascade is needed.
-        fori_core::trace::number("bitmap", "pseudo_merges_cascades", 0);
-        Ok(())
+        fori_core::trace::number("bitmap", "bitmap/hits", hits);
+        fori_core::trace::number("bitmap", "pseudo_merges_satisfied", used.into_iter().filter(|v| *v).count());
+        fori_core::trace::number("bitmap", "pseudo_merges_cascades", cascades);
+        Ok(count)
     }
 
     pub fn indexed(&self) -> bool {

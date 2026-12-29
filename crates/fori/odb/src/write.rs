@@ -9,7 +9,7 @@ use fori_core::{
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, linkat, open, openat, utimensat};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use zlib_rs::{Deflate, DeflateFlush, Status};
 
@@ -252,12 +252,23 @@ impl<H: HashKind> Transaction<'_, H> {
                 .map_err(|e| Error::io("flush object batch", barrier.path(), e))?;
         }
         let mut previous = None;
-        for (id, source) in &self.pending {
+        let mut fanout = None;
+        let mut pending = self.pending.iter().peekable();
+        while let Some((id, source)) = pending.next() {
             let bucket = id.as_bytes().first().copied();
-            let dest =
-                if previous == bucket { loose_path(&self.store.root, id) } else { self.store.destination(id)? };
+            let dest = if previous == bucket {
+                loose_path(&self.store.root, id)
+            } else {
+                fanout = None;
+                self.store.destination(id)?
+            };
             previous = bucket;
-            self.store.publish_pending(id, source, &dest, true)?;
+            let repeated = pending.peek().is_some_and(|(next, _)| next.as_bytes().first().copied() == bucket);
+            if repeated || fanout.is_some() {
+                self.store.publish_in(id, source, &dest, true, Some(&mut fanout))?;
+            } else {
+                self.store.publish_pending(id, source, &dest, true)?;
+            }
             // A collector can retire the destination while the private link
             // is still live. Reuse the already synced file before releasing it.
             if !dest.try_exists().map_err(|e| Error::io("stat", &dest, e))? {
@@ -301,15 +312,43 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(self.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
     fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path, freshen: bool) -> Result<bool> {
+        self.publish_in(id, source, dest, freshen, None)
+    }
+    fn publish_in(
+        &self,
+        id: &Id<H>,
+        source: &Path,
+        dest: &Path,
+        freshen: bool,
+        cached: Option<&mut Option<(fs::File, u64, u64)>>,
+    ) -> Result<bool> {
         let dir = dest.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         let leaf = dest.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
-        let publish = || -> io::Result<bool> {
-            let parent = fanout_dir(dir)?;
+        let publish = |cached: Option<&mut Option<(fs::File, u64, u64)>>| -> io::Result<bool> {
+            let fresh;
+            let parent = if let Some(slot) = cached {
+                // Never publish into a fanout moved away since the previous link.
+                if let Some((_, dev, ino)) = slot {
+                    let meta = dir.symlink_metadata()?;
+                    if meta.dev() != *dev || meta.ino() != *ino {
+                        *slot = None;
+                    }
+                }
+                if slot.is_none() {
+                    let file = fanout_dir(dir)?;
+                    let meta = file.metadata()?;
+                    *slot = Some((file, meta.dev(), meta.ino()));
+                }
+                &slot.as_ref().ok_or_else(|| io::Error::other("missing fanout"))?.0
+            } else {
+                fresh = fanout_dir(dir)?;
+                &fresh
+            };
             fori_core::check_interrupt();
-            match linkat(CWD, source, &parent, leaf, AtFlags::empty()) {
+            match linkat(CWD, source, parent, leaf, AtFlags::empty()) {
                 Ok(()) => Ok(true),
                 Err(rustix::io::Errno::EXIST) => {
-                    let file = loose_file(&parent, leaf)?;
+                    let file = loose_file(parent, leaf)?;
                     super::loose::decode(io::BufReader::new(&file), dest, id, Some(&mut io::sink()))
                         .map_err(io::Error::other)?;
                     if freshen {
@@ -320,7 +359,7 @@ impl<H: HashKind> ObjectStore<H> {
                 Err(e) => Err(e.into()),
             }
         };
-        let mut result = publish();
+        let mut result = publish(cached);
         // Prune can remove an empty directory even while we hold its descriptor.
         for _ in 0..3 {
             let Err(err) = &result else { break };
@@ -332,7 +371,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
             super::loose::read(source, id, Some(&mut io::sink()))?;
             self.destination(id)?;
-            result = publish();
+            result = publish(None);
         }
         result.map_err(|e| Error::io("publish object", dest, e))
     }

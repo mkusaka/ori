@@ -862,7 +862,14 @@ fn show<H: HashKind>(
             .map(|value| fori_repo::config_boolean(Some(value.as_bytes())))
             .transpose()?
             .unwrap_or(true);
-        let index = match fori_history::Bitmap::open(&store, test.or(direct), use_midx, read_ridx) {
+        let frontier = list.count
+            && list.objects
+            && !list.quiet
+            && !filtered
+            && !list.unpacked
+            && range.negative.is_empty()
+            && test.is_none();
+        let index = match fori_history::Bitmap::open(&store, test.or(direct), use_midx, read_ridx, frontier) {
             Ok(index) => index,
             Err(e) if test.is_none() => {
                 eprintln!("error: {e}");
@@ -884,6 +891,13 @@ fn show<H: HashKind>(
                         ctx.line(id.hex().as_bytes())?;
                     }
                 }
+                return Ok(ExitStatus::Success);
+            } else if frontier && let Some(o) = &mut objects {
+                let mut trees = Vec::new();
+                let commits = index.fill(&range.tips, &store, &mut trees, |id, kind| o.covered(id, kind))?;
+                o.roots.extend(trees);
+                let count = commits + o.finish(&store, ctx)?;
+                ctx.line(count.to_string().as_bytes())?;
                 return Ok(ExitStatus::Success);
             }
         }
@@ -1150,14 +1164,6 @@ fn show<H: HashKind>(
         total = ids.len();
     }
     if let Some(mut o) = objects {
-        if list.count
-            && !filtered
-            && !list.unpacked
-            && range.negative.is_empty()
-            && let Some(index) = &index
-        {
-            index.fill(&ids, |id, kind| o.covered(id, kind))?;
-        }
         for &id in walk.missing_parents() {
             o.absent(id, fori_core::ObjectKind::Commit);
         }

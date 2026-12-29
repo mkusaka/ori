@@ -14,12 +14,16 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let source = batch.pending.get(&id).ok_or("not staged")?;
     let dest = store.destination(&id)?;
     let dir = dest.parent().ok_or("missing fanout")?;
+    let mut cached = None;
+    store.publish_in(&id, source, &dest, true, Some(&mut cached))?;
+    fs::remove_file(&dest)?;
     fs::remove_dir(dir)?;
     // A peer substitutes a link after destination selection. Neither path may publish through it.
     let elsewhere = root.join("elsewhere");
     fs::create_dir(&elsewhere)?;
     std::os::unix::fs::symlink(&elsewhere, dir)?;
     assert!(store.publish_pending(&id, source, &dest, true).is_err());
+    assert!(store.publish_in(&id, source, &dest, true, Some(&mut cached)).is_err());
     assert!(store.write(ObjectKind::Blob, b"pending").is_err());
     assert!(fs::read_dir(&elsewhere)?.next().is_none());
     fs::remove_file(dir)?;
