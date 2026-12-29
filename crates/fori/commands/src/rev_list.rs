@@ -29,6 +29,8 @@ pub(crate) struct Listing<'a> {
     pub(crate) count: bool,
     pub(crate) sides: bool,
     pub(crate) objects: bool,
+    edge_hint: bool,
+    aggressive: bool,
     nul: bool,
     in_order: bool,
     verify: bool,
@@ -229,6 +231,11 @@ impl<'a> Listing<'a> {
                 b"--" => break,
                 b"--count" => list.count = true,
                 b"--objects" => list.objects = true,
+                b"--objects-edge" | b"--objects-edge-aggressive" => {
+                    list.objects = true;
+                    list.edge_hint = true;
+                    list.aggressive |= arg == b"--objects-edge-aggressive";
+                }
                 b"--no-object-names" => list.no_names = true,
                 b"--object-names" => list.no_names = false,
                 b"--left-right" => list.sides = true,
@@ -554,7 +561,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if missing_only && (disk_usage || flags.clone().any(|s| s == "--count")) {
         return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
     }
-    if filtered && !flags.clone().any(|a| a == "--objects") {
+    if filtered
+        && !flags
+            .clone()
+            .any(|a| matches!(a.as_bytes(), b"--objects" | b"--objects-edge" | b"--objects-edge-aggressive"))
+    {
         return Err(Error::invalid("object filtering requires --objects"));
     }
     let header = flags.clone().any(|arg| arg == "--header");
@@ -759,7 +770,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && (list.objects
             || list.unpacked
             || header
-            || quiet
+            || quiet && !list.count
             || abbrev_commit
             || disk_usage
             || test_bitmap
@@ -768,9 +779,19 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("marked revision output with modified walk"));
     }
     if list.nul
-        && (header || timestamp || list.pretty.is_some() || bitmap || list.sides || list.cherry_mark || disk_usage)
+        && (header
+            || timestamp
+            || list.pretty.is_some()
+            || bitmap
+            || list.sides
+            || list.cherry_mark
+            || list.edge_hint
+            || disk_usage)
     {
         return Err(Error::invalid("-z option used with unsupported option"));
+    }
+    if list.edge_hint && (bitmap || test_bitmap || incremental || missing != objects::Missing::Error) {
+        return Err(Error::unsupported("edge hints with bitmap, incremental or missing object traversal"));
     }
     if test_bitmap && (list.revs.len() != 1 || list.has_paths()) {
         return Err(Error::invalid("you must specify exactly one commit to test"));
@@ -907,6 +928,7 @@ fn show<H: HashKind>(
     let mut range = if checking { ranges::Range::default() } else { ranges::Range::display() };
     let filtered = list.selection.is_some();
     let mut objects = if list.objects {
+        list.filter(&mut history, &store);
         Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history)?)
     } else {
         let mut ignore_missing = false;
@@ -1027,13 +1049,44 @@ fn show<H: HashKind>(
     }
     let mut left = HashSet::new();
     let marked = list.cherry_pick || list.cherry_mark || list.only_left.is_some() || list.boundary;
+    if list.count
+        && !marked
+        && !collect
+        && !list.objects
+        && !list.unpacked
+        && !list.sides
+        && !list.quiet
+        && !list.has_paths()
+        && list.anchors.is_empty()
+        && list.search.is_none()
+        && list.no_walk.is_none()
+        && list.missing == objects::Missing::Error
+        && list.walk == (Options { reverse: list.walk.reverse, ..Default::default() })
+    {
+        let total = history.count_reachable(&range.tips, &range.negative)?;
+        ctx.line(total.to_string().as_bytes())?;
+        return Ok(ExitStatus::Success);
+    }
     if (marked || list.sides) && !range.left.is_empty() {
-        for id in history.excluding(
+        let boundary_sides = list.boundary && list.count && list.sides;
+        let mut walk = history.excluding(
             &range.left,
             &range.negative,
-            Options { first_parent: list.walk.first_parent, ..Default::default() },
-        )? {
-            left.insert(id?);
+            Options { first_parent: list.walk.first_parent, rewrite_parents: boundary_sides, ..Default::default() },
+        )?;
+        // SYMMETRIC_LEFT reaches the immediate parents of a left commit,
+        // including an excluded merge base, but does not propagate past it.
+        let mut parents = Vec::new();
+        if boundary_sides {
+            left.extend(&range.left);
+        }
+        while let Some(id) = walk.next() {
+            let id = id?;
+            left.insert(id);
+            if boundary_sides {
+                walk.rewritten_parents(id, &mut parents)?;
+                left.extend(parents.iter().take(if list.walk.first_parent { 1 } else { usize::MAX }));
+            }
         }
     }
     let mut total = 0usize;
@@ -1044,7 +1097,7 @@ fn show<H: HashKind>(
         // object visitor keeps its own pathspec for trees below these tips.
         list.walk.paths.clear();
         list.walk.rewrite_parents = false;
-    } else {
+    } else if !list.objects {
         list.filter(&mut history, &store);
     }
     if marked {
@@ -1076,6 +1129,11 @@ fn show<H: HashKind>(
     }
     if list.missing != objects::Missing::Error {
         walk.collect_missing_parents()?;
+    }
+    if let Some(o) = &objects {
+        for id in &o.edges {
+            writeln!(ctx.out, "-{id}").map_err(output_error)?;
+        }
     }
     let mut page = fori_history::Page::default();
     let mut abbreviations = store.abbreviation_reader();

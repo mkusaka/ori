@@ -81,6 +81,7 @@ pub(super) struct Objects<H: HashKind> {
     pub(super) packs: Vec<fori_odb::PackIndex<H>>,
     pub(super) roots: Vec<Id<H>>,
     tags: Vec<Id<H>>,
+    pub(super) edges: Vec<Id<H>>,
     direct: Vec<(Id<H>, ObjectKind, Vec<u8>)>,
     missing: Missing,
     fetch_missing: bool,
@@ -120,6 +121,7 @@ impl<H: HashKind> Objects<H> {
             seen: HashMap::new(),
             roots: Vec::new(),
             tags: Vec::new(),
+            edges: Vec::new(),
             direct: Vec::new(),
             missing: list.missing,
             fetch_missing: list.fetch_missing,
@@ -138,6 +140,9 @@ impl<H: HashKind> Objects<H> {
         };
         let mut buf = Vec::new();
         let mut inverted = false;
+        // Aggressive hints include even positive tips hidden by another
+        // argument. Git appends these in command-line order after real edges.
+        let mut explicit = Vec::new();
         for &arg in &list.revs {
             if arg == b"--indexed-objects" {
                 let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index;
@@ -222,6 +227,9 @@ impl<H: HashKind> Objects<H> {
                         result.tags.push(rev.id);
                     }
                     if target_kind == ObjectKind::Commit {
+                        if list.aggressive {
+                            explicit.push(target);
+                        }
                         if excluded {
                             range.negative.push(target);
                         } else {
@@ -231,6 +239,9 @@ impl<H: HashKind> Objects<H> {
                     continue;
                 }
                 if kind == ObjectKind::Commit {
+                    if list.aggressive {
+                        explicit.push(rev.id);
+                    }
                     if inverted ^ arg.starts_with(b"^") {
                         range.negative.push(rev.id);
                     } else {
@@ -259,7 +270,12 @@ impl<H: HashKind> Objects<H> {
                     continue;
                 }
             }
+            let (before, excluded) = (range.tips.len(), range.negative.len());
             range.add(ctx, store, history, arg)?;
+            if list.aggressive {
+                explicit.extend(range.negative.iter().skip(excluded));
+                explicit.extend(range.tips.iter().skip(before));
+            }
             if arg == b"--not" {
                 inverted = !inverted;
                 continue;
@@ -325,6 +341,13 @@ impl<H: HashKind> Objects<H> {
                 index.fill(&range.negative, store, &mut trees, |id, kind| result.covered(id, kind))?;
                 for tree in trees {
                     result.tree(store, tree, &mut buf)?;
+                }
+            } else if !bitmap && list.missing == Missing::Error && (!list.quiet || list.edge_hint) {
+                for (id, tree) in history.object_edges(&range.tips, &range.negative, &list.walk, &explicit)? {
+                    result.tree(store, tree, &mut buf)?;
+                    if list.edge_hint {
+                        result.edges.push(id);
+                    }
                 }
             } else {
                 let _region = bitmap.then(|| fori_core::trace::region("pack-bitmap", "haves/classic"));

@@ -13,11 +13,18 @@ pub(super) fn show<H: HashKind>(
     range: &ranges::Range<H>,
     left: &HashSet<Id<H>>,
 ) -> Result<ExitStatus> {
-    let skip = std::mem::take(&mut list.walk.skip);
-    let limit = list.walk.max_count.take().unwrap_or(usize::MAX);
+    let mut skip = std::mem::take(&mut list.walk.skip);
+    let mut remaining = list.walk.max_count.take().unwrap_or(usize::MAX);
     let reverse = std::mem::take(&mut list.walk.reverse);
-    let first = list.walk.first_parent;
-    let mut entries = Vec::new();
+    // Boundary rows name all unshown parents, even for first-parent traversal.
+    list.walk.rewrite_parents |= list.boundary && !list.has_paths();
+    let mut rows = Vec::new();
+    let mut edges = Vec::new();
+    let mut parents = Vec::new();
+    let mut shown = HashSet::new();
+    let mut equal = 0;
+    let mut lhs = 0;
+    let mut total = 0usize;
     let paths = list.walk.paths.clone();
     let include = |path: &[u8]| {
         if let Some(spec) = &list.patterns {
@@ -41,7 +48,7 @@ pub(super) fn show<H: HashKind>(
     if list.children && !list.count {
         walk.prepare_children()?;
     }
-    for id in &mut walk {
+    while let Some(id) = walk.next() {
         let id = id?;
         let side = left.contains(&id);
         if list.only_left.is_some_and(|wanted| side != wanted) {
@@ -56,17 +63,22 @@ pub(super) fn show<H: HashKind>(
                 same = if side { b } else { a }.contains(store, base, commit.tree)?;
             }
         }
-        if !same || !list.cherry_pick {
-            entries.push((id, side, same));
+        if same && list.cherry_pick {
+            // Patch-equivalent commits are already shown for boundary purposes.
+            if list.boundary {
+                shown.insert(id);
+            }
+            continue;
         }
-    }
-    let mut rows = Vec::new();
-    let mut edges = Vec::new();
-    let mut parents = Vec::new();
-    let mut shown = HashSet::new();
-    let mut equal = 0;
-    let mut lhs = 0;
-    for (id, side, same) in entries.into_iter().skip(skip).take(limit) {
+        if list.quiet || remaining == 0 {
+            continue;
+        }
+        if skip != 0 {
+            skip -= 1;
+            continue;
+        }
+        remaining -= 1;
+        total += 1;
         let mark = if same {
             equal += 1;
             b'='
@@ -82,26 +94,35 @@ pub(super) fn show<H: HashKind>(
         } else {
             0
         };
-        rows.push((id, mark));
+        if !list.count {
+            rows.push((id, mark));
+        }
         if list.boundary {
             shown.insert(id);
             if walk.rewritten_parents(id, &mut parents)? {
                 edges.extend_from_slice(&parents);
             } else {
                 store.read(&id, &mut raw)?;
-                edges.extend(Commit::<H>::parse(&raw)?.parents().take(if first { 1 } else { usize::MAX }));
+                edges.extend(Commit::<H>::parse(&raw)?.parents());
             }
         }
     }
     if list.boundary {
-        crate::log::boundaries::sort(store, &mut edges, &shown, first)?;
-        rows.extend(edges.into_iter().map(|id| (id, b'-')));
+        crate::log::boundaries::sort(store, &mut edges, &shown, false)?;
+        if list.count {
+            total += edges.len();
+            if list.sides {
+                lhs += edges.iter().filter(|id| left.contains(id)).count();
+            }
+        } else {
+            rows.extend(edges.into_iter().map(|id| (id, b'-')));
+        }
     }
     if list.count {
         if list.sides {
             write!(ctx.out, "{lhs}\t").map_err(output_error)?;
         }
-        write!(ctx.out, "{}", rows.len().saturating_sub(equal + lhs)).map_err(output_error)?;
+        write!(ctx.out, "{}", total.saturating_sub(equal + lhs)).map_err(output_error)?;
         if list.cherry_mark {
             write!(ctx.out, "\t{equal}").map_err(output_error)?;
         }

@@ -437,6 +437,30 @@ impl<'a, H: HashKind> History<'a, H> {
         })
     }
 
+    /// Count an unrestricted set difference. On a fresh history the interner
+    /// is both the visited set and the queue: read_row interns each parent.
+    pub fn count_reachable(mut self, tips: &[Id<H>], negative: &[Id<H>]) -> Result<usize> {
+        // Resolving a range may already have interned unrelated positions.
+        if !self.names.ids.is_empty() {
+            return self.excluding(tips, negative, Default::default())?.try_fold(0, |n, id| id.map(|_| n + 1));
+        }
+        self.collect_author = false;
+        let mut next = 0;
+        let mut excluded = 0;
+        for roots in [negative, tips] {
+            excluded = next;
+            for &id in roots {
+                self.position(id)?;
+            }
+            while let Some(&id) = self.names.ids.get(next) {
+                self.edges.clear();
+                self.read_row(id)?;
+                next += 1;
+            }
+        }
+        Ok(next - excluded)
+    }
+
     pub fn get(&mut self, pos: Position) -> Result<Parsed<'_, H>> {
         let id = self.id(pos)?;
         let index = pos.0 as usize;

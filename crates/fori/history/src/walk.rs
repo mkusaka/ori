@@ -140,15 +140,63 @@ impl<'a, H: HashKind> History<'a, H> {
         self.excluding(&[left, right], &bases, options)
     }
 
+    /// Object walks mark only the trees at edges crossing into excluded
+    /// history. A tree reused from deeper in that history can still be new.
+    pub fn object_edges(
+        &mut self,
+        tips: &[Id<H>],
+        negative: &[Id<H>],
+        options: &Options,
+        explicit: &[Id<H>],
+    ) -> Result<Vec<(Id<H>, Id<H>)>> {
+        let selection = Options {
+            // Edge discovery precedes output filters, limits and reversal.
+            sparse: true,
+            order: options.order,
+            since: options.since,
+            paths: options.paths.clone(),
+            first_parent: options.first_parent,
+            exclude_first_parent: options.exclude_first_parent,
+            full_history: options.full_history,
+            ..Options::default()
+        };
+        let mut excluded = self.exclusions(negative, options.exclude_first_parent)?;
+        let mut walk = self.start(tips, negative, selection, excluded.clone())?;
+        let mut edges = Vec::new();
+        while let Some((pos, choice)) = walk.advance_row()? {
+            // First-parent limits traversal, but an excluded second parent
+            // is still an edge unless path simplification removed it.
+            let inspect = if options.first_parent && options.paths.is_empty() && walk.history.tree_filter.is_none() {
+                0..walk.history.get(pos)?.parents.len()
+            } else {
+                choice.follow
+            };
+            for i in inspect {
+                if let Some(&parent) = walk.history.get(pos)?.parents.get(i)
+                    && excluded.remove(&parent)
+                {
+                    let row = walk.history.get(parent)?;
+                    edges.push((row.id, row.tree));
+                }
+            }
+        }
+        for &id in explicit {
+            let pos = walk.history.position(id)?;
+            if excluded.remove(&pos) {
+                edges.push((id, walk.history.get(pos)?.tree));
+            }
+        }
+        Ok(edges)
+    }
+
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
-        self.collect_author = options.order == Order::AuthorDate;
-        let mut options = options;
-        options.full_history |= options.simplify_merges || options.ancestry_path;
-        if options.simplify_merges && options.order == Order::Default {
-            options.order = Order::Topo;
-        }
-        let mut seen = if options.exclude_first_parent {
+        let seen = self.exclusions(negative, options.exclude_first_parent)?;
+        self.start(tips, negative, options, seen)
+    }
+
+    fn exclusions(&mut self, negative: &[Id<H>], first_parent: bool) -> Result<HashSet<Position>> {
+        if first_parent {
             let mut excluded = HashSet::new();
             for &id in negative {
                 let mut pos = self.position(id)?;
@@ -157,10 +205,24 @@ impl<'a, H: HashKind> History<'a, H> {
                     pos = parent;
                 }
             }
-            excluded
+            Ok(excluded)
         } else {
-            self.ancestors(negative, None)?
-        };
+            self.ancestors(negative, None)
+        }
+    }
+
+    fn start(
+        &mut self,
+        tips: &[Id<H>],
+        negative: &[Id<H>],
+        mut options: Options,
+        mut seen: HashSet<Position>,
+    ) -> Result<Walk<'_, 'a, H>> {
+        self.collect_author = options.order == Order::AuthorDate;
+        options.full_history |= options.simplify_merges || options.ancestry_path;
+        if options.simplify_merges && options.order == Order::Default {
+            options.order = Order::Topo;
+        }
         let mut paths = Paths::new(&options, &seen, negative, self)?;
         paths.rewrite(self, tips, negative, &mut seen, &options)?;
         let mut walk = Walk {
@@ -391,6 +453,10 @@ impl<H: HashKind> Walk<'_, '_, H> {
     }
 
     fn advance(&mut self) -> Result<Option<Id<H>>> {
+        self.advance_row()?.map(|(pos, _)| self.history.id(pos)).transpose()
+    }
+
+    fn advance_row(&mut self) -> Result<Option<(Position, paths::Choice)>> {
         if self.options.max_count == Some(0) {
             return Ok(None);
         }
@@ -430,7 +496,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
                     edges.links.push((pos, edges.heads.insert(parent, edges.links.len())));
                 }
             }
-            for i in choice.follow {
+            for i in choice.follow.clone() {
                 if self.tips_only {
                     break;
                 }
@@ -476,7 +542,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if let Some(limit) = &mut self.options.max_count {
                 *limit = limit.saturating_sub(1);
             }
-            return self.history.id(pos).map(Some);
+            return Ok(Some((pos, choice)));
         }
         Ok(None)
     }
