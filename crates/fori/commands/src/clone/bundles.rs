@@ -6,6 +6,7 @@ use fori_net::endpoint::Endpoint;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use fori_repo::Config;
 use std::{
+    collections::{BTreeMap, HashMap},
     fs::File,
     io::{BufRead, BufReader, Read},
     os::unix::ffi::OsStrExt,
@@ -15,9 +16,9 @@ use std::{
 mod list;
 pub(crate) use list::origin;
 
-pub(super) struct Seed {
-    sources: Vec<(u64, Source)>,
-    track: Option<Vec<u8>>,
+pub(super) enum Seed {
+    Plain(Vec<Source>),
+    Tokens { entries: Vec<(u64, Vec<u8>)>, track: Option<Vec<u8>> },
 }
 
 enum Resource {
@@ -42,37 +43,38 @@ pub(super) fn advertised(config: &Config, cwd: &Path, url: &[u8], dest: &Path, l
 }
 
 fn collect(config: &Config, cwd: &Path, uri: Option<&[u8]>, dest: &Path, after: u64, first: Resource) -> Result<Seed> {
+    let mut list = match first {
+        Resource::Bundle(source) => return Ok(Seed::Plain(vec![source])),
+        Resource::List(list) => list,
+    };
+    if list.tokens {
+        list.entries.retain(|(token, _)| *token > after);
+        // Validate every candidate before initialization, but defer GETs until we know the local bases.
+        for (_, url) in &list.entries {
+            transfer::check_url(config, url)?;
+        }
+        return Ok(Seed::Tokens { entries: list.entries, track: uri.map(<[u8]>::to_vec) });
+    }
     let mut sources = Vec::new();
-    let mut track = None;
-    match first {
-        Resource::Bundle(source) => sources.push((0, source)),
-        Resource::List(list) => {
-            if list.tokens {
-                track = uri.map(<[u8]>::to_vec);
-            }
-            let mut bytes = 0u64;
-            for (token, url) in list.entries {
-                if list.tokens && token <= after {
-                    break;
-                }
-                let Some(Resource::Bundle(source)) = resource(config, cwd, &url, dest, true)? else { continue };
-                bytes = bytes.saturating_add(
-                    source.pack.get_ref().metadata().map_err(|e| Error::io("stat bundle", dest, e))?.len(),
-                );
-                if bytes > 1 << 30 {
-                    return Err(Error::invalid("bundle list exceeds download limit"));
-                }
-                sources.push((token, source));
-                if list.any {
-                    break;
-                }
-            }
-            if list.tokens {
-                sources.reverse();
-            }
+    let mut bytes = 0;
+    for (_, url) in list.entries {
+        let Some(source) = child_bundle(config, cwd, &url, dest, &mut bytes)? else { continue };
+        sources.push(source);
+        if list.any {
+            break;
         }
     }
-    Ok(Seed { sources, track })
+    Ok(Seed::Plain(sources))
+}
+
+fn child_bundle(config: &Config, cwd: &Path, url: &[u8], dest: &Path, bytes: &mut u64) -> Result<Option<Source>> {
+    let Some(Resource::Bundle(source)) = resource(config, cwd, url, dest, true)? else { return Ok(None) };
+    *bytes =
+        bytes.saturating_add(source.pack.get_ref().metadata().map_err(|e| Error::io("stat bundle", dest, e))?.len());
+    if *bytes > 1 << 30 {
+        return Err(Error::invalid("bundle list exceeds download limit"));
+    }
+    Ok(Some(source))
 }
 
 fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -> Result<Option<Resource>> {
@@ -88,7 +90,6 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
         }
     }
     transfer::check_url(config, uri)?;
-    let temp;
     let path = match Endpoint::parse(uri)? {
         Endpoint::Local(path) | Endpoint::File(path) => cwd.join(path),
         Endpoint::Http | Endpoint::Https => {
@@ -97,15 +98,14 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
                 // A list member cannot redirect outside the checked origin.
                 settings.follow = 0;
             }
-            temp = {
-                let mut file = Download::bundle()?;
-                if file.receive(settings, cwd, uri).is_err() {
-                    eprintln!("warning: failed to download bundle from URI");
-                    return Ok(None);
-                }
-                file
-            };
-            temp.path().to_owned()
+            let mut file = Download::bundle()?;
+            if file.receive(settings, cwd, uri).is_err() {
+                eprintln!("warning: failed to download bundle from URI");
+                return Ok(None);
+            }
+            let result = read_resource(file.path(), uri);
+            file.finish()?;
+            return result;
         }
         // The daemon serves repositories, not loose files. A seed is optional.
         Endpoint::Git(_) => {
@@ -114,21 +114,25 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
         }
         _ => return Err(Error::unsupported("bundle URI transport")),
     };
+    read_resource(&path, uri)
+}
+
+fn read_resource(path: &Path, uri: &[u8]) -> Result<Option<Resource>> {
     if !path.is_file() {
         eprintln!("warning: failed to download bundle from URI");
         return Ok(None);
     }
     // Cap header scanning independently of the streamed pack. Do not feed
     // an arbitrary HTTP body to the local bundle reader's line parser.
-    let file = File::open(&path).map_err(|e| Error::io("open bundle", &path, e))?;
+    let file = File::open(path).map_err(|e| Error::io("open bundle", path, e))?;
     let mut input = BufReader::new(file.take(8 << 20));
     let mut line = Vec::new();
     for row in 0..=65536 {
         line.clear();
-        input.read_until(b'\n', &mut line).map_err(|e| Error::io("read bundle", &path, e))?;
+        input.read_until(b'\n', &mut line).map_err(|e| Error::io("read bundle", path, e))?;
         if row == 0 && !matches!(line.as_slice(), b"# v2 git bundle\n" | b"# v3 git bundle\n") {
             if line.trim_ascii_start().starts_with(b"[") {
-                input.take(1 << 20).read_to_end(&mut line).map_err(|e| Error::io("read bundle list", &path, e))?;
+                input.take(1 << 20).read_to_end(&mut line).map_err(|e| Error::io("read bundle list", path, e))?;
                 if line.len() > 1 << 20 {
                     return Err(Error::invalid("oversized bundle list"));
                 }
@@ -138,7 +142,7 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
             return Ok(None);
         }
         if line == b"\n" {
-            return Source::open(&path).map(Resource::Bundle).map(Some);
+            return Source::open(path).map(Resource::Bundle).map(Some);
         }
         if !line.ends_with(b"\n") {
             break;
@@ -154,20 +158,23 @@ pub(super) fn install<H: HashKind>(
     seed: Seed,
     refs: &dyn RefStore<H>,
     store: &fori_odb::ObjectStore<H>,
-) -> Result<Tips<H>> {
-    let (tips, latest) = apply(ctx, seed.sources, refs, store)?;
-    if let Some(uri) = seed.track.filter(|_| latest != 0) {
-        record(ctx, latest)?;
-        crate::config::set_local(ctx, b"fetch.bundleuri", Some(&uri))?;
+    config: &Config,
+    cwd: &Path,
+) -> Result<Vec<Tips<H>>> {
+    let (tips, latest, track) = apply(ctx, seed, refs, store, config, cwd)?;
+    if latest != 0
+        && let Some(uri) = track
+    {
+        use crate::config::LocalPair::ReplaceAll;
+        crate::config::set_local_checked(
+            ctx,
+            &[
+                ReplaceAll(b"fetch.bundleCreationToken", Some(latest.to_string().as_bytes())),
+                ReplaceAll(b"fetch.bundleuri", Some(&uri)),
+            ],
+        )?;
     }
     Ok(tips)
-}
-
-fn record(ctx: &Context<'_>, latest: u64) -> Result<()> {
-    if latest > 0 {
-        crate::config::set_local(ctx, b"fetch.bundleCreationToken", Some(latest.to_string().as_bytes()))?;
-    }
-    Ok(())
 }
 
 pub(crate) fn update<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
@@ -175,40 +182,91 @@ pub(crate) fn update<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let Some(uri) = config.get("fetch.bundleuri").filter(|uri| !uri.is_empty()) else { return Ok(()) };
     let after =
         config.get("fetch.bundlecreationtoken").and_then(|v| std::str::from_utf8(v).ok()?.parse().ok()).unwrap_or(0);
-    let Some(seed) = load(config, &ctx.cwd, uri, &ctx.repo.layout.objects_dir, after)? else { return Ok(()) };
-    if seed.sources.is_empty() {
-        return Ok(());
-    }
     let refs = crate::effects::refs::store::<H>(ctx)?;
+    // The list and its children can take minutes. Never adopt a peer's new tip as our expected old value.
+    let mut observed = HashMap::new();
+    crate::ranges::ref_pages(&*refs, b"refs/bundles/", |page| {
+        for row in page.rows() {
+            if row.symbolic.is_none() {
+                observed.insert(row.name.to_vec(), row.id);
+            }
+        }
+        Ok(())
+    })?;
+    let Some(seed) = load(config, &ctx.cwd, uri, &ctx.repo.layout.objects_dir, after)? else { return Ok(()) };
     let store = ctx.objects::<H>()?;
-    let (tips, latest) = apply(ctx, seed.sources, &*refs, &store)?;
-    let mut changes = edits(&tips)?;
-    for edit in &mut changes {
-        edit.expected = match refs.read(edit.name)? {
-            Some(fori_refs::Target::Direct(id, _)) => Expected::Id(id),
-            Some(fori_refs::Target::Symbolic(_)) => return Err(Error::invalid("symbolic bundle reference")),
-            None => Expected::Missing,
-        };
+    let (tips, latest, _) = apply(ctx, seed, &*refs, &store, config, &ctx.cwd)?;
+    publish(ctx, &*refs, &tips, observed)?;
+    if latest > after {
+        let token = latest.to_string();
+        let change = crate::config::LocalPair::ReplaceAll(b"fetch.bundleCreationToken", Some(token.as_bytes()));
+        crate::config::set_local_checked(ctx, &[change])?;
     }
-    if !changes.is_empty() {
-        crate::effects::refs::publish(ctx, &*refs, &changes, false)?;
-    }
-    record(ctx, latest)
+    Ok(())
 }
+
+// Verified transactions, completed creation token and optional explicit tracking URI.
+type Applied<H> = (Vec<Tips<H>>, u64, Option<Vec<u8>>);
 
 fn apply<H: HashKind>(
     ctx: &Context<'_>,
-    mut pending: Vec<(u64, Source)>,
+    seed: Seed,
     refs: &dyn RefStore<H>,
     store: &fori_odb::ObjectStore<H>,
-) -> Result<(Tips<H>, u64)> {
-    let mut tips = std::collections::BTreeMap::new();
-    let mut latest = 0;
+    config: &Config,
+    cwd: &Path,
+) -> Result<Applied<H>> {
+    let mut batches = Vec::new();
+    let mut pending = match seed {
+        Seed::Plain(sources) => sources,
+        Seed::Tokens { entries, track } => {
+            // Git bundle-uri.c:fetch_bundles_by_token. Descend only for missing bases,
+            // then unwind in dependency order without downloading a member twice.
+            let mut pending = Vec::new();
+            let mut bytes = 0;
+            for (token, url) in entries {
+                let Some(source) = child_bundle(config, cwd, &url, &ctx.repo.layout.objects_dir, &mut bytes)? else {
+                    continue;
+                };
+                pending.push((token, source, 0));
+                while let Some((token, source, mut next)) = pending.pop() {
+                    if source.header.format != H::FORMAT {
+                        eprintln!("warning: ignoring bundle with different object format");
+                        return Ok((batches, 0, track));
+                    }
+                    let bases = &source.header.prerequisites;
+                    while let Some(hex) = bases.get(next)
+                        && store.contains(&Id::parse(hex)?)?
+                    {
+                        next += 1;
+                    }
+                    if next < bases.len() {
+                        pending.push((token, source, next));
+                        break;
+                    }
+                    let rows = unbundle(ctx, source, refs, store)?;
+                    if rows.is_empty() {
+                        return Ok((batches, 0, track));
+                    }
+                    batches.push(rows);
+                    if pending.is_empty() {
+                        return Ok((batches, token, track));
+                    }
+                }
+            }
+            // A usable older base alone does not complete a pending incremental chain.
+            if !pending.is_empty() {
+                eprintln!("warning: failed to fetch objects from bundle URI");
+            }
+            return Ok((batches, 0, track));
+        }
+    };
+    let mut tips = BTreeMap::new();
     // Lists without tokens may put a dependent bundle before its base.
     while !pending.is_empty() {
         let before = pending.len();
         let mut deferred = Vec::new();
-        for (token, source) in pending {
+        for source in pending {
             let mut ready = true;
             for hex in &source.header.prerequisites {
                 if source.header.format != H::FORMAT || !store.contains(&Id::parse(hex)?)? {
@@ -217,21 +275,20 @@ fn apply<H: HashKind>(
                 }
             }
             if !ready {
-                deferred.push((token, source));
+                deferred.push(source);
                 continue;
             }
-            let rows = unbundle(ctx, source, refs, store)?;
-            if !rows.is_empty() {
-                latest = latest.max(token);
-            }
-            tips.extend(rows);
+            tips.extend(unbundle(ctx, source, refs, store)?);
         }
         if before == deferred.len() {
             break;
         }
         pending = deferred;
     }
-    Ok((tips.into_iter().collect(), latest))
+    if !tips.is_empty() {
+        batches.push(tips.into_iter().collect());
+    }
+    Ok((batches, 0, None))
 }
 
 fn unbundle<H: HashKind>(
@@ -275,7 +332,28 @@ fn unbundle<H: HashKind>(
     Ok(rows)
 }
 
-pub(super) fn edits<H: HashKind>(rows: &Tips<H>) -> Result<Vec<Edit<'_, H>>> {
+// Keep the verified bundle boundaries visible to reftable, even for repeated updates of one name.
+pub(super) fn publish<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    batches: &[Tips<H>],
+    mut observed: HashMap<Vec<u8>, Id<H>>,
+) -> Result<()> {
+    for rows in batches {
+        let mut changes = edits(rows)?;
+        for edit in &mut changes {
+            if matches!(refs.read(edit.name)?, Some(fori_refs::Target::Symbolic(_))) {
+                return Err(Error::invalid("symbolic bundle reference"));
+            }
+            edit.expected = transfer::updates::expected(&observed, edit.name.as_bytes());
+        }
+        crate::effects::refs::publish(ctx, refs, &changes, false)?;
+        observed.extend(rows.iter().cloned());
+    }
+    Ok(())
+}
+
+fn edits<H: HashKind>(rows: &Tips<H>) -> Result<Vec<Edit<'_, H>>> {
     rows.iter()
         .map(|(name, id)| {
             Ok(Edit {

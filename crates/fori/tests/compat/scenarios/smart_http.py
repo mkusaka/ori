@@ -37,6 +37,19 @@ class Handler(BaseHTTPRequestHandler):
             return
         prefix, _, suffix = url.path.partition('/peer.git/')
         r = self.server.roots.get(prefix)
+        if r and hasattr(r, 'catalog') and (suffix == 'bundle-list' or suffix.endswith('.bundle')):
+            r.downloads.append(suffix)
+            if suffix not in r.catalog:
+                return self.send_error(404)
+            body = r.catalog[suffix]
+            if callable(body):
+                body = body()
+            r.served.append(body)
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if r and suffix == 'bundle-list' and getattr(r, 'token', None):
             body = (f'[bundle]\n version = 1\n mode = all\n heuristic = creationToken\n'
                     f'[bundle "seed"]\n uri = seed.bundle\n creationToken = {r.token}\n').encode()
@@ -267,6 +280,89 @@ def bundle_list(r):
         assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'2\n'
         for name in ('refs/bundles/heads/main', 'origin/main'):
             assert r.setup('-C', '../copy', 'rev-parse', name) == r.setup('rev-parse', 'main')
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def catalog(r, *items):
+    r.downloads = []
+    r.catalog = {}
+    r.served = getattr(r, 'served', [])
+    lines = ['[bundle]', 'version = 1', 'mode = all', 'heuristic = creationToken']
+    for token, name, data in items:
+        lines.extend([f'[bundle "{name}"]', f'uri = {name}.bundle', f'creationToken = {token}'])
+        if data is not None:
+            r.catalog[name+'.bundle'] = data
+    r.catalog['bundle-list'] = ('\n'.join(lines)+'\n').encode()
+
+
+def bundle_snapshot(r):
+    peer(r)
+    r.setup('branch', 'obsolete')
+    old = r.setup('bundle', 'create', '-', 'obsolete')
+    latest = r.setup('bundle', 'create', '-', 'main')
+    catalog(r, (2, 'latest', latest), (1, 'old', old))
+    with backend(r) as url:
+        yield step('clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy')
+        assert r.downloads == ['bundle-list', 'latest.bundle'], r.downloads
+        assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'2\n'
+        assert r.setup('-C', '../copy', 'for-each-ref', '--format=%(refname)', 'refs/bundles/') == b'refs/bundles/heads/main\n'
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def bundle_fresh(r, complete):
+    peer(r)
+    r.incomplete = not complete
+    base = r.setup('bundle', 'create', '-', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'middle')
+    middle = r.setup('bundle', 'create', '-', 'main', '^main~1')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    latest = r.setup('bundle', 'create', '-', 'main', '^main~1')
+    r.setup('push', '-q', '../peer/.git', 'main')
+    items = [(1, 'base', base), (3, 'latest', latest)]
+    if complete:
+        items.append((2, 'middle', middle))
+    catalog(r, *items)
+    with backend(r) as url:
+        yield step('clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy')
+        expected = ['bundle-list', 'latest.bundle'] + (['middle.bundle'] if complete else [])
+        assert r.downloads == expected + ['base.bundle'], r.downloads
+        if complete:
+            assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'3\n'
+        else:
+            for key in ('fetch.bundleCreationToken', 'fetch.bundleURI'):
+                assert r.call(r.git, ['-C', '../copy', 'config', key]) == (1, b'', b'')
+        assert r.setup('-C', '../copy', 'rev-parse', 'refs/bundles/heads/main') == r.setup(
+            'rev-parse', 'main' if complete else 'main~2')
+        assert r.setup('-C', '../copy', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'main')
+        r.setup('-C', '../copy', 'fsck', '--strict')
+
+
+def bundle_incremental(r, present):
+    peer(r)
+    base = r.setup('bundle', 'create', '-', 'main')
+    catalog(r, (1, 'base', base))
+    with backend(r) as url:
+        yield step('clone', '-q', '--bundle-uri='+url+'/bundle-list', url, '../copy')
+        assert r.downloads == ['bundle-list', 'base.bundle']
+        r.setup('commit', '--allow-empty', '-qm', 'middle')
+        middle = r.setup('bundle', 'create', '-', 'main', '^main~1')
+        if present:
+            r.setup('push', '-q', '../peer/.git', 'main')
+            yield step('-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin')
+            assert r.downloads == ['bundle-list', 'base.bundle', 'bundle-list']
+        r.setup('commit', '--allow-empty', '-qm', 'tip')
+        latest = r.setup('bundle', 'create', '-', 'main', '^main~1')
+        r.setup('push', '-q', '../peer/.git', 'main')
+        catalog(r, (2, 'middle', middle), (1, 'base', base), (3, 'latest', latest))
+        yield step('-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin')
+        expected = ['bundle-list', 'latest.bundle'] + ([] if present else ['middle.bundle'])
+        assert r.downloads == expected, r.downloads
+        assert r.setup('-C', '../copy', 'config', 'fetch.bundleCreationToken') == b'3\n'
+        for name in ('refs/bundles/heads/main', 'origin/main'):
+            assert r.setup('-C', '../copy', 'rev-parse', name) == r.setup('rev-parse', 'main')
+        r.downloads.clear()
+        yield step('-C', '../copy', 'fetch', '-q', '--no-auto-maintenance', 'origin')
+        assert r.downloads == ['bundle-list']
         r.setup('-C', '../copy', 'fsck', '--strict')
 
 
