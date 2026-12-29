@@ -209,7 +209,9 @@ if __name__ == "__main__":
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
     ref = os.getenv("GITHUB_REF_NAME", "")
-    if args.mode == 'bench' and ref.startswith('fori-ci/bench-push-'):
+    if args.mode == 'bench' and ref.startswith('fori-ci/bench-age-'):
+        rows = [dict(id='age-' + size, size=size, ops='status-clean') for size in ('small', 'go')]
+    elif args.mode == 'bench' and ref.startswith('fori-ci/bench-push-'):
         rows = plan('bench', 'push-local-uptodate push-ssh-uptodate push-local-one push-ssh-one '
                              'fetch-local-none fetch-ssh-none')
     elif args.mode == 'bench' and ref.startswith('fori-ci/bench-hour-perf13-'):

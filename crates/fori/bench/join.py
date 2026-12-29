@@ -63,8 +63,9 @@ def artifacts(commit):
         if run["head_sha"] != commit:
             raise ValueError("unexpected workflow commit")
         workflow = Path(run["path"]).name
-        # The push diagnostic deliberately repeats only a subset of the network rows.
-        if workflow == 'fori-bench.yml' and (run.get('head_branch') or '').startswith('fori-ci/bench-push-'):
+        # Diagnostic schedules are not additional DESIGN replicas.
+        if workflow == 'fori-bench.yml' and (run.get('head_branch') or '').startswith(
+                ('fori-ci/bench-push-', 'fori-ci/bench-age-')):
             continue
         if workflow not in ("fori-bench.yml", "fori-upkeep.yml"):
             continue
@@ -433,6 +434,25 @@ def check_push_wire(row, volume):
             raise ValueError('expected one update with a pack')
 
 
+def age_report(jobs):
+    rows = [(i, row) for i, job in enumerate(jobs, 1) for row in job.values()
+            if row['state'] == 'ok' and 'index_age' in row]
+    if not rows:
+        return
+    print('\n### Clean status by restored index age')
+    print('Regular entries at or after the index second are eligible for content checks. '
+          'Opens count distinct tracked paths on a separate Linux replay. Times are medians.\n')
+    print('|Job|Row|CPU|Eligible/total|Eligible B|Opens Git/fori|Git ms|fori ms|Git/fori ×|')
+    print('|---:|---|---|---:|---:|---:|---:|---:|---:|')
+    for i, row in rows:
+        age = row['index_age']
+        opened = row.get('tracked_opens')
+        paths = '—' if opened is None else f"{opened['a']}/{opened['b']}"
+        git, fori, *_ = metrics([row])
+        print(f"|{i}|{cell(row['name'])}|{cell(row['host']['cpu'])}|{age['racy']}/{age['files']}|"
+              f"{age['racy_bytes']}|{paths}|{git:.3f}|{fori:.3f}|{stats.median(ratio(row)):.4f}|")
+
+
 def push_report(jobs):
     sizes = sorted({name.split('/')[0] for job in jobs for name, row in job.items()
                     if 'push_wire' in row and name.endswith('/push-ssh-uptodate/plain')})
@@ -544,6 +564,7 @@ def main():
     cold_report(jobs)
     service_report(jobs)
     push_report(jobs)
+    age_report(jobs)
 
 
 if __name__ == "__main__":
