@@ -279,10 +279,7 @@ pub(super) fn run<H: HashKind>(
         if outcome != ExitStatus::Success {
             if verb == b"pop" {
                 ctx.line(b"The stash entry is kept in case you need it again.")?;
-                // The line above already tells where the changes are.
-                if let Some(saved) = recovery {
-                    saved.done();
-                }
+                // Keep the recovery guard armed: the selector can move before retry.
             }
             return Ok(outcome);
         }
