@@ -1138,10 +1138,18 @@ def staging_directory(r):
 
 @case('restore-linked-blob')
 @case('restore-linked-commit')
+@case('restore-linked-import')
 def restore_link(r):
     blob = r.name.endswith('blob')
+    importing = r.name.endswith('import')
+    data = b''
     (r.root / 'one').write_bytes(b'pending\n')
-    if blob:
+    if importing:
+        oid = r.git('hash-object one').decode()
+        cmd = '-c core.bigFileThreshold=1 -c fastimport.unpacklimit=10 fast-import --quiet'
+        data = (b'commit refs/heads/imported\ncommitter A <a@b> 1750000000 +0000\ndata 1\nx\n'
+                b'M 644 inline one\ndata <<END\npending\nEND\n\ndone\n')
+    elif blob:
         oid = r.git('hash-object one').decode()
         cmd = 'add one'
     else:
@@ -1160,8 +1168,11 @@ def restore_link(r):
         check(not path.exists(), 'peer did not consume loose name')
 
     point = 'rename /index' if blob and r.exe == GIT else 'after-link ' + oid[2:]
-    r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=pack)
-    check(r.oid(':one' if blob else 'HEAD') == oid, 'unexpected published ID')
+    if importing and r.exe == GIT:
+        point = 'rename refs/heads/imported'
+    r.overlap(cmd, point, 'rev-parse HEAD', pause_candidate=True, receipt=pack, stdin=data)
+    ref = 'imported:one' if importing else ':one' if blob else 'HEAD'
+    check(r.oid(ref) == oid, 'unexpected published ID')
     if r.exe != GIT:
         check(path.is_file(), 'writer did not restore loose name')
 

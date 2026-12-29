@@ -97,7 +97,7 @@ odb/src/loose.rs .append .create writeln!
 odb/src/produce/open.rs .set_len .set_permissions TempFile::new*2 file.write
 odb/src/produce/open/catalog.rs TempFile::new*2
 odb/src/produce/open/catalog/index.rs TempFile::new
-odb/src/produce/open/catalog/tests.rs TempFile::new fs::create_dir*2 fs::remove_dir_all
+odb/src/produce/open/catalog/tests.rs TempFile::new*2 fs::create_dir*4 fs::remove_dir_all*2
 odb/src/receive.rs file.write_all*2
 odb/src/receive/mutations.rs TempFile::new*4
 odb/src/receive/publish.rs .persist*2 .persist_new File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*5 temp.write_all*2

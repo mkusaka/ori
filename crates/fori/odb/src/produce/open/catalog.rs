@@ -95,6 +95,8 @@ impl Run {
         }
         writer.flush().map_err(failure)?;
         drop(writer);
+        self.file.discard()?;
+        other.file.discard()?;
         Ok(Self { file: out, count })
     }
 }
@@ -130,17 +132,18 @@ impl<H: HashKind> Catalog<H> {
     pub(super) fn len(&self) -> u32 {
         self.count
     }
-    pub(super) fn visit(mut self, mut visit: impl FnMut(Id<H>, u64) -> Result<()>) -> Result<()> {
+    pub(super) fn visit(self, mut visit: impl FnMut(Id<H>, u64) -> Result<()>) -> Result<()> {
         // Only independent, content-addressed loose writes; no observable order.
         #[allow(clippy::iter_over_hash_type)]
         for (id, slot) in self.hot {
             visit(id, slot.offset)?;
         }
-        for run in &mut self.runs {
+        for mut run in self.runs {
             for record in run.iter()? {
                 let row = record?;
                 visit(row.id()?, row.slot()?.offset)?;
             }
+            run.file.discard()?;
         }
         Ok(())
     }
@@ -179,6 +182,7 @@ impl<H: HashKind> Catalog<H> {
         install_index_files(Some(temp), self.count, checksum, dir, options, mode, |_, _| {
             let index = run.index(dir, checksum, options.index_v1, options.inline_limit())?;
             let reverse = if options.no_reverse_index { None } else { Some(run.reverse(dir, checksum)?) };
+            run.file.discard()?;
             Ok((index, reverse, None))
         })
     }

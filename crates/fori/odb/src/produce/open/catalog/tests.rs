@@ -42,6 +42,45 @@ fn compare<H: HashKind>(v1: bool) -> Test {
     Ok(())
 }
 #[test]
+fn loose_import_validates_the_batch_before_publication() -> Test {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let dir = guard.path().with_extension("objects");
+    fs::create_dir(&dir)?;
+    let pack_dir = dir.join("pack");
+    fs::create_dir(&pack_dir)?;
+    let store = ObjectStore::<Sha1>::open(&dir, &Default::default())?;
+    for attempt in 0..3 {
+        let mut pack = store.open_pack(&Default::default(), 1)?;
+        let first = pack.append_reader(ObjectKind::Blob, None, &b"last"[..])?;
+        let last = pack.append_reader(ObjectKind::Blob, Some(5), &b"first"[..])?;
+        match attempt {
+            // The raw bytes fit, but the zlib trailer is incomplete.
+            0 => pack.out.pos -= 1,
+            1 => {
+                let offset = pack.entries.get(&first)?.ok_or("missing first entry")?.offset;
+                pack.entries.hot.get_mut(&last).ok_or("missing last entry")?.offset = offset;
+            }
+            _ => (),
+        }
+        // Visit the valid entry before the bad one, independent of hash map order.
+        assert!(first < last);
+        pack.entries.spill(&pack_dir)?;
+        let result = pack.finish_import(&ReceiveOptions::default(), 2);
+        if attempt < 2 {
+            assert!(result.is_err());
+            assert!(!store.contains(&first)? && !store.contains(&last)?);
+        } else {
+            assert!(result?.is_none());
+            assert!(store.contains(&first)? && store.contains(&last)?);
+        }
+        assert_eq!(fs::read_dir(&pack_dir)?.count(), 0);
+        assert!(!fs::read_dir(&dir)?.any(|p| p.is_ok_and(|e| e.file_name().as_encoded_bytes().starts_with(b"tmp"))));
+    }
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
 fn spilled_catalog() -> Test {
     compare::<Sha1>(false)?;
     compare::<Sha1>(true)?;
