@@ -1,3 +1,4 @@
+mod publication;
 use super::{Reftable, Settings, Snapshot, encode::Delta};
 use crate::{
     Change, Expected, Follow, Peel, Phase, Target, Transaction, TransactionHook,
@@ -112,14 +113,19 @@ impl Publication {
             for (path, expected) in &installed {
                 check_draft(path, expected)?;
             }
-            check_draft(&lock_path, &owner)
+            Ok(())
         };
-        install().inspect_err(|_| {
-            if let Err(error) = rollback(&installed) {
-                eprintln!("warning: rollback failed: {error}");
-            }
-        })?;
-        list.commit_or_rollback(|| rollback(&installed))?;
+        publication::finish(
+            install(),
+            || check_draft(&lock_path, &owner),
+            |cause| {
+                if let Err(error) = rollback(&installed) {
+                    eprintln!("warning: rollback failed: {error}");
+                }
+                cause
+            },
+            || list.commit_or_rollback(|| rollback(&installed)),
+        )?;
         crate::published();
         Ok(())
     }
