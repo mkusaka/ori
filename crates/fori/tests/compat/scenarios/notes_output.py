@@ -25,6 +25,23 @@ def highlighting(r):
     yield step('diff', '--function-context')
 
 
+def mail_headers(r):
+    seed(r)
+    r.write('a', b'first\nadded\n')
+    r.setup('commit', '-qam', 'first step')
+    r.write('other', b'second\n')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'second step')
+    yield step('format-patch', '--stdout', '--no-prefix', '-2')
+    yield step('-c', 'format.numbered=true', 'format-patch', '--start-number', '3', '-1')
+    yield step('-c', 'format.to=One <one@here>', '-c', 'format.headers=Cc: Two <two@here>\n',
+               'format-patch', '--add-header=X-Test: yes', '--to=Other <other@here>', '--cc', 'third@here', '-2')
+    yield step('-c', 'format.to=name', '-c', 'format.cc=other', 'format-patch', '--stdout',
+               '--no-add-header', '--to=only@here', '--cover-letter', '-2')
+    r.setup('commit', '--allow-empty', '-qm', 'no changes', '-m', 'body')
+    yield step('format-patch', '--always', '--stdout', '-1')
+
+
 def multipart(r):
     seed(r)
     r.write('a', b'first\nadded\n')
@@ -51,6 +68,10 @@ def copies(r):
     yield step('diff', '--dirstat=0', '-C', '-C', 'HEAD^..HEAD')
     yield step('diff', '--find-copies-harder', '--name-status', 'HEAD^', 'HEAD')
     yield step('log', '-p', '-C', '-C', '-1')
+    yield step('show', '--format=<%s>', '--name-only', 'HEAD^', 'HEAD', '--', 'dir')
+    yield step('log', '--source', '--oneline', 'HEAD', 'HEAD^')
+    yield step('log', '--format=%s', '--all-match', '--grep=co', '--grep=ies')
+    yield step('log', '--format=%s', '--author=.', '--grep=source', '--invert-grep')
     yield step('log', '-p', '-Gchanged', '--pickaxe-all', '-1')
     yield step('log', '-C', '-C', '--diff-filter', 'C', '--format=%s', '--name-status')
     yield step('log', '--diff-filter=d', '--diff-filter=A', '--format=%s', '-1')
@@ -280,6 +301,6 @@ def ranges(r):
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
+cases = {'notes-output.mail-headers': mail_headers, 'notes-output.multipart': multipart, 'notes-output.binary': binary, 'notes-output.visual-roots': visual_roots, 'notes-output.copies': copies, 'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

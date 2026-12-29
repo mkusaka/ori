@@ -1,5 +1,18 @@
 use fori_core::{Error, Result};
 use jiff::{Timestamp, civil::DateTime, tz::TimeZone};
+
+/// Fixed-duration units only. Each date grammar handles plurals and overflow.
+pub fn unit_seconds(unit: &[u8]) -> Option<u64> {
+    match unit {
+        b"second" => Some(1),
+        b"minute" => Some(60),
+        b"hour" => Some(3600),
+        b"day" => Some(86400),
+        b"week" => Some(604800),
+        _ => None,
+    }
+}
+
 fn invalid() -> Error {
     Error::invalid("invalid identity date")
 }

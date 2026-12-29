@@ -1,6 +1,6 @@
 use super::{Action, Progress, Ready, Replay, message};
 use crate::effects::sequence::{Publication, ReplayFile, TodoFile};
-use crate::{Context, ExitStatus, effects::sequence as state, ranges, revision};
+use crate::{Context, ExitStatus, effects::sequence as state, ranges};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, Need, Page};
 use fori_refs::{RefName, RefStore};
@@ -39,25 +39,8 @@ pub(super) fn plan<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, name
         return Err(Error::invalid("empty commit set passed"));
     }
     let persist = range || ids.len() > 1;
-    let mut steps = Vec::with_capacity(ids.len());
-    let mut text = Vec::new();
-    let mut buf = Vec::new();
-    for id in ids {
-        steps.push((id, text.len()));
-        if persist {
-            objects.read(&id, &mut buf)?;
-            let commit = Commit::<H>::parse(&buf)?;
-            let hex = id.hex();
-            let short = revision::abbreviated(objects, id, &hex, machine.minimum)?;
-            text.extend_from_slice(machine.action.verb().as_bytes());
-            text.push(b' ');
-            text.extend_from_slice(short);
-            text.push(b' ');
-            text.extend_from_slice(message::subject(commit.message()));
-            text.push(b'\n');
-        }
-    }
-    Ok(Todo { steps, text, persist })
+    let steps = ids.into_iter().map(|id| (id, 0)).collect();
+    Ok(Todo { steps, text: Vec::new(), persist })
 }
 
 fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()> {
@@ -90,10 +73,13 @@ pub(super) fn execute<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     tip: Id<H>,
-    todo: Todo<H>,
+    mut todo: Todo<H>,
 ) -> Result<ExitStatus> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let super::plan::Start::Ready(tree, pending) = super::plan::start(ctx, machine, tip, &image.index)? else {
+        if todo.persist {
+            todo.visit(machine, |_, _, _| Ok(()))?;
+        }
         let hint = ctx.repo.config.boolean("advice.commitbeforemerge", true)?;
         let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
         if todo.persist {
@@ -131,6 +117,39 @@ fn lock_failure(path: &std::path::Path, action: super::Action) -> Error {
 }
 
 impl<H: HashKind> Todo<H> {
+    /// A new list and its merge plans need the same source headers and
+    /// unambiguous names. Resume instead retains the user's original text.
+    fn visit(
+        &mut self,
+        machine: &Replay<'_, H>,
+        mut visit: impl FnMut(Id<H>, &Commit<'_, H>, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        let render = self.persist && self.text.is_empty();
+        let ids: Vec<_> = self.steps.iter().map(|&(id, _)| id).collect();
+        let mut widths = vec![0; ids.len()];
+        machine.objects.abbreviations(&ids, machine.minimum, &mut widths)?;
+        let mut buf = Vec::new();
+        for ((id, offset), width) in self.steps.iter_mut().zip(widths) {
+            if machine.objects.read(id, &mut buf)? != fori_core::ObjectKind::Commit {
+                return Err(Error::invalid("expected commit"));
+            }
+            let commit = Commit::<H>::parse(&buf)?;
+            let hex = id.hex();
+            let short = hex.as_bytes().get(..width).ok_or_else(|| Error::corrupt("invalid abbreviation length"))?;
+            if render {
+                *offset = self.text.len();
+                self.text.extend_from_slice(machine.action.verb().as_bytes());
+                self.text.push(b' ');
+                self.text.extend_from_slice(short);
+                self.text.push(b' ');
+                self.text.extend_from_slice(message::subject(commit.message()));
+                self.text.push(b'\n');
+            }
+            visit(*id, &commit, short)?;
+        }
+        Ok(())
+    }
+
     fn begin(
         &self,
         ctx: &Context<'_>,
@@ -159,10 +178,19 @@ impl<H: HashKind> Todo<H> {
     }
 }
 
+/// Keep only the source fields that publication can still observe. The
+/// commit buffer itself is reused while planning the rest of the batch.
+pub(super) struct Step<H: HashKind> {
+    pub plan: super::plan::Prepared<H>,
+    pub author: Vec<u8>,
+    pub initial: bool,
+    pub title: Vec<u8>,
+}
+
 pub(super) struct Batch<H: HashKind> {
     initial: Vec<Id<H>>,
     pending: fori_diff::merge::Plan<H>,
-    plans: Vec<super::plan::Prepared<H>>,
+    plans: Vec<Step<H>>,
     todo: Todo<H>,
     defer: bool,
     refreshed: bool,
@@ -173,26 +201,42 @@ impl<H: HashKind> Batch<H> {
         machine: &Replay<'_, H>,
         tree: Id<H>,
         mut pending: fori_diff::merge::Plan<H>,
-        todo: Todo<H>,
+        mut todo: Todo<H>,
     ) -> Result<Self> {
         let initial: Vec<_> = pending.trees.keys().copied().collect();
         let attr_index = fori_index::Image::empty();
         let mut integrate = crate::merge::replay_trees(&ctx.repo, machine.objects, &attr_index, tree)?;
         let mut ours = tree;
         let mut plans = Vec::new();
-        for &(id, _) in &todo.steps {
-            let plan = super::plan::prepare(ctx, machine, ours, id, &mut pending, &mut integrate)?;
-            ours = plan.merged.root;
-            let clean = plan.merged.plan.clean();
-            plans.push(plan);
-            if !clean {
-                break;
+        let mut stopped = false;
+        todo.visit(machine, |id, commit, short| {
+            if !stopped {
+                let plan =
+                    super::plan::for_commit(ctx, machine, ours, (id, commit, short), &mut pending, &mut integrate)?;
+                stopped = !plan.merged.plan.clean();
+                let title = if stopped || ours == plan.merged.root {
+                    message::subject(commit.message()).to_vec()
+                } else {
+                    Vec::new()
+                };
+                let author = if machine.action == Action::Pick && !machine.opts.no_commit && !stopped {
+                    commit
+                        .headers()
+                        .find_map(|h| h.value(b"author"))
+                        .ok_or_else(|| Error::corrupt("missing author"))?
+                        .to_vec()
+                } else {
+                    Vec::new()
+                };
+                ours = plan.merged.root;
+                plans.push(Step { initial: plan.base == commit.tree, plan, author, title });
             }
-        }
+            Ok(())
+        })?;
         let mut defer = machine.action == Action::Pick
             && machine.opts.no_commit
             && plans.len() > 1
-            && plans.iter().all(|p| p.plain && p.merged.plan.clean() && p.output.is_empty());
+            && plans.iter().all(|p| p.plan.plain && p.plan.merged.plan.clean() && p.plan.output.is_empty());
         if defer {
             let hooks = fori_repo::Hooks::new(&ctx.repo)?;
             for event in ["post-index-change", "reference-transaction"] {
@@ -221,30 +265,30 @@ impl<H: HashKind> Batch<H> {
         }
         let mut blocked = todo.begin(ctx, machine, ready.tip, resuming, refreshed)?;
         let count = plans.len();
-        for (number, ((id, offset), plan)) in todo.steps.into_iter().zip(plans).enumerate() {
-            let plan = if todo.persist {
+        for (number, ((id, offset), step)) in todo.steps.into_iter().zip(plans).enumerate() {
+            let step = if todo.persist {
                 // Private -n trees have not reached the index. Revalidate
                 // exclusion at each step but keep the entire batch retryable.
                 let start = if defer { 0 } else { offset };
                 let remaining = todo.text.get(start..).ok_or_else(|| Error::corrupt("invalid todo position"))?;
-                let Publication::Running(plan) = TodoFile::Sequencer.prepare(remaining, plan).publish(ctx)? else {
+                let Publication::Running(step) = TodoFile::Sequencer.prepare(remaining, step).publish(ctx)? else {
                     return Err(Error::invalid(format!("{} failed", machine.action.command())));
                 };
-                plan
+                step
             } else {
-                plan
+                step
             };
             if let Some(path) = blocked.take() {
                 return Err(lock_failure(&path, machine.action));
             }
-            plan.install(machine.objects, &pending)?;
+            step.plan.install(machine.objects, &pending)?;
             if defer && number.saturating_add(1) < count {
                 // With -n and no observers, the intermediate trees are private.
                 // Keep the whole todo restartable until the one final checkout.
-                state::auto_merge(ctx, plan.merged.root, None)?;
+                state::auto_merge(ctx, step.plan.merged.root, None)?;
                 continue;
             }
-            let progress = ready.step(ctx, machine, id, plan)?;
+            let progress = ready.step(ctx, machine, id, step)?;
             if todo.persist {
                 let head =
                     machine.refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;

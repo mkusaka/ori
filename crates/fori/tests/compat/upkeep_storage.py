@@ -673,6 +673,19 @@ def check_gc_trace(repo, tool):
         assert lines[2] == b'trace: built-in: git pack-refs --all --prune', lines
         assert (b'trace: built-in: git reflog expire --all' in lines) != disable, lines
     del repo.env['GIT_TRACE'], repo.env['GIT_TRACE_BARE']
+    # t7900.80: reject unsupported task combinations before a detached
+    # re-exec can turn the refusal into a normal traced exit in the parent.
+    repo.env['GIT_TRACE2_EVENT'] = str(path)
+    args = ['-c', 'maintenance.gc.enabled=false', '-c', 'maintenance.loose-objects.enabled=true',
+            '-c', 'maintenance.incremental-repack.enabled=true', 'maintenance', 'run', '--detach']
+    for existing in (False, True):
+        path.unlink(missing_ok=True)
+        if existing:
+            path.write_bytes(b'prior\n')
+        code, out, err = repo.call(tool, args)
+        assert code and not out and b'not supported by fori yet: combined maintenance tasks' in err, (code, out, err)
+        assert path.read_bytes() == b'prior\n' if existing else not path.exists()
+    del repo.env['GIT_TRACE2_EVENT']
     repo.setup('fsck', '--full')
 
 

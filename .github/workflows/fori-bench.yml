@@ -34,7 +34,7 @@ jobs:
     timeout-minutes: 25
     strategy:
       # Runners are few and shared with other runs.
-      max-parallel: 10
+      max-parallel: ${{ (startsWith(github.ref_name, 'fori-ci/bench-compact-') || startsWith(github.ref_name, 'fori-ci/ops-compact-')) && 5 || 10 }}
       fail-fast: false
       matrix:
         # Verify the kernel split independently of the full replica queue.

@@ -28,12 +28,14 @@ fn split(path: &[u8]) -> Result<(&[u8], Option<&[u8]>)> {
     Ok((name, parts.next()))
 }
 
-fn validate(path: &[u8]) -> Result<()> {
-    RepoPath::new(path)?;
-    if path.iter().filter(|&&b| b == b'/').count() >= 128 {
-        return Err(Error::invalid("fast-import path too deep"));
-    }
-    Ok(())
+// Keep recursion (including Drop of a changed directory) independent of
+// the input depth. Only the top chunk stays expanded between commands.
+fn chunk(path: &[u8]) -> (&[u8], Option<&[u8]>) {
+    let Some((cut, _)) = path.iter().enumerate().filter(|(_, b)| **b == b'/').nth(95) else {
+        return (path, None);
+    };
+    let (prefix, tail) = path.split_at(cut);
+    (prefix, tail.strip_prefix(b"/"))
 }
 
 impl<H: HashKind> Tree<H> {
@@ -69,13 +71,43 @@ impl<H: HashKind> Tree<H> {
             };
             return Ok(());
         }
-        validate(path)?;
+        RepoPath::new(path)?;
         if item.is_some_and(|entry| entry.mode == 0o120000)
             && path.rsplit(|&b| b == b'/').next().is_some_and(|file| file.eq_ignore_ascii_case(b".gitmodules"))
         {
             return Err(Error::invalid(".gitmodules cannot be a symbolic link"));
         }
-        self.edit(objects, path, item)
+        let (prefix, Some(mut tail)) = chunk(path) else {
+            return self.edit(objects, path, item);
+        };
+        let mut parent = self.find(objects, prefix)?;
+        let mut spine = Vec::new();
+        let mut replacement = item;
+        loop {
+            let mut tree = match parent {
+                Some(entry) if entry.mode == DIR => Self::Stored(entry.id),
+                _ if item.is_none() => return Ok(()),
+                _ => Self::empty(),
+            };
+            let (part, rest) = chunk(tail);
+            spine.push((parent, part));
+            let Some(rest) = rest else { break };
+            parent = tree.find(objects, part)?;
+            tail = rest;
+        }
+        for (base, part) in spine.into_iter().rev() {
+            let mut tree = match base {
+                Some(entry) if entry.mode == DIR => Self::Stored(entry.id),
+                _ => Self::empty(),
+            };
+            tree.edit(objects, part, replacement)?;
+            replacement = if matches!(&tree, Self::Changed(dir) if dir.0.is_empty()) {
+                None
+            } else {
+                Some(Item { mode: DIR, id: tree.write(objects)? })
+            };
+        }
+        self.edit(objects, prefix, replacement)
     }
 
     fn edit(&mut self, objects: &mut Objects<'_, H>, path: &[u8], item: Option<Item<H>>) -> Result<()> {
@@ -114,9 +146,17 @@ impl<H: HashKind> Tree<H> {
 
     pub(super) fn lookup(&mut self, objects: &mut Objects<'_, H>, path: &[u8]) -> Result<Option<Item<H>>> {
         if !path.is_empty() {
-            validate(path)?;
+            RepoPath::new(path)?;
         }
-        self.find(objects, path)
+        let (prefix, mut tail) = chunk(path);
+        let mut found = self.find(objects, prefix)?;
+        while let Some(rest) = tail {
+            let Some(entry) = found.filter(|entry| entry.mode == DIR) else { return Ok(None) };
+            let (part, next) = chunk(rest);
+            found = Self::Stored(entry.id).find(objects, part)?;
+            tail = next;
+        }
+        Ok(found)
     }
 
     fn find(&mut self, objects: &mut Objects<'_, H>, path: &[u8]) -> Result<Option<Item<H>>> {

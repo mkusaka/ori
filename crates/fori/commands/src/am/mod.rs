@@ -373,13 +373,7 @@ impl<H: HashKind> Session<'_, H> {
             return Err(Error::invalid("No changes - did you forget to use 'git add'?"));
         }
         let committer = ctx.repo.config.committer()?;
-        let mut bytes = format!("tree {tree}\n").into_bytes();
-        if let Some(head) = self.head {
-            bytes.extend_from_slice(format!("parent {head}\n").as_bytes());
-        }
-        for part in [b"author ".as_slice(), &letter.author, b"\ncommitter ", &committer, b"\n\n", body] {
-            bytes.extend_from_slice(part);
-        }
+        let bytes = fori_history::encode_commit(tree, self.head.as_slice(), &letter.author, &committer, body);
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
         let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();
         let edit = Edit {

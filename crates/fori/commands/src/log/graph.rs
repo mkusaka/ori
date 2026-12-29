@@ -119,6 +119,39 @@ impl<H: HashKind> Graph<H> {
         body: &[u8],
         out: &mut Vec<u8>,
     ) -> Result<()> {
+        // A continuing single lane needs neither a routing table nor a new
+        // lane vector. Keep the general renderer for roots and transitions.
+        if let [parent] = parents
+            && let [lane] = self.lanes.as_mut_slice()
+            && lane.id == id
+            && !self.separate
+            && !body.is_empty()
+            && self.header.is_none_or(|len| len == body.len())
+        {
+            lane.id = *parent;
+            lane.color = self.color;
+            lane.merged = false;
+            self.header = None;
+            self.depth = 0;
+            self.cascade = false;
+            self.peek = None;
+            self.prior = 0;
+            self.last.clear();
+            self.spreading = false;
+            for (i, line) in body.split_inclusive(|&c| c == b'\n').enumerate() {
+                out.extend_from_slice(prefix);
+                if i == 0 {
+                    out.extend_from_slice(&[mark, b' ']);
+                } else if let Some(code) = self.colors.get(self.color) {
+                    out.extend_from_slice(code);
+                    out.extend_from_slice(b"|\x1b[m ");
+                } else {
+                    out.extend_from_slice(b"| ");
+                }
+                out.extend_from_slice(line);
+            }
+            return Ok(());
+        }
         let at = self.lanes.iter().position(|l| l.id == id).unwrap_or(self.lanes.len());
         let size = self.lanes.len().max(at + 1);
         let merge = parents.len() > 1;

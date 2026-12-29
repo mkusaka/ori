@@ -123,7 +123,7 @@ impl<'a, H: HashKind> Batch<'a, H> {
         let ignore = fori_repo::Ignore::open(&task.repo)?;
         let snapshot = Snapshot::<H>::read(&task.repo.layout.index_file)?;
         let mut cursor = snapshot.index.cursor();
-        let empty = work.vacating_child(path, |full, dir| {
+        let empty = work.vacating_child(path, task.migrate.is_some(), |full, dir| {
             let Some(local) = full.strip_prefix(path.as_bytes()).and_then(|s| s.strip_prefix(b"/")) else {
                 return false;
             };

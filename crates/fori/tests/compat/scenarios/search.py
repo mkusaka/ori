@@ -41,6 +41,12 @@ def sources(r):
                  ('--text', 'needle', '--', 'bin'), ('-IL', 'absent', '--', 'bin'),
                  ('-aI', 'needle'), ('-Ia', 'needle')]:
         yield step('grep', *args)
+    yield step('grep', 'needle', '--', 'HEAD')
+    r.cwd = r.root / 'd'
+    yield step('grep', '--full-name', 'needle')
+    yield step('grep', '--full-name', 'needle', 'HEAD', '--', '../a', '.')
+    yield step('grep', '--full-name', '--no-full-name', 'needle')
+    r.cwd = r.root
     r.setup('update-index', '--assume-unchanged', 'a')
     r.setup('update-index', '--skip-worktree', 'd/b')
     yield step('grep', 'needle')
@@ -115,6 +121,7 @@ def functions(r):
     yield step('grep', '--column', '-A1', '-m1', '-e', 'first', '-e', '{')
     yield step('grep', '-nW', 'needle')
     yield step('blame', '-L', ':first', '--', 'file')
+    yield step('blame', '--no-abbrev', '-s', '-L1,1', '-L3,3', 'HEAD', '--', 'file')
     yield step('blame', '-L', '/needle/,/second/', '--', 'file')
     yield step('blame', '-s', '--contents', '-', '--', 'file', data=b'new\nfirst()\n{\n')
     r.write('file', b'first()\n{\n  another;\n}\n')

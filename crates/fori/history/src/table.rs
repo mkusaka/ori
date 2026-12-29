@@ -130,6 +130,7 @@ type MissingParent<H> = fn(Id<H>, Id<H>) -> Error;
 
 pub struct History<'a, H: HashKind> {
     pub(crate) tree_filter: Option<Box<TreeFilter<'a, H>>>,
+    pub(crate) filter_prefixes: Vec<Vec<u8>>,
     pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
     reader: fori_odb::Reader<'a, H>,
     display_only: bool,
@@ -174,6 +175,7 @@ impl<'a, H: HashKind> History<'a, H> {
             reader: store.reader(),
             display_only: false,
             tree_filter: None,
+            filter_prefixes: Vec::new(),
             decorated: None,
             overrides,
             graph: None,
@@ -203,10 +205,18 @@ impl<'a, H: HashKind> History<'a, H> {
         self
     }
 
-    /// For pathspecs that cannot use Bloom filters, let the caller compare
-    /// whole trees under its own selection rules. Keep the revision engine
-    /// independent of worktree and index policy.
+    /// Compare whole trees under the caller's selection rules.
     pub fn filter_trees(&mut self, changed: impl FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a) {
+        self.filter_trees_with_prefixes(None, changed);
+    }
+
+    /// The prefixes, when supplied, must cover every possible match of the selection.
+    pub fn filter_trees_with_prefixes(
+        &mut self,
+        prefixes: Option<Vec<Vec<u8>>>,
+        changed: impl FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a,
+    ) {
+        self.filter_prefixes = prefixes.unwrap_or_default();
         self.tree_filter = Some(Box::new(changed));
     }
 

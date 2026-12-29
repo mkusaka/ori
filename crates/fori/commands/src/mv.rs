@@ -59,6 +59,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
+// A directory changes names once on disk. Keep every staged blob (and
+// any independent unstaged edits) rather than restaging the destination.
+fn directory_updates<H: HashKind>(
+    ctx: &Context<'_>,
+    base: &Snapshot<H>,
+    from: &[u8],
+    dest: &[u8],
+) -> Result<working::Updates<H>> {
+    let index = &base.index;
+    let entries = index.directory(from);
+    if entries.is_empty() || index.cursor().get(from, 0)?.is_some() {
+        return Err(Error::unsupported("move untracked directory or submodule"));
+    }
+    if dest.strip_prefix(from).is_some_and(|part| part.starts_with(b"/")) {
+        return Err(Error::invalid("can not move directory into itself"));
+    }
+    if !index.directory(dest).is_empty() || index.cursor().get(dest, 0)?.is_some() {
+        return Err(Error::unsupported("move onto tracked directory or file"));
+    }
+    let mut updates = working::Updates::for_image(base);
+    let mut path = dest.to_vec();
+    for pos in entries {
+        let slot = index.slot(pos).ok_or_else(|| Error::corrupt("missing move source"))?;
+        let entry = index.entry(slot)?;
+        if entry.mode == 0o160000 || entry.flags.skip_worktree {
+            return Err(Error::unsupported("move directory with submodule or sparse entry"));
+        }
+        let suffix = entry
+            .path
+            .strip_prefix(from)
+            .filter(|s| s.starts_with(b"/"))
+            .ok_or_else(|| Error::corrupt("move source path"))?;
+        path.truncate(dest.len());
+        path.extend_from_slice(suffix);
+        fori_core::RepoPath::new(&path)?;
+        let mut flags = entry.flags;
+        flags.fsmonitor_valid = false;
+        updates.push(entry.path, working::Action::Remove);
+        updates.push(&path, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+    }
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, index)?;
+    working::preflight_racy(base, &mut cleaner)?;
+    Ok(updates)
+}
+
 fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &[u8]) -> Result<ExitStatus> {
     let root = ctx.root()?;
     if from.is_empty() {
@@ -73,8 +118,12 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let src = work_path::parent(root, from)?;
     let stat =
         fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
-    if !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
-        return Err(Error::unsupported("move directory or submodule"));
+    let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
+    if directory && (opts.dry || opts.verbose || opts.force || ctx.repo.config.boolean("core.sparsecheckout", false)?) {
+        return Err(Error::unsupported("directory move with options or sparse checkout"));
+    }
+    if !directory && !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
+        return Err(Error::unsupported("move special file"));
     }
     let mut dest = to.to_vec();
     if to.is_empty() {
@@ -86,7 +135,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         {
             dest.push(b'/');
             dest.extend_from_slice(src.leaf.as_bytes());
-        } else if opts.destination_dir {
+        } else if opts.destination_dir && !directory {
             return Err(Error::invalid(format!(
                 "destination directory does not exist, source={}, destination={}/",
                 String::from_utf8_lossy(from),
@@ -120,6 +169,22 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
         return Err(Error::unsupported("move with sparse or unmerged index"));
+    }
+    if directory {
+        let updates = directory_updates(ctx, &base, from, &dest)?;
+        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_paths(ctx, || {
+            let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+            if stat.st_dev != now.st_dev || stat.st_ino != now.st_ino || stat.st_mode != now.st_mode {
+                return Err(Error::invalid("move source changed"));
+            }
+            fori_core::check_interrupt();
+            fs::renameat_with(&src.dir, src.leaf, &dst.dir, dst.leaf, RenameFlags::NOREPLACE)
+                .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+            Ok(Vec::new())
+        })?;
+        return Ok(ExitStatus::Success);
     }
     let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;
     let materialized = opts.sparse && ctx.repo.config.boolean("core.sparsecheckout", false)?;

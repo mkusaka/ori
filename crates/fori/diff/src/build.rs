@@ -66,6 +66,9 @@ fn record<H: HashKind>(
 impl<H: HashKind> State<'_, H> {
     fn verify(&mut self, store: &impl PublishTrees<H>) -> Result<()> {
         if !self.leaves.is_empty() {
+            // Repeated files and collapsed directories can share an object.
+            // Keep first-seen order for missing-object diagnostics.
+            self.leaves.dedup();
             store.verify(&self.leaves)?;
             self.leaves.clear();
         }

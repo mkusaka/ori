@@ -41,9 +41,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }
-    if (opts.amend && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
-        || ctx.storage()?.shared_repository != 0
-    {
+    ctx.storage()?;
+    if opts.amend && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()) {
         return Err(Error::unsupported("commit configuration"));
     }
     let mut pending = false;
@@ -59,7 +58,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     ] {
         let path = ctx.repo.layout.git_dir.join(state);
         if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-            if state == "MERGE_HEAD" && (args.is_empty() || (opts.supplied && !opts.edit)) {
+            if state == "MERGE_HEAD" && (args.is_empty() || !opts.edit) {
                 merge = Some(crate::bounded::Budget::new(4096).file(&path)?);
                 continue;
             }
@@ -352,7 +351,7 @@ fn record<H: HashKind>(
     if merge.is_some() && (replay.is_some() || head.id.is_none()) {
         return Err(Error::unsupported("overlapping merge state"));
     }
-    if merge.is_some() && !opts.supplied {
+    if merge.is_some() && opts.edit {
         return crate::sequence::continue_merge(ctx, &*refs);
     }
     if (replay.is_some() || merge.is_some())
@@ -420,7 +419,7 @@ fn record<H: HashKind>(
         author = picked.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
         opts.picked = true;
     }
-    if replay.is_some() && !opts.supplied {
+    if (replay.is_some() || merge.is_some()) && !opts.supplied {
         let message = crate::effects::message::Message::merge_text(ctx)?;
         reused.get_or_insert_with(Vec::new).extend_from_slice(&message);
     }
@@ -610,7 +609,7 @@ fn record<H: HashKind>(
         Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
         None if opts.supplied => Hook::PrepareMessage(index, message_arg),
         None if squash => Hook::SquashMessage(index, message_arg),
-        None if replay.is_some() => Hook::ResolutionMessage(index, message_arg),
+        None if replay.is_some() || merge.is_some() => Hook::ResolutionMessage(index, message_arg),
         None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
     };
     if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {
@@ -662,16 +661,8 @@ fn record<H: HashKind>(
         let _ = writeln!(std::io::stderr(), "Aborting commit due to empty commit message body.");
         return Ok(ExitStatus::Failure);
     }
-    let mut body = Vec::new();
-    writeln!(body, "tree {}", candidate.tree).map_err(output_error)?;
-    for parent in &parents {
-        writeln!(body, "parent {parent}").map_err(output_error)?;
-    }
-    for (key, value) in [(b"author ".as_slice(), author), (b"committer ", committer.clone())] {
-        body.extend_from_slice(key);
-        body.extend_from_slice(&value);
-        body.push(b'\n');
-    }
+    let mut body = Commit::prefix(candidate.tree, parents.iter().copied(), &author, &committer);
+    body.push(b'\n');
     if let Some(encoding) = &encoding {
         body.extend_from_slice(b"encoding ");
         body.extend_from_slice(encoding);

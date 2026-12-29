@@ -7,10 +7,13 @@ use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 mod comparison;
+mod headers;
 mod mime;
 use mime::{Disposition, Multipart};
 struct Mail<'a> {
     comparison: comparison::Comparison<'a>,
+    headers: headers::Headers,
+    always: bool,
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
@@ -18,6 +21,7 @@ struct Mail<'a> {
     quiet: bool,
     root: bool,
     number: Option<bool>,
+    start: usize,
     prefix: &'a [u8],
     signature: &'a [u8],
     limit: Option<usize>,
@@ -35,6 +39,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let prefix = ctx.repo.config.get("format.subjectprefix").unwrap_or(b"PATCH").to_vec();
     let mut opts = Mail {
         comparison: Default::default(),
+        headers: Default::default(),
+        always: false,
         multipart: None,
         numbered_files: false,
         suffix: b".patch",
@@ -42,6 +48,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         quiet: false,
         root: false,
         number: None,
+        start: 1,
         prefix: &prefix,
         signature: b"2.98.0",
         limit: None,
@@ -55,11 +62,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         diff: vec!["-p".into(), "--no-color".into(), "--no-textconv".into()],
         revs: Vec::new(),
     };
-    opts.comparison.configure(ctx)?;
+    opts.comparison.configure(ctx, &mut opts.headers)?;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--always" | b"--no-always" => opts.always = arg == "--always",
+            key @ (b"--no-to" | b"--no-cc" | b"--no-add-header") => opts.headers.reset(key),
+            key @ (b"--to" | b"--cc" | b"--add-header") => {
+                let value = iter.next().ok_or_else(|| Error::invalid("missing header value"))?;
+                opts.headers.add(key, value.as_bytes())?;
+            }
+            v if v.starts_with(b"--to=") || v.starts_with(b"--cc=") || v.starts_with(b"--add-header=") => {
+                let mut parts = v.splitn(2, |&c| c == b'=');
+                opts.headers.add(parts.next().unwrap_or_default(), parts.next().unwrap_or_default())?;
+            }
             b"--attach" | b"--inline" => {
                 let disposition = if arg == "--attach" { Disposition::Attachment } else { Disposition::Inline };
                 opts.multipart = Some(Multipart { disposition, boundary: b"2.98.0" });
@@ -89,6 +106,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--root" => opts.root = true,
             b"--zero-commit" => opts.zero = true,
             b"--numbered" | b"-n" => opts.number = Some(true),
+            b"--start-number" => {
+                opts.start =
+                    revision::number(iter.next().ok_or_else(|| Error::invalid("missing start number"))?.as_bytes())?;
+            }
+            v if let Some(start) = v.strip_prefix(b"--start-number=") => opts.start = revision::number(start)?,
             b"--no-numbered" | b"-N" => opts.number = Some(false),
             b"-k" | b"--keep-subject" => opts.keep = true,
             b"--no-signature" => opts.signature = b"",
@@ -100,7 +122,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.widths.push(arg.clone());
                 opts.stat = true;
             }
-            b"--no-renames" | b"--full-index" | b"-M" | b"--no-color" => opts.diff.push(arg.clone()),
+            b"--no-renames" | b"--full-index" | b"-M" | b"--no-color" | b"--no-prefix" | b"--default-prefix" => {
+                opts.diff.push(arg.clone())
+            }
             b"-o" | b"--output-directory" => {
                 opts.dir = Some(iter.next().ok_or_else(|| Error::invalid("missing output directory"))?.as_bytes())
             }
@@ -119,6 +143,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
         return Ok(ExitStatus::Usage);
     }
+    if opts.start == 0 || opts.start > i32::MAX as usize {
+        return Err(Error::unsupported("format-patch start number outside positive range"));
+    }
+    opts.number = opts.number.or(opts.comparison.numbered);
     if opts.suffix.len() > 64 || !opts.suffix.iter().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(c)) {
         return Err(Error::unsupported("patch suffix"));
     }
@@ -182,7 +210,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             let parent = commit.parents().next().map(|p| revision::tree(&store, p, &mut scratch)).transpose()?;
             let mut patch = Vec::new();
             diff.render(&store, minimum, parent, commit.tree, &mut patch)?;
-            if patch.is_empty() {
+            if patch.is_empty() && !opts.always {
                 continue;
             }
             if !opts.no_binary && patch.split(|&c| c == b'\n').any(|line| line.starts_with(b"Binary files ")) {
@@ -234,13 +262,17 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
-            let mut content = body.to_vec();
+            let mut content = Vec::new();
+            if opts.multipart.is_some() && (!body.is_empty() || !opts.stat) {
+                content.push(b'\n');
+            }
+            content.extend_from_slice(body);
             if !content.is_empty() && !content.ends_with(b"\n") {
                 content.push(b'\n');
             }
-            if opts.stat {
+            if opts.stat && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
-            } else if !content.is_empty() {
+            } else if !patch.is_empty() && !body.is_empty() {
                 content.push(b'\n');
             }
             let before_notes = content.len();
@@ -282,7 +314,13 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         }
     }
     let count = series.len();
-    let digits = count.to_string().len();
+    let last = opts
+        .start
+        .saturating_sub(1)
+        .checked_add(count)
+        .filter(|&n| n <= i32::MAX as usize)
+        .ok_or_else(|| Error::invalid("patch number overflow"))?;
+    let digits = last.to_string().len();
     let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
@@ -315,7 +353,8 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         ctx.cwd.clone()
     };
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
-        let n = if cover { index } else { index + 1 };
+        let is_cover = cover && index == 0;
+        let n = opts.start.saturating_sub(usize::from(cover)).saturating_add(index);
         header.extend_from_slice(b"\nSubject: ");
         if !opts.keep {
             header.push(b'[');
@@ -325,13 +364,14 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 header.extend_from_slice(v);
             }
             if numbered {
-                write!(header, " {n:0digits$}/{count}").map_err(output_error)?;
+                write!(header, " {n:0digits$}/{last}").map_err(output_error)?;
             }
             header.extend_from_slice(b"] ");
         }
         header.extend_from_slice(&title);
         header.push(b'\n');
-        let mime = opts.multipart.as_ref().filter(|_| n != 0);
+        opts.headers.append(&mut header);
+        let mime = opts.multipart.as_ref().filter(|_| !is_cover);
         if mime.is_none() {
             header.push(b'\n');
         }
@@ -365,7 +405,7 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 name.push(b'-');
             }
             write!(name, "{n:04}-").map_err(output_error)?;
-            let title = if n == 0 { b"cover-letter".to_vec() } else { title };
+            let title = if is_cover { b"cover-letter".to_vec() } else { title };
             let mut gap = false;
             for b in title {
                 if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {
@@ -391,8 +431,11 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                     .pop()
                     .and_then(|offset| content.split_at_checked(offset))
                     .ok_or_else(|| Error::invalid("missing MIME part"))?;
+                if n > opts.start {
+                    ctx.out.write_all(b"\n").map_err(output_error)?;
+                }
                 ctx.out.write_all(&header).map_err(output_error)?;
-                mime.write(ctx.out, &name, text, patch)?;
+                mime.write(ctx.out, if opts.stat { &name } else { &[] }, text, patch)?;
                 continue;
             }
             let path = directory.join(std::ffi::OsStr::from_bytes(&name));

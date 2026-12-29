@@ -349,33 +349,10 @@ fn prune<H: HashKind>(
             }
         }
     } else if regular(&cache, true)? {
-        let days = |key: &str, default| {
-            let n = match ctx.repo.config.get(key) {
-                Some(b"now") => 0,
-                Some(b"never") => return Ok(u64::MAX),
-                Some(v) if v.ends_with(b".days.ago") || v.ends_with(b".day.ago") => {
-                    fori_repo::config_integer(v.split(|&b| b == b'.').next().unwrap_or_default())?
-                }
-                _ => ctx.repo.config.integer(key, default)?,
-            };
-            u64::try_from(n).map_err(|_| Error::invalid("negative rerere expiry"))
-        };
-        let resolved = days("gc.rerereresolved", 60)?;
-        let unresolved = days("gc.rerereunresolved", 15)?;
-        for dir in fs::read_dir(&cache).map_err(|e| Error::io("read", &cache, e))? {
-            let dir = dir.map_err(|e| Error::io("read", &cache, e))?;
-            let Some(id) = Id::<H>::from_hex(dir.file_name().as_bytes()) else { continue };
-            for variant in variants(&dir.path())? {
-                let key = Key { id, variant };
-                let post = key.file(&cache, "postimage");
-                let (file, age) =
-                    if regular(&post, false)? { (post, resolved) } else { (key.file(&cache, "preimage"), unresolved) };
-                let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| Error::io("stat", &file, e))?;
-                if modified.elapsed().is_ok_and(|t| t.as_secs() > age.saturating_mul(86400)) {
-                    delete.push(key);
-                }
-            }
-        }
+        visit_stale(ctx, &cache, false, |key| {
+            delete.push(key);
+            false
+        })?;
     }
     for key in delete {
         for kind in ["preimage", "postimage", "thisimage"] {
@@ -387,6 +364,63 @@ fn prune<H: HashKind>(
         remove(path)?;
     }
     Ok(())
+}
+
+pub(crate) fn gc_needed<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
+    let limit = ctx.repo.config.integer("maintenance.rerere-gc.auto", 512)?;
+    if limit <= 0 {
+        return Ok(limit < 0);
+    }
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    if !regular(&cache, true)? {
+        return Ok(false);
+    }
+    // Git rerere_gc_needed samples one of 256 prefixes. Count variants,
+    // not directories, and stop as soon as the estimate reaches the limit.
+    let mut remaining = limit;
+    visit_stale::<H>(ctx, &cache, true, |_| {
+        remaining -= 256;
+        remaining <= 0
+    })
+}
+
+fn visit_stale<H: HashKind>(
+    ctx: &Context<'_>,
+    cache: &Path,
+    sample: bool,
+    mut stop: impl FnMut(Key<H>) -> bool,
+) -> Result<bool> {
+    let days = |key: &str, default| {
+        let n = match ctx.repo.config.get(key) {
+            Some(b"now") => 0,
+            Some(b"never") => return Ok(u64::MAX),
+            Some(v) if v.ends_with(b".days.ago") || v.ends_with(b".day.ago") => {
+                fori_repo::config_integer(v.split(|&b| b == b'.').next().unwrap_or_default())?
+            }
+            _ => ctx.repo.config.integer(key, default)?,
+        };
+        u64::try_from(n).map_err(|_| Error::invalid("negative rerere expiry"))
+    };
+    let resolved = days("gc.rerereresolved", 60)?;
+    let unresolved = days("gc.rerereunresolved", 15)?;
+    for dir in fs::read_dir(cache).map_err(|e| Error::io("read", cache, e))? {
+        let dir = dir.map_err(|e| Error::io("read", cache, e))?;
+        if sample && !dir.file_name().as_bytes().starts_with(b"17") {
+            continue;
+        }
+        let Some(id) = Id::<H>::from_hex(dir.file_name().as_bytes()) else { continue };
+        for variant in variants(&dir.path())? {
+            let key = Key { id, variant };
+            let post = key.file(cache, "postimage");
+            let (file, age) =
+                if regular(&post, false)? { (post, resolved) } else { (key.file(cache, "preimage"), unresolved) };
+            let modified = file.metadata().and_then(|m| m.modified()).map_err(|e| Error::io("stat", &file, e))?;
+            if modified.elapsed().is_ok_and(|t| t.as_secs() > age.saturating_mul(86400)) && stop(key) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn store(path: &Path, data: &[u8]) -> Result<()> {
@@ -408,15 +442,26 @@ pub(crate) fn preflight_commit<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     for name in entries.keys() {
-        marker(ctx, &cleaner.checkout_attributes(name)?)?;
+        replay_driver(ctx, &cleaner.checkout_attributes(name)?)?;
         if auto && cleaner.stat(name)?.is_some() {
             cleaner.preflight(name)?;
         }
     }
     Ok(())
 }
+fn replay_driver<'a>(ctx: &'a Context<'_>, attrs: &fori_repo::Resolved<'_>) -> Result<(u16, Option<&'a [u8]>)> {
+    use fori_diff::merge::MergeDriver;
+    let selection = crate::merge::selection(attrs, &ctx.repo.config, Some(&ctx.repo.config))?;
+    let command = match selection.driver {
+        MergeDriver::Custom(command) => Some(command),
+        MergeDriver::Text => None,
+        _ => return Err(Error::unsupported("non-text rerere merge driver")),
+    };
+    Ok((selection.marker_size, command))
+}
+
 fn marker(ctx: &Context<'_>, attrs: &fori_repo::Resolved<'_>) -> Result<u16> {
-    let selection = crate::merge::select(attrs, &ctx.repo.config)?;
+    let selection = crate::merge::selection(attrs, &ctx.repo.config, None)?;
     if !matches!(selection.driver, fori_diff::merge::MergeDriver::Text) {
         return Err(Error::unsupported("non-text rerere merge driver"));
     }
@@ -451,11 +496,11 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
         fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut files = Vec::new();
     for name in names {
-        let width = marker(ctx, &cleaner.checkout_attributes(name)?)?;
+        let (width, command) = replay_driver(ctx, &cleaner.checkout_attributes(name)?)?;
         if auto && cleaner.stat(name)?.is_some() {
             cleaner.preflight(name)?;
         }
-        files.push((RepoPath::new(name)?, width));
+        files.push((RepoPath::new(name)?, width, command));
     }
     let lock = timeout(ctx)?.take(&path)?;
     if load::<H>(&path)? != before {
@@ -468,7 +513,7 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
     let mut canonical = Vec::new();
     let mut normalizer = Normalizer::default();
     let mut merger = Merger::default();
-    for (repo_path, width) in files {
+    for (repo_path, width, command) in files {
         let name = repo_path.as_bytes();
         if !cleaner.read_raw(name, &mut raw)? {
             continue;
@@ -515,7 +560,26 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
                 continue;
             }
             store(&key.file(&cache, "thisimage"), &canonical)?;
-            let outcome = merger.merge(&read(&pre)?, &canonical, &read(&post)?, Settings::low_level());
+            let base = read(&pre)?;
+            let resolution = read(&post)?;
+            let outcome = if let Some(script) = command {
+                let input = fori_diff::merge::DriverInput {
+                    path: name,
+                    labels: [b"", b"", b""],
+                    data: [&base, &canonical, &resolution],
+                    marker_size: width,
+                    virtual_base: false,
+                };
+                match crate::effects::driver::run(ctx.root()?, script, input) {
+                    Ok(result) => result,
+                    Err(error) => {
+                        eprintln!("error: {error}");
+                        continue;
+                    }
+                }
+            } else {
+                merger.merge(&base, &canonical, &resolution, Settings::low_level())
+            };
             if outcome.conflicts != 0 || outcome.binary {
                 continue;
             }

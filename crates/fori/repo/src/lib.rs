@@ -4,7 +4,7 @@ mod attributes;
 mod child;
 mod config;
 mod date;
-pub use date::parse as parse_date;
+pub use date::{parse as parse_date, unit_seconds};
 mod hooks;
 mod identity;
 pub fn hostname() -> Option<std::ffi::OsString> {

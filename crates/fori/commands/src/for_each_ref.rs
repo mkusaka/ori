@@ -458,6 +458,9 @@ fn list<H: HashKind>(
         writeln!(std::io::stderr().lock(), "warning: ignoring {issue} {}", String::from_utf8_lossy(name))
             .map_err(crate::output_error)?;
     }
+    // Like ref-filter's gentle commit lookup, omit missing tips before
+    // computing column widths. Plain listings need only the ref names.
+    let needs_commit = branches.is_some_and(crate::branch::List::needs_commit) || !tests.is_empty();
     let mut rows = Vec::new();
     let extra =
         detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
@@ -484,15 +487,22 @@ fn list<H: HashKind>(
         // Cached peel data is not proof that the named object still exists.
         // Keep objectname-only listings cheap, but verify on the first * atom.
         let mut row = Row { name, symref, id, peeled: None, key_start: 0, width: 0 };
-        if !points.is_empty() || !tests.is_empty() {
-            let (tip, kind, hit) = reader.objects.peel(id, &points).map_err(|e| missing_object(e, name))?;
+        if !points.is_empty() || needs_commit {
+            let (tip, kind, hit) = match reader.objects.peel(id, &points) {
+                Err(e) if points.is_empty() && matches!(e.reason(), fori_core::Reason::Missing(_)) => continue,
+                Err(e) => return Err(missing_object(e, name)),
+                Ok(result) => result,
+            };
+            if needs_commit && kind != ObjectKind::Commit {
+                continue;
+            }
             row.peeled = Some(tip);
             if !points.is_empty() && !hit {
                 continue;
             }
             if let Some(history) = &mut reader.history
                 && !tests.is_empty()
-                && (kind != ObjectKind::Commit || !matches_history(history, tip, &tests, q.tags.is_some())?)
+                && !matches_history(history, tip, &tests, q.tags.is_some())?
             {
                 continue;
             }

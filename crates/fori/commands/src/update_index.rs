@@ -284,8 +284,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
                 if !opts.add && base.index.cursor().get(path, 0)?.is_none() {
                     return Err(Error::invalid("missing --add option"));
                 }
-                if !opts.replace && !base.index.directory(path).is_empty() {
-                    return Err(Error::invalid("missing --replace option"));
+                if !opts.replace {
+                    check_collision(&base, path, Operation::Cache)?;
                 }
                 updates.push(path, Action::Stage(0, id, mode, Default::default(), Default::default()));
             }
@@ -401,6 +401,30 @@ fn empty_cache<H: HashKind>(ctx: &Context<'_>) -> Result<fori_work::CacheUpdate>
     Ok(fori_work::CacheUpdate::Replace(UntrackedBuilder::new(header)?.finish()?))
 }
 
+// The shared stage writer resolves D/F conflicts by replacing the old
+// entries. Plumbing requires explicit --replace before it may do that.
+fn check_collision<H: HashKind>(base: &Snapshot<H>, path: &[u8], op: Operation) -> Result<()> {
+    let mut cursor = base.index.cursor();
+    let mut conflict = !base.index.directory(path).is_empty();
+    for (i, &byte) in path.iter().enumerate() {
+        if byte == b'/' && cursor.get(path.split_at(i).0, 0)?.is_some() {
+            conflict = true;
+            break;
+        }
+    }
+    if !conflict {
+        return Ok(());
+    }
+    let path = String::from_utf8_lossy(path);
+    eprintln!("error: '{path}' appears as both a file and as a directory");
+    eprintln!("error: {path}: cannot add to the index - missing --add option?");
+    Err(Error::invalid(if op == Operation::Cache {
+        format!("git update-index: --cacheinfo cannot add {path}")
+    } else {
+        format!("Unable to process path {path}")
+    }))
+}
+
 fn work<H: HashKind>(
     ctx: &mut Context<'_>,
     base: Snapshot<H>,
@@ -513,6 +537,7 @@ fn work<H: HashKind>(
                     String::from_utf8_lossy(&path)
                 )));
             }
+            Ok(_) if !tracked && !opts.replace => check_collision(&base, &path, Operation::Work)?,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && opts.chmod.is_some() && opts.remove => {
                 return Err(Error::unsupported("chmod of missing path"));
             }

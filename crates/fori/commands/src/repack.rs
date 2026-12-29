@@ -368,10 +368,12 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
     {
         return Err(Error::unsupported("bitmap layout"));
     }
-    if storage.shared_repository != 0
-        || cfg.get("pack.packsizelimit").is_some()
-        || cfg.get("repack.packkeptobjects").is_some()
-    {
+    // Plain incremental repacks publish only through install_rows and
+    // write_info, both of which apply the repository's shared mode.
+    if storage.shared_repository != 0 && (opts.selection != Selection::Incremental || opts.delete || opts.midx) {
+        return Err(Error::unsupported("shared repack layout"));
+    }
+    if cfg.get("pack.packsizelimit").is_some() || cfg.get("repack.packkeptobjects").is_some() {
         return Err(Error::unsupported("repack layout settings"));
     }
     if ctx.repo.layout.precious_objects && opts.delete || crate::fsck::has_promisor(ctx)? {
@@ -748,6 +750,7 @@ pub(super) fn loose_objects<H: HashKind>(
     if task.child {
         crate::maintenance::background::release(None)?;
     }
+    let _task = fori_core::trace::region("maintenance", "loose-objects");
     prune_packed::duplicates::<H>(ctx, false)?;
     if !ids.is_empty() {
         if !task.quiet && crate::maintenance::show_progress(start) {
@@ -840,6 +843,7 @@ fn apply<H: HashKind>(
     };
     let mut replacements = Vec::new();
     if !plan.old.is_empty() {
+        let check = fori_core::trace::region("fori-repack", "replacement-check");
         let mut inventory = catalogs::<H>(&dir)?;
         let expected = installed
             .iter()
@@ -877,6 +881,8 @@ fn apply<H: HashKind>(
             }
             replacements.push(new);
         }
+        drop(check);
+        let _phase = fori_core::trace::region("fori-repack", "retire");
         let published = match plan.existing {
             Some(index) => index.invalidate(&dir, &plan.old)?,
             None => published,
@@ -891,6 +897,7 @@ fn apply<H: HashKind>(
         }
     }
     if opts.delete {
+        let _phase = fori_core::trace::region("fori-repack", "prune-packed");
         prune_packed::duplicates_with(ctx, false, replacements)?;
     }
     if opts.server {

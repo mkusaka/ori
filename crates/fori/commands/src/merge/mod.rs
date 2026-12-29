@@ -75,6 +75,7 @@ pub(super) fn settings(config: &Config) -> Result<Options<'static>> {
 
 struct Source<'a, 'out, H: HashKind, F> {
     objects: &'a ObjectStore<H>,
+    driver_root: Option<&'a std::path::Path>,
     pending: Option<&'a merge::Plan<H>>,
     children: Option<children::Children<'a, 'out, H>>,
     attrs: RefCell<F>,
@@ -89,7 +90,11 @@ impl<H: HashKind, F> ReadTrees<H> for Source<'_, '_, H, F> {
         stage::Store(self.objects).read_tree(id, out)
     }
 }
-impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects<H> for Source<'_, '_, H, F> {
+impl<'a, H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'a>>> merge::Objects<H> for Source<'a, '_, H, F> {
+    fn custom(&self, command: &[u8], input: merge::DriverInput<'_>) -> Result<fori_diff::text::merge::Outcome> {
+        let root = self.driver_root.ok_or_else(|| Error::unsupported("custom merge driver"))?;
+        crate::effects::driver::run(root, command, input)
+    }
     fn read_blob(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if let Some(data) = self.pending.and_then(|p| p.blobs.get(&id)) {
             out.clear();
@@ -117,7 +122,15 @@ pub(super) fn read_blob<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, out: &
     }
 }
 
-pub(super) fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Result<Attributes<'static>> {
+fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Result<Attributes<'static>> {
+    selection(resolved, config, None)
+}
+
+pub(super) fn selection<'a>(
+    resolved: &fori_repo::Resolved<'_>,
+    config: &Config,
+    external: Option<&'a Config>,
+) -> Result<Attributes<'a>> {
     let driver = match resolved.get(b"merge") {
         Attribute::Unset => MergeDriver::Binary,
         Attribute::Set => MergeDriver::Text,
@@ -125,7 +138,17 @@ pub(super) fn select(resolved: &fori_repo::Resolved<'_>, config: &Config) -> Res
             None | Some(b"text") => MergeDriver::Text,
             Some(b"union") => MergeDriver::Union,
             Some(b"binary") => MergeDriver::Binary,
-            _ => return Err(Error::unsupported("custom merge driver")),
+            Some(name) => {
+                let config = external.ok_or_else(|| Error::unsupported("custom merge driver"))?;
+                let name = std::str::from_utf8(name).map_err(|_| Error::unsupported("merge driver name"))?;
+                if config.raw(&format!("merge.{name}.recursive")).is_some() {
+                    return Err(Error::unsupported("recursive merge driver override"));
+                }
+                let command = config
+                    .get(&format!("merge.{name}.driver"))
+                    .ok_or_else(|| Error::unsupported("custom merge driver"))?;
+                MergeDriver::Custom(command)
+            }
         },
     };
     let marker_size = match resolved.get(b"conflict-marker-size") {
@@ -204,8 +227,15 @@ pub(super) fn integrate<H: HashKind>(
         .map(|_| fori_work::Cleaner::with_blobs(&ctx.repo, &index, |id, buf| objects.read(id, buf).map(|_| ())))
         .transpose()?;
     let mut bare = if cleaner.is_none() { Some(fori_repo::Attributes::open(&ctx.repo)?) } else { None };
+    // Only actual two-head merges with a worktree can run a driver.
+    // In-memory tree queries and replay planning must remain effect free.
+    let driver_root = match input {
+        Input::Resolved(..) => ctx.repo.layout.worktree.as_deref(),
+        _ => None,
+    };
     let source = Source {
         objects,
+        driver_root,
         pending: None,
         children: Some(children::Children::new(ctx)),
         attrs: RefCell::new(|path: &[u8]| {
@@ -216,7 +246,7 @@ pub(super) fn integrate<H: HashKind>(
                 (_, Some(a)) => a.query(path, false),
                 _ => return Err(Error::invalid("missing attribute source")),
             };
-            select(&attrs, &ctx.repo.config)
+            selection(&attrs, &ctx.repo.config, driver_root.map(|_| &ctx.repo.config))
         }),
     };
     let ([a, b], unrelated, resolved) = match input {
@@ -284,6 +314,7 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
         let mut rules = rules::Rules::new(disk, trees[1]);
         let source = Source {
             objects,
+            driver_root: None,
             pending: Some(pending),
             children: None,
             attrs: RefCell::new(|path: &[u8]| {

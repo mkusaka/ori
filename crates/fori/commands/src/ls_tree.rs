@@ -172,8 +172,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSta
         line: Vec::new(),
         buffers: vec![scratch],
     };
-    listing.walk(tree, 0)?;
-    Ok(ExitStatus::Success)
+    let limit = usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
+        .map_err(|_| Error::invalid("invalid maximum tree depth"))?;
+    listing.walk(tree, limit)
 }
 
 struct Listing<'a, H: HashKind> {
@@ -192,48 +193,68 @@ struct Listing<'a, H: HashKind> {
 }
 
 impl<H: HashKind> Listing<'_, H> {
-    fn walk(&mut self, tree: Id<H>, depth: usize) -> Result<()> {
-        if depth >= 128 {
-            return Err(Error::invalid("tree too deep"));
-        }
-        let mut data = self.buffers.pop().unwrap_or_default();
-        if self.objects.read(&tree, &mut data)? != ObjectKind::Tree {
-            return Err(Error::corrupt("expected tree"));
-        }
-        let base = self.path.len();
-        for entry in TreeIter::<H>::new(&data) {
-            let entry = entry?;
-            self.path.truncate(base);
-            self.path.extend_from_slice(entry.name);
-            let dir = entry.item.mode == 0o040000;
-            let mut selected = self.specs.is_empty();
-            let mut descend = dir && self.opts.recurse;
-            for spec in &self.specs {
-                let path = self.path.as_slice();
-                if dir && spec.strip_prefix(path).is_some_and(|tail| tail.starts_with(b"/")) {
-                    selected = true;
-                    descend = true;
-                } else if spec.is_empty()
-                    || path
-                        .strip_prefix(spec.as_slice())
-                        .is_some_and(|tail| tail.is_empty() || spec.ends_with(b"/") || tail.starts_with(b"/"))
-                {
-                    selected = true;
+    fn walk(&mut self, tree: Id<H>, limit: usize) -> Result<ExitStatus> {
+        let mut parents = Vec::new();
+        let mut next = Some(tree);
+        'walk: loop {
+            let (data, base, resume) = if let Some(id) = next.take() {
+                if parents.len() > limit {
+                    eprintln!("error: exceeded maximum allowed tree depth");
+                    return Ok(ExitStatus::Failure);
+                }
+                let mut data = self.buffers.pop().unwrap_or_default();
+                if self.objects.read(&id, &mut data)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected tree"));
+                }
+                (data, self.path.len(), None)
+            } else if let Some(parent) = parents.pop() {
+                parent
+            } else {
+                return Ok(ExitStatus::Success);
+            };
+            // Replay just the directory record so the iterator still checks
+            // ordering against the next sibling after a descent.
+            let mut rows =
+                TreeIter::<H>::new(data.get(resume.unwrap_or(0)..).ok_or_else(|| Error::corrupt("tree offset"))?);
+            if resume.is_some() {
+                rows.next().transpose()?;
+            }
+            while rows.remaining() != 0 {
+                let offset = data.len().saturating_sub(rows.remaining());
+                let entry = rows.next().ok_or_else(|| Error::corrupt("tree entry"))??;
+                self.path.truncate(base);
+                self.path.extend_from_slice(entry.name);
+                let dir = entry.item.mode == 0o040000;
+                let mut selected = self.specs.is_empty();
+                let mut descend = dir && self.opts.recurse;
+                for spec in &self.specs {
+                    let path = self.path.as_slice();
+                    if dir && spec.strip_prefix(path).is_some_and(|tail| tail.starts_with(b"/")) {
+                        selected = true;
+                        descend = true;
+                    } else if spec.is_empty()
+                        || path
+                            .strip_prefix(spec.as_slice())
+                            .is_some_and(|tail| tail.is_empty() || spec.ends_with(b"/") || tail.starts_with(b"/"))
+                    {
+                        selected = true;
+                    }
+                }
+                if !selected {
+                    continue;
+                }
+                if (!descend || self.opts.show_trees) && (dir || entry.item.mode == 0o160000 || !self.opts.trees_only) {
+                    self.emit(entry.item)?;
+                }
+                if descend {
+                    self.path.push(b'/');
+                    next = Some(entry.item.id);
+                    parents.push((data, base, Some(offset)));
+                    continue 'walk;
                 }
             }
-            if !selected {
-                continue;
-            }
-            if (!descend || self.opts.show_trees) && (dir || entry.item.mode == 0o160000 || !self.opts.trees_only) {
-                self.emit(entry.item)?;
-            }
-            if descend {
-                self.path.push(b'/');
-                self.walk(entry.item.id, depth + 1)?;
-            }
+            self.buffers.push(data);
         }
-        self.buffers.push(data);
-        Ok(())
     }
 
     fn emit(&mut self, item: Item<H>) -> Result<()> {

@@ -2,12 +2,14 @@
 //! which directories will be empty before unlinking anything, so -n and -f
 //! report the same roots. Never recursively delete an unexamined subtree.
 use super::{Context, FileStat, HashKind, Options, Snapshot, work_path};
+use crate::effects::clean::{Contents, Scope};
 use fori_core::{Error, Result};
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Dir, FileType, Mode, OFlags},
     io::Errno,
 };
+use std::collections::BTreeSet;
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 const OPEN: OFlags = OFlags::RDONLY.union(OFlags::DIRECTORY).union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC);
@@ -16,6 +18,7 @@ pub(super) struct Directory {
     pub(super) name: Vec<u8>,
     device: i128,
     inode: u64,
+    contents: Option<Contents>,
 }
 pub(super) fn unreadable(root: &Path, name: &[u8]) -> Result<Option<Directory>> {
     let p = work_path::parent(root, name)?;
@@ -26,6 +29,7 @@ pub(super) fn unreadable(root: &Path, name: &[u8]) -> Result<Option<Directory>> 
         .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
     Ok((FileType::from_raw_mode(stat.st_mode) == FileType::Directory).then(|| Directory {
         name: name.to_vec(),
+        contents: None,
         device: i128::from(stat.st_dev),
         inode: stat.st_ino,
     }))
@@ -45,6 +49,10 @@ pub(super) fn protect_cwd(dirs: &mut Vec<Directory>) -> Result<bool> {
     Ok(true)
 }
 impl Directory {
+    pub(super) fn links(&self) -> impl Iterator<Item = (i128, u64)> + '_ {
+        self.contents.iter().flat_map(Contents::links)
+    }
+
     pub(super) fn remove(&self, root: &Path) -> Result<()> {
         let p = work_path::parent(root, &self.name)?;
         let stat = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
@@ -55,6 +63,14 @@ impl Directory {
         {
             return Err(Error::invalid("directory changed before removal"));
         }
+        if let Some(contents) = &self.contents {
+            contents.remove(&p.dir, p.leaf)?;
+            let after = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
+            if after.st_dev != stat.st_dev || after.st_ino != stat.st_ino {
+                return Err(Error::invalid("nested repository replaced during clean"));
+            }
+        }
         fs::unlinkat(&p.dir, p.leaf, AtFlags::REMOVEDIR).map_err(|e| Error::io("remove directory", p.leaf, e.into()))
     }
 }
@@ -64,6 +80,7 @@ struct Walk<'a, H: HashKind> {
     opts: &'a Options,
     rules: &'a fori_repo::Ignore,
     files: &'a [(&'a [u8], FileStat)],
+    nested: &'a BTreeSet<&'a [u8]>,
     dirs: Vec<Directory>,
     path: Vec<u8>,
     visited: usize,
@@ -126,22 +143,40 @@ impl<H: HashKind> Walk<'_, H> {
             }
             let child =
                 fs::openat(fd, leaf, OPEN, Mode::empty()).map_err(|e| Error::io("open directory", leaf, e.into()))?;
-            match fs::statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW) {
-                Err(Errno::NOENT) => (),
-                Ok(_) => {
-                    empty = false;
-                    continue;
-                }
-                Err(e) => return Err(Error::io("inspect nested repository", leaf, e.into())),
-            }
-            let removable = self.visit(&child, depth + 1)?;
             self.path.push(b'/');
             let tracked = !self.base.index.directory(&self.path).is_empty();
             let protected = prefix.starts_with(&self.path);
             self.path.pop();
-            if removable && selected && !tracked && !protected && (!self.opts.ignored || ignored) {
+            let eligible = selected && !tracked && !protected && (!self.opts.ignored || ignored);
+            let mut contents = None;
+            let removable = match fs::statat(&child, ".git", AtFlags::SYMLINK_NOFOLLOW) {
+                Err(Errno::NOENT) => self.visit(&child, depth + 1)?,
+                Ok(_)
+                    if eligible
+                        && !self.opts.interactive
+                        && !self.opts.ignored
+                        && self.opts.excludes.is_none()
+                        && self.base.index.conflicts().len() == 0 =>
+                {
+                    if self.nested.contains(self.path.as_slice()) {
+                        if self.opts.force > 1 {
+                            contents = Some(
+                                Contents::inspect(&self.repo.layout, &child, Scope::DoubleForce)?
+                                    .ok_or_else(|| Error::unsupported("protected nested repository"))?,
+                            );
+                        }
+                    } else {
+                        contents = Contents::inspect(&self.repo.layout, &child, Scope::InvalidMarker)?;
+                    }
+                    contents.is_some()
+                }
+                Ok(_) => false,
+                Err(e) => return Err(Error::io("inspect nested repository", leaf, e.into())),
+            };
+            if removable && eligible {
                 self.dirs.push(Directory {
                     name: self.path.clone(),
+                    contents,
                     device: i128::from(stat.st_dev),
                     inode: stat.st_ino,
                 });
@@ -159,6 +194,7 @@ pub(super) fn plan<H: HashKind>(
     base: &Snapshot<H>,
     files: &[(&[u8], FileStat)],
     rules: &fori_repo::Ignore,
+    nested: &BTreeSet<&[u8]>,
 ) -> Result<Vec<Directory>> {
     if !opts.dirs && opts.implicit() {
         return Ok(Vec::new());
@@ -166,7 +202,8 @@ pub(super) fn plan<H: HashKind>(
     let root = ctx.root()?;
     let fd = fs::open(root, OPEN, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
     let _region = fori_core::trace::region("dir", "read_directory");
-    let mut walk = Walk { repo: &ctx.repo, base, opts, rules, files, dirs: Vec::new(), path: Vec::new(), visited: 0 };
+    let mut walk =
+        Walk { repo: &ctx.repo, base, opts, rules, files, nested, dirs: Vec::new(), path: Vec::new(), visited: 0 };
     walk.visit(&fd, 0)?;
     fori_core::trace::number("read_directory", "directories-visited", walk.visited);
     Ok(walk.dirs)

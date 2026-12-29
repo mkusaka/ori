@@ -286,8 +286,9 @@ pub(crate) fn checkout<'a, H: HashKind>(
     admin: PathBuf,
     quiet: bool,
     target: Option<fori_core::Id<H>>,
+    filter: Option<fori_net::protocol::BlobFilter>,
 ) -> Result<Context<'a>> {
-    install(standalone, url, dest, admin, quiet, target.map_or(Target::None, Target::Pinned), None)
+    install(standalone, url, dest, admin, quiet, target.map_or(Target::None, Target::Pinned), filter)
 }
 
 enum Target<H: HashKind> {

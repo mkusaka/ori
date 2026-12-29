@@ -45,6 +45,33 @@ struct Options<'a> {
     checkout: bool,
     plain_create: bool,
     recurse: bool,
+    bisect: Option<Bisect>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Bisect {
+    Preview,
+    Move,
+    Reset,
+}
+
+pub(super) fn bisect(ctx: &mut Context<'_>, name: &[u8], phase: Bisect) -> Result<ExitStatus> {
+    if name.is_empty()
+        || name.starts_with(b"-")
+        || ctx.repo.config.boolean("submodule.recurse", false)?
+        || ctx.repo.config.boolean("core.sparsecheckout", false)?
+    {
+        return Err(Error::unsupported("bisect checkout target or worktree"));
+    }
+    let opts = Options {
+        name: Some(name),
+        quiet: phase != Bisect::Reset,
+        checkout: true,
+        guess: Some(false),
+        bisect: Some(phase),
+        ..Options::default()
+    };
+    checked_switch(ctx, opts)
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -228,6 +255,10 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     {
         return Err(Error::unsupported("sparse or recursive branch checkout"));
     }
+    checked_switch(ctx, opts)
+}
+
+fn checked_switch(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     for file in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -245,7 +276,7 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], checkout: bool) -> Result<Exi
     }
     // Bisect drives checkout itself. Its state belongs to bisect, not to
     // the branch transition; only switch warns about it.
-    if !checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
+    if !opts.checkout && ctx.repo.layout.git_dir.join("BISECT_LOG").is_file() {
         eprintln!("warning: you are switching branch while bisecting");
     }
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -324,7 +355,10 @@ fn resolve<H: HashKind>(
     } else {
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
-    if let Some(name) = branch.as_deref().filter(|name| *name != old.name) {
+    // Bisect reset returns to the original branch with --ignore-other-worktrees.
+    if opts.bisect != Some(Bisect::Reset)
+        && let Some(name) = branch.as_deref().filter(|name| *name != old.name)
+    {
         crate::worktree::check_branch(ctx, store, name, false)?;
     }
     let id = match (opts.create, existing) {
@@ -499,7 +533,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let mut retry = false;
     let mut conflict = false;
     let extra = Extras {
-        recursion: opts.recurse.then_some(nested::Phase::Root),
+        recursion: if opts.bisect == Some(Bisect::Preview) {
+            Some(nested::Phase::Check(0, None))
+        } else {
+            opts.recurse.then_some(nested::Phase::Root)
+        },
         observed: None,
         overlay: None,
         changes: report.then_some(&mut changes),
@@ -518,6 +556,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             return Ok(ExitStatus::Failure);
         };
         conflict = unmerged;
+    } else if opts.bisect == Some(Bisect::Preview) {
+        return Ok(ExitStatus::Success);
     } else {
         ctx.out.write_all(&changes).map_err(crate::output_error)?;
     }
@@ -855,8 +895,16 @@ fn install<H: HashKind>(
     {
         return Err(Error::unsupported("sparse checkout operation"));
     }
+    let reapply = sparse_checkout && operation == Operation::Merge && from.is_none();
     let (snapshot, observed, collapsed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked), false),
+        None if reapply => {
+            let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            if snapshot.index.extension(b"sdir").is_some() {
+                return Err(Error::unsupported("read-tree update with collapsed sparse directories"));
+            }
+            (snapshot, None, false)
+        }
         None if sparse_checkout => {
             let (snapshot, collapsed) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
             (snapshot, None, collapsed)
@@ -867,6 +915,13 @@ fn install<H: HashKind>(
     let unmerged = base.index.conflicts().len() > 0;
     if unmerged && sparse_checkout {
         return Err(Error::unsupported("unmerged sparse checkout"));
+    }
+    // A one-tree read can reapply changed patterns to the same staged
+    // tree. Replacing staged paths also needs unpack-trees conflict checks.
+    if reapply {
+        fori_diff::staged(&Store(objects), Some(to), &base.index, fori_diff::Intent::Show, |_| {
+            Err(Error::unsupported("sparse read-tree with index changes"))
+        })?;
     }
     // Parsing patterns can warn about a cone fallback. Refuse unsupported
     // unmerged transitions before emitting that diagnostic.
@@ -1132,9 +1187,8 @@ fn install<H: HashKind>(
                         || !matches!(file.mode & 0o170000, 0o100000 | 0o120000)
                         || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
                         || !force
-                            && (operation != Operation::Switch
-                                || index != prior
-                                || index == next
+                            && ((!reapply && (operation != Operation::Switch || index != prior || index == next))
+                                || (reapply && (index != next || e.flags.skip_worktree))
                                 || crate::effects::index::mode(&file, Some(e.mode), policy)? != e.mode
                                 || content_id(path, &file)? != e.id)
                     {

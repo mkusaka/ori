@@ -69,7 +69,34 @@ fn commit_time(rest: &[u8]) -> Option<u64> {
     Some(identity_time(line(rest.strip_prefix(b"committer")?)?.0))
 }
 
+pub fn encode_commit<H: HashKind>(
+    tree: Id<H>,
+    parents: &[Id<H>],
+    author: &[u8],
+    committer: &[u8],
+    text: &[u8],
+) -> Vec<u8> {
+    let mut body = Commit::prefix(tree, parents.iter().copied(), author, committer);
+    body.extend_from_slice(b"\n\n");
+    body.extend_from_slice(text);
+    body
+}
+
 impl<'a, H: HashKind> Commit<'a, H> {
+    /// End at the committer, before the newline introducing optional headers.
+    pub fn prefix(tree: Id<H>, parents: impl IntoIterator<Item = Id<H>>, author: &[u8], committer: &[u8]) -> Vec<u8> {
+        let mut body = format!("tree {tree}\n").into_bytes();
+        for parent in parents {
+            body.extend_from_slice(b"parent ");
+            body.extend_from_slice(parent.hex().as_bytes());
+            body.push(b'\n');
+        }
+        for part in [b"author ".as_slice(), author, b"\ncommitter ", committer] {
+            body.extend_from_slice(part);
+        }
+        body
+    }
+
     pub fn parse(raw: &'a [u8]) -> Result<Self> {
         Self::collect(raw, |_| Ok(()))
     }

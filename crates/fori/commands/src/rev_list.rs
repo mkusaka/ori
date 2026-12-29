@@ -1,4 +1,5 @@
 mod connectivity;
+mod incremental;
 mod objects;
 use crate::{
     Context, ExitStatus,
@@ -173,7 +174,7 @@ impl<'a> Listing<'a> {
         store: &'s fori_odb::ObjectStore<H>,
     ) {
         if let Some(spec) = self.patterns.clone() {
-            history.filter_trees(move |old, new| {
+            history.filter_trees_with_prefixes(spec.literal_prefixes(), move |old, new| {
                 let mut hit = false;
                 fori_diff::tree_to_tree(&crate::stage::Store(store), old, Some(new), |change| {
                     hit = hit || spec.matches(change.path, None)?;
@@ -187,7 +188,11 @@ impl<'a> Listing<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let flags = args.iter().take_while(|a| a.as_bytes() != b"--");
-    let checking = flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
+    let incremental = flags.clone().any(|arg| arg == "--connectivity-check=incremental");
+    if incremental && flags.clone().any(|arg| arg == "--connectivity-check=full") {
+        return Err(Error::unsupported("mixed connectivity modes"));
+    }
+    let checking = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
     if ["--objects", "--quiet", "--connectivity-check=full"].iter().all(|key| flags.clone().any(|s| s == key)) {
         return match ctx.repo.layout.format {
             Format::Sha1 => connectivity::check::<Sha1>(ctx, args),
@@ -209,7 +214,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if filtered && (flags.clone().any(|a| a == "--stdin") || !flags.clone().any(|a| a == "--objects")) {
         return Err(Error::unsupported("filtered revision input"));
     }
-    let special = missing_only
+    let special = incremental
+        || missing_only
         || filtered
         || flags.clone().any(|a| a.as_bytes().starts_with(b"--missing="))
         || flags.clone().any(|a| matches!(a.as_bytes(), b"--stdin" | b"--quiet" | b"--connectivity-check=full"));
@@ -258,7 +264,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     selection = Filter::parse(spec)?;
                 }
                 b"--quiet" => quiet = true,
-                b"--connectivity-check=full" => (),
+                b"--connectivity-check=full" | b"--connectivity-check=incremental" => (),
                 _ => expanded.push(arg.clone()),
             }
         }
@@ -296,14 +302,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => show::<Sha1>(ctx, list, checking),
-        Format::Sha256 => show::<Sha256>(ctx, list, checking),
+        Format::Sha1 => show::<Sha1>(ctx, list, checking, incremental),
+        Format::Sha256 => show::<Sha256>(ctx, list, checking, incremental),
     }
 }
 
-fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>, checking: bool) -> Result<ExitStatus> {
+fn show<H: HashKind>(
+    ctx: &mut Context<'_>,
+    list: Listing<'_>,
+    checking: bool,
+    incremental: bool,
+) -> Result<ExitStatus> {
     let store = if checking { ctx.objects::<H>()? } else { ctx.display_objects::<H>()? };
-    let mut history = ranges::history(ctx, &store)?;
+    if incremental && let Some(status) = incremental::verify(ctx, &store, &list)? {
+        return Ok(status);
+    }
+    let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
     if list.missing == objects::Missing::Error
         && history.graph().is_some()
         && let Some(value) = ctx.repo.local_env("GIT_COMMIT_GRAPH_PARANOIA")
@@ -314,7 +328,7 @@ fn show<H: HashKind>(ctx: &mut Context<'_>, list: Listing<'_>, checking: bool) -
             Error::invalid(format!("Failed to traverse parents of commit {commit}"))
         });
     }
-    let mut range = ranges::Range::default();
+    let mut range = if checking { ranges::Range::default() } else { ranges::Range::display() };
     let mut objects = if list.objects {
         Some(objects::Objects::prepare(ctx, &store, &list, &mut range, &mut history)?)
     } else {

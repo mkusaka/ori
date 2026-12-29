@@ -30,13 +30,15 @@ impl Multipart<'_> {
             Disposition::Inline => b"inline".as_slice(),
         };
         // Multipart framing from Git log-tree.c and builtin/log.c.
-        let parts: &[&[u8]] = &[
+        let preamble: &[&[u8]] = &[
             b"MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"------------",
             self.boundary,
             b"\"\n\nThis is a multi-part message in MIME format.\n--------------",
             self.boundary,
             b"\nContent-Type: text/plain; charset=UTF-8; format=fixed\nContent-Transfer-Encoding: 8bit\n\n",
             text,
+        ];
+        let separator: &[&[u8]] = &[
             b"\n--------------",
             self.boundary,
             b"\nContent-Type: text/x-patch; name=\"",
@@ -46,12 +48,11 @@ impl Multipart<'_> {
             b"; filename=\"",
             name,
             b"\"\n\n",
-            patch,
-            b"\n--------------",
-            self.boundary,
-            b"--\n\n\n",
         ];
-        for part in parts {
+        let ending: &[&[u8]] = &[patch, b"\n--------------", self.boundary, b"--\n\n\n"];
+        // Without a diffstat Git keeps the patch in the first part.
+        let middle = if name.is_empty() { &[] } else { separator };
+        for part in preamble.iter().chain(middle).chain(ending) {
             out.write_all(part).map_err(output_error)?;
         }
         Ok(())

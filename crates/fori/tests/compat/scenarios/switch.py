@@ -1684,6 +1684,22 @@ def relative_manage(r):
     yield step('worktree', 'list', '--porcelain')
 
 
+def worktree_ranges(r):
+    # Odd worker count and directory widths put both cuts inside a sibling run.
+    r.setup('config', 'core.ignorecase', 'false')
+    r.setup('config', 'checkout.workers', '3')
+    names = [f'bucket/{i // 79:02}/{i:04}' for i in range(547)]
+    for i, name in enumerate(names):
+        r.write(name, f'{i}\n'.encode())
+    r.setup('add', 'bucket')
+    r.setup('commit', '-qm', 'ranges')
+    r.setup('repack', '-ad')
+    yield step('worktree', 'add', '-q', '--detach', '../side')
+    for i, name in enumerate(names):
+        assert (r.base / 'side' / name).read_bytes() == f'{i}\n'.encode()
+    yield step('-C', '../side', 'status', '--porcelain')
+
+
 def worktree_add(r):
     branches(r)
     yield step('worktree', 'add', '-q', '../linked')
@@ -1793,6 +1809,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage, 'worktree.relative-move': relative_move,
          'worktree.relative-repair': relative_repair,
+         'worktree.ranges': worktree_ranges,
          'worktree.add': worktree_add, 'worktree.linked': worktrees, 'reset.modes': resets, 'reset.stale-stat': stale_stat, 'reset.filter': reset_filter, 'reset.mixed': mixed,
          'switch.same': same, 'switch.directory': directory_change,
          'switch.branches': switch, 'switch.blocks': blocks, 'switch.hooks': branch_hooks, 'switch.ignored': ignored,

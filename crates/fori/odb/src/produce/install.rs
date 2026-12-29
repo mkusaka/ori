@@ -43,6 +43,7 @@ impl<H: HashKind> ObjectStore<H> {
         let sink = BufWriter::with_capacity(65536, &mut temp);
         let result = self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(prior))?;
         let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
+        let _phase = fori_core::trace::region("fori-repack", "index-install");
         let fingerprint = RepackReceipt::fingerprint(&rows);
         let installed = install_rows(
             Some(temp),

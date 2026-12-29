@@ -28,14 +28,7 @@ fn date(raw: &[u8], now: u64) -> Result<u64> {
         .and_then(|s| s.parse::<u64>().ok())
         .ok_or_else(unsupported)?;
     let Some(unit) = it.next() else { return Ok(n) };
-    let seconds = match unit.strip_suffix(b"s").unwrap_or(unit) {
-        b"second" => 1,
-        b"minute" => 60,
-        b"hour" => 3600,
-        b"day" => 86400,
-        b"week" => 604800,
-        _ => return Err(unsupported()),
-    };
+    let seconds = fori_repo::unit_seconds(unit.strip_suffix(b"s").unwrap_or(unit)).ok_or_else(unsupported)?;
     if !matches!(it.next(), None | Some(b"ago")) || it.next().is_some() {
         return Err(unsupported());
     }

@@ -114,6 +114,20 @@ pub(super) fn prepare<H: HashKind>(
         return Err(Error::invalid("expected commit"));
     }
     let commit = Commit::<H>::parse(&raw)?;
+    let hex = id.hex();
+    let short = revision::abbreviated(store, id, &hex, machine.minimum)?;
+    for_commit(ctx, machine, ours, (id, &commit, short), pending, integrate)
+}
+
+pub(super) fn for_commit<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    ours: Id<H>,
+    (id, commit, short): (Id<H>, &Commit<'_, H>, &[u8]),
+    pending: &mut Plan<H>,
+    integrate: &mut impl FnMut([Id<H>; 3], &fori_diff::merge::Options<'_>, &Plan<H>) -> Result<Merged<H>>,
+) -> Result<Prepared<H>> {
+    let store = machine.objects;
     let parent = match (machine.opts.mainline, commit.parents().count()) {
         (Some(n), _) => Some(
             n.checked_sub(1)
@@ -132,8 +146,6 @@ pub(super) fn prepare<H: HashKind>(
         // The synthetic base is a read-only input, not a merge result.
         empty
     };
-    let hex = id.hex();
-    let short = revision::abbreviated(store, id, &hex, machine.minimum)?;
     let label = [short, b" (", message::subject(commit.message()), b")"].concat();
     let ancestor = [b"parent of ".as_slice(), &label].concat();
     let (base_tree, target, base_label, next_label) = match machine.action {
@@ -142,7 +154,7 @@ pub(super) fn prepare<H: HashKind>(
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
     let merged = integrate([base_tree, ours, target], &options, pending)?;
-    let mut text = message::prepare(machine, id, &commit, parent);
+    let mut text = message::prepare(machine, id, commit, parent);
     let mut output = Vec::new();
     merge::display(&mut output, &merged.plan, [b"HEAD", &next_label], false)?;
     if !merged.plan.clean() {

@@ -238,6 +238,7 @@ impl Bitmaps {
         ids: &[Id<H>],
         source: Source<'_, H>,
     ) -> Result<Option<Self>> {
+        let _phase = fori_core::trace::region("fori-repack", "bitmap-build");
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
         let positions = sorted.iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
@@ -360,6 +361,7 @@ impl Bitmaps {
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
+        let _phase = fori_core::trace::region("fori-repack", "bitmap-encode");
         let mut kinds = Vec::with_capacity(self.kinds.len());
         let mut offsets = vec![u32::MAX; self.kinds.len()];
         for pos in order {

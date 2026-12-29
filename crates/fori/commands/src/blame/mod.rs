@@ -85,6 +85,7 @@ impl Options {
                     break;
                 }
                 b"--first-parent" => opts.first = true,
+                b"--no-abbrev" => opts.long = true,
                 b"--indent-heuristic" => opts.diff_options.indent_heuristic = true,
                 b"--no-indent-heuristic" => opts.diff_options.indent_heuristic = false,
                 b"--minimal" => opts.diff_options.minimal = true,
@@ -327,14 +328,7 @@ fn since(value: &[u8]) -> Result<u64> {
     }
     let mut words = text.split(['.', ' ']);
     if let (Some(amount), Some(unit), Some("ago"), None) = (words.next(), words.next(), words.next(), words.next()) {
-        let seconds = match unit.trim_end_matches('s') {
-            "second" => 1,
-            "minute" => 60,
-            "hour" => 3600,
-            "day" => 86400,
-            "week" => 604800,
-            _ => return Err(invalid()),
-        };
+        let seconds = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes()).ok_or_else(invalid)?;
         let age = amount.parse::<u64>().ok().and_then(|n| n.checked_mul(seconds)).ok_or_else(invalid)?;
         return u64::try_from(now.as_second()).ok().and_then(|n| n.checked_sub(age)).ok_or_else(invalid);
     }
@@ -452,7 +446,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     } else {
         (revision, None)
     };
-    let id = ranges::commit(ctx, &store, start)?;
+    let id = ranges::display_commit(ctx, &store, start)?;
     let position = history.position(id)?;
     let reverse = end.map(|tip| trace::Reverse::build(&mut history, position, tip, opts.first)).transpose()?;
     let tree = history.get(position)?.tree;

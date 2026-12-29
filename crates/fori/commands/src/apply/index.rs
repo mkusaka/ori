@@ -143,9 +143,32 @@ pub(super) fn publish<H: HashKind>(
         return worktree(root, changes, false).map(|_| ());
     }
     let locked = locked.ok_or_else(|| Error::corrupt("missing patch index lock"))?;
+    // Git writes the file and blob before trying to add the cache entry.
+    // A gitlink is a leaf in the index even when its worktree is a directory.
+    let mut cursor = locked.base().index.cursor();
+    let mut conflict = None;
+    for (i, change) in changes.iter().enumerate().filter(|(_, c)| c.result.is_some()) {
+        for parent in super::obstructions::parents(&change.name) {
+            if cursor.get(parent, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+                conflict = Some((i, change.name.as_slice()));
+                break;
+            }
+        }
+        if conflict.is_some() {
+            break;
+        }
+    }
+    let changes = conflict.and_then(|(i, _)| changes.get(..=i)).unwrap_or(changes);
+    let check_entry = || {
+        if let Some((_, name)) = conflict {
+            let name = String::from_utf8_lossy(name);
+            eprintln!("error: '{name}' appears as both a file and as a directory");
+            return Err(Error::invalid(format!("unable to add cache entry for {name}")));
+        }
+        Ok(())
+    };
     let mut updates = Updates::for_image(locked.base());
     if opts.intent {
-        let mut cursor = locked.base().index.cursor();
         let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
         let mut added = false;
         for change in changes {
@@ -163,7 +186,8 @@ pub(super) fn publish<H: HashKind>(
             if added {
                 store.write(ObjectKind::Blob, b"")?;
             }
-            worktree(root, changes, false).map(|_| ())
+            worktree(root, changes, false)?;
+            check_entry()
         });
     }
     let mut blobs = Vec::new();
@@ -203,7 +227,9 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         tx.commit()?;
-        if opts.target == Target::Both { worktree(root, changes, true) } else { Ok(Vec::new()) }
+        let written = if opts.target == Target::Both { worktree(root, changes, true)? } else { Vec::new() };
+        check_entry()?;
+        Ok(written)
     };
     if opts.target == Target::Both {
         checked.publish_paths(ctx, edit)

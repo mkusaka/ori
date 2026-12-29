@@ -46,6 +46,15 @@ fn start_response(
     }
 }
 
+impl crate::http_settings::Settings {
+    /// Download a single resource without service discovery or a Git preamble.
+    pub fn download(self, cwd: &Path, url: &[u8], out: &mut impl Write) -> io::Result<()> {
+        let mut input = Channel::start(cwd, url, Version::V0, 2, self)?.streaming_pack();
+        io::copy(&mut input, out)?;
+        input.finish()
+    }
+}
+
 impl Read for Upload {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         self.output.read(out)
@@ -68,6 +77,16 @@ impl Channel {
         push: bool,
         settings: crate::http_settings::Settings,
     ) -> io::Result<Self> {
+        Self::start(cwd, url, version, u8::from(push), settings)
+    }
+
+    fn start(
+        cwd: &Path,
+        url: &[u8],
+        version: Version,
+        service: u8,
+        settings: crate::http_settings::Settings,
+    ) -> io::Result<Self> {
         let helper = env::current_exe()?.canonicalize()?.with_file_name("fori-http");
         if !helper.is_file() {
             return Err(unsupported("HTTP transport helper is not installed"));
@@ -80,7 +99,7 @@ impl Channel {
             Version::V1 => 1,
             Version::V2 => 2,
         };
-        child.input.write_all(&[u8::from(push), protocol])?;
+        child.input.write_all(&[service, protocol])?;
         settings.send(&mut child.input)?;
         let mut frame = Frames(&mut child.input);
         frame.write_all(url)?;

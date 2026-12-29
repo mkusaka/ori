@@ -4,6 +4,35 @@ use fori_diff::{ReadTrees, merge::Plan};
 use fori_odb::ObjectStore;
 use fori_work::{SnapshotAttributes, checkout::Smudge};
 
+pub(super) fn sparse_conflicts<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    image: &fori_index::Image<H>,
+    heads: [Id<H>; 2],
+    options: &fori_diff::merge::Options<'_>,
+) -> Result<Vec<Vec<u8>>> {
+    let old = crate::revision::tree(objects, heads[0], &mut Vec::new())?;
+    if image.extension(b"sdir").is_some()
+        || !fori_diff::merge::staged_paths(&stage::Store(objects), old, image)?.is_empty()
+    {
+        return Err(Error::unsupported("sparse merge with staged changes or sparse index"));
+    }
+    let (merged, _) = super::integrate(ctx, objects, super::Input::Heads(heads, false), options)?;
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, image)?;
+    let mut bytes = Vec::new();
+    let mut dirty = Vec::new();
+    for path in merged.plan.conflicts.keys() {
+        let Some(entry) = image.cursor().get(path, 0)? else { continue };
+        if entry.flags.assume_valid || entry.mode & 0o170000 != 0o100000 || cleaner.would_convert(path)? {
+            return Err(Error::unsupported("special sparse merge entry"));
+        }
+        if cleaner.read_raw(path, &mut bytes)? && fori_core::hash_object(ObjectKind::Blob, &bytes)? != entry.id {
+            dirty.push(path.clone());
+        }
+    }
+    Ok(dirty)
+}
+
 pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
     checked_index(ctx, image, false)
 }

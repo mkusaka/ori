@@ -1,5 +1,33 @@
 use crate::{Error, Result};
 
+/// Append a C-quoted operand and return the bytes following its closing quote.
+/// The caller decides which separators and decoded bytes are legal.
+pub fn unquote_into<'a>(input: &'a [u8], out: &mut Vec<u8>) -> Option<&'a [u8]> {
+    let mut bytes = input.strip_prefix(b"\"")?.iter();
+    while let Some(&byte) = bytes.next() {
+        match byte {
+            b'"' => return Some(bytes.as_slice()),
+            b'\\' => out.push(match *bytes.next()? {
+                b'a' => 7,
+                b'b' => 8,
+                b't' => 9,
+                b'n' => 10,
+                b'v' => 11,
+                b'f' => 12,
+                b'r' => 13,
+                b @ (b'\\' | b'"') => b,
+                n @ b'0'..=b'3' => {
+                    let mut digit = || bytes.next().copied().filter(|c| matches!(c, b'0'..=b'7')).map(|c| c - b'0');
+                    ((n - b'0') << 6) | (digit()? << 3) | digit()?
+                }
+                _ => return None,
+            }),
+            _ => out.push(byte),
+        }
+    }
+    None
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash, Ord, PartialOrd)]
 pub struct RepoPath<'a>(&'a [u8]);
 

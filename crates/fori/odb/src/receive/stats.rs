@@ -213,7 +213,7 @@ fn verify_reverse<H: HashKind>(index: &PackIndex<H>) -> Result<()> {
     let mut digest = H::File::default();
     digest.update(body);
     if digest.finish().as_bytes() != trailer {
-        return Err(Error::corrupt("reverse index checksum"));
+        return Err(Error::corrupt(format!("reverse-index file {} has invalid checksum", path.display())));
     }
     Ok(())
 }

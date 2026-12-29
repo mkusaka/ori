@@ -36,10 +36,11 @@ jobs:
           git clone -q --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
           bash compat/upstream/build.sh
           cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori
-          cp crates/fori/target/release/fori "$ORI_WORK/fori"
+          cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori-net --features plain-http --bin fori-http
+          cp crates/fori/target/release/fori crates/fori/target/release/fori-http "$ORI_WORK/"
           rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
-          tar -C "$ORI_WORK" -cf build.tar upstream git fori
+          tar -C "$ORI_WORK" -cf build.tar upstream git fori fori-http
       - id: plan
         run: |
           matrix=$(python3 -B "$SUITE/plan.py" "$ORI_WORK/upstream" "$SCOPE")

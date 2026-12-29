@@ -57,11 +57,12 @@ struct Search<'a, H: HashKind> {
 }
 
 fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitStatus> {
-    if opts.source == Source::Work && opts.revisions.is_empty() {
+    let store = ctx.display_objects::<H>()?;
+    if opts.source == Source::Work && !opts.explicit_paths {
         let count = opts
             .paths
             .iter()
-            .take_while(|a| !ctx.cwd.join(a).exists() && revision::resolve::<H>(ctx, a.as_bytes()).is_ok())
+            .take_while(|a| !ctx.cwd.join(a).exists() && revision::resolve_in(ctx, a.as_bytes(), &store).is_ok())
             .count();
         opts.revisions.extend(opts.paths.drain(..count));
     }
@@ -83,7 +84,7 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     }
     let mut search = Search::<H> {
         repo,
-        store: ctx.display_objects()?,
+        store,
         opts: &opts,
         paths: &paths,
         prefix: &repo.layout.prefix,
@@ -97,7 +98,7 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     } else {
         let mut pending = Vec::new();
         for name in &opts.revisions {
-            let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
+            let id = revision::resolve_in(ctx, name.as_bytes(), &search.store)?.id;
             let tree = revision::tree(&search.store, id, &mut Vec::new())?;
             if let Some(download) = search.tree(ctx, tree, name.as_bytes(), &mut matches, &mut pending)? {
                 pending.push(nested::Pending { repo: None, download });
@@ -177,7 +178,9 @@ impl<H: HashKind> Search<'_, H> {
             buffer.push(b':');
         }
         let full = self.full(path, scratch);
-        let relative = if let Some(name) = full.strip_prefix(self.prefix) {
+        let relative = if self.opts.full_name {
+            full
+        } else if let Some(name) = full.strip_prefix(self.prefix) {
             name
         } else {
             // An explicit ../ pathspec can select siblings. Reuse the path

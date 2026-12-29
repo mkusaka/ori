@@ -249,11 +249,10 @@ fn push<'a, H: HashKind>(
     required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
-    if layout.partial_clone.is_some()
-        || layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?
-    {
-        return Err(Error::unsupported("shallow or partial push"));
+    if layout.partial_clone.is_some() {
+        return Err(Error::unsupported("partial push"));
     }
+    let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let config = &ctx.repo.config;
     if let Some((_, key, _)) = config.entries().find(|(_, key, _)| key.starts_with(b"branch..")) {
         return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
@@ -401,7 +400,17 @@ fn push<'a, H: HashKind>(
     store.probe(&bases, &mut present)?;
     let mut present = present.into_iter();
     bases.retain(|_| present.next() == Some(true));
-    let mut history = ranges::history(ctx, &store)?;
+    let mut history = if shallow.is_empty() {
+        ranges::history(ctx, &store)?
+    } else {
+        // Walk the same snapshot of the boundary we announce on the wire.
+        let mut overrides = ranges::replacements(ctx)?;
+        ranges::read_grafts(ctx, &mut overrides)?;
+        for &id in &shallow {
+            overrides.shallow(id);
+        }
+        fori_history::History::new(&store, overrides)
+    };
     let mut scratch = Vec::new();
     let mut rows = Vec::with_capacity(plan.rows.len());
     for candidate in &plan.rows {
@@ -457,7 +466,7 @@ fn push<'a, H: HashKind>(
     let child_plan = if let Some(specs) = child_specs {
         let tips: Vec<_> =
             rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-        selected = Some(send::objects(&store, &mut history, &tips, &bases)?);
+        selected = Some(send::objects(&store, &mut history, &tips, &bases, &session.shallow)?);
         // A previous nonrecursive push may already have sent the parent
         // commit but not its child. Include up-to-date tips in the check.
         let inspect: Vec<_> = rows
@@ -540,7 +549,7 @@ fn push<'a, H: HashKind>(
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
         let send::Objects { ids, bases } = match selected {
             Some(objects) => objects,
-            None => send::objects(&store, &mut history, &tips, &bases)?,
+            None => send::objects(&store, &mut history, &tips, &bases, &session.shallow)?,
         };
         let options = PackOptions {
             thin: opts.thin,
@@ -550,7 +559,7 @@ fn push<'a, H: HashKind>(
         };
         let exit;
         (reports, exit) = session
-            .push_outcome(diagnostics, &changes, opts.atomic, push_options, |stdin| {
+            .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
                 store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
                 writer.flush()

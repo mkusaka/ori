@@ -1240,6 +1240,30 @@ def rebase_graph(r, edit=False, tail=False):
     assert r.setup('rev-parse', merge + '^1~2') == r.setup('rev-parse', 'topic')
 
 
+def flatten_merges(advanced):
+    def run(r):
+        def commit(name):
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        commit('base')
+        r.setup('switch', '-qc', 'work')
+        for number in ('one', 'two'):
+            r.setup('switch', '-qc', number)
+            commit('side-' + number)
+            r.setup('switch', '-q', 'work')
+            commit('local-' + number)
+            r.setup('merge', '--no-edit', number)
+        if advanced:
+            r.setup('switch', '-q', 'main')
+            commit('upstream')
+            r.setup('switch', '-q', 'work')
+        yield step('rebase', 'main')
+        assert r.setup('rev-list', '--count', 'main..HEAD').strip() == b'4'
+        assert not r.setup('rev-list', '--merges', 'main..HEAD')
+    return run
+
+
 def rebase_notes(fold):
     def run(r):
         r.setup('config', 'notes.rewrite.rebase', 'true')
@@ -1996,6 +2020,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
+         'sequence.flatten': flatten_merges(False), 'sequence.flatten-advanced': flatten_merges(True),
          'sequence.rebase-notes': rebase_notes(False), 'sequence.rebase-notes-fold': rebase_notes(True),
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
          **{'sequence.rebase-root-' + k: rebase_root_order(k) for k in ('reword', 'new', 'newword', 'reorder', 'move')},

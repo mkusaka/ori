@@ -4,6 +4,7 @@ use fori_odb::{Connectivity, ReceiveOptions};
 
 #[derive(Default)]
 struct Mode {
+    shallow: Option<std::path::PathBuf>,
     header: Vec<u8>,
     report_end: bool,
     verify: bool,
@@ -78,6 +79,14 @@ pub(super) fn index_version(raw: &[u8], packing: bool, limit: &mut Option<u32>) 
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_with_boundary(ctx, args, None)
+}
+
+pub(super) fn run_with_boundary(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    shallow: Option<&std::path::Path>,
+) -> Result<ExitStatus> {
     let storage = ctx.storage()?;
     let mut opts = ReceiveOptions {
         fsync_method: storage.fsync_method,
@@ -93,7 +102,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         },
         ..Default::default()
     };
-    let mut mode = Mode::default();
+    let mut mode = Mode { shallow: shallow.map(|file| ctx.cwd.join(file)), ..Default::default() };
     let mut stdin = false;
     let mut format = None;
     let mut fsck = Vec::new();
@@ -308,6 +317,11 @@ fn receive<H: HashKind>(
     mode: Mode,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
+    let boundary = match mode.shallow {
+        Some(path) if stdin && !mode.connected => Some(crate::transfer::shallow::Boundary::<H>::from_file(path, None)?),
+        Some(_) => return Err(Error::unsupported("index-pack boundary outside streaming verification")),
+        None => None,
+    };
     let received = if stdin {
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
         use std::io::Read;
@@ -320,7 +334,13 @@ fn receive<H: HashKind>(
         // Signal the parent after the trailer, before delta resolution.
         io::Write::write_all(&mut io::stderr().lock(), b"\0").map_err(output_error)?;
     }
-    let verified = if mode.connected { received.verify_tips(&mut links, &[])? } else { received.verify(&mut links)? };
+    let verified = if let Some(boundary) = boundary {
+        received.verify(&mut boundary.links(&store))?
+    } else if mode.connected {
+        received.verify_tips(&mut links, &[])?
+    } else {
+        received.verify(&mut links)?
+    };
     let status = if mode.connected && links.external { ExitStatus::Failure } else { ExitStatus::Success };
     if mode.verbose {
         use std::io::Write;

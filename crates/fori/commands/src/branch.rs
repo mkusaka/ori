@@ -62,6 +62,10 @@ impl List {
         self.patterns.is_empty() || self.patterns.iter().any(|p| p.matches(short))
     }
 
+    pub(crate) fn needs_commit(&self) -> bool {
+        self.verbose != 0
+    }
+
     pub(crate) fn minimum(&self) -> Option<usize> {
         if self.custom { None } else { self.abbrev }
     }

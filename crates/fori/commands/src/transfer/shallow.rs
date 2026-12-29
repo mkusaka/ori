@@ -20,7 +20,7 @@ pub(crate) fn number(raw: &[u8]) -> Result<NonZeroU32> {
         .ok_or_else(|| Error::invalid("depth must be a positive number"))
 }
 
-fn read<H: HashKind>(path: &Path) -> Result<Vec<Id<H>>> {
+pub(crate) fn read<H: HashKind>(path: &Path) -> Result<Vec<Id<H>>> {
     let data = match fs::read(path) {
         Ok(data) => data,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -34,7 +34,7 @@ fn read<H: HashKind>(path: &Path) -> Result<Vec<Id<H>>> {
         .collect()
 }
 
-pub(super) struct Boundary<H: HashKind> {
+pub(crate) struct Boundary<H: HashKind> {
     path: PathBuf,
     pub original: Vec<Id<H>>,
     current: BTreeSet<Id<H>>,
@@ -47,7 +47,9 @@ pub(super) enum Publication<'a, H: HashKind> {
 }
 impl<H: HashKind> Boundary<H> {
     pub(super) fn open(dir: &Path, depth: Option<Depth>) -> Result<Self> {
-        let path = dir.join("shallow");
+        Self::from_file(dir.join("shallow"), depth)
+    }
+    pub(crate) fn from_file(path: PathBuf, depth: Option<Depth>) -> Result<Self> {
         if path.is_symlink() {
             return Err(Error::invalid("symbolic shallow file"));
         }
@@ -117,7 +119,7 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(Publication::PreparedBoundary { lock, boundary: self })
     }
-    pub(super) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> impl Connectivity<H> + 'a {
+    pub(crate) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> impl Connectivity<H> + 'a {
         Links { history: History::new(store, Default::default()), boundary: &self.current }
     }
     fn publish(&self, lock: Lock, store: &ObjectStore<H>) -> Result<()> {

@@ -22,6 +22,10 @@ pub(super) fn edit_config(config: &fori_repo::Config, cwd: &Path, path: &Path) -
 }
 
 pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Context<'_>>) -> Result<()> {
+    launch_in(editor, cwd, path, ctx.map(|ctx| &ctx.repo))
+}
+
+fn launch_in(editor: OsString, cwd: &Path, path: &Path, repo: Option<&fori_repo::Repository>) -> Result<()> {
     if editor == ":" {
         return Ok(());
     }
@@ -29,8 +33,8 @@ pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Con
     let mut script = editor.clone();
     script.push(" \"$@\"");
     command.arg("-c").arg(script).arg(editor).arg(path).current_dir(cwd);
-    if let Some(ctx) = ctx {
-        ctx.repo.child_env(&mut command);
+    if let Some(repo) = repo {
+        repo.child_env(&mut command);
     }
     if !fori_core::child::status(&mut command, "editor").map_err(|e| Error::io("run editor", path, e))?.success() {
         return Err(Error::invalid("there was a problem with the editor"));
@@ -39,13 +43,17 @@ pub(crate) fn launch(editor: OsString, cwd: &Path, path: &Path, ctx: Option<&Con
 }
 
 pub(crate) fn edit(ctx: &Context<'_>, file: &str, template: &[u8]) -> Result<Vec<u8>> {
-    let editor = program(&ctx.repo.config)?;
-    let dir = &ctx.repo.layout.git_dir;
+    edit_in(&ctx.repo, file, template)
+}
+
+pub(crate) fn edit_in(repo: &fori_repo::Repository, file: &str, template: &[u8]) -> Result<Vec<u8>> {
+    let editor = program(&repo.config)?;
+    let dir = &repo.layout.git_dir;
     let path = dir.join(file);
     let mut temp = TempFile::new(dir, if file == "TAG_EDITMSG" { FileMode::Private } else { FileMode::Normal })?;
     temp.write_all(template).map_err(|e| Error::io("write", &path, e))?;
     temp.persist(&path)?;
-    launch(editor, ctx.repo.layout.worktree.as_deref().unwrap_or(dir), &path, Some(ctx))?;
+    launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), &path, Some(repo))?;
     if matches!(file, "COMMIT_EDITMSG" | "MERGE_MSG") {
         return crate::effects::message::Message::budget().file(&path);
     }

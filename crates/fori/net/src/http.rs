@@ -41,6 +41,7 @@ pub enum Follow {
 #[derive(Clone)]
 pub enum Operation {
     Discovery,
+    Download,
     Rpc(Bytes),
 }
 
@@ -385,7 +386,7 @@ where
         }
         builder = builder.header("accept-encoding", "gzip");
         let bytes = match op {
-            Operation::Discovery => Bytes::new(),
+            Operation::Discovery | Operation::Download => Bytes::new(),
             Operation::Rpc(bytes) => {
                 builder = builder
                     .method("POST")
@@ -499,8 +500,8 @@ where
                 Err(io::ErrorKind::TimedOut.into())
             },
             async {
-                let mut retry = matches!(op, Operation::Discovery);
-                let mut approving = if matches!(op, Operation::Discovery)
+                let mut retry = !matches!(op, Operation::Rpc(_));
+                let mut approving = if !matches!(op, Operation::Rpc(_))
                     && let Some(auth) = &self.auth
                 {
                     auth.value.lock().await.is_some()
@@ -568,11 +569,8 @@ where
                         continue;
                     }
                     if response.status().is_success() {
-                        if self.strict {
-                            let suffix = match op {
-                                Operation::Discovery => "advertisement",
-                                Operation::Rpc(_) => "result",
-                            };
+                        if self.strict && !matches!(op, Operation::Download) {
+                            let suffix = if matches!(op, Operation::Discovery) { "advertisement" } else { "result" };
                             let media = response
                                 .headers()
                                 .get(CONTENT_TYPE)
@@ -598,7 +596,7 @@ where
                     }
                     if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
                         || self.follow == Follow::Never
-                        || (self.follow == Follow::Initial && !matches!(op, Operation::Discovery))
+                        || (self.follow == Follow::Initial && matches!(op, Operation::Rpc(_)))
                     {
                         return Err(io::Error::other(format!(
                             "The requested URL returned error: {}",

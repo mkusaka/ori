@@ -130,8 +130,10 @@ fn explicit<H: HashKind>(
         }
         cleaner.read(from, &file, &mut data)?;
         dirty = fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id;
-        if dirty && (entry.flags.skip_worktree || !rules.includes(from) || cleaner.would_convert(dest)?) {
-            return Err(Error::unsupported("dirty move with skipped source or conversion"));
+        // Dirty files move verbatim. The destination may not have a parent
+        // yet; no clean or smudge filter runs there during rename.
+        if dirty && (entry.flags.skip_worktree || !rules.includes(from)) {
+            return Err(Error::unsupported("dirty move with skipped source"));
         }
     }
     drop(cleaner);

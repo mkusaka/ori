@@ -129,6 +129,9 @@ fn filename(s: &[u8], out: &mut Vec<u8>) {
         out.pop();
     }
 }
+pub(crate) fn commit_subject(raw: &[u8], out: &mut Vec<u8>) {
+    subject(message(raw).0, out);
+}
 fn subject(s: &[u8], out: &mut Vec<u8>) {
     for (i, line) in s.split(|&b| b == b'\n').enumerate() {
         if i != 0 {
@@ -472,6 +475,10 @@ impl<H: HashKind> Entry<'_, H> {
                 out.push(b' ');
                 self.oid(parent, fmt.abbrev, out)?;
             }
+        }
+        if !fmt.source.is_empty() {
+            out.push(b'\t');
+            out.extend_from_slice(&fmt.source);
         }
         out.extend_from_slice(fmt.colour.reset());
         if fmt.decorate {

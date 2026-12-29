@@ -6,9 +6,15 @@ use super::{
 use fori_core::{Error, HashKind, Id, Result};
 use std::{ops::Range, os::unix::ffi::OsStrExt, path::Path};
 
+struct Unavailable {
+    report: fn(&str),
+    pack: std::path::PathBuf,
+}
+
 pub(super) struct MultiIndex {
     data: Table,
     packs: Vec<Option<usize>>,
+    unavailable: std::collections::BTreeMap<usize, Unavailable>,
     names: Range<usize>,
     offsets: Range<usize>,
     large: Range<usize>,
@@ -190,6 +196,7 @@ impl MultiIndex {
         if large.len() % 8 != 0 {
             return Err(invalid());
         }
+        let mut unavailable = std::collections::BTreeMap::new();
         let packs = data.with(pack_names, |raw| {
             let mut packs = Vec::new();
             let mut previous = None;
@@ -216,11 +223,20 @@ impl MultiIndex {
                 }
                 previous = Some(name);
                 let pack = dir.join(std::ffi::OsStr::from_bytes(name)).with_extension("pack");
-                packs.push(indexes.iter().position(|idx| idx.path == pack));
+                let slot = indexes.iter().position(|idx| idx.path == pack);
+                // Keep diagnostics lazy: an unavailable pack matters only
+                // when a requested object actually points into it.
+                if slot.is_none()
+                    && let Some(report) = report
+                    && pack.is_file()
+                {
+                    unavailable.insert(packs.len(), Unavailable { report, pack });
+                }
+                packs.push(slot);
             }
             Ok(packs)
         })?;
-        Ok(Some(Self { data, packs, names, offsets, large, count, fan }))
+        Ok(Some(Self { data, packs, unavailable, names, offsets, large, count, fan }))
     }
     pub(super) fn bulk(&self) -> Result<()> {
         self.data.all().map(|_| ())
@@ -231,7 +247,15 @@ impl MultiIndex {
             return Ok(None);
         }
         let pair = self.data.read::<8>(self.offsets.start + row * 8)?;
-        let Some(pack) = *self.packs.get(word(&pair, 0)?).ok_or_else(invalid)? else { return Ok(None) };
+        let slot = word(&pair, 0)?;
+        let Some(pack) = *self.packs.get(slot).ok_or_else(invalid)? else {
+            if let Some(Unavailable { report, pack }) = self.unavailable.get(&slot) {
+                let cwd = std::env::current_dir().ok();
+                let file = cwd.as_ref().and_then(|p| pack.strip_prefix(p).ok()).unwrap_or(pack);
+                report(&format!("packfile {} index unavailable", file.display()));
+            }
+            return Ok(None);
+        };
         let off = word(&pair, 4)?;
         let offset = if !self.large.is_empty() && off >= 0x8000_0000 {
             let slot = off & 0x7fff_ffff;

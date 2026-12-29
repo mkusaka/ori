@@ -133,7 +133,10 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options, files: &[&[u8]]) -> Res
         let mut path = if let Some(path) = raw.strip_prefix(b":/").or_else(|| raw.strip_prefix(b":(top)")) {
             revision::prefix_path(b"", path)?
         } else if matches!(raw, [b':', b'(' | b'!' | b'^', ..]) {
-            return Err(Error::invalid("invalid pathspec magic"));
+            return Err(Error::invalid(format!(
+                "{}: pathspec magic not supported by this command",
+                String::from_utf8_lossy(raw)
+            )));
         } else {
             relative(root, &ctx.repo.layout.prefix, raw.strip_prefix(b":").unwrap_or(raw))?
         };

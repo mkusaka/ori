@@ -233,6 +233,31 @@ def manually_skipped(version, dirty):
     return scenario
 
 
+def read_patterns(version, collapsed):
+    def scenario(r):
+        for name in ('inside/a', 'outside/b', 'other/c'):
+            os.utime(r.write(name, b'tracked\n'), (1577880000,) * 2)
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        if collapsed:
+            r.write('.git/info/sparse-checkout', b'/*\n!/*/\n')
+            yield step('read-tree', '-mu', 'HEAD')
+            yield step('ls-files', '--sparse', '-t')
+            return
+        r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/outside/\n')
+        yield step('read-tree', '-mu', 'HEAD')
+        yield step('ls-files', '--sparse', '-t')
+        assert (r.root / 'outside/b').read_bytes() == b'tracked\n'
+        assert not (r.root / 'inside/a').exists()
+        r.write('.git/info/sparse-checkout', b'/*\n!/*/\n/inside/**\n')
+        yield step('read-tree', '-mu', 'HEAD')
+        yield step('ls-files', '-t')
+    return scenario
+
+
 def change_patterns(version):
     def scenario(r):
         r.write('a', b'base\n')
@@ -315,7 +340,12 @@ def checkout_skipped(version, collapsed):
 
 def remove_directory(version, collapsed):
     def scenario(r):
-        for path in ('inside/a', 'outside/b', 'outside/deep/c', 'other/d'):
+        # Keep the two resulting cache trees in the fixture's object store.
+        for path in ('inside/a', 'other/d'):
+            r.write(path, b'tracked\n')
+            r.setup('add', path)
+            r.setup('write-tree')
+        for path in ('outside/b', 'outside/deep/c'):
             r.write(path, b'tracked\n')
         r.setup('add', '.')
         r.setup('commit', '-qm', 'base')
@@ -327,6 +357,39 @@ def remove_directory(version, collapsed):
         yield step('ls-files', '--sparse', '-t')
         yield step('rm', '--sparse', '-r', 'other')
         yield step('ls-files', '--sparse', '-t')
+        yield step('status', '--porcelain')
+    return scenario
+
+
+def racy_siblings(version, collapsed):
+    def scenario(r):
+        stamp = 1577880000
+        # Cross a file-worker boundary. Place one dirty sibling in each
+        # half, with the same size and timestamp as the original.
+        if collapsed:
+            for n in range(520):
+                os.utime(r.write(f'inside/m{n:03}', b'tracked\n'), (stamp,) * 2)
+        for path in ('inside/a', 'inside/b', 'inside/c', 'outside/d'):
+            os.utime(r.write(path, b'tracked\n'), (stamp,) * 2)
+        r.setup('config', 'core.checkStat', 'minimal')
+        r.setup('config', 'core.trustctime', 'false')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        os.utime(r.root / '.git/index', (stamp,) * 2)
+        os.utime(r.write('inside/b', b'changed\n'), (stamp,) * 2)
+        if collapsed:
+            os.utime(r.write('inside/m519', b'changed\n'), (stamp,) * 2)
+        os.utime(r.write('inside/a', b'new\n'), (stamp + 1,) * 2)
+        yield step('add', 'inside/a')
+        yield step('ls-files', '--sparse', '-t')
+        yield step('diff-files', '--name-only')
+        expected = b'inside/b\n' + (b'inside/m519\n' if collapsed else b'')
+        assert r.setup('diff-files', '--name-only') == expected
+        os.utime(r.root / '.git/index', (stamp,) * 2)
+        yield step('commit', '-qm', 'partial add')
         yield step('status', '--porcelain')
     return scenario
 
@@ -413,6 +476,10 @@ cases.update({f'sparse.status-conversion.v{v}': status_conversion(v) for v in (2
 cases.update({f'sparse.populated-gitlink.v{v}': populated_gitlink(v) for v in (2, 4)})
 cases.update({f'sparse.change-patterns.v{v}': change_patterns(v) for v in (2, 4)})
 cases.update({
+    f'sparse.read-patterns.v{v}.{form}': read_patterns(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({
     f'sparse.manual-skip.v{v}.{state}': manually_skipped(v, state == 'dirty')
     for v in (2, 4) for state in ('dirty', 'missing')
 })
@@ -430,6 +497,10 @@ cases.update({f'split.policy.v{v}': split_policy(v) for v in (2, 4)})
 cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
 cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
 cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
+cases.update({
+    f'sparse.racy-siblings.v{v}.{form}': racy_siblings(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
 cases.update({f'sparse.mv.v{v}': move_outside(v) for v in (2, 4)})
 cases.update({f'sparse.dirty-move.v{v}': move_dirty(v) for v in (2, 4)})
 cases.update({

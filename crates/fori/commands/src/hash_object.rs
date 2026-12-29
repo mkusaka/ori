@@ -275,31 +275,10 @@ fn process<H: HashKind>(
 }
 
 pub(super) fn unquote<'a>(input: &'a [u8], decoded: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-    let Some(body) = input.strip_prefix(b"\"") else { return Ok(input) };
-    let bad = || Error::invalid("line is badly quoted");
-    decoded.clear();
-    let mut bytes = body.iter().copied();
-    while let Some(b) = bytes.next() {
-        match b {
-            b'"' => return Ok(decoded),
-            b'\\' => decoded.push(match bytes.next().ok_or_else(bad)? {
-                b'a' => 7,
-                b'b' => 8,
-                b't' => 9,
-                b'n' => 10,
-                b'v' => 11,
-                b'f' => 12,
-                b'r' => 13,
-                b @ (b'\\' | b'"') => b,
-                n @ b'0'..=b'3' => {
-                    let mut digit =
-                        || bytes.next().filter(|c| matches!(c, b'0'..=b'7')).map(|c| c - b'0').ok_or_else(bad);
-                    ((n - b'0') << 6) | (digit()? << 3) | digit()?
-                }
-                _ => return Err(bad()),
-            }),
-            _ => decoded.push(b),
-        }
+    if !input.starts_with(b"\"") {
+        return Ok(input);
     }
-    Err(bad())
+    decoded.clear();
+    fori_core::unquote_into(input, decoded).ok_or_else(|| Error::invalid("line is badly quoted"))?;
+    Ok(decoded)
 }

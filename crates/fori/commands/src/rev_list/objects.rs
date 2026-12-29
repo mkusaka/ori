@@ -183,7 +183,7 @@ impl<H: HashKind> Objects<H> {
             }
             match arg {
                 b"--all" | b"--tags" => {
-                    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                    let refs = range.references(ctx)?;
                     ranges::ref_pages(&*refs, b"refs/tags/", |page| {
                         for row in page.rows() {
                             result.tags.push(row.id);

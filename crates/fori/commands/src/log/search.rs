@@ -18,20 +18,22 @@ pub(super) struct Query<'a> {
     pub(super) syntax: Option<Syntax>,
     pub(super) fold: bool,
     pub(super) invert: bool,
+    pub(super) all: bool,
 }
 
 pub(super) struct Filter {
-    field: Field,
-    patterns: Vec<Pattern>,
+    message: Vec<Pattern>,
+    author: Vec<Pattern>,
+    committer: Vec<Pattern>,
+    all: bool,
     invert: bool,
     colours: Option<Palette>,
 }
 
 impl Query<'_> {
     pub(super) fn compile(self, ctx: &Context<'_>, colour: bool) -> Result<Option<Filter>> {
-        let Some(&(field, _)) = self.terms.first() else { return Ok(None) };
-        if self.terms.iter().any(|&(f, _)| f != field) || self.invert && field != Field::Message {
-            return Err(Error::unsupported("mixed log grep fields"));
+        if self.terms.is_empty() {
+            return Ok(None);
         }
         let config = &ctx.repo.config;
         let syntax = if let Some(syntax) = self.syntax {
@@ -48,20 +50,27 @@ impl Query<'_> {
             }
         };
         let settings = Settings { syntax, fold: self.fold, ..Settings::default() };
-        let patterns = self
-            .terms
-            .into_iter()
-            .flat_map(|(_, raw)| raw.split(|&b| b == b'\n'))
-            .map(|term| Pattern::compile(term, settings))
-            .collect::<Result<_>>()?;
+        let mut message = Vec::new();
+        let mut author = Vec::new();
+        let mut committer = Vec::new();
+        for (field, raw) in self.terms {
+            let group = match field {
+                Field::Message => &mut message,
+                Field::Author => &mut author,
+                Field::Committer => &mut committer,
+            };
+            for term in raw.split(|&b| b == b'\n') {
+                group.push(Pattern::compile(term, settings)?);
+            }
+        }
         let colours = if colour && !self.invert { Some(ctx.colour("grep")?.force(true)) } else { None };
-        Ok(Some(Filter { field, patterns, invert: self.invert, colours }))
+        Ok(Some(Filter { message, author, committer, invert: self.invert, all: self.all, colours }))
     }
 }
 
 impl Filter {
-    fn hit(&self, line: &[u8]) -> Result<bool> {
-        for pattern in &self.patterns {
+    fn hit(patterns: &[Pattern], line: &[u8]) -> Result<bool> {
+        for pattern in patterns {
             if pattern.find(line, 0)?.is_some() {
                 return Ok(true);
             }
@@ -69,25 +78,42 @@ impl Filter {
         Ok(false)
     }
     pub(super) fn matches(&self, raw: &[u8], message: &[u8]) -> Result<bool> {
-        let prefix = match self.field {
-            Field::Author => b"author ".as_slice(),
-            Field::Committer => b"committer ".as_slice(),
-            Field::Message => {
-                for line in message.split_inclusive(|&b| b == b'\n') {
-                    if self.hit(line.strip_suffix(b"\n").unwrap_or(line))? {
-                        return Ok(!self.invert);
-                    }
-                }
-                return Ok(self.invert);
+        // Each header group is required, even when message grep is inverted.
+        for (prefix, group) in [(b"author ".as_slice(), &self.author), (b"committer ", &self.committer)] {
+            if group.is_empty() {
+                continue;
             }
-        };
-        for header in raw.split(|&b| b == b'\n').take_while(|s| !s.is_empty()) {
-            if let Some(person) = header.strip_prefix(prefix) {
-                let end = person.iter().rposition(|&b| b == b'>').and_then(|n| person.get(..=n)).unwrap_or(person);
-                return self.hit(end);
+            let Some(person) =
+                raw.split(|&b| b == b'\n').take_while(|s| !s.is_empty()).find_map(|h| h.strip_prefix(prefix))
+            else {
+                return Ok(false);
+            };
+            let end = person.iter().rposition(|&b| b == b'>').and_then(|n| person.get(..=n)).unwrap_or(person);
+            if !Self::hit(group, end)? {
+                return Ok(false);
             }
         }
-        Ok(false)
+        if self.message.is_empty() {
+            return Ok(true);
+        }
+        let found = |patterns: &[Pattern]| -> Result<bool> {
+            for line in message.split_inclusive(|&b| b == b'\n') {
+                if Self::hit(patterns, line.strip_suffix(b"\n").unwrap_or(line))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        if self.all {
+            for pattern in &self.message {
+                if !found(std::slice::from_ref(pattern))? {
+                    return Ok(self.invert);
+                }
+            }
+            Ok(!self.invert)
+        } else {
+            Ok(found(&self.message)? != self.invert)
+        }
     }
 
     pub(super) fn highlight(&self, bytes: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -99,12 +125,12 @@ impl Filter {
         let matched = colours.slot("matchSelected", colours.slot("match", b"\x1b[1;31m"));
         for raw in bytes.split_inclusive(|&b| b == b'\n') {
             let line = raw.strip_suffix(b"\n").unwrap_or(raw);
-            let content = match self.field {
-                Field::Message => line.strip_prefix(b"    "),
-                Field::Author => line.strip_prefix(b"Author:").map(<[u8]>::trim_ascii_start),
-                Field::Committer => line.strip_prefix(b"Commit:").map(<[u8]>::trim_ascii_start),
-            };
-            let Some(content) = content else {
+            let selected_field = line
+                .strip_prefix(b"    ")
+                .map(|s| (s, &self.message))
+                .or_else(|| line.strip_prefix(b"Author:").map(|s| (s.trim_ascii_start(), &self.author)))
+                .or_else(|| line.strip_prefix(b"Commit:").map(|s| (s.trim_ascii_start(), &self.committer)));
+            let Some((content, patterns)) = selected_field.filter(|(_, group)| !group.is_empty()) else {
                 out.extend_from_slice(raw);
                 continue;
             };
@@ -121,7 +147,7 @@ impl Filter {
             let mut offset = 0;
             while offset < content.len() {
                 let mut best: Option<std::ops::Range<usize>> = None;
-                for pattern in &self.patterns {
+                for pattern in patterns {
                     if let Some(hit) = pattern.find(content, offset)?
                         && !hit.is_empty()
                         && best.as_ref().is_none_or(|b| hit.start < b.start || hit.start == b.start && hit.end > b.end)

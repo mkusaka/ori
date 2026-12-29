@@ -238,6 +238,11 @@ def gitlink_paths(r):
     yield step('add', 'sub/*')
     yield step('add', ':(top)sub/a')
     yield step('add', '--pathspec-from-file=-', data=b'sub/a\n')
+    yield step('update-index', '--add', 'sub/a')
+    blob = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    yield step('update-index', '--add', '--cacheinfo', '100644,'+blob+',sub/a')
+    yield step('ls-files', '--stage')
+    yield step('update-index', '--add', '--replace', 'sub/a')
     yield step('ls-files', '--stage')
 
 
@@ -569,8 +574,20 @@ def note_refs(r):
 def depth_limit(r):
     path = b'a/' * 50 + b'file'
     r.setup('fast-import', '--quiet', data=b'commit refs/tags/small\ncommitter A <a@b> 1234 +0000\ndata 1\nx\nM 100644 inline ' + path + b'\ndata 1\ny\n\n')
+    seed(r)
     for n in [50, 49]:
+        yield step('-c', f'core.maxtreedepth={n}', 'ls-tree', '-r', 'small')
         yield step('-c', f'core.maxtreedepth={n}', 'rev-list', '--objects', 'small')
+        yield step('-c', f'core.maxtreedepth={n}', 'rev-list', '--connectivity-check=incremental',
+                   '--objects', 'small', '--not', 'HEAD')
+    r.write('dir/one', b'one\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'one')
+    r.write('dir/two', b'two\n')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'two')
+    yield step('rev-list', '--connectivity-check=incremental', '--objects', 'HEAD', '--not', 'HEAD~2')
+    yield step('rev-list', '--connectivity-check=incremental', '--objects', 'HEAD')
 
 
 def short_history(r):

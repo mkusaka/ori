@@ -19,11 +19,19 @@ use std::{
     path::PathBuf,
 };
 
+#[derive(Clone, Copy)]
+enum Strategy {
+    Checkout,
+    Merge,
+    Rebase,
+}
+
 #[derive(Default)]
 struct Options {
     quiet: bool,
     force: bool,
-    checkout: bool,
+    strategy: Option<Strategy>,
+    filter: Option<fori_net::protocol::BlobFilter>,
     recursive: bool,
     init: bool,
     remote: bool,
@@ -68,9 +76,18 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             }
             b"--quiet" | b"-q" => opts.quiet = true,
             b"--force" | b"-f" => opts.force = true,
-            b"--checkout" => opts.checkout = true,
+            b"--checkout" => opts.strategy = Some(Strategy::Checkout),
+            b"--merge" => opts.strategy = Some(Strategy::Merge),
+            b"--rebase" => opts.strategy = Some(Strategy::Rebase),
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
+            a if a.starts_with(b"--filter=") => opts.filter = Some(crate::transfer::receive::blob_filter(&a[9..])?),
+            b"--filter" => {
+                iter.next();
+                let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
+                opts.filter = Some(crate::transfer::receive::blob_filter(value.as_bytes())?);
+                continue;
+            }
             b"--jobs" | b"-j" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
@@ -84,6 +101,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             _ => break,
         }
         iter.next();
+    }
+    if opts.filter.is_some() && !opts.init {
+        eprintln!("usage: git submodule update --init --filter=<filter-spec> [--] [<path>...]");
+        return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => execute::<Sha1>(ctx, opts, iter.as_slice()),
@@ -106,7 +127,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let top = ctx.cwd.clone();
     for clone in plan.clones {
-        clone.install(ctx, plan.opts.quiet, true, &top)?;
+        clone.install(ctx, plan.opts.quiet, true, &top, plan.opts.filter)?;
     }
     if let Some(change) = plan.change {
         let Move { repo, dir, head, target, display } = change;
@@ -236,18 +257,19 @@ impl<H: HashKind> Plan<H> {
                 self.register = true;
                 active = true;
             }
-            if !self.opts.checkout {
-                match update.or(module.update) {
-                    Some(b"none") => {
-                        self.warnings.extend_from_slice(b"Skipping submodule '");
-                        self.warnings.extend_from_slice(&display);
-                        self.warnings.extend_from_slice(b"'\n");
-                        continue;
-                    }
-                    Some(b"checkout") | None => (),
-                    _ => return Err(Error::unsupported("non-checkout submodule update strategy")),
+            let strategy = match (self.opts.strategy, update.or(module.update)) {
+                (Some(strategy), _) => strategy,
+                (_, Some(b"none")) => {
+                    self.warnings.extend_from_slice(b"Skipping submodule '");
+                    self.warnings.extend_from_slice(&display);
+                    self.warnings.extend_from_slice(b"'\n");
+                    continue;
                 }
-            }
+                (_, Some(b"merge")) => Strategy::Merge,
+                (_, Some(b"rebase")) => Strategy::Rebase,
+                (_, Some(b"checkout") | None) => Strategy::Checkout,
+                _ => return Err(Error::unsupported("custom submodule update strategy")),
+            };
             if !active {
                 self.missing(&display, !paths.is_empty());
                 continue;
@@ -267,6 +289,11 @@ impl<H: HashKind> Plan<H> {
                 };
                 pending.push((entry.path, module.name, source, entry.id));
                 continue;
+            }
+            // Git checks out a newly cloned gitlink even for merge/rebase:
+            // there is no local history to integrate until the next update.
+            if !matches!(strategy, Strategy::Checkout) {
+                return Err(Error::unsupported("merge or rebase in a populated submodule"));
             }
             let repo = Repository::discover_child(&dir, &ctx.overrides)?;
             if repo.layout.format != H::FORMAT

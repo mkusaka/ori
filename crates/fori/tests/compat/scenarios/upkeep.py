@@ -104,6 +104,22 @@ def verify(r):
     yield step('verify-pack', '--stat-only', stem + '.idx')
 
 
+def reverse_reader(r):
+    seed(r)
+    r.setup('-c', 'pack.writeReverseIndex=true', 'repack', '-adn')
+    rev, = (r.root / '.git/objects/pack').glob('*.rev')
+    good = rev.read_bytes()
+    rev.chmod(0o644)
+    oid = r.setup('rev-parse', 'HEAD')
+    for bad in (good[:5], good[:-1], b'XXXX' + good[4:], good[:7] + b'\x03' + good[8:],
+                good[:11] + b'\x03' + good[12:]):
+        rev.write_bytes(bad)
+        yield step('cat-file', '--batch-check=%(objectsize:disk)', data=oid + oid)
+        assert rev.read_bytes() == bad
+    rev.write_bytes(good)
+    r.setup('fsck', '--full')
+
+
 def fsck(r):
     seed(r)
     yield step('fsck', '--full', '--strict')
@@ -228,6 +244,51 @@ def worktree_roots(r):
     blob = r.setup('-C', '../linked', 'rev-parse', ':extra').strip().decode()
     (r.root / '.git/objects' / blob[:2] / blob[2:]).unlink()
     yield step('fsck', '--name-objects')
+
+
+def maintenance_rerere(r):
+    seed(r)
+    width = len(r.setup('rev-parse', 'HEAD').strip())
+    query = ('maintenance', 'is-needed', '--auto', '--task=rerere-gc')
+    run = ('maintenance', 'run', '--auto', '--task=rerere-gc')
+    setting = 'maintenance.rerere-gc.auto='
+    yield step(*query)
+    yield step('-c', setting + '-1', *query)
+    yield step(*run)
+    cache = r.root / '.git/rr-cache'
+    sampled = cache / ('17' + '1' * (width - 2))
+    other = cache / ('27' + '2' * (width - 2))
+    for directory in (sampled, other):
+        directory.mkdir(parents=True)
+        pre = directory / 'preimage'
+        pre.write_bytes(b'unresolved\n')
+        os.utime(pre, (1000000000, 1000000000))
+    yield step(*query)
+    for limit in ('0', '256', '257'):
+        yield step('-c', setting + limit, *query)
+    yield step(*run)
+    assert sampled.is_dir() and other.is_dir()
+    pre = sampled / 'preimage.1'
+    pre.write_bytes(b'another variant\n')
+    os.utime(pre, (1000000000, 1000000000))
+    yield step(*query)
+    lock = r.root / '.git/MERGE_RR.lock'
+    lock.write_bytes(b'busy')
+    yield step(*run)
+    assert lock.read_bytes() == b'busy' and pre.exists()
+    lock.unlink()
+    yield step(*run)
+    assert not sampled.exists() and not other.exists()
+    yield step(*query)
+    sampled.mkdir()
+    post = sampled / 'postimage'
+    post.write_bytes(b'resolved\n')
+    os.utime(post, (1000000000, 1000000000))
+    manual = ('maintenance', 'run', '--task=rerere-gc')
+    yield step('-c', 'gc.rerereResolved=never', *manual)
+    assert post.exists()
+    yield step(*manual)
+    assert not sampled.exists()
 
 
 def maintenance_refs(r):
@@ -732,7 +793,8 @@ def graph_check(r):
         yield step('-c', 'core.commitGraph=true', 'log', '--format=%H', rev)
 
 
-cases = {'upkeep.count': count, 'upkeep.verify': verify,
+cases = {'upkeep.count': count, 'upkeep.verify': verify, 'upkeep.reverse-reader': reverse_reader,
+         'upkeep.maintenance-rerere': maintenance_rerere,
          'upkeep.maintenance-refs': maintenance_refs, 'upkeep.fetch-graph': fetch_graph, 'upkeep.graph-check': graph_check, 'upkeep.stale-graph': stale_graph, 'upkeep.strict': strict,
          'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,

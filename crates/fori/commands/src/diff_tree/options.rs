@@ -297,6 +297,7 @@ impl Options {
                     };
                     search.set(*flag, value)?;
                 }
+                b"--no-rename" => return Err(Error::invalid("invalid option: --no-rename")),
                 b"--pickaxe-regex" => search.regex = true,
                 b"--pickaxe-all" => options.pickaxe_all = true,
                 b"--regexp-ignore-case" | b"-i" if command == Command::Log => search.fold = true,

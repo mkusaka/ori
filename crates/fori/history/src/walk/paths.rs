@@ -84,6 +84,8 @@ impl<H: HashKind> Paths<H> {
     ) -> Result<bool> {
         let row = history.get(pos)?;
         let (id, tree) = (row.id, row.tree);
+        // Commits outside the graph have no filter slot, not a missing slot.
+        let probe_first = first && row.generation != u64::MAX;
         if let Some(names) = &history.decorated {
             if parent.is_none() || names.contains(&id) {
                 return Ok(false);
@@ -96,6 +98,12 @@ impl<H: HashKind> Paths<H> {
         if old == Some(tree) {
             return Ok(true);
         }
+        if probe_first
+            && !history.filter_prefixes.is_empty()
+            && history.filter_prefixes.iter().all(|prefix| self.probe(history, id, prefix) == Some(false))
+        {
+            return Ok(true);
+        }
         if let Some(changed) = &mut history.tree_filter {
             return changed(old, tree).map(|yes| !yes);
         }
@@ -103,7 +111,7 @@ impl<H: HashKind> Paths<H> {
             if path.is_empty() {
                 return Ok(old.is_none() && tree == fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
             }
-            let probe = if first { self.probe(history, id, path) } else { None };
+            let probe = if probe_first { self.probe(history, id, path) } else { None };
             if probe == Some(false) {
                 continue;
             }

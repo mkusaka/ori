@@ -7,7 +7,7 @@ use super::{Format, Leaves, OsStrExt, OsString, Pathspec, Sha1, Sha256, Store, r
 use crate::stage::Snapshot;
 use crate::{
     ExitStatus,
-    add::patch::pieces::{Pieces, Step},
+    add::patch::{Edit, labels, pieces::Pieces},
     output_error, working,
 };
 use fori_core::Id;
@@ -400,9 +400,7 @@ fn collect<H: HashKind>(
             stat = work.stat(path)?;
             if old == index
                 && let (Some(entry), Some(file)) = (e, stat)
-                && entry.stat.compare(entry.mode, &file.stat, file.mode, policy, false, false)
-                    == fori_index::Comparison::Clean
-                && !entry.stat.is_racy(entry.mode, snapshot.timestamp(), policy.nanoseconds)
+                && crate::add::patch::unchanged(entry, file, snapshot.timestamp(), policy)
             {
                 continue;
             }
@@ -484,36 +482,12 @@ fn interact<H: HashKind>(
         if let (Some(item), Some(_)) = (file.old, file.new) {
             write!(header, " {:o}", item.mode).map_err(output_error)?;
         }
-        header.extend_from_slice(b"\n--- ");
-        if file.old.is_some() {
-            header.extend_from_slice(from);
-            header.extend_from_slice(path);
-        } else {
-            header.extend_from_slice(b"/dev/null");
-        }
-        header.extend_from_slice(b"\n+++ ");
-        if file.new.is_some() {
-            header.extend_from_slice(to);
-            header.extend_from_slice(path);
-        } else {
-            header.extend_from_slice(b"/dev/null");
-        }
         header.push(b'\n');
+        labels(&mut header, path, file.old.map(|_| from.as_slice()), file.new.map(|_| to.as_slice()));
         let mut pieces =
             Pieces::new(&patch, None, destination.prompt(file.old.is_none(), file.new.is_none()), file.new.is_some());
         ctx.out.write_all(&header).map_err(output_error)?;
-        let quit = loop {
-            match pieces.ask(ctx.out, &mut input)? {
-                Step::Done => break false,
-                Step::Quit => break true,
-                Step::Edit(draft) => {
-                    let edited = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
-                    if !edited.is_empty() && !pieces.edited(&file.before, &edited)? {
-                        eprintln!("error: patch does not apply");
-                    }
-                }
-            }
-        };
+        let quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Restore(&file.before))?;
         ctx.line(b"")?;
         // Stash builds a forward patch for the saved tree, then reverses
         // that same patch. Checkout and reset select in reverse directly.

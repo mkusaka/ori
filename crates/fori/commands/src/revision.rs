@@ -410,6 +410,14 @@ pub(super) fn resolve_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &O
     resolve_using(ctx, arg, Hint::Any, false, Some(objects))
 }
 
+pub(super) fn display_commit<H: HashKind>(
+    ctx: &Context<'_>,
+    arg: &[u8],
+    objects: &ObjectStore<H>,
+) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, Hint::Committish, false, Some(objects))
+}
+
 fn resolve_using<H: HashKind>(
     ctx: &Context<'_>,
     arg: &[u8],

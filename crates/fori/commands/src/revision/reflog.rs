@@ -31,14 +31,8 @@ impl Selector {
         if let Some(text) = value.strip_suffix(" ago").or_else(|| value.strip_suffix(".ago"))
             && let Some((count, unit)) = text.split_once([' ', '.'])
         {
-            let scale = match unit.trim_end_matches('s') {
-                "second" => 1,
-                "minute" => 60,
-                "hour" => 3600,
-                "day" => 86400,
-                "week" => 604800,
-                _ => return Err(Error::unsupported("relative reflog date")),
-            };
+            let scale = fori_repo::unit_seconds(unit.trim_end_matches('s').as_bytes())
+                .ok_or_else(|| Error::unsupported("relative reflog date"))?;
             let delta = count.parse::<u64>().ok().and_then(|n| n.checked_mul(scale)).ok_or_else(missing)?;
             return Ok(Self::Time(now()?.saturating_sub(delta)));
         }

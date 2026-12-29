@@ -1,6 +1,6 @@
 //! Copy notes in rewrite order. A squash can map several source commits
 //! to the same new object, so each copy sees the previous one's result.
-use super::{Notes, blob, tree};
+use super::{blob, tree};
 use crate::{Context, ranges};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
@@ -14,27 +14,28 @@ enum Combine {
     Sorted,
 }
 
-struct Selected<H: HashKind> {
-    name: Vec<u8>,
-    parent: Id<H>,
-    notes: Notes<H>,
-}
-
-pub(crate) struct Rewrite<H: HashKind> {
-    selected: Vec<Selected<H>>,
+pub(crate) struct Rewrite {
+    selected: Vec<Vec<u8>>,
     combine: Combine,
+    amend: bool,
+    rebase: bool,
 }
 
-impl<H: HashKind> Rewrite<H> {
-    pub(crate) fn prepare(
+impl Rewrite {
+    pub(crate) fn prepare<H: HashKind>(
         ctx: &Context<'_>,
         store: &dyn RefStore<H>,
         objects: &ObjectStore<H>,
         enabled: &str,
     ) -> Result<Self> {
         let config = &ctx.repo.config;
-        let mut result = Self { selected: Vec::new(), combine: Combine::Concatenate };
-        if !config.boolean(enabled, true)? {
+        let mut result = Self {
+            selected: Vec::new(),
+            combine: Combine::Concatenate,
+            rebase: config.boolean(enabled, true)?,
+            amend: config.boolean("notes.rewrite.amend", true)?,
+        };
+        if !result.rebase && !result.amend {
             return Ok(result);
         }
         let spec = std::env::var_os("GIT_NOTES_REWRITE_REF");
@@ -83,15 +84,15 @@ impl<H: HashKind> Rewrite<H> {
                 if row.symbolic.is_some() {
                     return Err(Error::unsupported("symbolic rewrite notes ref"));
                 }
-                let notes = tree::load(objects, Some(row.id))?;
-                result.selected.push(Selected { name: row.name.to_vec(), parent: row.id, notes });
+                tree::load(objects, Some(row.id))?;
+                result.selected.push(row.name.to_vec());
             }
             Ok(())
         })?;
         Ok(result)
     }
 
-    pub(crate) fn publish(
+    pub(crate) fn publish<H: HashKind>(
         self,
         ctx: &Context<'_>,
         store: &dyn RefStore<H>,
@@ -99,7 +100,41 @@ impl<H: HashKind> Rewrite<H> {
         mappings: &[u8],
         subject: &str,
     ) -> Result<()> {
-        for Selected { name, parent, mut notes } in self.selected {
+        if self.rebase {
+            self.copy(ctx, store, objects, mappings, subject)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn amended<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        objects: &ObjectStore<H>,
+        mapping: &[u8],
+    ) {
+        if self.amend
+            && let Err(error) = self.copy(ctx, store, objects, mapping, "Notes added by 'git commit --amend'")
+        {
+            eprintln!("error: {error}");
+        }
+        let _ = ctx.hook(crate::effects::hooks::Hook::Rewrite(mapping));
+    }
+
+    fn copy<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        store: &dyn RefStore<H>,
+        objects: &ObjectStore<H>,
+        mappings: &[u8],
+        subject: &str,
+    ) -> Result<()> {
+        for selected in &self.selected {
+            // A fixup can already have copied a note during its amendment.
+            // Read the current tree and use its parent as the CAS expectation.
+            let name = RefName::new(selected)?;
+            let Some(parent) = store.resolve(name)?.id else { continue };
+            let mut notes = tree::load(objects, Some(parent))?;
             let mut dirty = false;
             for line in mappings.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
                 let mut fields = line.split(u8::is_ascii_whitespace).filter(|part| !part.is_empty());
@@ -127,15 +162,7 @@ impl<H: HashKind> Rewrite<H> {
             if dirty {
                 let author = ctx.repo.config.author()?;
                 let committer = ctx.repo.config.committer()?;
-                super::publish(
-                    ctx,
-                    store,
-                    objects,
-                    (RefName::new(&name)?, Some(parent)),
-                    notes,
-                    subject,
-                    (&author, &committer),
-                )?;
+                super::publish(ctx, store, objects, (name, Some(parent)), notes, subject, (&author, &committer))?;
             }
         }
         Ok(())

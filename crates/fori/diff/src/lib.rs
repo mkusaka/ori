@@ -88,6 +88,10 @@ impl<'a, H: HashKind> TreeIter<'a, H> {
     pub fn new(data: &'a [u8]) -> Self {
         Self { data, previous: None }
     }
+    /// Number of unread bytes, for walkers suspending a parent tree.
+    pub fn remaining(&self) -> usize {
+        self.data.len()
+    }
     fn parse(&mut self) -> Result<TreeEntry<'a, H>> {
         let (head, tail) = self.data.split_at_checked(memchr::memchr(0, self.data).ok_or_else(bad)?).ok_or_else(bad)?;
         let (digits, rest) = head.split_at_checked(memchr::memchr(b' ', head).ok_or_else(bad)?).ok_or_else(bad)?;

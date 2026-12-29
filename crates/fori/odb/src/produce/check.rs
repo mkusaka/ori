@@ -68,6 +68,7 @@ impl<H: HashKind> PackIndex<H> {
     /// caller guards the pack and index identities through the walk and
     /// retirement. Only a CRC-checked chain can supply a type hint.
     pub fn verify_repack_source(&self) -> Result<()> {
+        let _phase = fori_core::trace::region("fori-repack", "source-check");
         if self.count() == 0 || self.crc(0)?.is_none() {
             return self.verify_contents();
         }

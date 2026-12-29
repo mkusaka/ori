@@ -877,7 +877,7 @@ fn plan<H: HashKind>(
             && !entry.flags.assume_valid
             && (!selected(entry.path)? || opts.intent)
             && entry.stat.is_racy(entry.mode, base.timestamp(), policy.nanoseconds)
-            && cleaner.stat(entry.path)?.is_some_and(|s| {
+            && cleaner.stat_cached(entry.path)?.is_some_and(|s| {
                 entry.stat.compare(entry.mode, &s.stat, s.mode, policy, true, false) == Comparison::Clean
             })
         {

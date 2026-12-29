@@ -166,6 +166,44 @@ fn reftable_auto_pack_threshold() -> Test {
 }
 
 #[test]
+fn failed_stack_open_is_empty_only_for_display() -> Test {
+    let repo = fixture("sha1", true, "damaged-display")?;
+    let root = repo.0.join(".git");
+    let list = root.join("reftable/tables.list");
+    let bytes = fs::read(&list)?;
+    let head = RefName::new(b"HEAD")?;
+    let backend = || fori_refs::Reftable::<Sha1>::new(&root);
+    let id = backend().resolve(head)?.id.ok_or("missing fixture HEAD")?;
+    let edits = [Edit {
+        name: RefName::new(b"refs/heads/unpublished")?,
+        change: Change::Set(id),
+        expected: Expected::Missing,
+        follow: Follow::Dereference,
+        message: b"test",
+    }];
+    let transaction = || Transaction {
+        edits: &edits,
+        committer: b"Test <test@example.org> 1700000000 +0000",
+        logs: LogPolicy::Normal,
+        hook: None,
+    };
+    for suffix in [b"missing.ref\n".as_slice(), b"../bad.ref\n", b"\xff.ref\n"] {
+        let damaged = [bytes.as_slice(), suffix].concat();
+        fs::write(&list, &damaged)?;
+        let display = backend().for_display()?;
+        assert!(display.resolve(head)?.id.is_none());
+        assert!(display.prepare(transaction()).is_err());
+        assert!(backend().verify(|_| {}).is_err());
+        assert!(backend().prepare(transaction()).is_err());
+        assert_eq!(fs::read(&list)?, damaged);
+        assert!(!list.with_extension("list.lock").exists());
+    }
+    fs::write(&list, bytes)?;
+    assert_eq!(backend().resolve(head)?.id, Some(id));
+    Ok(())
+}
+
+#[test]
 fn geometric_compaction_keeps_locked_base_and_combines_free_suffix() -> Test {
     let repo = fixture("sha1", true, "suffix-lock")?;
     repo.git(&["pack-refs", "--all"]);

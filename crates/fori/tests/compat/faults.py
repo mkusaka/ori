@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 import random
 import re
+import shlex
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 
+import writers
 from mixed_checks import check, controls
 from run import Repo, KINDS, binary
 from scenarios import incoming, seed
@@ -257,6 +259,110 @@ DIRTY = ('add -A', 'stash push -u -m save%', 'checkout -- a', 'commit -am tracke
 LINKED = [*DIRTY, 'switch -c side%', 'merge --no-edit other', 'cherry-pick other', 'rebase other']
 
 
+def write_sites(trace):
+    # -y resolves descriptors. Count pipe and terminal calls for strace's
+    # occurrence numbering, but do not call a progress message a file write.
+    counts = Counter()
+    for line in trace.splitlines():
+        match = re.match(r'(\w+)\(', line)
+        if not match:
+            continue
+        op = match[1]
+        counts[op] += 1
+        if op not in CALLS or ' = -1 ' in line:
+            continue
+        if op.startswith('open') and not re.search('O_(CREAT|TRUNC|WRONLY|RDWR)', line):
+            continue
+        if op.startswith(('write', 'pwrite')) and not re.match(r'\w+\(\d+</', line):
+            continue
+        if '/dev/null' not in line:
+            yield op, counts[op]
+
+
+def effect_trial(opts, writer, site=None, *, probe=False):
+    import overlap
+    with tempfile.TemporaryDirectory() as td:
+        r = overlap.Repo(Path(td).resolve(), opts.fori, {}, False)
+        cmd, data = writers.prepare(r, writer)
+        tip = r.oid()
+        r.git('branch keep-tip')
+        stage = r.git('ls-files -s -- one')
+        work = (r.root / 'one').read_bytes()
+        lock = r.dot / 'info/exclude.lock'
+        lock.parent.mkdir(exist_ok=True)
+        lock.write_bytes(b'held')
+        inode = lock.stat()
+        log = r.base / 'trace'
+        args = overlap.argv(opts.fori, cmd)
+        editor = writer == 'config-edit'
+        if not probe:
+            prefix = ['strace', '-y', '-o', str(log), '-e', 'trace=' + TRACE]
+            if site:
+                prefix.extend(['-e', f'inject={site[0]}:signal=SIGKILL:when={site[1]}'])
+            if editor:
+                # --edit delegates the actual writes to the editor, not the
+                # waiting client. Trace our deterministic editor directly.
+                r.env['GIT_EDITOR'] = shlex.join(prefix) + ' ' + r.env['GIT_EDITOR']
+            else:
+                args = prefix + args
+        p = subprocess.run(args, input=data, env=r.env, cwd=r.root, capture_output=True, timeout=60)
+        if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
+            raise RuntimeError('foreign lock changed')
+        lock.unlink()
+        trace = '' if probe else log.read_text(errors='replace')
+        if site is None:
+            if p.returncode:
+                raise RuntimeError(('baseline', p.returncode, p.stderr[:200]))
+        else:
+            if ('+++ killed by SIGKILL +++' not in trace or
+                    (not editor and p.returncode != -signal.SIGKILL) or (editor and not p.returncode)):
+                raise RuntimeError(('missed kill', site, p.returncode, trace[-150:]))
+            stale = sorted(r.base.rglob('*.lock'))
+            print(writer, site, 'killed; locks:', [str(path.relative_to(r.base)) for path in stale])
+            for path in stale:
+                path.unlink()
+        # Operator cleanup ends here. Upstream must still see previously
+        # acknowledged refs, staged blobs and work, and be able to publish.
+        for phase in ('before', 'after'):
+            if r.oid('keep-tip') != tip or r.oid() not in ({tip, r.b} if writer == 'am-apply' else {tip}):
+                raise RuntimeError(('lost history', phase))
+            if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
+                raise RuntimeError(('lost stage or work', phase))
+            r.git('fsck --full --strict')
+            if phase == 'before':
+                r.git('status --porcelain=v2')
+                r.git('branch continued keep-tip')
+        if r.oid('continued') != tip:
+            raise RuntimeError('failed continuation')
+        return list(write_sites(trace))
+
+
+def effects(opts):
+    import overlap
+    overlap.GIT = opts.upstream
+    failures = planned = recovered = 0
+    for writer in opts.effects:
+        try:
+            sites = effect_trial(opts, writer, probe=opts.probe)
+            print(writer, 'baseline ok', len(sites), 'sites')
+            if not sites and not opts.probe:
+                raise RuntimeError('no write sites')
+        except Exception as exc:
+            failures += 1
+            print('FAIL', writer, 'baseline', repr(exc))
+            continue
+        planned += len(sites)
+        for site in sites:
+            try:
+                effect_trial(opts, writer, site)
+                recovered += 1
+            except Exception as exc:
+                failures += 1
+                print('FAIL', writer, site, repr(exc))
+    print('writers', len(opts.effects), 'planned', planned, 'recovered', recovered, 'failures', failures)
+    return int(bool(failures))
+
+
 if __name__=='__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream',required=True,type=binary)
@@ -270,7 +376,15 @@ if __name__=='__main__':
     parser.add_argument('--sample', type=int, default=0, help='seeded kills across writers and file calls')
     parser.add_argument('--seed',type=int,default=42)
     parser.add_argument('--trials',type=int,default=3)
+    parser.add_argument('--effects', nargs='+', choices=writers.WRITERS, help='Linux: kill at every writer site')
+    parser.add_argument('--probe', action='store_true', help='only run effects fixtures and upstream recovery')
     options = parser.parse_args()
+    if options.effects:
+        if len(set(options.effects)) != len(options.effects) or (not options.probe and sys.platform != 'linux'):
+            parser.error('expected unique writer names and Linux or --probe')
+        sys.exit(effects(options))
+    if options.probe:
+        parser.error('--probe requires --effects')
     target = options.recipe or options.command
     if options.recipe and options.command:
         parser.error('choose --recipe or --command, not both')

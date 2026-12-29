@@ -1,0 +1,95 @@
+use super::{Plan, Selection};
+use crate::Context;
+use fori_core::{Error, FileMode, HashKind, Result, TempFile};
+use fori_odb::{ObjectStore, PackStats, ReceiveOptions};
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::io::{BufWriter, Seek, Write};
+
+pub(super) fn write<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &ObjectStore<H>,
+    plan: &Plan,
+    prefix: &OsStr,
+    mut selection: Selection<H>,
+) -> Result<PackStats<H>> {
+    let storage = ctx.storage()?;
+    let mut options = ReceiveOptions {
+        index_v1: plan.index_v1,
+        index_offset_limit: plan.index_offset_limit,
+        adopt_identical: true,
+        fsync_method: storage.fsync_method,
+        fsync_pack: storage.fsync_pack,
+        fsync_index: storage.fsync_pack_metadata,
+        no_reverse_index: !storage.write_reverse_index,
+        ..Default::default()
+    };
+    if plan.limit != 0 {
+        // The writer deduplicates within a pack, not across output files.
+        let mut seen = HashSet::new();
+        selection.ids.retain(|id| seen.insert(*id));
+    }
+    let mut remaining = selection.ids.as_slice();
+    let mut total = PackStats::default();
+    let mut encoding = plan.opts.clone();
+    loop {
+        let mut count = remaining.len();
+        if plan.limit != 0 {
+            // Stored sizes only predict a boundary. A base from the previous
+            // pack may have to be written in full in this one.
+            let mut size = 12 + H::LEN as u64;
+            for (i, id) in remaining.iter().enumerate() {
+                size = size.saturating_add(store.storage(id)?.0);
+                if size > plan.limit {
+                    count = i.max(1);
+                    break;
+                }
+            }
+        }
+        loop {
+            let (ids, rest) = remaining.split_at(count);
+            let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
+            let mut output = BufWriter::new(&mut file);
+            let (checksum, stats) =
+                match store.write_named_pack_stats(ids, &[], &selection.names, &encoding, &mut output) {
+                    Ok(written) => written,
+                    Err(err) if encoding.reuse_objects && matches!(err.reason(), fori_core::Reason::Corrupt(_)) => {
+                        // Discard the entire unpublished attempt. Rebuild from verified
+                        // objects, which may have intact copies outside the damaged pack.
+                        eprintln!("warning: cannot reuse packed data: {err}");
+                        encoding.reuse_objects = false;
+                        encoding.reuse_deltas = false;
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+            output.flush().map_err(|e| Error::io("flush pack", &ctx.repo.layout.objects_dir, e))?;
+            drop(output);
+            // Never publish an oversized result unless the object cannot be split.
+            if plan.limit != 0
+                && count > 1
+                && file.file_mut().stream_position().map_err(|e| Error::io("measure pack", file.path(), e))?
+                    > plan.limit
+            {
+                count /= 2;
+                continue;
+            }
+            file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
+            let mut name = prefix.to_owned();
+            name.push(format!("-{checksum}.pack"));
+            options.pack_path = Some(ctx.cwd.join(name));
+            store.receive_pack(file.file(), &options)?;
+            ctx.line(checksum.hex().as_bytes())?;
+            total.objects += stats.objects;
+            total.candidates += stats.candidates;
+            total.deltas += stats.deltas;
+            total.reused += stats.reused;
+            total.reused_deltas += stats.reused_deltas;
+            remaining = rest;
+            break;
+        }
+        if remaining.is_empty() {
+            return Ok(total);
+        }
+    }
+}

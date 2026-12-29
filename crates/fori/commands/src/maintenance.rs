@@ -15,6 +15,7 @@ enum Task {
     Incremental,
     PackRefs,
     Expire,
+    Rerere,
     Gc,
 }
 
@@ -100,10 +101,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             t if t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
             t if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
             t if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
-            t if [b"prefetch".as_slice(), b"worktree-prune", b"rerere-gc"]
-                .iter()
-                .any(|v| t.eq_ignore_ascii_case(v)) =>
-            {
+            t if t.eq_ignore_ascii_case(b"rerere-gc") => Task::Rerere,
+            t if [b"prefetch".as_slice(), b"worktree-prune"].iter().any(|v| t.eq_ignore_ascii_case(v)) => {
                 return Err(Error::unsupported("maintenance task or option"));
             }
             _ => {
@@ -140,10 +139,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if tasks.is_empty() {
         return Ok(ExitStatus::Success);
     }
+    // A re-exec turns an unsupported error into a child exit status, which
+    // would commit the parent's deferred trace even though no task ran.
+    if detach && tasks.contains(&Task::Rerere) {
+        return Err(Error::unsupported("detached rerere maintenance"));
+    }
     if detach
         && !child
         && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric | Task::Incremental))
     {
+        check_combination(&tasks)?;
         return background::spawn(ctx, "maintenance", rest);
     }
     let run = Invocation { auto, quiet, child };
@@ -163,6 +168,7 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
                 None => false,
             },
             Task::Expire => expire_due::<H>(ctx)?,
+            Task::Rerere => crate::rerere::gc_needed::<H>(ctx)?,
             Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
             Task::Geometric => crate::repack::geometric_due::<H>(ctx, true)?.is_some(),
             Task::Loose => {
@@ -213,17 +219,35 @@ pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: b
     dispatch::<H>(ctx, Invocation { auto: true, quiet: true, child: false }, &tasks)
 }
 
+fn check_combination(tasks: &[Task]) -> Result<()> {
+    if tasks.len() > 1 && tasks.iter().any(|t| matches!(t, Task::Gc | Task::Loose | Task::Incremental | Task::Rerere)) {
+        return Err(Error::unsupported("combined maintenance tasks"));
+    }
+    Ok(())
+}
+
 fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
+    check_combination(tasks)?;
     match tasks {
         [] => Ok(ExitStatus::Success),
         [Task::Graph] => graph(ctx, run),
         [Task::Gc] => gc::maintenance(ctx, run),
         [Task::Loose] => crate::repack::loose_objects::<H>(ctx, run),
+        [Task::Rerere] => {
+            if run.auto && !crate::rerere::gc_needed::<H>(ctx)? {
+                return Ok(ExitStatus::Success);
+            }
+            let Some(_lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
+            let _task = fori_core::trace::region("maintenance", "rerere-gc");
+            let mut args = vec!["gc".into()];
+            if run.auto {
+                args.push("--skip-locked".into());
+            }
+            fori_core::trace::builtin("rerere", &args);
+            crate::rerere::run(ctx, &args)
+        }
         [Task::Incremental] if run.auto && !needed::<H>(ctx, tasks)? => Ok(ExitStatus::Success),
         [Task::Incremental] => crate::multi_pack_index::incremental::<H>(ctx, run),
-        _ if tasks.contains(&Task::Gc) || tasks.contains(&Task::Loose) || tasks.contains(&Task::Incremental) => {
-            Err(Error::unsupported("combined maintenance tasks"))
-        }
         _ => group::<H>(ctx, run, tasks),
     }
 }
@@ -332,7 +356,11 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     } else {
         None
     };
-    let graph = if tasks.contains(&Task::Graph) {
+    // A shared repository can still run automatic maintenance when the
+    // graph is below threshold. Refuse a due graph before any other task.
+    let graph = if tasks.contains(&Task::Graph)
+        && (!run.auto || ctx.storage()?.shared_repository == 0 || needed::<H>(ctx, &[Task::Graph])?)
+    {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
         graph_limit(ctx, run.auto)?
     } else {

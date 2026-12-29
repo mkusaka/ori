@@ -151,6 +151,12 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
 }
 
 fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bool) -> Result<stage::Snapshot<H>> {
+    let snapshot = pending_index(ctx, pull)?;
+    super::preflight::checked_index(ctx, &snapshot.index, checked_recursion)?;
+    Ok(snapshot)
+}
+
+fn pending_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
     if !pull && refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
         return Err(Error::unsupported("operation in progress"));
@@ -177,7 +183,6 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bo
             return Err(Error::unsupported("operation in progress"));
         }
     }
-    super::preflight::checked_index(ctx, &snapshot.index, checked_recursion)?;
     Ok(snapshot)
 }
 fn execute<H: HashKind>(
@@ -221,9 +226,6 @@ fn execute<H: HashKind>(
         sequence::finish_merge(ctx, &*store)?;
         if let Some(saved) = saved {
             saved.save(ctx)?;
-            eprintln!(
-                "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
-            );
         }
         return Ok(ExitStatus::Success);
     }
@@ -291,6 +293,31 @@ fn execute<H: HashKind>(
     }
     if opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
+    }
+    // A skipped entry can be materialized and dirty. We can prove an
+    // overwrite refusal from the private conflict plan without attempting
+    // a sparse checkout or applying a stash over that file.
+    if action.is_none()
+        && group.is_none()
+        && !opts.ours
+        && !autostash
+        && opts.methods.len() <= 1
+        && opts.ff != FastForward::Only
+        && ctx.repo.config.boolean("core.sparsecheckout", false)?
+        && let Some(before) = resolved.id
+    {
+        let snapshot = pending_index::<H>(ctx, false)?;
+        let dirty = super::preflight::sparse_conflicts(ctx, &objects, &snapshot.index, [before, next], &opts.strategy)?;
+        if !dirty.is_empty() {
+            super::verify::tip(ctx, &objects, &opts, next)?;
+            original(ctx, &*store, before)?;
+            eprintln!("error: Your local changes to the following files would be overwritten by merge:");
+            for path in dirty {
+                eprintln!("\t{}", String::from_utf8_lossy(&path));
+            }
+            eprintln!("Please commit your changes or stash them before you merge.\nAborting");
+            return failed_strategy(ctx, &objects, None, &opts, false);
+        }
     }
     let snapshot = check_index::<H>(ctx, action.is_some(), action.is_some())?;
     if requires_staged_refusal(&opts) && (autostash || resolved.id.is_none()) {

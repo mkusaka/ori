@@ -28,7 +28,8 @@ Branches `fori-ci/bench-apfs-*` check just the Linux kernel panels on
 case-sensitive macOS, with one replica and the usual 20 pairs and cold run.
 Use them to verify shard duration, not for the five-replica comparison.
 An empty selection means all. Nonempty panels alone enter the matrix.
-`fori-ci/bench-compact-*` groups the same labels into 14 instead of 25
+`fori-ci/bench-compact-*` (push) and `fori-ci/ops-compact-*` (dispatch)
+group the same labels into 14 instead of 25
 panels (2 small, 4 Go, 1 Go-200, 7 kernel). This schedules 140 instead of
 250 sample jobs, at most five concurrently. Each operation still receives
 20 pairs in each of five jobs per OS, plus the same cold runs. Use a

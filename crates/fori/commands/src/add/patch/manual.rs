@@ -1,6 +1,6 @@
 //! With --no-auto-advance, jumping back to a file can undo an earlier
 //! choice. Keep only the diff, IDs and observed metadata until the user quits.
-use super::{Context, HashKind, Pieces, Selection, Step, answer, output_error};
+use super::{Context, Edit, HashKind, Pieces, Selection, output_error};
 use fori_core::{Error, Id, ObjectKind, Result, hash_object};
 use std::io::BufRead;
 
@@ -24,43 +24,18 @@ pub(super) fn choose<'a, H: HashKind>(
     let mut old = Vec::new();
     let mut pos = 0usize;
     let count = files.len();
-    'files: while let Some(file) = files.get_mut(pos) {
+    while let Some(file) = files.get_mut(pos) {
         ctx.out.write_all(&file.header).map_err(output_error)?;
-        loop {
-            match file.pieces.ask(ctx.out, input)? {
-                Step::Quit => break 'files,
-                Step::Done => {
-                    pos = if file.pieces.backwards {
-                        pos.checked_sub(1).unwrap_or_else(|| count.saturating_sub(1))
-                    } else if pos.saturating_add(1) < count {
-                        pos.saturating_add(1)
-                    } else {
-                        0
-                    };
-                    break;
-                }
-                Step::Edit(mut draft) => {
-                    old.clear();
-                    if let Some(id) = file.old {
-                        store.read(&id, &mut old)?;
-                    }
-                    loop {
-                        draft = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
-                        if draft.is_empty() || file.pieces.edited(&old, &draft)? {
-                            break;
-                        }
-                        if answer(
-                            ctx.out,
-                            input,
-                            b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ",
-                        )? != b'y'
-                        {
-                            break;
-                        }
-                    }
-                }
-            }
+        if file.pieces.interact(&ctx.repo, ctx.out, input, Edit::Manual(&store, file.old, &mut old))? {
+            break;
         }
+        pos = if file.pieces.backwards {
+            pos.checked_sub(1).unwrap_or_else(|| count.saturating_sub(1))
+        } else if pos.saturating_add(1) < count {
+            pos.saturating_add(1)
+        } else {
+            0
+        };
     }
     ctx.out.write_all(b"\n").map_err(output_error)?;
     let mut selected = Vec::new();

@@ -1,10 +1,10 @@
 use crate::{Context, ExitStatus, ranges, revision};
-use fori_core::{Error, FileMode, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, TempFile};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{History, Tag};
-use fori_odb::{ObjectStore, PackOptions, ReceiveOptions};
+use fori_odb::{ObjectStore, PackOptions};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
-use std::io::{self, BufRead, Seek};
+use std::io::{self, BufRead};
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Default)]
@@ -23,8 +23,10 @@ struct Plan {
     bitmaps: bool,
     progress: bool,
     prefix: Option<OsString>,
+    limit: u64,
 }
 mod coverage;
+mod named;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     run_with_boundary(ctx, args, false)
@@ -83,6 +85,9 @@ pub(super) fn run_with_boundary(
             b"--progress" => plan.progress = true,
             b"--include-tag" => plan.include_tag = true,
             b"--no-include-tag" => plan.include_tag = false,
+            bytes if let Some(raw) = bytes.strip_prefix(b"--max-pack-size=") => {
+                plan.limit = u64::try_from(revision::number(raw)?).map_err(|_| Error::invalid("invalid pack size"))?;
+            }
             bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
                 plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
             }
@@ -117,8 +122,16 @@ pub(super) fn run_with_boundary(
     if plan.stdout == plan.prefix.is_some() || (opts.thin && !plan.stdout) {
         return Ok(ExitStatus::Usage);
     }
-    if !plan.stdout && ctx.repo.config.integer("pack.packsizelimit", 0)? != 0 {
-        return Err(Error::unsupported("split output packs"));
+    if plan.stdout && plan.limit != 0 {
+        return Err(Error::invalid("--max-pack-size cannot be used to build a pack for transfer"));
+    }
+    if !plan.stdout && plan.limit == 0 {
+        plan.limit = u64::try_from(ctx.repo.config.integer("pack.packsizelimit", 0)?)
+            .map_err(|_| Error::invalid("invalid pack.packSizeLimit"))?;
+    }
+    if (1..1_048_576).contains(&plan.limit) {
+        eprintln!("warning: minimum pack size limit is 1 MiB");
+        plan.limit = 1_048_576;
     }
     match ctx.repo.layout.format {
         Format::Sha1 => produce::<Sha1>(ctx, plan),
@@ -143,7 +156,8 @@ pub(super) fn name_hash(prefix: u32, path: &[u8]) -> u32 {
 
 fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    let bitmap_reuse = plan.progress
+    let metrics = fori_core::trace::wants_metrics();
+    let bitmap_reuse = (plan.progress || metrics)
         && plan.stdout
         && plan.revs
         && !plan.unpacked
@@ -151,45 +165,29 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         && plan.bitmaps
         && match ctx.repo.config.get("pack.allowpackreuse") {
             Some(value) if value.eq_ignore_ascii_case(b"single") || value.eq_ignore_ascii_case(b"multi") => true,
-            _ => ctx.repo.config.boolean("pack.allowpackreuse", true)?,
+            _ if plan.progress => ctx.repo.config.boolean("pack.allowpackreuse", true)?,
+            // Diagnostics must not introduce a failure on a quiet write.
+            _ => ctx.repo.config.boolean("pack.allowpackreuse", true).unwrap_or(false),
         };
-    let selection = select(ctx, &store, &plan, io::stdin().lock())?;
+    let selection = {
+        let _enumerate = fori_core::trace::region("pack-objects", "enumerate-objects");
+        select(ctx, &store, &plan, io::stdin().lock())?
+    };
     if plan.progress && !selection.ids.is_empty() {
         let count = selection.ids.iter().collect::<HashSet<_>>().len();
         eprintln!("Enumerating objects: {}, done.", selection.ids.len());
         progress("Counting", count);
     }
-    let stats = if let Some(mut name) = plan.prefix {
-        let storage = ctx.storage()?;
-        let mut file = TempFile::new(&ctx.repo.layout.objects_dir, FileMode::ReadOnly)?;
-        let (checksum, stats) = store.write_named_pack_stats(
-            &selection.ids,
-            &[],
-            &selection.names,
-            &plan.opts,
-            io::BufWriter::new(&mut file),
-        )?;
-        file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
-        name.push(format!("-{checksum}.pack"));
-        let options = ReceiveOptions {
-            pack_path: Some(ctx.cwd.join(name)),
-            index_v1: plan.index_v1,
-            index_offset_limit: plan.index_offset_limit,
-            adopt_identical: true,
-            fsync_method: storage.fsync_method,
-            fsync_pack: storage.fsync_pack,
-            fsync_index: storage.fsync_pack_metadata,
-            no_reverse_index: !storage.write_reverse_index,
-            ..Default::default()
-        };
-        store.receive_pack(file.file(), &options)?;
-        ctx.line(checksum.hex().as_bytes())?;
-        stats
+    let write = fori_core::trace::region("pack-objects", "write-pack-file");
+    let stats = if let Some(name) = &plan.prefix {
+        named::write(ctx, &store, &plan, name, selection)?
     } else {
         store.write_named_pack_stats(&selection.ids, &selection.bases, &selection.names, &plan.opts, &mut ctx.out)?.1
     };
-    if plan.progress {
-        if stats.candidates > 1 {
+    fori_core::trace::number("pack-objects", "write_pack_file/wrote", stats.objects);
+    drop(write);
+    if plan.progress || metrics {
+        if plan.progress && stats.candidates > 1 {
             progress("Compressing", stats.candidates);
         }
         // Whole-pack reuse is disjoint from ordinary compressed entry
@@ -200,15 +198,28 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
                 .full_run
                 .is_some_and(|sum| coverage::covered(&store, &ctx.repo.layout.objects_dir, sum, stats.reused));
         let (packed, deltas) = if full { (stats.reused, stats.reused_deltas) } else { (0, 0) };
-        eprintln!(
-            "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})",
-            stats.objects,
-            stats.deltas.saturating_sub(deltas),
-            stats.reused.saturating_sub(packed),
-            stats.reused_deltas.saturating_sub(deltas),
-            packed,
-            usize::from(full)
-        );
+        let written_deltas = stats.deltas.saturating_sub(deltas);
+        let reused = stats.reused.saturating_sub(packed);
+        let reused_deltas = stats.reused_deltas.saturating_sub(deltas);
+        let packs = usize::from(full);
+        if plan.progress {
+            eprintln!(
+                "Total {} (delta {written_deltas}), reused {reused} (delta {reused_deltas}), pack-reused {packed} (from {packs})",
+                stats.objects
+            );
+        }
+        if metrics {
+            for (key, n) in [
+                ("written", stats.objects),
+                ("written/delta", written_deltas),
+                ("reused", reused),
+                ("reused/delta", reused_deltas),
+                ("pack-reused", packed),
+                ("packs-reused", packs),
+            ] {
+                fori_core::trace::number("pack-objects", key, n);
+            }
+        }
     }
     Ok(ExitStatus::Success)
 }

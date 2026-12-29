@@ -19,6 +19,91 @@ on:
 permissions:
   contents: read
 jobs:
+  history-graph:
+    if: startsWith(github.ref_name, 'fori-ci/profile-notes-graph-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        repeat: [1, 2, 3, 4, 5]
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          python3 crates/fori/bench/history_graph.py --a "$FORI_GIT" --b crates/fori/target/release/fori --rounds 20 --out graph.json | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-graph-${{ matrix.repeat }}
+          path: graph.json
+          if-no-files-found: error
+  history-cases:
+    if: startsWith(github.ref_name, 'fori-ci/profile-notes-cases-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 55
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+      ORI_WORK: /tmp/history-official
+      ORI_GIT_SRC: /tmp/git-src
+      SUITE: crates/fori/tests/official
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev gettext
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          . compat/upstream/BASE
+          git clone -q --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
+          bash compat/upstream/build.sh
+          cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori
+          rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
+          python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
+          python3 -B "$SUITE/run.py" --upstream "$ORI_WORK/upstream" --wrapper "$ORI_WORK/git" \
+            --fori crates/fori/target/release/fori --out results --kind sha1-files --timeout 300 \
+            t3206 t3308 t3309 t3310 t3311 t3320 t4013 t4014 t4015 t4019 t4020 t4021 t4027 \
+            t4030 t4031 t4034 t4042 t4047 t4051 t4052 t4053 t4062 t4114 t4150 \
+            t420{2..9} t421{0..6} t4218 t6022
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: history-cases
+          path: results
+          if-no-files-found: error
+  repack-phases:
+    if: startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-')
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [go, linux]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - run: command -v strace || sudo apt-get install -y strace
+      - shell: bash
+        env:
+          SIZE: ${{ matrix.size }}
+        run: |
+          python3 crates/fori/bench/repack_phases.py --upstream "$FORI_GIT" --fori crates/fori/target/release/fori --size "$SIZE" --out phases | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: repack-phases-${{ matrix.size }}
+          path: phases
+          if-no-files-found: error
   sequence:
     if: startsWith(github.ref_name, 'fori-ci/profile-sequence-')
     strategy:
@@ -59,6 +144,38 @@ jobs:
           merge-multiple: true
           path: profiles
       - run: python3 crates/fori/bench/sequence.py --summary profiles >> "$GITHUB_STEP_SUMMARY"
+  checkout:
+    if: startsWith(github.ref_name, 'fori-ci/profile-switch-')
+    strategy:
+      fail-fast: false
+      matrix:
+        size: [go, go-200]
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9
+        with:
+          path: ~/.cache/fori-packs
+          key: fori-packs-v2-${{ matrix.size }}-${{ runner.os }}-${{ hashFiles('compat/upstream/BASE') }}
+      - shell: bash
+        env:
+          SIZE: ${{ matrix.size }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y strace valgrind
+          python3 crates/fori/bench/checkout.py --a "$FORI_GIT" --b crates/fori/target/release/fori --size "$SIZE" --out profiles --probes | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: checkout-${{ matrix.size }}
+          path: profiles/
+          if-no-files-found: error
   sparse:
     if: startsWith(github.ref_name, 'fori-ci/profile-sparse-')
     runs-on: ubuntu-24.04-arm
@@ -205,7 +322,7 @@ jobs:
           name: startup-profile-${{ matrix.os }}
           path: startup/
   plan:
-    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-notes-') && !startsWith(github.ref_name, 'fori-ci/profile-upkeep-deltas-') && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') && !startsWith(github.ref_name, 'fori-ci/profile-switch-') && !startsWith(github.ref_name, 'fori-ci/profile-sequence-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

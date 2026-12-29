@@ -692,6 +692,11 @@ def submodule_add_clone(r):
     assert r.setup('-C', 'three', 'config', 'branch.stable.remote') == b'origin\n'
     assert r.setup('-C', 'three', 'config', 'branch.stable.merge') == b'refs/heads/stable\n'
     assert (r.root / 'three/file').read_bytes() == b'child\n'
+    r.setup('clone', '-q', '--bare', '--ref-format=' + refs, 'source', 'bare.git')
+    r.setup('-C', 'bare.git', 'config', 'remote.origin.url', '../source')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', './bare.git', 'four')
+    assert r.setup('-C', 'four', 'symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert (r.root / 'four/file').read_bytes() == b'newer\n'
     yield step('submodule', 'status')
 
 
@@ -754,6 +759,37 @@ def submodule_clone(r):
         r.setup('-C', path, 'fsck', '--strict')
     yield step('submodule', 'status', '--recursive')
     yield step('submodule', 'update', '--init', '--recursive', '--no-fetch')
+
+
+def submodule_first_checkout(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    template = r.root / 'empty-template'
+    template.mkdir()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_OBJECT_STORAGE_FORMAT='files',
+                 GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '-b', 'main', '--object-format=' + r.algo, '--ref-format=' + refs, 'source')
+    r.write('source/value', b'base\n')
+    r.setup('-C', 'source', 'add', 'value')
+    r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'base')
+    base = r.setup('-C', 'source', 'rev-parse', 'HEAD').strip().decode('ascii')
+    r.write('source/value', b'newer\n')
+    r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qam', 'newer')
+    r.setup('config', 'remote.origin.url', str(r.root))
+    manifest = '[submodule]\n fetchJobs = 2\n'
+    for strategy in ('merge', 'rebase'):
+        manifest += f'[submodule "{strategy}"]\n path = {strategy}\n url = ./source\n update = {strategy}\n'
+        r.setup('update-index', '--add', '--cacheinfo', '160000', base, strategy)
+    r.write('.gitmodules', manifest.encode())
+    r.setup('add', '.gitmodules')
+    r.setup('commit', '-qm', 'two strategies')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--filter', 'blob:none')
+    for strategy in ('merge', 'rebase'):
+        assert r.setup('-C', strategy, 'config', 'remote.origin.promisor') == b'true\n'
+        assert r.setup('-C', strategy, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
+        assert r.setup('config', f'submodule.{strategy}.update').strip().decode('ascii') == strategy
+        assert r.setup('-C', strategy, 'rev-parse', '--abbrev-ref', 'HEAD') == b'HEAD\n'
+        assert (r.root / strategy / 'value').read_bytes() == b'base\n'
 
 
 def submodule_add(r):
@@ -1106,7 +1142,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.submodule-first-checkout': submodule_first_checkout, 'rest.submodule-fetch': submodule_fetch, 'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,

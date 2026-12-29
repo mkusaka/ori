@@ -459,6 +459,43 @@ pub(super) fn materialize<H: HashKind>(
         .ok_or_else(|| Error::invalid("filter did not return all delayed blobs"))
 }
 
+// A worker keeps one reader across pages so packed deltas can reuse its
+// scratch. Stream overflow into a single reusable buffer, not one per blob.
+fn populate_range<H: HashKind>(
+    store: &ObjectStore<H>,
+    files: &[(RepoPath<'_>, Item<H>)],
+    mut writer: fori_work::checkout::BatchWriter<'_, H>,
+) -> Result<fori_work::checkout::Written> {
+    let mut reader = store.reader();
+    let mut page = Batch::new(4 * 1024 * 1024);
+    let mut ids = Vec::new();
+    let mut large = Vec::new();
+    for chunk in files.chunks(512) {
+        fori_core::check_interrupt();
+        ids.clear();
+        ids.extend(chunk.iter().map(|(_, item)| item.id));
+        let mut bodies = Vec::with_capacity(chunk.len());
+        for result in reader.read_into(&ids, &mut page) {
+            match result? {
+                Body::Bytes(ObjectKind::Blob, bytes) => bodies.push(bytes),
+                Body::Stream(id) => {
+                    if !bodies.is_empty() {
+                        writer = writer.write_prefix(&bodies)?;
+                        bodies.clear();
+                    }
+                    if reader.read(&id, &mut large)? != ObjectKind::Blob {
+                        return Err(Error::corrupt("expected blob"));
+                    }
+                    writer = writer.write_prefix(std::slice::from_ref(&large))?;
+                }
+                _ => return Err(Error::corrupt("expected blob")),
+            }
+        }
+        writer = writer.write_prefix(&bodies)?;
+    }
+    writer.write(&[] as &[&[u8]])
+}
+
 /// A path checkout reports successful entries even after a missing blob or
 /// an omitted filter response. A partial result never carries index stats.
 pub(super) fn materialize_paths<H: HashKind>(
@@ -471,6 +508,14 @@ pub(super) fn materialize_paths<H: HashKind>(
 ) -> Result<Option<Vec<StatData>>> {
     let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay } = prepared;
+    if summary.is_none()
+        && plan.files.len() >= 512
+        && recipes.iter().all(|(recipe, driver)| recipe.is_none() && driver.is_none())
+        && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755))
+        && let Some(result) = tree.populate_plain(plan, |files, writer| populate_range(store, files, writer))
+    {
+        return result.map(Some);
+    }
     let mut reader = store.reader();
     let mut filters = fori_work::SmudgeFilters::default();
     let mut pending = fori_work::checkout::Delayed::default();

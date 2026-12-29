@@ -549,6 +549,12 @@ pub(crate) fn image_listing<'a, H: HashKind>(
     image_walk(repo, image, mode, rules, cache, None).map(|(scan, _)| scan)
 }
 
+/// `clean -x -e` must prune explicit exclusions before opening untracked
+/// directories, without consulting any per-directory ignore files.
+pub fn scan_excluding<H: HashKind>(repo: &Repository, image: &fori_index::Image<H>, rules: Ignore) -> Result<Scan> {
+    image_listing(repo, image, Untracked::Unfiltered, rules, None)
+}
+
 /// Scan with the exact external rules the caller observed, without UNTR.
 /// The flag excludes worktree rules with aliases outside the watched tree.
 pub fn scan_with_ignore<H: HashKind>(

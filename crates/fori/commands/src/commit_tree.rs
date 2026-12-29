@@ -1,4 +1,4 @@
-use crate::{Context, ExitStatus, commit, output_error, revision, signature};
+use crate::{Context, ExitStatus, commit, revision, signature};
 use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use std::{
     ffi::{OsStr, OsString},
@@ -114,15 +114,7 @@ fn create<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
     let encoding = config
         .get("i18n.commitencoding")
         .filter(|e| !e.eq_ignore_ascii_case(b"utf-8") && !e.eq_ignore_ascii_case(b"utf8"));
-    let mut body = Vec::new();
-    writeln!(body, "tree {tree}").map_err(output_error)?;
-    for parent in parents {
-        writeln!(body, "parent {parent}").map_err(output_error)?;
-    }
-    body.extend_from_slice(b"author ");
-    body.extend_from_slice(&config.author()?);
-    body.extend_from_slice(b"\ncommitter ");
-    body.extend_from_slice(&config.committer()?);
+    let mut body = fori_history::Commit::prefix(tree, parents, &config.author()?, &config.committer()?);
     if let Some(label) = encoding {
         if label.is_empty() || label.contains(&b'\n') {
             return Err(Error::invalid("invalid commit encoding"));

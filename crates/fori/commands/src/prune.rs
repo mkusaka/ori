@@ -99,7 +99,11 @@ pub(super) fn mark_for_pack<H: HashKind>(
     source: Option<(&PackIndex<H>, bool)>,
 ) -> Result<Vec<Id<H>>> {
     let mut operations = Vec::new();
-    let roots = plan_roots(ctx, store, expire_logs, &mut operations)?;
+    let roots = {
+        let _phase = fori_core::trace::region("fori-repack", "roots");
+        plan_roots(ctx, store, expire_logs, &mut operations)?
+    };
+    let _phase = fori_core::trace::region("fori-repack", "walk");
     let verified = source.map(|(index, _)| index);
     let ids = if let Some((index, true)) = source
         && seen.is_empty()

@@ -9,7 +9,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, Read},
     os::unix::ffi::OsStrExt,
 };
 
@@ -379,14 +379,8 @@ fn publish<H: HashKind>(
     (author, committer): (&[u8], &[u8]),
 ) -> Result<()> {
     let tree = tree::write(objects, notes)?;
-    let mut raw = Vec::new();
-    writeln!(raw, "tree {tree}").map_err(crate::output_error)?;
-    if let Some(parent) = parent {
-        writeln!(raw, "parent {parent}").map_err(crate::output_error)?;
-    }
-    for part in [b"author ".as_slice(), author, b"\ncommitter ", committer, b"\n\n", subject.as_bytes(), b"\n"] {
-        raw.extend_from_slice(part);
-    }
+    let mut raw = fori_history::encode_commit(tree, parent.as_slice(), author, committer, subject.as_bytes());
+    raw.push(b'\n');
     let id = objects.write(ObjectKind::Commit, &raw)?;
     let log = format!("notes: {subject}");
     let edit = Edit {

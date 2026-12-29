@@ -22,6 +22,27 @@ pub(super) struct Fresh<H: HashKind> {
     config: Config,
 }
 
+fn local_source(src: &Path, overrides: &[OsString]) -> Result<Repository> {
+    // Discovery alone could return an enclosing repository. Require an
+    // exact match, either the child's pointer or the named bare directory.
+    let dot = Repository::resolve_child_git_dir(src)?;
+    let git: &Path = match &dot {
+        Some(path) => path,
+        None if src.symlink_metadata().is_ok_and(|m| m.is_dir())
+            && Repository::resolve_git_dir(src, src)?.as_deref() == Some(src) =>
+        {
+            src
+        }
+        None => return Err(Error::unsupported("submodule clone source")),
+    };
+    let repo =
+        if dot.is_some() { Repository::discover_child(src, overrides)? } else { Repository::discover(src, overrides)? };
+    if repo.layout.git_dir != git || (dot.is_none() && repo.layout.worktree.is_some()) {
+        return Err(Error::unsupported("submodule source layout"));
+    }
+    Ok(repo)
+}
+
 fn destination(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(PathBuf, PathBuf)> {
     let dir = mapping::directory(root, path)?;
     if dir.exists() && fs::read_dir(&dir).map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
@@ -65,13 +86,11 @@ impl<H: HashKind> Fresh<H> {
         if !source.starts_with(b"/")
             || !transfer::allowed(&Config::standalone(&ctx.cwd, &ctx.overrides)?, "file", false)?
         {
-            return Err(Error::unsupported("submodule add requires a permitted local worktree"));
+            return Err(Error::unsupported("submodule add requires a permitted local repository"));
         }
+        Self::check_config(ctx, name)?;
         let src = Path::new(OsStr::from_bytes(source));
-        if Repository::resolve_child_git_dir(src)?.is_none() {
-            return Err(Error::unsupported("submodule add source"));
-        }
-        let repo = Repository::discover_child(src, &ctx.overrides)?;
+        let repo = local_source(src, &ctx.overrides)?;
         if repo.layout.format != H::FORMAT {
             return Err(Error::unsupported("submodule object format"));
         }
@@ -113,7 +132,7 @@ impl<H: HashKind> Fresh<H> {
         let mut sink = io::sink();
         let client =
             Standalone { cwd: ctx.cwd.clone(), config: self.config, overrides: ctx.overrides.clone(), out: &mut sink };
-        let mut child = clone::modules::checkout::<H>(client, &self.source, self.dir, self.admin, quiet, None)?;
+        let mut child = clone::modules::checkout::<H>(client, &self.source, self.dir, self.admin, quiet, None, None)?;
         let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
         let actual = if let Some(branch) = branch {
             // Checkout records the spelling of the start point in the branch reflog.
@@ -242,13 +261,10 @@ impl<H: HashKind> Fresh<H> {
             return Err(Error::unsupported("submodule requires explicitly allowed local transport"));
         }
         let src = Path::new(OsStr::from_bytes(source));
-        let Some(git) = Repository::resolve_child_git_dir(src)? else {
-            return Err(Error::unsupported("non-worktree submodule source"));
-        };
-        let repo = Repository::discover_child(src, ctx.overrides)?;
+        let repo = local_source(src, ctx.overrides)?;
+        let git = &repo.layout.git_dir;
         if repo.layout.format != H::FORMAT
-            || repo.layout.git_dir != git
-            || git != repo.layout.common_dir
+            || git != &repo.layout.common_dir
             || repo.layout.objects_dir != git.join("objects")
             || repo.layout.partial_clone.is_some()
             || !repo.layout.alternates.is_empty()
@@ -360,7 +376,14 @@ impl<H: HashKind> Fresh<H> {
         Ok(())
     }
 
-    pub(super) fn install(self, ctx: &mut Context<'_>, quiet: bool, checkout: bool, top: &Path) -> Result<()> {
+    pub(super) fn install(
+        self,
+        ctx: &mut Context<'_>,
+        quiet: bool,
+        checkout: bool,
+        top: &Path,
+        filter: Option<fori_net::protocol::BlobFilter>,
+    ) -> Result<()> {
         if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
             != (self.dir.clone(), self.admin.clone())
         {
@@ -379,6 +402,7 @@ impl<H: HashKind> Fresh<H> {
             self.admin,
             quiet,
             checkout.then_some(self.target),
+            filter,
         )?;
         if !checkout {
             return Ok(());
@@ -401,7 +425,7 @@ impl<H: HashKind> Fresh<H> {
             super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
             child.cwd = self.dir;
             for nested in self.nested {
-                nested.install(&mut child, quiet, true, top)?;
+                nested.install(&mut child, quiet, true, top, filter)?;
             }
         }
         Ok(())
@@ -409,11 +433,17 @@ impl<H: HashKind> Fresh<H> {
 }
 
 pub(super) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let mut filter = None;
     let (mut path, mut name, mut raw, mut quiet) = (None, None, None, false);
     let mut args = args.iter().map(|a| a.as_bytes());
     while let Some(arg) = args.next() {
         match arg {
             b"--path" => path = args.next(),
+            b"--filter" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                filter = Some(crate::transfer::receive::blob_filter(value)?);
+            }
+            a if a.starts_with(b"--filter=") => filter = Some(crate::transfer::receive::blob_filter(&a[9..])?),
             b"--name" => name = args.next(),
             b"--url" => raw = args.next(),
             b"--quiet" | b"-q" => quiet = true,
@@ -426,8 +456,8 @@ pub(super) fn helper(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         return Err(Error::unsupported("submodule helper clone arguments"));
     };
     match ctx.repo.layout.format {
-        Format::Sha1 => helper_clone::<Sha1>(ctx, path, name, raw, quiet),
-        Format::Sha256 => helper_clone::<Sha256>(ctx, path, name, raw, quiet),
+        Format::Sha1 => helper_clone::<Sha1>(ctx, path, name, raw, quiet, filter),
+        Format::Sha256 => helper_clone::<Sha256>(ctx, path, name, raw, quiet, filter),
     }
 }
 fn helper_clone<H: HashKind>(
@@ -436,6 +466,7 @@ fn helper_clone<H: HashKind>(
     name: &[u8],
     raw: &[u8],
     quiet: bool,
+    filter: Option<fori_net::protocol::BlobFilter>,
 ) -> Result<ExitStatus> {
     let (base, _) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
     let cfg = mapping::load(ctx, &base)?;
@@ -459,6 +490,6 @@ fn helper_clone<H: HashKind>(
         .filter(|e| e.mode == 0o160000)
         .ok_or_else(|| Error::invalid("missing gitlink"))?;
     let plan = Fresh::prepare(ctx, Request { path, name, source: raw, target: entry.id }, false)?;
-    plan.install(ctx, quiet, false, &ctx.cwd.clone())?;
+    plan.install(ctx, quiet, false, &ctx.cwd.clone(), filter)?;
     Ok(ExitStatus::Success)
 }

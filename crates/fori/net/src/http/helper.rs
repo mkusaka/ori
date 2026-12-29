@@ -25,8 +25,9 @@ fn run() -> io::Result<()> {
     let settings = fori_net::http_settings::Settings::receive(&mut input)?;
     let bad = || io::Error::other("invalid HTTP helper request");
     let service = match service {
-        0 => Service::Upload,
-        1 => Service::Receive,
+        0 => Some(Service::Upload),
+        1 => Some(Service::Receive),
+        2 if version == 0 => None,
         _ => return Err(bad()),
     };
     let version = match version {
@@ -54,12 +55,12 @@ fn run() -> io::Result<()> {
         frames.end()?;
         drop(out);
         let mut input = io::stdin().lock();
-        if input.fill_buf()?.is_empty() {
+        if service.is_none() || input.fill_buf()?.is_empty() {
             return rpc.finish();
         }
         let request = entity(&mut input, 64 << 20)?;
         drop(input);
-        if report && matches!(service, Service::Receive) {
+        if report && matches!(service, Some(Service::Receive)) {
             if (request.len() as u64).saturating_add(65520) > buffer {
                 eprintln!("POST git-receive-pack (chunked)");
             } else {

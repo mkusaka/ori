@@ -101,22 +101,32 @@ impl<H: HashKind> Updates<H> {
         if pending.is_empty() {
             return Ok(());
         }
+        if !self.filter_ran
+            && let Some(matches) = fori_work::compare_racy(&ctx.repo, &base.index, opts, &pending, |slot| (*slot, None))
+        {
+            for (slot, matched) in pending.into_iter().zip(matches) {
+                if !matched {
+                    self.push(base.index.entry(slot)?.path, Action::Racy);
+                }
+            }
+            return Ok(());
+        }
         let store = ctx.objects::<H>()?;
         let mut cleaner =
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
         let mut data = Vec::new();
+        let mut reopen = false;
         for slot in pending {
+            // The slot already proves this is a tracked leaf. Don't look it
+            // up again or reopen its ancestors for every racy sibling.
             let entry = base.index.entry(slot)?;
-            let file = match fori_work::literal(&ctx.repo, &base.index, entry.path, fori_work::Untracked::No)? {
-                fori_work::Literal::Tracked { stat: Some(file), .. } => file,
-                fori_work::Literal::Tracked { stat: None, .. } | fori_work::Literal::Walk => continue,
-                _ => return Err(Error::corrupt("missing racy slot")),
-            };
+            let file = if reopen { cleaner.stat(entry.path)? } else { cleaner.stat_cached(entry.path)? };
+            let Some(file) = file else { continue };
             if entry.stat.compare(entry.mode, &file.stat, file.mode, opts, true, false) != fori_index::Comparison::Clean
             {
                 continue;
             }
-            cleaner.read(entry.path, &file, &mut data)?;
+            reopen |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
             if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
                 self.push(entry.path, Action::Racy);
             }

@@ -38,13 +38,36 @@ pub(crate) fn optional(path: &Path) -> Result<Vec<u8>> {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+enum Access {
+    #[default]
+    Strict,
+    Display,
+}
+
+impl Access {
+    fn refs<H: HashKind>(self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
+        match self {
+            Self::Strict => revision::refs(&ctx.repo.layout),
+            Self::Display => revision::display_refs(&ctx.repo.layout),
+        }
+    }
+}
+
+pub(crate) fn display_replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
+    replacements_with(ctx, Access::Display)
+}
+
 pub(crate) fn replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H>> {
-    let layout = &ctx.repo.layout;
+    replacements_with(ctx, Access::Strict)
+}
+
+fn replacements_with<H: HashKind>(ctx: &Context<'_>, access: Access) -> Result<Overrides<H>> {
     let mut overrides = Overrides::default();
     if ctx.repo.config.boolean("core.usereplacerefs", true)? && ctx.repo.local_env("GIT_NO_REPLACE_OBJECTS").is_none() {
         let base = ctx.repo.local_env("GIT_REPLACE_REF_BASE");
         let prefix = base.as_deref().map(std::os::unix::ffi::OsStrExt::as_bytes).unwrap_or(b"refs/replace/");
-        ref_pages(revision::refs::<H>(layout)?.as_ref(), prefix, |page| {
+        ref_pages(access.refs::<H>(ctx)?.as_ref(), prefix, |page| {
             for row in page.rows() {
                 if let Some(id) = row.name.strip_prefix(prefix).and_then(Id::from_hex) {
                     overrides.replace(id, row.id);
@@ -68,8 +91,20 @@ pub(crate) fn read_grafts<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overri
 }
 
 pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
+    history_with(ctx, store, Access::Strict)
+}
+
+pub(crate) fn display_history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
+    history_with(ctx, store, Access::Display)
+}
+
+fn history_with<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    store: &'a ObjectStore<H>,
+    access: Access,
+) -> Result<History<'a, H>> {
     let layout = &ctx.repo.layout;
-    let mut overrides = replacements(ctx)?;
+    let mut overrides = replacements_with(ctx, access)?;
     read_grafts(ctx, &mut overrides)?;
     let shallow = optional(&layout.common_dir.join("shallow"))?;
     if !shallow.is_empty() {
@@ -99,6 +134,7 @@ fn refs<H: HashKind>(
     store: &ObjectStore<H>,
     prefix: &[u8],
     glob: Option<&[u8]>,
+    access: Access,
 ) -> Result<Vec<Id<H>>> {
     let pattern = glob.map(|g| {
         let mut bytes = [prefix, g].concat();
@@ -110,7 +146,7 @@ fn refs<H: HashKind>(
         }
         fori_repo::Pattern::new(&bytes, false, false)
     });
-    let refs = revision::refs::<H>(&ctx.repo.layout)?;
+    let refs = access.refs::<H>(ctx)?;
     let mut tips = Vec::new();
     let mut buf = Vec::new();
     ref_pages(refs.as_ref(), prefix, |page| {
@@ -126,7 +162,7 @@ fn refs<H: HashKind>(
         Ok(())
     })?;
     if prefix == b"refs/"
-        && let Some(id) = revision::head(&ctx.repo.layout)?.id
+        && let Some(id) = refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id
     {
         tips.push(id);
     }
@@ -139,7 +175,7 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
         if text.iter().any(|b| b"!^$.*[\\".contains(b)) {
             return Err(Error::unsupported("revision message pattern"));
         }
-        let tips = refs(ctx, store, b"refs/", None)?;
+        let tips = refs(ctx, store, b"refs/", None, Access::Strict)?;
         let mut history = history(ctx, store)?;
         let mut walk = history.walk(&tips, Default::default())?;
         let mut page = fori_history::Page::default();
@@ -163,6 +199,14 @@ pub(crate) fn commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg
     peel(store, rev.id, &mut buf)?.ok_or_else(|| Error::invalid("expected commit"))
 }
 
+pub(crate) fn display_commit<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, arg: &[u8]) -> Result<Id<H>> {
+    if arg.starts_with(b":/") {
+        return commit(ctx, store, arg);
+    }
+    let rev = revision::display_commit(ctx, if arg.is_empty() { b"HEAD" } else { arg }, store)?;
+    peel(store, rev.id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"))
+}
+
 /// Reuse the walk's pinned reader and interned parents for first-parent
 /// offsets. Resolving the suffix in a separate session would read the
 /// pack indexes twice, then expand the same commits again in merge-base.
@@ -172,6 +216,29 @@ pub(crate) fn walk_tip<H: HashKind>(
     history: &mut History<'_, H>,
     arg: &[u8],
 ) -> Result<Id<H>> {
+    walk_with(ctx, store, history, arg, Access::Strict)
+}
+
+pub(crate) fn display_tip<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    arg: &[u8],
+) -> Result<Id<H>> {
+    walk_with(ctx, store, history, arg, Access::Display)
+}
+
+fn walk_with<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    history: &mut History<'_, H>,
+    arg: &[u8],
+    access: Access,
+) -> Result<Id<H>> {
+    let resolve = |name: &[u8]| match access {
+        Access::Strict => commit(ctx, store, name),
+        Access::Display => display_commit(ctx, store, name),
+    };
     if let Some(at) = arg.iter().position(|&c| c == b'~') {
         let (base, rest) = arg.split_at(at);
         if !base.contains(&b':')
@@ -179,7 +246,7 @@ pub(crate) fn walk_tip<H: HashKind>(
             && digits.iter().all(u8::is_ascii_digit)
         {
             let n = if digits.is_empty() { 1 } else { revision::number(digits)? };
-            let id = commit(ctx, store, base)?;
+            let id = resolve(base)?;
             let mut pos = history.position(id)?;
             for _ in 0..n {
                 pos = *history.get(pos)?.parents.first().ok_or_else(|| Error::invalid("missing revision parent"))?;
@@ -187,11 +254,12 @@ pub(crate) fn walk_tip<H: HashKind>(
             return history.id(pos);
         }
     }
-    commit(ctx, store, arg)
+    resolve(arg)
 }
 
 #[derive(Default)]
 pub(crate) struct Range<H: HashKind> {
+    access: Access,
     pub tips: Vec<Id<H>>,
     pub negative: Vec<Id<H>>,
     pub left: Vec<Id<H>>,
@@ -199,6 +267,14 @@ pub(crate) struct Range<H: HashKind> {
 }
 
 impl<H: HashKind> Range<H> {
+    pub(crate) fn display() -> Self {
+        Self { access: Access::Display, ..Default::default() }
+    }
+
+    pub(crate) fn references(&self, ctx: &Context<'_>) -> Result<Box<dyn RefStore<H>>> {
+        self.access.refs(ctx)
+    }
+
     fn side(&mut self, negative: bool) -> &mut Vec<Id<H>> {
         if self.inverted ^ negative { &mut self.negative } else { &mut self.tips }
     }
@@ -286,7 +362,8 @@ impl<H: HashKind> Range<H> {
             _ => b"",
         };
         if !prefix.is_empty() {
-            self.side(false).extend(refs(ctx, store, prefix, glob)?);
+            let tips = refs(ctx, store, prefix, glob, self.access)?;
+            self.side(false).extend(tips);
         } else if let Some(i) = arg.windows(2).position(|w| w == b"..") {
             let (first, rest) = arg.split_at(i);
             let left = walk_tip(ctx, store, history, first)?;
@@ -318,7 +395,8 @@ impl<H: HashKind> Range<H> {
                 }
             }
         } else {
-            self.side(false).push(walk_tip(ctx, store, history, arg)?);
+            let id = walk_with(ctx, store, history, arg, self.access)?;
+            self.side(false).push(id);
         }
         Ok(())
     }

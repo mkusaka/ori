@@ -1,5 +1,5 @@
 use super::{Index, Table, invalid};
-use fori_core::{HashKind, Result};
+use fori_core::{Error, HashKind, Result};
 
 impl<H: HashKind> Index<H> {
     fn reverse_table(&self) -> Result<Option<&Table>> {
@@ -9,16 +9,36 @@ impl<H: HashKind> Index<H> {
         let table = Table::open(&self.path.with_extension("rev"))?;
         if let Some(t) = &table {
             let end = 12 + self.count * 4;
-            if t.len() != end + 2 * H::LEN {
-                return Err(invalid());
+            let minimum = 12 + 2 * H::LEN;
+            let reason = if t.len() < minimum {
+                Some("is too small".to_owned())
+            } else if t.len() != end + 2 * H::LEN {
+                Some("is corrupt".to_owned())
+            } else {
+                let header = t.read::<12>(0)?;
+                let ([signature, version, hash], []) = header.as_chunks::<4>() else { return Err(invalid()) };
+                let version = u32::from_be_bytes(*version);
+                let hash = u32::from_be_bytes(*hash);
+                let expected = if H::LEN == 20 { 1 } else { 2 };
+                if signature != b"RIDX" {
+                    Some("has unknown signature".to_owned())
+                } else if version != 1 {
+                    Some(format!("has unsupported version {version}"))
+                } else if hash != expected {
+                    Some(format!("has unsupported hash id {hash}"))
+                } else {
+                    None
+                }
+            };
+            if let Some(reason) = reason {
+                let path = self.path.with_extension("rev");
+                let cwd = std::env::current_dir().ok();
+                let file = cwd.as_ref().and_then(|p| path.strip_prefix(p).ok()).unwrap_or(&path);
+                return Err(Error::corrupt(format!("reverse-index file {} {reason}", file.display())));
             }
-            let header = t.read::<12>(0)?;
             let mut checksum = H::Bytes::default();
             t.copy(end, checksum.as_mut())?;
-            if !header.starts_with(b"RIDX\0\0\0\x01")
-                || header.get(8..) != Some(if H::LEN == 20 { b"\0\0\0\x01" } else { b"\0\0\0\x02" })
-                || checksum.as_ref() != self.checksum.as_bytes()
-            {
+            if checksum.as_ref() != self.checksum.as_bytes() {
                 return Err(invalid());
             }
         }
@@ -27,6 +47,9 @@ impl<H: HashKind> Index<H> {
     /// Bulk clients require the whole physical order. With no .rev file,
     /// sorting a validated offset table is also the single-lookup fallback.
     pub fn reverse(&self) -> Result<&[(u64, usize)]> {
+        self.order(false)
+    }
+    fn order(&self, ignore_rev: bool) -> Result<&[(u64, usize)]> {
         if let Some(order) = self.reverse.get() {
             return Ok(order);
         }
@@ -34,10 +57,13 @@ impl<H: HashKind> Index<H> {
         // The resident index already covers one complete row per entry.
         let mut order = Vec::new();
         order.try_reserve_exact(self.count).map_err(|_| invalid())?;
-        if let Some(rev) = self.reverse_table()? {
+        if !ignore_rev && let Some(rev) = self.reverse_table()? {
             rev.all()?;
             for i in 0..self.count {
                 let row = rev.word(12 + 4 * i)?;
+                if row >= self.count {
+                    return Err(Error::corrupt(format!("invalid rev-index position {row} at {i}")));
+                }
                 order.push((self.offset(row)?, row));
             }
         } else {
@@ -50,6 +76,26 @@ impl<H: HashKind> Index<H> {
             return Err(invalid());
         }
         Ok(self.reverse.get_or_init(|| order))
+    }
+    /// Only the display snapshot may derive physical order after a damaged
+    /// optional sidecar. Recheck the complete offset order before caching it.
+    pub(crate) fn storage_position(&self, pos: u64, report: Option<fn(&str)>) -> Result<(usize, Option<u64>)> {
+        match self.physical(pos) {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => {
+                let Some(report) = report else { return Err(e) };
+                if !self.path.with_extension("rev").is_file() {
+                    return Err(e);
+                }
+                if let fori_core::Reason::Corrupt(message) = e.reason()
+                    && message.starts_with("reverse-index file ")
+                {
+                    report(message);
+                }
+                self.order(true)?;
+                self.physical(pos)
+            }
+            result => result,
+        }
     }
     pub(crate) fn physical(&self, pos: u64) -> Result<(usize, Option<u64>)> {
         if self.reverse.get().is_some() || self.reverse_table()?.is_none_or(|t| t.resident() && self.bytes.resident()) {

@@ -211,9 +211,10 @@ fn checked<H: HashKind>(
     }
     let mut cancel = Vec::new();
     let mut finished = false;
+    let mut autostash = None;
     if !paths && replay.is_none() {
-        if git.join("MERGE_AUTOSTASH").exists() {
-            return Err(Error::unsupported("reset with merge autostash"));
+        if let Some(id) = store.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id {
+            autostash = Some(crate::pull::autostash::Saved::resume(ctx, id)?);
         }
         for name in [b"CHERRY_PICK_HEAD".as_slice(), b"REVERT_HEAD"] {
             if store.resolve(RefName::new(name)?)?.id.is_some() {
@@ -314,6 +315,10 @@ fn checked<H: HashKind>(
     }
     if finished {
         crate::effects::sequence::forget(ctx)?;
+    }
+    // Leave the marker recoverable until the stash reflog is published.
+    if let Some(saved) = autostash {
+        saved.save(ctx)?;
     }
     switch::clear_state(ctx, &*store, &committer)?;
     Ok(status)

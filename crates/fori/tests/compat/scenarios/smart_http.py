@@ -31,6 +31,12 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         prefix, _, suffix = url.path.partition('/peer.git/')
         r = self.server.roots.get(prefix)
+        if r and suffix == 'alias/info/refs' and getattr(r, 'redirect', False):
+            self.send_response(301)
+            self.send_header('Location', self.path.replace('/alias/info/refs', '/info/refs'))
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
         if not r or suffix not in ('info/refs', 'git-upload-pack', 'git-receive-pack'):
             return self.send_error(404)
         data = self.payload()
@@ -125,6 +131,25 @@ def smart(r):
         yield step('push', '-v', '-v', url, 'main')
         yield step('-C', '../copy', 'fetch', '-q', 'origin')
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+
+
+def redirected(r):
+    peer(r)
+    r.redirect = True
+    with backend(r) as url:
+        for version in ('0', '1'):
+            dst = '../legacy'+version
+            opts = ('-c', 'protocol.version='+version, '-c', 'http.followRedirects=initial')
+            yield step(*opts, 'clone', '-q', url+'/alias', dst)
+            assert r.setup('-C', dst, 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+            r.setup('commit', '--allow-empty', '-qm', 'next'+version)
+            r.auth = 'POST'
+            login = url.replace('http://', 'http://user:pass@')
+            yield step(*opts, '-c', 'http.postBuffer=65536', 'push', '-q', login, 'main')
+            r.auth = None
+            assert r.setup('-C', '../peer/.git', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+            yield step('-C', dst, *opts, 'fetch', '-q', 'origin')
+            assert r.setup('-C', dst, 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
 
 
 def login(r):
@@ -226,4 +251,5 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
-         'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready}
+         'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready,
+         'http.redirected': redirected}

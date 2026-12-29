@@ -140,7 +140,7 @@ pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match diff_inner(ctx, args) {
-        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:")) =>
+        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg == "invalid option: --no-rename") =>
         {
             eprintln!("error: {error}");
             Ok(ExitStatus::Usage)

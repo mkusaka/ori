@@ -46,8 +46,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("reflog walk without a custom or oneline format"));
         }
         return match ctx.repo.layout.format {
-            fori_core::Format::Sha1 => show_reflog(ctx, &*revision::refs::<Sha1>(&ctx.repo.layout)?, &options),
-            fori_core::Format::Sha256 => show_reflog(ctx, &*revision::refs::<Sha256>(&ctx.repo.layout)?, &options),
+            fori_core::Format::Sha1 => show_reflog(ctx, &*revision::display_refs::<Sha1>(&ctx.repo.layout)?, &options),
+            fori_core::Format::Sha256 => {
+                show_reflog(ctx, &*revision::display_refs::<Sha256>(&ctx.repo.layout)?, &options)
+            }
         };
     }
     dispatch(ctx, args, false)
@@ -181,6 +183,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         graph::Settings { no_indent: !ctx.repo.config.boolean("log.graphindent", true)?, ..Default::default() };
     let mut pickaxe = false;
     let mut status_filter = false;
+    let mut source_header = false;
     let mut all = false;
     let mut object = false;
     let mut iter = args.iter();
@@ -215,6 +218,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
             }
             b"--regexp-ignore-case" | b"-i" => grep.fold = true,
             b"--invert-grep" => grep.invert = true,
+            b"--all-match" | b"--no-all-match" => grep.all = arg == b"--all-match",
+            b"--source" | b"--no-source" => source_header = arg == b"--source",
             b"--basic-regexp" => grep.syntax = Some(Syntax::Basic),
             b"-F" | b"--fixed-strings" => grep.syntax = Some(Syntax::Fixed),
             b"-E" | b"--extended-regexp" => grep.syntax = Some(Syntax::Extended),
@@ -545,7 +550,15 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
     let follow = follow.unwrap_or(
         !show && list.walk.paths.len() == 1 && !list.walk.reverse && ctx.repo.config.boolean("log.follow", false)?,
     );
-    if fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
+    if source_header
+        && (show
+            || list.has_paths()
+            || list.walk.reverse
+            || matches!(fmt.style.as_slice(), b"email" | b"mboxrd" | b"reference"))
+    {
+        return Err(Error::unsupported("source labels with filtered history, mail or show"));
+    }
+    if source_header || fmt.custom().is_some_and(|s| s.windows(2).any(|w| w == b"%S")) {
         let source = list.revs.first().copied().unwrap_or(b"HEAD");
         let source = source
             .windows(2)
@@ -574,11 +587,12 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         return Err(Error::unsupported("log diff-filter with merge comparisons"));
     }
     let pickaxe = pickaxe || status_filter;
-    if (pickaxe || filter.is_some()) && (show || follow || list.walk.reverse) {
+    if pickaxe && show || (pickaxe || filter.is_some()) && (follow || list.walk.reverse) {
         return Err(Error::unsupported("log search with show, follow or reverse"));
     }
-    if pickaxe {
-        if fold {
+    let show_paths = show && list.has_paths();
+    if pickaxe || show_paths && no_patch {
+        if fold && pickaxe {
             diff.insert(0, "-i".into());
         }
         if !output || no_patch {
@@ -595,7 +609,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         && !no_patch
         && !per_parent
         && matches!(merge_diff, Some(MergeDiff::First | MergeDiff::Separate | MergeDiff::Combined));
-    let diff = if pickaxe || merge_only || !no_patch && (output || show) {
+    let diff = if pickaxe || show_paths || merge_only || !no_patch && (output || show) {
         Some(LogDiff::parse(ctx, &diff)?.non_dense(non_dense))
     } else if follow {
         Some(LogDiff::parse(ctx, &["--name-only".into(), "--quiet".into()])?)
@@ -625,6 +639,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
         root,
         filter,
         pickaxe,
+        show_paths,
         follow,
         encoding: Encoding::parse(encoding)?,
         show,
@@ -658,6 +673,7 @@ struct Options {
     root: bool,
     filter: Option<search::Filter>,
     pickaxe: bool,
+    show_paths: bool,
     follow: bool,
     encoding: Encoding,
     show: bool,
@@ -817,7 +833,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     // show has already read the named object to distinguish tags, blobs,
     // trees and commits. A plain single-object request needs no revision
     // queue, parent prefetch or commit-graph.
+    let multiple = opts.show && list.revs.len() > 1;
     let single = opts.show
+        && !multiple
         && list.walk.skip == 0
         && list.walk.since.is_none()
         && list.walk.until.is_none()
@@ -826,7 +844,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut trees = crate::show::Trees::new(&store);
     trees.single = single;
     trees.display_only = true;
-    let mut history = if single { None } else { Some(ranges::history(ctx, &store)?.for_display()) };
+    let mut history = if single { None } else { Some(ranges::display_history(ctx, &store)?.for_display()) };
     let mut page = Page::default();
     let width = Id::<H>::null().hex().as_bytes().len();
     let minimum = match opts.minimum {
@@ -846,7 +864,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut names = HashMap::new();
     let mut head = None;
     if only_head || decorate {
-        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+        let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
         let resolved = revision::initial_head(ctx, &*refs)?;
         if implicit
             && resolved.id.is_none()
@@ -872,14 +890,30 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
     let mut notes = opts.notes.resolve(ctx, &store)?;
     let mut note_buf = Vec::new();
 
-    let mut range = ranges::Range::default();
+    let mut range = ranges::Range::display();
     let mut sources = HashMap::new();
-    if opts.show {
-        let [arg] = list.revs.as_slice() else { return Err(Error::unsupported("multiple show objects")) };
+    if multiple {
+        // Keep the caller's ordering. The pathspec limits each diff, not the
+        // revision queue. Check every type before writing the first heading.
+        if opts.graph.enabled || list.walk.order != fori_history::Order::Default || list.walk.reverse {
+            return Err(Error::unsupported("ordered multi-object show"));
+        }
+        let history = history.as_mut().ok_or_else(|| Error::invalid("missing show history"))?;
+        for &arg in &list.revs {
+            let id = revision::resolve_in(ctx, arg, &store)?.id;
+            if history.tip_kind(id)? != fori_core::ObjectKind::Commit {
+                return Err(Error::unsupported("multiple non-commit show objects"));
+            }
+            range.tips.push(id);
+        }
+        list.walk.paths.clear();
+        list.no_walk = Some(false);
+    } else if opts.show {
+        let [arg] = list.revs.as_slice() else { return Err(Error::invalid("missing show object")) };
         let id = match head {
             Some(id) => id,
             None => {
-                let resolved = revision::resolve::<H>(ctx, arg)?;
+                let resolved = revision::resolve_in(ctx, arg, &store)?;
                 if opts.blob_textconv
                     && let Some(diff) = &opts.diff
                     && let Some(mode) = resolved.mode
@@ -896,7 +930,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 resolved.id
             }
         };
-        let mut replacements = single.then(|| ranges::replacements(ctx)).transpose()?;
+        let mut replacements = single.then(|| ranges::display_replacements(ctx)).transpose()?;
         if let Some(overrides) = &mut replacements {
             ranges::read_grafts(ctx, overrides)?;
         }
@@ -1091,9 +1125,8 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
             {
                 continue;
             }
-            if opts.pickaxe
-                && let Some(diff) = &opts.diff
-            {
+            let preselect = opts.pickaxe || opts.show_paths && !merge;
+            if preselect && let Some(diff) = &opts.diff {
                 patch.clear();
                 if merge || !diff.render_follow(Some(ctx), &trees, minimum, (parent, commit.tree), &mut patch, None)? {
                     continue;
@@ -1301,7 +1334,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
                 if combined {
                     patch.clear();
                     diff.merge(&store, minimum, &entry.commit, &mut patch)?;
-                } else if follow.is_none() && !opts.pickaxe {
+                } else if follow.is_none() && !preselect {
                     patch.clear();
                     diff.render_follow(Some(ctx), &trees, minimum, (parent, entry.commit.tree), &mut patch, None)?;
                 }

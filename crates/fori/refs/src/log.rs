@@ -167,7 +167,7 @@ impl<H: HashKind> Files<H> {
         let path = self.path(name, true)?;
         crate::publish::check_path(&reference, name, false)?;
         crate::publish::check_path(&path, name, true)?;
-        crate::publish::parents(&reference)?;
+        crate::publish::parents(&reference, self.shared)?;
         let mut hold = self.loose_timeout.take(&reference)?;
         let log = match self.reflog(name) {
             Ok(log) => log,

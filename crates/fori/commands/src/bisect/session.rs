@@ -10,7 +10,7 @@ pub(super) struct Session<'a> {
 }
 
 impl<'a> Session<'a> {
-    pub fn parse(command: &[u8], args: &[&'a [u8]], terms: &'a [u8]) -> Result<Self> {
+    pub(super) fn parse(command: &[u8], args: &[&'a [u8]], terms: &'a [u8]) -> Result<Self> {
         let mut session = Self {
             bad: "bad",
             good: "good",
@@ -55,10 +55,13 @@ impl<'a> Session<'a> {
                 session.bad = "new";
                 session.good = "old";
             }
-            if command != session.bad.as_bytes() && command != session.good.as_bytes() && command != b"next" {
+            if command != session.bad.as_bytes()
+                && command != session.good.as_bytes()
+                && !matches!(command, b"next" | b"skip")
+            {
                 return Err(unsupported());
             }
-            session.write_terms = terms.is_empty() && command != b"next";
+            session.write_terms = terms.is_empty() && !matches!(command, b"next" | b"skip");
             session.revisions.extend_from_slice(args);
         }
         session.validate()?;
@@ -70,8 +73,20 @@ impl<'a> Session<'a> {
             return Err(unsupported());
         }
         for term in [self.bad, self.good] {
-            if matches!(term, "help" | "start" | "skip" | "next" | "reset" | "visualize" | "view" | "replay" | "log" | "run" | "terms")
-                || term.contains(['\'', '!'])
+            if matches!(
+                term,
+                "help"
+                    | "start"
+                    | "skip"
+                    | "next"
+                    | "reset"
+                    | "visualize"
+                    | "view"
+                    | "replay"
+                    | "log"
+                    | "run"
+                    | "terms"
+            ) || term.contains(['\'', '!'])
             {
                 return Err(unsupported());
             }
@@ -87,7 +102,9 @@ mod tests {
 
     #[test]
     fn custom_terms_round_trip() {
-        let s = Session::parse(b"start", &[b"--term-old", b"broken", b"--term-new=fixed", b"--first-parent", b"HEAD"], b"").unwrap();
+        let s =
+            Session::parse(b"start", &[b"--term-old", b"broken", b"--term-new=fixed", b"--first-parent", b"HEAD"], b"")
+                .unwrap();
         assert!(s.first_parent && s.write_terms);
         assert_eq!(s.revisions, [b"HEAD".as_slice()]);
         let resumed = Session::parse(b"fixed", &[], b"fixed\nbroken\n").unwrap();

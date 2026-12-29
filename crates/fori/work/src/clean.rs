@@ -1,3 +1,4 @@
+mod racy;
 use crate::{
     FileStat,
     scan::{child, flags, path},
@@ -6,6 +7,7 @@ use fori_core::Id;
 use fori_core::{Error, HashKind, RepoPath, Result};
 use fori_index::{Cursor, Index};
 use fori_repo::{Attributes, Repository};
+pub use racy::compare_racy;
 use rustix::{
     fd::OwnedFd,
     fs::{self, AtFlags, Mode, OFlags},
@@ -188,6 +190,12 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         Ok(matches!(attrs.get(b"eol"), Attribute::Value(b"lf" | b"crlf"))
             || self.conversion.input
             || self.conversion.auto)
+    }
+    /// For a sorted pass with no intervening filters or worktree edits.
+    /// A sibling can reuse both the open directory and its attributes.
+    pub fn stat_cached(&mut self, name: &[u8]) -> Result<Option<FileStat>> {
+        let Some(leaf) = self.find_parent(name)? else { return Ok(None) };
+        crate::tracked::measure(self.fd()?, leaf)
     }
     /// Filters can replace later files. Reopen ancestors rather than trusting
     /// the descriptor cached before the child ran.

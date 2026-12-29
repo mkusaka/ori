@@ -85,7 +85,11 @@ impl<H: HashKind> Saved<H> {
 
     pub(crate) fn save(self, ctx: &Context<'_>) -> Result<()> {
         stash::save(ctx, &*refs::store::<H>(ctx)?, self.id, b"autostash")?;
-        self.clear(ctx)
+        self.clear(ctx)?;
+        eprintln!(
+            "Autostash exists; creating a new stash entry.\nYour changes are safe in the stash.\nYou can run \"git stash pop\" or \"git stash drop\" at any time."
+        );
+        Ok(())
     }
 
     pub(crate) fn apply(self, ctx: &Context<'_>) -> Result<()> {

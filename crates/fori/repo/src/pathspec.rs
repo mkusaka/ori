@@ -37,9 +37,15 @@ impl Requirement {
                     let mut value = Vec::new();
                     let mut chars = v.iter().copied();
                     while let Some(c) = chars.next() {
-                        let c = if c == b'\\' { chars.next().ok_or_else(invalid)? } else { c };
+                        let c = if c == b'\\' {
+                            chars.next().ok_or_else(|| {
+                                Error::invalid("Escape character '\\' not allowed as last character in attr value")
+                            })?
+                        } else {
+                            c
+                        };
                         if !c.is_ascii_alphanumeric() && !matches!(c, b',' | b'-' | b'_') {
-                            return Err(invalid());
+                            return Err(Error::invalid(format!("cannot use '{}' for value matching", char::from(c))));
                         }
                         value.push(c)
                     }
@@ -85,7 +91,7 @@ impl Magic {
             _ => {
                 let req = word.strip_prefix(b"attr:").ok_or_else(invalid)?;
                 if !self.requirements.is_empty() {
-                    return Err(invalid());
+                    return Err(Error::invalid("Only one 'attr:' specification is allowed."));
                 }
                 for w in req.split(|b| *b == b' ').filter(|w| !w.is_empty()) {
                     self.requirements.push(Requirement::parse(w)?)
@@ -287,6 +293,30 @@ impl Pathspec {
     pub fn patterns(&self) -> impl Iterator<Item = &[u8]> {
         self.items.iter().map(|item| item.text.as_slice())
     }
+    /// A changed path must touch at least one of these whole components.
+    /// Return None if any positive alternative can match without a fixed prefix.
+    pub fn literal_prefixes(&self) -> Option<Vec<Vec<u8>>> {
+        if self.only_negative {
+            return None;
+        }
+        self.items
+            .iter()
+            .filter(|item| !item.magic.exclude)
+            .map(|item| {
+                if item.magic.icase {
+                    return None;
+                }
+                let prefix = if let Some((n, _)) = &item.pattern {
+                    let fixed = item.text.get(..item.exact.checked_add(*n)?)?;
+                    fixed.get(..memchr::memrchr(b'/', fixed)?)?
+                } else {
+                    item.text.strip_suffix(b"/").unwrap_or(&item.text)
+                };
+                (!prefix.is_empty()).then(|| prefix.to_vec())
+            })
+            .collect()
+    }
+
     pub fn needs_attributes(&self) -> bool {
         self.needs_attrs
     }

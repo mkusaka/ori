@@ -56,7 +56,7 @@ impl<H: HashKind> ObjectStore<H> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                     Err(e) => return Err(Error::io("open", &idx.path, e)),
                 };
-                let end = match idx.physical(pos)?.1 {
+                let end = match idx.storage_position(pos, self.packs.report)?.1 {
                     Some(end) => end,
                     None => file
                         .metadata()
@@ -69,7 +69,7 @@ impl<H: HashKind> ObjectStore<H> {
                 let base = match entry {
                     Entry::Whole(_) => Id::null(),
                     Entry::Ref(id) => id,
-                    Entry::Ofs(offset) => idx.id(idx.physical(offset)?.0)?,
+                    Entry::Ofs(offset) => idx.id(idx.storage_position(offset, self.packs.report)?.0)?,
                 };
                 return Ok((end.checked_sub(pos).ok_or_else(bad)?, base));
             }

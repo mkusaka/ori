@@ -12,8 +12,26 @@ use std::os::unix::ffi::OsStrExt;
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut always = false;
     let mut flags = Vec::new();
+    let mut paths = false;
+    let mut subject = false;
+    let mut suppress = false;
     for arg in args {
+        if paths {
+            flags.push(arg.clone());
+            continue;
+        }
         match arg.as_bytes() {
+            b"--format=%s" | b"--format=tformat:%s" => subject = true,
+            b"-s" | b"--no-patch" => suppress = true,
+            b"--" => {
+                paths = true;
+                flags.push(arg.clone());
+            }
+            path if !path.starts_with(b"-") && ctx.cwd.join(arg).exists() => {
+                paths = true;
+                flags.push("--".into());
+                flags.push(arg.clone());
+            }
             b"--stdin" => (),
             b"--always" => always = true,
             b"-r" | b"-z" | b"--root" | b"--raw" | b"--no-commit-id" | b"--name-only" | b"--name-status"
@@ -21,14 +39,31 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => return Err(Error::unsupported("diff-tree --stdin option, revision or pathspec")),
         }
     }
+    if suppress && !subject
+        || subject && (always || flags.iter().take_while(|a| *a != "--").any(|a| a == "-z" || a == "--no-commit-id"))
+    {
+        return Err(Error::unsupported("diff-tree --stdin heading options"));
+    }
     match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, &flags, always),
-        Format::Sha256 => render::<Sha256>(ctx, &flags, always),
+        Format::Sha1 => render::<Sha1>(ctx, &flags, always, subject, suppress),
+        Format::Sha256 => render::<Sha256>(ctx, &flags, always, subject, suppress),
     }
 }
 
-fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], always: bool) -> Result<ExitStatus> {
-    let (opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
+fn render<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    always: bool,
+    subject: bool,
+    suppress: bool,
+) -> Result<ExitStatus> {
+    let (mut opts, _, paths) = Options::parse(ctx, args, Command::Tree)?;
+    if subject {
+        opts.no_id = true;
+        if suppress {
+            opts.names = super::options::Names::None;
+        }
+    }
     let store = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &store)?;
     let high = ctx.repo.config.boolean("core.quotepath", true)?;
@@ -84,6 +119,12 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], always: bool) -
                     continue;
                 }
                 output.header = (!opts.no_id).then_some(id);
+                if subject {
+                    // The first surviving path flushes the heading. If no path
+                    // survives, discard it before processing another request.
+                    crate::pretty::commit_subject(commit.message(), &mut output.render.raw);
+                    output.render.raw.extend_from_slice(if suppress { b"\n" } else { b"\n\n" });
+                }
                 let tree = commit.tree;
                 (first.map(|p| revision::tree(&store, p, &mut raw)).transpose()?, tree)
             }
@@ -113,6 +154,7 @@ fn render<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], always: bool) -
             top_level(&store, before, Some(after), |c| output.push(c))?;
         }
         output.flush()?;
+        output.render.raw.clear();
         if always && kind == ObjectKind::Commit && (opts.no_id || output.header.is_some()) {
             heading(&mut output, id)?;
         }

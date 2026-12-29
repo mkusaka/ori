@@ -81,15 +81,9 @@ pub(super) fn record<H: HashKind>(
         sequence::pending_merge(ctx, &source.heads, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
         return Ok(None);
     };
-    let mut body = format!("tree {tree}\nparent {before}\nparent {next}").into_bytes();
-    for parent in source.heads.iter().skip(1) {
-        body.extend_from_slice(b"\nparent ");
-        body.extend_from_slice(parent.hex().as_bytes());
-    }
-    body.extend_from_slice(b"\nauthor ");
-    body.extend_from_slice(&ctx.repo.config.author()?);
-    body.extend_from_slice(b"\ncommitter ");
-    body.extend_from_slice(&ctx.repo.config.committer()?);
+    let parents = [before, next].into_iter().chain(source.heads.iter().skip(1).copied());
+    let mut body =
+        fori_history::Commit::prefix(tree, parents, &ctx.repo.config.author()?, &ctx.repo.config.committer()?);
     if let Some(raw) = source.signed_tag {
         body.extend_from_slice(b"\nmergetag");
         for line in raw.strip_suffix(b"\n").unwrap_or(&raw).split(|&b| b == b'\n') {

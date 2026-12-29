@@ -195,6 +195,11 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     for branch in ('../outside', '-invalid', 'missing'):
         rejected(*permit, 'submodule', 'add', '--branch', branch, source, 'another')
     rejected(*permit, *update, '--jobs', '-1')
+    # A plain directory inside a repository must not inherit the outer source.
+    empty = source / 'not-a-repository'
+    empty.mkdir()
+    write(empty)
+    rejected(*permit, *update)
     for url in (f'ext::touch {marker}', f'!touch {marker}', '-bad', 'ssh://example.invalid/x'):
         write(url)
         rejected(*permit, *update)

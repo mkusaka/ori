@@ -127,9 +127,7 @@ pub(super) fn start_with<H: HashKind>(
     let finish = |session: Session<H>, haves: &[Id<H>], change| {
         session.fetch_with(wants, haves, &[], None, None, change).map_err(transport_error)
     };
-    if algorithm == Algorithm::Noop || tips.is_empty() {
-        return finish(session, &[], change);
-    }
+    let tips = if algorithm == Algorithm::Noop { &[][..] } else { tips };
     if !session.supports_rounds() {
         return finish(session, tips, change);
     }
@@ -143,7 +141,12 @@ pub(super) fn start_with<H: HashKind>(
     let mut common = Vec::new();
     let mut batch = 16usize;
     let mut unanswered = 0usize;
-    loop {
+    let mut rounds = 0usize;
+    let negotiation = fori_core::trace::region("fetch-pack", "negotiation_v2");
+    let pack = loop {
+        rounds = rounds.saturating_add(1);
+        let _round =
+            fori_core::trace::region_detail("negotiation_v2", "round", Some(fori_core::trace::Detail::Number(rounds)));
         haves.clear();
         haves.extend_from_slice(&common);
         for _ in 0..batch {
@@ -154,12 +157,14 @@ pub(super) fn start_with<H: HashKind>(
         // it would skip the server's ready/delimiter transition entirely.
         let added = haves.len() - common.len();
         unanswered = unanswered.saturating_add(added);
+        fori_core::trace::number("negotiation_v2", "haves_added", added);
+        fori_core::trace::number("negotiation_v2", "in_vain", unanswered);
         if added == 0 || !common.is_empty() && unanswered >= 256 {
-            return finish(session, &haves, change);
+            break finish(session, &haves, change)?;
         }
         let previous = common.len();
         session = match session.negotiate_with(wants, &haves, &mut common, &mut change).map_err(transport_error)? {
-            Progress::Ready(pack) => return Ok(pack),
+            Progress::Ready(pack) => break pack,
             Progress::Continue(next) => next,
         };
         for &id in &common {
@@ -169,5 +174,8 @@ pub(super) fn start_with<H: HashKind>(
             unanswered = 0;
         }
         batch = if batch < 16384 { batch * 2 } else { batch.saturating_add(batch / 10) };
-    }
+    };
+    drop(negotiation);
+    fori_core::trace::number("negotiation_v2", "total_rounds", rounds);
+    Ok(pack)
 }

@@ -306,6 +306,7 @@ impl<'a, H: HashKind> Source<'a, H> {
         let mut crc = crc32fast::Hasher::new();
         let pos = out.pos;
         let mut rewritten = None;
+        let mut copying = true;
         let mut at = rec.start;
         while at < rec.end {
             let n = (rec.end - at).min(buf.len() as u64) as usize;
@@ -314,30 +315,35 @@ impl<'a, H: HashKind> Source<'a, H> {
             crc.update(bytes);
             let mut skip = 0;
             if at == rec.start {
-                let Some(item) = self.locate(rec, bytes, opts, out.pos, written)? else {
+                if let Some(item) = self.locate(rec, bytes, opts, out.pos, written)? {
+                    if let Some(delta) = item.rewrite {
+                        out.delta_header(delta.id, delta.pos, delta.size)?;
+                        rewritten = out.header_crc();
+                        skip = delta.skip;
+                    }
+                    out.stats.record(item.location.depth != 0, true);
+                    written.push(Some(item.location));
+                } else {
+                    // Like the small-entry path, check the entire source
+                    // CRC even if an omitted base forces re-encoding.
+                    copying = false;
                     written.push(None);
                     fallback.root(self.index.id(rec.row as usize)?, rec.start);
-                    return Ok(());
-                };
-                if let Some(delta) = item.rewrite {
-                    out.delta_header(delta.id, delta.pos, delta.size)?;
-                    rewritten = out.header_crc();
-                    skip = delta.skip;
                 }
-                out.stats.record(item.location.depth != 0, true);
-                written.push(Some(item.location));
             }
-            let payload = bytes.get(skip..).ok_or_else(invalid)?;
-            if let Some(hash) = &mut rewritten {
-                hash.update(payload);
+            if copying {
+                let payload = bytes.get(skip..).ok_or_else(invalid)?;
+                if let Some(hash) = &mut rewritten {
+                    hash.update(payload);
+                }
+                out.send(payload)?;
             }
-            out.send(payload)?;
             at += n as u64;
         }
         if crc.finalize() != rec.crc {
             return Err(Error::corrupt("bad packed object CRC"));
         }
-        if out.rows.is_some() {
+        if copying && out.rows.is_some() {
             out.row(self.index.id(rec.row as usize)?, pos, rewritten.map_or(rec.crc, crc32fast::Hasher::finalize));
         }
         Ok(())

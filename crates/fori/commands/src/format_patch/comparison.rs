@@ -8,15 +8,27 @@ use std::{collections::BTreeMap, io::Write};
 pub(super) struct Comparison<'a> {
     pub previous: Option<&'a [u8]>,
     pub cover: Option<bool>,
+    pub numbered: Option<bool>,
     pub version: Option<&'a [u8]>,
     pub notes: Selection,
     pub range_notes: Option<Selection>,
 }
 impl<'a> Comparison<'a> {
-    pub(super) fn configure(&mut self, ctx: &Context<'_>) -> Result<()> {
+    pub(super) fn configure(&mut self, ctx: &Context<'_>, headers: &mut super::headers::Headers) -> Result<()> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
                 b"format.subjectprefix" if value.is_some() => (),
+                b"format.headers" | b"format.to" | b"format.cc" => {
+                    let option = match key {
+                        b"format.to" => b"--to".as_slice(),
+                        b"format.cc" => b"--cc",
+                        _ => b"--add-header",
+                    };
+                    headers.add(option, value.ok_or_else(|| Error::invalid("missing format header value"))?)?;
+                }
+                b"format.numbered" => {
+                    self.numbered = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) };
+                }
                 b"format.coverletter" => {
                     self.cover = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) }
                 }
@@ -149,6 +161,9 @@ pub(super) fn prepare<H: HashKind>(
             revision::tree(&store, tip, &mut scratch)?,
             &mut content,
         )?;
+    }
+    if comment.is_empty() && !content.ends_with(b"\n\n") {
+        content.push(b'\n');
     }
     content.extend_from_slice(&comment);
     if !opts.signature.is_empty() {

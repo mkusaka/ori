@@ -10,11 +10,12 @@ pub(crate) struct Objects<H: HashKind> {
     pub bases: Vec<Id<H>>,
 }
 
-pub(crate) fn objects<H: HashKind>(
-    store: &ObjectStore<H>,
-    history: &mut History<'_, H>,
+pub(crate) fn objects<'a, H: HashKind>(
+    store: &'a ObjectStore<H>,
+    history: &mut History<'a, H>,
     tips: &[Id<H>],
     bases: &[Id<H>],
+    remote_shallow: &[Id<H>],
 ) -> Result<Objects<H>> {
     if tips.is_empty() {
         return Ok(Objects { ids: Vec::new(), bases: Vec::new() });
@@ -30,7 +31,20 @@ pub(crate) fn objects<H: HashKind>(
     // A receive-pack .have may name a locally present commit whose tree
     // or parents we never fetched. Its closure is only an optimization:
     // discard the partial exclusion set and require the full positive walk.
-    let bases = match crate::pack_objects::closure(store, history, bases, &mut seen) {
+    // A receiver's shallow roots cut only the negative walk. A new tip
+    // can still reach older history by a different path.
+    let mut remote;
+    let exclusions = if remote_shallow.is_empty() {
+        &mut *history
+    } else {
+        let mut overrides = fori_history::Overrides::default();
+        for &id in remote_shallow {
+            overrides.shallow(id);
+        }
+        remote = History::new(store, overrides);
+        &mut remote
+    };
+    let bases = match crate::pack_objects::closure(store, exclusions, bases, &mut seen) {
         Ok(bases) => bases,
         Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
             seen.clear();

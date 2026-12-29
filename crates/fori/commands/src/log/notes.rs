@@ -31,7 +31,7 @@ impl Selection {
         if self.enabled != Some(true) {
             return Ok(result);
         }
-        let refs = revision::refs::<H>(&ctx.repo.layout)?;
+        let refs = revision::display_refs::<H>(&ctx.repo.layout)?;
         let mut data = Vec::new();
         let mut add = |name: &[u8], id| -> Result<()> {
             if result.iter().any(|source: &Source<H>| source.name == name) {

@@ -17,11 +17,16 @@ def panel(label):
     # Share the transfer panel to stay below the hosted matrix limit.
     if label.startswith(("fetch-", "push-")):
         return "fetch"
-    if label.startswith("switch-") or label in bench.cases.JOIN or label in (
-        "commit-a",
-        "restore",
-        "reset",
-        "stash",
+    if (
+        label.startswith("switch-")
+        or label in bench.cases.JOIN
+        or label
+        in (
+            "commit-a",
+            "restore",
+            "reset",
+            "stash",
+        )
     ):
         return "edits"
     if label in ("pack-objects", "grep", "blame"):
@@ -117,7 +122,9 @@ if __name__ == "__main__":
         selected = selection.read_text()
     rows = plan(args.mode, selected)
     ref = os.getenv("GITHUB_REF_NAME", "")
-    if args.mode == "bench" and ref.startswith("fori-ci/bench-compact-"):
+    if args.mode == "bench" and ref.startswith(
+        ("fori-ci/bench-compact-", "fori-ci/ops-compact-")
+    ):
         rows = compact(rows)
     if args.mode == "bench" and ref.startswith("fori-ci/bench-apfs-"):
         rows = [row for row in rows if row["size"] == "linux"]

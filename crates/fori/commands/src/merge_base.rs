@@ -61,7 +61,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8]]) -> Result<ExitStatus> {
     let store = ctx.display_objects::<H>()?;
-    let mut history = ranges::history(ctx, &store)?;
+    let mut history = ranges::display_history(ctx, &store)?;
     if mode == Mode::Fork {
         let Some((&name, rest)) = names.split_first() else { return Ok(ExitStatus::Usage) };
         let reference = revision::resolve::<H>(ctx, name)?;
@@ -85,7 +85,7 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
         return Ok(ExitStatus::Success);
     }
     let tips =
-        names.iter().map(|name| ranges::walk_tip(ctx, &store, &mut history, name)).collect::<Result<Vec<_>>>()?;
+        names.iter().map(|name| ranges::display_tip(ctx, &store, &mut history, name)).collect::<Result<Vec<_>>>()?;
     let Some((&first, rest)) = tips.split_first() else { return Ok(ExitStatus::Usage) };
     let bases = match mode {
         Mode::Octopus => history.octopus(&tips)?,

@@ -69,7 +69,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("read-tree combination"));
     }
     if opts.update
-        && (opts.dry_run || opts.earlier.len() > 1 || ctx.repo.config.boolean("core.sparsecheckout", false)?)
+        && (opts.dry_run
+            || opts.earlier.len() > 1
+            || (ctx.repo.config.boolean("core.sparsecheckout", false)?
+                && (opts.reset || opts.recurse || !opts.earlier.is_empty())))
     {
         return Err(Error::unsupported("read-tree worktree options"));
     }

@@ -156,7 +156,10 @@ impl<H: HashKind> RefStore<H> for Display<H> {
         if self.tables.is_none() {
             return Ok(crate::Reflog::from_bytes(Vec::new()));
         }
-        self.backend.reflog(name)
+        match self.backend.reflog(name) {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(crate::Reflog::from_bytes(Vec::new())),
+            result => result,
+        }
     }
 
     fn reflog_names(&self) -> Result<Vec<Vec<u8>>> {
@@ -170,7 +173,10 @@ impl<H: HashKind> RefStore<H> for Display<H> {
         if self.tables.is_none() {
             return Ok(false);
         }
-        self.backend.reflog_exists(name)
+        match self.backend.reflog_exists(name) {
+            Err(e) if matches!(e.reason(), fori_core::Reason::Corrupt(_)) => Ok(false),
+            result => result,
+        }
     }
 
     fn prepare<'a>(&self, _: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {

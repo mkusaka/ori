@@ -55,8 +55,13 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
             Err(Error::unsupported("manual reflog write"))
         }
         [cmd, ..] if cmd == "drop" => Err(Error::unsupported("reflog drop")),
-        [cmd, tail @ ..] if cmd == "show" => show(ctx, &*refs, tail),
-        _ => show(ctx, &*refs, args),
+        _ => {
+            let args = match args {
+                [cmd, tail @ ..] if cmd == "show" => tail,
+                _ => args,
+            };
+            show(ctx, &*revision::display_refs::<H>(&ctx.repo.layout)?, args)
+        }
     }
 }
 

@@ -94,7 +94,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let mut bare = false;
     let mut exec_path = None;
     let mut no_replace_objects = false;
-    let mut negotiated_boundary = false;
+    let mut shallow_file = None;
     let mut attr_source = None;
     let mut pathspec = fori_repo::PathspecDefaults::default();
     let (name, driver) = loop {
@@ -205,10 +205,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 let Some(v) = args.next() else { return Ok(ExitStatus::Usage) };
                 overrides.push(v.clone());
             }
-            b"--shallow-file" if matches!(args.as_slice(), [file, command, ..] if file.is_empty() && command == "pack-objects") =>
-            {
-                args.next();
-                negotiated_boundary = true;
+            b"--shallow-file" => {
+                let [file, command, ..] = args.as_slice() else { return Ok(ExitStatus::Usage) };
+                match command.as_bytes() {
+                    b"unpack-objects" | b"index-pack" if !file.is_empty() => (),
+                    b"pack-objects" if file.is_empty() => (),
+                    _ => return Err(Error::unsupported("alternate shallow file")),
+                }
+                shallow_file = args.next().cloned();
             }
             b"--git-dir" | b"--work-tree" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
@@ -446,8 +450,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         if name == b"ls-files" && pathspec != Default::default() {
             return crate::ls_files::with_defaults(&mut ctx, &args, pathspec);
         }
-        if negotiated_boundary {
-            return crate::pack_objects::run_with_boundary(&mut ctx, &args, true);
+        if let Some(file) = shallow_file {
+            let path = Some(std::path::Path::new(&file));
+            return match name {
+                b"unpack-objects" => crate::unpack_objects::run_with_boundary(&mut ctx, &args, path),
+                b"index-pack" => crate::index_pack::run_with_boundary(&mut ctx, &args, path),
+                b"pack-objects" => crate::pack_objects::run_with_boundary(&mut ctx, &args, true),
+                _ => Err(Error::unsupported("alternate shallow file")),
+            };
         }
         driver(&mut ctx, &args)
     })

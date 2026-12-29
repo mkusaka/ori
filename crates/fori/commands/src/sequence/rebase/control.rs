@@ -272,6 +272,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let Some(new_tip) = resolution.commit(ctx, &machine, Ready { tip, tree })? else {
             return Ok(ExitStatus::Failure);
         };
+        if amend.is_some() {
+            notes.amended(ctx, &*refs, &objects, format!("{tip} {new_tip}\n").as_bytes());
+        }
         if final_fixup
             && let [pick] = chain.picks.as_mut_slice()
             && matches!(pick.commit, super::Outcome::Commit(..))

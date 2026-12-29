@@ -157,10 +157,7 @@ pub(crate) fn plan<H: HashKind>(
             return Err(Error::unsupported("interactive type change or gitlink"));
         }
         if let Some(f) = file {
-            if !e.flags.intent_to_add
-                && e.stat.compare(e.mode, &f.stat, f.mode, policy, false, false) == fori_index::Comparison::Clean
-                && !e.stat.is_racy(e.mode, base.timestamp(), policy.nanoseconds)
-            {
+            if !e.flags.intent_to_add && unchanged(e, *f, base.timestamp(), policy) {
                 continue;
             }
             cleaner.preflight(e.path)?;
@@ -274,20 +271,7 @@ pub(crate) fn plan<H: HashKind>(
             }
             continue;
         }
-        if e.flags.intent_to_add {
-            header.extend_from_slice(b"--- /dev/null\n");
-        } else {
-            header.extend_from_slice(b"--- a/");
-            header.extend_from_slice(e.path);
-            header.push(b'\n');
-        }
-        if file.is_none() {
-            header.extend_from_slice(b"+++ /dev/null\n");
-        } else {
-            header.extend_from_slice(b"+++ b/");
-            header.extend_from_slice(e.path);
-            header.push(b'\n');
-        }
+        labels(&mut header, e.path, (!e.flags.intent_to_add).then_some(b"a/"), file.map(|_| b"b/".as_slice()));
         shown = true;
         let mut chosen = Vec::new();
         let mut new_mode = e.mode;
@@ -330,29 +314,7 @@ pub(crate) fn plan<H: HashKind>(
                 continue;
             }
             ctx.out.write_all(&header).map_err(output_error)?;
-            loop {
-                match pieces.ask(ctx.out, &mut input)? {
-                    Step::Done => break,
-                    Step::Quit => {
-                        quit = true;
-                        break;
-                    }
-                    Step::Edit(mut draft) => loop {
-                        draft = crate::config::editor::edit(ctx, "addp-hunk-edit.diff", &draft)?;
-                        if draft.is_empty() || pieces.edited(&old, &draft)? {
-                            break;
-                        }
-                        if answer(
-                            ctx.out,
-                            &mut input,
-                            b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ",
-                        )? != b'y'
-                        {
-                            break;
-                        }
-                    },
-                }
-            }
+            quit = pieces.interact(&ctx.repo, ctx.out, &mut input, Edit::<H>::Stage(&old))?;
             chosen = pieces.assemble()?;
             if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
                 new_mode = work_mode;
@@ -411,6 +373,78 @@ pub(crate) fn plan<H: HashKind>(
     }
     tx.commit()?;
     held.bind(base)?.check(ctx, updates).map(Some)
+}
+
+pub(crate) fn unchanged<H: HashKind>(
+    entry: fori_index::Entry<'_, H>,
+    file: fori_work::FileStat,
+    stamp: fori_index::Timestamp,
+    policy: fori_index::StatOptions,
+) -> bool {
+    entry.stat.compare(entry.mode, &file.stat, file.mode, policy, false, false) == fori_index::Comparison::Clean
+        && !entry.stat.is_racy(entry.mode, stamp, policy.nanoseconds)
+}
+
+pub(crate) enum Edit<'a, H: HashKind> {
+    Stage(&'a [u8]),
+    Restore(&'a [u8]),
+    Manual(&'a fori_odb::ObjectStore<H>, Option<fori_core::Id<H>>, &'a mut Vec<u8>),
+}
+
+impl Pieces {
+    pub(crate) fn interact<H: HashKind>(
+        &mut self,
+        repo: &fori_repo::Repository,
+        out: &mut dyn Write,
+        input: &mut impl BufRead,
+        mut source: Edit<'_, H>,
+    ) -> Result<bool> {
+        loop {
+            let mut draft = match self.ask(out, input)? {
+                Step::Done => return Ok(false),
+                Step::Quit => return Ok(true),
+                Step::Edit(draft) => draft,
+            };
+            let retry = !matches!(source, Edit::Restore(_));
+            let old: &[u8] = match &mut source {
+                Edit::Stage(data) | Edit::Restore(data) => data,
+                Edit::Manual(store, id, data) => {
+                    data.clear();
+                    if let Some(id) = id {
+                        store.read(id, data)?;
+                    }
+                    data
+                }
+            };
+            loop {
+                draft = crate::config::editor::edit_in(repo, "addp-hunk-edit.diff", &draft)?;
+                if draft.is_empty() || self.edited(old, &draft)? {
+                    break;
+                }
+                if !retry {
+                    eprintln!("error: patch does not apply");
+                    break;
+                }
+                let prompt = b"Your edited hunk does not apply. Edit again (saying \"no\" discards!) [y/n]? ";
+                if answer(out, input, prompt)? != b'y' {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn labels(header: &mut Vec<u8>, path: &[u8], from: Option<&[u8]>, to: Option<&[u8]>) {
+    for (marker, prefix) in [(b"--- ", from), (b"+++ ", to)] {
+        header.extend_from_slice(marker);
+        if let Some(prefix) = prefix {
+            header.extend_from_slice(prefix);
+            header.extend_from_slice(path);
+        } else {
+            header.extend_from_slice(b"/dev/null");
+        }
+        header.push(b'\n');
+    }
 }
 
 // Validate an edit against the selected prefix, never against a new index

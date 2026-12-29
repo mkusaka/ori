@@ -8,8 +8,7 @@ use crate::{
     },
     revision,
 };
-use fori_core::{Error, HashKind, Id, ObjectKind, Result};
-use fori_history::Commit;
+use fori_core::{HashKind, Id, ObjectKind, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 
 fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8>>> {
@@ -84,13 +83,11 @@ pub(super) fn commit<H: HashKind>(
     ready: Ready<H>,
     tree: Id<H>,
     source_id: Id<H>,
-    source: &Commit<'_, H>,
+    source_author: Vec<u8>,
     mut text: Vec<u8>,
 ) -> Result<Progress<H>> {
     let author = match machine.action {
-        Action::Pick => {
-            source.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec()
-        }
+        Action::Pick => source_author,
         Action::Revert => ctx.repo.config.author()?,
     };
     let edited = machine.opts.edit == Some(true);
@@ -101,8 +98,9 @@ pub(super) fn commit<H: HashKind>(
     if text.is_empty() && !machine.opts.empty_message {
         return Ok(Progress::Stopped);
     }
-    let id = write(ctx, machine.objects, tree, &[ready.tip], &author, &text)?;
     let committer = ctx.repo.config.committer()?;
+    let body = encode(tree, &[ready.tip], &author, &committer, &text);
+    let id = machine.objects.write(ObjectKind::Commit, &body)?;
     let title = message::subject(&text);
     let log = [machine.action.command().as_bytes(), b": ", title].concat();
     let head = RefName::new(b"HEAD")?;
@@ -127,7 +125,14 @@ pub(super) fn commit<H: HashKind>(
     }
     ctx.hook(Hook::PostCommit)?;
     let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
-    summary(ctx, machine.objects, Some(ready.tree), tree, id, show_author, title)?;
+    let branch = machine.refs.resolve(head)?;
+    Summary { old: Some(ready.tree), tree, id, author: show_author, title }.show(
+        ctx,
+        machine.objects,
+        &branch.name,
+        &committer,
+        machine.minimum,
+    )?;
     if !edited {
         state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
         state::discard(ctx, "MERGE_MSG")?;
@@ -211,27 +216,7 @@ pub(super) fn write<H: HashKind>(
     objects.write(ObjectKind::Commit, &body)
 }
 
-pub(super) fn encode<H: HashKind>(
-    tree: Id<H>,
-    parents: &[Id<H>],
-    author: &[u8],
-    committer: &[u8],
-    text: &[u8],
-) -> Vec<u8> {
-    let mut body = format!("tree {tree}\n").into_bytes();
-    for parent in parents {
-        body.extend_from_slice(b"parent ");
-        body.extend_from_slice(parent.hex().as_bytes());
-        body.push(b'\n');
-    }
-    body.extend_from_slice(b"author ");
-    body.extend_from_slice(author);
-    body.extend_from_slice(b"\ncommitter ");
-    body.extend_from_slice(committer);
-    body.extend_from_slice(b"\n\n");
-    body.extend_from_slice(text);
-    body
-}
+pub(super) use fori_history::encode_commit as encode;
 
 pub(super) fn summary<H: HashKind>(
     ctx: &mut Context<'_>,
@@ -244,30 +229,53 @@ pub(super) fn summary<H: HashKind>(
 ) -> Result<()> {
     let committer = ctx.repo.config.committer()?;
     let branch = revision::head::<H>(&ctx.repo.layout)?.name;
-    let hex = id.hex();
-    let short = revision::abbreviated(objects, id, &hex, revision::minimum(&ctx.repo.config, objects)?)?;
-    let mut summary = Vec::new();
-    if let Some(end) = author.iter().rposition(|b| *b == b'>') {
-        let (who, date) = author.split_at(end.saturating_add(1));
-        if !committer.starts_with(who) {
-            summary.extend_from_slice(b"\n Author: ");
-            summary.extend_from_slice(who);
+    let minimum = revision::minimum(&ctx.repo.config, objects)?;
+    Summary { old, tree, id, author, title }.show(ctx, objects, &branch, &committer, minimum)
+}
+
+struct Summary<'a, H: HashKind> {
+    old: Option<Id<H>>,
+    tree: Id<H>,
+    id: Id<H>,
+    author: &'a [u8],
+    title: &'a [u8],
+}
+
+impl<H: HashKind> Summary<'_, H> {
+    fn show(
+        self,
+        ctx: &mut Context<'_>,
+        objects: &fori_odb::ObjectStore<H>,
+        branch: &[u8],
+        committer: &[u8],
+        minimum: usize,
+    ) -> Result<()> {
+        let Self { old, tree, id, author, title } = self;
+        let hex = id.hex();
+        let short = revision::abbreviated(objects, id, &hex, minimum)?;
+        let mut summary = Vec::new();
+        if let Some(end) = author.iter().rposition(|b| *b == b'>') {
+            let (who, date) = author.split_at(end.saturating_add(1));
+            if !committer.starts_with(who) {
+                summary.extend_from_slice(b"\n Author: ");
+                summary.extend_from_slice(who);
+            }
+            summary.extend_from_slice(b"\n Date: ");
+            crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
         }
-        summary.extend_from_slice(b"\n Date: ");
-        crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
+        let title = [title, summary.as_slice()].concat();
+        if old.is_none() {
+            // A root amendment compares against an empty tree, but HEAD exists.
+            return crate::commit::summary::print_cached(
+                ctx.out,
+                (objects, &mut Default::default()),
+                (branch, false),
+                short,
+                &title,
+                None,
+                tree,
+            );
+        }
+        crate::commit::summary::print(ctx.out, objects, branch, short, &title, old, tree)
     }
-    let title = [title, summary.as_slice()].concat();
-    if old.is_none() {
-        // A root amendment compares against an empty tree, but HEAD exists.
-        return crate::commit::summary::print_cached(
-            ctx.out,
-            (objects, &mut Default::default()),
-            (&branch, false),
-            short,
-            &title,
-            None,
-            tree,
-        );
-    }
-    crate::commit::summary::print(ctx.out, objects, &branch, short, &title, old, tree)
 }

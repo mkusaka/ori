@@ -225,7 +225,13 @@ pub(super) fn render<H: HashKind>(
         widths.filename |= c.path.as_ref() != path;
     }
     widths.digits = last.to_string().len();
-    if opts.mode == Mode::Normal {
+    if opts.mode == Mode::Normal && opts.long {
+        // Validate explicit settings without counting packs for the automatic width.
+        if !matches!(ctx.repo.config.get("core.abbrev"), None | Some(b"auto")) {
+            revision::minimum(&ctx.repo.config, store)?;
+        }
+        widths.hash = Id::<H>::null().hex().as_bytes().len();
+    } else if opts.mode == Mode::Normal {
         let ids: Vec<_> = authors.keys().copied().collect();
         let mut lengths = vec![0; ids.len()];
         store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
@@ -239,8 +245,7 @@ pub(super) fn render<H: HashKind>(
             })
             .max()
             .unwrap_or(0);
-        widths.hash =
-            if opts.long { full } else { lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full) };
+        widths.hash = lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full);
     }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let mut seen = HashSet::new();

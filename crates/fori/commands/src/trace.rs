@@ -27,6 +27,9 @@ fn with(f: impl FnOnce(&mut Session)) {
 
 fn setting(config: &Config, var: &str, key: &str) -> Option<String> {
     env::var(var).ok().or_else(|| {
+        if key.is_empty() {
+            return None;
+        }
         config.raw(key)?;
         config
             .entries()
@@ -648,7 +651,7 @@ impl Session {
                 &format!("\"name\":{}", json(mode)),
                 Default::default(),
             ),
-            Event::Region { category, label, leaving, path } => REGIONS.with_borrow_mut(|regions| {
+            Event::Region { category, label, leaving, detail } => REGIONS.with_borrow_mut(|regions| {
                 let (kind, rel) = if leaving {
                     ("region_leave", regions.pop().map(|start| start.elapsed().as_secs_f64()))
                 } else {
@@ -659,7 +662,11 @@ impl Session {
                 let mut perf = format!("{indent}label:{label}");
                 let mut fields =
                     format!("\"nesting\":{nesting},\"category\":{},\"label\":{}", json(category), json(label));
-                if let Some(path) = path {
+                if let Some(fori_core::trace::Detail::Number(n)) = detail {
+                    let _ = write!(perf, " {n}");
+                    let _ = write!(fields, ",\"msg\":\"{n}\"");
+                }
+                if let Some(fori_core::trace::Detail::Path(path)) = detail {
                     let path = self
                         .worktree
                         .as_ref()
@@ -679,8 +686,15 @@ impl Session {
                     let _ = write!(perf, " {path}");
                     let _ = write!(fields, ",\"msg\":{}", json(&path));
                 }
-                let repo =
-                    if matches!(category, "index" | "status" | "dir") && self.worktree.is_some() { "r1" } else { "" };
+                let repo = if matches!(
+                    category,
+                    "index" | "status" | "dir" | "pack-objects" | "fetch-pack" | "negotiation_v2"
+                ) && self.worktree.is_some()
+                {
+                    "r1"
+                } else {
+                    ""
+                };
                 self.record(kind, "", &perf, &fields, Columns { category, nesting, rel, repo, ..self.timed() });
                 if !leaving {
                     regions.push(Instant::now());
@@ -692,7 +706,13 @@ impl Session {
                 let rel = Some(regions.last().unwrap_or(&self.start).elapsed().as_secs_f64());
                 let repo = if matches!(
                     category,
-                    "index" | "paint_down_to_common" | "promisor" | "read_directory" | "commit-graph"
+                    "index"
+                        | "paint_down_to_common"
+                        | "promisor"
+                        | "read_directory"
+                        | "commit-graph"
+                        | "pack-objects"
+                        | "negotiation_v2"
                 ) && self.worktree.is_some()
                 {
                     "r1"

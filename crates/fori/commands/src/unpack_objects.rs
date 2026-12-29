@@ -6,9 +6,17 @@ use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    run_with_boundary(ctx, args, None)
+}
+
+pub(super) fn run_with_boundary(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    shallow: Option<&std::path::Path>,
+) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
-        Format::Sha1 => unpack::<Sha1>(ctx, args),
-        Format::Sha256 => unpack::<Sha256>(ctx, args),
+        Format::Sha1 => unpack::<Sha1>(ctx, args, shallow),
+        Format::Sha256 => unpack::<Sha256>(ctx, args, shallow),
     }
     .map_err(|e| match e.reason() {
         fori_core::Reason::Io { action: "receive pack", source, .. }
@@ -20,7 +28,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     })
 }
 
-fn unpack<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+fn unpack<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    shallow: Option<&std::path::Path>,
+) -> Result<ExitStatus> {
     let mut opts = ReceiveOptions { pipe: true, fix_thin: true, ..Default::default() };
     opts.fsck.modules = Some(crate::index_pack::modules);
     let mut dry_run = false;
@@ -63,7 +75,15 @@ fn unpack<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
         ObjectStore::<H>::check_pack_stream(input)?
     } else {
         let store = ctx.objects::<H>()?;
-        store.receive(input, &opts)?.verify(&mut &store)?.install_loose()?
+        // receive-pack supplies a temporary boundary. Never publish it here:
+        // only the receiver knows which reference updates it accepted.
+        let verified = if let Some(file) = shallow {
+            let boundary = crate::transfer::shallow::Boundary::<H>::from_file(ctx.cwd.join(file), None)?;
+            store.receive(input, &opts)?.verify(&mut boundary.links(&store))?
+        } else {
+            store.receive(input, &opts)?.verify(&mut &store)?
+        };
+        verified.install_loose()?
     };
     ctx.out.write_all(&tail).map_err(output_error)?;
     Ok(ExitStatus::Success)

@@ -166,11 +166,7 @@ pub(super) fn save<H: HashKind>(
     subject: &[u8],
 ) -> Result<Id<H>> {
     let tree = super::tree::write(objects, notes)?;
-    let mut raw = Vec::new();
-    write!(raw, "tree {tree}\nparent {head}\nparent {tip}\nauthor ").map_err(crate::output_error)?;
-    for part in [author, b"\ncommitter ", committer, b"\n\n", subject] {
-        raw.extend_from_slice(part);
-    }
+    let raw = fori_history::encode_commit(tree, &[head, tip], author, committer, subject);
     objects.write(ObjectKind::Commit, &raw)
 }
 

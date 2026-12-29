@@ -31,7 +31,7 @@ fn inspect(
     fd: OwnedFd,
     name: &mut Vec<u8>,
     removing: &mut impl FnMut(&[u8], bool) -> bool,
-    disconnect: bool,
+    disconnect: Option<fs::FileType>,
     depth: u8,
     precompose: fori_repo::Precompose,
 ) -> Result<bool> {
@@ -48,10 +48,13 @@ fn inspect(
             continue;
         }
         if child.eq_ignore_ascii_case(b".git") {
-            if disconnect && depth == 0 && child == b".git" {
+            if let Some(expected) = disconnect
+                && depth == 0
+                && child == b".git"
+            {
                 let st = fs::statat(&fd, child, AtFlags::SYMLINK_NOFOLLOW)
                     .map_err(|e| Error::io("inspect gitfile", path(name), e.into()))?;
-                if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::RegularFile {
+                if fs::FileType::from_raw_mode(st.st_mode) == expected {
                     continue;
                 }
             }
@@ -65,7 +68,7 @@ fn inspect(
         if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory {
             let Some(next) = crate::scan::child(&fd, child)? else { return Ok(false) };
             let size = name.len();
-            if !inspect(next, name, removing, false, depth + 1, precompose)? {
+            if !inspect(next, name, removing, None, depth + 1, precompose)? {
                 return Ok(false);
             }
             name.truncate(size);
@@ -87,19 +90,59 @@ pub struct BatchWriter<'a, H: HashKind> {
     files: &'a WriteSet<'a, H>,
     stats: &'a mut [StatData],
     workers: usize,
+    parallel: bool,
     failure: Option<Error>,
 }
 
 pub struct Written(Option<Error>);
 
+// Keep adjacent siblings together when a nearby directory boundary
+// permits it. One very large directory must still use all writers.
+fn cut<H: HashKind>(files: &WriteSet<'_, H>, workers: usize) -> usize {
+    let middle = files.len() / workers * (workers / 2);
+    let boundary = |i: usize| {
+        let Some((a, b)) = i.checked_sub(1).and_then(|p| files.get(p).zip(files.get(i))) else { return false };
+        directory(a.0.as_bytes()) != directory(b.0.as_bytes())
+    };
+    for d in 0..=files.len() / 8 {
+        if let Some(left) = middle.checked_sub(d).filter(|&i| boundary(i)) {
+            return left;
+        }
+        if boundary(middle + d) {
+            return middle + d;
+        }
+    }
+    middle
+}
+
+fn directory(name: &[u8]) -> &[u8] {
+    name.iter().rposition(|&b| b == b'/').and_then(|i| name.get(..i)).unwrap_or_default()
+}
+
 impl<H: HashKind> BatchWriter<'_, H> {
+    fn populate(
+        self,
+        load: &(impl Fn(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written> + Sync),
+    ) -> Result<Written> {
+        if self.workers == 1 || self.files.len() < self.workers {
+            return load(self.files, self);
+        }
+        let middle = cut(self.files, self.workers);
+        let (a, b) = self.files.split_at(middle);
+        let (x, y) = self.stats.split_at_mut(middle);
+        let right = Self { files: b, stats: y, workers: self.workers.div_ceil(2), failure: None, ..self };
+        let left = Self { files: a, stats: x, workers: self.workers / 2, ..self };
+        let (first, second) = crate::tracked::split(|| left.populate(load), || right.populate(load))?;
+        Ok(Written(first.0.or(second.0)))
+    }
+
     /// Flush an oversized prefix without retaining all streamed blobs until
     /// the end of a page. Return the writer for the remaining suffix only.
     pub fn write_prefix(mut self, bodies: &[impl AsRef<[u8]> + Sync]) -> Result<Self> {
         let bad = || Error::invalid("checkout batch length");
         let (files, rest) = self.files.split_at_checked(bodies.len()).ok_or_else(bad)?;
         let (stats, remaining) = self.stats.split_at_mut_checked(bodies.len()).ok_or_else(bad)?;
-        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.workers > 1, self.directories)?;
+        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.parallel, self.directories)?;
         self.failure = self.failure.or(error);
         self.files = rest;
         self.stats = remaining;
@@ -123,7 +166,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
             let files = self.files.get(range.clone()).ok_or_else(bad)?;
             let data = bodies.get(range.clone()).ok_or_else(bad)?;
             let stats = self.stats.get_mut(range).ok_or_else(bad)?;
-            let error = self.tree.write_batch(files, data, stats, self.workers, self.workers > 1, self.directories)?;
+            let error = self.tree.write_batch(files, data, stats, self.workers, self.parallel, self.directories)?;
             failure = failure.or(error);
             start = end.saturating_add(1);
         }
@@ -284,17 +327,23 @@ impl Worktree {
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), false, 0, self.precompose)
+        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), None, 0, self.precompose)
     }
 
-    /// Enumerate a worktree scheduled for gitfile disconnect. Only its root
-    /// pointer is accounted for by that transition, never a nested repository.
-    pub fn vacating_child(&self, name: RepoPath<'_>, mut removing: impl FnMut(&[u8], bool) -> bool) -> Result<bool> {
+    /// Only the planned absorption or gitfile disconnect accounts for the
+    /// root .git. Never descend into it or skip a nested repository.
+    pub fn vacating_child(
+        &self,
+        name: RepoPath<'_>,
+        absorb: bool,
+        mut removing: impl FnMut(&[u8], bool) -> bool,
+    ) -> Result<bool> {
         let bytes = name.as_bytes();
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect submodule", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut removing, true, 0, self.precompose)
+        let expected = if absorb { fs::FileType::Directory } else { fs::FileType::RegularFile };
+        inspect(fd, &mut bytes.to_vec(), &mut removing, Some(expected), 0, self.precompose)
     }
 
     /// Enumerate forced D/F replacements before taking the index lock. A
@@ -311,7 +360,7 @@ impl Worktree {
             out.push(child.to_vec());
             true
         };
-        if !inspect(fd, &mut bytes.to_vec(), &mut collect, false, 0, self.precompose)? {
+        if !inspect(fd, &mut bytes.to_vec(), &mut collect, None, 0, self.precompose)? {
             return Err(Error::unsupported("nested repository or nonportable checkout obstruction"));
         }
         Ok(())
@@ -671,9 +720,39 @@ impl Worktree {
         self.execute_pages(plan, |files, writer| writer.write(&load(files)?))
     }
 
+    /// For a fresh, case-sensitive population the loader can read and
+    /// write each range independently. The caller must exclude filters.
+    pub fn populate_plain<H: HashKind>(
+        &self,
+        plan: &Plan<'_, H>,
+        load: impl Fn(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written> + Sync,
+    ) -> Option<Result<Vec<StatData>>> {
+        if !self.bulk || self.ignore_case || plan.files.len() < 512 || self.writers(plan.files.len()) < 2 {
+            return None;
+        }
+        Some(self.execute_sized(plan, usize::MAX, |_, mut writer| {
+            // Each range owns a reader and a bounded page, not just an fd.
+            writer.workers = writer.workers.min(4);
+            writer.populate(&load)
+        }))
+    }
+
+    fn writers(&self, files: usize) -> usize {
+        if files < self.threshold { 1 } else { fori_core::threads(files).min(self.workers) }
+    }
+
     pub fn execute_pages<H: HashKind>(
         &self,
         plan: &Plan<'_, H>,
+        load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
+    ) -> Result<Vec<StatData>> {
+        self.execute_sized(plan, if self.bulk { 1024 } else { 128 }, load)
+    }
+
+    fn execute_sized<H: HashKind>(
+        &self,
+        plan: &Plan<'_, H>,
+        page_size: usize,
         mut load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
     ) -> Result<Vec<StatData>> {
         if plan.files.iter().any(|(_, item)| !matches!(item.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)) {
@@ -687,9 +766,6 @@ impl Worktree {
         }
         // A nonempty parent cannot be pruned until its last child is gone.
         // Keep depth order, opening and pruning each sibling run just once.
-        fn directory(name: &[u8]) -> &[u8] {
-            name.iter().rposition(|&b| b == b'/').and_then(|i| name.get(..i)).unwrap_or_default()
-        }
         for siblings in plan.removals.chunk_by(|a, b| directory(a.as_bytes()) == directory(b.as_bytes())) {
             let mut parent = None;
             let mut prune = None;
@@ -707,8 +783,8 @@ impl Worktree {
         for name in &plan.directories {
             self.mkdir(name.as_bytes())?;
         }
-        let workers =
-            if plan.files.len() < self.threshold { 1 } else { fori_core::threads(plan.files.len()).min(self.workers) };
+        let workers = self.writers(plan.files.len());
+        let parallel = workers > 1;
         let mut failure = None;
         let mut collisions = Vec::new();
         let mut folded = std::collections::HashMap::new();
@@ -716,7 +792,6 @@ impl Worktree {
         if self.ignore_case {
             directories.extend(plan.directories.iter().map(|p| self.fold(*p)));
         }
-        let page_size = if self.bulk { 1024 } else { 128 };
         let mut begin = 0;
         for (i, (name, item)) in plan.files.iter().enumerate() {
             let key = self.ignore_case.then(|| self.fold(*name));
@@ -727,7 +802,15 @@ impl Worktree {
                 let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
                 let Written(error) = load(
                     files,
-                    BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failure },
+                    BatchWriter {
+                        tree: self,
+                        directories: &directories,
+                        files,
+                        stats: out,
+                        workers,
+                        parallel,
+                        failure,
+                    },
                 )?;
                 failure = error;
                 begin = i;
@@ -779,7 +862,7 @@ impl Worktree {
             let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
             let Written(error) = load(
                 files,
-                BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failure },
+                BatchWriter { tree: self, directories: &directories, files, stats: out, workers, parallel, failure },
             )?;
             failure = error;
         }

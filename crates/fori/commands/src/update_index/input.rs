@@ -38,31 +38,8 @@ pub(crate) fn decode(path: &[u8], nul: bool, out: &mut Vec<u8>) -> Result<()> {
         out.extend_from_slice(path);
         return Ok(());
     }
-    let mut bytes = path.strip_prefix(b"\"").and_then(|s| s.strip_suffix(b"\"")).ok_or_else(invalid)?.iter().copied();
-    while let Some(c) = bytes.next() {
-        if c == b'"' {
-            return Err(invalid());
-        }
-        if c != b'\\' {
-            out.push(c);
-            continue;
-        }
-        out.push(match bytes.next().ok_or_else(invalid)? {
-            b'a' => 7,
-            b'b' => 8,
-            b't' => 9,
-            b'n' => 10,
-            b'v' => 11,
-            b'f' => 12,
-            b'r' => 13,
-            c @ (b'"' | b'\\') => c,
-            c @ b'0'..=b'3' => {
-                let digit =
-                    |c: Option<u8>| c.filter(|d| matches!(d, b'0'..=b'7')).map(|d| d - b'0').ok_or_else(invalid);
-                ((c - b'0') << 6) | (digit(bytes.next())? << 3) | digit(bytes.next())?
-            }
-            _ => return Err(invalid()),
-        });
+    if !fori_core::unquote_into(path, out).ok_or_else(invalid)?.is_empty() {
+        return Err(invalid());
     }
     Ok(())
 }

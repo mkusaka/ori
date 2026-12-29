@@ -295,7 +295,7 @@ struct Original<'a, H: HashKind> {
     branch: &'a [u8],
     updates: updates::Updates<H>,
     labels: topology::Labels<H>,
-    notes: crate::notes::rewrite::Rewrite<H>,
+    notes: crate::notes::rewrite::Rewrite,
 }
 struct Chain<H: HashKind> {
     pending: fori_diff::merge::Plan<H>,
@@ -345,7 +345,9 @@ fn prepare<H: HashKind>(
             (tip, tree) = slot(&slots, link.parent)?;
         }
         let folding = !matches!(mode, fold::Mode::Pick | fold::Mode::Reword | fold::Mode::Merge);
-        machine.objects.read(&source, &mut scratch)?;
+        if machine.objects.read(&source, &mut scratch)? != ObjectKind::Commit {
+            return Err(Error::invalid("expected commit"));
+        }
         let original = Commit::<H>::parse(&scratch)?;
         let author =
             original.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?;
@@ -393,7 +395,9 @@ fn prepare<H: HashKind>(
             picks.push(Pick { source, mode, plan: step, commit: Outcome::Commit(tip, body) });
             continue;
         }
-        let mut step = plan::prepare(ctx, machine, tree, source, &mut pending, &mut integrate)?;
+        let hex = source.hex();
+        let short = revision::abbreviated(machine.objects, source, &hex, machine.minimum)?;
+        let mut step = plan::for_commit(ctx, machine, tree, (source, &original, short), &mut pending, &mut integrate)?;
         if !step.merged.plan.clean() {
             if request.signoff || request.author_date {
                 return Err(Error::unsupported("rebase conflict with modified identity"));
@@ -751,22 +755,22 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         restriction = graph.fork_point(before, reference.id, &candidates)?;
         exclude.extend(restriction);
     }
-    let mut walk = graph.excluding(&[before], &exclude, Default::default())?;
+    // Ordinary rebase drops merge commits, not the commits on their side
+    // branches. Traverse the whole graph before filtering out merge rows.
+    let order = fori_history::Options { order: fori_history::Order::Topo, ..Default::default() };
+    let mut walk = graph.excluding(&[before], &exclude, order)?;
     let mut page = Page::default();
     while walk.read_page(Need::Bodies, 256, &mut page)? {
         for (id, raw) in page.bodies() {
             let commit = Commit::<H>::parse(raw)?;
             if commit.parents().nth(1).is_none() {
                 ids.push(id);
-            } else if join.replace(id).is_some() {
+            } else if join.replace(id).is_some() && request.merges {
                 return Err(Error::unsupported("multiple rebase merges"));
             }
         }
     }
     drop(walk);
-    if join.is_some() && !request.merges {
-        return Err(Error::unsupported("nonlinear rebase history"));
-    }
     if request.merges
         && (request.root
             || request.update_refs
@@ -778,6 +782,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         return Err(Error::unsupported("combined rebase graph options"));
     }
     if !request.force
+        && join.is_none()
         && !request.merges
         && !request.interactive
         && !request.autosquash
@@ -1347,6 +1352,9 @@ impl<H: HashKind> Chain<H> {
                     visible,
                     squash.map(|text| (pick.mode, text)),
                 )?;
+                if let Some(new) = edited {
+                    notes.amended(ctx, refs, objects, format!("{head} {new}\n").as_bytes());
+                }
                 reload_from = edited;
                 Ok::<_, Error>(edited)
             };
@@ -1496,6 +1504,7 @@ impl<H: HashKind> Chain<H> {
                     b" (pick): "
                 };
                 let log = [request.action, verb, title].concat();
+                let previous = head;
                 if request.commit_hook {
                     let mut raw = Vec::new();
                     objects.read(&pick.source, &mut raw)?;
@@ -1507,6 +1516,9 @@ impl<H: HashKind> Chain<H> {
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
                     state::discard(ctx, "MERGE_MSG")?;
+                }
+                if matches!(pick.mode, fold::Mode::Fixup | fold::Mode::Replace | fold::Mode::PartialSquash) {
+                    notes.amended(ctx, refs, objects, format!("{previous} {id}\n").as_bytes());
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 if reword {

@@ -187,6 +187,9 @@ impl<'a, H: HashKind> Plan<'a, H> {
     fn generations(&mut self) -> Result<()> {
         // level == 0 is unseen; HIGH is on the current path. Resume each
         // parent range where it stopped, even for very wide merges.
+        // One DFS step ends on descent to an unseen parent or on completion
+        // of the row, not on each edge examined in a wide merge.
+        let mut steps = 0usize;
         let mut stack = Vec::new();
         for i in 0..self.rows.len() {
             let row = self.rows.get_mut(i).ok_or_else(invalid)?;
@@ -200,6 +203,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                     let row = self.rows.get_mut(*index).ok_or_else(invalid)?;
                     row.generation.level = maximum.level.saturating_add(1).min(MAX_LEVEL);
                     row.generation.date = row.time.max(maximum.date.checked_add(1).ok_or_else(too_large)?);
+                    steps = steps.saturating_add(1);
                     stack.pop();
                     continue;
                 };
@@ -210,6 +214,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                         HIGH => return Err(Error::corrupt("cycle in commit ancestry")),
                         0 => {
                             row.generation.level = HIGH;
+                            steps = steps.saturating_add(1);
                             stack.push((local, row.parents.clone(), Generation::default()));
                             continue;
                         }
@@ -223,6 +228,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
                 range.next();
             }
         }
+        fori_core::trace::number("commit-graph", "generation-dfs-steps", steps);
         Ok(())
     }
 

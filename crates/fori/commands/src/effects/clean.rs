@@ -1,0 +1,192 @@
+//! Only a selected, wholly untracked child may cross the usual `.git`
+//! boundary. Never follow a gitfile, symlink or new name during removal.
+use fori_core::{Error, Result};
+use fori_repo::Layout;
+use rustix::{
+    fd::OwnedFd,
+    fs::{self, AtFlags, Dir, Mode, OFlags},
+};
+use std::{ffi::OsStr, io::Read, ops::Range, os::unix::ffi::OsStrExt};
+
+const OPEN: OFlags = OFlags::RDONLY.union(OFlags::NOFOLLOW).union(OFlags::CLOEXEC).union(OFlags::NONBLOCK);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Identity {
+    device: i128,
+    inode: u64,
+    file: fori_work::FileStat,
+}
+impl Identity {
+    fn of(s: fs::Stat) -> Self {
+        Self { device: i128::from(s.st_dev), inode: s.st_ino, file: s.into() }
+    }
+    fn at(fd: &OwnedFd, name: &OsStr) -> Result<Self> {
+        fs::statat(fd, name, AtFlags::SYMLINK_NOFOLLOW).map(Self::of).map_err(|e| Error::io("inspect", name, e.into()))
+    }
+    fn check(self, fd: &OwnedFd) -> Result<()> {
+        let now = fs::fstat(fd).map_err(|e| Error::io("inspect", ".", e.into()))?;
+        if Self::of(now) != self {
+            return Err(Error::invalid("nested directory changed during clean"));
+        }
+        Ok(())
+    }
+    fn open(self, fd: &OwnedFd, name: &OsStr, flags: OFlags) -> Result<OwnedFd> {
+        let child = fs::openat(fd, name, OPEN | flags, Mode::empty()).map_err(|e| Error::io("open", name, e.into()))?;
+        self.check(&child)?;
+        Ok(child)
+    }
+}
+
+struct Entry {
+    name: Range<usize>,
+    id: Identity,
+    directory: bool,
+}
+
+/// Preorder, with a terminator for each directory. Names are single
+/// components from readdir, not paths supplied by the user.
+pub(crate) struct Contents {
+    root: Identity,
+    names: Vec<u8>,
+    entries: Vec<Option<Entry>>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Scope {
+    InvalidMarker,
+    DoubleForce,
+}
+
+impl Contents {
+    pub(crate) fn inspect(layout: &Layout, dir: &OwnedFd, scope: Scope) -> Result<Option<Self>> {
+        let work = layout.worktree.as_ref().ok_or_else(|| Error::invalid("missing worktree"))?;
+        if layout.git_dir != work.join(".git")
+            || layout.common_dir != layout.git_dir
+            || layout.objects_dir != layout.git_dir.join("objects")
+            || layout.index_file != layout.git_dir.join("index")
+            || !layout.alternates.is_empty()
+        {
+            return Ok(None);
+        }
+        let root = Identity::of(fs::fstat(dir).map_err(|e| Error::io("stat", ".", e.into()))?);
+        if i128::from(fs::stat(work).map_err(|e| Error::io("stat", work, e.into()))?.st_dev) != root.device {
+            return Ok(None);
+        }
+        let mut plan = Self { root, names: Vec::new(), entries: Vec::new() };
+        let cwd = fs::stat(".").map_err(|e| Error::io("stat", ".", e.into()))?;
+        let git = fs::stat(&layout.git_dir).map_err(|e| Error::io("stat", &layout.git_dir, e.into()))?;
+        let protected = [(i128::from(cwd.st_dev), cwd.st_ino), (i128::from(git.st_dev), git.st_ino)];
+        if !plan.collect(dir, root, scope, &protected, 0)? || plan.entries.len() <= 1 {
+            return Ok(None);
+        }
+        root.check(dir)?;
+        Ok(Some(plan))
+    }
+
+    fn collect(
+        &mut self,
+        dir: &OwnedFd,
+        id: Identity,
+        scope: Scope,
+        protected: &[(i128, u64)],
+        depth: usize,
+    ) -> Result<bool> {
+        if depth > 32 || protected.contains(&(id.device, id.inode)) || id.device != self.root.device {
+            return Ok(false);
+        }
+        let entries = Dir::read_from(dir).map_err(|e| Error::io("read directory", ".", e.into()))?;
+        let mut marker = depth != 0;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io("read directory", ".", e.into()))?;
+            let bytes = entry.file_name().to_bytes();
+            if matches!(bytes, b"." | b"..") {
+                continue;
+            }
+            if self.entries.len() >= 100_000 || self.names.len() > 8 * 1024 * 1024 || bytes.ends_with(b".lock") {
+                return Ok(false);
+            }
+            if depth == 0 {
+                if bytes == b".git" {
+                    marker = true;
+                } else if matches!(scope, Scope::InvalidMarker) {
+                    return Ok(false);
+                }
+            }
+            let name = OsStr::from_bytes(bytes);
+            let child = Identity::at(dir, name)?;
+            let kind = child.file.mode & 0o170000;
+            let directory = kind == 0o040000;
+            if !directory {
+                if !matches!(kind, 0o100000 | 0o120000) {
+                    return Ok(false);
+                }
+                // A malformed HEAD does not justify removing any other
+                // payload, even in an otherwise unrecognizable repository.
+                if matches!(scope, Scope::InvalidMarker) {
+                    if child.file.nlink != 1 || kind != 0o100000 || !(depth == 0 || depth == 1 && bytes == b"HEAD") {
+                        return Ok(false);
+                    }
+                    let Ok(file) = child.open(dir, name, OFlags::empty()) else { return Ok(false) };
+                    let mut data = Vec::new();
+                    std::fs::File::from(file)
+                        .take(257)
+                        .read_to_end(&mut data)
+                        .map_err(|e| Error::io("read", name, e))?;
+                    let value = data.trim_ascii();
+                    if data.len() > 256
+                        || value.starts_with(b"gitdir:")
+                        || value.starts_with(b"ref:")
+                        || value.len() >= 40 && value.iter().take(40).all(u8::is_ascii_hexdigit)
+                    {
+                        return Ok(false);
+                    }
+                }
+            }
+            let start = self.names.len();
+            self.names.extend_from_slice(bytes);
+            self.entries.push(Some(Entry { name: start..self.names.len(), id: child, directory }));
+            if directory {
+                let sub = child.open(dir, name, OFlags::DIRECTORY)?;
+                if !self.collect(&sub, child, scope, protected, depth + 1)? {
+                    return Ok(false);
+                }
+            }
+        }
+        self.entries.push(None);
+        Ok(marker)
+    }
+
+    // A local clone may share object files with its source. Removing one
+    // name is safe; removing two would invalidate our ctime observation.
+    pub(crate) fn links(&self) -> impl Iterator<Item = (i128, u64)> + '_ {
+        self.entries.iter().flatten().filter(|e| !e.directory && e.id.file.nlink > 1).map(|e| (e.id.device, e.id.inode))
+    }
+
+    pub(crate) fn remove(&self, parent: &OwnedFd, leaf: &OsStr) -> Result<()> {
+        let dir = self.root.open(parent, leaf, OFlags::DIRECTORY)?;
+        self.unlink(&dir, &mut self.entries.iter())
+    }
+
+    fn unlink(&self, dir: &OwnedFd, entries: &mut std::slice::Iter<'_, Option<Entry>>) -> Result<()> {
+        while let Some(Some(entry)) = entries.next() {
+            let name =
+                OsStr::from_bytes(self.names.get(entry.name.clone()).ok_or_else(|| Error::invalid("clean component"))?);
+            let flags = if entry.directory {
+                let child = entry.id.open(dir, name, OFlags::DIRECTORY)?;
+                self.unlink(&child, entries)?;
+                let now = Identity::at(dir, name)?;
+                if (now.device, now.inode) != (entry.id.device, entry.id.inode) {
+                    return Err(Error::invalid("nested directory replaced"));
+                }
+                AtFlags::REMOVEDIR
+            } else {
+                if Identity::at(dir, name)? != entry.id {
+                    return Err(Error::invalid("nested file replaced"));
+                }
+                AtFlags::empty()
+            };
+            fs::unlinkat(dir, name, flags).map_err(|e| Error::io("remove", name, e.into()))?;
+        }
+        Ok(())
+    }
+}

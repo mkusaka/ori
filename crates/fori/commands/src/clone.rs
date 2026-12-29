@@ -278,7 +278,11 @@ fn prepare<'a>(
     };
     let mut local = None;
     let mut direct = None;
-    if let Endpoint::Local(dir) = Endpoint::parse(&url)? {
+    let endpoint = Endpoint::parse(&url)?;
+    if endpoint == Endpoint::Http && config.raw("fetch.uriprotocols").is_some() {
+        return Err(Error::unsupported("HTTP packfile URI downloads"));
+    }
+    if let Endpoint::Local(dir) = endpoint {
         let dir = cwd.join(dir);
         url = dir.as_os_str().as_bytes().to_vec();
         if opts.local != Some(false) && !raw.starts_with(b"file://") && !bundle && !transfer::source::is_bundle(&dir) {

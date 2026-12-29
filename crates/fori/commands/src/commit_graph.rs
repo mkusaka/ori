@@ -549,7 +549,7 @@ fn generate<H: HashKind>(
     if opts.maintenance.as_ref().is_some_and(|task| new_commits < task.threshold) {
         return Ok(ExitStatus::Success);
     }
-    let _maintenance_lock = if let Some(run) = opts.maintenance.and_then(|task| task.run) {
+    let _maintenance_lock = if let Some(run) = opts.maintenance.as_ref().and_then(|task| task.run) {
         let Some(lock) = run.acquire(ctx)? else { return Ok(ExitStatus::Success) };
         if run.child {
             crate::maintenance::background::release(None)?;
@@ -558,6 +558,7 @@ fn generate<H: HashKind>(
     } else {
         None
     };
+    let _task = opts.maintenance.map(|_| fori_core::trace::region("maintenance", "commit-graph"));
     let sync = storage.fsync_commit_graph.then_some(storage.fsync_method);
     let parent = if split { &split_dir } else { &info };
     fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;

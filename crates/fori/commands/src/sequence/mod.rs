@@ -15,8 +15,7 @@ use crate::{
     effects::{refs, sequence as state},
     merge, revision,
 };
-use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_history::Commit;
+use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
@@ -188,15 +187,11 @@ impl<H: HashKind> Ready<H> {
         ctx: &mut Context<'_>,
         machine: &Replay<'_, H>,
         id: Id<H>,
-        prepared: plan::Prepared<H>,
+        prepared: todo::Step<H>,
     ) -> Result<Progress<H>> {
         let objects = machine.objects;
-        let mut raw = Vec::new();
-        if objects.read(&id, &mut raw)? != ObjectKind::Commit {
-            return Err(Error::invalid("expected commit"));
-        }
-        let commit = Commit::<H>::parse(&raw)?;
-        let plan::Prepared { merged, base, ancestor, label, text, output, .. } = prepared;
+        let todo::Step { plan, author, initial, title } = prepared;
+        let plan::Prepared { merged, ancestor, label, text, output, .. } = plan;
         let clean = merged.plan.clean();
         if !merge::checkout::installed(ctx, objects, self.tree, &merged, [&ancestor, b"HEAD", &label])? {
             // A refused checkout is a failed strategy, not a published conflict.
@@ -213,7 +208,7 @@ impl<H: HashKind> Ready<H> {
         if !clean {
             let hex = id.hex();
             let short = revision::abbreviated(objects, id, &hex, machine.minimum)?;
-            message::advice(ctx, machine, short, message::subject(commit.message()))?;
+            message::advice(ctx, machine, short, &title)?;
             if machine.rerere {
                 crate::rerere::record::<H>(ctx)?;
             }
@@ -223,14 +218,10 @@ impl<H: HashKind> Ready<H> {
             return Ok(Progress::Advanced(Self { tip: self.tip, tree: merged.root }));
         }
         if self.tree == merged.root {
-            let initial = base == commit.tree;
             if !initial && machine.opts.redundant == Redundant::Drop {
                 state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
                 state::finish_merge(ctx, machine.refs)?;
-                eprintln!(
-                    "dropping {id} {} -- patch contents already upstream",
-                    String::from_utf8_lossy(message::subject(commit.message()))
-                );
+                eprintln!("dropping {id} {} -- patch contents already upstream", String::from_utf8_lossy(&title));
                 return Ok(Progress::Advanced(self));
             }
             if !(if initial { machine.opts.allow_empty } else { machine.opts.redundant == Redundant::Keep }) {
@@ -238,6 +229,6 @@ impl<H: HashKind> Ready<H> {
                 return Ok(Progress::Stopped);
             }
         }
-        record::commit(ctx, machine, self, merged.root, id, &commit, text)
+        record::commit(ctx, machine, self, merged.root, id, author, text)
     }
 }

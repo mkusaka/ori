@@ -121,7 +121,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opts.all && opts.ignored {
         return Err(Error::invalid("-x and -X cannot be used together"));
     }
-    if opts.force > 1 && (protected || !opts.dry && (opts.implicit() || opts.all) || opts.ignored || opts.interactive) {
+    if opts.force > 1 && (protected || opts.ignored || opts.interactive) {
         return Err(Error::unsupported("recursive clean of nested repositories"));
     }
     if !opts.dry && !opts.interactive && opts.force == 0 && ctx.repo.config.boolean("clean.requireforce", true)? {
@@ -206,23 +206,34 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     }
     let filtered =
         || fori_work::scan_with_ignore(&ctx.repo, &base.index, Untracked::All, rules.clone()).map(|(scan, _)| scan);
-    let list =
-        if opts.all || opts.ignored { scan(&ctx.repo, &base.index, Untracked::Unfiltered)? } else { filtered()? };
+    let list = if opts.all
+        && let Some(excludes) = &opts.excludes
+    {
+        fori_work::scan_excluding(&ctx.repo, &base.index, excludes.clone())?
+    } else if opts.all || opts.ignored {
+        scan(&ctx.repo, &base.index, Untracked::Unfiltered)?
+    } else {
+        filtered()?
+    };
     let ordinary = opts.ignored.then(filtered).transpose()?;
     let visible: Vec<_> = ordinary.iter().flat_map(|s| s.untracked.iter()).collect();
     let prefix = ctx.repo.layout.prefix.as_slice();
     let mut plan = Vec::new();
     let mut linked = std::collections::BTreeSet::new();
+    let mut nested = std::collections::BTreeSet::new();
     for name in list.untracked.iter() {
-        if opts.force > 1
-            && let Some(repo) = name.strip_suffix(b"/")
-            && !opts.excluded(repo)
-            && (opts.implicit() || opts.selected(name)? || opts.selected(repo)?)
-        {
-            return Err(Error::unsupported("clean inside nested repository"));
+        if let Some(repo) = name.strip_suffix(b"/") {
+            nested.insert(repo);
+            if opts.force > 1
+                && opts.excludes.is_some()
+                && !opts.excluded(repo)
+                && (opts.implicit() || opts.selected(name)? || opts.selected(repo)?)
+            {
+                return Err(Error::unsupported("exclusions inside nested repository"));
+            }
+            continue;
         }
         if (opts.implicit() && !name.starts_with(prefix))
-            || name.ends_with(b"/")
             || (if opts.excluded(name) { !opts.ignored } else { visible.binary_search(&name).is_ok() })
         {
             continue;
@@ -248,13 +259,16 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
         }
         // Unlinking one name changes ctime for all its aliases. A second
         // planned alias would then fail the identity check after a removal.
-        if file.nlink > 1 && !linked.insert((stat.st_dev, stat.st_ino)) {
+        if file.nlink > 1 && !linked.insert((i128::from(stat.st_dev), stat.st_ino)) {
             return Err(Error::unsupported("multiple clean targets for one inode"));
         }
         plan.push((name, file));
     }
-    let mut dirs = dirs::plan(ctx, opts, &base, &plan, &rules)?;
+    let mut dirs = dirs::plan(ctx, opts, &base, &plan, &rules, &nested)?;
     let protected = dirs::protect_cwd(&mut dirs)?;
+    if dirs.iter().flat_map(dirs::Directory::links).any(|id| !linked.insert(id)) {
+        return Err(Error::unsupported("multiple clean targets for one inode"));
+    }
     let mut reports: Vec<_> =
         plan.iter().map(|(path, _)| (*path, false)).chain(dirs.iter().map(|d| (d.name.as_slice(), true))).collect();
     reports.sort_unstable();

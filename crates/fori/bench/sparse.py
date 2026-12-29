@@ -28,9 +28,10 @@ def main():
                    GIT_COMMITTER_EMAIL='test@example.org', GIT_AUTHOR_DATE='1700000000 +0000',
                    GIT_COMMITTER_DATE='1700000000 +0000')
 
-        def run(repo, exe, *argv, data=b''):
+        def run(repo, exe, *argv, data=b'', trace=None):
+            child = dict(env, GIT_TRACE2_EVENT=str(trace), GIT_TRACE2_EVENT_NESTING='20') if trace else env
             start = clock()
-            proc = subprocess.run([exe, *argv], cwd=repo, env=env, input=data, capture_output=True)
+            proc = subprocess.run([exe, *argv], cwd=repo, env=child, input=data, capture_output=True)
             elapsed = clock() - start
             if proc.returncode:
                 raise RuntimeError((exe.name, argv, proc.returncode, proc.stderr))
@@ -65,7 +66,18 @@ def main():
                              ('commit', ['-qm', f'change {number}'])]:
                 results = []
                 for i in ((0, 1) if number % 2 == 0 else (1, 0)):
-                    duration, stdout, stderr = run(repos[i], (git, fori)[i], op, *argv)
+                    # Trace only the untimed candidate warm-up. A re-collapsed
+                    # index on disk alone cannot prove an add stayed sparse.
+                    trace = Path(home) / f'{op}.trace' if not number and i == 1 else None
+                    duration, stdout, stderr = run(repos[i], (git, fori)[i], op, *argv, trace=trace)
+                    if trace:
+                        events = [json.loads(line) for line in trace.read_text().splitlines()]
+                        if not events or any(e.get('label') in ('ensure_full_index', 'convert_to_sparse') for e in events):
+                            raise RuntimeError(f'{op}: missing trace or sparse index conversion')
+                    with (repos[i] / '.git/index').open('rb') as index:
+                        header = index.read(12)
+                    if header[:4] != b'DIRC' or int.from_bytes(header[8:], 'big') != 1099:
+                        raise RuntimeError(f'{op}: lost sparse index')
                     if number:
                         samples[op][i].append(duration)
                     results.append((stdout, stderr))
@@ -87,8 +99,8 @@ def main():
         report = []
         for op, pair in samples.items():
             a, b = (statistics.median(values) / 1e6 for values in pair)
-            report.append(dict(command=op, git_ms=a, fori_ms=b, ratio=b/a, raw_ns=pair))
-            print(f'{op}: git {a:.3f} ms, fori {b:.3f} ms, fori/git {b/a:.3f}')
+            report.append(dict(command=op, git_ms=a, fori_ms=b, ratio=a/b, raw_ns=pair))
+            print(f'{op}: git {a:.3f} ms, fori {b:.3f} ms, git/fori {a/b:.3f}')
         (args.out / 'sparse.json').write_text(json.dumps(report, indent=2) + '\n')
 
 

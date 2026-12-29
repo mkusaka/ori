@@ -29,9 +29,10 @@ struct SavedLog {
     original: PathBuf,
     saved: PathBuf,
     published: bool,
+    shared: i32,
 }
 impl SavedLog {
-    fn hide(original: &Path, saved: PathBuf) -> Result<Option<Self>> {
+    fn hide(original: &Path, saved: PathBuf, shared: i32) -> Result<Option<Self>> {
         match fs::hard_link(original, &saved) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -41,12 +42,14 @@ impl SavedLog {
             let _ = fs::remove_file(&saved);
             return Err(Error::io("move reflog", original, e));
         }
-        Ok(Some(Self { original: original.to_owned(), saved, published: false }))
+        Ok(Some(Self { original: original.to_owned(), saved, published: false, shared }))
     }
 }
 impl Drop for SavedLog {
     fn drop(&mut self) {
-        if self.published || (parents(&self.original).is_ok() && fs::hard_link(&self.saved, &self.original).is_ok()) {
+        if self.published
+            || (parents(&self.original, self.shared).is_ok() && fs::hard_link(&self.saved, &self.original).is_ok())
+        {
             let _ = fs::remove_file(&self.saved);
         }
     }
@@ -98,7 +101,7 @@ fn only_child(root: &Path, source: &Path) -> Result<()> {
 }
 
 impl Nested {
-    fn publish(self) -> Result<()> {
+    fn publish(self, shared: i32) -> Result<()> {
         let name = RefName::new(&self.name)?;
         let (path, reference) = self.reference;
         if let Some(guard) = self.collapse {
@@ -116,7 +119,7 @@ impl Nested {
                 Ok(())
             };
             if let Err(error) = publish() {
-                if parents(&guard.source).is_ok() {
+                if parents(&guard.source, shared).is_ok() {
                     let _ = fs::hard_link(reference.path(), &guard.source);
                 }
                 return Err(error);
@@ -124,11 +127,11 @@ impl Nested {
             return Ok(());
         }
         check_path(&path, name, false)?;
-        parents(&path)?;
+        parents(&path, shared)?;
         let _guard = Lock::take(&path, FileMode::Normal)?;
         if let Some((log, file)) = self.log {
             check_path(&log, name, true)?;
-            parents(&log)?;
+            parents(&log, shared)?;
             let _log_guard = Lock::take(&log, FileMode::Normal)?;
             file.persist_new(&log)?;
             crate::published();
@@ -171,6 +174,7 @@ impl Drop for NewParents {
 
 #[must_use = "dropping a prepared transaction aborts it"]
 pub struct Prepared<'a> {
+    shared: i32,
     updates: Vec<Update>,
     packed: Option<PackedDelete>,
     destination: Option<Box<Destination>>,
@@ -223,9 +227,53 @@ pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()
     Ok(())
 }
 
-pub(crate) fn parents(path: &Path) -> Result<()> {
+pub(crate) fn parents(path: &Path, shared: i32) -> Result<()> {
     let parent = path.parent().ok_or_else(|| Error::invalid("missing reference parent"))?;
-    fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e))
+    if shared == 0 {
+        return fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e));
+    }
+    // Only adjust directories we create, never an existing ancestor or a
+    // directory created by a concurrent writer after our existence check.
+    let mut missing = Vec::new();
+    for dir in parent.ancestors() {
+        if dir.as_os_str().is_empty()
+            || dir.try_exists().map_err(|e| Error::io("inspect reference directory", dir, e))?
+        {
+            break;
+        }
+        missing.push(dir);
+    }
+    for dir in missing.into_iter().rev() {
+        match fs::create_dir(dir) {
+            Ok(()) => (),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists && dir.symlink_metadata().is_ok_and(|m| m.is_dir()) => {
+                continue;
+            }
+            Err(e) => return Err(Error::io("create reference directory", dir, e)),
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let inspect = |e| Error::io("inspect reference directory", dir, e);
+            let created = dir.symlink_metadata().map_err(inspect)?;
+            let file = fs::File::open(dir).map_err(inspect)?;
+            let meta = file.metadata().map_err(inspect)?;
+            if !created.is_dir() || (created.dev(), created.ino()) != (meta.dev(), meta.ino()) {
+                return Err(Error::invalid("reference directory replaced"));
+            }
+            let mut mode = shared.unsigned_abs();
+            if shared > 0 {
+                mode |= meta.mode() & 0o777;
+            }
+            mode |= (mode & 0o444) >> 2;
+            if mode & 0o060 != 0 {
+                mode |= 0o2000;
+            }
+            file.set_permissions(fs::Permissions::from_mode(mode))
+                .map_err(|e| Error::io("set reference directory permissions", dir, e))?;
+        }
+    }
+    Ok(())
 }
 fn unlink(path: &Path) -> Result<()> {
     // A directory can coexist with a packed ref of the same name. It is
@@ -250,9 +298,9 @@ pub(crate) fn prune(path: &Path, depth: usize) {
         }
     }
 }
-fn append(path: &Path, create: bool, line: &[u8]) -> Result<()> {
+fn append(path: &Path, create: bool, line: &[u8], shared: i32) -> Result<()> {
     if create {
-        parents(path)?;
+        parents(path, shared)?;
     }
     let open = || fs::OpenOptions::new().append(true).create(create).open(path);
     let mut file = match open() {
@@ -264,6 +312,7 @@ fn append(path: &Path, create: bool, line: &[u8]) -> Result<()> {
         }
         Err(e) => return Err(Error::io("open reflog", path, e)),
     };
+    adjust(&file, path, shared)?;
     file.write_all(line).map_err(|e| Error::io("append reflog", path, e))?;
     fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
 }
@@ -280,7 +329,7 @@ impl Prepared<'_> {
         }
         for item in &mut self.updates {
             if let Some((create, line)) = &item.record {
-                append(&item.log, *create, line)?;
+                append(&item.log, *create, line, self.shared)?;
                 crate::published();
             }
             if matches!(item.action, Action::Publish) {
@@ -318,7 +367,7 @@ impl Prepared<'_> {
         let _ = notify(&mut hook, Phase::Committed, &self.lines);
         if let Some(dest) = self.destination.take() {
             if let Some(nested) = dest.nested {
-                nested.publish()?;
+                nested.publish(self.shared)?;
             }
             if let Some(log) = dest.log {
                 log.commit()?;
@@ -434,7 +483,11 @@ impl<H: HashKind> Files<H> {
         check_path(&src, source.name, true)?;
         check_path(&dst, dest.name, true)?;
         let rename = source.change == Change::Delete;
-        let saved = if rename { SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))? } else { None };
+        let saved = if rename {
+            SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared)?
+        } else {
+            None
+        };
         // Only the old branch deletion is a transaction in the files backend.
         let same = source.name == dest.name;
         let mut prepared = self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id))?;
@@ -486,8 +539,8 @@ impl<H: HashKind> Files<H> {
             let original = self.path(source.name, false)?;
             check_path(&original, source.name, false)?;
             check_path(&log, dest.name, true)?;
-            parents(&reference)?;
-            parents(&log)?;
+            parents(&reference, self.shared)?;
+            parents(&log, self.shared)?;
             let guard = Collapse {
                 source: original,
                 _reference: self.loose_timeout.take(&reference)?,
@@ -513,7 +566,7 @@ impl<H: HashKind> Files<H> {
         } else {
             None
         };
-        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"))?;
+        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared)?;
         let create = creates(tx.logs, dest.name.as_bytes());
         let line = log_record(id, id, tx.committer, dest.message);
         let mut prepared = self.prepare(tx)?;
@@ -556,7 +609,7 @@ impl<H: HashKind> Files<H> {
             Err(e) => return Err(Error::io("read reflog", src, e)),
         };
         if input.is_some() || create {
-            parents(dst)?;
+            parents(dst, self.shared)?;
             let mut log = self.loose_timeout.take(dst)?;
             adjust(log.file(), dst, self.shared)?;
             if let Some(mut input) = input {
@@ -593,6 +646,7 @@ impl<H: HashKind> Files<H> {
             return Err(e);
         }
         let mut prepared = Prepared {
+            shared: self.shared,
             updates: Vec::new(),
             packed: None,
             destination: None,
@@ -632,7 +686,7 @@ impl<H: HashKind> Files<H> {
                 }
                 let path = self.path(name, false)?;
                 prepared.created.remember(&path, name).map_err(ancestor_error)?;
-                parents(&path).map_err(ancestor_error)?;
+                parents(&path, self.shared).map_err(ancestor_error)?;
                 let lock = match self.loose_timeout.take(&path) {
                     Ok(lock) => lock,
                     Err(error) => {

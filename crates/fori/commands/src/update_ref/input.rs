@@ -20,33 +20,25 @@ fn extra(command: &[u8]) -> Result<usize> {
 // contain literal spaces or escaped newlines, but never a NUL.
 fn quoted(mut input: &[u8], suffix: &str) -> Result<Vec<u8>> {
     let mut out = Vec::new();
-    let mut decoded = Vec::new();
     loop {
-        let size = if input.starts_with(b"\"") {
-            let mut escaped = false;
-            let end = input.iter().enumerate().skip(1).find_map(|(i, &b)| {
-                let close = !escaped && b == b'"';
-                escaped = !escaped && b == b'\\';
-                close.then_some(i + 1)
-            });
+        let rest = if input.starts_with(b"\"") {
             let bad = || Error::invalid(format!("badly quoted argument: {}{suffix}", String::from_utf8_lossy(input)));
-            let end = end.ok_or_else(bad)?;
-            let text =
-                crate::hash_object::unquote(input.get(..end).ok_or_else(bad)?, &mut decoded).map_err(|_| bad())?;
-            if text.contains(&0) {
+            let start = out.len();
+            let rest = fori_core::unquote_into(input, &mut out).ok_or_else(bad)?;
+            if out.get(start..).ok_or_else(bad)?.contains(&0) {
                 return Err(bad());
             }
-            out.extend_from_slice(text);
-            end
+            rest
         } else {
             let end = input.iter().position(|&b| b == b' ').unwrap_or(input.len());
-            out.extend_from_slice(input.get(..end).ok_or_else(|| Error::invalid("invalid input"))?);
-            end
+            let (word, rest) = input.split_at_checked(end).ok_or_else(|| Error::invalid("invalid input"))?;
+            out.extend_from_slice(word);
+            rest
         };
-        if size == input.len() {
+        if rest.is_empty() {
             return Ok(out);
         }
-        input = input.get(size..).and_then(|s| s.strip_prefix(b" ")).ok_or_else(|| {
+        input = rest.strip_prefix(b" ").ok_or_else(|| {
             Error::invalid(format!(
                 "unexpected character after quoted argument: {}{suffix}",
                 String::from_utf8_lossy(input)

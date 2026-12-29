@@ -609,6 +609,7 @@ pub(super) fn incremental<H: HashKind>(ctx: &Context<'_>, run: crate::maintenanc
     if run.child {
         crate::maintenance::background::release(None)?;
     }
+    let _task = fori_core::trace::region("maintenance", "incremental-repack");
     if packs.is_empty() {
         eprintln!(
             "error: no pack files to index.\nerror: failed to write multi-pack-index\nerror: task 'incremental-repack' failed"

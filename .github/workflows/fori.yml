@@ -199,6 +199,11 @@ jobs:
             python3 crates/fori/tests/compat/faults.py --upstream "$FORI_GIT" --fori "$FORI" --trials 8 --command "$op" 2>&1 | tee "fori-faults-$op.txt" || result=1
           done
           exit "$result"
+      - name: Inject disk errors at repository writes and check recovery with Git
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          python3 -B crates/fori/tests/compat/platform_full.py --upstream "$FORI_GIT" --fori "$FORI" 2>&1 | tee fori-faults-full.txt
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

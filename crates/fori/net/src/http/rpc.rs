@@ -142,7 +142,7 @@ impl Read for Blocking<'_> {
 impl Rpc {
     pub fn discover(
         url: &str,
-        service: Service,
+        service: Option<Service>,
         version: Protocol,
         follow: Follow,
         settings: crate::http_settings::Settings,
@@ -162,7 +162,7 @@ impl Rpc {
         let client = Client::new(connect, follow)
             .cookie_file(&base, path, settings.save_cookies)?
             .header_timeout(speed.as_ref().map(|s| s.window))
-            .smart(service, version)
+            .smart(service.unwrap_or(Service::Upload), version)
             .authentication(
                 fill,
                 confirm,
@@ -175,8 +175,17 @@ impl Rpc {
         } else {
             client.proxy_login(authorization(&settings.proxy_login)?)
         };
-        let (target, mut body) = block_on(client.discover(&base, LIMIT))?;
-        let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service)?);
+        let (target, body, prefix) = match service {
+            Some(service) => {
+                let (target, mut body) = block_on(client.discover(&base, LIMIT))?;
+                let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service)?);
+                (target, body, prefix)
+            }
+            None => {
+                let (target, body) = block_on(client.request(base, Operation::Download, LIMIT))?;
+                (target, body, Cursor::default())
+            }
+        };
         Ok(Self { client, target, prefix, body, speed })
     }
 

@@ -136,9 +136,6 @@ impl<H: HashKind> Session<H> {
         if !self.caps.delete && deleting {
             return Err(unsupported("server does not support deletion"));
         }
-        if !self.shallow.is_empty() {
-            return Err(unsupported("push into a shallow repository"));
-        }
         Ok(())
     }
 
@@ -185,7 +182,7 @@ impl<H: HashKind> Session<H> {
         options: &[&[u8]],
         write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Reports<H>> {
-        let (reports, exit) = self.push_outcome(diagnostics, changes, atomic, options, write_pack)?;
+        let (reports, exit) = self.push_outcome(diagnostics, changes, atomic, options, &[], write_pack)?;
         exit?;
         Ok(reports)
     }
@@ -198,6 +195,7 @@ impl<H: HashKind> Session<H> {
         changes: &[Update<'_, H>],
         atomic: bool,
         options: &[&[u8]],
+        shallow: &[Id<H>],
         write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<(Reports<H>, io::Result<()>)> {
         if !options.is_empty() && !self.supports_push_options() {
@@ -209,6 +207,15 @@ impl<H: HashKind> Session<H> {
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
         let mut commands = Vec::new();
         let mut buf = Vec::new();
+        // receive-pack decides which new refs need new shallow roots and
+        // whether receive.shallowUpdate permits them (send-pack.c).
+        for root in shallow {
+            buf.clear();
+            buf.extend_from_slice(b"shallow ");
+            buf.extend_from_slice(root.hex().as_bytes());
+            buf.push(b'\n');
+            Packet::Data(&buf).encode(&mut commands)?;
+        }
         let mut names = std::collections::HashSet::new();
         for (i, change) in changes.iter().enumerate() {
             super::check_name(change.name)?;

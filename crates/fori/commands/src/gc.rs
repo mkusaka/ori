@@ -254,6 +254,7 @@ fn finish_collection<H: HashKind>(
             "Auto packing the repository{where_} for optimum performance.\nSee \"git help gc\" for manual housekeeping."
         );
     }
+    let foreground = invocation.map(|_| fori_core::trace::region("maintenance foreground", "gc"));
     if pack_refs {
         let mut args = vec!["--all".into(), "--prune".into()];
         if opts.auto {
@@ -273,6 +274,7 @@ fn finish_collection<H: HashKind>(
             return Ok(status);
         }
     }
+    drop(foreground);
     let log_lock = if invocation.is_some_and(|task| task.child) {
         background::release(None)?
     } else if opts.detach.unwrap_or(opts.auto && ctx.repo.config.boolean("gc.autodetach", true)?) {
@@ -280,6 +282,7 @@ fn finish_collection<H: HashKind>(
     } else {
         None
     };
+    let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
     let start = std::time::Instant::now();
     let result = (|| {
         let status = prepared.run(ctx, Some(&mut horizon))?;

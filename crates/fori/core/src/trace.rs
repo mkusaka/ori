@@ -18,7 +18,7 @@ pub enum Event<'a> {
     Builtin(&'a str, &'a [OsString]),
     Mode(&'a str),
     Parallel(usize),
-    Region { category: &'a str, label: &'a str, leaving: bool, path: Option<&'a std::path::Path> },
+    Region { category: &'a str, label: &'a str, leaving: bool, detail: Option<Detail<'a>> },
     Data { category: &'a str, key: &'a str, value: &'a str },
     ChildStart { id: usize, class: &'a str, command: &'a mut Command },
     ChildExit { id: usize, pid: i64, code: i32, start: Instant },
@@ -112,6 +112,11 @@ static BLOOM: OnceLock<fn(&Bloom)> = OnceLock::new();
 type Metrics = fn(&str, &str, &[(&str, u64)]);
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 
+/// Check before collecting optional diagnostics which require extra I/O.
+pub fn wants_metrics() -> bool {
+    METRICS.get().is_some()
+}
+
 pub fn install_metrics(send: Metrics) {
     let _ = METRICS.set(send);
 }
@@ -191,30 +196,40 @@ pub fn parallel(jobs: usize) {
     emit(Event::Parallel(jobs));
 }
 
+#[derive(Clone, Copy)]
+pub enum Detail<'a> {
+    Path(&'a std::path::Path),
+    Number(usize),
+}
+
 /// Regions are scoped to the calling thread, including early returns.
 #[must_use]
 pub struct Region<'a> {
     labels: Option<(&'a str, &'a str)>,
-    path: Option<&'a std::path::Path>,
+    detail: Option<Detail<'a>>,
     thread: std::marker::PhantomData<std::rc::Rc<()>>,
 }
 
 pub fn region<'a>(category: &'a str, label: &'a str) -> Region<'a> {
-    region_path(category, label, None)
+    region_detail(category, label, None)
 }
 
 pub fn region_path<'a>(category: &'a str, label: &'a str, path: Option<&'a std::path::Path>) -> Region<'a> {
+    region_detail(category, label, path.map(Detail::Path))
+}
+
+pub fn region_detail<'a>(category: &'a str, label: &'a str, detail: Option<Detail<'a>>) -> Region<'a> {
     let labels = SINK.get().map(|send| {
-        send(Event::Region { category, label, path, leaving: false });
+        send(Event::Region { category, label, detail, leaving: false });
         (category, label)
     });
-    Region { labels, path, thread: std::marker::PhantomData }
+    Region { labels, detail, thread: std::marker::PhantomData }
 }
 
 impl Drop for Region<'_> {
     fn drop(&mut self) {
         if let Some((category, label)) = self.labels {
-            emit(Event::Region { category, label, path: self.path, leaving: true });
+            emit(Event::Region { category, label, detail: self.detail, leaving: true });
         }
     }
 }

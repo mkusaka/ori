@@ -734,6 +734,26 @@ def separate_clone(r):
     r.setup('-C', '../again', 'fsck', '--full', '--strict')
 
 
+def proxy_fetch(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.setup('-C', '../source', 'commit', '-qm', 'remote', '--allow-empty')
+    r.write('proxy', b'''#!/usr/bin/env python3
+import os, sys
+assert sys.argv[1:] == ['repo.example.com', '9418']
+length = int(os.read(0, 4), 16)
+request = os.read(0, length-4)
+assert request == b'git-upload-pack /source\\x00host=repo.example.com\\x00\\x00version=2\\x00', request
+open('requests', 'ab').write(request)
+os.execvp('git-upload-pack', ['git-upload-pack', '../source'])
+''').chmod(0o755)
+    r.setup('config', '--add', 'core.gitproxy', 'none for bad.example.com')
+    r.setup('config', '--add', 'core.gitproxy', './proxy for example.com')
+    yield step('-c', 'protocol.version=2', 'fetch', 'git://repo.example.com/source')
+    yield step('ls-remote', 'git://-repo.example.com/source')
+    assert (r.root/'requests').read_bytes().count(b'git-upload-pack') == 1
+
+
 def wildcard_symref(r):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
@@ -1480,6 +1500,22 @@ def push_unqualified(r):
         yield step('-c', 'advice.pushUnqualifiedRefName=false', 'push', 'origin', oid+':dst')
 
 
+def push_shallow(r):
+    seed(r)
+    r.setup('commit', '-qm', 'second', '--allow-empty')
+    r.setup('clone', '-q', '--no-local', '--depth=1', '.', '../short')
+    r.setup('init', '-q', '--bare', '../sink/.git')
+    r.setup('-C', '../sink', 'config', 'receive.autogc', 'false')
+    r.setup('-C', '../short', 'config', 'receive.autogc', 'false')
+    yield step('-C', '../short', 'push', '--porcelain', '../sink', 'HEAD:refs/heads/topic')
+    r.setup('-C', '../sink', 'config', 'receive.shallowUpdate', 'true')
+    yield step('-C', '../short', 'push', '--porcelain', '../sink', 'HEAD:refs/heads/topic')
+    r.setup('commit', '-qm', 'third', '--allow-empty')
+    yield step('push', '--porcelain', '../short', 'HEAD:refs/heads/next')
+    for peer in ('../short', '../sink'):
+        r.setup('-C', peer, 'fsck', '--full', '--strict')
+
+
 def push_mirror(r):
     seed(r)
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
@@ -1742,7 +1778,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'fetch.legacy-unadvertised': legacy_unadvertised,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
-         'push.mirror': push_mirror, 'push.late-exit': push_late_exit,
+         'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'push.shallow': push_shallow,
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
@@ -1753,6 +1789,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
          'fetch.shallow-rejections': shallow_rejections, 'fetch.graph': fetch_graph,
          'fetch.implicit-head': implicit_head, 'fetch.wildcard-symref': wildcard_symref,
+         'fetch.proxy': proxy_fetch,
          'fetch.update-shallow': update_shallow, 'fetch.update-shallow-ssh': lambda r: update_shallow(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),

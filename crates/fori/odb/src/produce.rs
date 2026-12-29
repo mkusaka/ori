@@ -360,6 +360,7 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
+        let select = indexed.then(|| fori_core::trace::region("fori-repack", "select"));
         let catalog = self.indexes(false)?;
         let reuse = !options.preserve_order && options.reuse_objects && options.reuse_deltas;
         if reuse
@@ -421,6 +422,8 @@ impl<H: HashKind> ObjectStore<H> {
         if indexed && count != ids.len() {
             return Err(Error::invalid("duplicate object in repack"));
         }
+        drop(select);
+        let _copy = indexed.then(|| fori_core::trace::region("fori-repack", "copy"));
         let mut out = Output::start(out, count)?;
         if indexed {
             out.rows = Some(Vec::with_capacity(count));

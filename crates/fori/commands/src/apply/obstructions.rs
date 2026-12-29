@@ -2,7 +2,7 @@ use super::{Change, files, parse::Patch};
 use fori_core::{Error, Result};
 use std::{collections::HashSet, path::Path};
 
-fn parents(name: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(super) fn parents(name: &[u8]) -> impl Iterator<Item = &[u8]> {
     name.iter().enumerate().filter(|(_, b)| **b == b'/').map(|(at, _)| name.split_at(at).0)
 }
 

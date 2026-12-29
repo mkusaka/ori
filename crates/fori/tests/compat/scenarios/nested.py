@@ -133,7 +133,7 @@ def merge_links(r, no_base=False):
     yield step('-C', 'sub', 'rev-parse', 'HEAD')
 
 
-def directory_collision(r, merge=None):
+def directory_collision(r, merge=None, absorb=False):
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('sub/f', b'child contents\n')
     r.setup('-C', 'sub', 'add', 'f')
@@ -150,7 +150,10 @@ def directory_collision(r, merge=None):
     r.setup('branch', 'after', commit)
     r.setup('read-tree', 'HEAD')
     r.setup('update-index', '--refresh')
-    if merge:
+    if absorb:
+        r.setup('config', 'submodule.child.active', 'true')
+        yield step('read-tree', '-u', '--reset', '--recurse-submodules', 'after')
+    elif merge:
         yield step('merge', merge, '--no-edit', 'after')
     else:
         yield step('switch', 'after')
@@ -274,6 +277,7 @@ def transfer_overrides(r):
 
 
 cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.readers': readers, 'nested.path-checkout': path_checkout, 'nested.transfer': transfer_overrides,
+         'nested.absorb-replace': lambda r: directory_collision(r, absorb=True),
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,
          'nested.gitlink-slash': gitlink_slash, 'nested.recursive-fetch': recursive_fetch, 'nested.recursive-checkout': recursive_checkout,
          'nested.recursive-names': recursive_names, 'nested.recursive-push': recursive_push, 'nested.recursive-pull': lambda r: recursive_fetch(r, True),

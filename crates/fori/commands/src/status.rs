@@ -821,6 +821,19 @@ pub(super) fn refresh_after<H: HashKind, T>(
     let Some(mut cleaner) = cleaner else {
         return Ok((held, updates));
     };
+    if checks.iter().all(|(_, _, _, cmp, racy)| *racy && *cmp == Comparison::Clean)
+        && let Some(matches) =
+            fori_work::compare_racy(&ctx.repo, &base.index, policy, &checks, |(slot, file, ..)| (*slot, Some(**file)))
+    {
+        for ((slot, _, disk, _, _), matched) in checks.into_iter().zip(matches) {
+            updates.compared(slot);
+            if !matched {
+                updates.push(base.index.entry(slot)?.path, Action::Racy);
+                changed(slot, b'M', disk, *b"N...");
+            }
+        }
+        return Ok((held, updates));
+    }
     let mut data = Vec::new();
     for (slot, file, disk, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;

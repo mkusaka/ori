@@ -60,6 +60,28 @@ fn receipt<H: HashKind>(ofs: bool) -> Test {
     properties::validate(&pack, receipt.checksum, &ids, options.depth)?;
     repo.git(&["verify-pack", "-v", new.with_extension("idx").to_str().ok_or("fixture path")?], b"");
     repo.git(&["fsck", "--full", "--strict", "--no-dangling"], b"");
+    // A v1 index cannot authorize the CRC path. Even with the writer's
+    // pack checksum, both entry points must reconstruct the object names.
+    let legacy = repo.0.join("legacy.idx");
+    repo.git(
+        &["index-pack", "--strict", "--index-version=1", "-o", "legacy.idx", new.to_str().ok_or("pack path")?],
+        b"",
+    );
+    let mut v1 = fs::read(legacy)?;
+    let valid = PackIndex::<H>::parse(new.clone(), v1.clone())?;
+    assert_eq!(valid.crc(0)?, None);
+    valid.verify_repack_source()?;
+    assert!(valid.verified_blob(ids.first().ok_or("missing blob")?)?);
+    let adopted = PackIndex::<H>::parse(new.clone(), v1.clone())?;
+    adopted.verify_repack_output(&receipt)?;
+    assert!(adopted.verified_blob(ids.first().ok_or("missing blob")?)?);
+    *v1.get_mut(1024 + 4 + H::LEN - 1).ok_or("short v1 name")? ^= 1;
+    resign::<H>(&mut v1)?;
+    let forged = PackIndex::<H>::parse(new.clone(), v1)?;
+    forged.verify_checksum()?;
+    assert!(forged.verify_repack_source().is_err());
+    assert!(forged.verify_repack_output(&receipt).is_err());
+
     // A rechecksummed name, CRC or offset is not the writer's row.
     let crc = 1032 + H::LEN * ids.len();
     for pos in [1032 + H::LEN - 1, crc, crc + 4 * ids.len() + 3] {
@@ -83,6 +105,48 @@ fn receipt<H: HashKind>(ofs: bool) -> Test {
     fs::rename(&old, old.with_extension("saved"))?;
     fs::write(&old, original)?;
     assert!(store.install_repack_from(&[omitted], &options, &Default::default(), &[&source]).is_err());
+    Ok(())
+}
+
+#[test]
+fn streaming_fallback_checks_the_omitted_base_delta_crc() -> Test {
+    let repo = Repo::new::<Sha1>("large-fallback-crc")?;
+    let mut seed = 47u32;
+    let mut byte = || {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 24) as u8
+    };
+    let mut data = (0..2 << 20).map(|_| byte()).collect::<Vec<_>>();
+    let mut names = repo.git(&["hash-object", "-w", "--stdin"], &data);
+    for b in data.get_mut(1_300_000..).ok_or("short body")? {
+        *b = byte();
+    }
+    names.extend(repo.git(&["hash-object", "-w", "--stdin"], &data));
+    let bytes = repo.git(&["pack-objects", "--stdout", "--delta-base-offset", "--threads=1"], &names);
+    let report = repo.git(&["index-pack", "--strict", "--stdin"], &bytes);
+    let sum = std::str::from_utf8(&report)?.split_ascii_whitespace().next_back().ok_or("no pack id")?;
+    let path = repo.objects().join(format!("pack/pack-{sum}.idx"));
+    repo.git(&["prune-packed"], b"");
+    let mut index = fs::read(&path)?;
+    let source = PackIndex::<Sha1>::parse(path.with_extension("pack"), index.clone())?;
+    let &(at, row) = source.reverse()?.last().ok_or("missing entry")?;
+    let delta = bytes.get(at as usize..).ok_or("short pack")?;
+    assert!(delta.len() > (512 << 10) + Sha1::LEN);
+    assert_eq!((delta.first().ok_or("missing header")? >> 4) & 7, 6);
+    let ids = [source.id(row)?];
+    let write = |out: &mut Vec<u8>| {
+        let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+        store.write_pack(&ids, &[], &Default::default(), out)
+    };
+    let mut out = Vec::new();
+    let checksum = write(&mut out)?;
+    properties::validate(&out, checksum, &ids, 0)?;
+    *index.get_mut(1032 + 2 * Sha1::LEN + 4 * row).ok_or("short CRC")? ^= 1;
+    resign::<Sha1>(&mut index)?;
+    fs::remove_file(&path)?;
+    fs::write(path, index)?;
+    out.clear();
+    assert!(write(&mut out).is_err());
     Ok(())
 }
 

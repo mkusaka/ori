@@ -18,6 +18,8 @@ import sys
 import tempfile
 import time
 
+import writers
+
 ROOT = Path(__file__).resolve().parents[4]
 GIT = Path(os.getenv('FORI_GIT', ROOT / '.work/upstream-install/bin/git')).resolve()
 TARGET = Path(os.getenv('CARGO_TARGET_DIR', ROOT / 'crates/fori/target'))
@@ -697,6 +699,94 @@ def journal(r):
               held=[state, 'refs/heads/main.lock'], success=(True, False))
     r.expect(not (r.dot / state).exists(), 'owner did not finish ' + state)
     r.extra['state'] = sorted(p.name for p in r.dot.iterdir() if p.name.startswith(('MERGE_', 'rebase-')))
+
+
+def effect(r):
+    name = r.name
+    cmd, data = writers.prepare(r, name)
+    if name == 'clone-claimed':
+        r.overlap(cmd, 'after-link .pack', cmd, pause_candidate=True, success=(True, False))
+        r.extra['copy'] = r.snapshot(r.base / 'copy')
+    elif name.startswith('module-'):
+        if name == 'module-fetch':
+            r.overlap('-C sub branch saved', 'rename refs/heads/saved', cmd)
+            r.expect(r.git('-C sub rev-parse origin/main') == r.fetched, 'nested fetch not published')
+        else:
+            r.overlap('config peer.key kept', 'create config.lock', cmd)
+            r.expect(r.git('config peer.key') == b'kept', 'lost config edit')
+        sub = r.root / 'sub'
+        if name == 'module-deinit':
+            r.expect(not list(sub.iterdir()), 'submodule not detached')
+            r.extra['sub'] = r.snapshot(r.dot / 'modules/sub')
+        else:
+            r.expect((sub / '.git').is_file(), 'missing gitfile')
+            r.extra['sub'] = r.snapshot(sub)
+        r.extra['active'] = r.run('config --get submodule.sub.active').stdout
+    elif name.startswith('linked-'):
+        r.overlap('worktree add --detach ../sibling HEAD', 'after-create worktrees/sibling/locked', cmd,
+                  held=['worktrees/sibling/locked'])
+        r.extra['sibling'] = r.snapshot(r.base / 'sibling')
+        if name == 'linked-remove':
+            r.expect(not (r.base / 'linked').exists() and not (r.dot / 'worktrees/linked').exists(),
+                     'incomplete removal')
+        else:
+            root = r.base / 'moved'
+            r.expect(Path((r.dot / 'worktrees/linked/gitdir').read_text().strip()) == root / '.git', 'bad backlink')
+            r.extra['moved'] = r.snapshot(root)
+    elif name in ('sparse-set', 'split-index'):
+        r.overlap('add one', 'after-create index.lock', cmd, held=['index.lock'], success=(True, False))
+        r.extra['skip'] = r.git('ls-files -t')
+        r.extra['shared'] = bool(r.git('rev-parse --shared-index-path'))
+        r.extra['outside'] = (r.root / 'outside/file').exists()
+    elif name.startswith('config-'):
+        r.overlap('config peer.key kept', 'create config.lock', cmd)
+        r.extra['values'] = r.git(['config', '--get-regexp', r'^(peer|start|finish|edited)\.'])
+        r.expect(b'peer.key kept' in r.extra['values'], 'lost peer edit')
+    elif name == 'bisect-start':
+        r.overlap(cmd, 'rename refs/bisect/bad', 'branch peer HEAD', pause_candidate=True)
+        r.extra['bisect'] = r.oid('BISECT_HEAD')
+    elif name == 'am-apply':
+        r.overlap(cmd, 'rename refs/heads/main', 'am', pause_candidate=True, stdin=data, other_input=data,
+                  held=['refs/heads/main.lock'], success=(True, False))
+        r.expect(not (r.dot / 'rebase-apply').exists(), 'am state left behind')
+    elif name == 'notes-merge':
+        r.overlap(cmd, 'rename refs/notes/commits', 'notes add -f -m concurrent HEAD', pause_candidate=True,
+                  held=['refs/notes/commits.lock'], success=(True, False))
+        r.extra['notes'] = r.git('notes list')
+    elif name == 'refs-migrate':
+        r.overlap('config peer.key kept', 'create config.lock', cmd)
+        r.extra['format'] = r.git('rev-parse --show-ref-format')
+        r.expect(r.git('config peer.key') == b'kept', 'lost peer edit')
+    elif name == 'maintenance-pack':
+        r.overlap(cmd, 'after-create objects/maintenance.lock', cmd, pause_candidate=True,
+                  held=['objects/maintenance.lock'])
+        r.expect((r.dot / 'packed-refs').exists(), 'missing packed refs')
+    elif name in ('graph-expire', 'expire-midx'):
+        graph = name == 'graph-expire'
+        path = 'commit-graph-chain' if graph else 'multi-pack-index'
+        r.overlap(cmd, 'after-rename ' + path, 'commit-graph verify' if graph else 'multi-pack-index verify',
+                  pause_candidate=True)
+        r.extra['remaining'] = len(list((r.dot / 'objects').rglob('*.graph' if graph else '*.pack')))
+        r.expect(r.extra['remaining'] == 1, 'did not expire obsolete layer')
+    elif name == 'store':
+        r.overlap(cmd, 'rename test-store', cmd, pause_candidate=True, stdin=data,
+                  other_input=data.replace(b'example', b'peer'), success=(True, False))
+        r.extra['store'] = (r.base / 'test-store').read_bytes()
+        r.expect(not (r.base / 'test-store.lock').exists(), 'store lock not released')
+    elif name == 'rerere-record':
+        r.overlap(cmd, 'rename MERGE_RR', cmd, pause_candidate=True, held=['MERGE_RR.lock'], success=(True, False))
+        r.extra['records'] = (r.dot / 'MERGE_RR').read_bytes()
+        r.extra['images'] = sorted(p.read_bytes() for p in r.dot.glob('rr-cache/*/preimage'))
+    elif name == 'import-checkpoint':
+        r.overlap(cmd, 'rename marks', 'branch checkpoint imported', pause_candidate=True, stdin=data)
+        r.extra['marks'] = (r.base / 'marks').read_bytes()
+        r.expect(not (r.base / 'marks.lock').exists(), 'marks lock not released')
+    else:
+        raise AssertionError(name)
+
+
+for writer in writers.WRITERS:
+    case(writer)(effect)
 
 
 def compare(a, b):

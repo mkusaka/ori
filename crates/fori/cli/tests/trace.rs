@@ -67,6 +67,37 @@ fn index_read_reports_its_own_region_and_elapsed_time() -> io::Result<()> {
 }
 
 #[test]
+fn quiet_pack_counts_the_objects_in_the_output() -> io::Result<()> {
+    let dir = std::env::temp_dir().join(format!("fori-trace-pack-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let init = client().current_dir(&dir).args(["init", "-q", "--template="]).output()?;
+    assert!(init.status.success(), "{init:?}");
+    let commit = client()
+        .current_dir(&dir)
+        .args(["-c", "user.name=T", "-c", "user.email=t@example.invalid", "commit", "--allow-empty", "-qm", "root"])
+        .output()?;
+    assert!(commit.status.success(), "{commit:?}");
+    let pack = |target| {
+        client()
+            .current_dir(&dir)
+            .env("GIT_TRACE2_EVENT", target)
+            .args(["pack-objects", "--stdout", "--revs", "--all"])
+            .output()
+    };
+    let quiet = pack("0")?;
+    let traced = pack("1")?;
+    fs::remove_dir_all(dir)?;
+    assert!(quiet.status.success() && traced.status.success(), "{quiet:?} {traced:?}");
+    assert_eq!(quiet.stdout, traced.stdout);
+    assert!(quiet.stderr.is_empty());
+    assert!(traced.stdout.starts_with(b"PACK\0\0\0\x02\0\0\0\x02"));
+    let text = String::from_utf8_lossy(&traced.stderr);
+    assert!(text.contains(r#""category":"pack-objects","key":"written","value":"2""#), "{text}");
+    assert!(text.contains(r#""key":"pack-reused","value":"0""#), "{text}");
+    Ok(())
+}
+
+#[test]
 fn refusal_does_not_touch_destinations() -> io::Result<()> {
     let dir = std::env::temp_dir().join(format!("fori-trace-{}", std::process::id()));
     fs::create_dir(&dir)?;
