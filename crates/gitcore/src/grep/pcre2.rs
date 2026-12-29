@@ -278,6 +278,39 @@ mod proofs {
             kani::cover!(true, "the end is reached");
         }
 
+        fn u07_alternate() {
+            if let Ok(re) = Pcre2::new(b"x", false, false, false) {
+                let other = re.clone();
+                assert!(re.match_data.0 != other.match_data.0, "distinct live match blocks");
+                assert!(Arc::ptr_eq(&re.code, &other.code));
+                let check = |pattern: &Pcre2, line: &[u8]| {
+                    let found = pattern.exec(line, kani::any());
+                    // SAFETY: only this harness thread writes the observation.
+                    let call = unsafe { crate::proofs::pcre2_sys::LAST_MATCH };
+                    assert!(call == Some((re.code.code.as_ptr().cast_const(), pattern.match_data.0.as_ptr(), line.as_ptr(), line.len())));
+                    assert!(found.is_none_or(|m| m.start <= line.len() && m.end <= line.len()));
+                    found.is_some()
+                };
+                let a = check(&re, b"a");
+                let b = check(&other, b"bx");
+                let c = check(&re, b"xxx");
+                kani::cover!(!a && b && c, "independent results");
+                kani::cover!(re.jit_on, "compiled");
+                kani::cover!(!re.jit_on, "ordinary");
+                if kani::any() {
+                    drop(re);
+                    assert!(open().0 == 1 && open().3 == 1);
+                    drop(other);
+                } else {
+                    drop(other);
+                    assert!(open().0 == 1 && open().3 == 1);
+                    drop(re);
+                }
+                assert!(open() == (0, 0, 0, 0));
+            }
+            kani::cover!(true, "the end is reached");
+        }
+
         fn u07_pcre2_match() {
             let re = Pcre2::new(b"x", kani::any(), kani::any(), kani::any());
             if let Ok(re) = re {

@@ -9,6 +9,9 @@ type DataHandler = extern "C" fn(*mut c_void, *const c_char, c_int);
 
 const XML_STATUS_OK: c_int = 1;
 
+#[cfg(kani)]
+use proofs::*;
+#[cfg(not(kani))]
 #[link(name = "expat")]
 unsafe extern "C" {
     fn XML_ParserCreate(encoding: *const c_char) -> Parser;
@@ -81,5 +84,110 @@ pub fn parse(document: &[u8], f: &mut dyn FnMut(XmlEvent<'_>)) -> Result<(), Str
         };
         XML_ParserFree(parser);
         result
+    }
+}
+
+#[cfg(kani)]
+#[allow(non_snake_case)]
+mod proofs {
+    use super::*;
+
+    struct State {
+        data: *mut c_void,
+        tags: Option<(StartHandler, EndHandler)>,
+        text: Option<DataHandler>,
+    }
+
+    static mut LIVE: Parser = std::ptr::null_mut();
+    static mut DELIVERED: bool = false;
+    static mut FREED: bool = false;
+    static mut STATUS: Option<bool> = None;
+
+    pub(super) unsafe fn XML_ParserCreate(encoding: *const c_char) -> Parser {
+        assert!(encoding.is_null());
+        // SAFETY: one synchronous parse in one thread.
+        unsafe {
+            STATUS = kani::any();
+            let status = STATUS;
+            if status.is_some() {
+                LIVE = Box::into_raw(Box::new(State { data: std::ptr::null_mut(), tags: None, text: None })).cast();
+            }
+            LIVE
+        }
+    }
+
+    fn state(p: Parser) -> *mut State {
+        // SAFETY: one harness thread.
+        assert!(!p.is_null() && p == unsafe { LIVE });
+        p.cast()
+    }
+
+    pub(super) unsafe fn XML_SetUserData(p: Parser, data: *mut c_void) {
+        // SAFETY: the checked parser is live and exclusively borrowed.
+        unsafe { (*state(p)).data = data };
+    }
+
+    pub(super) unsafe fn XML_SetElementHandler(p: Parser, start: StartHandler, end: EndHandler) {
+        // SAFETY: as above.
+        unsafe { (*state(p)).tags = Some((start, end)) };
+    }
+
+    pub(super) unsafe fn XML_SetCharacterDataHandler(p: Parser, text: DataHandler) {
+        // SAFETY: as above.
+        unsafe { (*state(p)).text = Some(text) };
+    }
+
+    pub(super) unsafe fn XML_Parse(p: Parser, s: *const c_char, len: c_int, last: c_int) -> c_int {
+        assert!(len == 3 && last == 1);
+        // SAFETY: the parser is live and the callback returns before parse does.
+        unsafe {
+            let parser = state(p);
+            assert!((*parser).tags.is_some());
+            (*parser).text.unwrap()((*parser).data, s, len);
+            assert!(DELIVERED, "registered closure receives data before free");
+            i32::from(STATUS.unwrap())
+        }
+    }
+
+    pub(super) unsafe fn XML_GetErrorCode(p: Parser) -> c_int {
+        state(p);
+        1
+    }
+
+    pub(super) unsafe fn XML_ErrorString(_: c_int) -> *const c_char {
+        std::ptr::null()
+    }
+
+    pub(super) unsafe fn XML_ParserFree(p: Parser) {
+        // SAFETY: only a live, allocated parser can pass state().
+        unsafe {
+            assert!(!FREED && DELIVERED);
+            drop(Box::from_raw(state(p)));
+            LIVE = std::ptr::null_mut();
+            FREED = true;
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn u14_expat() {
+        let document: [u8; 3] = kani::any();
+        let result = parse(&document, &mut |event| {
+            let XmlEvent::Data(bytes) = event else { panic!("expected text") };
+            assert!(bytes.as_ptr() == document.as_ptr() && bytes == document);
+            // SAFETY: synchronous delivery on the harness thread.
+            unsafe {
+                assert!(!DELIVERED && !FREED);
+                DELIVERED = true;
+            }
+        });
+        // SAFETY: one harness thread.
+        let (status, delivered, freed, live) = unsafe { (STATUS, DELIVERED, FREED, LIVE) };
+        assert!(live.is_null() && freed == status.is_some() && delivered == freed);
+        assert!(result.is_ok() == (status == Some(true)));
+        kani::cover!(status.is_none(), "allocation rejected");
+        kani::cover!(status == Some(false), "parse failed");
+        kani::cover!(status == Some(true), "parse succeeded");
+        kani::cover!(true, "the end is reached");
     }
 }

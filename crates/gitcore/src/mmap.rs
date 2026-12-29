@@ -21,7 +21,7 @@ unsafe impl Send for Mmap {}
 // SAFETY: as above.
 unsafe impl Sync for Mmap {}
 
-fn mmap_limit_check(length: usize) {
+pub(crate) fn mmap_limit_check(length: usize) {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     let limit = *LIMIT.get_or_init(|| match git_env_ulong("GIT_MMAP_LIMIT", 0) {
         0 => u64::MAX,
@@ -103,7 +103,7 @@ mod tests {
 
 /// Harnesses for functions that are private here, see proofs.rs.
 #[cfg(kani)]
-mod proofs {
+pub(crate) mod proofs {
     use super::*;
     use std::ffi::c_void;
 
@@ -111,7 +111,12 @@ mod proofs {
     static mut REQUEST: Option<(i32, i64, usize)> = None;
     static mut MAPPED: Option<(*mut c_void, usize)> = None;
 
-    fn mapped() -> Option<(*mut c_void, usize)> {
+    pub(crate) fn request() -> Option<(i32, i64, usize)> {
+        // SAFETY: a harness has one thread.
+        unsafe { REQUEST }
+    }
+
+    pub(crate) fn mapped() -> Option<(*mut c_void, usize)> {
         // SAFETY: a harness has one thread.
         unsafe { MAPPED }
     }
@@ -156,7 +161,7 @@ mod proofs {
     }
 
     /// Any limit: a mapping above it ends the process.
-    fn limit_check(_length: usize) {}
+    pub(crate) fn limit_check(_length: usize) {}
 
     #[kani::proof]
     #[kani::stub(mmap_limit_check, limit_check)]

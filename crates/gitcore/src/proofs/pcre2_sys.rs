@@ -175,6 +175,9 @@ pub unsafe extern "C" fn pcre2_match_data_free_8(data: *mut pcre2_match_data_8) 
     unsafe { free(3, data.cast::<MatchData>()) };
 }
 
+/// Identities only; observers never dereference pointers from a previous call.
+pub static mut LAST_MATCH: Option<(*const pcre2_code_8, *mut pcre2_match_data_8, PCRE2_SPTR8, usize)> = None;
+
 unsafe fn any_match(
     code: *const Code,
     subject: PCRE2_SPTR8,
@@ -186,6 +189,7 @@ unsafe fn any_match(
     assert!(start <= length && options & !PCRE2_NOTBOL == 0, "a start and options for matches");
     // SAFETY: Kani checks that the pointers are valid.
     unsafe {
+        LAST_MATCH = Some((code.cast(), data.cast(), subject, length));
         assert!((*data).code == code, "a block for this pattern");
         read_any((*code).tables, usize::from(!(*code).tables.is_null()));
         read_any(subject, length);

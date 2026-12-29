@@ -7,6 +7,8 @@ use crate::gettext::{Msg, Translated};
 
 mod delta;
 mod ewah;
+#[path = "../../githttp/src/expat.rs"]
+mod expat;
 pub(crate) mod hex;
 mod integers;
 pub(crate) mod libz_sys;

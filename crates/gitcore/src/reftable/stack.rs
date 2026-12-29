@@ -76,13 +76,16 @@ fn publish_list<L>(
     commit(lock)
 }
 
+mod publication;
+
 fn replacement_names<'a, N>(
     names: &'a [N],
     first: usize,
     last: usize,
     new_table: &'a Option<N>,
 ) -> impl Iterator<Item = &'a N> {
-    names[..first].iter().chain(new_table).chain(&names[last + 1..])
+    let (before, replacement, after) = publication::splice(names, first, last, new_table);
+    before.iter().chain(replacement).chain(after)
 }
 
 #[cfg(kani)]
@@ -131,6 +134,131 @@ fn publish_compaction<N>(
         return Err(Error::Io);
     }
     Ok(())
+}
+
+fn retry_snapshot<S, F, N: PartialEq>(
+    stack: &mut S,
+    mut clock: impl FnMut() -> u64,
+    loaded: impl Fn(&S) -> bool,
+    mut read: impl FnMut(&S) -> Result<(Option<F>, Vec<N>)>,
+    mut load: impl FnMut(&mut S, &[N]) -> Result<()>,
+    mut reread: impl FnMut(&S) -> Result<Vec<N>>,
+    mut pause: impl FnMut(),
+) -> Result<Option<F>> {
+    let mut tries = 0;
+    let deadline = clock() + 3000;
+    loop {
+        let now = clock();
+        // Only look at deadlines after the first few times, to simplify debugging in GDB.
+        tries += 1;
+        if tries > 3 && now >= deadline {
+            // Keeping the old tables is only possible after a successful load.
+            return if loaded(stack) { Ok(None) } else { Err(Error::NotExist) };
+        }
+        let (fd, names) = read(stack)?;
+        match load(stack, &names) {
+            Ok(()) => return Ok(fd),
+            Err(Error::NotExist) => {}
+            Err(e) => return Err(e),
+        }
+        // Retry a missing table only if a concurrent writer changed the list.
+        if reread(stack)? == names {
+            return Err(Error::NotExist);
+        }
+        drop(fd);
+        pause();
+    }
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn s11_retry() {
+    let (reuse, changed, merge_error): (bool, bool, bool) = kani::any();
+    let old = if reuse { [b'a', b'c'] } else { [b'x', b'y'] };
+    let next = if reuse { *b"bc" } else { *b"cd" };
+    let mut installed = old;
+    let mut attempts = 0;
+    let mut retired = Vec::with_capacity(2);
+    let mut pauses = 0;
+    let result = retry_snapshot(
+        &mut installed,
+        || 0,
+        |_| true,
+        |stack| {
+            assert!(*stack == old && attempts < 2);
+            attempts += 1;
+            Ok((Some(attempts), if attempts == 1 { b"ab".to_vec() } else { next.to_vec() }))
+        },
+        |stack, names| {
+            assert!(retired.is_empty());
+            let tables = load_snapshot(
+                names,
+                vec![Some(stack[0]), Some(stack[1])],
+                reuse,
+                |t, n| t == n,
+                |n| {
+                    assert!(!reuse || !old.contains(n));
+                    if names.len() == 2 && names[0] == b'a' && *n == b'b' { Err(Error::NotExist) } else { Ok(*n) }
+                },
+                |tables| {
+                    assert!(tables == next, "merge only second generation");
+                    if merge_error { Err(Error::Format) } else { Ok(tables) }
+                },
+                |t| retired.push(t),
+            )?;
+            *stack = [tables[0], tables[1]];
+            Ok(())
+        },
+        |stack| {
+            assert!(*stack == old);
+            Ok(if changed { next.to_vec() } else { b"ab".to_vec() })
+        },
+        || pauses += 1,
+    );
+    assert!(attempts == 1 + i32::from(changed) && pauses == i32::from(changed));
+    if !changed || merge_error {
+        assert!(result == Err(if changed { Error::Format } else { Error::NotExist }));
+        assert!(installed == old && retired.is_empty());
+    } else {
+        assert!(result == Ok(Some(2)) && installed == next, "install exact second generation");
+        assert!(retired == old[..if reuse { 1 } else { 2 }]);
+    }
+    kani::cover!(!changed, "list unchanged");
+    kani::cover!(changed && merge_error, "merge rejected");
+    kani::cover!(reuse && result.is_ok(), "reused");
+    kani::cover!(!reuse && result.is_ok(), "fresh");
+    kani::cover!(true, "the end is reached");
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(6)]
+fn s11_deadline() {
+    let mut loaded: bool = kani::any();
+    let mut ticks = 0;
+    let mut attempts = 0;
+    let mut pauses = 0;
+    let result = retry_snapshot(
+        &mut loaded,
+        || {
+            ticks += 1;
+            if ticks == 1 { 0 } else { 3000 }
+        },
+        |s| *s,
+        |_| Ok((Some(7), vec![1u8])),
+        |_, _| {
+            attempts += 1;
+            Err(Error::NotExist)
+        },
+        |_| Ok(vec![2]),
+        || pauses += 1,
+    );
+    assert!(attempts == 3 && pauses == 3 && ticks == 5, "deadline before fourth attempt");
+    assert!(result == if loaded { Ok(None) } else { Err(Error::NotExist) });
+    kani::cover!(result.is_ok(), "retain old");
+    kani::cover!(result.is_err(), "no old state");
+    kani::cover!(true, "the end is reached");
 }
 
 fn load_snapshot<N, T, M>(
@@ -319,11 +447,8 @@ fn commit_tables<T>(
     pending: &mut Vec<Vec<u8>>,
     publish: impl FnOnce(&[u8]) -> Result<()>,
 ) -> Result<()> {
-    let list = join_lines(old.iter().map(name).chain(pending.iter().map(|n| &n[..])));
-    publish(&list)?;
-    // Success, no more state to clean up.
-    pending.clear();
-    Ok(())
+    let mut list = join_lines(old.iter().map(name));
+    publication::commit(&mut list, pending, publish)
 }
 
 #[cfg(kani)]
@@ -357,6 +482,47 @@ fn s10_add() {
     } else {
         assert!(pending.is_empty(), "no published table left for drop");
     }
+    kani::cover!(true, "the end is reached");
+}
+
+#[cfg(kani)]
+#[kani::proof]
+#[kani::unwind(8)]
+fn s10_pair() {
+    let (rename, publish): (bool, bool) = kani::any();
+    let mut pending = Vec::with_capacity(2);
+    record_table(&mut pending, b"b".to_vec(), |n| {
+        assert!(n == b"b");
+        Ok(())
+    })
+    .unwrap();
+    let mut attempted = false;
+    let result = record_table(&mut pending, b"c".to_vec(), |n| {
+        assert!(n == b"c");
+        if rename { Ok(()) } else { Err(Error::Io) }
+    })
+    .and_then(|()| {
+        commit_tables(
+            &[b"a"],
+            |n| *n,
+            &mut pending,
+            |bytes| {
+                attempted = true;
+                assert!(bytes == b"a\nb\nc\n");
+                if publish { Ok(()) } else { Err(Error::Io) }
+            },
+        )
+    });
+    assert!(attempted == rename && result.is_ok() == (rename && publish));
+    if result.is_ok() {
+        assert!(pending.is_empty(), "published pair disjoint from cleanup");
+    } else {
+        assert!(pending.len() == 1 + usize::from(rename) && pending[0] == b"b");
+        assert!(!rename || pending[1] == b"c");
+    }
+    kani::cover!(!rename, "second rename failed");
+    kani::cover!(rename && !publish, "list failed");
+    kani::cover!(result.is_ok(), "published both");
     kani::cover!(true, "the end is reached");
 }
 
@@ -515,45 +681,26 @@ impl Stack {
     /// returns the open "tables.list", if it exists.
     fn reload_retrying(&mut self, reuse_open: bool) -> Result<Option<Fd>> {
         let mut delay: i64 = 0;
-        let mut tries = 0;
-        let deadline = system::time_ms() + 3000;
-
-        loop {
-            let now = system::time_ms();
-
-            // Only look at deadlines after the first few times. This simplifies
-            // debugging in GDB.
-            tries += 1;
-            if tries > 3 && now >= deadline {
-                // Upstream reports success here and keeps the old tables. That
-                // is not possible when there are none yet: it must not look
-                // like an empty stack.
-                return if self.loaded { Ok(None) } else { Err(Error::NotExist) };
-            }
-
-            let fd = Fd::open(&self.list_file);
-            let names = match &fd {
-                Some(fd) => parse_names(&fd.read_all()?)?,
-                None if errno() == libc::ENOENT => Vec::new(),
-                None => return Err(Error::Io),
-            };
-
-            match self.reload_once(&names, reuse_open) {
-                Ok(()) => return Ok(fd),
-                Err(Error::NotExist) => {}
-                Err(e) => return Err(e),
-            }
-
-            // `Error::NotExist` can be caused by a concurrent writer. Check if
-            // there was one by checking if the name list changed.
-            if read_lines(&self.list_file)? == names {
-                return Err(Error::NotExist);
-            }
-            drop(fd);
-
-            delay = delay + (delay * i64::from(system::rand())) / i64::from(u32::MAX) + 1;
-            wrapper::sleep_millisec(delay as i32);
-        }
+        retry_snapshot(
+            self,
+            system::time_ms,
+            |stack| stack.loaded,
+            |stack| {
+                let fd = Fd::open(&stack.list_file);
+                let names = match &fd {
+                    Some(fd) => parse_names(&fd.read_all()?)?,
+                    None if errno() == libc::ENOENT => Vec::new(),
+                    None => return Err(Error::Io),
+                };
+                Ok((fd, names))
+            },
+            |stack, names| stack.reload_once(names, reuse_open),
+            |stack| read_lines(&stack.list_file),
+            || {
+                delay = delay + (delay * i64::from(system::rand())) / i64::from(u32::MAX) + 1;
+                wrapper::sleep_millisec(delay as i32);
+            },
+        )
     }
 
     fn reload_maybe_reuse(&mut self, reuse_open: bool) -> Result<()> {

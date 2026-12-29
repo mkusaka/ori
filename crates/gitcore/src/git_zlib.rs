@@ -543,6 +543,67 @@ mod proofs {
         ends(s);
     }
 
+    fn step(s: &mut GitZstream, input: &[u8], output: &mut [u8]) -> ZIo {
+        let (before_in, before_out) = (s.total_in, s.total_out);
+        // SAFETY: a single harness thread; the stub checks the ranges before touching them.
+        unsafe { z::EXPECTED = Some((input.as_ptr(), input.len(), output.as_mut_ptr(), output.len())) };
+        let io = if s.mode == Mode::Inflate {
+            s.inflate(input, output, Z_NO_FLUSH)
+        } else {
+            s.deflate(input, output, Z_NO_FLUSH)
+        };
+        // SAFETY: one thread, the stream has not been ended.
+        unsafe {
+            let expected = z::EXPECTED;
+            assert!(expected.is_none());
+            let raw = s.strm.as_ptr();
+            assert!(io.consumed + (*raw).avail_in as usize == input.len());
+            assert!(io.produced + (*raw).avail_out as usize == output.len());
+            assert!(s.total_in == before_in + io.consumed && s.total_out == before_out + io.produced);
+            if io.status != Z_NEED_DICT {
+                assert!((*raw).total_in == s.total_in as z::uLong);
+            }
+        }
+        io
+    }
+
+    fn sequence(deflate: bool) {
+        let mut s = if deflate { GitZstream::deflate_init(1) } else { GitZstream::inflate_init() };
+        let second = [0u8; 3];
+        let mut out = [0u8; 2];
+        let first = {
+            let input = Box::new([0u8; 2]);
+            let mut output = Box::new([0u8; 3]);
+            step(&mut s, &*input, &mut *output)
+        };
+        let last = step(&mut s, &second, &mut out);
+        kani::cover!(
+            first.status == Z_OK && last.status == Z_OK && first.produced == 1 && last.consumed == 1,
+            "two partial runs"
+        );
+        // SAFETY: the raw stream is still live, before reset or teardown.
+        let counted = unsafe { (*s.strm.as_ptr()).total_in };
+        kani::cover!(
+            if deflate {
+                last.status == Z_BUF_ERROR
+            } else {
+                last.status == Z_NEED_DICT && counted != s.total_in as z::uLong
+            },
+            "buffer error on deflate or uncounted dictionary input on inflate"
+        );
+        let reset: bool = kani::any();
+        if !reset {
+            s.end();
+        }
+        let totals = (s.total_in, s.total_out);
+        let status = s.reset();
+        assert!((status == Z_OK) == reset);
+        assert!((s.total_in, s.total_out) == if reset { (0, 0) } else { totals });
+        kani::cover!(reset, "reset before drop");
+        kani::cover!(!reset, "reset rejected after end");
+        ends(s);
+    }
+
     /// What the wrapper does to report an error or to end the process is not part of these.
     macro_rules! streams {
         ($($(#[$attr:meta])* fn $name:ident() $body:block)*) => {may_die! {$(
@@ -572,6 +633,16 @@ mod proofs {
 
         fn u06_deflate() {
             run(Mode::Deflate, true);
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_inflate_pair() {
+            sequence(false);
+            kani::cover!(true, "the end is reached");
+        }
+
+        fn u06_deflate_pair() {
+            sequence(true);
             kani::cover!(true, "the end is reached");
         }
 

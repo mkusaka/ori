@@ -171,11 +171,19 @@ PROOFS = [
     ("S13", "kani", "object_file::s13_pack", {"publish_pack"}, [
         ("publish_pack", SRC + "object_file.rs", "    rename_idx(index);", "", "index published last"),
     ]),
+    ("S10", "verus", "compat/verify/publication.rs", set(), [
+        ("splice", SRC + "reftable/stack/publication.rs", "&names[last + 1..]", "&names[last..]", "postcondition not satisfied"),
+        ("commit_tables", SRC + "reftable/stack/publication.rs", "pending.clear();", "", "postcondition not satisfied"),
+        ("commit_tables", SRC + "reftable/stack/publication.rs", "list.push(b'\\n');", "", "invariant not satisfied at end of loop body"),
+    ]),
     ("S10", "kani", "reftable::system::publication::s10_names", {"write_list", "publish_list", "Flock::commit"}, [
         ("Flock::commit", SRC + "reftable/system.rs", "check(file.rename(&target))", 'check(file.rename(b"other"))', "replace list only from lock"),
     ]),
     ("S10", "kani", "reftable::stack::s10_add", {"record_table", "commit_tables", "join_lines"}, [
-        ("commit_tables", STACK, "    pending.clear();", "", "no published table left for drop"),
+        ("commit_tables", SRC + "reftable/stack/publication.rs", "pending.clear();", "", "no published table left for drop"),
+    ]),
+    ("S10", "kani", "reftable::stack::s10_pair", {"record_table", "commit_tables", "join_lines"}, [
+        ("commit_tables", SRC + "reftable/stack/publication.rs", "pending.clear();", "pending.truncate(1);", "published pair disjoint from cleanup"),
     ]),
     ("S10", "kani", "reftable::stack::s10_list", {"publish_list"}, [
         ("publish_list", STACK, "    sync(lock)?;", "", "sync before commit"),
@@ -184,7 +192,16 @@ PROOFS = [
         ("publish_compaction", STACK, "let name = table()?;", "let name = None;", "table before list"),
     ]),
     ("S10", "kani", "reftable::stack::s10_range", {"replacement_names", "publish_compaction"}, [
-        ("replacement_names", STACK, ".chain(&names[last + 1..])", ".chain(&names[last..])", "replace only compacted range"),
+        ("replacement_names", SRC + "reftable/stack/publication.rs", "&names[last + 1..]", "&names[last..]", "replace only compacted range"),
+    ]),
+    ("S11", "kani", "reftable::stack::s11_retry", {"retry_snapshot", "load_snapshot", "open_snapshot"}, [
+        ("retry_snapshot", STACK, "        drop(fd);\n        pause();",
+         "        drop(fd);\n        pause();\n        let mut stale = names; stale.truncate(1);\n"
+         "        let (next, fresh) = read(stack)?; stale.extend(fresh); load(stack, &stale)?; return Ok(next);",
+         "merge only second generation"),
+    ]),
+    ("S11", "kani", "reftable::stack::s11_deadline", {"retry_snapshot"}, [
+        ("retry_snapshot", STACK, "tries > 3 && now >= deadline", "tries >= 3 && now >= deadline", "deadline before fourth attempt"),
     ]),
     ("S11", "kani", "reftable::stack::s11_read", {"parse_names", "open_snapshot"}, [
         ("parse_names", SRC + "reftable/basics.rs", "names.push(p[..next].to_vec());", "names.insert(0, p[..next].to_vec());", "open the parsed list exactly"),
@@ -860,6 +877,9 @@ PROOFS = [
         ("parse_buffer", COMMIT, "        self.object.set_parsed(true);\n        0\n    }\n\n    /// `repo_parse_commit_internal()`",
          "        0\n    }\n\n    /// `repo_parse_commit_internal()`", "parsed exactly if there was no error"),
     ]),
+    ("U04", "kani", "reftable::system::mapping::u04_file", {"mmap_file", "map", "deref", "mmap_drop"}, [
+        ("mmap_file", SRC + "reftable/system.rs", "Mmap::map(fd.0, 0, size)", "Mmap::map(fd.0, 0, size.saturating_sub(1))", "map entire file before close"),
+    ]),
     ("U04", "kani", "mmap::proofs::u04_mapping", {"map", "deref", "mmap_drop"}, [
         ("mmap_drop", MMAP, "self.data.cast_mut().cast(), self.len)", "self.data.cast_mut().cast(), self.len - 1)", "exactly what was mapped"),
         ("deref", MMAP, "from_raw_parts(self.data, self.len)", "from_raw_parts(self.data, self.len + 1)", "the length of the mapping"),
@@ -884,6 +904,12 @@ PROOFS = [
         ("zstream_run", ZLIB, "        ZIo { status, consumed, produced }", "        self.total_out += 1; ZIo { status, consumed, produced }", "totals stay in range"),
         # The second round begins at the start again.
         ("zstream_run", ZLIB, "&mut output[produced..]);", "&mut output[..]);", "within the buffers"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_inflate_pair", STREAM | {"zstream_run", "zlib_buf_cap", "zstream_reset"}, [
+        ("zstream_run", ZLIB, "(*strm).next_out = next_out.as_mut_ptr();", "if self.total_out == 0 { (*strm).next_out = next_out.as_mut_ptr(); }", "current output range"),
+    ]),
+    ("U06", "kani", ZSTREAM + "u06_deflate_pair", STREAM | {"zstream_run", "zlib_buf_cap", "zstream_reset"}, [
+        ("zstream_run", ZLIB, "(*strm).next_out = next_out.as_mut_ptr();", "if self.total_out == 0 { (*strm).next_out = next_out.as_mut_ptr(); }", "current output range"),
     ]),
     ("U06", "kani", ZSTREAM + "u06_run_after_the_end", STREAM | {"zstream_run", "zlib_buf_cap"}, []),
     ("U06", "kani", ZSTREAM + "u06_reset_and_end", STREAM | {"zstream_reset"}, [
@@ -923,6 +949,9 @@ PROOFS = [
          "dereference failure: deallocated dynamic object"),
         ("pcre2_drop", PCRE, "            pcre2_compile_context_free_8(self.compile_context);\n", "", "all is freed once"),
     ]),
+    ("U07", "kani", PCRE2 + "u07_alternate", PATTERN | {"pcre2_exec", "pcre2_clone"}, [
+        ("pcre2_clone", PCRE, "match_data: MatchData::new(&self.code)", "match_data: MatchData(self.match_data.0)", "distinct live match blocks"),
+    ]),
     ("U07", "kani", PCRE2 + "u07_pcre2_match", PATTERN | {"pcre2_exec", "pcre2_clone"}, [
         ("pcre2_exec", PCRE, "line.len(), 0, flags", "line.len() + 1, 0, flags", OUTSIDE),
         # Without machine code.
@@ -951,6 +980,11 @@ PROOFS = [
     ("U07", "kani", POSIX + "u07_regex_message", EXPRESSION | {"regex_error_text"}, [
         ("regex_error_text", REGEX, "String::from_utf8_lossy(&buf[..len]).into_owned()", "String::from_utf8_lossy(&buf[..len.min(2)]).into_owned()", "exact message before conversion"),
         ("regex_error_text", REGEX, "buf.as_mut_ptr().cast(), buf.len())", "buf.as_mut_ptr().cast(), buf.len() + 1)", OUTSIDE),
+    ]),
+    ("U14", "kani", "proofs::expat::proofs::u14_expat", {"expat_parse", "cdata"}, [
+        ("expat_parse", "crates/githttp/src/expat.rs", "XML_SetUserData(parser, (&raw mut handler).cast());",
+         "let mut other = Handler { f: &mut |_| {} }; XML_SetUserData(parser, (&raw mut other).cast());",
+         "registered closure receives data before free"),
     ]),
     ("O07", "verus", "compat/verify/orders.rs", set(), [
         # The slash is taken for a part of the name.

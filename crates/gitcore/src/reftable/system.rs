@@ -767,3 +767,81 @@ mod proofs {
         kani::cover!(true, "the end is reached");
     }
 }
+
+#[cfg(kani)]
+mod mapping {
+    use super::*;
+    use crate::mmap::proofs::{mapped, request};
+
+    static mut SIZE: Option<i64> = None;
+    static mut CLOSED: bool = false;
+
+    fn open(path: &[u8], flags: i32, mode: u32) -> i32 {
+        assert!(path == b"t" && flags == libc::O_RDONLY && mode == 0);
+        7
+    }
+
+    fn stat(fd: i32) -> Option<wrapper::Stat> {
+        assert!(fd == 7);
+        // SAFETY: one thread; a zeroed stat contains valid integer fields.
+        unsafe {
+            assert!(!CLOSED);
+            let mut st: wrapper::Stat = std::mem::zeroed();
+            st.st_size = SIZE?;
+            Some(st)
+        }
+    }
+
+    fn close(fd: i32) -> i32 {
+        // SAFETY: one thread.
+        unsafe {
+            assert!(fd == 7 && !CLOSED);
+            assert!(request() == SIZE.filter(|s| *s > 0).map(|s| (7, 0, s as usize)), "map entire file before close");
+            CLOSED = true;
+        }
+        0
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    #[kani::stub(crate::wrapper::open, open)]
+    #[kani::stub(crate::wrapper::fstat, stat)]
+    #[kani::stub(crate::wrapper::close, close)]
+    #[kani::stub(crate::mmap::mmap_limit_check, crate::mmap::proofs::limit_check)]
+    fn u04_file() {
+        let size: Option<i64> = kani::any();
+        kani::assume(size <= Some(1 << 47));
+        // SAFETY: one thread.
+        unsafe { SIZE = size };
+        let result = mmap_file(b"t");
+        // SAFETY: one thread.
+        assert!(unsafe { CLOSED }, "fd dropped before use");
+        let len = size.and_then(|s| usize::try_from(s).ok());
+        assert!(result.is_ok() == (len == Some(0) || mapped().is_some()));
+        match result {
+            Ok(map) => {
+                assert!(Some(map.len()) == len);
+                if !map.is_empty() {
+                    let (base, count) = mapped().unwrap();
+                    assert!(count == map.len() && map.as_ptr() == base.cast::<u8>());
+                    let i: usize = kani::any();
+                    if i < count {
+                        // SAFETY: i is in the still-live mapping.
+                        assert!(map[i] == unsafe { *base.cast::<u8>().add(i) });
+                        kani::cover!(i > 1 << 40, "read after close");
+                    }
+                }
+                kani::cover!(map.is_empty(), "empty file");
+                drop(map);
+            }
+            Err(e) => {
+                assert!(e == Error::Io);
+                kani::cover!(size.is_none(), "stat failed");
+                kani::cover!(size == Some(-1), "negative size");
+                kani::cover!(size > Some(0), "mapping failed");
+            }
+        }
+        assert!(mapped().is_none());
+        kani::cover!(true, "the end is reached");
+    }
+}

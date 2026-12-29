@@ -81,6 +81,9 @@ unsafe fn init(strm: z_streamp, kind: Kind, version: *const c_char, size: i32) -
     }
 }
 
+/// Optional caller-side ranges for the two-call proofs. No buffer is dereferenced through these pointers.
+pub static mut EXPECTED: Option<(*const u8, usize, *mut u8, usize)> = None;
+
 /// `inflate()` and `deflate()`: any part of the input is used and any part of the output filled, with any result.
 unsafe fn work(strm: z_streamp, kind: Kind) -> i32 {
     // SAFETY: Kani checks that the pointers are valid.
@@ -90,6 +93,11 @@ unsafe fn work(strm: z_streamp, kind: Kind) -> i32 {
             return Z_STREAM_ERROR;
         }
         let (avail_in, avail_out) = ((*strm).avail_in, (*strm).avail_out);
+        if let Some((src, n, dst, m)) = EXPECTED {
+            assert!((*strm).next_in.cast_const() == src && avail_in as usize == n, "current input range");
+            assert!((*strm).next_out == dst && avail_out as usize == m, "current output range");
+            EXPECTED = None;
+        }
         assert!(!(*strm).next_in.is_null() && !(*strm).next_out.is_null(), "there are buffers");
         let (i, o): (u32, u32) = (kani::any(), kani::any());
         if i < avail_in {
