@@ -45,17 +45,23 @@ used or changed, except for the `rustup` command itself. The same versions are u
 |------|---------|----------|---------------------|---------|
 | Kani | 0.69.0 (CBMC 6.11.0) | 1.102.0-beta.1 (`beta-2026-12-22`) | `kani-0.69.0-aarch64-apple-darwin.tar.gz` | `88de8afd40f652852bf5062621d5f0d71a9f2bac3fc70e40a2372ac96ad3eaeb` |
 | | | | `kani-0.69.0-aarch64-unknown-linux-gnu.tar.gz` | `dbf9545e7a4d9c0daeb0e66ac095c3d9dd42aeb89acb976ccf942d41ea6925ec` |
+| | | | `kani-0.69.0-x86_64-unknown-linux-gnu.tar.gz` | `1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35` |
 | `cargo kani` | 0.69.0 | the same | `kani-verifier` on crates.io | `29fd63cf2359e36fcc7ec9fa0c9ff882feb07b8e2b51464df678ff4533fcef1c` |
-| Verus | 0.2026.12.20.7c69201 (Z3 4.16.0) | 1.100.1 | `verus-0.2026.12.20.7c69201-arm64-macos.zip` | `2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c` |
-| | | | `verus-0.2026.12.20.7c69201-arm64-linux.zip` | `56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa` |
+| Verus | 0.2026.12.27.fb52791 (Z3 4.16.0) | 1.100.1 | `verus-0.2026.12.27.fb52791-arm64-macos.zip` | `9aa31006c93e010339b03eabcee58125ea1e92fdf31816a2d50788462eb720cd` |
+| | | | `verus-0.2026.12.27.fb52791-arm64-linux.zip` | `ddbe77ddad5d4b790c0cad567b45a1445baab3bc12335178791467f7e223f7a2` |
+| | | | `verus-0.2026.12.27.fb52791-x86-linux.zip` | `5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75` |
 
 The releases are those of `model-checking/kani` and `verus-lang/verus` on
 GitHub. The script compares the checksums before it unpacks anything.
+`compat/verify/tools.sh --check-releases` checks for newer stable releases without
+installing them. The workflow runs this advisory check even on a tool cache hit.
 
 ### Where the proofs run
 
-In GitHub Actions, on Linux for arm64 (`.github/workflows/proofs.yml`). Started by hand it runs all of them, or
-those named. A push runs what its changes can affect: proofs whose row in the table is new or changed, and those
+In GitHub Actions (`.github/workflows/proofs.yml`), the proofs run on Linux x86_64 when
+`FORI_LINUX_X64` names a runner, otherwise on Linux arm64. The tools cache is keyed by
+architecture and the contents of `tools.sh`. The weekly schedule runs all items; a manual run
+runs all of them or those named. A push runs what its changes can affect: proofs whose row in the table is new or changed, and those
 with a function in a changed file, by the list of an earlier run in `compat/verify/costs.tsv`. Files that a proof takes only
 constants or types from are not in that list, so everything is run again for each candidate.
 
