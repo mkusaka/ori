@@ -410,7 +410,8 @@ impl<H: HashKind> Sources<H> {
     // Exclusions affect output membership, not traversal. A local copy does
     // not override a duplicate in a kept pack or an alternate.
     pub(super) fn filter(&self, store: &ObjectStore<H>, plan: &Plan, ids: &mut Vec<Id<H>>) -> Result<()> {
-        let missing = plan.revs && plan.missing != Missing::Error;
+        // The best-effort walk already checks leaves, including for index-pack.
+        let missing = plan.revs && !plan.best_effort && plan.missing != Missing::Error;
         if !missing && self.excluded.is_empty() && self.staged.is_empty() && !plan.local {
             return Ok(());
         }
