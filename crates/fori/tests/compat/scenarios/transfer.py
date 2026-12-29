@@ -4108,6 +4108,73 @@ def push_upstream_rebase(r):
     assert r.setup('config', 'branch.auto.rebase') == b'true\n'
 
 
+def push_setup_existing(r):
+    upstream_peer(r)
+    r.setup('config', 'branch.main.remote', 'old')
+    r.setup('config', 'branch.main.merge', 'refs/heads/old')
+    r.setup('config', 'branch.main.description', 'keep')
+    r.write('.git/other', b'[branch "main"]\n\tmerge = refs/heads/included\n')
+    r.setup('config', 'include.path', 'other')
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ngit config branch.main.description updated\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', 'origin', 'main:topic')
+    assert r.setup('config', 'branch.main.description') == b'updated\n'
+    assert r.setup('config', '--local', '--get-regexp', '^branch.main.').splitlines() == [
+        b'branch.main.remote origin', b'branch.main.description updated', b'branch.main.merge refs/heads/topic']
+    assert r.setup('config', '--get-all', 'branch.main.merge') == b'refs/heads/topic\nrefs/heads/included\n'
+
+
+def push_setup_group(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../next')
+    r.setup('remote', 'add', 'second', '../next')
+    r.setup('config', 'remotes.both', 'origin second')
+    r.setup('config', 'branch.autoSetupRebase', 'remote')
+    r.setup('branch', 'Topic.1')
+    r.setup('config', 'branch.Topic.1.remote', 'old')
+    r.write('../peer/hooks/update', b'#!/bin/sh\ntest "$1" != refs/heads/later\n').chmod(0o755)
+    yield step('push', '--porcelain', '-u', 'both', 'main:topic', 'Topic.1:later')
+    for name, target in [('main', 'topic'), ('Topic.1', 'later')]:
+        assert r.setup('config', f'branch.{name}.remote') == b'second\n'
+        assert r.setup('config', f'branch.{name}.merge') == f'refs/heads/{target}\n'.encode()
+        assert r.setup('config', f'branch.{name}.rebase') == b'true\n'
+    assert not r.setup('-C', '../peer', 'for-each-ref', 'refs/heads/later')
+    assert r.setup('-C', '../next', 'rev-parse', 'later') == r.setup('rev-parse', 'Topic.1')
+
+
+def push_setup_urls(r):
+    upstream_peer(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../next')
+    for url in ('../peer', '../next'):
+        r.setup('config', '--add', 'remote.origin.pushurl', url)
+    for name in ('old', 'also'):
+        r.setup('config', '--add', 'branch.main.merge', 'refs/heads/'+name)
+    yield step('push', '--porcelain', '-u', 'origin', 'main:topic')
+    assert r.setup('config', '--get-all', 'branch.main.merge').splitlines() == [
+        b'refs/heads/old', b'refs/heads/also', b'refs/heads/topic', b'refs/heads/topic']
+    for url in ('../peer', '../next'):
+        assert r.setup('-C', url, 'rev-parse', 'topic') == r.setup('rev-parse', 'main')
+
+
+def push_setup_repeated(r):
+    upstream_peer(r)
+    r.setup('config', 'branch.autoSetupRebase', 'always')
+    yield step('push', '--porcelain', '-u', 'origin', 'main:first', 'main:second')
+    assert r.setup('config', '--get-all', 'branch.main.merge') == b'refs/heads/second\n'
+    assert r.setup('config', '--get-all', 'branch.main.rebase') == b'true\n'
+
+
+def push_invalid_tracking(r):
+    upstream_peer(r)
+    r.write('.git/hooks/pre-push', b'#!/bin/sh\ntouch ran\n').chmod(0o755)
+    for key in ('branch.other.remote', 'branch.main.pushRemote', 'branch.other.merge', 'remote.pushDefault'):
+        yield step('-c', key, 'push', '-u', '--porcelain', 'origin', 'main:topic')
+        assert not (r.root / 'ran').exists()
+        assert not r.setup('-C', '../peer', 'for-each-ref')
+        assert b'branch.main.' not in r.setup('config', '--local', '--list')
+    yield step('-c', 'branch.other.merge=', 'push', '-u', '--porcelain', 'origin', 'main:topic')
+    assert (r.root / 'ran').exists()
+
+
 def push_multiple_merges(r):
     upstream_peer(r)
     r.setup('config', 'branch.main.remote', 'other')
@@ -4614,6 +4681,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.upstream-rebase': push_upstream_rebase,
          'push.invalid-rebase': push_invalid_rebase,
          'push.multiple-merges': push_multiple_merges,
+         'push.setup-existing': push_setup_existing,
+         'push.setup-group': push_setup_group,
+         'push.setup-urls': push_setup_urls,
+         'push.setup-repeated': push_setup_repeated,
+         'push.invalid-tracking': push_invalid_tracking,
          'push.symbolic-source': push_symbolic_source,
          'push.rewrite-upstream': push_rewrite_upstream,
          'pull.rebase-verify': pull_rebase_verify,
