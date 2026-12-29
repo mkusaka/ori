@@ -519,7 +519,7 @@ fn finish_collection<H: HashKind>(
     let result = (|| {
         if graph_before_gc {
             let task = crate::maintenance::GraphTask { threshold: 0, run: None };
-            let status = commit_graph::maintain(ctx, task)?;
+            let status = task.write(ctx)?;
             if status != ExitStatus::Success {
                 return Ok(status);
             }
@@ -557,10 +557,14 @@ fn finish_collection<H: HashKind>(
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {
-            if matches!(e.reason(), fori_core::Reason::Io { .. }) {
-                return Err(e);
+            match e.reason() {
+                fori_core::Reason::Locked(_) if invocation.is_some() => {
+                    eprintln!("error: task 'gc' failed writing commit-graph: {e}");
+                    return Ok(ExitStatus::Failure);
+                }
+                fori_core::Reason::Locked(_) | fori_core::Reason::Io { .. } => return Err(e),
+                _ => eprintln!("warning: could not write commit-graph: {e}"),
             }
-            eprintln!("warning: could not write commit-graph: {e}");
         }
         if old_log.is_some_and(|s| s.matches(&log)) {
             let _ = fs::remove_file(log);

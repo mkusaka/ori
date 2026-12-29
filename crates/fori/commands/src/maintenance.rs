@@ -169,7 +169,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if query {
         return Ok(if due(ctx)? { ExitStatus::Success } else { ExitStatus::Failure });
     }
-    if tasks.is_empty() {
+    let phase = if watched { Phase::Watched } else { Phase::Acquire };
+    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase };
+    if run.blocked(ctx)? || tasks.is_empty() {
         return Ok(ExitStatus::Success);
     }
     // A re-exec turns an unsupported error into a child exit status, which
@@ -181,8 +183,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, invocation, &tasks),
         fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, invocation, &tasks),
     };
-    let phase = if watched { Phase::Watched } else { Phase::Acquire };
-    let run = Invocation { auto, quiet, child, graph_before_gc: false, phase };
     if pack_tasks
         && !watched
         && (tasks != [Task::Incremental] || ctx.repo.config.boolean("core.multipackindex", true)?)
@@ -222,7 +222,7 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
         let due = match task {
             Task::Prefetch => false,
             Task::Graph => match graph_limit(ctx, true)? {
-                Some(limit) => commit_graph::needed::<H>(ctx, limit)?,
+                Some(limit) => graph_needed::<H>(ctx, limit)?,
                 None => false,
             },
             Task::Expire => expire_due::<H>(ctx)?,
@@ -280,11 +280,11 @@ pub(super) fn automatic<H: fori_core::HashKind>(
         return run(ctx, &["run".into(), "--auto".into(), flag.into(), "--detach".into()]);
     }
     let tasks = configured(ctx, None)?;
-    dispatch::<H>(
-        ctx,
-        Invocation { auto: true, quiet, child: false, graph_before_gc: false, phase: Phase::Acquire },
-        &tasks,
-    )
+    let run = Invocation { auto: true, quiet, child: false, graph_before_gc: false, phase: Phase::Acquire };
+    if run.blocked(ctx)? {
+        return Ok(ExitStatus::Success);
+    }
+    dispatch::<H>(ctx, run, &tasks)
 }
 
 fn check_combination(tasks: &[Task]) -> Result<()> {
@@ -374,10 +374,39 @@ pub(super) fn preflight_refs<H: fori_core::HashKind>(ctx: &Context<'_>) -> Resul
 
 fn graph(ctx: &Context<'_>, run: Invocation) -> Result<ExitStatus> {
     if let Some(threshold) = graph_limit(ctx, run.auto)? {
-        commit_graph::maintain(ctx, GraphTask { threshold, run: Some(run) })
+        GraphTask { threshold, run: Some(run) }.write(ctx)
     } else {
         Ok(ExitStatus::Success)
     }
+}
+
+fn graph_needed<H: fori_core::HashKind>(ctx: &Context<'_>, limit: usize) -> Result<bool> {
+    let shallow = ctx.repo.layout.common_dir.join("shallow");
+    if limit == 0 || !shallow.try_exists().map_err(|e| Error::io("stat", &shallow, e))? {
+        return commit_graph::needed::<H>(ctx, limit);
+    }
+    // The graph writer skips shallow stores, but is-needed still counts
+    // distinct commits through the declared roots, not their missing parents.
+    let store = ctx.objects::<H>()?;
+    let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
+    let mut tips = Vec::new();
+    let mut buf = Vec::new();
+    crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
+        for row in page.rows() {
+            if let Some(id) = crate::ranges::peel(&store, row.id, &mut buf)? {
+                tips.push(id);
+            }
+        }
+        Ok(())
+    })?;
+    let mut history = crate::ranges::history(ctx, &store)?;
+    let mut walk = history.walk(&tips, Default::default())?;
+    for _ in 0..limit {
+        if walk.next().transpose()?.is_none() {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn graph_limit(ctx: &Context<'_>, auto: bool) -> Result<Option<usize>> {
@@ -397,6 +426,18 @@ pub(super) struct GraphTask {
     pub(super) threshold: usize,
     // Combined tasks already hold maintenance.lock during foreground work.
     pub(super) run: Option<Invocation>,
+}
+
+impl GraphTask {
+    pub(super) fn write(self, ctx: &Context<'_>) -> Result<ExitStatus> {
+        match commit_graph::maintain(ctx, self) {
+            Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
+                eprintln!("error: failed to write commit-graph: {err}");
+                Ok(ExitStatus::Failure)
+            }
+            result => result,
+        }
+    }
 }
 
 fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
@@ -483,7 +524,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
         {
             return Err(Error::invalid("commit-graph locked"));
         }
-        let status = commit_graph::maintain(ctx, GraphTask { threshold, run: Some(check) })?;
+        let status = GraphTask { threshold, run: Some(check) }.write(ctx)?;
         if status != ExitStatus::Success {
             return Ok(status);
         }
@@ -603,7 +644,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
             }
             Task::Graph => {
                 if let Some(threshold) = graph {
-                    let status = commit_graph::maintain(ctx, GraphTask { threshold, run: None }).map_err(|e| {
+                    let status = GraphTask { threshold, run: None }.write(ctx).map_err(|e| {
                         if remote_prefetch && matches!(e.reason(), Reason::Unsupported(_)) {
                             commit_graph::changed_graph()
                         } else {
@@ -642,6 +683,31 @@ pub(super) struct Invocation {
     pub(super) graph_before_gc: bool,
 }
 impl Invocation {
+    // Git checks the outer lock before opening task stores. Only short-circuit
+    // a definite obstruction here; absence never replaces exclusive acquisition.
+    fn blocked(self, ctx: &Context<'_>) -> Result<bool> {
+        let dir = &ctx.repo.layout.objects_dir;
+        let lock = dir.join("maintenance.lock");
+        match lock.symlink_metadata() {
+            Ok(_) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if dir.try_exists().map_err(|e| Error::io("stat", dir, e))? {
+                    return Ok(false);
+                }
+            }
+            Err(e) => return Err(Error::io("stat", lock, e)),
+        }
+        self.warn_skip(ctx);
+        Ok(true)
+    }
+
+    fn warn_skip(self, ctx: &Context<'_>) {
+        if !self.auto && !self.quiet {
+            let path = ctx.repo.layout.objects_dir.join("maintenance");
+            eprintln!("warning: lock file '{}' exists, skipping maintenance", path.display());
+        }
+    }
+
     pub(super) fn acquire(self, ctx: &Context<'_>) -> Result<Option<Permit>> {
         match self.phase {
             Phase::Check => return Ok(None),
@@ -662,9 +728,7 @@ impl Invocation {
             Ok(_) if self.auto && ctx.hook(Hook::PreAutoGc)? == Outcome::Veto => Ok(None),
             Ok(lock) => Ok(Some(Permit { _lock: Some(lock) })),
             Err(err) if matches!(err.reason(), Reason::Locked(_)) => {
-                if !self.auto && !self.quiet {
-                    eprintln!("warning: lock file '{}' exists, skipping maintenance", path.display());
-                }
+                self.warn_skip(ctx);
                 Ok(None)
             }
             Err(err) => Err(err),

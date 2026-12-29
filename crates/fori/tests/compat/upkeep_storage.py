@@ -716,6 +716,43 @@ def check_delta_islands(repo, tool):
     assert bases('refs/heads/(.*)', one, two) == [root, root]
 
 
+def check_shallow_graph(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('commit', '--allow-empty', '-qm', 'boundary')
+    git('commit', '--allow-empty', '-qm', 'tip')
+    backend = git('rev-parse', '--show-ref-format').strip().decode()
+    git('clone', '-q', '--depth=2', '--ref-format=' + backend, repo.root.as_uri(), '../copy')
+    copy = repo.base / 'copy'
+    prefix = ['-C', str(copy)]
+    assert git(*prefix, 'rev-parse', '--show-ref-format').strip().decode() == backend
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    git(*prefix, 'tag', '-a', 'again', '-m', 'same tip')
+    git(*prefix, 'tag', 'blob', 'HEAD:a')
+    marker = copy / '.git/shallow'
+    boundary = git('rev-parse', 'HEAD^')
+    missing = git('rev-parse', 'HEAD^^').strip().decode()
+    assert marker.read_bytes() == boundary
+    assert git(*prefix, 'rev-list', '--count', '--all') == b'2\n'
+    assert repo.call(repo.git, [*prefix, 'cat-file', '-e', missing])[0]
+    refs = git(*prefix, 'show-ref')
+    task = ['--auto', '--task=commit-graph']
+    # Multiple tips name the same commit. Count its boundary once, never
+    # the absent parent, even in the detached parent's eligibility check.
+    for limit, expected in [(0, 1), (-1, 0), (2, 0), (3, 1), (100, 1)]:
+        cmd = [*prefix, '-c', f'maintenance.commit-graph.auto={limit}', 'maintenance']
+        result = repo.call(tool, [*cmd, 'is-needed', *task])
+        assert result == (expected, b'', b''), (limit, result)
+    for mode in ('--detach', '--no-detach'):
+        result = repo.call(tool, [*prefix, 'maintenance', 'run', mode, '--quiet', *task])
+        assert result == (0, b'', b''), (mode, result)
+    assert marker.read_bytes() == boundary and git(*prefix, 'show-ref') == refs
+    assert repo.call(repo.git, [*prefix, 'cat-file', '-e', missing])[0]
+    assert not list((copy / '.git/objects/info').glob('commit-graph*'))
+    assert not (copy / '.git/objects/maintenance.lock').exists()
+    git(*prefix, 'fsck', '--full', '--strict')
+
+
 def check_shallow_repack(repo, tool):
     seed(repo)
     git = repo.setup
@@ -2885,6 +2922,103 @@ def check_fsck_reverse(repo, tool):
     candidate(repo, tool, 'fsck', '--full')
 
 
+def check_graph_task_lock(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('config', 'gc.reflogExpire', 'never')
+    git('config', 'gc.reflogExpireUnreachable', 'never')
+    dot = repo.root / '.git'
+    info = dot / 'objects/info'
+    graph = info / 'commit-graph'
+    layers = info / 'commit-graphs'
+    chain = layers / 'commit-graph-chain'
+    task = ['maintenance', 'run', '--no-detach']
+    gc = ['gc', '--no-detach']
+    graph_task = [*task, '--task=commit-graph']
+
+    def state():
+        return git('show-ref'), git('reflog', 'show', '--all', '--format=%H:%gs'), objects(repo)
+
+    def blocked(path, cases):
+        before = state()
+        path.write_bytes(b'foreign graph writer')
+        original = path.lstat()
+        for args, expected in cases:
+            code, out, err = repo.call(tool, args)
+            assert code == expected and not out, (args, code, out, err)
+            if expected:
+                assert os.fsencode(path.resolve()) in err, (args, err)
+            assert os.path.samestat(original, path.lstat()) and path.read_bytes() == b'foreign graph writer'
+            assert not (dot / 'gc.pid').exists() and not (dot / 'objects/maintenance.lock').exists()
+            assert state() == before
+        path.unlink()
+
+    layers.mkdir()
+    blocked(chain.with_suffix('.lock'), [(graph_task, 1), ([*task, '--task=pack-refs', '--task=commit-graph'], 1)])
+    assert not chain.exists() and not graph.exists()
+    candidate(repo, tool, *graph_task)
+    assert chain.is_file()
+    git('commit-graph', 'verify')
+    # A blocked single-file write must not invalidate the previous chain.
+    git('commit', '--allow-empty', '-qm', 'new tip')
+    tip = bytes.fromhex(git('rev-parse', 'HEAD').decode())
+    prior = chain.read_bytes()
+    blocked(graph.with_suffix('.lock'), [(['-c', 'gc.writeCommitGraph=false', *gc], 0),
+                                        (gc, 128), ([*task, '--task=gc'], 1)])
+    assert not graph.exists() and chain.read_bytes() == prior
+    git('commit-graph', 'verify')
+    candidate(repo, tool, *gc)
+    assert tip in graph.read_bytes() and not chain.exists()
+    git('commit-graph', 'verify')
+    git('fsck', '--full', '--strict')
+
+
+def check_outer_lock(repo, tool):
+    seed(repo)
+    obj = repo.root / '.git/objects'
+    outer = obj / 'maintenance.lock'
+    inner = obj / 'pack/multi-pack-index.lock'
+    inner.write_bytes(b'pack writer')
+    hook = repo.write('.git/hooks/pre-auto-gc', b'#!/bin/sh\ntouch hook-ran\n')
+    hook.chmod(0o755)
+    cmd = ['maintenance', 'run', '--task=loose-objects', '--task=incremental-repack']
+    force = ['-c', 'maintenance.loose-objects.auto=-1', '-c', 'maintenance.incremental-repack.auto=-1']
+
+    def inventory():
+        return {p: (p.lstat().st_ino, p.readlink() if p.is_symlink() else p.read_bytes())
+                for p in obj.rglob('*') if p.is_symlink() or p.is_file()}
+
+    # The pack writer can hold both locks. Looking at the inner one first
+    # would turn a benign maintenance skip into an unrelated fatal error.
+    for symbolic in (False, True):
+        if symbolic:
+            outer.symlink_to('absent-target')
+        else:
+            outer.write_bytes(b'active writer')
+        before = inventory()
+        for args, warn in [([*cmd, '--quiet'], False), ([*cmd, '--no-quiet'], True),
+                           ([*cmd, '--detach', '--no-quiet'], True),
+                           ([*force, *cmd, '--auto', '--no-quiet'], False)]:
+            code, out, err = repo.call(tool, args)
+            assert not code and not out, (args, code, out, err)
+            if warn:
+                assert b'skipping maintenance' in err and b'objects/maintenance' in err, err
+            else:
+                assert not err, (args, err)
+            assert inventory() == before and not (repo.root / 'hook-ran').exists()
+        # Query and argument validation do not depend on lock availability.
+        candidate(repo, tool, *force, 'maintenance', 'is-needed', '--auto', '--task=loose-objects')
+        code, _, err = repo.call(tool, [*cmd, '--task=loose-objects'])
+        assert code == 129 and b'multiple times' in err, (code, err)
+        assert inventory() == before
+        outer.unlink()
+    inner.unlink()
+    candidate(repo, tool, *cmd)
+    assert not outer.exists() and (obj / 'pack/multi-pack-index').is_file()
+    repo.setup('multi-pack-index', 'verify')
+    repo.setup('fsck', '--full', '--strict')
+
+
 def check_gc_task_lock(repo, tool):
     seed(repo)
     git = repo.setup
@@ -3361,11 +3495,14 @@ def main():
                   'fsck-reverse',
                   'damage-status',
                   'gc-task-lock',
+                  'graph-task-lock',
+                  'outer-lock',
                   'borrowed-geometry',
                   'lazy-catalog',
                   'extra-bitmap',
                   'delta-islands',
                   'shallow-repack',
+                  'shallow-graph',
                   'verify-objects',
                   'loose-encoding',
                   'stale-bitmap',
@@ -3430,6 +3567,10 @@ def main():
                 check_damage_status(repo, args.fori.resolve())
             elif case == 'gc-task-lock':
                 check_gc_task_lock(repo, args.fori.resolve())
+            elif case == 'graph-task-lock':
+                check_graph_task_lock(repo, args.fori.resolve())
+            elif case == 'outer-lock':
+                check_outer_lock(repo, args.fori.resolve())
             elif case == 'lazy-catalog':
                 check_lazy_catalog(repo, args.fori.resolve())
             elif case == 'borrowed-geometry':
@@ -3442,6 +3583,8 @@ def main():
                 check_delta_islands(repo, args.fori.resolve())
             elif case == 'shallow-repack':
                 check_shallow_repack(repo, args.fori.resolve())
+            elif case == 'shallow-graph':
+                check_shallow_graph(repo, args.fori.resolve())
             elif case == 'verify-objects':
                 check_verify_objects(repo, args.fori.resolve())
             elif case == 'loose-encoding':
