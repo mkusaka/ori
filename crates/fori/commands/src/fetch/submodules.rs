@@ -300,7 +300,7 @@ fn fetch_gitlinks<H: HashKind>(
     if missing.is_empty() {
         return Ok(());
     }
-    let opts = Options {
+    let mut opts = Options {
         no_recurse: true,
         tags: super::Tags::None,
         keep: parent.keep,
@@ -315,6 +315,7 @@ fn fetch_gitlinks<H: HashKind>(
     let action = super::action(b"fetch", &args);
     let specs = missing.iter().map(|id| super::Spec::fetch(id.as_bytes())).collect::<Result<_>>()?;
     let remote = config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
+    opts.negotiation_defaults(&ctx.repo.config, &remote)?;
     let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
     let request =
         Request { action: &action, opts, remote: &remote, specs, configured: Vec::new(), observed: Default::default() };
@@ -402,6 +403,9 @@ fn children<H: HashKind>(
             return Err(Error::unsupported("submodule fetch object format"));
         }
         if !wants.is_empty() {
+            // submodule.c passes each missing gitlink once, in object ID order.
+            wants.sort_unstable();
+            wants.dedup();
             let objects = ObjectStore::<H>::open(
                 &repo.layout.objects_dir,
                 &fori_odb::StoreOptions { alternates: repo.layout.alternates.clone(), ..Default::default() },

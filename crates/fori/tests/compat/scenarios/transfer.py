@@ -1319,6 +1319,115 @@ def fetch_packets(r, *args):
             del r.env['GIT_TRACE_PACKET']
 
 
+def negotiation_probe(r):
+    seed(r)
+    r.write('.git/FETCH_HEAD', b'previous\n')
+    yield step('fetch', '--negotiate-only')
+    r.setup('clone', '--bare', '-q', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('remote', 'add', 'up', '../peer')
+    yield step('fetch', '--negotiate-only', '--negotiation-include=HEAD', 'up')
+    r.setup('config', 'remote.up.negotiationRestrict', 'HEAD')
+    yield step('fetch', '--negotiate-only')
+    root = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    local = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('config', 'remote.up.negotiationInclude', 'HEAD')
+    for flags, expected in [((), [local, root]), (('--negotiation-include', 'HEAD^'), [root])]:
+        packets = yield from fetch_packets(r, 'fetch', '--quiet', '--negotiate-only', '--negotiation-tip=HEAD^',
+                                           *flags, 'up')
+        assert packets.count(b'fetch> have ') == len(expected)
+        assert all(b'fetch> have '+oid in packets for oid in expected)
+        assert b'fetch> want ' not in packets
+    r.setup('config', '--unset', 'remote.up.negotiationInclude')
+    packets = yield from fetch_packets(r, 'fetch', '--dry-run', '--negotiate-only', '--negotiation-tip=missing', 'up')
+    assert b'fetch> wait-for-done' in packets and b'fetch> have ' not in packets
+    assert (r.root/'.git/FETCH_HEAD').read_bytes() == b'previous\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def negotiation_probe_selection(r):
+    seed(r)
+    r.write('.git/FETCH_HEAD', b'previous\n')
+    r.setup('remote', 'add', 'origin', '.')
+    r.setup('remote', 'add', 'other', '.')
+    args = ('fetch', '--negotiate-only', '--negotiation-tip=HEAD')
+    yield step('-c', 'fetch.all=true', *args)
+    yield step(*args, '--multiple', 'origin', 'other')
+    yield step(*args, '--all')
+    r.setup('config', 'remote.other.skipFetchAll', 'true')
+    yield step(*args, '--all')
+    yield step(*args, '-v', '--atomic', '--no-write-fetch-head', 'origin', 'main')
+    assert (r.root/'.git/FETCH_HEAD').read_bytes() == b'previous\n'
+    assert not r.setup('for-each-ref', 'refs/remotes')
+
+
+def negotiation_shallow_probe(r):
+    seed(r)
+    root = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('commit', '--allow-empty', '-qm', 'boundary')
+    boundary = r.setup('rev-parse', 'HEAD').strip()
+    r.setup('clone', '--bare', '-q', '.', '../peer')
+    r.setup('-C', '../peer', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('commit', '--allow-empty', '-qm', 'local')
+    # The parent still exists locally. A probe must honor the boundary anyway.
+    r.write('.git/shallow', boundary+b'\n')
+    for algorithm in ('consecutive', 'skipping'):
+        packets = yield from fetch_packets(r, '-c', 'fetch.negotiationAlgorithm='+algorithm, 'fetch',
+                                           '--negotiate-only', '--negotiation-tip=HEAD', '../peer')
+        assert b'fetch> have '+boundary in packets and b'fetch> have '+root not in packets
+        assert b'fetch> want ' not in packets
+    assert (r.root/'.git/shallow').read_bytes() == boundary+b'\n'
+    assert not (r.root/'.git/FETCH_HEAD').exists()
+
+
+def negotiation_recursive(r, staged=False):
+    seed(r)
+    r.env.update(GIT_DEFAULT_HASH=r.algo, GIT_DEFAULT_REF_FORMAT=r.setup('rev-parse', '--show-ref-format').decode().strip())
+    r.setup('init', '-q', '-b', 'main', 'sub')
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'child')
+    r.setup('submodule', 'add', './sub', 'sub')
+    r.setup('commit', '-qm', 'parent')
+    r.setup('-c', 'protocol.file.allow=always', 'clone', '-q', '--no-local', '--recurse-submodules', '.', '../client')
+    parent, child = ('-C', '../client'), ('-C', '../client/sub')
+    r.setup(*parent, 'remote', 'set-url', 'origin', '../repo')
+    base = r.setup('rev-parse', 'HEAD').strip()
+    child_base = r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip()
+    r.setup(*child, 'config', 'remote.origin.negotiationRestrict', 'HEAD^')
+    for where, label in [(parent, 'parent'), (child, 'child')]:
+        r.setup(*where, 'commit', '--allow-empty', '-qm', 'private '+label)
+    r.setup(*child, 'branch', 'private')
+    private = r.setup(*child, 'rev-parse', 'HEAD').strip()
+    extra = r.setup(*parent, 'rev-parse', 'HEAD').strip()
+    r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next child')
+    r.setup('commit', '--allow-empty', '-qm', 'next parent')
+    packets = yield from fetch_packets(r, *parent, 'fetch', '--recurse-submodules', '--negotiation-tip=HEAD^',
+                                       '--negotiation-include=HEAD', 'origin')
+    for oid in (base, child_base, extra):
+        assert b'fetch> have '+oid in packets, oid
+    assert b'fetch> have '+private not in packets
+    for where, source in [(parent, ()), (child, ('-C', 'sub'))]:
+        assert r.setup(*where, 'rev-parse', 'origin/main') == r.setup(*source, 'rev-parse', 'HEAD')
+        r.setup(*where, 'fsck', '--full', '--strict')
+    # A gitlink not advertised by name forces the child's separate by-ID request.
+    if staged:
+        (r.base/'client/.git/modules/sub/modules').mkdir(exist_ok=True)
+    hidden = sorted(r.setup('-C', 'sub', 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', label).strip()
+                    for label in ('first hidden', 'second hidden'))
+    for oid in (hidden[1], hidden[0], hidden[1]):
+        r.setup('update-index', '--cacheinfo', '160000,'+oid.decode()+',sub')
+        r.setup('commit', '-qm', 'new gitlink')
+    packets = yield from fetch_packets(r, *parent, 'fetch', '--recurse-submodules', 'origin')
+    assert b'fetch> have '+child_base in packets and b'fetch> have '+private not in packets
+    for oid in hidden:
+        assert b'fetch> want '+oid in packets
+        r.setup(*child, 'cat-file', '-e', oid.decode())
+    receipt = (r.base/'client/.git/modules/sub/FETCH_HEAD').read_bytes()
+    assert [row.split(b'\t')[0] for row in receipt.splitlines()] == hidden
+    assert r.setup(*child, 'rev-parse', 'FETCH_HEAD').strip() == hidden[0]
+    assert r.setup(*child, 'rev-parse', 'origin/main') == r.setup('-C', 'sub', 'rev-parse', 'HEAD')
+
+
 def negotiation_tagged_ancestors(r):
     seed(r)
     r.setup('tag', 'root')
@@ -1427,14 +1536,19 @@ def fetch_want_order(r):
     assert [line.split(b'fetch> want ')[1] for line in packets.splitlines() if b'fetch> want ' in line] == ids
 
 
-def fetch_backfill(r):
+def fetch_backfill(r, restricted=False):
     seed(r)
     for i in range(3):
         r.setup('commit', '-qm', str(i), '--allow-empty')
     r.setup('tag', '-am', 'message', 'tag', 'HEAD^')
     r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../client')
     r.setup('-C', '../client', 'remote', 'add', 'origin', '../repo')
-    packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '--atomic', '--depth=3', 'origin')
+    if restricted:
+        r.setup('-C', '../client', 'commit', '--allow-empty', '-qm', 'private')
+    restrict = ['--negotiation-tip=missing'] if restricted else []
+    packets = yield from fetch_packets(r, '-C', '../client', 'fetch', '--atomic', '--depth=3', *restrict, 'origin')
+    if restricted:
+        assert b'fetch> have '+r.setup('-C', '../client', 'rev-parse', 'HEAD').strip() not in packets
     assert b'fetch> have '+r.setup('rev-parse', 'HEAD').strip() in packets
     assert r.setup('-C', '../client', 'rev-parse', 'refs/tags/tag') == r.setup('rev-parse', 'tag')
 
@@ -4351,6 +4465,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.branch-prune': branch_prune,
          'fetch.relative': relative_fetch,
          'fetch.negotiation-include': negotiation_include,
+         'fetch.negotiation-probe': negotiation_probe,
+         'fetch.negotiation-probe-selection': negotiation_probe_selection,
+         'fetch.negotiation-shallow-probe': negotiation_shallow_probe,
+         'fetch.negotiation-recursive': negotiation_recursive,
+         'fetch.negotiation-staged-retry': lambda r: negotiation_recursive(r, True),
+         'fetch.backfill-restricted': lambda r: fetch_backfill(r, True),
          'fetch.negotiation-objects': negotiation_objects,
          'fetch.negotiation-tagged-ancestors': negotiation_tagged_ancestors,
          'fetch.negotiation-alternate': negotiation_alternate,

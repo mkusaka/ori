@@ -45,6 +45,12 @@ impl<H: HashKind> Row<H> {
     }
 }
 
+struct Retry<H: HashKind> {
+    url: Vec<u8>,
+    rows: Vec<Row<H>>,
+    widths: super::super::DisplayWidths,
+}
+
 pub(crate) struct Pending<H: HashKind> {
     pub(crate) replay: Option<Id<H>>,
     pub(super) opts: Options,
@@ -52,6 +58,7 @@ pub(crate) struct Pending<H: HashKind> {
     shallow: Option<transfer::shallow::Boundary<H>>,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
+    retry: Option<Retry<H>>,
     stale: Vec<(Vec<u8>, Id<H>)>,
     prune_widths: super::super::PruneWidths,
     action: Vec<u8>,
@@ -136,6 +143,7 @@ pub(super) fn prepare<H: HashKind>(
     let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
     scratch.packs()?;
     let store = staged_store::<H>(ctx, &scratch)?;
+    let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
     let (list, session) = Listing::<H>::read(peer)?;
     if session.shallow() && !opts.update_shallow {
         return Err(Error::unsupported("shallow source"));
@@ -170,7 +178,7 @@ pub(super) fn prepare<H: HashKind>(
             return Ok(None);
         }
     }
-    let received = receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied());
+    let received = receive::fetch_with_haves(&options, session, None, &*refs, &store, tips.iter().copied(), &haves);
     if depth == 0 && received.as_ref().is_err_and(super::super::wire_failure) {
         invalidate_head::<H>(ctx, &opts)?;
     }
@@ -183,7 +191,16 @@ pub(super) fn prepare<H: HashKind>(
             let peer =
                 transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), remote)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
-            packs.extend(receive::fetch(&options, session, None, &*refs, &store, extra.iter().map(|r| r.new))?);
+            haves.backfill(&store, &rows, empty)?;
+            packs.extend(receive::fetch_with_haves(
+                &options,
+                session,
+                None,
+                &*refs,
+                &store,
+                extra.iter().map(|r| r.new),
+                &haves,
+            )?);
             tips.extend(extra.iter().map(|r| r.new));
             rows.extend(extra);
         }
@@ -194,6 +211,7 @@ pub(super) fn prepare<H: HashKind>(
         let mut found = found.into_iter();
         required.retain(|_| !found.next().unwrap_or(false));
     }
+    let mut retry = None;
     if !required.is_empty() {
         let remote = config::fetch_remote(&ctx.repo.config, Some(layout), fallback)?;
         if !config::names(&ctx.repo.config).contains(remote.name) {
@@ -212,7 +230,33 @@ pub(super) fn prepare<H: HashKind>(
             session.finish().map_err(transfer::transport_error)?;
             return Ok(None);
         }
-        packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
+        // This by-ID retry may use a different remote. Do not disclose the first peer's tips.
+        let mut policy = Options::default();
+        policy.negotiation_defaults(&ctx.repo.config, &remote)?;
+        let retry_haves = receive::Haves::resolve(ctx, &store, &policy.restrict, &policy.include)?;
+        packs.extend(receive::fetch_with_haves(
+            &options,
+            session,
+            None,
+            &*refs,
+            &store,
+            required.iter().copied(),
+            &retry_haves,
+        )?);
+        let by_id: Vec<_> = required
+            .iter()
+            .map(|&new| Row {
+                source: new.hex().as_bytes().to_vec(),
+                dest: None,
+                old: None,
+                new,
+                entry: Entry::Merge,
+                action: Action::New,
+            })
+            .collect();
+        let borrowed = by_id.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?;
+        let widths = super::super::display_widths(ctx, &store, &opts, &borrowed)?;
+        retry = Some(Retry { url: remote.url, rows: by_id, widths });
         tips.extend(required);
     }
     let rows = updates::decide(ctx, &store, rows, empty, opts.skip_forced_check)?;
@@ -337,6 +381,7 @@ pub(super) fn prepare<H: HashKind>(
         shallow,
         packs,
         rows: rows.iter().map(Row::own).collect(),
+        retry,
         stale,
         prune_widths,
         action: action.to_vec(),
@@ -441,6 +486,11 @@ impl<H: HashKind> Pending<H> {
         let refs = effects::refs::store::<H>(ctx)?;
         let store = ctx.objects::<H>()?;
         let mut rows = self.rows.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?;
+        let retry = if let Some(retry) = &self.retry {
+            Some((retry, retry.rows.iter().map(Row::borrow).collect::<Result<Vec<_>>>()?))
+        } else {
+            None
+        };
         // Several superproject remotes may have selected the same child.
         // Preserve the original CAS for anything other than that exact update.
         for row in &mut rows {
@@ -491,13 +541,18 @@ impl<H: HashKind> Pending<H> {
             })
             .collect::<Result<Vec<_>>>()?;
         let write_head = !self.opts.dry_run && !self.opts.no_head;
+        // The by-ID fetch replaces the child's receipt, not its tracking updates.
+        let receipt = || match &retry {
+            Some((retry, ids)) => super::super::fetch_head_with_tracking(ctx, ids, &retry.url, false, &rows),
+            None => fetch_head(ctx, &rows, &self.url, self.opts.append),
+        };
         let defer = write_head && updates::prunes_branch(&deletions);
         if write_head && !defer {
-            fetch_head(ctx, &rows, &self.url, self.opts.append)?;
+            receipt()?;
         }
         let prune_receipt = || {
             if defer {
-                fetch_head(ctx, &rows, &self.url, self.opts.append)?;
+                receipt()?;
             }
             Ok(())
         };
@@ -512,6 +567,9 @@ impl<H: HashKind> Pending<H> {
             updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
         }
         report(out, &self.opts, &rows, &self.url, displayed, &self.widths, &Default::default());
+        if let Some((retry, ids)) = &retry {
+            report(out, &self.opts, ids, &retry.url, false, &retry.widths, &Default::default());
+        }
         let mut failed = Vec::new();
         for child in self.children {
             child.publish(out, &self.opts, &mut failed)?;

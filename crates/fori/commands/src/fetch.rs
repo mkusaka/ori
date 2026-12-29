@@ -161,7 +161,6 @@ fn execute_for<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     let mut probe = false;
-    let mut tips = Vec::new();
     let mut all = None;
     let mut many = false;
     let mut refmap = Vec::new();
@@ -268,12 +267,12 @@ fn execute_for<H: HashKind>(
             _ if let Some(tip) = opt.strip_prefix(b"--negotiation-include=") => opts.include.push(tip.to_vec()),
             b"--negotiation-restrict" | b"--negotiation-tip" => {
                 let Some(tip) = argv.next() else { return Ok(ExitStatus::Usage) };
-                tips.push(tip);
+                opts.restrict.push(tip.to_vec());
             }
             _ if let Some(tip) =
                 opt.strip_prefix(b"--negotiation-restrict=").or_else(|| opt.strip_prefix(b"--negotiation-tip=")) =>
             {
-                tips.push(tip)
+                opts.restrict.push(tip.to_vec())
             }
             b"--tags" | b"-t" => opts.tags = Tags::All,
             b"--force" | b"-f" => opts.force = true,
@@ -339,30 +338,35 @@ fn execute_for<H: HashKind>(
                 "options '--negotiate-only' and '--recurse-submodules' cannot be used together",
             ));
         }
-        if tips.is_empty() {
-            return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
-        }
         if opts.integrate != Integration::None
-            || positional.len() > 1
             || args.iter().any(|arg| {
                 let opt = arg.as_bytes();
                 opt.starts_with(b"-")
                     && !matches!(
                         opt.split(|&b| b == b'=').next(),
-                        Some(b"--negotiation-restrict" | b"--negotiation-tip")
+                        Some(b"--negotiation-restrict" | b"--negotiation-tip" | b"--negotiation-include")
                     )
-                    && !matches!(opt, b"--negotiate-only" | b"--no-tags" | b"-n" | b"--no-recurse-submodules")
+                    && !matches!(
+                        opt,
+                        b"--negotiate-only"
+                            | b"--all"
+                            | b"--no-all"
+                            | b"--multiple"
+                            | b"--atomic"
+                            | b"--verbose"
+                            | b"-v"
+                            | b"--no-tags"
+                            | b"-n"
+                            | b"--no-recurse-submodules"
+                            | b"--quiet"
+                            | b"-q"
+                            | b"--dry-run"
+                            | b"--no-write-fetch-head"
+                    )
             })
         {
             return Err(Error::unsupported("combined negotiation-only options"));
         }
-        let remote = positional
-            .first()
-            .copied()
-            .ok_or_else(|| Error::invalid("must supply remote when using --negotiate-only"))?;
-        let output = transfer::negotiate::only::<H>(ctx, Some(remote), &tips)?;
-        ctx.out.write_all(&output).map_err(crate::output_error)?;
-        return Ok(ExitStatus::Success);
     }
     if opts.porcelain && matches!(opts.recursion, Some(Mode::Yes | Mode::Demand)) {
         return Err(Error::invalid("options '--porcelain' and '--recurse-submodules' cannot be used together"));
@@ -400,7 +404,8 @@ fn execute_for<H: HashKind>(
             many = true;
         }
     }
-    if (all || many) && (!tips.is_empty() || !opts.include.is_empty()) {
+    let missing_probe_remote = || Error::invalid("must supply remote when using --negotiate-only");
+    if !probe && (all || many) && (!opts.restrict.is_empty() || !opts.include.is_empty()) {
         return Err(Error::unsupported("negotiation tips with multiple remotes"));
     }
     if (all || many) && opts.upload.is_some() {
@@ -464,6 +469,9 @@ fn execute_for<H: HashKind>(
         }
         if all && let [name] = remotes.as_slice() {
             positional.push(*name);
+        } else if probe {
+            // A probe never dispatches fetch_multiple or clears its shared receipt.
+            return Err(missing_probe_remote());
         } else {
             let names: Vec<OsString> =
                 remotes.iter().map(|name| std::ffi::OsStr::from_bytes(name).to_owned()).collect();
@@ -472,6 +480,19 @@ fn execute_for<H: HashKind>(
             return multiple(ctx, &opts, &names, inherited.then_some(action));
         }
     }
+    if probe {
+        let remote = config::optional_remote(config, Some(layout), positional.first().copied())?
+            .ok_or_else(missing_probe_remote)?;
+        opts.negotiation_defaults(config, &remote)?;
+        if opts.restrict.is_empty() {
+            return Err(Error::invalid("--negotiate-only needs one or more --negotiation-restrict=*"));
+        }
+        let tips: Vec<_> = opts.restrict.iter().map(Vec::as_slice).collect();
+        let include: Vec<_> = opts.include.iter().map(Vec::as_slice).collect();
+        let output = transfer::negotiate::only::<H>(ctx, &remote, &tips, &include)?;
+        ctx.out.write_all(&output).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     forced_updates(config, &mut opts, show_forced)?;
     let mut rest = positional.into_iter();
     let Some(remote) = config::optional_remote(config, Some(layout), rest.next())? else {
@@ -479,13 +500,6 @@ fn execute_for<H: HashKind>(
         // finds no default, e.g. detached HEAD with no origin or sole peer.
         return multiple(ctx, &opts, &[], inherited.then_some(action));
     };
-    if tips.is_empty() {
-        tips = remote.field(config, b".negotiationrestrict")?;
-    }
-    opts.restrict = tips.into_iter().map(<[u8]>::to_vec).collect();
-    if opts.include.is_empty() {
-        opts.include = remote.field(config, b".negotiationinclude")?.into_iter().map(<[u8]>::to_vec).collect();
-    }
     remote_policy(ctx, &remote, &mut opts)?;
     // The two arguments `tag NAME` are one explicit, updating refspec.
     let mut expanded = Vec::new();
@@ -600,8 +614,21 @@ fn forced_updates(config: &fori_repo::Config, opts: &mut Options, show_forced: O
     Ok(())
 }
 
+impl Options {
+    fn negotiation_defaults(&mut self, config: &fori_repo::Config, remote: &Remote<'_>) -> Result<()> {
+        if self.restrict.is_empty() {
+            self.restrict = remote.field(config, b".negotiationrestrict")?.into_iter().map(<[u8]>::to_vec).collect();
+        }
+        if self.include.is_empty() {
+            self.include = remote.field(config, b".negotiationinclude")?.into_iter().map(<[u8]>::to_vec).collect();
+        }
+        Ok(())
+    }
+}
+
 fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> Result<()> {
     let config = &ctx.repo.config;
+    opts.negotiation_defaults(config, remote)?;
     let name = std::str::from_utf8(remote.name).ok();
     let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
     let promisor = transfer::promisor::registered(ctx, remote.name)?;
@@ -877,18 +904,12 @@ fn fetch<H: HashKind>(
     deferred: &mut Option<submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     if submodules::needed::<H>(ctx, &request.opts)? {
-        if !request.opts.restrict.is_empty() || !request.opts.include.is_empty() {
-            return Err(Error::unsupported("negotiation tips with recursive fetch"));
-        }
         return submodules::fetch::<H>(ctx, request, peer, out, deferred);
     }
     let Request { action, opts, remote, specs, configured, observed } = request;
     let refs = effects::refs::store::<H>(ctx)?;
     let store = ctx.objects::<H>()?;
-    let ids = (!opts.restrict.is_empty())
-        .then(|| transfer::negotiate::resolve(ctx, &store, opts.restrict.iter().map(Vec::as_slice), false))
-        .transpose()?;
-    let include = transfer::negotiate::resolve(ctx, &store, opts.include.iter().map(Vec::as_slice), true)?;
+    let mut haves = receive::Haves::resolve(ctx, &store, &opts.restrict, &opts.include)?;
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
         FollowHead::Never
     } else {
@@ -1072,8 +1093,15 @@ fn fetch<H: HashKind>(
         wire.request_tags();
     }
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
-    let tips = receive::FetchTips { restricted: ids, include, empty: empty_tree };
-    let installed = match receive::try_fetch(&options, session, opts.depth.clone(), &*refs, &store, &mut rows, tips) {
+    let installed = match receive::try_fetch(
+        &options,
+        session,
+        opts.depth.clone(),
+        &*refs,
+        &store,
+        (&mut rows, empty_tree),
+        &haves,
+    ) {
         Ok(receive::Receipt::Success(pack)) => pack,
         Ok(receive::Receipt::Shallow(pack, rejected)) => {
             rows.retain(|row| {
@@ -1129,13 +1157,8 @@ fn fetch<H: HashKind>(
                 let server = transfer::server::Options::select(&ctx.repo.config, remote.name, &opts.server)?;
                 let session = server.apply(peer)?.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
                 // The first pack is verified, but its destination refs are not published yet.
-                let mut seeds = Vec::new();
-                for row in &rows {
-                    if !row.virtual_tree(empty_tree) && store.header(&row.new)?.0 == fori_core::ObjectKind::Commit {
-                        seeds.push(row.new);
-                    }
-                }
-                tag_pack = receive::fetch_seeded(&options, session, None, &*refs, &store, ids.into_iter(), seeds)?;
+                haves.backfill(&store, &rows, empty_tree)?;
+                tag_pack = receive::fetch_with_haves(&options, session, None, &*refs, &store, ids.into_iter(), &haves)?;
             }
             rows.extend(extra);
         }
@@ -1673,9 +1696,7 @@ fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error)
     Err(error)
 }
 
-fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
-    let file = effects::fetch_head::FetchHead::open(&ctx.repo.layout.git_dir, append)?;
-    // A concurrent immediate prune can retire loose tips while opening FETCH_HEAD.
+fn check_receipt_tips<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>]) -> Result<()> {
     let tips: Vec<_> = rows.iter().filter(|r| r.entry != Entry::Tracking && r.action != Action::Same).collect();
     if !tips.is_empty() {
         let ids: Vec<_> = tips.iter().map(|r| r.new).collect();
@@ -1687,6 +1708,24 @@ fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8
             }
         }
     }
+    Ok(())
+}
+
+fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
+    fetch_head_with_tracking(ctx, rows, url, append, &[])
+}
+
+fn fetch_head_with_tracking<H: HashKind>(
+    ctx: &Context<'_>,
+    rows: &[Decided<'_, H>],
+    url: &[u8],
+    append: bool,
+    original: &[Decided<'_, H>],
+) -> Result<()> {
+    let file = effects::fetch_head::FetchHead::open(&ctx.repo.layout.git_dir, append)?;
+    // A concurrent immediate prune can retire loose tips while opening FETCH_HEAD.
+    check_receipt_tips(ctx, original)?;
+    check_receipt_tips(ctx, rows)?;
     let anonymous = transfer::anonymize(url);
     let url = display_url(&anonymous);
     let mut data = Vec::new();

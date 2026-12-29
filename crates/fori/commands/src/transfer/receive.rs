@@ -232,6 +232,18 @@ pub(crate) fn fetch_seeded<H: HashKind>(
     seeds: Vec<Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
     let haves = Haves { seeds, restricted: None, include: Default::default() };
+    fetch_with_haves(options, session, depth, refs, store, tips, &haves)
+}
+
+pub(crate) fn fetch_with_haves<H: HashKind>(
+    options: &Options<'_, '_>,
+    session: Download<H>,
+    depth: Option<Depth>,
+    refs: &dyn RefStore<H>,
+    store: &ObjectStore<H>,
+    tips: impl Iterator<Item = Id<H>>,
+    haves: &Haves<H>,
+) -> Result<Option<ReceivedPack<H>>> {
     match receive(options, session, depth, refs, store, (tips.collect(), &mut []), haves)? {
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
@@ -274,20 +286,14 @@ pub(crate) fn unadvertised<H: HashKind>(id: Id<H>) -> Error {
     Error::invalid(format!("Server does not allow request for unadvertised object {id}"))
 }
 
-pub(crate) struct FetchTips<H: HashKind> {
-    pub restricted: Option<Vec<Id<H>>>,
-    pub include: Vec<Id<H>>,
-    pub empty: Id<H>,
-}
-
 pub(crate) fn try_fetch<H: HashKind>(
     options: &Options<'_, '_>,
     session: Download<H>,
     depth: Option<Depth>,
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
-    rows: &mut [super::updates::Mapped<'_, H>],
-    FetchTips { restricted, include, empty }: FetchTips<H>,
+    (rows, empty): (&mut [super::updates::Mapped<'_, H>], Id<H>),
+    haves: &Haves<H>,
 ) -> Result<Receipt<H>> {
     // fetch-pack sorts by advertised name; keep the update and FETCH_HEAD order intact.
     let mut wanted: Vec<_> = rows.iter().filter(|row| !row.virtual_tree(empty)).collect();
@@ -298,15 +304,45 @@ pub(crate) fn try_fetch<H: HashKind>(
     }
     wanted.sort_unstable_by_key(|row| row.source);
     let tips = wanted.into_iter().map(|row| row.new).collect();
-    let haves = Haves { seeds: Vec::new(), restricted, include: include.into_iter().collect() };
     receive(options, session, depth, refs, store, (tips, rows), haves)
 }
 
-struct Haves<H: HashKind> {
+pub(crate) struct Haves<H: HashKind> {
     // Only verified first-pack seeds can also bound the tag backfill walk.
     seeds: Vec<Id<H>>,
     restricted: Option<Vec<Id<H>>>,
     include: std::collections::BTreeSet<Id<H>>,
+}
+
+impl<H: HashKind> Haves<H> {
+    pub(crate) fn resolve(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        restrict: &[Vec<u8>],
+        include: &[Vec<u8>],
+    ) -> Result<Self> {
+        let restricted = (!restrict.is_empty())
+            .then(|| negotiate::resolve(ctx, store, restrict.iter().map(Vec::as_slice), false))
+            .transpose()?;
+        let include = negotiate::resolve(ctx, store, include.iter().map(Vec::as_slice), true)?;
+        Ok(Self { seeds: Vec::new(), restricted, include: include.into_iter().collect() })
+    }
+
+    pub(crate) fn backfill(
+        &mut self,
+        store: &ObjectStore<H>,
+        rows: &[super::updates::Mapped<'_, H>],
+        empty: Id<H>,
+    ) -> Result<()> {
+        // Git builtin/fetch.c:backfill_tags includes unpublished tips even under a restriction.
+        for row in rows {
+            if !row.virtual_tree(empty) && store.header(&row.new)?.0 == fori_core::ObjectKind::Commit {
+                self.seeds.push(row.new);
+                self.include.insert(row.new);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn receive<H: HashKind>(
@@ -316,7 +352,7 @@ fn receive<H: HashKind>(
     refs: &dyn RefStore<H>,
     store: &ObjectStore<H>,
     (mut wants, rows): (Vec<Id<H>>, &mut [super::updates::Mapped<'_, H>]),
-    Haves { seeds, restricted, include }: Haves<H>,
+    Haves { seeds, restricted, include }: &Haves<H>,
 ) -> Result<Receipt<H>> {
     // Git fetch-pack.c sorts the advertised refs by name, not OID.
     // A clone already provides them in that order (HEAD first). Changing
@@ -348,7 +384,7 @@ fn receive<H: HashKind>(
     // connected.c omits --all on depth requests. An existing ref can point
     // into the very history whose completeness we must establish.
     if negotiate && depth.is_none() {
-        haves.extend_from_slice(&seeds);
+        haves.extend_from_slice(seeds);
         if matches!(options.source, Source::Fetch | Source::UpdateShallow) {
             // A detached HEAD need not be reachable from a branch.
             haves.extend(refs.resolve(fori_refs::RefName::new(b"HEAD")?)?.id);
@@ -488,13 +524,13 @@ fn receive<H: HashKind>(
     let explicit_http_depth = session.http_legacy() && depth.is_some();
     // Defer peeling and alternate enumeration until there is something to transfer.
     let mut offers =
-        if negotiate { negotiate::offers(options.ctx, store, refs, restricted, seeds)? } else { Vec::new() };
+        if negotiate { negotiate::offers(options.ctx, store, refs, restricted.as_deref(), seeds)? } else { Vec::new() };
     let unfiltered = !session.shallow.is_empty() && !explicit_http_depth;
     let direct =
         filtered || depth.is_some() || !boundary.original.is_empty() || accept_boundary && session.supports_depth();
     if !include.is_empty() && (unfiltered || direct) {
         offers.retain(|id| !include.contains(id));
-        offers.extend(&include);
+        offers.extend(include);
     }
     let date_order = session.http_legacy() && offers.len() >= 16;
     if date_order {
@@ -541,7 +577,7 @@ fn receive<H: HashKind>(
         boundary.original = original;
         stream
     } else {
-        negotiate::start_with(session, store, options.algorithm, &wants, &offers, &include, |id, add| {
+        negotiate::start_with(session, store, options.algorithm, &wants, &offers, include, |id, add| {
             boundary.source_change(id, add)
         })?
     };
