@@ -1,6 +1,6 @@
 use super::{Repo, Test, fixture};
 use fori_core::{HashKind, Id, Sha1, Sha256};
-use fori_refs::{Files, RefName, RefStore, Reftable};
+use fori_refs::{Files, LogCut, RefName, RefStore, Reftable};
 use std::fs;
 
 fn push<H: HashKind>(repo: &Repo, label: &str) -> Result<Id<H>, Box<dyn std::error::Error>> {
@@ -55,6 +55,22 @@ fn check<H: HashKind>(algo: &str, tables: bool) -> Test {
     verify(&[])?;
     assert!(!store.reflog_exists(name)?);
     repo.git(&["fsck", "--full", "--strict"]);
+    Ok(())
+}
+
+#[test]
+fn expiry_after_last_stash_does_not_recreate_log() -> Test {
+    let repo = fixture("sha1", true, "expiry-after-drop")?;
+    let store = Reftable::<Sha1>::new(repo.0.join(".git")).with_auto_compaction(false);
+    let name = RefName::new(b"refs/stash")?;
+    push::<Sha1>(&repo, "original")?;
+    assert!(store.reflog_exists(name)?);
+    store.prune_log_update(name, store.reflog(name)?.stash_cut(0)?, true)?;
+    assert!(!store.reflog_exists(name)?);
+    // Resume an expiry that listed the log before the drop, with tombstones still present.
+    store.prune_log(name, LogCut::Before(0), false)?;
+    assert!(!store.reflog_exists(name)?);
+    assert!(!repo.git(&["reflog", "list"]).split(|b| *b == b'\n').any(|line| line == name.as_bytes()));
     Ok(())
 }
 

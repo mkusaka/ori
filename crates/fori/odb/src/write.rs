@@ -6,7 +6,7 @@ use fori_core::{
     Error, FileMode, FsyncMethod, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, fsync_with,
     hash_object,
 };
-use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, Timespec, Timestamps, UTIME_NOW, linkat, open, openat, utimensat};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -44,7 +44,12 @@ pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
     if setting == 0 {
         return Ok(());
     }
-    let meta = fs::metadata(path).map_err(|e| Error::io("stat", path, e))?;
+    let file = fs::File::open(path).map_err(|e| Error::io("open", path, e))?;
+    share_file(&file, path, setting)
+}
+
+fn share_file(file: &fs::File, path: &Path, setting: i32) -> Result<()> {
+    let meta = file.metadata().map_err(|e| Error::io("stat", path, e))?;
     let old = meta.permissions().mode() & 0o7777;
     let mut bits = setting.unsigned_abs() & 0o777;
     if old & 0o200 == 0 {
@@ -62,9 +67,26 @@ pub(super) fn shared(path: &Path, setting: i32) -> Result<()> {
         }
     }
     if old != bits {
-        fs::set_permissions(path, Permissions::from_mode(bits)).map_err(|e| Error::io("chmod", path, e))?;
+        file.set_permissions(Permissions::from_mode(bits)).map_err(|e| Error::io("chmod", path, e))?;
     }
     Ok(())
+}
+
+fn fanout_dir(dir: &Path) -> io::Result<fs::File> {
+    Ok(open(dir, OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())?.into())
+}
+
+fn loose_file(parent: &fs::File, leaf: &std::ffi::OsStr) -> io::Result<fs::File> {
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    Ok(openat(parent, leaf, flags, Mode::empty())?.into())
+}
+
+fn touch_loose(path: &Path) -> bool {
+    let (Some(dir), Some(leaf)) = (path.parent(), path.file_name()) else { return false };
+    let Ok(file) = fanout_dir(dir).and_then(|parent| loose_file(&parent, leaf)) else { return false };
+    let now = Timespec { tv_sec: 0, tv_nsec: UTIME_NOW };
+    file.metadata().is_ok_and(|m| m.is_file() && m.len() != 0)
+        && rustix::fs::futimens(&file, &Timestamps { last_access: now, last_modification: now }).is_ok()
 }
 
 fn touch(path: &Path) -> bool {
@@ -160,19 +182,15 @@ impl<H: HashKind> Transaction<'_, H> {
         }
         let first = id.as_bytes().first().ok_or_else(|| Error::invalid("empty object ID"))?;
         Ok(self.fanout.as_ref().is_some_and(|dirs| dirs[usize::from(*first)])
-            && self.store.dirs().any(|root| touch(&loose_path(root, id))))
+            && self.store.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
     pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
         if self.pending.contains_key(&id) || self.existing(&id)? {
             return Ok(id);
         }
-        let path = self.private_dir()?.join(id.hex().as_str());
         let level = self.store.options.compression.unwrap_or(1);
-        let mut temp = TempFile::new(
-            path.parent().ok_or_else(|| Error::invalid("missing private directory"))?,
-            FileMode::ReadOnly,
-        )?;
+        let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
         if level != 1 || !tiny::encode(kind, data, &mut temp)? {
             let z = self.compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
             let result = (|| {
@@ -182,7 +200,7 @@ impl<H: HashKind> Transaction<'_, H> {
                     compress(z, data, &mut out)?;
                 }
                 compress(z, &[], &mut out)?;
-                out.flush().map_err(|e| Error::io("write object", &path, e))
+                out.flush().map_err(|e| Error::io("write object", out.get_ref().path(), e))
             })();
             z.reset();
             result?;
@@ -192,9 +210,13 @@ impl<H: HashKind> Transaction<'_, H> {
             method => method,
         };
         self.store.finish(&temp, method)?;
-        temp.persist(&path)?;
-        self.pending.insert(id, path);
+        self.stage(id, temp)?;
         Ok(id)
+    }
+    fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Path> {
+        let path = self.private_dir()?.join(id.hex().as_str());
+        temp.persist(&path)?;
+        Ok(self.pending.entry(id).or_insert(path))
     }
     pub fn commit(self) -> Result<()> {
         // Revalidate the packs relied on by this transaction before publishing any names.
@@ -267,42 +289,52 @@ impl<H: HashKind> ObjectStore<H> {
                 return Ok(true);
             }
         }
-        Ok(self.dirs().any(|root| touch(&loose_path(root, id))))
+        Ok(self.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
-    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path) -> Result<()> {
-        let mut result = fs::hard_link(source, dest);
-        // Concurrent prune can remove the empty fanout between mkdir and
-        // link. Darwin can report EINVAL rather than ENOENT for that race.
-        if let Err(err) = &result
-            && (err.kind() == io::ErrorKind::NotFound
+    fn publish_pending(&self, id: &Id<H>, source: &Path, dest: &Path) -> Result<bool> {
+        let dir = dest.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
+        let leaf = dest.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
+        let publish = || -> io::Result<bool> {
+            let parent = fanout_dir(dir)?;
+            fori_core::check_interrupt();
+            match linkat(CWD, source, &parent, leaf, AtFlags::empty()) {
+                Ok(()) => Ok(true),
+                Err(rustix::io::Errno::EXIST) => {
+                    let file = loose_file(&parent, leaf)?;
+                    super::loose::decode(io::BufReader::new(file), dest, id, Some(&mut io::sink()))
+                        .map_err(io::Error::other)?;
+                    Ok(false)
+                }
+                Err(e) => Err(e.into()),
+            }
+        };
+        let mut result = publish();
+        // Prune can remove an empty directory even while we hold its descriptor.
+        for _ in 0..3 {
+            let Err(err) = &result else { break };
+            if !(err.kind() == io::ErrorKind::NotFound
                 || cfg!(target_os = "macos") && err.kind() == io::ErrorKind::InvalidInput)
-            && let Some(parent) = dest.parent()
-            && fs::symlink_metadata(parent).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-            && fs::symlink_metadata(source).is_ok_and(|m| m.is_file())
-        {
-            // Retry once, only with an intact staged object. A simultaneous
-            // publisher must still win without being overwritten.
+                || !source.symlink_metadata().is_ok_and(|m| m.is_file())
+            {
+                break;
+            }
             super::loose::read(source, id, Some(&mut io::sink()))?;
             self.destination(id)?;
-            if fs::symlink_metadata(parent).is_ok_and(|m| m.is_dir()) {
-                result = fs::hard_link(source, dest);
-            }
+            result = publish();
         }
-        match result {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                super::loose::read(dest, id, Some(&mut io::sink()))?;
-                Ok(())
-            }
-            Err(e) => Err(Error::io("publish object", dest, e)),
-        }
+        result.map_err(|e| Error::io("publish object", dest, e))
     }
 
     fn destination(&self, id: &Id<H>) -> Result<PathBuf> {
         let path = loose_path(&self.root, id);
         let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
         match fs::create_dir(dir) {
-            Ok(()) => shared(dir, self.options.shared_repository)?,
+            Ok(()) if self.options.shared_repository != 0 => match fanout_dir(dir) {
+                Ok(file) => share_file(&file, dir, self.options.shared_repository)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => (), // Publication retries after prune.
+                Err(e) => return Err(Error::io("open", dir, e)),
+            },
+            Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
             Err(e) => return Err(Error::io("create", dir, e)),
         }
@@ -347,11 +379,19 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let path = self.destination(&id)?;
         let mut published = None;
-        if !path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
-            self.encode(kind, data.len() as u64, data, Some((id, path.clone())), mtime, Some(&mut published))?;
+        let dir = path.parent().ok_or_else(|| Error::invalid("missing object directory"))?;
+        let leaf = path.file_name().ok_or_else(|| Error::invalid("missing object name"))?;
+        let read = || fanout_dir(dir).and_then(|parent| loose_file(&parent, leaf));
+        let file = match read() {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.encode(kind, data.len() as u64, data, Some((id, path.clone())), mtime, Some(&mut published))?;
+                read()
+            }
+            result => result,
         }
+        .map_err(|e| Error::io("open loose object", &path, e))?;
         let mut compare = Compare(data);
-        let (actual, _) = super::loose::read(&path, &id, Some(&mut compare))?;
+        let (actual, _) = super::loose::decode(io::BufReader::new(file), &path, &id, Some(&mut compare))?;
         if actual != kind || !compare.0.is_empty() {
             return Err(Error::corrupt("different loose object"));
         }
@@ -377,9 +417,9 @@ impl<H: HashKind> ObjectStore<H> {
         mtime: Option<u32>,
         publication: Option<&mut Option<fs::Metadata>>,
     ) -> Result<Id<H>> {
-        // Until a stream has been hashed its fanout directory is unknown.
-        let dir = known.as_ref().and_then(|(_, path)| path.parent()).unwrap_or(&self.root);
-        let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
+        // Prune can remove both empty fanouts and tmp_* files directly under objects/.
+        let mut staging = self.transaction();
+        let mut temp = TempFile::new(staging.private_dir()?, FileMode::ReadOnly)?;
         let mut z = Deflate::new(self.options.compression.unwrap_or(1), true, 15);
         header(&mut z, kind, size, &mut temp)?;
         let mut hash = known.is_none().then(|| ObjectHasher::<H>::new(kind, size));
@@ -407,7 +447,7 @@ impl<H: HashKind> ObjectStore<H> {
             }
         };
         // Preserve packed age only on our private file. Never backdate an
-        // existing loose copy or a concurrent winner of persist_new.
+        // existing loose copy or a concurrent publisher.
         if let Some(seconds) = mtime {
             let time = std::time::UNIX_EPOCH
                 .checked_add(std::time::Duration::from_secs(u64::from(seconds)))
@@ -420,18 +460,12 @@ impl<H: HashKind> ObjectStore<H> {
             .then(|| temp.file().metadata())
             .transpose()
             .map_err(|e| Error::io("stat", temp.path(), e))?;
-        match temp.persist_new(&path) {
-            Ok(()) => {
-                if let Some(slot) = publication {
-                    *slot = identity;
-                }
-                Ok(id)
-            }
-            Err(e) if matches!(e.reason(),Reason::Io{source,..} if source.kind()==io::ErrorKind::AlreadyExists) => {
-                super::loose::read(&path, &id, Some(&mut io::sink()))?;
-                Ok(id)
-            }
-            Err(e) => Err(e),
+        let source = staging.stage(id, temp)?;
+        if self.publish_pending(&id, source, &path)?
+            && let Some(slot) = publication
+        {
+            *slot = identity;
         }
+        Ok(id)
     }
 }

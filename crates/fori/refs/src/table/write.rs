@@ -324,7 +324,8 @@ impl<H: HashKind> Reftable<H> {
         let list = self.settings.timeout.take(&backend.dir.join("tables.list"))?;
         let snapshot = backend.snapshot()?;
         let name = name.as_bytes();
-        let Some(records) = snapshot.logs.get(name) else {
+        // Expiry may have listed the log before a final drop. Tombstones alone are not an empty-log marker.
+        let Some(records) = snapshot.logs.get(name).filter(|records| !records.is_empty()) else {
             return if matches!(cut, crate::LogCut::Entry(_)) {
                 Err(Error::invalid("reflog disappeared before deletion"))
             } else {

@@ -14,6 +14,7 @@ use std::{
 struct Update {
     path: PathBuf,
     log: PathBuf,
+    log_depth: usize,
     lock: Option<ClosedLock>,
     action: Action,
     record: Option<(bool, Vec<u8>)>,
@@ -31,9 +32,10 @@ struct SavedLog {
     saved: PathBuf,
     published: bool,
     shared: i32,
+    depth: usize,
 }
 impl SavedLog {
-    fn hide(original: &Path, saved: PathBuf, shared: i32) -> Result<Option<Self>> {
+    fn hide(original: &Path, saved: PathBuf, shared: i32, name: RefName<'_>) -> Result<Option<Self>> {
         match fs::hard_link(original, &saved) {
             Ok(()) => (),
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -43,13 +45,16 @@ impl SavedLog {
             let _ = fs::remove_file(&saved);
             return Err(Error::io("move reflog", original, e));
         }
-        Ok(Some(Self { original: original.to_owned(), saved, published: false, shared }))
+        Ok(Some(Self { original: original.to_owned(), saved, published: false, shared, depth: depth(name, true) }))
     }
 }
 impl Drop for SavedLog {
     fn drop(&mut self) {
         if self.published
-            || (parents(&self.original, self.shared).is_ok() && fs::hard_link(&self.saved, &self.original).is_ok())
+            || create_in(&self.original, self.depth, true, self.shared, || {
+                fs::hard_link(&self.saved, &self.original).map_err(|e| Error::io("restore reflog", &self.original, e))
+            })
+            .is_ok()
         {
             let _ = fs::remove_file(&self.saved);
         }
@@ -75,6 +80,7 @@ struct Nested {
 // so they can be reserved before the source deletion transaction.
 struct Collapse {
     source: PathBuf,
+    depth: usize,
     _reference: Lock,
     _log: Lock,
 }
@@ -120,20 +126,17 @@ impl Nested {
                 Ok(())
             };
             if let Err(error) = publish() {
-                if parents(&guard.source, shared).is_ok() {
-                    let _ = fs::hard_link(reference.path(), &guard.source);
-                }
+                let _ = create_in(&guard.source, guard.depth, false, shared, || {
+                    fs::hard_link(reference.path(), &guard.source)
+                        .map_err(|e| Error::io("restore reference", &guard.source, e))
+                });
                 return Err(error);
             }
             return Ok(());
         }
-        check_path(&path, name, false)?;
-        parents(&path, shared)?;
-        let _guard = Lock::take(&path, FileMode::Normal)?;
+        let _guard = create_in(&path, depth(name, false), false, shared, || Lock::take(&path, FileMode::Normal))?;
         if let Some((log, file)) = self.log {
-            check_path(&log, name, true)?;
-            parents(&log, shared)?;
-            let _log_guard = Lock::take(&log, FileMode::Normal)?;
+            let _log_guard = create_in(&log, depth(name, true), true, shared, || Lock::take(&log, FileMode::Normal))?;
             file.persist_new(&log)?;
             crate::published();
         }
@@ -212,12 +215,20 @@ pub(crate) fn adjust(file: &fs::File, path: &Path, shared: i32) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
+fn depth(name: RefName<'_>, log: bool) -> usize {
     let depth = name.as_bytes().split(|b| *b == b'/').count().saturating_add(usize::from(log));
     // The repository may deliberately share its entire refs directory. A
     // link below that storage root (or anywhere in logs) is still forbidden.
     let shared_root = !log && name.as_bytes().starts_with(b"refs/");
-    for component in path.ancestors().take(depth.saturating_sub(usize::from(shared_root))).skip(usize::from(!log)) {
+    depth.saturating_sub(usize::from(shared_root))
+}
+
+pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()> {
+    check_components(path, depth(name, log), log)
+}
+
+fn check_components(path: &Path, depth: usize, log: bool) -> Result<()> {
+    for component in path.ancestors().take(depth).skip(usize::from(!log)) {
         match fs::symlink_metadata(component) {
             Ok(meta) if meta.is_symlink() => return Err(Error::invalid("symlink in reference storage path")),
             Ok(_) => (),
@@ -228,7 +239,30 @@ pub(crate) fn check_path(path: &Path, name: RefName<'_>, log: bool) -> Result<()
     Ok(())
 }
 
-pub(crate) fn parents(path: &Path, shared: i32) -> Result<()> {
+// Retry only creation, never a transaction, an append or a hook. A peer can prune
+// an empty parent between mkdir and open, or replace it before the retry.
+fn create_in<T>(path: &Path, depth: usize, log: bool, shared: i32, create: impl Fn() -> Result<T>) -> Result<T> {
+    let mut retries = 3;
+    loop {
+        check_components(path, depth, log)?;
+        match parents(path, shared).and_then(|()| create()) {
+            Err(e) if retries > 0 && e.is_not_found() => retries -= 1,
+            result => {
+                let value = result?;
+                check_components(path, depth, log)?;
+                return Ok(value);
+            }
+        }
+    }
+}
+
+impl crate::LockTimeout {
+    pub(crate) fn take_loose(self, path: &Path, name: RefName<'_>, log: bool, shared: i32) -> Result<Lock> {
+        create_in(path, depth(name, log), log, shared, || self.take(path))
+    }
+}
+
+fn parents(path: &Path, shared: i32) -> Result<()> {
     let parent = path.parent().ok_or_else(|| Error::invalid("missing reference parent"))?;
     if shared == 0 {
         return fs::create_dir_all(parent).map_err(|e| Error::io("create reference directory", parent, e));
@@ -299,20 +333,29 @@ pub(crate) fn prune(path: &Path, depth: usize) {
         }
     }
 }
-fn append(path: &Path, create: bool, line: &[u8], shared: i32) -> Result<()> {
-    if create {
-        parents(path, shared)?;
-    }
-    let open = || fs::OpenOptions::new().append(true).create(create).open(path);
-    let mut file = match open() {
-        Ok(f) => f,
-        Err(e) if !create && matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => return Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::IsADirectory => {
-            remove_empty_tree(path)?;
-            open().map_err(|e| Error::io("create reflog", path, e))?
+fn append(path: &Path, depth: usize, create: bool, line: &[u8], shared: i32) -> Result<()> {
+    check_components(path, depth, true)?;
+    let mut file = match fs::OpenOptions::new().append(true).open(path) {
+        Ok(file) => file,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::IsADirectory) => {
+            if !create {
+                return Ok(());
+            }
+            // Reserve the parent before creating a visible log. A failed path
+            // recheck then drops only our lock, not an empty log at a peer's path.
+            let _guard = create_in(path, depth, true, shared, || Lock::take(path, FileMode::Normal))?;
+            if e.kind() == io::ErrorKind::IsADirectory {
+                remove_empty_tree(path)?;
+            }
+            fs::OpenOptions::new()
+                .append(true)
+                .create_new(true)
+                .open(path)
+                .map_err(|e| Error::io("create reflog", path, e))?
         }
         Err(e) => return Err(Error::io("open reflog", path, e)),
     };
+    check_components(path, depth, true)?;
     adjust(&file, path, shared)?;
     file.write_all(line).map_err(|e| Error::io("append reflog", path, e))?;
     fori_core::close(file).map_err(|e| Error::io("close reflog", path, e))
@@ -347,7 +390,7 @@ impl Prepared<'_> {
         }
         for item in &mut self.updates {
             if let Some((create, line)) = &item.record {
-                append(&item.log, *create, line, self.shared)?;
+                append(&item.log, item.log_depth, *create, line, self.shared)?;
                 crate::published();
             }
             if matches!(item.action, Action::Publish | Action::Symlink(..)) {
@@ -490,7 +533,9 @@ impl<H: HashKind> Files<H> {
                     Change::Set(id) => id,
                     _ => Id::null(),
                 };
-                if let Some(log) = self.transfer_log(&src, &dst, false, &log_record(id, id, committer, dest.message))? {
+                if let Some(log) =
+                    self.transfer_log(&src, &dst, dest.name, false, &log_record(id, id, committer, dest.message))?
+                {
                     prepared.replay.push(log);
                 }
                 destinations.insert(dst);
@@ -511,7 +556,7 @@ impl<H: HashKind> Files<H> {
         check_path(&dst, dest.name, true)?;
         let rename = source.change == Change::Delete;
         let saved = if rename {
-            SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared)?
+            SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?
         } else {
             None
         };
@@ -541,6 +586,7 @@ impl<H: HashKind> Files<H> {
         destination.log = self.transfer_log(
             destination.saved.as_ref().map_or(&src, |s| &s.saved),
             &dst,
+            dest.name,
             create,
             &log_record(id, id, committer, dest.message),
         )?;
@@ -566,12 +612,11 @@ impl<H: HashKind> Files<H> {
             let original = self.path(source.name, false)?;
             check_path(&original, source.name, false)?;
             check_path(&log, dest.name, true)?;
-            parents(&reference, self.shared)?;
-            parents(&log, self.shared)?;
             let guard = Collapse {
                 source: original,
-                _reference: self.loose_timeout.take(&reference)?,
-                _log: self.loose_timeout.take(&log)?,
+                depth: depth(source.name, false),
+                _reference: self.loose_timeout.take_loose(&reference, dest.name, false, self.shared)?,
+                _log: self.loose_timeout.take_loose(&log, dest.name, true, self.shared)?,
             };
             let prefix = [dest.name.as_bytes(), b"/"].concat();
             let mut children = std::collections::BTreeMap::new();
@@ -593,7 +638,7 @@ impl<H: HashKind> Files<H> {
         } else {
             None
         };
-        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared)?;
+        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?;
         let create = creates(tx.logs, dest.name.as_bytes());
         let line = log_record(id, id, tx.committer, dest.message);
         let mut prepared = self.prepare(tx)?;
@@ -629,15 +674,21 @@ impl<H: HashKind> Files<H> {
         Ok(prepared)
     }
 
-    fn transfer_log(&self, src: &Path, dst: &Path, create: bool, record: &[u8]) -> Result<Option<ClosedLock>> {
+    fn transfer_log(
+        &self,
+        src: &Path,
+        dst: &Path,
+        name: RefName<'_>,
+        create: bool,
+        record: &[u8],
+    ) -> Result<Option<ClosedLock>> {
         let input = match fs::File::open(src) {
             Ok(file) => Some(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::io("read reflog", src, e)),
         };
         if input.is_some() || create {
-            parents(dst, self.shared)?;
-            let mut log = self.loose_timeout.take(dst)?;
+            let mut log = self.loose_timeout.take_loose(dst, name, true, self.shared)?;
             adjust(log.file(), dst, self.shared)?;
             if let Some(mut input) = input {
                 io::copy(&mut input, &mut log).map_err(|e| Error::io("copy reflog", dst, e))?;
@@ -677,11 +728,11 @@ impl<H: HashKind> Files<H> {
         check_path(&path, name, false)?;
         check_path(&log, name, true)?;
         prepared.created.remember(&path, name)?;
-        parents(&path, self.shared)?;
-        let lock = self.loose_timeout.take(&path)?.close()?;
+        let lock = self.loose_timeout.take_loose(&path, name, false, self.shared)?.close()?;
         prepared.updates.push(Update {
             path,
             log,
+            log_depth: depth(name, true),
             lock: Some(lock),
             action: Action::Hold,
             record: Some((true, log_record(old, new, tx.committer, message))),
@@ -746,8 +797,8 @@ impl<H: HashKind> Files<H> {
                 }
                 let path = self.path(name, false)?;
                 prepared.created.remember(&path, name).map_err(ancestor_error)?;
-                parents(&path, self.shared).map_err(ancestor_error)?;
-                let lock = match self.loose_timeout.take(&path) {
+                let lock = match self.loose_timeout.take_loose(&path, name, false, self.shared).map_err(ancestor_error)
+                {
                     Ok(lock) => lock,
                     Err(error) => {
                         // A rejected fetch row remains part of every hook payload.
@@ -887,6 +938,7 @@ impl<H: HashKind> Files<H> {
                 prepared.updates.push(Update {
                     path: self.path(alias, false)?,
                     log: self.path(alias, true)?,
+                    log_depth: depth(alias, true),
                     lock: Some(held),
                     action: Action::Hold,
                     record: record(&n),
@@ -895,6 +947,7 @@ impl<H: HashKind> Files<H> {
             prepared.updates.push(Update {
                 path,
                 log: self.path(name, true)?,
+                log_depth: depth(name, true),
                 lock: Some(lock.close()?),
                 record: if matches!(action, Action::Publish | Action::Symlink(..)) { record(&current) } else { None },
                 action,
@@ -915,6 +968,7 @@ impl<H: HashKind> Files<H> {
                 prepared.updates.push(Update {
                     path,
                     log: self.path(head, true)?,
+                    log_depth: depth(head, true),
                     lock: Some(held),
                     action: Action::Hold,
                     record: record(b"HEAD"),

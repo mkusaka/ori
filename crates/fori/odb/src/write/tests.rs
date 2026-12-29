@@ -15,6 +15,15 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let dest = store.destination(&id)?;
     let dir = dest.parent().ok_or("missing fanout")?;
     fs::remove_dir(dir)?;
+    // A peer substitutes a link after destination selection. Neither path may publish through it.
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir(&elsewhere)?;
+    std::os::unix::fs::symlink(&elsewhere, dir)?;
+    assert!(store.publish_pending(&id, source, &dest).is_err());
+    assert!(store.write(ObjectKind::Blob, b"pending").is_err());
+    assert!(fs::read_dir(&elsewhere)?.next().is_none());
+    fs::remove_file(dir)?;
+    fs::remove_dir(elsewhere)?;
     store.publish_pending(&id, source, &dest)?;
     let mut data = Vec::new();
     super::super::loose::read(&dest, &id, Some(&mut data))?;
@@ -23,6 +32,16 @@ fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     fs::write(&dest, b"foreign")?;
     assert!(store.publish_pending(&id, source, &dest).is_err());
     assert_eq!(fs::read(&dest)?, b"foreign");
+    fs::remove_file(&dest)?;
+    fs::remove_dir(dir)?;
+    // Resume a direct writer stopped after mkdir, before opening its temporary file.
+    let bytes = b"pending";
+    store.destination(&id)?;
+    fs::remove_dir(dir)?;
+    store.encode(ObjectKind::Blob, bytes.len() as u64, &bytes[..], Some((id, dest.clone())), None, None)?;
+    data.clear();
+    super::super::loose::read(&dest, &id, Some(&mut data))?;
+    assert_eq!(data, bytes);
     fs::remove_file(&dest)?;
     fs::remove_dir(dir)?;
     fs::remove_file(source)?;

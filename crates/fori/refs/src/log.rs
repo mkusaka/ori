@@ -180,8 +180,7 @@ impl<H: HashKind> Files<H> {
         let path = self.path(name, true)?;
         crate::publish::check_path(&reference, name, false)?;
         crate::publish::check_path(&path, name, true)?;
-        crate::publish::parents(&reference, self.shared)?;
-        let mut hold = self.loose_timeout.take(&reference)?;
+        let mut hold = self.loose_timeout.take_loose(&reference, name, false, self.shared)?;
         if matches!(cut, LogCut::Drop) {
             if !path.try_exists().map_err(|e| Error::io("inspect reflog", &path, e))? {
                 return Ok(());
