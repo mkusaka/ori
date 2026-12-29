@@ -248,10 +248,8 @@ impl Stats {
                         if added != 0 && deleted != 0 && self.largest > bars {
                             let length = scale(total).max(2);
                             if added >= deleted {
-                                minus = minus.min(length / 2);
                                 plus = length.saturating_sub(minus);
                             } else {
-                                plus = plus.min(length / 2);
                                 minus = length.saturating_sub(plus);
                             }
                         }

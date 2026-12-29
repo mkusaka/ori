@@ -311,6 +311,16 @@ impl<H: HashKind> Comparison<H> {
         };
         super::warn_rename_limit("diff.renameLimit", needed.unwrap_or(0));
         self.opts.filesystem_renames = needed.is_some();
+        if let Some((path, skip, _)) = &self.opts.rotate
+            && let Some(pos) =
+                q.pairs.iter().position(|p| q.paths.get(p.path.clone()).is_some_and(|name| name >= path.as_slice()))
+        {
+            if *skip {
+                q.pairs.drain(..pos);
+            } else {
+                q.pairs.rotate_left(pos);
+            }
+        }
         q.filter(&self.opts);
         for pair in &q.pairs {
             let file = File {
@@ -344,8 +354,12 @@ fn run<H: HashKind>(
     mut opts: Options,
     paths: &[OsString],
 ) -> Result<ExitStatus> {
-    if opts.merge_base || opts.rotate.is_some() {
-        return Err(Error::unsupported("merge base or rotation with --no-index"));
+    if opts.merge_base {
+        eprintln!("error: unknown option `merge-base'");
+        return Ok(usage());
+    }
+    if opts.break_rewrites && opts.statuses.active() {
+        return Err(Error::unsupported("no-index rewrite filter"));
     }
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };

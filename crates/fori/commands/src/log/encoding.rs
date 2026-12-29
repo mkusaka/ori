@@ -74,6 +74,11 @@ fn unrepresentable_commit_keeps_header_and_message() -> Result<()> {
 }
 
 impl Encoding {
+    pub(crate) fn configured(config: &fori_repo::Config) -> Result<Self> {
+        Self::parse(
+            config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
+        )
+    }
     pub(crate) fn parse(value: &[u8]) -> Result<Self> {
         if value.contains(&0) {
             return Err(Error::invalid("invalid encoding name"));

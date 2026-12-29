@@ -80,7 +80,7 @@ use fori_diff::text::merge::{Favor, Style};
 mod tests;
 
 use crate::{Context, ExitStatus, revision, stage::Snapshot};
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use fori_repo::Attribute;
 use fori_work::Cleaner;
 use image::{Image, Rules, Whitespace};
@@ -120,6 +120,7 @@ struct Options {
     am: bool,
     mail_subject: Option<Vec<u8>>,
     favor: Favor,
+    marker_size: u16,
     style: Style,
 }
 /// Apply only the selected @@ fragments to a single in-memory preimage.
@@ -258,7 +259,7 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             Some(b"zdiff3") => Style::ZDiff3,
             _ => return Err(Error::unsupported("merge conflict style")),
         };
-        if config.get("merge.default").is_some() {
+        if !matches!(config.get("merge.default"), None | Some(b"text" | b"union")) {
             return Err(Error::unsupported("custom merge driver"));
         }
     } else if opts.favor != Favor::Conflict {
@@ -270,16 +271,10 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
     if opts.reject && opts.three {
         return Err(Error::invalid("options '--reject' and '--3way' cannot be used together"));
     }
-    if opts.reject && opts.target == Target::Cached {
-        return Err(Error::unsupported("reject with cached-only apply"));
-    }
     if opts.check && !opts.apply && config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;
     }
     opts.intent &= opts.target == Target::Worktree;
-    if opts.intent && opts.reject {
-        return Err(Error::unsupported("apply intent with rejects"));
-    }
     if !opts.directory.is_empty() {
         let invalid =
             || Error::invalid(format!("unable to normalize directory '{}'", String::from_utf8_lossy(&opts.directory)));
@@ -299,9 +294,6 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         opts.directory = parts.join(&b'/');
     }
     opts.multiple = files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled());
-    if opts.multiple && (opts.three || opts.reject || files.iter().any(|s| s.as_bytes() == b"-")) {
-        return Err(Error::unsupported("multiple patch inputs with three-way, rejects or stdin"));
-    }
     Ok((opts, files))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -335,14 +327,7 @@ fn process(
 ) -> Result<(ExitStatus, Vec<u8>)> {
     opts.quote = quote;
     if opts.ancestor.is_some()
-        && (ctx.is_none()
-            || opts.apply
-            || opts.three
-            || opts.intent
-            || opts.check
-            || opts.reject
-            || opts.stats.enabled()
-            || files.len() > 1)
+        && (ctx.is_none() || opts.apply || opts.three || opts.intent || opts.check || opts.reject)
     {
         return Err(Error::unsupported("combined fake ancestor request"));
     }
@@ -404,7 +389,7 @@ fn process(
             patches.reverse();
         }
         report.extend(opts.stats.render(&patches, quote)?);
-        if processing {
+        if processing || opts.ancestor.is_some() {
             series.extend(patches);
         }
     }
@@ -425,7 +410,7 @@ fn process(
             if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
                 return Ok((status, report));
             }
-            let styles = std::iter::repeat_n(opts.rules.style, patches.len());
+            let styles = std::iter::repeat_n((opts.rules.style, opts.favor, 7), patches.len());
             let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated, _| {
                 Source::local(cwd, patch, vacated)
             })?;
@@ -438,6 +423,7 @@ fn process(
 struct Change {
     work: Option<Vec<u8>>,
     gitlink: bool,
+    reject_file: bool,
     name: Vec<u8>,
     expected: Option<files::Identity>,
     result: Option<(Vec<u8>, u32)>,
@@ -446,6 +432,7 @@ struct Change {
 #[derive(Default)]
 struct Plan {
     changes: Vec<Change>,
+    completed: usize,
     failed: bool,
     rejected_base: bool,
     whitespace: Vec<u8>,
@@ -541,7 +528,7 @@ impl Plan {
             && (p.old.is_some() || add_add && opts.mail_subject.is_none())
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts, self)?
         {
-            if verbose && !opts.check && merged.sides.conflict.is_none() {
+            if verbose && !opts.check {
                 writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
             }
             self.errors = self.errors.saturating_add(merged.errors);
@@ -672,7 +659,33 @@ impl Plan {
         {
             let name = [new.as_slice(), b".rej"].concat();
             let expected = files::reject_target(root, &name)?;
-            self.changes.push(Change { name, expected, result: Some((rejects, 0o100644)), ..Change::default() });
+            self.changes.push(Change {
+                name,
+                expected,
+                reject_file: true,
+                result: Some((rejects, 0o100644)),
+                ..Change::default()
+            });
+        }
+        Ok(())
+    }
+    fn operand_results(&mut self, start: usize, opts: &Options) -> Result<()> {
+        if opts.check && !opts.apply {
+            return Ok(());
+        }
+        self.notes.append(&mut self.results);
+        if opts.three && !opts.quiet {
+            let mut conflicts: Vec<_> = self
+                .changes
+                .iter()
+                .skip(start)
+                .filter(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()))
+                .map(|c| c.name.as_slice())
+                .collect();
+            conflicts.sort_unstable();
+            for name in conflicts {
+                writeln!(self.notes, "U {}", String::from_utf8_lossy(name)).map_err(crate::output_error)?;
+            }
         }
         Ok(())
     }
@@ -687,7 +700,7 @@ impl Plan {
     }
     fn finish(self, root: &Path, opts: &Options, publish: impl FnOnce(&[Change]) -> Result<()>) -> Result<ExitStatus> {
         let failed = self.failed;
-        let write = (!opts.check || opts.apply) && (!failed || opts.reject);
+        let write = (!opts.check || opts.apply) && (!failed || opts.reject || self.completed > 0);
         // Git checks out missing indexed preimages even for --check. A
         // successful replacement can create its final image directly.
         if !write || self.errors != 0 && opts.rules.whitespace == Whitespace::Error {
@@ -722,24 +735,8 @@ impl Plan {
         if fatal {
             return Ok(ExitStatus::Fatal);
         }
-        if write {
-            let mut conflicts: Vec<_> = self
-                .changes
-                .iter()
-                .filter(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()))
-                .map(|c| c.name.as_slice())
-                .collect();
-            if !conflicts.is_empty() {
-                conflicts.sort_unstable();
-                if !opts.quiet {
-                    for name in conflicts {
-                        eprintln!("U {}", String::from_utf8_lossy(name));
-                    }
-                }
-                return Ok(ExitStatus::Failure);
-            }
-        }
-        Ok(if failed { ExitStatus::Failure } else { ExitStatus::Success })
+        let conflict = write && self.changes.iter().any(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()));
+        Ok(if conflict || failed && (!opts.reject || write) { ExitStatus::Failure } else { ExitStatus::Success })
     }
 }
 fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
@@ -750,7 +747,7 @@ fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
 }
 #[derive(Default)]
 struct Attributes {
-    styles: Vec<space::Style>,
+    styles: Vec<(space::Style, Favor, u16)>,
     text: HashMap<Vec<u8>, (fori_work::checkout::Smudge, fori_work::CheckoutEol)>,
 }
 fn check_filter(attrs: &fori_repo::Resolved<'_>) -> Result<()> {
@@ -789,16 +786,29 @@ fn preflight<H: HashKind>(
         }
     }
     let mut cursor = index.index.cursor();
+    let mut changed_rules = HashSet::new();
     for patch in patches {
         if opts.reject
-            && opts.target == Target::Both
+            && (opts.target != Target::Worktree || opts.intent)
             && let Some(name) = &patch.new
             && cursor.get(&[name.as_slice(), b".rej"].concat(), 0)?.is_some()
         {
             return Err(Error::invalid("tracked reject destination"));
         }
         let mut style = opts.rules.style;
+        let mut favor = opts.favor;
+        let mut marker_size = 7;
         for name in patch.paths() {
+            if opts.multiple {
+                if changed_rules.contains(b"".as_slice())
+                    || obstructions::parents(name).any(|dir| changed_rules.contains(&dir.to_ascii_lowercase()))
+                {
+                    return Err(Error::unsupported("patch path below changed attributes"));
+                }
+                if name.rsplit(|&b| b == b'/').next().is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitattributes")) {
+                    changed_rules.insert(obstructions::parents(name).last().unwrap_or_default().to_ascii_lowercase());
+                }
+            }
             let attrs = match &mut cleaner {
                 Some(cleaner) => cleaner.checkout_attributes(name)?,
                 None => {
@@ -806,12 +816,15 @@ fn preflight<H: HashKind>(
                 }
             };
             style = opts.rules.style.resolve(attrs.get(b"whitespace"))?;
-            if opts.three
-                && (!matches!(attrs.get(b"conflict-marker-size"), Attribute::Unspecified)
-                    || !matches!(attrs.get(b"merge"), Attribute::Unspecified)
-                        && !(opts.favor == Favor::Union && matches!(attrs.get(b"merge"), Attribute::Value(b"union"))))
-            {
-                return Err(Error::unsupported("three-way attributes"));
+            if opts.three {
+                use fori_diff::merge::MergeDriver;
+                let selection = crate::merge::selection(&attrs, &ctx.repo.config, None)?;
+                marker_size = selection.marker_size;
+                favor = match selection.driver {
+                    MergeDriver::Text => opts.favor,
+                    MergeDriver::Union => Favor::Union,
+                    _ => return Err(Error::unsupported("three-way attributes")),
+                };
             }
             check_filter(&attrs)?;
             if opts.target != Target::Cached
@@ -823,7 +836,7 @@ fn preflight<H: HashKind>(
         if patch.after.or(patch.before) == Some(0o120000) {
             style = style.symlink();
         }
-        result.styles.push(style);
+        result.styles.push((style, favor, marker_size));
     }
     Ok(result)
 }
@@ -858,7 +871,7 @@ fn sparse_plan<H: HashKind>(
     Ok(sparse)
 }
 fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
-    let root = if options.target == Target::Cached { &ctx.cwd } else { ctx.root()? };
+    let root = if options.target == Target::Cached && !options.reject { &ctx.cwd } else { ctx.root()? };
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let target = options.target;
@@ -948,7 +961,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     let mut scratch = Vec::new();
     let mut checkout = |name: &[u8], bytes: &mut Vec<u8>| -> Result<()> {
         if let Some((smudge, eol)) = attrs.text.get(name) {
-            let id = fori_core::hash_object::<H>(fori_core::ObjectKind::Blob, bytes)?;
+            let id = fori_core::hash_object::<H>(ObjectKind::Blob, bytes)?;
             smudge.apply(id, bytes, &mut scratch, eol.convert(bytes))?;
         }
         Ok(())
@@ -975,6 +988,9 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
         && plan.changes.iter().any(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some()))
         && crate::rerere::enabled(ctx)?;
     if let Some(rules) = sparse {
+        if plan.completed > 0 {
+            return Err(Error::unsupported("partial application in a sparse directory"));
+        }
         return plan
             .finish(root, &options, |changes| index::publish_sparse(ctx, index, &store, &options, changes, &rules));
     }
@@ -985,9 +1001,31 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     } else {
         None
     };
-    // Rejected patches leave partial edits and .rej files unstaged.
-    if options.reject && plan.failed && target == Target::Both {
-        return plan.finish(root, &options, |changes| index::worktree(root, changes, &options.prefix, false).map(drop));
+    // A failed series never publishes its pending index. Successful operands
+    // still leave blobs, and cached rejects write only the reject files.
+    if plan.failed && (options.reject || plan.completed > 0) && (target != Target::Worktree || options.intent) {
+        let completed = plan.completed;
+        return plan.finish(root, &options, |changes| {
+            for change in changes.iter().take(completed) {
+                if !change.gitlink
+                    && let Some((data, _)) = &change.result
+                {
+                    if !options.intent {
+                        store.write(ObjectKind::Blob, data)?;
+                    } else if change.expected.is_none() {
+                        store.write(ObjectKind::Blob, b"")?;
+                    }
+                }
+            }
+            if target == Target::Cached {
+                for change in changes.iter().filter(|c| c.reject_file) {
+                    index::worktree(root, std::slice::from_ref(change), &options.prefix, false)?;
+                }
+            } else {
+                index::worktree(root, changes, &options.prefix, false)?;
+            }
+            Ok(())
+        });
     }
     plan.finish(root, &options, |changes| {
         index::publish(ctx, locked, &store, &options, changes)?;
@@ -1066,7 +1104,7 @@ fn prepare<H: HashKind>(
     store: Option<&fori_odb::ObjectStore<H>>,
     options: &mut Options,
     patches: &[parse::Patch<'_>],
-    styles: impl IntoIterator<Item = space::Style>,
+    styles: impl IntoIterator<Item = (space::Style, Favor, u16)>,
     mut load: impl FnMut(&parse::Patch<'_>, bool, &Options) -> Result<Option<Source>>,
 ) -> Result<Plan> {
     let mut plan = Plan::default();
@@ -1075,8 +1113,27 @@ fn prepare<H: HashKind>(
     let mut staged = HashMap::<Vec<u8>, usize>::new();
     let removals = obstructions::Removals::planned(patches);
     let cycle = !options.three && !options.reject && obstructions::permutation(patches);
-    for (patch, style) in patches.iter().zip(styles) {
+    let mut operand = None;
+    let mut start_operand = 0;
+    let mut overlap = false;
+    for (patch, (style, favor, marker_size)) in patches.iter().zip(styles) {
+        // Rejects stop after the failing operand, not after its first rejected hunk.
+        if options.multiple && operand.replace(patch.input).is_some_and(|prior| !std::ptr::eq(prior, patch.input)) {
+            if plan.failed && (!options.check || options.apply) {
+                break;
+            }
+            plan.operand_results(start_operand, options)?;
+            if options.check && !options.apply {
+                // Independent checks see the original preimage, not a simulated write.
+                staged.clear();
+                plan.changes.clear();
+            }
+            start_operand = plan.changes.len();
+            overlap = false;
+        }
         options.rules.style = style;
+        options.favor = favor;
+        options.marker_size = marker_size;
         let opts = &*options;
         if patch.gitlink() {
             if store.is_none() {
@@ -1111,7 +1168,19 @@ fn prepare<H: HashKind>(
         // A deletion followed by a fresh addition has no three-way base to carry forward.
         let recreate =
             patch.old.is_none() && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_none());
-        if (prior.is_some() || target.is_some()) && (opts.three && !recreate || opts.reject || patch.copy) {
+        overlap |= [prior, target].into_iter().flatten().any(|i| i < start_operand);
+        let sequential = opts.multiple
+            && patch.old == patch.new
+            && prior.is_some_and(|i| {
+                i < start_operand
+                    && plan
+                        .changes
+                        .get(i)
+                        .is_some_and(|c| !c.reject_file && c.sides.as_ref().is_none_or(|s| s.conflict.is_none()))
+            });
+        if (prior.is_some() || target.is_some())
+            && ((opts.three && !recreate || opts.reject) && !sequential || patch.copy)
+        {
             return Err(Error::unsupported("overlapping three-way, reject or copy patch"));
         }
         if patch.new != patch.old && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_some()) {
@@ -1141,23 +1210,24 @@ fn prepare<H: HashKind>(
         let start = plan.changes.len();
         let checkouts = plan.missing.len();
         plan.prepare(root, store, patch, opts, source)?;
-        if opts.multiple && opts.verbose {
-            plan.notes.append(&mut plan.results);
-        }
         if prior.is_some() {
             plan.missing.truncate(checkouts);
         }
-        if patches.len() > 1 && !opts.reject {
+        if patches.len() > 1 && (!opts.reject || opts.multiple) {
             let pending = plan.changes.split_off(start);
             for change in pending {
                 if let Some(&i) = staged.get(&change.name) {
                     let original = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
                     // A rename destination may have been seen before its
                     // source. Keep the destination and attach its old identity.
+                    if change.reject_file || original.reject_file {
+                        return Err(Error::unsupported("overlapping reject destination"));
+                    }
                     if cycle && change.result.is_none() {
                         original.expected = change.expected;
                     } else {
                         original.result = change.result;
+                        original.sides = change.sides;
                     }
                 } else {
                     staged.insert(change.name.clone(), plan.changes.len());
@@ -1167,7 +1237,17 @@ fn prepare<H: HashKind>(
         }
     }
     if plan.failed && options.multiple {
-        return Err(Error::unsupported("partial application across patch inputs"));
+        if overlap || options.three || !plan.missing.is_empty() || cycle {
+            return Err(Error::unsupported("partial application across dependent patch inputs"));
+        }
+        plan.completed = start_operand;
+        if !options.reject {
+            plan.changes.truncate(start_operand);
+            plan.results.clear();
+        }
+    }
+    if options.three {
+        plan.operand_results(start_operand, options)?;
     }
     plan.preflight()?;
     if options.target != Target::Cached && plan.changes.len() > 1 {

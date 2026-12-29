@@ -56,6 +56,7 @@ struct Headers {
     delsp: bool,
     charset: Vec<u8>,
     boundary: Option<Vec<u8>>,
+    patch_part: bool,
 }
 fn line(input: &[u8]) -> (&[u8], &[u8]) {
     let n = input.iter().position(|&b| b == b'\n').map_or(input.len(), |i| i + 1);
@@ -126,6 +127,8 @@ impl Headers {
                 b"content-transfer-encoding" => self.transfer = raw,
                 b"content-type" => {
                     let lower = raw.to_ascii_lowercase();
+                    self.patch_part =
+                        matches!(lower.split(|&b| b == b';').next(), Some(b"text/x-patch" | b"text/x-diff"));
                     if lower.starts_with(b"multipart/") {
                         let boundary = raw
                             .split(|&b| b == b';')
@@ -315,8 +318,10 @@ impl Mail {
         let input = primary.read(input.trim_ascii_start(), opts, false)?;
         let mut input = input;
         let multipart = primary.boundary.is_some();
+        let mut attachment = None;
         if let Some(boundary) = primary.boundary.take() {
             let mut part = None;
+            let mut first_part = None;
             let mut closed = false;
             let mut offset = 0;
             for line in input.split_inclusive(|&b| b == b'\n') {
@@ -328,6 +333,10 @@ impl Mail {
                             closed = true;
                             break;
                         }
+                        (b"", Some(start)) if first_part.is_none() => {
+                            first_part = input.get(start..offset);
+                            part = Some(offset + line.len());
+                        }
                         (b"", Some(_)) => return Err(Error::unsupported("multiple mail parts")),
                         _ => (),
                     }
@@ -336,6 +345,19 @@ impl Mail {
             }
             if !closed {
                 return Err(Error::invalid("missing closing mail boundary"));
+            }
+            if let Some(first) = first_part {
+                let mut headers = Headers::default();
+                let body = headers.read(input, opts, false)?;
+                if !headers.patch_part || headers.flowed || headers.boundary.is_some() {
+                    return Err(Error::unsupported("multiple mail parts"));
+                }
+                let patch = mime::body(body, &headers.transfer)?;
+                if !patch.starts_with(b"diff --git ") {
+                    return Err(Error::unsupported("non-patch attachment"));
+                }
+                attachment = Some(patch);
+                input = first;
             }
             let mut inner = Headers::default();
             input = inner.read(input, opts, false)?;
@@ -348,6 +370,12 @@ impl Mail {
             primary.delsp = inner.delsp;
         }
         let mut decoded = mime::body(input, &primary.transfer)?;
+        if let Some(patch) = attachment {
+            if primary.flowed || !decoded.ends_with(b"\n") {
+                return Err(Error::unsupported("flowed or incomplete attachment preamble"));
+            }
+            decoded.to_mut().extend_from_slice(&patch);
+        }
         if primary.flowed {
             let mut unfolded = Vec::with_capacity(decoded.len());
             for line in decoded.split_inclusive(|&b| b == b'\n') {

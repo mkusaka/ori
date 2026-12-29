@@ -789,23 +789,11 @@ impl Options {
             }
         }
         words.compile(ctx, config, &mut options)?;
-        if options.break_rewrites
-            && (options.words.is_some() || options.functions || !options.ignored.is_empty() || options.check)
-        {
-            return Err(Error::unsupported("break rewrites with hunk transforms"));
-        }
         options.pickaxe = search.compile()?;
-        if options.statuses.active()
-            && (options.break_rewrites
-                || options.pickaxe_all
-                || options.pickaxe.is_some() && options.statuses.all_or_none())
-        {
-            return Err(Error::unsupported("diff-filter with rewrite breaking or whole-changeset pickaxe"));
+        if options.pickaxe.is_some() && options.statuses.all_or_none() {
+            return Err(Error::unsupported("all-or-none pickaxe filter"));
         }
         options.pickaxe_all &= options.pickaxe.is_some();
-        if options.pickaxe_all && options.check {
-            return Err(Error::unsupported("pickaxe-all with check"));
-        }
         let no_output = suppressed
             && !options.patch
             && !options.summary()
@@ -924,8 +912,15 @@ impl Options {
                 return Err(Error::refused("--max-depth requires a tree comparison with raw or name output"));
             }
         }
-        if paths.needs_attributes() {
-            return Err(Error::unsupported("diff attribute pathspec"));
+        if paths.needs_attributes()
+            && (command != Command::Diff
+                || options.harder
+                || options.cached
+                || !matches!(revs.len(), 0 | 2)
+                || options.combined_tree
+                || ctx.is_none_or(|ctx| ctx.repo.layout.worktree.is_none()))
+        {
+            return Err(Error::unsupported("diff attribute pathspec outside worktree or two-tree comparison"));
         }
         if options.patch
             && let Some(value) = std::env::var_os("GIT_DIFF_OPTS")

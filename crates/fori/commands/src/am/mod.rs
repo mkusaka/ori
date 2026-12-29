@@ -520,7 +520,8 @@ fn execute<'a, H: HashKind>(
     }
     let record_resolution =
         matches!(opts.action, Action::Continue | Action::AllowEmpty) && crate::rerere::enabled(ctx)?;
-    let _guard = State::lock(ctx, current.as_ref())?;
+    let upkeep = crate::commit::Auto::settings(ctx)?;
+    let guard = State::lock(ctx, current.as_ref())?;
     if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
         return Err(Error::invalid("HEAD changed while preparing am"));
     }
@@ -553,10 +554,17 @@ fn execute<'a, H: HashKind>(
         conflict_advice,
         verify: !opts.no_verify,
     };
-    session.play(ctx, steps, &opts, invalid).map_err(|e| match e.reason() {
+    let status = session.play(ctx, steps, &opts, invalid).map_err(|e| match e.reason() {
         Reason::Unsupported(_) => Error::invalid("repository changed during am"),
         _ => e,
-    })
+    })?;
+    drop(guard);
+    if status == ExitStatus::Success
+        && let Some(auto) = upkeep
+    {
+        auto.notify::<H>(ctx, opts.quiet);
+    }
+    Ok(status)
 }
 fn refresh<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>) -> Result<()> {
     if let Some(path) = sequence::refresh_replay(ctx, objects)? {

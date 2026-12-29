@@ -746,6 +746,25 @@ def diff_drivers(r):
     yield step('diff', '--inter-hunk-context=-1')
 
 
+def combined_gitlink(r):
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    ids = []
+    for version in ('base', 'ours', 'theirs'):
+        if version == 'theirs':
+            r.setup('-C', 'sub', 'switch', '--detach', ids[0])
+        r.write('sub/f', version.encode() + b'\n')
+        r.setup('-C', 'sub', 'add', 'f')
+        r.setup('-C', 'sub', 'commit', '-qm', version)
+        ids.append(r.setup('-C', 'sub', 'rev-parse', 'HEAD').strip())
+    r.setup('update-index', '--index-info', data=b''.join(
+        b'160000 ' + oid + b' ' + str(stage).encode() + b'\tsub\n' for stage, oid in enumerate(ids, 1)))
+    yield step('diff', '--cc', '--raw')
+    yield step('diff', '-c', '--raw', '-z')
+    yield step('diff', '--cc', '--name-status')
+    yield step('diff', '--raw')
+    yield step('add', 'sub')
+
+
 def diff_conflicts(r):
     r.write('source', b'base\n')
     r.setup('add', 'source')
@@ -1035,6 +1054,141 @@ def everyday(r):
     yield step('-c', 'core.quotePath=false', 'commit', '-m', 'rename')
 
 
+def apply_inputs(r):
+    for path in ('a', 'b', 'c'):
+        r.write(path, b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for path in ('a', 'b', 'c'):
+        r.write(path, b'new ' + path.encode() + b'\n')
+        r.write(path + '.patch', r.setup('diff', '--', path))
+    r.setup('reset', '--hard')
+    yield step('apply', '--build-fake-ancestor=anc', '--stat', 'a.patch', 'b.patch')
+    yield step('apply', '--index', 'a.patch', '-', data=(r.root / 'b.patch').read_bytes())
+    r.setup('reset', '--hard')
+    r.write('b', b'local\n')
+    r.setup('commit', '-qam', 'diverge')
+    for flags in (('-3', '-v'), ('--reject', '--index'), ('--reject', '--cached'), ('--index',)):
+        yield step('apply', *flags, 'a.patch', 'b.patch', 'c.patch')
+        r.setup('reset', '--hard')
+        (r.root / 'b.rej').unlink(missing_ok=True)
+    r.write('.gitattributes', b'b conflict-marker-size=11\n')
+    yield step('apply', '-3', 'b.patch')
+    r.setup('reset', '--hard')
+    r.write('.gitattributes', b'b merge=union\n')
+    yield step('apply', '-3', 'b.patch')
+    r.setup('reset', '--hard')
+    r.write('new.patch', b'--- /dev/null\n+++ b/new\n@@ -0,0 +1 @@\n+hello\n')
+    yield step('apply', '--reject', '--intent-to-add', 'new.patch', 'b.patch')
+
+
+def am_upkeep(r):
+    r.write('f', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for value in ('one', 'two'):
+        r.write('f', value.encode() + b'\n')
+        r.setup('commit', '-qam', value)
+    series = r.setup('format-patch', '--stdout', '-2')
+    r.setup('reset', '--hard', 'HEAD~2')
+    # Populate the loose-object fanout sampled by automatic gc.
+    for body in ((b'32', b'119') if r.algo == 'sha1' else (b'166', b'189')):
+        assert r.setup('hash-object', '-w', '--stdin', data=body).startswith(b'17')
+    r.write('.git/hooks/pre-auto-gc', b'#!/bin/sh\ntest ! -d .git/rebase-apply && echo done >>notifications\nexit 1\n').chmod(0o755)
+    args = ('-c', 'maintenance.auto=true', '-c', 'maintenance.strategy=gc', '-c', 'maintenance.autoDetach=false',
+            '-c', 'gc.auto=1', 'am', '-q')
+    yield step(*args, data=series)
+    assert (r.root / 'notifications').read_bytes() == b'done\n'
+    yield step(*args, data=series)
+    assert (r.root / 'notifications').read_bytes() == b'done\n'
+    r.write('f', b'resolved\n')
+    r.setup('add', 'f')
+    yield step(*args, '--continue')
+    yield step(*args, '--skip')
+    assert (r.root / 'notifications').read_bytes() == b'done\ndone\n'
+
+
+def am_copy_rules(r):
+    r.write('source', b'content\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('copy', b'content\n')
+    r.setup('add', 'copy')
+    r.setup('commit', '-qm', 'copy')
+    r.write('dir/.gitattributes', b'*.txt text\n')
+    r.write('outside', b'other\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'independent rules')
+    mail = r.setup('format-patch', '--stdout', '--find-copies-harder', '-C', '-2')
+    assert b'copy from source' in mail
+    r.setup('reset', '--hard', 'HEAD~2')
+    yield step('am', data=mail)
+
+
+def patch_encoding(r):
+    for name in ('base', 'tip'):
+        r.write('f', name.encode() + b'\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', name)
+    raw = r.setup('cat-file', 'commit', 'HEAD').replace(b'\n\ntip', b'\nencoding ISO-8859-1\n\ncaf\xe9')
+    raw = raw.replace(b'author Test', b'author Fr\xe9d')
+    oid = r.setup('hash-object', '-t', 'commit', '-w', '--stdin', data=raw).strip()
+    r.setup('update-ref', 'refs/heads/latin', oid)
+    for config in ((), ('-c', 'i18n.logOutputEncoding=ISO-8859-1')):
+        yield step(*config, 'cherry', '-v', 'HEAD^', 'latin')
+        yield step(*config, 'range-diff', 'HEAD^..HEAD', 'HEAD^..latin')
+        yield step(*config, 'request-pull', 'HEAD^', '.', 'latin')
+
+
+def selected_mail(r):
+    r.write('a.rs', b'old\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for path in ('a.rs', 'b.txt', 'lib/c.rs'):
+        r.write(path, b'new\n')
+        r.setup('add', path)
+        r.setup('commit', '-qm', path)
+    for flags in ((), ('--cover-letter',), ('--base=HEAD~3',), ('--interdiff=HEAD~2',)):
+        yield step('format-patch', '--stdout', *flags, 'HEAD~3..HEAD', '--', '*.rs')
+    yield step('format-patch', '--stdout', '--cover-letter', 'HEAD~3..HEAD', '--', ':(glob)*.rs')
+    yield step('format-patch', '--stdout', '--attach=x', '--interdiff=HEAD~2', 'HEAD~3..HEAD')
+    yield step('format-patch', '--stdout', '--inline=x', '--range-diff=HEAD~3..HEAD~2', 'HEAD~3..HEAD')
+    mail = r.setup('format-patch', '--stdout', '--attach=x', '-1')
+    yield step('mailinfo', 'message', 'patch', data=mail)
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('am', data=mail)
+
+
+def diff_selection(r):
+    r.write('.gitattributes', b'*.txt diff=code\n')
+    r.write('a.txt', b'SECTION\n' + b'old\n' * 160)
+    r.write('b', b'old\n' * 3)
+    r.write('binary', b'old\0\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('a.txt', b'SECTION\n' + b'edited\n' * 160)
+    r.write('b', b'new\n' * 3)
+    r.write('binary', b'new\0\n')
+    yield step('diff', '--', ':(attr:diff=code)')
+    r.write('extra', b'added  \n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'next')
+    yield step('diff', 'HEAD^', 'HEAD', '--', ':(attr:diff=code)')
+    yield step('-c', 'diff.code.xfuncname=^SECTION', '-c', 'diff.code.textconv=cat', 'diff', 'HEAD^', 'HEAD')
+    yield step('-c', 'core.bigFileThreshold=4', 'diff', '--binary', 'HEAD^', 'HEAD', '--', 'b')
+    for flags in (('-B', '--word-diff'), ('-B', '-W'), ('-B', '--diff-filter=B'), ('-B', '--diff-filter=M'),
+                  ('-B', '--check'), ('-B', '-Iold|edited'),
+                  ('--pickaxe-all', '-Gedited', '--diff-filter=A'), ('--pickaxe-all', '-Gabsent', '--check'),
+                  ('--pickaxe-all', '-Gedited', '--check'), ('--text', '--stat', '--numstat', '-p')):
+        yield step('diff', *flags, 'HEAD^', 'HEAD')
+    yield step('diff', '--stat=160', '--stat-graph-width=110', 'HEAD^', 'HEAD')
+    for name in ('a', 'b', 'c'):
+        r.write('old/' + name, b'old\n')
+        r.write('new/' + name, b'new\n')
+    for flag in ('--skip-to=new/b', '--rotate-to=new/b'):
+        yield step('diff', '--no-index', flag, 'old', 'new')
+
+
 def indexed_rejects(r):
     r.write('f', b'old\n')
     r.setup('add', '.')
@@ -1299,6 +1453,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
          'patches.range-diff': range_diff, 'patches.format-link': format_link,
          'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
+         'patches.combined-gitlink': combined_gitlink,
          'patches.sparse-diff-index': sparse_diff_index, 'patches.patch-range': patch_range,
          'patches.diff-pair-options': diff_pair_options,
          'patches.path-cherry': path_cherry,
@@ -1317,6 +1472,12 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.filesystem': filesystem,
          'patches.builtin-attributes': builtin_attributes,
          'patches.algorithms': _patch_pairs.algorithms,
+         'patches.apply-inputs': apply_inputs,
+         'patches.am-upkeep': am_upkeep,
+         'patches.am-copy-rules': am_copy_rules,
+         'patches.selected-mail': selected_mail,
+         'patches.patch-encoding': patch_encoding,
+         'patches.diff-selection': diff_selection,
          'patches.indexed-rejects': indexed_rejects,
          'patches.verbose-apply': verbose_apply,
          'patches.mail-transport': mail_transport,

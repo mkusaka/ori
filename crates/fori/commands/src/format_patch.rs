@@ -22,7 +22,7 @@ struct Mail<'a> {
     cherry_pick: bool,
     topo: bool,
     encoding: &'a [u8],
-    paths: Vec<Vec<u8>>,
+    paths: &'a [OsString],
     multipart: Option<Multipart<'a>>,
     numbered_files: bool,
     suffix: &'a [u8],
@@ -107,7 +107,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         cherry_pick: false,
         topo: false,
         encoding: &encoding,
-        paths: Vec::new(),
+        paths: &[],
         multipart: attach
             .as_deref()
             .filter(|b| !b.is_empty())
@@ -348,10 +348,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         }
     }
     opts.comparison.cover = opts.comparison.cover.or(configured_cover);
-    if opts.comparison.interdiff.is_some()
-        && (opts.comparison.previous.is_some() || opts.multipart.is_some() || !paths.is_empty())
-    {
-        return Err(Error::unsupported("interdiff with range commentary, multipart or paths"));
+    if opts.comparison.interdiff.is_some() && opts.comparison.previous.is_some() {
+        return Err(Error::unsupported("interdiff with range commentary"));
     }
     if opts.comparison.factor.is_some() && opts.comparison.previous.is_none() {
         return Err(Error::invalid("the option '--creation-factor' requires '--range-diff'"));
@@ -393,8 +391,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     }
     if let Some(mime) = &opts.multipart {
         mime.validate()?;
-        if opts.graph || opts.comparison.previous.is_some() {
-            return Err(Error::unsupported("multipart graph or range commentary"));
+        if opts.graph {
+            return Err(Error::unsupported("multipart graph"));
         }
     }
     // Reserve the terminating NUL and keep at least the four-digit serial.
@@ -409,19 +407,10 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.signature = &file_bytes;
     }
     if !paths.is_empty() {
-        if opts.comparison.cover == Some(true)
-            || opts.comparison.auto_cover
-            || opts.comparison.previous.is_some()
-            || paths.iter().any(|p| p.as_bytes().iter().any(|b| b":*?[\\".contains(b)))
-        {
-            return Err(Error::unsupported("nonliteral or cover-letter patch paths"));
+        if opts.comparison.previous.is_some() {
+            return Err(Error::unsupported("range commentary with patch paths"));
         }
-        opts.paths = ctx
-            .repo
-            .config
-            .pathspec(&ctx.repo.layout.prefix, paths)?
-            .literal_prefixes()
-            .ok_or_else(|| Error::unsupported("patch paths"))?;
+        opts.paths = paths;
         opts.diff.push("--".into());
         opts.diff.extend_from_slice(paths);
     }
@@ -515,8 +504,15 @@ fn series<H: HashKind>(
     };
     let filter = crate::log::MessageFilter::messages(ctx, &opts.grep)?;
     let mut remaining = opts.limit.unwrap_or(usize::MAX);
-    let mut walk_opts =
-        Options { max_count: opts.limit.filter(|_| filter.is_none()), paths: opts.paths.clone(), ..Default::default() };
+    let mut walk_opts = Options { max_count: opts.limit.filter(|_| filter.is_none()), ..Default::default() };
+    if !opts.paths.is_empty() {
+        let spec = ctx.repo.config.pathspec(&ctx.repo.layout.prefix, opts.paths)?;
+        if let Some(paths) = spec.literal_prefixes() {
+            walk_opts.paths = paths;
+        } else {
+            crate::rev_list::filter_paths(&mut history, &store, spec.into());
+        }
+    }
     if opts.topo {
         walk_opts.order = fori_history::Order::Topo;
     }
@@ -550,6 +546,7 @@ fn series<H: HashKind>(
     let mut splits = Vec::new();
     let mut ids = Vec::new();
     let mut base = None;
+    let mut contiguous = true;
     let mut signed = Vec::new();
     let signoff = if opts.signoff {
         let actor = ctx.repo.config.committer()?;
@@ -702,6 +699,7 @@ fn series<H: HashKind>(
                 }
                 content.push(b'\n');
             }
+            contiguous &= ids.is_empty() || base == Some(id);
             base = commit.parents().next();
             ids.push(id);
             series.try_reserve(1).map_err(|_| Error::invalid("patch series allocation"))?;
@@ -728,10 +726,16 @@ fn series<H: HashKind>(
     {
         return Err(Error::unsupported("patch filename length or truncated serial number"));
     }
-    let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
+    // A pruned series with several boundaries has no single cover diffstat.
+    let cover_base = base.filter(|_| opts.paths.is_empty() || contiguous);
+    let cover = comparison::prepare(ctx, opts, &mut series, &ids, cover_base, minimum)?;
     if let Some(name) = opts.base
         && let Some((_, _, content)) = series.last_mut()
     {
+        // Prerequisites include changes outside the selected pathspec.
+        if !opts.paths.is_empty() {
+            history = ranges::history(ctx, &store)?;
+        }
         let info = comparison::base_info(ctx, &store, &mut history, &ids, name, opts.optional_base)?;
         let end = if opts.signature.is_empty() || opts.multipart.is_some() && !cover {
             content.len()

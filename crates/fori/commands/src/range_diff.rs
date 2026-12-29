@@ -194,14 +194,14 @@ fn read<H: HashKind>(
     let mut walk = history.excluding(&selection.tips, &selection.negative, opts)?;
     let mut page = Page::default();
     let mut scratch = Vec::new();
+    let output = crate::log::Encoding::configured(&ctx.repo.config)?;
+    let mut converted = Vec::new();
     let mut series = Vec::new();
     let mut body = Vec::new();
     while walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
+            let raw = output.convert(Commit::<H>::parse(raw)?.encoding(), raw, &mut converted)?;
             let commit = Commit::<H>::parse(raw)?;
-            if commit.encoding().is_some_and(|e| !e.eq_ignore_ascii_case(b"utf-8")) {
-                return Err(Error::unsupported("range-diff encoding"));
-            }
             let author = Person::parse(raw, b"author ");
             let mut full = b" ## Metadata ##\nAuthor: ".to_vec();
             full.extend_from_slice(author.name);

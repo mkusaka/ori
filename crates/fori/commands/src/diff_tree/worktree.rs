@@ -132,7 +132,9 @@ pub(super) fn compare<H: HashKind>(
                 // A staged delta without a physical slot can also be a skipped leaf.
                 output.push(Change { before: old, after, path: key, unmerged: false })?;
             }
-            let matched = if e.mode == 0o160000 {
+            let matched = if output.paths.needs_attributes() {
+                output.paths.matches(path, Some(&cleaner.checkout_attributes(path)?))?
+            } else if e.mode == 0o160000 {
                 output.paths.matches_directory(path, false)?
             } else {
                 output.paths.matches(path, None)?
@@ -162,7 +164,8 @@ pub(super) fn compare<H: HashKind>(
                     conflict.extend_from_slice(path);
                     combined = false;
                 }
-                if tree.is_none() && output.opts.patch && output.opts.worktree_stage.is_none() {
+                let combined_names = output.opts.combined_tree && output.opts.names != super::Names::None;
+                if tree.is_none() && (output.opts.patch || combined_names) && output.opts.worktree_stage.is_none() {
                     if output.opts.rotate.is_some()
                         || output.opts.statuses.all_or_none()
                         || !output.opts.anchors.is_empty()
@@ -179,7 +182,10 @@ pub(super) fn compare<H: HashKind>(
                         let parents = [ours, theirs].map(|side| Item { mode: side.mode, id: side.id });
                         bytes.clear();
                         let mode = if let Observation::Present(f) = obs {
-                            if f.mode & 0o170000 == 0o040000 && parents.iter().any(|p| p.mode == 0o160000) {
+                            let gitlink = f.mode & 0o170000 == 0o040000 && parents.iter().any(|p| p.mode == 0o160000);
+                            if combined_names {
+                                if gitlink { 0o160000 } else { working::mode(&f, Some(e.mode), policy)? }
+                            } else if gitlink {
                                 // The worktree side of a combined patch has a null
                                 // header ID, even when its payload names a child HEAD.
                                 let id = crate::ls_files::gitlink::<H>(repo, overrides, path)?.unwrap_or_else(Id::null);

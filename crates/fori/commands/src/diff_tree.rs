@@ -479,12 +479,15 @@ impl Options {
 }
 impl<H: HashKind> Output<'_, H> {
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
+        self.push_with_attrs(c, None)
+    }
+    fn push_with_attrs(&mut self, c: Change<'_, H>, attrs: Option<&fori_repo::Resolved<'_>>) -> Result<()> {
         let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
-        let matched = if directory || gitlink {
+        let matched = if (directory || gitlink) && attrs.is_none() {
             self.paths.matches_directory(c.path, directory)?
         } else {
-            self.paths.matches(c.path, None)?
+            self.paths.matches(c.path, attrs)?
         };
         if !matched {
             return Ok(());
@@ -596,7 +599,7 @@ impl<H: HashKind> Output<'_, H> {
                 return Ok(());
             }
         }
-        let needed = if opts.break_rewrites && opts.detection != Detection::Off {
+        let needed = if opts.break_rewrites && (opts.detection != Detection::Off || opts.statuses.active()) {
             self.queue.detect_rewrites(self.store, opts)?
         } else {
             self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?
@@ -978,6 +981,13 @@ fn compare<H: HashKind>(
             let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
             staged(&stage::Store(&store), before, &index.index, intent, |c| output.push(c))?;
         }
+    } else if paths.needs_attributes() {
+        let index = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+        let mut source =
+            fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(drop))?;
+        opts.walk(&DisplayTrees(&store), before, after, |c| {
+            output.push_with_attrs(c, Some(&source.checkout_attributes(c.path)?))
+        })?;
     } else if let Some(levels) = opts.tree_levels {
         fori_diff::tree_to_tree_bounded(
             &DisplayTrees(&store),
