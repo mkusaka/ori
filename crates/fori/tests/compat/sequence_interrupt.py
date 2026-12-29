@@ -158,6 +158,8 @@ def check_retry(base, trace, kind):
     for command in ('cherry-pick', 'revert'):
         for action in ('--skip', '--continue'):
             check_torn_receipt(base/command/action, kind, command, action)
+    check_apply_receipts(base/'apply', kind)
+    check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
     check_late_message_lock(base/'late-message', kind)
     check_message_lock(base/'skip', kind, '--skip')
@@ -167,6 +169,65 @@ def check_retry(base, trace, kind):
     check_pending_merge_locks(base/'conflict', kind, True)
     if kind.endswith('-files'):
         check_pop_drop_lock(base/'drop', kind)
+
+
+def check_late_apply_head(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, 'apply')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    # A new operation ref after am_next does not belong to the finishing rebase.
+    r.write('.git/hooks/post-rewrite', b'#!/bin/sh\ngit update-ref REBASE_HEAD main\n').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--skip'])
+    assert code and b'REBASE_HEAD' in err and (r.root/'.git/rebase-apply').is_dir(), err
+    assert r.setup('rev-parse', 'REBASE_HEAD') == r.setup('rev-parse', 'main')
+    r.setup('fsck', '--strict')
+
+
+def check_apply_receipts(base, kind):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, 'apply')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    journal = r.root/'.git/rebase-apply'
+    source = r.setup('rev-parse', 'REBASE_HEAD')
+    assert (journal/'0002').read_bytes().startswith(b'From ' + source.strip() + b' ')
+
+    def refused(action):
+        before = r.state(raw=True)
+        code, _, err = r.call(TOOLS[1], ['rebase', action])
+        assert code and b'not supported by fori' not in err and r.state(raw=True) == before, err
+        return err
+
+    # No counter may silently select a different mail or imply completion.
+    for name, replacement in [('next', None), ('next', b''), ('next', b'3\n'), ('next', b'4\n'),
+                              ('last', b'1\n'), ('original-commit', b''), ('author-script', b''), ('abort-safety', source)]:
+        path = journal/name
+        old = path.read_bytes()
+        if replacement is None:
+            path.unlink()
+        else:
+            path.write_bytes(replacement)
+        refused('--skip')
+        path.write_bytes(old)
+
+    # A failed abort may already have restored all later changes into the index.
+    r.setup('read-tree', '--reset', '-u', 'topic')
+    assert b'interrupted abort' in refused('--continue')
+    r.setup('update-ref', 'REBASE_HEAD', 'topic')
+    refused('--skip')
+    r.setup('update-ref', '-d', 'REBASE_HEAD')
+    lock = r.root/'.git/REBASE_HEAD.lock'
+    with lock.open('xb') as peer:
+        peer.write(b'foreign')
+    assert b'REBASE_HEAD.lock' in refused('--skip') and lock.read_bytes() == b'foreign'
+    lock.unlink()
+    # am can stop between writing original-commit and publishing REBASE_HEAD.
+    (journal/'final-commit').unlink()
+    refused('--continue')
+    code, _, err = r.call(TOOLS[1], ['rebase', '--skip'])
+    assert not code and not journal.exists(), err
+    assert r.setup('log', '--format=%s', 'main..topic') == b'third\nfirst\n'
+    assert (r.root/'file').read_bytes() == b'opposing edit\n' and (r.root/'three').read_bytes() == b'third\n'
+    r.setup('fsck', '--strict')
 
 
 def check_replay_messages(base, kind):

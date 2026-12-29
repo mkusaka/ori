@@ -161,7 +161,7 @@ fn dequote(mut input: &[u8]) -> Option<Vec<u8>> {
     }
 }
 
-fn script_author(script: &[u8]) -> Option<Vec<u8>> {
+pub(super) fn script_author(script: &[u8]) -> Option<Vec<u8>> {
     let (mut name, mut email, mut date) = (None, None, None);
     if script.contains(&0) {
         return None;

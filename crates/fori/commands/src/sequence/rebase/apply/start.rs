@@ -56,10 +56,14 @@ impl Series {
             budget.charge(raw.len())?;
             envelopes.push(raw);
             let Some(pick) = chain.picks.get(i) else { continue };
-            if matches!(pick.commit, Outcome::Drop | Outcome::Empty(_)) {
+            if matches!(pick.commit, Outcome::Empty(_)) {
                 return Err(Error::unsupported("empty apply patch"));
             }
-            mails.push(Mail::prepare(ctx, machine, id, &pick.plan, quiet, &mut buf, &mut budget)?);
+            let mail = Mail::prepare(ctx, machine, id, &pick.plan, quiet, &mut buf, &mut budget)?;
+            if matches!(pick.commit, Outcome::Drop) {
+                mail.check_redundant(machine, &pick.plan)?;
+            }
+            mails.push(mail);
         }
         Ok(Self { mails, envelopes, quiet })
     }
@@ -110,6 +114,17 @@ impl Mail {
         .render(machine.objects, machine.minimum, Some(step.base), original.tree, &mut patch)?;
         budget.charge(patch.len())?;
         Ok(Self { script, author, patch })
+    }
+
+    pub(super) fn check_redundant<H: HashKind>(
+        &self,
+        machine: &Replay<'_, H>,
+        step: &super::plan::Prepared<H>,
+    ) -> Result<()> {
+        if self.patch.is_empty() || !machine.opts.patch.is_empty() || !step.output.is_empty() {
+            return Err(Error::unsupported("empty or transformed apply patch"));
+        }
+        Ok(())
     }
 
     pub(super) fn stage<H: HashKind>(
@@ -191,6 +206,12 @@ impl<H: HashKind> Session<'_, H> {
                 Apply::save(ctx, "onto", format!("{onto}\n").as_bytes())?;
                 return super::conflict::stop(ctx, machine, tree, &step, id, i.saturating_add(1));
             }
+            let number = i.saturating_add(1);
+            if matches!(pick.commit, Outcome::Drop) {
+                super::conflict::already_applied(ctx, machine, &step, id, series.quiet)?;
+                super::advance(ctx, machine, number, tip, Some(id), None)?;
+                continue;
+            }
             if !switch::transition(
                 ctx,
                 machine.objects,
@@ -204,19 +225,14 @@ impl<H: HashKind> Session<'_, H> {
             super::conflict::clean(ctx, machine, &step, series.quiet)?;
             tree = step.merged.root;
             tip = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)?;
-            rebase::rewrite(&mut rewritten, id, tip);
-            Apply::save(ctx, "rewritten", &rewritten)?;
-            for name in ["author-script", "final-commit", "original-commit"] {
-                state::discard(ctx, &format!("rebase-apply/{name}"))?;
-            }
-            state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
-            Apply::save(ctx, "abort-safety", format!("{tip}\n").as_bytes())?;
-            Apply::save(ctx, "next", format!("{}\n", i.saturating_add(2)).as_bytes())?;
+            super::advance(ctx, machine, number, tip, Some(id), Some((id, &mut rewritten)))?;
         }
-        notes.publish(ctx, machine.refs, machine.objects, &rewritten, "Notes added by 'git notes copy'")?;
-        let _ = ctx.hook(Hook::Rebased(&rewritten));
+        if !rewritten.is_empty() {
+            notes.publish(ctx, machine.refs, machine.objects, &rewritten, "Notes added by 'git notes copy'")?;
+            let _ = ctx.hook(Hook::Rebased(&rewritten));
+        }
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
-        state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
+        super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;
         state::finish_merge(ctx, machine.refs)?;
         super::finish::<H>(ctx, dir)?;
         Ok(ExitStatus::Success)
