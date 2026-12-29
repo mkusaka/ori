@@ -27,6 +27,9 @@ jobs:
             df -h . "$RUNNER_TEMP" "$HOME"
             xcodebuild -version
           else
+            . /etc/os-release
+            echo "Linux image: $ID $VERSION_ID"
+            test "$ID:$VERSION_ID" = ubuntu:24.04
             nproc
             free -h
             df -hT . "$RUNNER_TEMP" "$HOME"
