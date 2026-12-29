@@ -93,6 +93,10 @@ class Handler(BaseHTTPRequestHandler):
                                 input=data, capture_output=True, timeout=15)
         raw, body = result.stdout.split(b'\r\n\r\n', 1)
         headers = dict(line.split(': ', 1) for line in raw.decode().split('\r\n'))
+        if getattr(r, 'thin', None) and suffix == 'git-upload-pack' and b'000dpackfile\n' in body:
+            prefix, section, _ = body.partition(b'000dpackfile\n')
+            body = prefix + section + f'{len(r.thin)+5:04x}'.encode() + b'\x01' + r.thin + b'0000'
+            r.thin = None
         if getattr(r, 'break_ready', False) and suffix == 'git-upload-pack' and b'ready\n0001' in body:
             r.broke_ready = True
             body = body.replace(b'ready\n0001', b'ready\n0000', 1)
@@ -319,6 +323,75 @@ def shallow(r):
         assert r.setup('-C', '../batch', 'rev-list', '--count', 'HEAD') == b'1\n'
 
 
+def filtered_peer(r):
+    peer(r)
+    r.setup('-C', '../peer/.git', 'config', 'uploadpack.allowfilter', 'true')
+    r.setup('-C', '../peer/.git', 'config', 'uploadpack.allowanysha1inwant', 'true')
+    r.requests = []
+
+
+def checkout_tree(r):
+    filtered_peer(r)
+    tip = r.setup('rev-parse', 'HEAD')
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip()
+    r.thin = r.setup('pack-objects', '--stdout', data=tip)
+    with backend(r) as url:
+        yield step('-c', 'protocol.version=2', 'clone', '-q', '--filter=blob:none', url, '../copy')
+        assert r.thin is None and sum(b'want ' + tree in req for req in r.requests) == 1
+        assert r.setup('-C', '../copy', 'rev-parse', 'HEAD') == tip
+        assert (r.base/'copy/a').read_bytes() == b'first\n'
+        r.setup('--no-lazy-fetch', '-C', '../copy', 'fsck', '--strict')
+
+
+def tagged_blob(r, *flags):
+    filtered_peer(r)
+    blob = r.setup('hash-object', '-w', '--stdin', data=b'outside checkout\n').strip()
+    r.setup('tag', '-a', '-m', 'message', 'payload', blob)
+    r.setup('push', '-q', '../peer/.git', 'payload')
+    # Omit the tagged blob even though it is not reachable from a tree.
+    objects = ['HEAD', 'payload']
+    if flags:
+        objects.append('HEAD^{tree}')
+    r.thin = r.setup('pack-objects', '--stdout', data=r.setup('rev-parse', *objects))
+    tree = r.setup('rev-parse', 'HEAD^{tree}').strip()
+    dest = '../copy/.git' if '--bare' in flags else '../copy'
+    with backend(r) as url:
+        yield step('-c', 'protocol.version=2', 'clone', '-q', *flags, '--filter=blob:none', url, dest)
+        assert r.thin is None and sum(b'want ' + blob in req for req in r.requests) == 1
+        assert sum(b'want ' + tree in req for req in r.requests) == (not flags)
+        assert r.setup('--no-lazy-fetch', '-C', dest, 'rev-parse', 'payload^{blob}').strip() == blob
+        assert r.setup('--no-lazy-fetch', '-C', dest, 'cat-file', 'blob', blob) == b'outside checkout\n'
+        if flags:
+            assert not (r.base/'copy/a').exists()
+        else:
+            assert (r.base/'copy/a').read_bytes() == b'first\n'
+        r.setup('--no-lazy-fetch', '-C', dest, 'fsck', '--strict')
+
+
+def filtered_delta(r):
+    filtered_peer(r)
+    original = b'base line\n' * 100
+    r.write('data', original)
+    r.setup('add', 'data')
+    r.setup('commit', '-qm', 'base')
+    r.setup('push', '-q', '../peer/.git', 'main')
+    base = r.setup('rev-parse', 'HEAD:data').strip()
+    with backend(r) as url:
+        r.setup('clone', '-q', '--no-checkout', '--filter=blob:none', url, '../copy')
+        # Compare the repaired pack byte-for-byte without compressor-specific matches.
+        r.setup('-C', '../copy', 'config', 'core.compression', '0')
+        r.write('data', original + b'new line\n')
+        r.setup('commit', '-qam', 'next')
+        r.setup('push', '-q', '../peer/.git', 'main')
+        r.thin = r.setup('pack-objects', '--thin', '--stdout', '--revs', data=b'HEAD\n^HEAD^\n')
+        assert bytes.fromhex(base.decode()) in r.thin
+        r.requests = []
+        yield step('-C', '../copy', '-c', 'protocol.version=2', 'fetch', '-q', 'origin')
+        assert r.thin is None and sum(b'want ' + base in req for req in r.requests) == 1
+        assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
+        assert r.setup('--no-lazy-fetch', '-C', '../copy', 'cat-file', 'blob', 'origin/main:data') == original + b'new line\n'
+
+
 def revisions(r):
     peer(r)
     for i in range(1, 4):
@@ -385,5 +458,10 @@ def bad_refs(r):
 
 
 cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow, 'http.revisions': revisions,
+         'http.checkout-tree': checkout_tree,
+         'http.tagged-blob': tagged_blob,
+         'http.tagged-bare': lambda r: tagged_blob(r, '--bare'),
+         'http.tagged-no-checkout': lambda r: tagged_blob(r, '--no-checkout'),
+         'http.filtered-delta': filtered_delta,
          'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata, 'http.ready': ready,
          'http.redirected': redirected, 'http.bundles': bundles, 'http.direct': direct, 'http.bearer': bearer, 'http.advertised': advertised_bundle, 'http.get': get_resource}

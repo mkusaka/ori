@@ -22,6 +22,7 @@ pub(crate) struct Options<'a, 'out> {
     pub(crate) refetch: bool,
     pub(crate) deepen_backfill: bool,
     pub(crate) existing_promises: bool,
+    pub(crate) checkout_commit: Option<&'a [u8]>,
     keep: Keep,
     unpack_limit: u32,
     source: Source,
@@ -174,6 +175,7 @@ pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool)
         refetch: false,
         deepen_backfill: false,
         existing_promises: false,
+        checkout_commit: None,
         keep,
         unpack_limit,
         source: Source::Fetch,
@@ -520,8 +522,12 @@ fn receive<H: HashKind>(
         dated.sort_unstable();
         offers.extend(dated.into_iter().map(|(_, id)| id));
     }
-    let links =
-        if filtered && !unfiltered && options.filter.omits_trees() { Check::TreePromises } else { Check::Normal };
+    let links = if filtered && !unfiltered {
+        // Only a mapped fetch may request bases. Raw lazy wants must not recurse.
+        Check::Filtered { trees: options.filter.omits_trees(), mapped: !rows.is_empty() }
+    } else {
+        Check::Normal
+    };
     let stream = if unfiltered {
         for id in std::mem::take(&mut session.shallow) {
             boundary.change(id, true).map_err(transport_error)?;
@@ -678,8 +684,30 @@ impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for BlobFilterLinks<'_, C>
     }
 }
 
+// Clone verifies and fills this commit's root tree before publishing any refs.
+struct CheckoutTree<'a, C> {
+    links: &'a mut C,
+    commit: &'a [u8],
+    selected: bool,
+}
+
+impl<H: HashKind, C: Connectivity<H>> Connectivity<H> for CheckoutTree<'_, C> {
+    fn received(&mut self, id: Id<H>, kind: fori_core::ObjectKind, body: Option<&[u8]>) {
+        self.selected = kind == fori_core::ObjectKind::Commit && id.as_bytes() == self.commit;
+        self.links.received(id, kind, body);
+    }
+
+    fn check(&mut self, id: &Id<H>, expected: fori_core::ObjectKind) -> Result<()> {
+        if self.selected { TreePromises(self.links).check(id, expected) } else { self.links.check(id, expected) }
+    }
+
+    fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
+        self.links.check_parent(commit, parent)
+    }
+}
+
 #[test]
-fn tree_promises_only_cover_missing_tree_links() {
+fn tree_promises_only_cover_missing_tree_links() -> Result<()> {
     use fori_core::{ObjectKind, Reason, Sha1};
     struct Missing;
     impl Connectivity<Sha1> for Missing {
@@ -697,6 +725,19 @@ fn tree_promises_only_cover_missing_tree_links() {
     assert!(blobs.check(&id, ObjectKind::Blob).is_ok());
     assert!(blobs.check(&id, ObjectKind::Tree).is_err());
     assert!(blobs.check_parent(&id, &id).is_err());
+
+    let head = Id::<Sha1>::parse(b"1111111111111111111111111111111111111111")?;
+    let mut links = CheckoutTree { links: &mut Missing, commit: head.as_bytes(), selected: false };
+    assert!(links.check(&id, ObjectKind::Tree).is_err());
+    links.received(head, ObjectKind::Commit, None);
+    assert!(links.check(&id, ObjectKind::Tree).is_ok());
+    assert!(links.check_parent(&head, &id).is_err());
+    assert!(links.check(&id, ObjectKind::Blob).is_err());
+    links.received(id, ObjectKind::Commit, None);
+    assert!(links.check(&id, ObjectKind::Tree).is_err());
+    links.received(head, ObjectKind::Tree, None);
+    assert!(links.check(&id, ObjectKind::Tree).is_err());
+    Ok(())
 }
 
 fn fetch_diagnostic<H: HashKind>(error: Error) -> Error {
@@ -785,7 +826,7 @@ pub(crate) fn http_fetch(ctx: &mut Context<'_>, args: &[std::ffi::OsString]) -> 
 enum Check<'a, 'b, H: HashKind> {
     Normal,
     BlobFilter,
-    TreePromises,
+    Filtered { trees: bool, mapped: bool },
     Track(&'a mut super::shallow::Links<'b, H>),
 }
 
@@ -830,8 +871,20 @@ fn install<'a, H: HashKind>(
         let result = pack.verify(&mut &*store)?.install()?;
         options.uri_guards.borrow_mut().extend(result.guard);
     }
-    let tree_promises = matches!(check, Check::TreePromises);
     let blob_filter = matches!(check, Check::BlobFilter);
+    let tree_promises = matches!(check, Check::Filtered { trees: true, .. });
+    let checkout = options.checkout_commit.filter(|_| matches!(check, Check::Filtered { mapped: false, .. }));
+    let mapped = matches!(check, Check::Filtered { mapped: true, .. });
+    let recover = |ids: &mut dyn Iterator<Item = Id<H>>| {
+        if !options.existing_promises && !mapped {
+            return Ok(None);
+        }
+        let bases = promises::Promises::new(store, ()).delta_bases(ids)?;
+        if super::promisor::ensure(options.ctx, store, bases)? {
+            return options.ctx.objects().map(Some);
+        }
+        Ok(None)
+    };
     let mut untracked;
     let links = if let Check::Track(links) = check {
         if keep {
@@ -843,19 +896,15 @@ fn install<'a, H: HashKind>(
         &mut untracked
     };
     let verified = if options.existing_promises {
-        incoming.verify_with_bases(&mut promises::Promises::new(store, links), Some(wants), |ids| {
-            let bases = promises::Promises::new(store, ()).delta_bases(ids)?;
-            if super::promisor::ensure(options.ctx, store, bases)? {
-                return options.ctx.objects().map(Some);
-            }
-            Ok(None)
-        })
+        incoming.verify_with_bases(&mut promises::Promises::new(store, links), Some(wants), recover)
     } else if blob_filter {
         incoming.verify_tips(&mut BlobFilterLinks(links), wants)
     } else if tree_promises {
-        incoming.verify_tips(&mut TreePromises(links), wants)
+        incoming.verify_with_bases(&mut TreePromises(links), Some(wants), recover)
+    } else if let Some(commit) = checkout {
+        incoming.verify_tips(&mut CheckoutTree { links, commit, selected: false }, wants)
     } else {
-        incoming.verify_tips(links, wants)
+        incoming.verify_with_bases(links, Some(wants), recover)
     }
     .map_err(fetch_diagnostic::<H>)?;
     if loose {

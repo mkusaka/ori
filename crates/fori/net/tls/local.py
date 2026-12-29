@@ -27,6 +27,18 @@ def partial():
     run('-C', source, 'add', '.')
     run('-C', source, 'commit', '-qm', 'base')
     tree = run('-C', source, 'rev-parse', 'HEAD^{tree}')
+    blob = run('-C', source, 'rev-parse', 'HEAD:0')
+    base['GIT_INTERNAL_LAZY_FETCH_DEPTH'] = '5'
+    args = ('clone', '-q', '--filter=blob:none', source.as_uri(), 'limited')
+    err = run(*args, exe=cli, trace='limit', fail=True)
+    assert b'too many nested lazy fetches' in err
+    assert b'want ' + blob not in (root / 'limit').read_bytes()
+    assert not (root / 'limited').exists()
+    base['GIT_INTERNAL_LAZY_FETCH_DEPTH'] = '4'
+    run(*args, exe=cli, trace='retry')
+    assert b'want ' + blob in (root / 'retry').read_bytes()
+    assert (root / 'limited/0').read_bytes() == (source / '0').read_bytes()
+    del base['GIT_INTERNAL_LAZY_FETCH_DEPTH']
     run('clone', '--bare', '--filter=tree:0', source.as_uri(), 'thin')
     run('-C', source, 'branch', 'side')
     for i in range(2):

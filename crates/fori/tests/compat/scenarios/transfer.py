@@ -2591,6 +2591,24 @@ def alternate_command(r):
     yield step('-C', '../copy', 'rev-list', '--alternate-refs')
 
 
+def inherited_clone(r):
+    seed(r)
+    r.setup('clone', '-q', '.', '../source')
+    r.setup('-C', '../source', 'commit', '--allow-empty', '-qm', 'source only')
+    tip = r.setup('-C', '../source', 'rev-parse', 'HEAD')
+    assert tip != r.setup('rev-parse', 'HEAD')
+    admin = r.root/'.git/modules/child'
+    admin.parent.mkdir()
+    r.env['GIT_TEMPLATE_DIR'] = str(r.write('../templates/description', b'child\n').parent)
+    r.env['GIT_DIR'] = '.git'
+    yield step('clone', '--no-checkout', '--separate-git-dir', str(admin), '--',
+               str(r.base/'source'), str(r.base/'child'))
+    del r.env['GIT_DIR']
+    assert r.setup('-C', '../child', 'rev-parse', 'HEAD') == tip
+    assert (r.base/'child/.git').read_text().strip() == 'gitdir: ' + str(admin)
+    r.setup('-C', '../child', 'fsck', '--full', '--strict')
+
+
 def helper_clone(r):
     seed(r)
     r.env['GIT_DIR'] = '.git'
@@ -3377,6 +3395,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.prune-preview': prune_preview,
          'transfer.alternate-command': alternate_command,
          'transfer.separate-clone': helper_clone,
+         'transfer.inherited-clone': inherited_clone,
          'push.mismatch': push_mismatch,
          'push.signal': push_signal,
          'push.colour': push_colour,

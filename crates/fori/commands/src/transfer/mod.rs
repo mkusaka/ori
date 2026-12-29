@@ -205,7 +205,7 @@ pub(crate) fn open_upload(
     open_at_depth(config, cwd, url, upload, family, None)
 }
 
-fn open_at_depth(
+pub(crate) fn open_at_depth(
     config: &Config,
     cwd: &Path,
     url: &[u8],

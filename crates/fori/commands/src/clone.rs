@@ -463,11 +463,19 @@ fn prepare<'a>(
             // Local clone checks ownership of the source git directory,
             // not its worktree. Resolve a gitfile without probing parents.
             // Keep the unsuffixed spelling for the remote URL.
+            let inherited = opts.init.separate.is_some() && std::env::var_os("GIT_DIR").is_some();
+            if inherited
+                && ["GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"]
+                    .iter()
+                    .any(|name| std::env::var_os(name).is_some())
+            {
+                return Err(Error::unsupported("separate clone with repository path overrides"));
+            }
             let probe = |dir: &Path| match Repository::resolve_git_dir(cwd, &dir.join(".git"))? {
-                Some(git) => Ok(Some(git)),
-                None => Repository::resolve_git_dir(cwd, dir),
+                Some(git) => Ok(Some((git, inherited.then(|| dir.to_owned())))),
+                None => Repository::resolve_git_dir(cwd, dir).map(|found| found.map(|git| (git, None))),
             };
-            let source = match probe(&dir)? {
+            let (source, worktree) = match probe(&dir)? {
                 Some(git) => git,
                 None => {
                     let mut suffixed = dir.into_os_string();
@@ -476,7 +484,10 @@ fn prepare<'a>(
                 }
             };
             let source_args = reference::protected(cwd, config, overrides);
-            let repo = if opts.init.ref_uri.is_some() {
+            let repo = if let Some(root) = worktree {
+                // A submodule helper's GIT_DIR describes the caller, not the clone source.
+                Repository::discover_child(&root, &source_args)?
+            } else if opts.init.ref_uri.is_some() {
                 let repo = Repository::discover_before_init(
                     &source,
                     &fori_repo::DiscoverOptions { overrides: &source_args, ..Default::default() },
@@ -485,8 +496,8 @@ fn prepare<'a>(
                     return Err(Error::unsupported("alternate reference clone source"));
                 }
                 repo
-            } else if opts.init.separate.is_some() && std::env::var_os("GIT_DIR").is_some() {
-                // A submodule helper's GIT_DIR belongs to the caller, not the clone source.
+            } else if inherited {
+                // Bare sources have no child worktree to discover.
                 Repository::discover_with(
                     &source,
                     &fori_repo::DiscoverOptions {
@@ -1054,6 +1065,9 @@ fn download<'a, H: HashKind>(
         if !opts.alternates.is_empty() {
             crate::rev_list::alternate_refs(&ctx, &store, &mut haves)?;
         }
+        if opts.filter.is_some() && !bare && !opts.no_checkout {
+            options.checkout_commit = head.as_ref().map(Id::as_bytes);
+        }
         let pack =
             receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.iter().copied(), haves)
                 .map_err(|error| match error.reason() {
@@ -1062,6 +1076,7 @@ fn download<'a, H: HashKind>(
                 }
                 _ => error,
             })?;
+        options.checkout_commit = None;
         if !opts.alternates.is_empty() {
             connectivity::check(&store, &tips)?;
         }
@@ -1071,13 +1086,13 @@ fn download<'a, H: HashKind>(
         options.promisor(Vec::new());
     }
     let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
-    let reconnect = || {
-        let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+    let reconnect = |depth| {
+        let peer = transfer::open_at_depth(config, cwd, &remote.url, opts.upload, opts.family, depth)?;
         let peer = transfer::server::Options::select(config, remote.name, &opts.server)?.apply(peer)?;
         peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
     };
     let extra_pack = if !extra.rows.is_empty() && local.is_none() {
-        receive::fetch(&options, reconnect()?, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?
+        receive::fetch(&options, reconnect(None)?, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?
     } else {
         None
     };
@@ -1104,14 +1119,9 @@ fn download<'a, H: HashKind>(
     } else {
         None
     };
-    // Keep every checkout pack protected until the clone refs are visible.
+    // Keep every lazy pack protected until the clone refs are visible.
     let mut checkout_packs = Vec::new();
-    if opts.filter.is_some()
-        && !bare
-        && !opts.no_checkout
-        && let Some(id) = checkout
-    {
-        let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
+    if opts.filter.is_some() {
         options.missing_blobs();
         let mut fill = |ids| -> Result<()> {
             // An accepted peer may have omitted these objects from the origin itself.
@@ -1120,10 +1130,11 @@ fn download<'a, H: HashKind>(
                 return Ok(());
             }
             let missing = transfer::promisor::missing(&store, ids)?;
-            if !missing.is_empty() {
+            if let Some(&first) = missing.first() {
+                let depth = transfer::promisor::next_depth(first)?;
                 checkout_packs.extend(receive::fetch(
                     &options,
-                    reconnect()?,
+                    reconnect(Some(depth))?,
                     None,
                     &*refs,
                     &store,
@@ -1132,12 +1143,44 @@ fn download<'a, H: HashKind>(
             }
             Ok(())
         };
+        // Initial ref packing peels tags even for bare and no-checkout clones.
+        // Authorize only the missing link from a stored tag, never a peer's peeled hint.
+        let mut data = Vec::new();
+        let mut targets = Vec::new();
+        for row in plan.rows.iter().chain(&extra.rows).filter(|row| row.source.starts_with(b"refs/tags/")) {
+            data.clear();
+            if let Err(error) = fori_history::peel_for_cache(&store, row.id, &mut data) {
+                if !matches!(error.reason(), fori_core::Reason::Missing(_)) || data.is_empty() {
+                    return Err(error);
+                }
+                let tag = fori_history::Tag::<H>::parse(&data)?;
+                if !matches!(error.reason(), fori_core::Reason::Missing(id) if *id == tag.target.to_string()) {
+                    return Err(error);
+                }
+                if tag.kind == ObjectKind::Blob {
+                    targets.push(tag.target);
+                }
+            }
+        }
+        if !targets.is_empty() {
+            fill(targets.clone())?;
+            for id in targets {
+                if store.header(&id)?.0 != ObjectKind::Blob {
+                    return Err(Error::corrupt("expected tagged blob"));
+                }
+            }
+        }
         // A blob:none request for missing trees can also supply their descendants.
         // Probe each frontier before reconnecting, then batch all checkout blobs.
-        let mut seen = HashSet::from([tree]);
-        let mut trees = vec![tree];
+        let mut trees = Vec::new();
+        if !bare
+            && !opts.no_checkout
+            && let Some(id) = checkout
+        {
+            trees.push(crate::revision::tree(&store, id, &mut data)?);
+        }
+        let mut seen: HashSet<_> = trees.iter().copied().collect();
         let mut blobs = Vec::new();
-        let mut data = Vec::new();
         while !trees.is_empty() {
             fill(trees.clone())?;
             for id in std::mem::take(&mut trees) {
@@ -1158,7 +1201,9 @@ fn download<'a, H: HashKind>(
                 }
             }
         }
-        fill(blobs)?;
+        if !blobs.is_empty() {
+            fill(blobs)?;
+        }
     }
     let publish = || -> Result<()> {
         let (initial, followed) =

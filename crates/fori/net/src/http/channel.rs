@@ -84,9 +84,63 @@ impl crate::http_settings::Settings {
     pub fn download(self, cwd: &Path, url: &[u8], out: &mut impl Write) -> io::Result<()> {
         let mut input = Channel::start(cwd, url, Version::V0, 2, self)?.streaming_pack();
         // Limit decoded disk use, including resources sent with gzip.
-        io::copy(&mut input.by_ref().take(1 << 30), out)?;
+        copy_resource(input.by_ref().take(1 << 30), out)?;
         input.finish()
     }
+}
+
+// A short pipe read is not a disk write boundary. Coalesce decoded chunks so
+// the same resource reaches the same staging writes regardless of HTTP framing.
+fn copy_resource(mut input: impl Read, out: &mut impl Write) -> io::Result<()> {
+    const BLOCK: usize = 64 << 10;
+    let mut bytes = Vec::with_capacity(BLOCK);
+    loop {
+        bytes.clear();
+        input.by_ref().take(BLOCK as u64).read_to_end(&mut bytes)?;
+        out.write_all(&bytes)?;
+        if bytes.len() < BLOCK {
+            return out.flush();
+        }
+    }
+}
+
+#[test]
+fn fragmented_resource_retries_the_same_writes() -> io::Result<()> {
+    #[derive(Default)]
+    struct Stage {
+        writes: Vec<usize>,
+        fail: usize,
+        bytes: Vec<u8>,
+    }
+    impl Write for Stage {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes.push(buf.len());
+            if self.writes.len() == self.fail {
+                return Err(io::ErrorKind::Other.into());
+            }
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            if self.fail == 4 { Err(io::ErrorKind::Other.into()) } else { Ok(()) }
+        }
+    }
+    let data = vec![42; 131_075];
+    for split in [1, 8191, 65_536, data.len()] {
+        let (a, b) = data.split_at(split);
+        for fail in 1..=3 {
+            let mut stage = Stage { fail, ..Default::default() };
+            assert!(copy_resource(a.chain(b), &mut stage).is_err());
+            assert_eq!(stage.writes, [65_536, 65_536, 3][..fail]);
+        }
+        let mut delayed = Stage { fail: 4, ..Default::default() };
+        assert!(copy_resource(a.chain(b), &mut delayed).is_err());
+        let mut retry = Stage::default();
+        copy_resource(a.chain(b), &mut retry)?;
+        assert_eq!(retry.writes, [65_536, 65_536, 3]);
+        assert_eq!(retry.bytes, data);
+    }
+    Ok(())
 }
 
 #[test]

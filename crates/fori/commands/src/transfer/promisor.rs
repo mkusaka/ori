@@ -217,6 +217,18 @@ pub(crate) fn download<H: HashKind>(
     download_from(ctx, store, ids, &[])
 }
 
+pub(crate) fn next_depth<H: HashKind>(first: Id<H>) -> Result<u8> {
+    let depth = std::env::var_os("GIT_INTERNAL_LAZY_FETCH_DEPTH")
+        .map_or(0, |s| s.to_str().and_then(|s| s.parse::<u8>().ok()).unwrap_or(u8::MAX));
+    if depth >= 5 {
+        eprintln!(
+            "warning: too many nested lazy fetches ({depth}); is a promisor remote pointing at the repository itself?"
+        );
+        return Err(Reason::Missing(first.to_string()).into());
+    }
+    Ok(depth + 1)
+}
+
 pub(crate) fn download_from<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
@@ -255,14 +267,7 @@ pub(crate) fn download_from<H: HashKind>(
     let refs = refs::store::<H>(ctx)?;
     let mut opts = receive::options::<H>(ctx, false)?;
     opts.missing_blobs();
-    let depth = std::env::var_os("GIT_INTERNAL_LAZY_FETCH_DEPTH")
-        .map_or(0, |s| s.to_str().and_then(|s| s.parse::<u8>().ok()).unwrap_or(u8::MAX));
-    if depth >= 5 {
-        eprintln!(
-            "warning: too many nested lazy fetches ({depth}); is a promisor remote pointing at the repository itself?"
-        );
-        return Err(Reason::Missing(first.to_string()).into());
-    }
+    let depth = next_depth(first)?;
     let mut last = None;
     for name in remotes {
         if name.is_empty() || name.starts_with(b"-") {
@@ -277,7 +282,7 @@ pub(crate) fn download_from<H: HashKind>(
                 &remote.url,
                 upload,
                 None,
-                Some(depth + 1),
+                Some(depth),
             )?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transport_error)?;
             fori_core::trace::number("promisor", "fetch_count", ids.len());
