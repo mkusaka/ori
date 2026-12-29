@@ -1314,13 +1314,7 @@ impl<H: HashKind> Files<H> {
                 Some(Target::Symbolic(_)) => self.resolve(name)?.id,
                 None => None,
             };
-            let valid = match edit.expected {
-                Expected::Any => true,
-                Expected::Missing => raw.is_none(),
-                Expected::Id(id) => old == Some(id),
-                Expected::Symbolic(dest) => matches!(&raw, Some(Target::Symbolic(s)) if s == dest.as_bytes()),
-            };
-            if !valid {
+            if !edit.expected.matches(raw.as_ref(), old) {
                 if edit.expected == Expected::Missing && old.is_none() && matches!(raw, Some(Target::Symbolic(_))) {
                     return Err(crate::transaction::locked_mismatch(edit, &current, old, raw.as_ref()));
                 }

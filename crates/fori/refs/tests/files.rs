@@ -463,6 +463,132 @@ fn collapsing_branch_keeps_source_if_sibling_arrives_under_lock() -> Test {
 
 #[cfg(unix)]
 #[test]
+fn direct_head_guard_rejects_a_same_tip_checkout() -> Test {
+    for tables in [false, true] {
+        let repo = fixture("sha1", tables, "direct-guard")?;
+        let dir = repo.0.join(".git");
+        repo.git(&["branch", "next"]);
+        repo.git(&["checkout", "--detach", "-q"]);
+        let store: Box<dyn RefStore<Sha1>> =
+            if tables { Box::new(fori_refs::Reftable::new(&dir)) } else { Box::new(Files::new(&dir, &dir)) };
+        let head = RefName::new(b"HEAD")?;
+        let next = RefName::new(b"refs/heads/next")?;
+        let tip = store.resolve(head)?.id.ok_or("missing detached HEAD")?;
+        let parent = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+        let attach = |expected, follow, hook: &mut Recorder| -> fori_core::Result<()> {
+            let edits = [Edit { name: head, expected, change: Change::Symbolic(next), follow, message: b"attach" }];
+            store
+                .prepare(Transaction {
+                    edits: &edits,
+                    committer: b"Test <test@example.org> 1700000000 +0000",
+                    logs: LogPolicy::Normal,
+                    hook: Some(hook),
+                })?
+                .commit()
+        };
+        let mut rejected = Recorder::default();
+        assert!(attach(Expected::Direct(parent), Follow::NoDeref, &mut rejected).is_err());
+        assert!(attach(Expected::Direct(tip), Follow::Dereference, &mut rejected).is_err());
+        assert!(matches!(store.read(head)?, Some(Target::Direct(id, _)) if id == tip));
+        repo.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
+        let log = || repo.git(&["reflog", "show", "--format=%H:%gs", "HEAD"]);
+        let before = log();
+        assert!(attach(Expected::Direct(tip), Follow::NoDeref, &mut rejected).is_err());
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), b"refs/heads/main\n");
+        assert_eq!(log(), before);
+        assert!(!rejected.0.split(|&b| b == b'\n').any(|line| line == b"committed"));
+        // Ordinary ID comparisons intentionally still accept the symbolic slot.
+        let mut resolved = Recorder::default();
+        attach(Expected::Id(tip), Follow::NoDeref, &mut resolved)?;
+        repo.git(&["checkout", "--detach", "-q"]);
+        let mut direct = Recorder::default();
+        attach(Expected::Direct(tip), Follow::NoDeref, &mut direct)?;
+        assert_eq!(repo.git(&["symbolic-ref", "HEAD"]), b"refs/heads/next\n");
+        assert_eq!(direct.0, resolved.0);
+        assert!(
+            direct.0.starts_with(format!("preparing\n{} ref:refs/heads/next HEAD\n", tip.hex().as_str()).as_bytes())
+        );
+        repo.git(&["fsck", "--full", "--strict"]);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn linked_reftable_validates_both_stacks_before_publishing_either() -> Test {
+    use std::collections::BTreeMap;
+    let repo = fixture("sha1", true, "linked-rollback")?;
+    repo.git(&["worktree", "add", "-q", "-b", "topic", "linked"]);
+    let common = repo.0.join(".git");
+    let private = common.join("worktrees/linked");
+    let store = fori_refs::Reftable::<Sha1>::with_common_dir(&private, &common).with_auto_compaction(false);
+    let head = RefName::new(b"HEAD")?;
+    let old = store.resolve(head)?.id.ok_or("missing linked HEAD")?;
+    let new = Id::parse(repo.git(&["rev-parse", "HEAD^"]).trim_ascii())?;
+    let image = || -> std::io::Result<_> {
+        let mut files = BTreeMap::new();
+        for root in [&private, &common] {
+            for entry in fs::read_dir(root.join("reftable"))? {
+                let path = entry?.path();
+                files.insert(path.clone(), fs::read(path)?);
+            }
+        }
+        Ok(files)
+    };
+    let before = image()?;
+    let logs = || repo.git(&["-C", "linked", "reflog", "show", "--all", "--format=%gD:%H:%gs"]);
+    let original = logs();
+    // HEAD publishes private first; naming the checked-out branch reverses the order.
+    for (name, second) in [(head, &common), (RefName::new(b"refs/heads/topic")?, &private)] {
+        for replace_lock in [false, true] {
+            let edits = [Edit {
+                name,
+                expected: Expected::Id(old),
+                change: Change::Set(new),
+                follow: Follow::Dereference,
+                message: b"linked transaction",
+            }];
+            let mut hook = Recorder::default();
+            let prepared = store.prepare(Transaction {
+                edits: &edits,
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: Some(&mut hook),
+            })?;
+            let dir = second.join("reftable");
+            let list = dir.join("tables.list");
+            let lock = dir.join("tables.list.lock");
+            let saved = repo.0.join("displaced");
+            let peer = if replace_lock {
+                fs::rename(&lock, &saved)?;
+                fs::write(&lock, b"peer")?;
+                &lock
+            } else {
+                let mut changed = fs::read(&list)?;
+                changed.push(b'\n');
+                fs::write(&list, changed)?;
+                &list
+            };
+            let receipt = fs::read(peer)?;
+            assert!(prepared.commit().is_err());
+            assert!(!hook.0.split(|&b| b == b'\n').any(|line| line == b"committed"));
+            assert_eq!(fs::read(peer)?, receipt);
+            if replace_lock {
+                fs::remove_file(lock)?;
+                fs::remove_file(saved)?;
+            } else {
+                fs::write(&list, before.get(&list).ok_or("missing original list")?)?;
+            }
+            assert_eq!(image()?, before);
+            assert_eq!(logs(), original);
+            assert_eq!(store.resolve(head)?.id, Some(old));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
 fn linked_reftable_locks_only_stacks_with_updates() -> Test {
     let repo = fixture("sha1", true, "linked-locks")?;
     repo.git(&["worktree", "add", "-q", "-b", "topic", "linked"]);

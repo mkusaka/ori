@@ -37,7 +37,7 @@ pub(super) fn rejected<H: HashKind>(out: &mut impl Write, edit: &Edit<'_, H>, na
     let new = if let Change::Set(id) = edit.change { id } else { Id::null() };
     let old = match edit.expected {
         Expected::Any => "(null)".to_owned(),
-        Expected::Id(id) => id.hex().as_str().to_owned(),
+        Expected::Id(id) | Expected::Direct(id) => id.hex().as_str().to_owned(),
         _ => Id::<H>::null().hex().as_str().to_owned(),
     };
     out.write_all(b"rejected ")

@@ -280,6 +280,67 @@ def pop_close(base, trace, algorithm):
         r.git('fsck --full --strict')
 
 
+def linked_publication(base, trace, branch_first):
+    r = Repo(base, FORI, trace, True)
+    r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
+    r.git('worktree add -qb topic ../linked')
+    shared = r.dot / 'reftable'
+    private = r.dot / 'worktrees/linked/reftable'
+    first, second = (shared, private) if branch_first else (private, shared)
+    name = 'refs/heads/topic' if branch_first else 'HEAD'
+    command = f'-C ../linked update-ref -m paired {name} HEAD~'
+    locks = [str((d / 'tables.list.lock').relative_to(r.dot)) for d in (first, second)]
+
+    def image():
+        return {p: p.read_bytes() for d in (first, second) for p in d.iterdir()}
+
+    def receipt():
+        return (r.oid('topic'), r.git('-C ../linked rev-parse HEAD'),
+                r.git('-C ../linked reflog show --all --format=%gD:%H:%gs'))
+
+    before, old = image(), receipt()
+    # At the second immutable install both lists must still be unchanged. A
+    # replacement of the first table must abort both publications but survive.
+    peer = base / 'peer'
+    replacement = []
+
+    def replace():
+        for d in (first, second):
+            check((d / 'tables.list').read_bytes() == before[d / 'tables.list'], name)
+        table, = set(first.glob('*.ref')) - before.keys()
+        stamp = table.stat()
+        peer.write_bytes(table.read_bytes())
+        os.utime(peer, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+        table.unlink()
+        table.hardlink_to(peer)
+        replacement.append(table)
+
+    r.overlap(command, 'after-link ref', '-C ../linked rev-parse HEAD', pause_candidate=True,
+              held=locks, next_gate=('ref', replace), success=(False, True))
+    table, = replacement
+    check(not r.errors and table.samefile(peer) and receipt() == old, (name, r.errors))
+    check(image() == {**before, table: peer.read_bytes()}, name)
+    table.unlink()
+
+    # If the first rename fails, neither stack may retain an unpublished member.
+    events, hit = base / 'events', base / 'hit-rename'
+    events.touch()
+    with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='rename', OV_IO_NTH='1',
+                    OV_IO_LEAF=str(first / 'tables.list'), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+        p = r.run(command, exe=FORI)
+    check(hit.is_dir() and p.returncode == 128 and image() == before and receipt() == old, p)
+    r.run(command, exe=FORI).check_returncode()
+    check(receipt()[:2] == (r.a, r.a.encode()), name)
+    for ref in ('HEAD', 'refs/heads/topic'):
+        rows = r.git(f'-C ../linked reflog show --format=%H:%gs {ref}').splitlines()
+        check(rows[0] == r.a.encode() + b':paired' and rows.count(rows[0]) == 1, rows)
+    for d in (first, second):
+        listed = (d / 'tables.list').read_text().splitlines()
+        check({p.name for p in d.iterdir()} == {'tables.list', *listed}, name)
+    r.git('fsck --full --strict')
+    r.git('-C ../linked fsck --full --strict')
+
+
 def failed_list(base, trace, command):
     r = Repo(base, FORI, trace, True)
     r.env['GIT_TEST_REFTABLE_AUTOCOMPACTION'] = 'false'
@@ -803,6 +864,8 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        for branch_first in (False, True):
+            linked_publication(root / f'linked-{branch_first}', injection, branch_first)
         append_chain(root / 'append-chain', injection)
         append_lost_guard(root / 'append-lost-guard', injection)
         for target in ('suffix', 'log', 'guard', 'before-publish'):
