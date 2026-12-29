@@ -75,8 +75,7 @@ def estimates(jobs, rng):
         panel = tuple(i for i, job in enumerate(jobs) if name in job)
         rows = [jobs[i][name] for i in panel]
         point, draws = join.estimate(rows, panel, panels, rng)
-        times = [statistics.median(p[s]['wall_ns'] for r in rows for p in r['pairs']) / 1e6 for s in 'ab']
-        yield name, (point, draws, times)
+        yield name, (point, draws, list(join.metrics(rows)))
 
 
 def compare(before, after):
@@ -87,13 +86,20 @@ def compare(before, after):
     print('Git / fori; change = new ratio / old ratio. Independent job and pair resampling.\n')
     print('|Operation|Old ×|New ×|New 95%|Change ×|Change 95%|Git ms old → new|fori ms old → new|New below|')
     print('|---|---:|---:|---|---:|---|---:|---:|---|')
-    for name in sorted(current, key=lambda n: current[n][0]):
+    ordered = sorted(current, key=lambda n: current[n][0])
+    for name in ordered:
         a, left, first = old[name]
         b, right, last = current[name]
         interval, _ = join.verdict([y / x for x, y in zip(left, right)])
-        times = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(first, last))
+        times = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(first[:2], last[:2]))
         below = '0.95 and 1.2' if b < .95 else '1.2' if b < 1.2 else '—'
         print(f'|{name}|{a:.4f}|{b:.4f}|{join.verdict(right)[0]}|{b/a:.4f}|{interval}|{times}|{below}|')
+
+    print('\n|Operation|Git CPU ms old → new|fori CPU ms old → new|Git peak MiB old → new|fori peak MiB old → new|')
+    print('|---|---:|---:|---:|---:|')
+    for name in ordered:
+        fields = '|'.join(f'{x:.3f} → {y:.3f}' for x, y in zip(old[name][2][2:], current[name][2][2:]))
+        print(f'|{name}|{fields}|')
 
 
 def transfer(root):
@@ -118,10 +124,23 @@ def transfer(root):
     return run, rows
 
 
+def receiver(row):
+    visits = join.closure_visits(row)
+    if 'receiver_pread' not in row:
+        return visits, '—', '—', '—'
+    pack, index = (row['receiver_pread'][k] for k in ('.pack', '.idx'))
+    for part in (pack, index):
+        repeated = part.get('repeated_bytes', 0)
+        if type(repeated) is not int or not 0 <= repeated <= part['bytes']:
+            raise ValueError('invalid repeated bytes')
+    overlap = '/'.join(str(part.get('repeated_bytes', '—')) for part in (pack, index))
+    return visits, f"{pack['calls']}/{pack['bytes']}", f"{index['calls']}/{index['bytes']}", overlap
+
+
 def compare_transfer(before, after):
     print('Full transfer medians, five starts per client, not paired. Counts below are fori diagnostics.\n')
-    print('|Operation|Old ×|New ×|Git ms old → new|fori ms old → new|pread64 old → new|New visits|'
-          'New receiver pack calls/B|New index calls/B|Repeated B (pack/index)|')
+    print('|Operation|Old ×|New ×|Git ms old → new|fori ms old → new|pread64 old → new|Visits old → new|'
+          'Receiver pack calls/B old → new|Index calls/B old → new|Repeated B (pack/index) old → new|')
     print('|---|---:|---:|---:|---:|---:|---|---:|---:|---:|')
     for name in sorted(before):
         a, b = before[name], after[name]
@@ -129,10 +148,8 @@ def compare_transfer(before, after):
         ratios = '|'.join(f"{r['git'][0] / r['fori'][0]:.4f}" for r in (a, b))
         times = '|'.join(f'{a[s][0]:.3f} → {b[s][0]:.3f}' for s in ('git', 'fori'))
         calls = ' → '.join(str(r['calls'].get('pread64', 0)) for r in (old, new))
-        reads = new.get('receiver_pread')
-        fields = '|'.join(f"{reads[k]['calls']}/{reads[k]['bytes']}" for k in ('.pack', '.idx')) if reads else '—|—'
-        repeated = '/'.join(str(reads[k].get('repeated_bytes', '—')) for k in ('.pack', '.idx')) if reads else '—'
-        print(f'|{name}|{ratios}|{times}|{calls}|{join.closure_visits(new)}|{fields}|{repeated}|')
+        fields = '|'.join(f'{a} → {b}' for a, b in zip(receiver(old), receiver(new)))
+        print(f'|{name}|{ratios}|{times}|{calls}|{fields}|')
 
 
 def main():
