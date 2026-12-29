@@ -24,13 +24,13 @@ struct Add<'a> {
     branch: Option<&'a [u8]>,
     force: bool,
     quiet: bool,
-    refs: Option<fori_repo::RefStorage>,
+    clone: crate::clone::modules::Policy,
 }
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
-    let mut refs = None;
+    let mut clone = crate::clone::modules::Policy::default();
     while let Some(&arg) = iter.peek() {
         match arg {
             b"--" => {
@@ -39,11 +39,13 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
             }
             b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
-            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" => {
+            b"-b" | b"--branch" | b"--name" | b"--ref-storage-format" | b"--depth" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == b"--ref-storage-format" {
-                    refs = Some(crate::init::storage(value)?);
+                if arg == b"--depth" {
+                    clone.depth = Some(crate::transfer::shallow::number(value)?);
+                } else if arg == b"--ref-storage-format" {
+                    clone.refs = Some(crate::init::storage(value)?);
                 } else if arg == b"--name" {
                     name = Some(value)
                 } else {
@@ -52,7 +54,10 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
                 continue;
             }
             _ if let Some(value) = arg.strip_prefix(b"--ref-storage-format=") => {
-                refs = Some(crate::init::storage(value)?)
+                clone.refs = Some(crate::init::storage(value)?)
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
+                clone.depth = Some(crate::transfer::shallow::number(value)?)
             }
             a if a.starts_with(b"--name=") => name = a.strip_prefix(b"--name="),
             a if a.starts_with(b"--branch=") => branch = a.strip_prefix(b"--branch="),
@@ -68,14 +73,19 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
         tail.strip_suffix(b".git").unwrap_or(tail)
     });
     if iter.next().is_some()
-        || !ctx.repo.layout.prefix.is_empty()
-        || path.starts_with(b"/")
         || !(url.starts_with(b"/") || url.starts_with(b"./") || url.starts_with(b"../") || url.contains(&b':'))
     {
         return Err(Error::unsupported("submodule add path syntax"));
     }
     // Use the same repository-relative spelling for the gitlink, manifest and gitdir.
-    let normalized = crate::revision::prefix_path(b"", path)?;
+    let prefix = &ctx.repo.layout.prefix;
+    if !prefix.is_empty() && (url.starts_with(b"./") || url.starts_with(b"../")) {
+        return Err(Error::invalid("Relative path can only be used from the toplevel of the working tree"));
+    }
+    if path.starts_with(b"/") {
+        return Err(Error::unsupported("absolute submodule mapping"));
+    }
+    let normalized = revision::prefix_path(prefix, path)?;
     let path = normalized.as_slice();
     if path.contains(&b'\\')
         || path.contains(&b':')
@@ -89,7 +99,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> 
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;
-    let opts = Add { path, name, url, branch, force, quiet, refs };
+    let opts = Add { path, name, url, branch, force, quiet, clone };
     match ctx.repo.layout.format {
         Format::Sha1 => opts.execute::<Sha1>(ctx),
         Format::Sha256 => opts.execute::<Sha256>(ctx),
@@ -337,6 +347,7 @@ impl Add<'_> {
         let current = mapping::for_add(&manifest)?;
         let modules = mapping::by_path(&current)?;
         let mut tracked = false;
+        let mut reconfigure = false;
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if entry.stage != 0 || entry.flags.skip_worktree || entry.flags.intent_to_add || entry.flags.assume_valid {
@@ -358,23 +369,47 @@ impl Add<'_> {
                         String::from_utf8_lossy(self.path)
                     )));
                 }
+                if entry.mode == 0o160000
+                    && entry.path == self.path
+                    && modules.get(self.path).is_some_and(|m| m.name == self.name)
+                {
+                    reconfigure = true;
+                    continue;
+                }
                 return Err(Error::unsupported("submodule add index overlap"));
             }
             if self.path.strip_prefix(entry.path).is_some_and(|s| s.starts_with(b"/")) {
                 return Err(Error::unsupported("submodule add index overlap"));
             }
         }
-        if modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name) {
-            return Err(Error::unsupported("existing submodule mapping"));
-        }
-        if !tracked && original.is_some() {
-            return Err(Error::unsupported("untracked .gitmodules"));
+        if !self.force
+            && let Some((&other, _)) = modules.iter().find(|(p, m)| **p != self.path && m.name == self.name)
+        {
+            return Err(Error::invalid(format!(
+                "submodule name '{name}' already used for path '{}'",
+                String::from_utf8_lossy(other)
+            )));
         }
         let resolved = url::resolve(ctx, self.url)?;
+        // A failed final index write can leave a complete first registration on disk.
+        // Reconstruct it below rather than staging unrelated untracked manifest edits.
+        let retry = !tracked && original.is_some();
+        if retry {
+            if ctx.repo.config.get(&format!("submodule.{name}.url")) != Some(resolved.as_ref())
+                || !ctx.repo.config.boolean(&format!("submodule.{name}.active"), false)?
+            {
+                return Err(Error::unsupported("untracked .gitmodules"));
+            }
+            manifest.clear();
+        } else if !reconfigure && (modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name)) {
+            return Err(Error::unsupported("existing submodule mapping"));
+        }
         let (child, fresh, head) = if let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? {
             let child = Repository::discover_child(&dir, &ctx.overrides)?;
-            if child.layout.format != H::FORMAT
-                || child.layout.worktree.as_ref() != Some(&dir)
+            if child.layout.format != H::FORMAT {
+                return Err(Error::invalid("cannot add a submodule of a different hash algorithm"));
+            }
+            if child.layout.worktree.as_ref() != Some(&dir)
                 || child.layout.common_dir != child.layout.git_dir
                 || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&child.layout.git_dir)
             {
@@ -385,6 +420,9 @@ impl Add<'_> {
             })?;
             (Some(child), None, head)
         } else {
+            if retry || reconfigure {
+                return Err(Error::unsupported("re-registering an unpopulated submodule"));
+            }
             // Unlike update --init, add never adopts a pre-existing empty directory.
             let dir = mapping::directory(root, self.path)?;
             if dir.try_exists().map_err(|e| Error::io("inspect", &dir, e))?
@@ -395,13 +433,24 @@ impl Add<'_> {
                     String::from_utf8_lossy(self.path)
                 )));
             }
+            if self.clone.depth.is_some()
+                && (!resolved.starts_with(b"file:///")
+                    || self.branch.is_some()
+                    || crate::transfer::config::fetch_url(
+                        &fori_repo::Config::standalone(&ctx.cwd, &ctx.overrides)?,
+                        None,
+                        Some(&resolved),
+                    )? != resolved.as_ref())
+            {
+                return Err(Error::unsupported("shallow add requires file transport and default branch"));
+            }
             let (plan, head) = super::fresh::Fresh::<H>::for_add(
                 ctx,
                 self.path,
                 self.name,
                 &resolved,
                 self.branch,
-                self.force && self.refs.is_none(),
+                self.force && self.clone.refs.is_none() && self.clone.depth.is_none(),
             )?;
             (None, Some(plan), head)
         };
@@ -432,7 +481,17 @@ impl Add<'_> {
                     rules.push(parent, OsStr::from_bytes(&file).into(), &data);
                 }
                 if rules.check(sub, true).is_some_and(|m| m.ignored) {
-                    return Err(Error::unsupported("ignored submodule path"));
+                    use std::io::Write;
+                    let advice = cfg.boolean("advice.addignoredfile", true)?;
+                    let mut err = std::io::stderr().lock();
+                    writeln!(err, "The following paths are ignored by one of your .gitignore files:")
+                        .map_err(output_error)?;
+                    err.write_all(sub).map_err(output_error)?;
+                    writeln!(err).map_err(output_error)?;
+                    if advice {
+                        writeln!(err, "hint: Use -f if you really want to add them.\nhint: Disable this message with \"git config set --global advice.addIgnoredFile false\"").map_err(output_error)?;
+                    }
+                    return Ok(ExitStatus::Failure);
                 }
                 parent = sub;
             }
@@ -442,6 +501,9 @@ impl Add<'_> {
         pair(&mut manifest, name, "url", self.url)?;
         if let Some(branch) = self.branch {
             pair(&mut manifest, name, "branch", branch)?;
+        }
+        if retry && original.as_ref().is_none_or(|(bytes, _)| *bytes != manifest) {
+            return Err(Error::unsupported("untracked .gitmodules"));
         }
         let parsed = mapping::for_add(&manifest)?;
         let checked = mapping::by_path(&parsed)?;
@@ -476,7 +538,7 @@ impl Add<'_> {
         checked.publish_paths(ctx, || {
             let mut stats = Vec::with_capacity(2);
             if let Some(plan) = fresh {
-                plan.attach(ctx, self.quiet, self.branch, self.refs)?;
+                plan.attach(ctx, self.quiet, self.branch, self.clone)?;
                 let dir =
                     tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing fresh submodule"))?;
                 stats.push((self.path.to_vec(), dir.stat));

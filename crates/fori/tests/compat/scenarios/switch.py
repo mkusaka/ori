@@ -2464,6 +2464,38 @@ def module_recursive_obstruction(r):
         assert r.setup(*outer, '-C', name, 'rev-parse', 'HEAD') == r.setup(*outer, 'rev-parse', ':' + name)
 
 
+def module_add_paths(r):
+    registered_child(r)
+    (r.root / 'inside').mkdir()
+    yield step('-C', 'inside', 'submodule', 'add', '../../child', 'invalid')
+    r.env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='url.' + str(r.base) + '/.insteadOf',
+                 GIT_CONFIG_VALUE_0='local:', GIT_CONFIG_KEY_1='protocol.file.allow', GIT_CONFIG_VALUE_1='always')
+    yield step('-C', 'inside', 'submodule', 'add', 'local:child', '../sibling')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.sibling.path') == b'sibling\n'
+
+
+def module_add_ignored(r):
+    registered_child(r)
+    r.write('.gitignore', b'ignored\n')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '../child', 'ignored')
+    assert not (r.root / 'ignored').exists()
+
+
+def module_reconfigure(r):
+    registered_child(r)
+    origin = r.setup('-C', 'sub', 'remote', 'get-url', 'origin')
+    yield step('submodule', 'add', '--force', '../other', 'sub')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.sub.url') == b'../other\n'
+    assert r.setup('-C', 'sub', 'remote', 'get-url', 'origin') == origin
+
+
+def module_name_conflict(r):
+    registered_child(r)
+    r.setup('mv', 'sub', 'renamed')
+    yield step('submodule', 'add', '../child', 'sub')
+    assert r.setup('config', '--blob', ':.gitmodules', 'submodule.sub.path') == b'renamed\n'
+
+
 def module_duplicate(r):
     registered_child(r)
     before = (r.root / '.gitmodules').read_bytes()
@@ -2834,6 +2866,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.linked-modules': linked_modules,
          'submodule.move-link': module_move,
          'submodule.duplicate-link': module_duplicate,
+         'submodule.add-paths': module_add_paths,
+         'submodule.add-ignored': module_add_ignored,
+         'submodule.name-conflict': module_name_conflict,
+         'submodule.reconfigure': module_reconfigure,
          'submodule.deinit-empty': module_deinit_empty,
          'submodule.deinit-dirty': module_deinit_dirty,
          'submodule.absorb-linked': module_absorb_linked,

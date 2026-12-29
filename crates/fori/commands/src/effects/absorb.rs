@@ -18,15 +18,6 @@ pub(crate) struct Prepared {
     guard: Lock,
 }
 
-// A dropped lock silently ignores an unlink failure. Never move that stale
-// lock into the retained repository or report success with it still held.
-pub(super) fn release(lock: Lock) -> Result<()> {
-    let lock = lock.close()?;
-    fs::remove_file(lock.path()).map_err(|e| Error::io("release lock", lock.path(), e))?;
-    lock.parent_removed();
-    Ok(())
-}
-
 impl Prepared {
     pub(crate) fn prepare(
         source: PathBuf,
@@ -67,10 +58,18 @@ impl Prepared {
             stderr.write_all(part).map_err(output_error)?;
         }
         // The source lock owns a path inside the directory being moved.
-        release(guard)?;
+        use super::registration::{pin, unchanged};
+        let source = pin(&self.source)?;
+        super::submodule::unlock(guard)?;
         super::claim::move_new(&self.source, &self.target)
             .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
-        gitfile.persist_new(&self.source)?;
+        if let Err(error) = gitfile.persist_new(&self.source) {
+            // Restore only the repository we moved and never replace a concurrent gitfile.
+            if unchanged(&self.target, &source) {
+                let _ = super::claim::move_new(&self.target, &self.source);
+            }
+            return Err(error);
+        }
         let file = self.target.join("config");
         let mut lock = Lock::take(&file, FileMode::Private)?;
         let (bytes, mode) = sync::read(&file)?;
@@ -81,4 +80,23 @@ impl Prepared {
         lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &file, e))?;
         lock.commit()
     }
+}
+
+#[test]
+fn failed_gitfile_publication_restores_embedded_directory() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let root = super::claim::Claimed::scratch(None)?;
+    let source = root.path().join(".git");
+    let target = root.path().join("modules/child");
+    fs::create_dir(&source)?;
+    fs::write(source.join("config"), b"# original\n")?;
+    let prepare =
+        || Prepared::prepare(source.clone(), target.clone(), b"# original\n".to_vec(), Vec::new(), b"child".to_vec());
+    let pending = prepare()?;
+    fs::remove_file(pending.gitfile.path())?;
+    assert!(pending.publish().is_err());
+    assert_eq!(fs::read(source.join("config"))?, b"# original\n");
+    assert!(!target.exists());
+    prepare()?.publish()?;
+    assert!(source.is_file() && target.is_dir());
+    Ok(())
 }

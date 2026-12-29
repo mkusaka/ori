@@ -86,7 +86,7 @@ impl Populated {
         }
         fs::unlinkat(&self.fd, ".git", AtFlags::empty()).map_err(|e| Error::io("remove gitfile", dir, e.into()))?;
         if let Some(lock) = guard {
-            super::absorb::release(lock)?;
+            super::submodule::unlock(lock)?;
         }
         Ok(())
     }

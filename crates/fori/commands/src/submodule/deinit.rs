@@ -59,6 +59,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     let modules = mapping::by_path(&manifest)?;
     let mut selection = Selection::new(ctx, paths)?;
     let mut work = Vec::new();
+    let mut children = Vec::new();
     let mut edits = Vec::new();
     let mut messages = Vec::new();
     let mut warnings = Vec::new();
@@ -93,7 +94,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
-            Removal::check(&dir, repo, entry.id, force, &display, ctx.optional_locks)?
+            let (action, repo, image) = Removal::check(&dir, repo, entry.id, force, &display, ctx.optional_locks)?;
+            children.push((repo, dir.clone(), image));
+            action
         } else if dir.exists() {
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
                 return Err(Error::unsupported("deinit nonempty unpopulated directory"));
@@ -168,11 +171,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     if config != original {
         edits.push((config_path, original, config));
     }
+    // A peer can stage a change without touching any of the inventoried files.
+    let mut guards = Vec::new();
+    for (repo, dir, image) in children {
+        let mut sink = std::io::sink();
+        let child = super::children::context(repo, dir, &[], &mut sink);
+        guards.push(LockedIndex::reserve(&child, &image)?);
+    }
     let configs = Deinit::prepare(edits)?;
     for action in work {
         action.apply(&configs)?;
     }
     configs.publish()?;
+    for guard in guards {
+        guard.release_submodule()?;
+    }
     std::io::stderr().write_all(&warnings).map_err(output_error)?;
     ctx.out.write_all(&messages).map_err(output_error)?;
     Ok(ExitStatus::Success)
@@ -191,7 +204,7 @@ impl Removal {
         force: bool,
         display: &[u8],
         optional_locks: bool,
-    ) -> Result<Self> {
+    ) -> Result<(Self, Repository, stage::Snapshot<H>)> {
         let modified = || {
             Error::invalid(format!(
                 "Submodule work tree '{}' contains local modifications; use '-f' to discard them",
@@ -255,9 +268,9 @@ impl Removal {
         if image.index.slots().count() != files.len() {
             return Err(Error::unsupported("deinit missing files"));
         }
+        let mut sink = std::io::sink();
+        let mut child = super::children::context(repo, path.to_owned(), &[], &mut sink);
         if !force {
-            let mut sink = std::io::sink();
-            let mut child = super::children::context(repo, path.to_owned(), &[], &mut sink);
             if untracked {
                 // The dirtiness check refreshes clean tracked paths even when loose files veto removal.
                 child.optional_locks = optional_locks;
@@ -275,7 +288,7 @@ impl Removal {
             }
         }
         files.push((OsString::from(".git"), dot.ok_or_else(|| Error::invalid("missing submodule gitfile"))?));
-        Ok(Self::Files { dir, files })
+        Ok((Self::Files { dir, files }, child.repo, image))
     }
     fn apply(self, configs: &Deinit) -> Result<()> {
         match self {

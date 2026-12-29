@@ -25,7 +25,9 @@ fn main() -> Test {
         Fixture::new(hash)?.amend_hooks()?;
         Fixture::new(hash)?.amend_notes()?;
         Fixture::new(hash)?.linked_paths(hash)?;
+        Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
+        Fixture::new(hash)?.add_shallow()?;
         Fixture::new(hash)?.manual_resolution()?;
         Fixture::new(hash)?.replaced_ancestors()?;
         Fixture::new(hash)?.dispatch_and_status()?;
@@ -665,6 +667,35 @@ echo post >>.git/seen"#,
         assert_eq!(self.setup(&["log", "-1", "--format=%an", "refs/notes/commits"])?.stdout, b"Other\n");
         self.driver(&["commit", "--amend", "--no-post-rewrite", "-m", "third"])?;
         assert!(!self.command(false)?.args(["notes", "show"]).output()?.status.success());
+        Ok(())
+    }
+
+    fn remove_after_refresh(&self) -> Test {
+        self.setup(&["worktree", "add", "-q", "--detach", "linked"])?;
+        fs::File::open(self.dir.join("linked/a"))?.set_modified(std::time::SystemTime::UNIX_EPOCH)?;
+        self.install("post-index-change", "echo peer >\"$HOME/linked/a\"")?;
+        let result = self.command(true)?.args(["worktree", "remove", "linked"]).output()?;
+        assert!(!result.status.success());
+        assert_eq!(fs::read(self.dir.join("linked/a"))?, b"peer\n");
+        assert!(self.dir.join(".git/worktrees/linked/index").is_file());
+        Ok(())
+    }
+
+    fn add_shallow(&self) -> Test {
+        self.setup(&["commit", "--allow-empty", "-qm", "tip"])?;
+        let url = format!("file://{}", self.dir.canonicalize()?.display());
+        self.driver(&["-c", "protocol.file.allow=always", "submodule", "add", "--depth=1", &url, "child"])?;
+        assert_eq!(self.setup(&["-C", "child", "rev-list", "--count", "HEAD"])?.stdout, b"1\n");
+        assert_eq!(self.setup(&["rev-parse", ":child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
+        // Simulate an interrupted first add after both configuration files were published.
+        self.setup(&["reset", "-q", "HEAD", "--", "child", ".gitmodules"])?;
+        self.driver(&["-c", "protocol.file.allow=always", "submodule", "add", "--depth=1", &url, "child"])?;
+        assert_eq!(self.setup(&["rev-parse", ":child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
+        self.write(".git/modules/child/index.lock", b"peer")?;
+        let result = self.command(true)?.args(["submodule", "deinit", "child"]).output()?;
+        assert!(!result.status.success());
+        assert_eq!(fs::read(self.dir.join(".git/modules/child/index.lock"))?, b"peer");
+        assert_eq!(fs::read(self.dir.join("child/a"))?, b"one\n");
         Ok(())
     }
 

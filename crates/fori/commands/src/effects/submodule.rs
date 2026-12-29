@@ -15,6 +15,19 @@ use std::{
 
 pub(crate) struct Configs(Vec<Lock>);
 
+// These locks guard a migration, not a replacement file. Check cleanup before reporting success.
+pub(super) fn unlock(lock: Lock) -> Result<()> {
+    let held = lock.file().metadata().map_err(|e| Error::io("stat", lock.path(), e))?;
+    let guard = lock.close()?;
+    if !guard.path().symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (held.dev(), held.ino())) {
+        guard.parent_removed();
+        return Err(Error::invalid("submodule lock changed"));
+    }
+    std::fs::remove_file(guard.path()).map_err(|e| Error::io("unlock", guard.path(), e))?;
+    guard.parent_removed();
+    Ok(())
+}
+
 impl Configs {
     pub(crate) fn sync(changes: &BTreeMap<PathBuf, sync::Edits>) -> Result<Self> {
         let mut locks = Vec::new();

@@ -194,7 +194,7 @@ impl Write for Porcelain {
     }
 }
 
-fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
+fn dirty(ctx: &Context<'_>, wt: &Registration, refresh: bool) -> Result<bool> {
     let gitfile = wt.root.join(".git");
     let repo = fori_repo::Repository::discover_with(
         &wt.root,
@@ -211,7 +211,7 @@ fn dirty(ctx: &Context<'_>, wt: &Registration) -> Result<bool> {
         repo,
         out: &mut output,
         cwd: wt.root.clone(),
-        optional_locks: ctx.optional_locks,
+        optional_locks: refresh && ctx.optional_locks,
         overrides: ctx.overrides.clone(),
         git_dir: Some(gitfile.into_os_string()),
         storage: Default::default(),
@@ -510,13 +510,17 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
             ))
         })?;
     } else {
-        if force == 0 && dirty(ctx, wt)? {
+        if force == 0 && dirty(ctx, wt, true)? {
             return Err(Error::invalid(format!(
                 "'{}' contains modified or untracked files, use --force to delete it",
                 src.to_string_lossy()
             )));
         }
         let source = OwnedRegistration::take(wt, registration, force)?;
+        // The first refresh can run a hook or race an edit. Recheck without writing another index.
+        if force == 0 && dirty(ctx, wt, false)? {
+            return Err(Error::invalid("worktree changed during removal"));
+        }
         source.remove(pins)?;
     }
     Ok(ExitStatus::Success)

@@ -24,7 +24,7 @@ pub(crate) fn pin(path: &Path) -> Result<fs::File> {
     fs::File::open(path).map_err(|e| Error::io("open worktree metadata", path, e))
 }
 
-fn unchanged(path: &Path, file: &fs::File) -> bool {
+pub(super) fn unchanged(path: &Path, file: &fs::File) -> bool {
     matches!((path.symlink_metadata(), file.metadata()), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
 }
 

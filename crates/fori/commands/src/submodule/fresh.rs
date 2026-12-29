@@ -197,7 +197,7 @@ impl<H: HashKind> Fresh<H> {
         ctx: &Context<'_>,
         quiet: bool,
         branch: Option<&[u8]>,
-        refs: Option<fori_repo::RefStorage>,
+        policy: clone::modules::Policy,
     ) -> Result<()> {
         let locate = if self.retained() { locations } else { destination };
         if locate(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
@@ -219,7 +219,6 @@ impl<H: HashKind> Fresh<H> {
                     overrides: ctx.overrides.clone(),
                     out: &mut sink,
                 };
-                let policy = clone::modules::Policy { refs, ..Default::default() };
                 clone::modules::checkout::<H>(client, &source, self.dir, self.admin, quiet, None, policy)?
             }
         };
@@ -416,7 +415,8 @@ impl<H: HashKind> Fresh<H> {
         if source.starts_with(b"file:///") {
             let refs = revision::refs::<H>(&child.repo.layout)?;
             let mut history = crate::ranges::history(&child, &objects)?;
-            let mut reachable = false;
+            // A detached HEAD is advertised independently of refs/heads/.
+            let mut reachable = revision::head::<H>(&child.repo.layout)?.id == Some(target);
             crate::ranges::ref_pages(&*refs, b"refs/heads/", |page| {
                 for row in page.rows() {
                     if reachable || history.is_ancestor(target, row.id)? {

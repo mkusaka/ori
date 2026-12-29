@@ -432,6 +432,10 @@ pub(crate) struct Reservation {
 }
 
 impl Reservation {
+    pub(crate) fn release_submodule(self) -> Result<()> {
+        super::submodule::unlock(self.lock)
+    }
+
     pub(crate) fn bind<H: HashKind>(self, base: Snapshot<H>) -> Result<LockedIndex<H>> {
         if !std::rc::Rc::ptr_eq(&self.image, &base.identity()) {
             return Err(Error::invalid("different index image after preflight"));
