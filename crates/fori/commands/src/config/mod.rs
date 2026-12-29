@@ -26,7 +26,24 @@ struct Command<'a> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    let Some((action, mut args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    if matches!(args.location, Location::Worktree) {
+        // Repository format comes from the shared file, not includes or command overrides.
+        let shared = ctx.repo.layout.common_dir.join("config");
+        let enabled = ctx.repo.config.entries().rev().find(|(src, key, _)| {
+            *key == b"extensions.worktreeconfig" && src.scope == Scope::Local && src.file.as_ref() == Some(&shared)
+        });
+        if !enabled.map(|(_, _, value)| fori_repo::config_boolean(value)).transpose()?.unwrap_or(false) {
+            if crate::worktree::registrations(ctx)?.len() > 1 {
+                return Err(Error::invalid(concat!(
+                    "--worktree cannot be used with multiple working trees unless the config\n",
+                    "extension worktreeConfig is enabled. Please read \"CONFIGURATION FILE\"\n",
+                    "section in \"git help worktree\" for details"
+                )));
+            }
+            args.location = Location::Local;
+        }
+    }
     let input = input_config(Some(ctx), &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
         &mut Command {
@@ -237,7 +254,13 @@ pub(crate) fn edit_local(ctx: &Context<'_>, request: Request<'_>) -> Result<Outc
 }
 
 pub(crate) fn set_local(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>) -> Result<()> {
-    let request = Request::Pair { key, value, matcher: Matcher::Any, all: true, append: false };
+    set_local_with(ctx, key, value, false)
+}
+
+/// Recheck direct local entries under config.lock when installing a default.
+pub(crate) fn set_local_with(ctx: &Context<'_>, key: &[u8], value: Option<&[u8]>, if_absent: bool) -> Result<()> {
+    let matcher = if if_absent { Matcher::Absent } else { Matcher::Any };
+    let request = Request::Pair { key, value, matcher, all: true, append: false };
     edit_local(ctx, request)?;
     Ok(())
 }
@@ -289,8 +312,8 @@ fn location(ctx: &Command<'_>, select: Location<'_>) -> Result<Option<File>> {
                     "--local can only be used inside a git repository"
                 })
             })?;
-            if matches!(select, Location::Worktree) && ctx.config.boolean("extensions.worktreeconfig", false)? {
-                (layout.git_dir.join("config.worktree"), Scope::Worktree)
+            if matches!(select, Location::Worktree) {
+                (layout.git_dir.join("config.worktree"), Scope::Local)
             } else {
                 (layout.common_dir.join("config"), Scope::Local)
             }
@@ -350,6 +373,7 @@ pub(crate) fn canonical(key: &[u8]) -> Result<Vec<u8>> {
 
 pub(crate) enum Matcher<'a> {
     Any,
+    Absent,
     Fixed(&'a [u8]),
     Pattern { regex: regex::bytes::Regex, negate: bool },
 }
@@ -379,7 +403,7 @@ impl<'a> Matcher<'a> {
     fn accepts(&self, value: Option<&[u8]>) -> bool {
         let value = value.unwrap_or_default();
         match *self {
-            Self::Any => true,
+            Self::Any | Self::Absent => true,
             Self::Fixed(text) => value == text,
             Self::Pattern { ref regex, negate } => negate != regex.is_match(value),
         }

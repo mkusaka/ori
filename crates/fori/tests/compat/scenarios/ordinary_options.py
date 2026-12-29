@@ -15,6 +15,23 @@ def init_branch(r):
     yield step('init', '-qb')
 
 
+def worktree_config(r):
+    seed(r)
+    yield step('config', '--worktree', 'demo.key', 'shared')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    yield step('config', '--worktree', 'demo.key', 'wrong')
+    yield step('-C', '../linked', 'config', 'get', '--worktree', 'demo.key')
+    yield step('-c', 'extensions.worktreeConfig=true', 'config', 'set', '--worktree', 'demo.key', 'wrong')
+    yield step('config', '--local', '--get', 'demo.key')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.worktreeConfig', 'true')
+    yield step('config', 'set', '--worktree', 'demo.key', 'main')
+    yield step('-C', '../linked', '-c', 'extensions.worktreeConfig=false', 'config', '--worktree', 'demo.key', 'linked')
+    yield step('config', 'get', '--worktree', '--show-scope', 'demo.key')
+    yield step('-C', '../linked', 'config', '--worktree', '--show-scope', '--get', 'demo.key')
+    yield step('config', '--local', '--get', 'demo.key')
+
+
 def update_untracked(r):
     r.write('tracked', b'base\n')
     r.setup('add', 'tracked')
@@ -726,6 +743,7 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
          'ordinary.update-untracked': update_untracked,
+         'ordinary.worktree-config': worktree_config,
          'ordinary.update-attributes': update_attributes,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.absolute-move': absolute_move,

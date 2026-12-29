@@ -223,8 +223,12 @@ pub(crate) fn rewrite_annotated(
     let normalized = canonical(key)?;
     let (section, _) = split(&normalized)?;
     let (raw_section, field) = split(key)?;
-    let spans = sections(bytes, |k, v| !append && normalized == k && matcher.accepts(v))?;
+    let absent = matches!(matcher, Matcher::Absent);
+    let spans = sections(bytes, |k, v| (!append || absent) && normalized == k && matcher.accepts(v))?;
     let count = spans.iter().flat_map(|s| &s.matches).count();
+    if absent && count != 0 {
+        return Ok(Outcome::Missing);
+    }
     if !all && count > 1 {
         return Ok(Outcome::Multiple);
     }
@@ -271,6 +275,40 @@ pub(crate) fn rewrite_annotated(
     }
     out.extend_from_slice(bytes.get(cursor..).ok_or_else(invalid)?);
     Ok(Outcome::Changed)
+}
+
+#[test]
+fn local_default_preserves_existing_entries() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{fs, os::unix::fs::MetadataExt};
+    let dir = crate::effects::claim::Claimed::create(&std::env::temp_dir())?;
+    let path = dir.path().join("config");
+    let install = || {
+        apply(
+            &path,
+            Request::Pair {
+                key: b"remote.Origin.partialCloneFilter",
+                value: Some(b"blob:none"),
+                matcher: Matcher::Absent,
+                all: true,
+                append: false,
+            },
+        )
+    };
+    fs::write(&path, b"[remote \"origin\"]\n\tpartialclonefilter = tree:1\n")?;
+    assert!(install()? == Outcome::Changed);
+    assert!(fs::read_to_string(&path)?.ends_with("[remote \"Origin\"]\n\tpartialCloneFilter = blob:none\n"));
+    for fields in
+        ["partialclonefilter", "partialclonefilter =", "PartialCloneFilter = tree:2\npartialclonefilter = blob:limit=8"]
+    {
+        let peer = format!("[Remote \"Origin\"]\n{fields}\n");
+        fs::write(&path, &peer)?;
+        let original = fs::File::open(&path)?;
+        assert!(install()? == Outcome::Missing);
+        assert_eq!(fs::metadata(&path)?.ino(), original.metadata()?.ino());
+        assert_eq!(fs::read_to_string(&path)?, peer);
+        assert!(!path.with_extension("lock").exists());
+    }
+    Ok(())
 }
 
 fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, copy: bool, out: &mut Vec<u8>) -> Result<Outcome> {

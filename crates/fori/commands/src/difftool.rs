@@ -267,7 +267,7 @@ fn launch<H: HashKind>(
         let local = old.materialize(&objects, &mut data, &mut left)?;
         let remote = new.materialize(&objects, &mut data, &mut right)?;
         let code = tool.launch(ctx, Some(path), local, remote, OsStr::new(&number.to_string()), &count)?;
-        if code != ExitStatus::Success {
+        if tool.reported(code) != ExitStatus::Success {
             eprintln!("fatal: external diff died, stopping at {}", path.to_string_lossy());
             return Ok(ExitStatus::Fatal);
         }
