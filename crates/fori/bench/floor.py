@@ -1,0 +1,199 @@
+"""Controls for startup.py. All binaries run in the same fixture on one runner."""
+
+import json
+import os
+import pwd
+import re
+import statistics
+import subprocess as sp
+from pathlib import Path
+
+import bench
+
+
+def controls(root):
+    c = root / "empty.c"
+    rust = root / "empty.rs"
+    c.write_text("int main(void) { return 0; }\n")
+    rust.write_text("#![forbid(unsafe_code)]\nfn main() {}\n")
+    programs = {"empty-c": root / "empty-c", "empty-rust": root / "empty-rust"}
+    sp.run(["cc", "-O2", c, "-o", programs["empty-c"]], check=True)
+    sp.run(
+        [
+            os.getenv("RUSTC", "rustc"),
+            "-O",
+            "-Cpanic=abort",
+            rust,
+            "-o",
+            programs["empty-rust"],
+        ],
+        check=True,
+    )
+    return programs
+
+
+def describe(program, prefix):
+    info = {"file_bytes": program.stat().st_size}
+    for tool in (
+        ["readelf -W -h -l -d -S -r", "size -A"]
+        if bench.LINUX
+        else [
+            "otool -L",
+            "otool -l",
+            "size -m",
+            "dyld_info -fixups",
+            "codesign -dv --verbose=4",
+        ]
+    ):
+        path = prefix.with_suffix("." + tool.replace(" ", "_").replace("=", "_"))
+        try:
+            p = sp.run([*tool.split(), program], stdout=sp.PIPE, stderr=sp.STDOUT)
+        except FileNotFoundError:
+            continue
+        path.write_bytes(p.stdout)
+        text = p.stdout.decode(errors="replace")
+        if tool.startswith("readelf"):
+            info.update(
+                interpreter="INTERP" in text,
+                needed=re.findall(r"Shared library: \[(.*?)\]", text),
+                relative=text.count("_RELATIVE "),
+                relro="GNU_RELRO" in text,
+                now="BIND_NOW" in text or "Flags: NOW" in text,
+            )
+        if tool == "otool -l":
+            for command in ["LC_CODE_SIGNATURE", "LC_DYLD_CHAINED_FIXUPS"]:
+                m = re.search(
+                    r"cmd "
+                    + command
+                    + r"\s+cmdsize \d+\s+dataoff \d+\s+datasize (\d+)",
+                    text,
+                )
+                if m:
+                    info[command] = int(m[1])
+        if tool == "dyld_info -fixups" and not p.returncode:
+            info["data_fixups"] = sum("__DATA" in line for line in text.splitlines())
+    return info
+
+
+def resolver(root, static):
+    # Default ls-remote does not ship an HTTP helper. Exercise libc resolution
+    # separately with the same Rust target; do not contact a remote server.
+    source = root / "resolve.rs"
+    source.write_text(
+        """#![forbid(unsafe_code)]
+use std::net::ToSocketAddrs;
+fn main() -> std::io::Result<()> {
+    let local = ("localhost", 80).to_socket_addrs()?.any(|a| a.ip().is_loopback());
+    std::process::exit(i32::from(!local));
+}
+"""
+    )
+    flags = ["-Ctarget-feature=+crt-static", "-Crelocation-model=pic"] if static else []
+    exe = root / "resolver"
+    sp.run(
+        [os.getenv("RUSTC", "rustc"), "-O", "-Cpanic=abort", *flags, source, "-o", exe],
+        check=True,
+    )
+    return sp.run([exe], timeout=10).returncode == 0
+
+
+def semantics(programs):
+    # Compare libc account expansion and locale-sensitive input with the
+    # dynamic build. Success on /etc/passwd does not imply LDAP NSS works.
+    user = pwd.getpwuid(os.getuid())
+    expected = os.fsencode(user.pw_dir.rstrip("/") + "/probe\n")
+    rows = {}
+    for name, exe in programs.items():
+        if name.startswith("empty-"):
+            continue
+        probe = sp.run(
+            [
+                exe,
+                "-c",
+                "core.hooksPath=~" + user.pw_name + "/probe",
+                "rev-parse",
+                "--git-path",
+                "hooks",
+            ],
+            capture_output=True,
+        )
+        row = {
+            "named_home": probe.returncode == 0 and probe.stdout == expected,
+        }
+        for lang in ["C", "C.UTF-8" if bench.LINUX else "en_US.UTF-8"]:
+            probe = sp.run(
+                [exe, "grep", "--no-index", "-F", "café", "--", "utf-fixture"],
+                env={**os.environ, "LC_ALL": lang},
+                capture_output=True,
+            )
+            row[lang] = (
+                probe.returncode == 0 and probe.stdout == "utf-fixture:café\n".encode()
+            )
+        rows[name] = row
+    return rows
+
+
+def measure(args, root, launcher, commands, probe, summarize):
+    programs = {**controls(root), "git": bench.A, "fori": args.b}
+    if args.static:
+        programs["static"] = args.static
+    images = {k: describe(v, args.out / k) for k, v in programs.items()}
+    (args.out / "images.json").write_text(json.dumps(images, indent=2))
+    if args.static and (images["static"]["interpreter"] or images["static"]["needed"]):
+        raise RuntimeError("expected a static executable")
+    data = Path(os.devnull)
+    rows = {}
+    print(
+        "|command|image|µs|minor faults|major faults|peak KiB|Ir|alloc|calls|stat|read B|"
+    )
+    print("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for name in args.ops:
+        runs = {
+            side: [path, *([] if side.startswith("empty-") else commands[name].split())]
+            for side, path in programs.items()
+            if name == "version" or not side.startswith("empty-")
+        }
+        ref = None
+        arms = {}
+        for side, cmd in runs.items():
+            out = sp.run(cmd, capture_output=True, check=True)
+            if side == "git":
+                ref = out.stdout, out.stderr
+            if ref is not None and (out.stdout, out.stderr) != ref:
+                raise RuntimeError(f"{name}: {side} output differs")
+            arms[side] = probe(
+                cmd, args.out / f"{name}-{side}", root, False, static=side == "static"
+            )
+            arms[side]["samples"] = []
+        order = list(runs)
+        for i in range(1 if bench.TINY else 20):
+            for side in order:
+                arms[side]["samples"].append(
+                    bench.measure(launcher, runs[side], data, 1, False, faults=True)
+                )
+            order = order[1:] + order[:1]
+        for side, arm in arms.items():
+            for key in ("wall_ns", "minor_faults", "major_faults", "rss_bytes"):
+                arm[key] = statistics.median(s[key] for s in arm["samples"])
+            cols = [
+                name,
+                side,
+                round(arm["wall_ns"] / 1000, 1),
+                arm["minor_faults"],
+                arm["major_faults"],
+                round(arm["rss_bytes"] / 1024),
+                *summarize(arm)[:5],
+            ]
+            print(
+                "|" + "|".join("—" if v is None else str(v) for v in cols) + "|",
+                flush=True,
+            )
+        rows[name] = arms
+        (args.out / "floor.json").write_text(json.dumps(rows, indent=2))
+    Path("utf-fixture").write_text("café\n", encoding="utf-8")
+    checks = semantics(programs)
+    checks["rust_localhost"] = resolver(root, False)
+    if args.static:
+        checks["rust_static_localhost"] = resolver(root, True)
+    print("\nLocal account and locale checks:", json.dumps(checks))
+    (args.out / "checks.json").write_text(json.dumps(checks, indent=2))

@@ -87,7 +87,7 @@ def trace(lines):
     return dict(syscalls=dict(sorted(calls.items())), bytes_read=total)
 
 
-def linux(cmd, data, reset, root, *, cachegrind=None):
+def linux(cmd, data, reset, root, *, cachegrind=None, static=False):
     log = root / "calls"
     result = invoke(["strace", "-f", "-s", "0", "-o", log, *cmd], data, reset)
     if result.returncode:
@@ -104,6 +104,10 @@ def linux(cmd, data, reset, root, *, cachegrind=None):
         ("cachegrind", "instructions", r"I\s+refs:\s+([\d,]+)"),
         ("memcheck", "allocations", r"total heap usage:\s+([\d,]+) allocs"),
     ]:
+        if static and key == "allocations":
+            # Memcheck cannot reliably interpose statically linked malloc.
+            counts[key] = None
+            continue
         opts = (
             [f"--cachegrind-out-file={cachegrind or os.devnull}"]
             if tool == "cachegrind"

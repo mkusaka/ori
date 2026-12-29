@@ -40,7 +40,7 @@ def config_opens(lines):
     return sum(bool(opened.search(line)) for line in lines)
 
 
-def probe(cmd, prefix, root, counts_only):
+def probe(cmd, prefix, root, counts_only, *, static=False):
     # Loader diagnostics, allocations, instructions and file probes must not
     # perturb each other or the timed process. Never dump the environment.
     data = Path(os.devnull)
@@ -50,7 +50,7 @@ def probe(cmd, prefix, root, counts_only):
 
     if bench.LINUX:
         cache = prefix.with_suffix(".cg")
-        row = count.linux(cmd, data, reset, root, cachegrind=cache)
+        row = count.linux(cmd, data, reset, root, cachegrind=cache, static=static)
         with prefix.with_suffix(".functions").open("wb") as out:
             sp.run(
                 ["cg_annotate", "--auto=no", "--threshold=0", cache],
@@ -124,6 +124,10 @@ def collect(args, root):
             ],
             check=True,
         )
+    if args.floor:
+        import floor
+
+        return floor.measure(args, root, exe, COMMANDS, probe, summarize)
     print(
         "|command|binary|Ir|allocs|calls|stats|read B|getenv|config opens|median µs|\n|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"
     )
@@ -184,7 +188,21 @@ def main():
         action="store_true",
         help="skip timing and output checks; on Darwin use only the syscall probe",
     )
+    parser.add_argument(
+        "--floor",
+        action="store_true",
+        help="add empty C/Rust programs and report page faults",
+    )
+    parser.add_argument(
+        "--static", type=Path, help="GNU static PIE for the floor experiment"
+    )
     args = parser.parse_args()
+    if args.floor and args.counts_only:
+        parser.error("--floor requires timing")
+    if args.static:
+        if not bench.LINUX or not args.floor:
+            parser.error("--static requires Linux and --floor")
+        args.static = args.static.resolve()
     bench.A = args.a.resolve()
     args.b = args.b.resolve()
     args.out = args.out.resolve()

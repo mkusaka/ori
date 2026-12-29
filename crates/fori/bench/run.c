@@ -33,8 +33,8 @@ int main(int argc, char **argv) {
 #ifdef __linux__
     rss *= 1024;
 #endif
-    printf("%d %lld %.6f %ld\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
+    printf("%d %lld %.6f %ld %ld %ld\n", WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
            elapsed, u.ru_utime.tv_sec + u.ru_stime.tv_sec +
-           (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, rss);
+           (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, rss, u.ru_minflt, u.ru_majflt);
     return 0;
 }

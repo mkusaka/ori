@@ -255,8 +255,8 @@ class Failed(Exception):
     pass
 
 
-def measure(exe, cmd, data, count, cold):
-    wall = cpu = peak = 0
+def measure(exe, cmd, data, count, cold, *, faults=False):
+    wall = cpu = peak = minor = major = 0
     with data.open("rb") as f:
         if cold:
             os.sync()
@@ -269,13 +269,19 @@ def measure(exe, cmd, data, count, cold):
         for _ in range(count):
             f.seek(0)
             p = sp.run([exe, *cmd], stdin=f, capture_output=True, check=True)
-            status, elapsed, used, rss = p.stdout.split()
+            status, elapsed, used, rss, soft, hard = p.stdout.split()
             if int(status):
                 raise Failed(int(status), p.stderr.decode(errors="replace"))
             wall += int(elapsed)
             cpu += float(used)
             peak = max(peak, int(rss))
-    return dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
+            if faults:
+                minor += int(soft)
+                major += int(hard)
+    row = dict(wall_ns=wall / count, cpu_s=cpu / count, rss_bytes=peak)
+    if faults:
+        row.update(minor_faults=minor / count, major_faults=major / count)
+    return row
 
 
 def pack_members(result):
