@@ -304,12 +304,7 @@ impl Listing {
             }
             _ => b"".as_slice(),
         };
-        for (i, part) in msg.split_inclusive(|&b| b == b'\n').take(self.lines).enumerate() {
-            if i != 0 {
-                line.extend_from_slice(b"\n    ");
-            }
-            line.extend_from_slice(part.strip_suffix(b"\n").unwrap_or(part));
-        }
+        for_each_ref::object::message_lines(msg, self.lines, line);
         Ok(())
     }
 }

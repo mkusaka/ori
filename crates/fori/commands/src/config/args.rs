@@ -191,7 +191,7 @@ impl<'a> Args<'a> {
                 b"--show-names" => opts.names = true,
                 b"--name-only" => opts.only_names = true,
                 b"--null" | b"-z" => opts.null = true,
-                b"--fixed-value" => opts.fixed = true,
+                b"--fixed-value" | b"--no-fixed-value" => opts.fixed = key == b"--fixed-value",
                 b"--all" if modern => opts.all = true,
                 b"--append" if modern => opts.append = true,
                 b"--regexp" if modern => {

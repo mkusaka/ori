@@ -5,9 +5,19 @@ use fori_history::{Commit, Tag};
 use fori_odb::ObjectStore;
 use std::io::Write;
 
+pub(crate) fn message_lines(msg: &[u8], count: usize, out: &mut Vec<u8>) {
+    for (i, part) in msg.split_inclusive(|&b| b == b'\n').take(count).enumerate() {
+        if i != 0 {
+            out.extend_from_slice(b"\n    ");
+        }
+        out.extend_from_slice(part.strip_suffix(b"\n").unwrap_or(part));
+    }
+}
+
 pub(super) struct Objects<'a, H: HashKind> {
     pub store: &'a ObjectStore<H>,
     pub minimum: usize,
+    pub mailmap: crate::pretty::mailmap::Map,
     pub raw: Vec<u8>,
     pub loaded: Option<(Id<H>, ObjectKind)>,
 }
@@ -109,6 +119,11 @@ impl<H: HashKind> Objects<'_, H> {
             (b"contents", b"signature") => out.extend_from_slice(signature),
             (b"subject" | b"body" | b"contents", _) => {
                 let msg = message.strip_suffix(signature).unwrap_or(message);
+                if let Some(count) = arg.strip_prefix(b"lines=") {
+                    message_lines(msg, revision::number(count)?, out);
+                    return Ok(());
+                }
+                let start = out.len();
                 let mut rest = msg;
                 let mut found = false;
                 for line in msg.split_inclusive(|&b| b == b'\n') {
@@ -127,6 +142,10 @@ impl<H: HashKind> Objects<'_, H> {
                     found |= !line_text.is_empty();
                     rest = rest.get(line.len()..).unwrap_or_default();
                 }
+                if arg == b"sanitize" {
+                    let subject = out.split_off(start);
+                    crate::pretty::filename(&subject, out);
+                }
                 if key == b"body" || arg == b"body" {
                     while let Some(next) = rest.strip_prefix(b"\n").or_else(|| rest.strip_prefix(b"\r\n")) {
                         rest = next;
@@ -137,13 +156,20 @@ impl<H: HashKind> Objects<'_, H> {
                     }
                 }
             }
-            _ => identity(&self.raw, kind, key, arg, out)?,
+            _ => identity(&self.raw, kind, atom, &self.mailmap, out)?,
         }
         Ok(())
     }
 }
 
-fn identity(raw: &[u8], kind: ObjectKind, key: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
+fn identity(
+    raw: &[u8],
+    kind: ObjectKind,
+    atom: Atom<'_>,
+    map: &crate::pretty::mailmap::Map,
+    out: &mut Vec<u8>,
+) -> Result<()> {
+    let Atom { key, arg, .. } = atom;
     for field in [b"author".as_slice(), b"committer", b"tagger", b"creator"] {
         let Some(part) = key.strip_prefix(field) else { continue };
         let field: &[u8] = match (field, kind) {
@@ -163,14 +189,26 @@ fn identity(raw: &[u8], kind: ObjectKind, key: &[u8], arg: &[u8], out: &mut Vec<
         let Some(end) = rest.iter().position(|&b| b == b'>') else { return Ok(()) };
         let (email, date) = rest.split_at(end.saturating_add(1));
         let inner = email.strip_prefix(b"<").and_then(|v| v.strip_suffix(b">")).unwrap_or_default();
+        let mut identity = crate::pretty::Person { name: name.trim_ascii_end(), email: inner, date };
+        if atom.mailmap() {
+            identity = map.apply(identity);
+        }
         let value = match part {
             b"" => person,
-            b"name" => name.trim_ascii_end(),
-            b"email" => match arg {
-                b"trim" => inner,
-                b"localpart" => inner.split(|&b| b == b'@').next().unwrap_or_default(),
-                _ => email,
-            },
+            b"name" => identity.name,
+            b"email" => {
+                let mut options = arg.split(|&b| b == b',');
+                if options.clone().any(|v| v == b"localpart") {
+                    identity.email.split(|&b| b == b'@').next().unwrap_or_default()
+                } else if options.any(|v| v == b"trim") {
+                    identity.email
+                } else {
+                    out.push(b'<');
+                    out.extend_from_slice(identity.email);
+                    out.push(b'>');
+                    return Ok(());
+                }
+            }
             b"date" => return date_value(date.trim_ascii(), arg, out),
             _ => return Err(Error::unsupported("identity field")),
         };
@@ -290,10 +328,16 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 out.extend_from_slice(value.as_bytes());
                 return Ok(());
             }
-            if arg == b"local" || arg.ends_with(b"-local") {
+            if arg == b"local" || arg.ends_with(b"-local") || arg.starts_with(b"format-local:") {
                 let time = jiff::Timestamp::new(stamp, 0)
                     .map_err(|_| invalid())?
                     .to_zoned_datetime(jiff::tz::TimeZone::system());
+                if let Some(pattern) = arg.strip_prefix(b"format-local:") {
+                    let value =
+                        jiff::fmt::strtime::format(pattern, &time).map_err(|_| Error::unsupported("date format"))?;
+                    out.extend_from_slice(value.as_bytes());
+                    return Ok(());
+                }
                 let pattern = match arg {
                     b"short-local" => "%Y-%m-%d",
                     b"iso-local" | b"iso8601-local" => "%Y-%m-%d %H:%M:%S %z",

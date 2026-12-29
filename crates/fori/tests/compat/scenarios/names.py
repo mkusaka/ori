@@ -47,6 +47,7 @@ def configuration(r):
     yield step('config', 'set', 'demo.Flag', 'yes')
     yield step('config', '--type=bool', '--get', 'demo.flag')
     yield step('config', 'get', '--show-origin', '--show-scope', 'demo.flag')
+    yield step('config', '--add', '--fixed-value', '--no-fixed-value', 'demo.negated', 'value')
     yield step('config', '--add', 'demo.many', 'first')
     yield step('config', 'set', '--append', 'demo.many', 'second')
     yield step('config', 'get', '--all', '--show-names', 'demo.many')
@@ -235,6 +236,26 @@ def listing(r):
     r.setup('pack-refs', '--all')
     yield step('show-ref', '-d', 'v1')
     yield step('refs', 'list', '--format=%(objectname) %(refname)')
+
+
+def ref_formats(r):
+    seed(r)
+    r.write('.mailmap', b'Canonical <mapped@example.org> <test@example.org>\n')
+    r.setup('tag', '-a', 'release', '-m', "It's ready!\nNext line\n\nBody")
+    yield step('for-each-ref', '--stdin', '--format=%(refname)', data=b'refs/tags\r\nrefs/heads/main')
+    yield step('refs', 'list', '--format=ignored', '--no-format', 'refs/heads')
+    yield step('refs', 'list', '--shell', '--format=%(if)%(tag)%(then)%(subject)%(else)%(refname)%(end):%(body)')
+    yield step('branch', '--list', '--format=%(authorname:mailmap) %(authoremail:trim,mailmap,localpart) %(authoremail)')
+    yield step('tag', '-l', '--format=%(taggeremail:mailmap) %(subject:sanitize) %(contents:lines=3)')
+    yield step('for-each-ref', '--format=%(committeremail:trim,)')
+    yield step('refs', 'list', '--format=%(refname:track)')
+    yield step('for-each-ref', '--format=%(authordate:format-local:%Y) %(committerdate:default)')
+    r.setup('remote', 'add', 'publish', '.')
+    r.setup('config', 'remote.publish.push', 'refs/heads/*:refs/heads/topic/*')
+    r.setup('config', 'branch.main.pushRemote', 'publish')
+    r.setup('update-ref', 'refs/remotes/publish/topic/main', 'HEAD')
+    r.setup('commit', '--allow-empty', '-qm', 'ahead')
+    yield step('for-each-ref', '--format=%(push:short) %(push:nobracket,track) %(push:trackshort)', 'refs/heads/main')
 
 
 def branches(r):
@@ -921,4 +942,5 @@ cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-displ
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
+         'names.ref-formats': ref_formats,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

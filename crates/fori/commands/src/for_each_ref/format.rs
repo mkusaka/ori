@@ -60,27 +60,68 @@ impl<'a> Atom<'a> {
         {
             return Err(Error::invalid("object abbreviation must be positive"));
         }
+        let invalid_arg = |rest: &[u8]| {
+            Error::invalid(format!(
+                "unrecognized %({}) argument: {}",
+                String::from_utf8_lossy(key),
+                String::from_utf8_lossy(rest)
+            ))
+        };
         let valid = match key {
             b"refname" | b"symref" | b"upstream" | b"push" => {
-                matches!(
+                let name = matches!(arg, b"" | b"short")
+                    || [b"lstrip=".as_slice(), b"rstrip=", b"strip="].iter().any(|s| arg.starts_with(s));
+                if !name && matches!(key, b"refname" | b"symref") {
+                    return Err(invalid_arg(arg));
+                }
+                name || matches!(
                     arg,
-                    b"" | b"short" | b"track" | b"trackshort" | b"track,nobracket" | b"remotename" | b"remoteref"
-                ) || [b"lstrip=".as_slice(), b"rstrip=", b"strip="].iter().any(|s| arg.starts_with(s))
+                    b"track" | b"trackshort" | b"track,nobracket" | b"nobracket,track" | b"remotename" | b"remoteref"
+                )
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
-            b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"subject" | b"body"
-            | b"worktreepath" | b"numparent" => arg.is_empty(),
+            b"subject" => matches!(arg, b"" | b"sanitize"),
+            b"objecttype" | b"objectsize" | b"HEAD" | b"tag" | b"type" | b"object" | b"body" | b"worktreepath"
+            | b"numparent" => arg.is_empty(),
             b"is-base" => !peel && !arg.is_empty(),
             b"raw" => matches!(arg, b"" | b"size"),
-            b"contents" => matches!(arg, b"" | b"subject" | b"body" | b"size" | b"signature"),
-            b"author" | b"authorname" | b"committer" | b"committername" | b"tagger" | b"taggername" | b"creator" => {
-                arg.is_empty()
+            b"contents" => {
+                if let Some(count) = arg.strip_prefix(b"lines=") {
+                    crate::revision::number(count).map_err(|_| {
+                        Error::invalid(format!("positive value expected contents:{}", String::from_utf8_lossy(arg)))
+                    })?;
+                    true
+                } else {
+                    matches!(arg, b"" | b"subject" | b"body" | b"size" | b"signature")
+                }
             }
-            b"authoremail" | b"committeremail" | b"taggeremail" => matches!(arg, b"" | b"trim" | b"localpart"),
+            b"author" | b"committer" | b"tagger" | b"creator" => arg.is_empty(),
+            b"authorname" | b"committername" | b"taggername" => matches!(arg, b"" | b"mailmap"),
+            b"authoremail" | b"committeremail" | b"taggeremail" => {
+                let mut rest = arg;
+                if !rest.is_empty() {
+                    loop {
+                        let tail = [b"trim".as_slice(), b"localpart", b"mailmap"]
+                            .iter()
+                            .find_map(|v| rest.strip_prefix(*v))
+                            .ok_or_else(|| invalid_arg(rest))?;
+                        if tail.is_empty() {
+                            break;
+                        }
+                        rest = tail.strip_prefix(b",").ok_or_else(|| invalid_arg(tail))?;
+                    }
+                }
+                true
+            }
             b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => {
                 matches!(
                     arg,
                     b"unix"
+                        | b"default"
+                        | b"default-local"
+                        | b"short-local"
+                        | b"iso8601-local"
+                        | b"iso-local"
                         | b"raw"
                         | b""
                         | b"iso"
@@ -93,6 +134,7 @@ impl<'a> Atom<'a> {
                         | b"rfc2822"
                         | b"local"
                 ) || arg.starts_with(b"format:")
+                    || arg.starts_with(b"format-local:")
             }
             _ => false,
         };
@@ -103,6 +145,13 @@ impl<'a> Atom<'a> {
             return Err(Error::unsupported("reference format atom"));
         }
         Ok(Self { peel, key, arg })
+    }
+}
+
+impl Atom<'_> {
+    pub(super) fn mailmap(self) -> bool {
+        (self.key.ends_with(b"email") || self.key.ends_with(b"name"))
+            && self.arg.split(|&b| b == b',').any(|v| v == b"mailmap")
     }
 }
 
@@ -118,6 +167,7 @@ enum Token<'a> {
 pub(super) struct Format<'a> {
     tokens: Vec<Token<'a>>,
     stack: Vec<Frame<'a>>,
+    pub(super) shell: bool,
 }
 
 struct Frame<'a> {
@@ -204,7 +254,7 @@ impl<'a> Format<'a> {
         if !text.is_empty() {
             tokens.push(Token::Text(text));
         }
-        Ok(Self { tokens, stack: Vec::new() })
+        Ok(Self { tokens, stack: Vec::new(), shell: false })
     }
 
     pub(super) fn render(
@@ -213,14 +263,18 @@ impl<'a> Format<'a> {
         mut field: impl FnMut(Atom<'a>, &mut Vec<u8>) -> Result<()>,
     ) -> Result<()> {
         let invalid = || Error::invalid("invalid conditional format");
+        let mut unquoted = Vec::new();
         for token in &self.tokens {
+            // Only the outermost expansion is quoted, never its condition or individual arms.
+            let quote = self.shell && (!self.stack.is_empty() || !matches!(token, Token::Text(_)));
+            let target = if quote { &mut unquoted } else { &mut *out };
             match token {
-                Token::Text(bytes) => out.extend_from_slice(bytes),
-                Token::Field(atom) => field(*atom, out)?,
-                Token::If(test) => self.stack.push(Frame { start: out.len(), test, keep: false }),
+                Token::Text(bytes) => target.extend_from_slice(bytes),
+                Token::Field(atom) => field(*atom, target)?,
+                Token::If(test) => self.stack.push(Frame { start: target.len(), test, keep: false }),
                 Token::Then => {
                     let f = self.stack.last_mut().ok_or_else(invalid)?;
-                    let value = out.get(f.start..).ok_or_else(invalid)?;
+                    let value = target.get(f.start..).ok_or_else(invalid)?;
                     f.keep = if let Some(v) = f.test.strip_prefix(b"equals=") {
                         v == value
                     } else if let Some(v) = f.test.strip_prefix(b"notequals=") {
@@ -228,22 +282,33 @@ impl<'a> Format<'a> {
                     } else {
                         !value.trim_ascii().is_empty()
                     };
-                    out.truncate(f.start);
+                    target.truncate(f.start);
                 }
                 Token::Else => {
                     let f = self.stack.last_mut().ok_or_else(invalid)?;
                     if !f.keep {
-                        out.truncate(f.start);
+                        target.truncate(f.start);
                     }
-                    f.start = out.len();
+                    f.start = target.len();
                     f.keep = !f.keep;
                 }
                 Token::End => {
                     let f = self.stack.pop().ok_or_else(invalid)?;
                     if !f.keep {
-                        out.truncate(f.start);
+                        target.truncate(f.start);
                     }
                 }
+            }
+            if quote && self.stack.is_empty() {
+                out.push(b'\'');
+                for byte in unquoted.drain(..) {
+                    if matches!(byte, b'\'' | b'!') {
+                        out.extend_from_slice(&[b'\'', b'\\', byte, b'\'']);
+                    } else {
+                        out.push(byte);
+                    }
+                }
+                out.push(b'\'');
             }
         }
         Ok(())

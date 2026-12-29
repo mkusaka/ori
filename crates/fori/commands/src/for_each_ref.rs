@@ -38,11 +38,13 @@ struct Query<'a> {
     tags: Option<crate::tag::Listing>,
     omit_empty: bool,
     roots: bool,
+    stdin: bool,
 }
 
 impl<'a> Query<'a> {
     fn parse(args: &'a [OsString]) -> Result<Self> {
-        let mut template = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
+        let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
+        let mut template = default;
         let mut sorts = Vec::new();
         let mut count = 0;
         let mut start_after = None;
@@ -51,6 +53,8 @@ impl<'a> Query<'a> {
         let mut exclude = Vec::new();
         let mut omit_empty = false;
         let mut roots = false;
+        let mut stdin = false;
+        let mut shell = false;
         let mut args = args.iter().map(|v| v.as_bytes()).peekable();
         let mut options = true;
         while let Some(arg) = args.next() {
@@ -66,6 +70,9 @@ impl<'a> Query<'a> {
             match key {
                 b"--" if value.is_none() => options = false,
                 b"--format" => template = required()?,
+                b"--no-format" if value.is_none() => template = default,
+                b"--stdin" | b"--no-stdin" if value.is_none() => stdin = key == b"--stdin",
+                b"--shell" | b"-s" if value.is_none() => shell = true,
                 b"--count" => count = revision::number(required()?)?,
                 b"--start-after" => start_after = Some(required()?),
                 b"--exclude" => {
@@ -118,23 +125,33 @@ impl<'a> Query<'a> {
             }
         }
         sorts.reverse();
-        Ok(Self {
-            format: format::Format::parse(template)?,
-            sorts,
-            count,
-            start_after,
-            tests,
-            patterns,
-            exclude,
-            tags: None,
-            omit_empty,
-            roots,
-        })
+        let mut format = format::Format::parse(template)?;
+        if shell && format.atoms().any(|a| a.key == b"raw" && a.arg.is_empty()) {
+            return Err(Error::invalid("--format=raw cannot be used with --python, --shell, --tcl"));
+        }
+        format.shell = shell;
+        Ok(Self { format, stdin, sorts, count, start_after, tests, patterns, exclude, tags: None, omit_empty, roots })
     }
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    dispatch(ctx, Query::parse(args)?, None)
+    let mut input = Vec::new();
+    let mut query = Query::parse(args)?;
+    if query.stdin {
+        if !query.patterns.is_empty() {
+            return Err(Error::invalid("unknown arguments supplied with --stdin"));
+        }
+        std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut input)
+            .map_err(|e| Error::io("read", "stdin", e))?;
+        for line in input.split_inclusive(|&b| b == b'\n') {
+            let pattern = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+            query.patterns.push((pattern, Pattern::new(pattern, true, false)));
+        }
+        if query.start_after.is_some() && !query.patterns.is_empty() {
+            return Err(Error::invalid("cannot use --start-after with patterns"));
+        }
+    }
+    dispatch(ctx, query, None)
 }
 
 pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
@@ -185,6 +202,7 @@ struct Reader<'a, H: HashKind> {
     objects: Objects<'a, H>,
     scratch: Vec<u8>,
     tracking: &'a [tracking::Tracking<'a>],
+    config: &'a fori_repo::Config,
     history: Option<fori_history::History<'a, H>>,
     bases: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     worktrees: std::collections::BTreeMap<Vec<u8>, std::path::PathBuf>,
@@ -276,13 +294,12 @@ impl<H: HashKind> Reader<'_, H> {
                 let width = row.width.max(short_width(atom.arg, self.objects.minimum)?);
                 out.extend_from_slice(hex.as_bytes().get(..width).unwrap_or(hex.as_bytes()));
             }
-            b"upstream" => self.upstream(row.name, row.id, atom.arg, out)?,
+            b"upstream" | b"push" => self.tracking_field(row.name, row.id, atom, out)?,
             b"worktreepath" => {
                 if let Some(path) = self.worktrees.get(row.name) {
                     out.extend_from_slice(path.as_os_str().as_bytes());
                 }
             }
-            b"push" => return Err(Error::unsupported("push destination")),
             _ => {
                 let id = if atom.peel {
                     let id = match row.peeled {
@@ -389,7 +406,11 @@ fn list<H: HashKind>(
     } else {
         usize::MAX
     };
-    let objects = Objects { store: &store, minimum, raw: Vec::new(), loaded: None };
+    let mut mailmap = crate::pretty::mailmap::Map::default();
+    if q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(Atom::mailmap) {
+        mailmap.load(ctx)?;
+    }
+    let objects = Objects { store: &store, minimum, mailmap, raw: Vec::new(), loaded: None };
     let needs_tracking = q.format.has(b"upstream") || q.sorts.iter().any(|s| s.atom.key == b"upstream");
     let tracking = if needs_tracking { tracking::read(&ctx.repo.config)? } else { Vec::new() };
     let mut worktrees = std::collections::BTreeMap::new();
@@ -428,6 +449,7 @@ fn list<H: HashKind>(
         objects,
         scratch: Vec::new(),
         tracking: &tracking,
+        config: &ctx.repo.config,
         history: None,
         bases: Default::default(),
         worktrees,
@@ -465,7 +487,9 @@ fn list<H: HashKind>(
             Err(e) => return Err(e),
         }
     }
-    if needs_tracking || !tests.is_empty() {
+    let push_counts =
+        q.format.atoms().chain(q.sorts.iter().map(|s| s.atom)).any(|a| a.key == b"push" && a.arg.starts_with(b"track"));
+    if needs_tracking || push_counts || !tests.is_empty() {
         reader.history = Some(ranges::history(ctx, &store)?);
     }
     // The backend reports names encountered during prefix enumeration, before

@@ -55,18 +55,43 @@ pub(crate) fn read(config: &Config) -> Result<Vec<Tracking<'_>>> {
 }
 
 impl<H: HashKind> Reader<'_, H> {
-    pub(super) fn upstream(&mut self, name: &[u8], tip: Id<H>, arg: &[u8], out: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn tracking_field(
+        &mut self,
+        name: &[u8],
+        tip: Id<H>,
+        atom: super::Atom<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         let Some(branch) = name.strip_prefix(b"refs/heads/") else { return Ok(()) };
-        let Some(t) = self.tracking.iter().find(|t| t.branch == branch) else { return Ok(()) };
+        let arg = atom.arg;
+        let pushed;
+        let target = if atom.key == b"push" {
+            if matches!(arg, b"remotename" | b"remoteref") {
+                return Err(Error::unsupported("push remote fields"));
+            }
+            pushed = match crate::revision::push::target(self.config, branch) {
+                Ok(target) => target,
+                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "Needed a single revision") => {
+                    return Ok(());
+                }
+                Err(e) => return Err(e),
+            };
+            &pushed
+        } else {
+            let Some(t) = self.tracking.iter().find(|t| t.branch == branch) else { return Ok(()) };
+            match arg {
+                b"remotename" => return self.name(t.remote, b"", out),
+                b"remoteref" => return self.name(t.merge, b"", out),
+                _ => &t.target,
+            }
+        };
         match arg {
-            b"remotename" => out.extend_from_slice(t.remote),
-            b"remoteref" => out.extend_from_slice(t.merge),
-            _ if t.target.is_empty() => {}
-            b"track" | b"track,nobracket" | b"trackshort" => {
+            _ if target.is_empty() => {}
+            b"track" | b"track,nobracket" | b"nobracket,track" | b"trackshort" => {
                 let short = arg == b"trackshort";
                 let bracket = arg == b"track";
                 let Some(upstream) =
-                    self.refs.binary_search_by(|r| r.name.cmp(&t.target)).ok().and_then(|i| self.refs.get(i))
+                    self.refs.binary_search_by(|r| r.name.cmp(target)).ok().and_then(|i| self.refs.get(i))
                 else {
                     if !short {
                         out.extend_from_slice(if bracket { b"[gone]" } else { b"gone" });
@@ -101,7 +126,7 @@ impl<H: HashKind> Reader<'_, H> {
                     }
                 }
             }
-            _ => self.name(&t.target, arg, out)?,
+            _ => self.name(target, arg, out)?,
         }
         Ok(())
     }
