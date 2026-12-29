@@ -150,7 +150,10 @@ pub(super) fn write(
     if inspect(&p, link)? != expected {
         return Err(changed());
     }
-    if expected.is_some() {
+    // A patch can carry unstaged context that exists nowhere else. Finish
+    // the replacement in the pinned directory before retiring the preimage.
+    let replace = expected.is_some() && result.is_some_and(|(_, mode)| mode != 0o120000);
+    if expected.is_some() && !replace {
         fs::unlinkat(&p.dir, p.leaf, AtFlags::empty())
             .map_err(|e| Error::io("unlink patch target", p.leaf, e.into()))?;
     }
@@ -162,13 +165,44 @@ pub(super) fn write(
         }
         let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let mode = Mode::from_raw_mode(if mode & 0o100 != 0 { 0o777 } else { 0o666 });
+        let draft = replace.then(|| format!(".fori-apply-{}", std::process::id()));
+        let leaf = draft.as_deref().map(OsStr::new).unwrap_or(p.leaf);
         let mut file = File::from(
-            fs::openat(&p.dir, p.leaf, flags, mode).map_err(|e| Error::io("create patch target", p.leaf, e.into()))?,
+            fs::openat(&p.dir, leaf, flags, mode).map_err(|e| Error::io("create patch target", p.leaf, e.into()))?,
         );
-        file.write_all(bytes).map_err(|e| Error::io("write patch target", p.leaf, e))?;
+        let write = file.write_all(bytes).map_err(|e| Error::io("write patch target", p.leaf, e));
         let stat = fs::fstat(&file).map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?;
-        fori_core::close(file).map_err(|e| Error::io("close patch target", p.leaf, e))?;
-        return Ok(Some(fori_work::FileStat::from(stat).stat));
+        let written = Identity::from(stat);
+        let ready = write.and(fori_core::close(file).map_err(|e| Error::io("close patch target", p.leaf, e)));
+        if replace {
+            let ours = || {
+                fs::statat(&p.dir, leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|s| s.st_nlink == 1 && Identity::from(s) == written)
+            };
+            let published = ready.and_then(|()| {
+                if inspect(&p, link)? != expected || !ours() {
+                    return Err(changed());
+                }
+                fs::renameat(&p.dir, leaf, &p.dir, p.leaf)
+                    .map_err(|e| Error::io("publish patch target", p.leaf, e.into()))
+            });
+            if published.is_err() && ours() {
+                let _ = fs::unlinkat(&p.dir, leaf, AtFlags::empty());
+            }
+            published?;
+            // The rename changed the ctime; an index entry must carry the final one.
+            let now = Identity::from(
+                fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| Error::io("stat patch target", p.leaf, e.into()))?,
+            );
+            if (now.dev, now.ino) != (written.dev, written.ino) {
+                return Err(changed());
+            }
+            return Ok(Some(now.stat));
+        } else {
+            ready?;
+        }
+        return Ok(Some(written.stat));
     }
     Ok(None)
 }

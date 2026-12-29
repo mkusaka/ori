@@ -46,6 +46,7 @@ def sites(log, root):
         # Keep the reftable update range; only the random suffix varies.
         path = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref(?:\.lock)?$)', r'\1#', path)
         path = re.sub(r'(ref_migration\.|\.fori-stage-|\.fori-retired-)\d+-\d+', r'\1#', path)
+        path = re.sub(r'(^|/)\.fori-apply-\d+$', r'\1.fori-apply-#', path)
         counts[op] += 1
         if table_unlink(op, path):
             counts[op, path] += 1
@@ -54,7 +55,12 @@ def sites(log, root):
             yield op, counts[op], path
 
 
-def run(trace, base, root, args, env, data, site, writer):
+# Exercise both the midpoint and a data write, not just metadata setup.
+FULL_DISK = {'clone-local': '../copy/two', 'fetch': '.git/FETCH_HEAD',
+             'gc-full': '.git/objects/pack/tmp', 'linked-add': '../linked/two'}
+
+
+def run(trace, base, root, args, env, data, site, writer, *, full=False):
     log, hit = base/'io.log', base/'injected'
     log.write_bytes(b'')
     env = dict(env, **trace, OV_IO_LOG=str(log))
@@ -67,6 +73,9 @@ def run(trace, base, root, args, env, data, site, writer):
         env['OV_IO_SEND'] = '1'
     if site:
         op, nth, path, error = site
+        if full:
+            assert op == 'write' and error == errno.ENOSPC
+            env['OV_IO_FULL'] = '1'
         if table_unlink(op, path):
             env['OV_IO_LEAF'] = path.replace('#', '????????')
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
@@ -97,6 +106,11 @@ int main(int argc, char **argv) {
     }
     int fd = open("data",O_CREAT|O_WRONLY|O_TRUNC,0600);
     if (fd < 0) return 2;
+    if (getenv("OV_IO_FULL")) {
+        if (write(fd,"a",1) != 1) return 5;
+        if (write(fd,"b",1) != -1 || errno != ENOSPC) return 6;
+        return write(fd,"c",1) != -1 || errno != ENOSPC;
+    }
     const char *op = argv[1];
     int result = !strcmp(op,"write") ? write(fd,"x",1) :
                  !strcmp(op,"close") ? close(fd) :
@@ -120,6 +134,13 @@ def controls(trace, base):
                 p, _ = run(trace, root, root, [exe, op, str(error)], os.environ, b'', (op, 1, path, error), None)
                 if p.returncode or (root/'new').exists() or (root/'data').read_bytes():
                     raise RuntimeError(('failed I/O control', op, error, p.returncode))
+    with tempfile.TemporaryDirectory(dir=base) as td:
+        root = Path(td)
+        p, events = run(trace, root, root, [exe, 'write', 'full'], os.environ, b'',
+                        ('write', 2, 'data', errno.ENOSPC), None, full=True)
+        if p.returncode or len(events) != 3 or (root/'data').read_bytes() != b'a':
+            raise RuntimeError('ENOSPC did not persist after the first successful write')
+    print('PASS full disk control: one write succeeded, next two returned ENOSPC')
     # A crash or a nonzero exit at a different site is not proof of injection.
     with tempfile.TemporaryDirectory(dir=base) as td:
         root = Path(td)
@@ -212,6 +233,22 @@ def compare(code, retry_error, peer, git, counts):
             raise RuntimeError(('Git retry succeeded', peer, retry_error))
 
 
+def replays(writer, events):
+    sites = list(zip(events, purposes(events, writer), strict=True))
+    if writer in FULL_DISK:
+        writes = [row for row in sites if row[0][0] == 'write']
+        if len(writes) < 3:
+            raise RuntimeError(('no mid-command write', writer))
+        middle = writes[len(writes) // 2]
+        data = next((row for row in writes if row[0][2] == FULL_DISK[writer]), None)
+        if not data:
+            raise RuntimeError(('missing full disk target', writer, FULL_DISK[writer]))
+        for site, purpose in dict.fromkeys([middle, data]):
+            yield site, purpose, True
+    for event, purpose in sites:
+        yield event, purpose, False
+
+
 def effects(opts, trial):
     import overlap
     failures = planned = passed = 0
@@ -229,6 +266,7 @@ def effects(opts, trial):
                 candidate = trial(opts, writer)
                 if not candidate:
                     raise RuntimeError('no interposed I/O sites')
+                trials = list(replays(writer, candidate))
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
                 if writer == 'repack-bitmap' and not any(op == 'link' and path.endswith('.bitmap')
@@ -245,12 +283,12 @@ def effects(opts, trial):
             print(writer, opts.kind, 'baseline', dict(Counter(s[0] for s in candidate)), flush=True)
             upstream = None
             retries = Counter()
-            for (op, nth, path), purpose in zip(candidate, purposes(candidate, writer), strict=True):
-                for error in ERRORS:
+            for (op, nth, path), purpose, full in trials:
+                for error in ((errno.ENOSPC,) if full else ERRORS):
                     planned += 1
                     site = (op, nth, path, error)
                     try:
-                        code, retry_error = trial(opts, writer, io_site=site)
+                        code, retry_error = trial(opts, writer, io_site=site, full=full)
                         if retry_error or code == 0:
                             # Never infer optionality from a different file or an unfired error.
                             if upstream is None:
@@ -268,7 +306,7 @@ def effects(opts, trial):
                             if match:
                                 peer = (*match, error)
                             else:
-                                equivalent = EQUIVALENT.get((writer, op, path))
+                                equivalent = not full and EQUIVALENT.get((writer, op, path))
                                 if not equivalent:
                                     compare(code, retry_error, None, None, retries)
                                     passed += 1
@@ -277,14 +315,14 @@ def effects(opts, trial):
                                 match, = [s for s, _ in upstream if s[0] == action and s[2] == target]
                                 peer = (*match, error)
                                 print('same purpose', writer, site, peer, reason, flush=True)
-                            git = trial(opts, writer, io_site=peer, oracle=True)
+                            git = trial(opts, writer, io_site=peer, oracle=True, full=full)
                             compare(code, retry_error, peer, git, retries)
                             if not code:
                                 print('optional in both', writer, site, peer, flush=True)
                         passed += 1
                     except Exception as exc:
                         failures += 1
-                        print('FAIL', writer, errno.errorcode[error], site, repr(exc), flush=True)
+                        print('FAIL', writer, 'full disk' if full else errno.errorcode[error], site, repr(exc), flush=True)
             if retries:
                 print(writer, 'retry counts', dict(retries), flush=True)
     print('I/O writers', len(opts.effects), 'planned', planned, 'passed', passed, 'failures', failures)

@@ -173,12 +173,12 @@ jobs:
         env:
           WRITERS: ${{ matrix.writers }}
         run: |
-          read -ra names <<< "$WRITERS"
           result=0
-          for kind in sha1-files sha256-files sha1-reftable sha256-reftable; do
+          while read -r kind writers; do
+            read -ra names <<< "$writers"
             python3 -u "$SUITE/faults.py" --upstream "$FORI_GIT" --fori "$FORI" --kind "$kind" \
-              --io-errors --effects "${names[@]}" 2>&1 | tee "$kind.log" || result=1
-          done
+              --io-errors --effects "${names[@]}" </dev/null 2>&1 | tee "$kind.log" || result=1
+          done <<< "$WRITERS"
           exit "$result"
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9

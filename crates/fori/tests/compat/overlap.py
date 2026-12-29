@@ -1521,11 +1521,14 @@ def effect(r):
 
 def run_effect(r, cmd, data):
     name = r.name
-    if name == 'remote-http':
+    if name in ('remote-http', 'remote-https', 'http-fetch'):
         r.overlap('branch peer HEAD', 'rename refs/heads/peer', cmd,
                   held=['refs/heads/peer.lock'], other_input=data)
         r.expect(r.oid('peer') == r.b, 'lost peer tip')
-        r.expect((r.root / 'received').read_bytes() == r.expected_resource, 'wrong download')
+        if name == 'http-fetch':
+            writers.check_publication(r, name)
+        else:
+            r.expect((r.root / 'received').read_bytes() == r.expected_resource, 'wrong download')
     elif name in writers.TRANSFER_WRITERS:
         tip = r.oid()
         if name == 'backfill':
@@ -1582,6 +1585,9 @@ def run_effect(r, cmd, data):
         for path in ('one', 'two', 'two.orig', 'three', 'four', 'moved', 'junk'):
             file = r.root / path
             r.extra[path] = file.read_bytes() if file.exists() else None
+        writers.check_local(r, name)
+        if name in ('apply-ancestor', 'apply-work', 'clean-dir'):
+            writers.check_publication(r, name)
     elif name in ('clone-local', 'clone-claimed'):
         # A recursive clone may still be private when the peer arrives.
         # Exactly one writer wins, with the same complete checkout either way.
@@ -1611,7 +1617,10 @@ def run_effect(r, cmd, data):
             r.overlap('config peer.key kept', 'create config.lock', cmd)
             r.expect(r.git('config peer.key') == b'kept', 'lost config edit')
         sub = r.root / 'sub'
-        if name in ('module-deinit', 'module-helper'):
+        if name == 'module-rm':
+            writers.check_publication(r, name)
+            writers.check_child(r)
+        elif name in ('module-deinit', 'module-helper'):
             r.expect(not list(sub.iterdir()), 'submodule not detached')
             r.extra['sub'] = r.snapshot(r.dot / 'modules/sub')
         else:
@@ -1622,7 +1631,9 @@ def run_effect(r, cmd, data):
         r.overlap('worktree add --detach ../sibling HEAD', 'after-create worktrees/sibling/locked', cmd,
                   held=['worktrees/sibling/locked'])
         r.extra['sibling'] = r.snapshot(r.base / 'sibling')
-        if name == 'linked-remove':
+        if name == 'linked-add':
+            r.extra['linked'] = r.snapshot(r.base / 'linked')
+        elif name == 'linked-remove':
             r.expect(not (r.base / 'linked').exists() and not (r.dot / 'worktrees/linked').exists(),
                      'incomplete removal')
         else:

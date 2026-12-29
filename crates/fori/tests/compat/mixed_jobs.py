@@ -23,13 +23,46 @@ def select(value, allowed):
     return [name for name in allowed if not names or name in names]
 
 
+# Relative replay cost, rounded from mixed-io-1 baseline-to-baseline
+# intervals. New cases use estimated site counts until timed on the runner.
+IO_COST = {
+    'clone-claimed': 420, 'module-add': 140, 'am-apply': 120, 'rebase-ff': 110,
+    'pull': 100, 'gc-full': 90, 'clone-local': 80, 'bisect-start': 65,
+    'fetch': 60, 'merge-pending': 55, 'module-fetch': 55, 'stash-save': 50,
+    'linked-add': 50, 'send-pack': 45, 'push': 45, 'import-checkpoint': 40,
+    'repack-bitmap': 35, 'revert': 30, 'linked-remove': 30, 'stash-pop': 30,
+    'repack-all': 25, 'backfill': 25, 'quiltimport': 25, 'cherry-pick': 25,
+    'module-rm': 25, 'commit-amend': 20, 'commit-staged': 20, 'reset-hard': 20,
+    'checkout-topic': 20, 'init': 20, 'init-db': 20, 'bundle': 20,
+    'remote-http': 20, 'remote-https': 20, 'http-fetch': 35,
+}
+
+
+def io_jobs():
+    from writers import IO_WRITERS
+    # Keep a writer's baseline and retries together, not all four formats of
+    # the most expensive writer. Assign the longest tasks to the lightest job.
+    tasks = [(IO_COST.get(name, 10), kind, name) for name in IO_WRITERS for kind in KINDS]
+    tasks.sort(key=lambda task: -task[0])
+    for system, count in zip(SYSTEMS[:2], (6, 12)):
+        loads = [0] * count
+        jobs = [{} for _ in loads]
+        for cost, kind, name in tasks:
+            i = loads.index(min(loads))
+            jobs[i].setdefault(kind, []).append(name)
+            loads[i] += cost
+        assert max(loads) - min(loads) <= 10
+        assert sorted((kind, name) for job in jobs for kind, names in job.items() for name in names) == sorted(
+            (kind, name) for kind in KINDS for name in IO_WRITERS)
+        for i, job in enumerate(jobs):
+            groups = '\n'.join(' '.join([kind, *names]) for kind, names in job.items())
+            yield dict(os=system, shard=i, writers=groups)
+
+
 def plan(event, part, kinds, systems, seeds, ref=''):
     parts = ('races', 'kills', 'series')
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
-        from writers import IO_WRITERS
-        # Keep baselines on their replay host. Each shard runs all four kinds.
-        return {'io': {'include': [dict(os=os_name, shard=i, writers=' '.join(IO_WRITERS[i::6]))
-                                  for os_name in SYSTEMS[:2] for i in range(6)]}}
+        return {'io': {'include': list(io_jobs())}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):
         from writers import WRITERS
         # Keep every baseline and all its site replays on the same runner.

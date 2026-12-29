@@ -3,6 +3,9 @@ from contextlib import contextmanager
 
 # Mutate only 'two': interruption checks protect 'one' and the original tip.
 PATH_WRITERS = {
+    'apply-work': 'apply -',
+    'apply-ancestor': 'apply --build-fake-ancestor out/ancestor -',
+    'clean-dir': 'clean -fd -- junk',
     'stage': 'stage -- two', 'add-path': 'add -- two', 'rm': 'rm -- two', 'mv': 'mv two moved',
     'clean': 'clean -f -- junk', 'checkout-index': 'checkout-index -f -- two',
     'restore': 'restore -- two', 'checkout': 'checkout -- two', 'read-tree': 'read-tree HEAD',
@@ -23,6 +26,9 @@ OBJECT_WRITERS = {
 }
 
 OUTPUT_WRITERS = {
+    'log-output': 'log --output=out/history -L1,1:two',
+    'shortlog-output': 'shortlog -ns --output=out/summary HEAD',
+    'diff-output': 'diff --output=out/patch HEAD~ HEAD -- two',
     'archive': 'archive --format=tar -o out/head.tar HEAD', 'bundle': 'bundle create out/head.bundle main',
     'format-patch': 'format-patch -1 --no-signature -o out', 'fast-export': 'fast-export --export-marks=out/marks HEAD',
     'mailinfo': 'mailinfo out/message out/patch', 'mailsplit': 'mailsplit -oout',
@@ -77,6 +83,10 @@ DRIVER = {
     'graph-expire': 'commit-graph', 'expire-midx': 'multi-pack-index', 'split-index': 'update-index',
     'store': 'credential-store', 'rerere-record': 'rerere', 'import-checkpoint': 'fast-import',
     'clone-claimed': 'clone',
+    'module-rm': 'rm',
+    'remote-https': 'remote-https',
+    'http-fetch': 'http-fetch',
+    'linked-add': 'worktree',
 }
 for table in (PATH_WRITERS, REF_WRITERS, OBJECT_WRITERS, OUTPUT_WRITERS, MERGE_WRITERS,
               UPKEEP_WRITERS, HISTORY_WRITERS, TRANSFER_WRITERS, {'remote-http': 'remote-http'}):
@@ -93,7 +103,6 @@ IO_COMMANDS = {
     'reset-hard': 'reset --hard HEAD',
     'packed-refs': 'update-ref -d refs/heads/packed',
     'fetch': 'fetch origin',
-    'linked-add': 'worktree add --detach ../linked HEAD',
     'config-set': 'config trial.value saved',
     'repack-bitmap': 'repack -ad --write-bitmap-index',
     'checkout-topic': 'checkout topic',
@@ -102,7 +111,7 @@ IO_COMMANDS = {
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
 
 # Deletion-only fixtures have no data or rename site to interrupt.
-UNLINK_ONLY = {'clean', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
+UNLINK_ONLY = {'clean', 'clean-dir', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
 
 # Only the client's own file effects are in scope, not output to a pipe,
 # cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
@@ -110,8 +119,8 @@ NO_FILE_EFFECT = set('''
 annotate blame cat-file check-attr check-ignore check-mailmap check-ref-format cherry column count-objects
 credential credential-cache credential-cache--daemon describe diff-files diff-index diff-pairs diff-tree
 difftool--helper fmt-merge-msg for-each-ref for-each-repo format-rev get-tar-commit-id grep help hook
-interpret-trailers last-modified log ls-files ls-remote ls-tree merge-base merge-ours name-rev pack-redundant
-patch-id pickaxe range-diff remote-ext repo request-pull rev-list rev-parse sh-i18n--envsubst shortlog show
+interpret-trailers last-modified ls-files ls-remote ls-tree merge-base merge-ours name-rev pack-redundant
+patch-id pickaxe range-diff remote-ext repo request-pull rev-list rev-parse sh-i18n--envsubst show
 show-branch show-index show-ref stripspace url-parse var verify-commit verify-pack verify-tag version
 web--browse whatchanged
 '''.split())
@@ -129,15 +138,22 @@ def coverage(commands):
 
 @contextmanager
 def fixture(r, name):
-    if name != 'remote-http':
+    if name not in ('remote-http', 'remote-https', 'http-fetch'):
         yield prepare(r, name)
         return
     from scenarios.smart_http import backend, RESOURCE
     from urllib.parse import urlsplit
     with backend(r) as base:
-        url = 'http://' + urlsplit(base).netloc + '/resource'
-        r.expected_resource = RESOURCE
-        yield ['remote-http', url], f'get {url} received\n\n'.encode()
+        if name == 'http-fetch':
+            r.env['TMPDIR'] = str(r.base)
+            r.bundle = pack_input(r, r.git('rev-list --objects --all') + b'\n')
+            r.pack_id = r.bundle[-(len(r.b) // 2):].hex()
+            yield [name, '--packfile=' + r.pack_id, '--index-pack-arg=index-pack',
+                   '--index-pack-arg=--stdin', base + '/seed.bundle'], b''
+        else:
+            url = 'http://' + urlsplit(base).netloc + '/resource'
+            r.expected_resource = RESOURCE
+            yield [name, url], f'get {url} received\n\n'.encode()
 
 
 def references(r):
@@ -197,6 +213,43 @@ def check_acknowledged(r, receipts, writer):
             raise RuntimeError('lost stashed work')
 
 
+def disk_state(r, writer):
+    if writer == 'fetch':
+        remote = r.git('for-each-ref --format=%(objectname) refs/remotes/origin/main').decode()
+        if remote and remote != r.incoming:
+            raise RuntimeError('unexpected fetched tip')
+        head = r.dot/'FETCH_HEAD'
+        row = head.read_bytes().split(b'\t', 1)[0] if head.exists() else None
+        if row and row != r.incoming.encode():
+            raise RuntimeError('unexpected FETCH_HEAD')
+        return {'remote': remote[:10], 'FETCH_HEAD': row and row[:10]}
+    if writer == 'gc-full':
+        r.git('commit-graph verify')
+        return {'packs': len(list(r.packs.glob('*.pack'))), 'indexes': len(list(r.packs.glob('*.idx')))}
+    dest = r.base/('linked' if writer == 'linked-add' else 'copy')
+    if (dest/'.git').exists():
+        r.git('fsck --full --strict', cwd=dest)
+    return {'checkout': {p.name: p.stat().st_size for p in dest.iterdir() if p.name != '.git'} if dest.exists() else None,
+            'gitfile': (dest/'.git').exists(), 'registration': (r.dot/'worktrees/linked').exists()}
+
+
+def check_local(r, writer):
+    if writer == 'module-rm':
+        check_child(r)
+    elif writer == 'apply-work' and (r.root/'two').read_bytes() not in (b'two\nlocal edit\n', b'patched\nlocal edit\n'):
+        raise RuntimeError('lost unstaged patch context')
+    elif writer == 'clean-dir' and (r.root/'outside').read_bytes() != b'keep\n':
+        raise RuntimeError('followed link during clean')
+
+
+def check_child(r):
+    # The configured child worktree can already be gone.
+    child = '--git-dir=.git/modules/sub --work-tree=. '
+    if r.git(child + 'rev-parse HEAD') != r.private_tip:
+        raise RuntimeError('lost unpublished submodule commit')
+    r.git(child + 'fsck --full --strict')
+
+
 def check_publication(r, writer):
     if writer in ('stash-pop', 'stash-drop'):
         if r.git('rev-parse refs/stash') != r.older or r.git('reflog show --format=%H stash') != r.older:
@@ -214,9 +267,28 @@ def check_publication(r, writer):
     elif writer == 'fetch':
         if r.oid('refs/remotes/origin/main') != r.incoming or r.oid('FETCH_HEAD') != r.incoming:
             raise RuntimeError('did not publish fetched tip')
-    elif writer == 'linked-add':
-        if r.git('rev-parse HEAD', cwd=r.base/'linked').decode() != r.b:
-            raise RuntimeError('wrong linked HEAD')
+    elif writer in ('linked-add', 'clone-local'):
+        dest = r.base/('linked' if writer == 'linked-add' else 'copy')
+        if r.git('rev-parse HEAD', cwd=dest).decode() != r.b or r.git('status --porcelain', cwd=dest):
+            raise RuntimeError('incomplete checkout')
+        r.git('fsck --full --strict', cwd=dest)
+    elif writer == 'module-rm':
+        if (r.root/'sub').exists() or r.git('ls-files -- sub') or (r.root/'.gitmodules').read_bytes().strip():
+            raise RuntimeError('incomplete submodule removal')
+    elif writer == 'apply-ancestor':
+        from unittest.mock import patch
+        with patch.dict(r.env, GIT_INDEX_FILE=str(r.root/'out/ancestor')):
+            if r.oid(':two') != r.oid('HEAD:two'):
+                raise RuntimeError('incomplete ancestor index')
+    elif writer == 'clean-dir' and (r.root/'junk').exists():
+        raise RuntimeError('incomplete clean')
+    elif writer == 'apply-work' and (r.root/'two').read_bytes() != b'patched\nlocal edit\n':
+        raise RuntimeError('incomplete patch')
+    elif writer == 'http-fetch':
+        r.git('verify-pack -v .git/objects/pack/pack-' + r.pack_id + '.idx')
+    elif writer in ('diff-output', 'log-output', 'shortlog-output'):
+        if r.output.read_bytes() != r.expected_output:
+            raise RuntimeError('incomplete output')
     elif writer in ('merge-file', 'merge-file-linked') and (r.root/'out/local').read_bytes() != b'new\n':
         raise RuntimeError('missing merge result')
     elif writer == 'repack-bitmap':
@@ -397,7 +469,11 @@ def prepare(r, name):
         cmd = OUTPUT_WRITERS[name]
         out = r.root / 'out'
         out.mkdir()
-        if name == 'difftool':
+        if name in ('diff-output', 'log-output', 'shortlog-output'):
+            flag, = [arg for arg in cmd.split() if arg.startswith('--output=')]
+            r.output = r.root / flag.split('=', 1)[1]
+            r.expected_output = r.git(cmd.replace(flag, '')) + b'\n'
+        elif name == 'difftool':
             r.git(['config', 'difftool.mixed.cmd', 'cat "$REMOTE" >out/observed'])
             r.env['TMPDIR'] = str(out)
         elif name == 'merge-file':
@@ -424,8 +500,19 @@ def prepare(r, name):
         cmd = PATH_WRITERS[name]
         if name == 'clean':
             (r.root / 'junk').write_bytes(b'untracked')
+        elif name == 'clean-dir':
+            (r.root/'outside').write_bytes(b'keep\n')
+            (r.root/'junk').mkdir()
+            (r.root/'junk/link').symlink_to('../outside')
         elif name == 'apply':
             data = b'diff --git a/two b/two\n--- a/two\n+++ b/two\n@@ -1 +1 @@\n-two\n+patched\n'
+        elif name == 'apply-work':
+            (r.root/'two').write_bytes(b'two\nlocal edit\n')
+            data = b'--- a/two\n+++ b/two\n@@ -1,2 +1,2 @@\n-two\n+patched\n local edit\n'
+        elif name == 'apply-ancestor':
+            (r.root/'out').mkdir()
+            (r.root/'two').write_bytes(b'patched\n')
+            data = r.git('diff --full-index -- two') + b'\n'
         elif name not in ('rm', 'mv'):
             (r.root / 'two').write_bytes(b'changed\n')
             if name in ('reset', 'read-tree', 'write-tree'):
@@ -454,7 +541,14 @@ def prepare(r, name):
         else:
             r.git(add)
             r.git('commit -qm sub')
-            if name in ('module-deinit', 'module-helper'):
+            if name == 'module-rm':
+                r.git('-C sub commit --allow-empty -qm private')
+                r.private_tip = r.git('-C sub rev-parse HEAD')
+                r.git('add sub')
+                r.git('commit -qm advance')
+                r.git('submodule deinit sub')
+                cmd = 'rm sub'
+            elif name in ('module-deinit', 'module-helper'):
                 cmd = 'submodule deinit sub' if name == 'module-deinit' else 'submodule--helper deinit sub'
             elif name == 'module-update':
                 r.git('-C sub checkout -q HEAD~')
@@ -464,6 +558,8 @@ def prepare(r, name):
                 r.fetched = r.git('rev-parse HEAD', cwd=src)
                 r.git(['remote', 'add', 'origin', str(src)])
                 cmd = '-c protocol.file.allow=always fetch --recurse-submodules=yes origin'
+    elif name == 'linked-add':
+        cmd = 'worktree add --detach ../linked HEAD'
     elif name.startswith('linked-'):
         r.git('worktree add -q --detach ../linked HEAD')
         cmd = 'worktree ' + name.split('-')[1] + ' ../linked'

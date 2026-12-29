@@ -396,7 +396,7 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
         raise RuntimeError('retry changed references or logs')
 
 
-def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False):
+def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False, full=False):
     import overlap
     with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         base = Path(td).resolve()
@@ -482,7 +482,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             receipts = writers.acknowledged(r)
             if writer == 'refs-migrate':
                 before = migration_state(r)
-            p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer)
+            p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer, full=full)
             if io_site and writer == 'fetch' and not p.returncode and (
                     (writer, io_site[0], io_site[2]) in io_errors.EQUIVALENT
                     or io_site[2] == '.git/refs/remotes/origin/HEAD'):
@@ -507,6 +507,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             raise RuntimeError('changed refs or reflogs during migration')
         if io_site:
             writers.check_locks(r)
+            if writer == 'apply-work' and list(r.root.glob('.fori-apply-*')):
+                raise RuntimeError('left failed patch draft')
             if writer == 'refs-migrate' and migration_state(r) != before:
                 raise RuntimeError('changed refs or reflogs during migration')
         elif fault:
@@ -531,7 +533,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
         # Operator cleanup ends here. Upstream must still see previously
         # acknowledged refs, staged blobs and work, and be able to publish.
         interrupted = site or (io_site and p.returncode)
-        if writer == 'remote-http':
+        if writer in ('remote-http', 'remote-https'):
             received = r.root / 'received'
             if (not interrupted or received.exists()) and received.read_bytes() != r.expected_resource:
                 raise RuntimeError('incomplete download published')
@@ -545,6 +547,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 raise RuntimeError(('lost history', phase))
             if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
                 raise RuntimeError(('lost stage or work', phase))
+            writers.check_local(r, writer)
+            if full:
+                status = p.returncode if phase == 'before' else retry.returncode
+                print('full disk', writer, 'Git' if oracle else 'fori', io_site, 'failed writes',
+                      len(events) - io_site[1] + 1, phase, 'retry', status, writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
                 if not interrupted or (phase == 'after' and not retry_error):
@@ -571,7 +578,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                             raise RuntimeError('retry changed refs or reflogs or failed to switch formats')
                     if writer == 'backfill' and not retry_error:
                         r.git('cat-file -e ' + r.missing)
-                    if writer == 'remote-http' and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
+                    if writer in ('remote-http', 'remote-https') and (not retry_error or received.exists()) and received.read_bytes() != r.expected_resource:
                         raise RuntimeError('retry did not publish download')
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')

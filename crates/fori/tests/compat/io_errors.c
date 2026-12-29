@@ -19,10 +19,14 @@ static int event(const char *op, const char *path) {
     if (fd < 0 || REAL(write)(fd,row,sizeof row) != sizeof row) _exit(125);
     off_t end = lseek(fd,0,SEEK_CUR);
     if (REAL(close)(fd) || end <= 0) _exit(125);
-    if (wanted && end / sizeof row == strtoul(getenv("OV_IO_NTH"),NULL,10)) {
-        if (mkdir(getenv("OV_IO_HIT"),0700)) _exit(125);
-        errno = atoi(getenv("OV_IO_ERR"));
-        return 1;
+    if (wanted) {
+        unsigned long nth = strtoul(getenv("OV_IO_NTH"),NULL,10);
+        unsigned long current = end / sizeof row;
+        if (current == nth && mkdir(getenv("OV_IO_HIT"),0700)) _exit(125);
+        if (current == nth || (current > nth && getenv("OV_IO_FULL"))) {
+            errno = atoi(getenv("OV_IO_ERR"));
+            return 1;
+        }
     }
     errno = saved;
     return 0;
