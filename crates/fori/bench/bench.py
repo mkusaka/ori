@@ -329,6 +329,7 @@ def pack_members(result):
 
 def run(row, commands, data, restore, args):
     outputs = []
+    edits = []
     for cmd, reset in zip(commands, restore):
         reset()
         with data.open("rb") as f:
@@ -356,7 +357,16 @@ def run(row, commands, data, restore, args):
                 except (sp.CalledProcessError, ValueError) as error:
                     row.update(state="invalid", error=f"incomplete push: {error}")
                     return
+            if not result.returncode and "/" in row["name"]:
+                try:
+                    edits.append(cases.check_edit(git, row["name"].split("/")[1]))
+                except (OSError, sp.CalledProcessError, ValueError) as error:
+                    row.update(state="invalid", error=f"incorrect edit: {error}")
+                    return
             outputs.append(result)
+    if len(edits) == 2 and edits[0] != edits[1]:
+        row.update(state="invalid", error=f"different resulting objects: {edits!r}")
+        return
     a, b = outputs
     if a.returncode or b.returncode or a.stdout != b.stdout:
         row["state"] = (
@@ -447,6 +457,13 @@ def main():
             for group, label, count, data, command, save in workloads(
                 repo, root, selected
             ):
+                storage = (
+                    os.getenv("GIT_DEFAULT_HASH", "sha1"),
+                    os.getenv("GIT_DEFAULT_REF_FORMAT", "files"),
+                )
+                actual = git("rev-parse", "--show-object-format", "--show-ref-format")
+                if actual.decode().split() != list(storage):
+                    raise ValueError(f"{label}: expected {storage}, got {actual!r}")
                 cacheable = label in (
                     "status-clean",
                     "status-one",
@@ -471,13 +488,16 @@ def main():
                         if LINUX and args.cold and label in ("head", "status-clean")
                         else [False]
                     ):
-                        name = f"{size}/{label}/{ref}" + ("/cold" if cold else "")
+                        reference = ref
+                        if storage != ("sha1", "files"):
+                            reference = "-".join((*storage, ref))
+                        name = f"{size}/{label}/{reference}" + ("/cold" if cold else "")
                         print(f"measuring {name}", file=sys.stderr, flush=True)
                         row = dict(
                             host=host,
                             name=name,
                             group=group,
-                            reference=ref,
+                            reference=reference,
                             cold=cold,
                             starts=1 if TINY or cold else count,
                             state="ok",

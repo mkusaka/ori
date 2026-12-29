@@ -8,6 +8,8 @@ import file_trace
 
 
 def panel(label):
+    if label == "add-sparse":
+        return "original"
     if label == "status-20":
         return "parallel"
     if label.startswith("worktree-"):
@@ -22,6 +24,8 @@ def panel(label):
         or label in bench.cases.JOIN
         or label
         in (
+            "cherry-pick-packed",
+            "revert",
             "commit-a",
             "restore",
             "reset",
@@ -77,6 +81,21 @@ def compact(rows):
     ]
 
 
+def format_panels():
+    # Public packs are SHA-1. Keep formats in independent synthetic panels.
+    return [
+        dict(
+            id=f"{algo}-{refs}-small",
+            size="small",
+            ops="head status-clean staged batch reset add-sparse cherry-pick-packed revert",
+            algo=algo,
+            refs=refs,
+        )
+        for algo in ("sha1", "sha256")
+        for refs in ("files", "reftable")
+    ]
+
+
 def runners(ref):
     linux, mac = "ubuntu-24.04-arm", "macos-26"
     schedules = {linux: [20] * 5, mac: [20] * 5}
@@ -109,7 +128,9 @@ def plan(mode, text):
             # 20 kernel checkouts exceed runner disk; transfer and checkout
             # panels use the synthetic and Go fixtures instead.
             sizes = ["small", "go", "linux"]
-            if group == "parallel" or name == "add-thousand-new":
+            if group == "parallel" or name in (
+                "add-thousand-new", "cherry-pick-packed", "revert"
+            ):
                 sizes = ["small"]
             elif group == "clone":
                 sizes = ["small", "go", "go-200"]
@@ -143,6 +164,10 @@ if __name__ == "__main__":
         ("fori-ci/bench-compact-", "fori-ci/ops-compact-")
     ):
         rows = compact(rows)
+    if args.mode == "bench" and ref.startswith("fori-ci/bench-formats-"):
+        if selected.strip():
+            parser.error("format panels require the fixed small selection")
+        rows = format_panels()
     if args.mode == "bench" and ref.startswith("fori-ci/bench-apfs-"):
         rows = [row for row in rows if row["size"] == "linux"]
         if not rows:

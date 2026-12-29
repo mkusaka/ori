@@ -62,6 +62,8 @@ jobs:
           OPS: ${{ matrix.shard.ops }}
           SIZE: ${{ matrix.shard.size }}
           PAIRS: ${{ matrix.replica.pairs }}
+          GIT_DEFAULT_HASH: ${{ matrix.shard.algo || 'sha1' }}
+          GIT_DEFAULT_REF_FORMAT: ${{ matrix.shard.refs || 'files' }}
         run: |
           read -ra names <<< "$OPS"
           python3 crates/fori/bench/bench.py --a "$FORI_GIT" --b "$FORI" --json samples.json --pairs "$PAIRS" --cold --sizes "$SIZE" --ops "${names[@]}"

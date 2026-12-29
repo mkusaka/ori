@@ -85,7 +85,7 @@ jobs:
           name: stress-${{ matrix.mode }}-${{ matrix.kind }}
           path: run.log
   bench:
-    runs-on: ubuntu-24.04-arm
+    runs-on: ${{ startsWith(github.ref_name, 'fori-ci/upkeep-mac-') && 'macos-26' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
@@ -99,6 +99,11 @@ jobs:
         with:
           path: ~/.cache/fori-packs
           key: fori-packs-v2-${{ matrix.size }}-${{ runner.os }}-${{ hashFiles('compat/upstream/BASE') }}
+      - if: runner.os == 'macOS' && matrix.size == 'linux'
+        run: |
+          hdiutil create -size 16g -type SPARSE -fs 'Case-sensitive APFS' -volname Fixtures "$RUNNER_TEMP/fixtures"
+          hdiutil attach -nobrowse -mountpoint "$RUNNER_TEMP/fixtures" "$RUNNER_TEMP/fixtures.sparseimage"
+          echo "TMPDIR=$RUNNER_TEMP/fixtures" >> "$GITHUB_ENV"
       - shell: bash
         run: python3 "$SUITE/upkeep_bench.py" --upstream "$FORI_GIT" --fori "$FORI" --size '${{ matrix.size }}' --pairs 20 --rss-limit 2147483648 2>&1 | tee run.log
       - if: ${{ !cancelled() }}

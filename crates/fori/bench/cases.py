@@ -36,6 +36,8 @@ EXTRA = [
     ("Moving and joining", "merge", "merge --no-edit", "history", 1),
     ("Moving and joining", "rebase", "rebase", "history", 1),
     ("Moving and joining", "cherry-pick", "cherry-pick", "history", 1),
+    ("Moving and joining", "cherry-pick-packed", "cherry-pick base..topic", "packed", 1),
+    ("Moving and joining", "revert", "revert --no-edit base..topic", "packed", 1),
     ("Worktrees", "worktree-add", "worktree add --detach", "linked", 1),
     ("Worktrees", "worktree-list", "worktree list --porcelain -z", "linked", 5),
     ("Worktrees", "worktree-remove", "worktree remove", "linked", 1),
@@ -55,6 +57,7 @@ EXTRA = [
         for volume in ("one", "200", "new", "uptodate")
     ],
     ("Upkeep", "pack-objects", "pack-objects --stdout", "batch", 1),
+    ("Recording", "add-sparse", "add -- bench-bulk/0", "history", 1),
 ]
 
 
@@ -222,6 +225,49 @@ def divergent_tip(git, directory, path):
     return git("commit-tree", tree, "-p", parent, "-m", "sibling").strip().decode()
 
 
+def packed_replay(git, label, directory):
+    from sequence import history
+
+    os.chdir(directory)
+    git("init", "-q", "-b", "topic")
+    git("config", "gc.auto", "0")
+    sp.run(
+        [os.environ["FORI_SERVER"], "fast-import", "--quiet"],
+        input=history(1),
+        check=True,
+    )
+    git("repack", "-adq")
+    objects = Path(".git/objects")
+    if not any(objects.glob("pack/*.idx")) or any(objects.glob("??/*")):
+        raise ValueError("expected packed-only replay input")
+    start = "onto" if label == "cherry-pick-packed" else "topic"
+    git("switch", "-qf", "-c", "replay", start)
+
+
+def check_edit(git, label):
+    if label == "reset":
+        if (
+            git("write-tree") != git("rev-parse", "HEAD:")
+            or Path("bench-input").read_bytes() != b"x" * 10
+        ):
+            raise ValueError("reset did not restore the index and preserve the worktree")
+        return git("rev-parse", "HEAD")
+    elif label == "add-sparse":
+        paths = git("ls-files", "--sparse", "-z").split(b"\0")
+        if not any(p.endswith(b"/") for p in paths):
+            raise ValueError("no collapsed directory in sparse index")
+        if git("rev-parse", ":bench-bulk/0") != git("hash-object", "bench-bulk/0"):
+            raise ValueError("sparse edit not staged")
+        return git("write-tree")
+    elif label in ("cherry-pick-packed", "revert"):
+        start = "onto" if label == "cherry-pick-packed" else "topic"
+        if git("rev-parse", "HEAD^") != git("rev-parse", start) or git(
+            "status", "--porcelain"
+        ):
+            raise ValueError("incorrect replay parent or dirty checkout")
+        return git("rev-parse", "HEAD")
+
+
 @contextmanager
 def setup(git, label, change, tracked, root, argv):
     repo = Path.cwd()
@@ -230,6 +276,11 @@ def setup(git, label, change, tracked, root, argv):
         directory = Path(tmp)
         linked = directory / "linked"
         try:
+            if change == "packed":
+                packed_replay(git, label, directory)
+            if label == "add-sparse":
+                git("sparse-checkout", "set", "--cone", "--sparse-index", "bench-bulk")
+                Path("bench-bulk/0").write_bytes(b"sparse edit\n")
             if label in JOIN:
                 added = Path("bench-join")
                 if added.exists() or added.is_symlink():
@@ -260,6 +311,8 @@ def setup(git, label, change, tracked, root, argv):
                     argv.append(str(linked))
 
             def reset():
+                if change == "packed":
+                    git("checkout-index", "-f", "-u", "--", "file")
                 if label in JOIN:
                     # The benchmark restores .git separately. Only the new
                     # path differs from the original worktree after a join.
@@ -283,6 +336,8 @@ def setup(git, label, change, tracked, root, argv):
 
             yield reset, directory
         finally:
+            if label == "add-sparse":
+                git("sparse-checkout", "disable")
             if label.startswith("switch-"):
                 reset()
             os.chdir(repo)

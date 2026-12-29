@@ -39,6 +39,20 @@ redistributes the same 100 pairs across three Linux jobs (34/34/32) and
 only two Mac jobs (50/50) per panel. Its bootstrap intervals have fewer
 independent hosts and do not meet the five-job acceptance rule.
 
+`fori-ci/bench-formats-*` runs the fixed `format_panels()` selection on
+small synthetic repositories for both hashes and both reference backends.
+Leave `select.txt` absent. The harness checks the actual storage format and
+keeps the four sets of results separate. Public packs remain SHA-1.
+`fori-ci/upkeep-mac-*` selects macOS instead of Linux for the upkeep timing
+jobs, including a case-sensitive volume for the kernel.
+
+`cherry-pick-packed` and `revert` use isolated, packed-only one-step histories
+on the small panel. Restore the tracked file as well as the repository before
+each arm. Untimed checks compare commit IDs, parent and clean checkout.
+`add-sparse` stages an in-cone edit and checks the staged blob, resulting
+tree and presence of collapsed directories. `reset` starts from the staged
+snapshot each time and checks the index against HEAD and the unstaged file.
+
 History panels add 128 linear revisions (24 for tiny) above each fixture,
 including a bulk addition 24 commits before the tip. Near and far switches
 start from the same tip. Fetch clients start zero, one or 24 revisions

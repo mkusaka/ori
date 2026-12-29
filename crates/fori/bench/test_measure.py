@@ -110,6 +110,39 @@ class Measurement(unittest.TestCase):
             with self.assertRaises(ValueError):
                 shards.plan(mode, "bad")
 
+    def test_edit_panels(self):
+        for row in shards.format_panels():
+            self.assertTrue(set(row["ops"].split()) <= set(bench.LABELS))
+        self.assertEqual(
+            {row["id"] for row in shards.format_panels()},
+            {
+                f"{a}-{r}-small"
+                for a in ("sha1", "sha256")
+                for r in ("files", "reftable")
+            },
+        )
+        for label in ("cherry-pick-packed", "revert", "reset", "add-sparse"):
+            with self.subTest(label=label):
+                row = dict(name=f"small/{label}/plain")
+                with patch.object(bench.cases, "check_edit", side_effect=[b"a", b"b"]):
+                    bench.run(
+                        row, [["true"]] * 2, Path(os.devnull), [lambda: None] * 2, None
+                    )
+                self.assertEqual(row["state"], "invalid")
+                self.assertIn("different resulting objects", row["error"])
+
+    def test_reject_unchanged_edits(self):
+        def unchanged(*args):
+            return {
+                "write-tree": b"staged",
+                "ls-files": b"outside/\0bench-bulk/0\0",
+                "hash-object": b"changed",
+            }.get(args[0], b"parent" if "HEAD^" in args else b"old")
+
+        for label in ("reset", "add-sparse", "cherry-pick-packed", "revert"):
+            with self.subTest(label=label), self.assertRaises(ValueError):
+                bench.cases.check_edit(unchanged, label)
+
     def test_symbol_order(self):
         import symbol_order
 
@@ -177,7 +210,7 @@ class Measurement(unittest.TestCase):
         requested = set(
             "diff diff-commits log-20 log log-path show rev-list-count branch "
             "for-each-ref ls-files merge-base commit-a restore reset stash "
-            "switch-near switch-far merge rebase cherry-pick "
+            "switch-near switch-far merge rebase cherry-pick cherry-pick-packed revert add-sparse "
             "worktree-add worktree-list worktree-remove "
             "status-20 fetch-local-none fetch-local-little fetch-local-much "
             "fetch-ssh-none fetch-ssh-little fetch-ssh-much clone-local clone-ssh "
