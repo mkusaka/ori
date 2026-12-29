@@ -90,6 +90,9 @@ pub(super) fn compare<H: HashKind>(
     scan_pages(repo, &base.index, Selection::All(Untracked::No), |page| {
         for (slot, obs) in page.tracked() {
             let e = base.index.entry(slot)?;
+            if e.mode == fori_diff::DIRECTORY {
+                continue;
+            }
             // In the usual index/worktree comparison a clean slot cannot
             // contribute a pair. Skip path matching and object-id copies.
             let comparison = if let Observation::Present(f) = &obs {
@@ -120,12 +123,14 @@ pub(super) fn compare<H: HashKind>(
                     break;
                 }
                 let old = (p.old.mode != 0).then_some(p.old);
+                let after = (p.new.mode != 0).then_some(p.new);
                 changes.next();
                 if key == path {
                     before = old;
                     break;
                 }
-                output.push(Change { before: old, after: None, path: key, unmerged: false })?;
+                // A staged delta without a physical slot can also be a skipped leaf.
+                output.push(Change { before: old, after, path: key, unmerged: false })?;
             }
             let matched = if e.mode == 0o160000 {
                 output.paths.matches_directory(path, false)?
@@ -340,8 +345,8 @@ pub(super) fn compare<H: HashKind>(
     for p in changes {
         output.push(Change {
             path: name(&delta.paths, p.path.clone())?,
-            before: Some(p.old),
-            after: None,
+            before: (p.old.mode != 0).then_some(p.old),
+            after: (p.new.mode != 0).then_some(p.new),
             unmerged: false,
         })?;
     }

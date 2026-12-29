@@ -93,7 +93,14 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
     if sparse && !cone {
         return Err(Error::unsupported("non-cone sparse index"));
     }
-    let (base, expanded) = super::read_expanded::<H>(ctx)?;
+    let selective = sparse && matches!(op, Operation::Set | Operation::Add);
+    let (base, expanded) = if selective {
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let collapsed = base.index.extension(b"sdir").is_some();
+        (base, collapsed)
+    } else {
+        super::read_expanded::<H>(ctx)?
+    };
     if base.index.conflicts().len() != 0 && (sparse || expanded) {
         return Err(Error::unsupported("sparse index conversion with conflicts"));
     }
@@ -126,6 +133,16 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
     }
     let mut paths = validate(ctx, &base, &opts, cone)?;
+    // Checking a literal below a collapsed row needs the hidden file names.
+    let mut hidden = false;
+    if selective && expanded && !opts.skip_checks {
+        let mut cursor = base.index.cursor();
+        for path in &paths {
+            for slash in memchr::memchr_iter(b'/', path) {
+                hidden |= cursor.get(path.get(..=slash).ok_or_else(|| Error::invalid("cone path"))?, 0)?.is_some();
+            }
+        }
+    }
     if opts.stdin {
         let mut buf = Vec::new();
         for raw in input.split_inclusive(|&c| c == b'\n') {
@@ -160,6 +177,19 @@ fn modify<H: HashKind>(ctx: &Context<'_>, op: Operation, opts: Options<'_>) -> R
         out
     };
     let rules = Rules::patterns(&data, cone, fold);
+    let base = if selective && expanded {
+        let (base, _) = super::convert::expand_to(ctx, base, (!hidden).then_some(&rules))?;
+        if hidden && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+            super::expansion_advice(ctx);
+        }
+        // A newly included directory may have hidden a file named on the command line.
+        if !opts.skip_checks {
+            validate(ctx, &base, &opts, cone)?;
+        }
+        base
+    } else {
+        base
+    };
     update.patterns(file, old, data);
     reapply::apply(ctx, base, &rules, update, conversion)
 }

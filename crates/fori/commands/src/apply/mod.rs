@@ -4,6 +4,7 @@ mod files;
 mod hunk;
 mod image;
 mod index;
+pub(crate) use index::SparseTrees;
 mod mail;
 mod obstructions;
 pub(crate) use mail::{MailPatch, MailResult, validate_mail_options};
@@ -1099,6 +1100,15 @@ fn prepare<H: HashKind>(
             load(patch, vacated)?
         };
         let Some(source) = source else {
+            if opts.target == Target::Worktree && prior.is_none() && patch.old == patch.new {
+                plan.failed = true;
+                if !opts.quiet {
+                    plan.notes.extend_from_slice(b"error: ");
+                    plan.notes.extend_from_slice(patch.name()?);
+                    plan.notes.extend_from_slice(b": No such file or directory\n");
+                }
+                continue;
+            }
             plan.reject(patch.name()?, opts);
             continue;
         };

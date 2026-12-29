@@ -42,6 +42,7 @@ fn main() -> Test {
         Fixture::new(hash)?.select_patch()?;
         Fixture::new(hash)?.menu()?;
         Fixture::new(hash)?.racy_cache_tree()?;
+        Fixture::new(hash)?.sparse_overlay()?;
         println!("{hash}: aliases, pathspec file, chmod and ignored status passed");
         println!("{hash}: pre-lock conversion refusal, relative revision and external gitlink passed");
         let repo = Fixture::new(hash)?;
@@ -718,6 +719,29 @@ echo post >>.git/seen"#,
             self.driver(&args)?;
             assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, expected, "{flags:?}");
         }
+        Ok(())
+    }
+
+    fn sparse_overlay(&self) -> Test {
+        for dir in ["in", "out/sub"] {
+            fs::create_dir_all(self.dir.join(dir))?;
+        }
+        self.write("in/a", b"base\n")?;
+        self.write("out/sub/new", b"source\n")?;
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "source"])?;
+        self.setup(&["rm", "-q", "out/sub/new"])?;
+        fs::create_dir_all(self.dir.join("out/sub"))?;
+        self.write("out/sub/keep", b"destination\n")?;
+        self.setup(&["add", "."])?;
+        self.setup(&["commit", "-qm", "destination"])?;
+        self.setup(&["sparse-checkout", "set", "--sparse-index", "in"])?;
+        self.driver(&["restore", "--staged", "--overlay", "--source=HEAD^", "--", "."])?;
+        assert!(!self.dir.join("out").exists());
+        assert_eq!(self.setup(&["show", ":out/sub/keep"])?.stdout, b"destination\n");
+        assert_eq!(self.setup(&["show", ":out/sub/new"])?.stdout, b"source\n");
+        self.setup(&["write-tree"])?;
+        self.setup(&["fsck", "--strict", "--no-dangling"])?;
         Ok(())
     }
 

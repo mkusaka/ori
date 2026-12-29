@@ -93,6 +93,17 @@ impl<H: HashKind> Image<H> {
         self,
         timestamp: Timestamp,
         nanoseconds: bool,
+        expand: impl FnMut(Entry<'_, H>, &mut crate::SparseWriter<H>) -> Result<()>,
+    ) -> Result<Self> {
+        self.rewrite_sparse(timestamp, nanoseconds, false, expand)
+    }
+
+    /// A selective rewrite retains the sparse format and untouched directory rows.
+    pub fn rewrite_sparse(
+        self,
+        timestamp: Timestamp,
+        nanoseconds: bool,
+        sparse: bool,
         mut expand: impl FnMut(Entry<'_, H>, &mut crate::SparseWriter<H>) -> Result<()>,
     ) -> Result<Self> {
         if self.extension(b"sdir").is_none() {
@@ -101,8 +112,9 @@ impl<H: HashKind> Image<H> {
         if self.delta.is_some() {
             return Err(Error::unsupported("split sparse index"));
         }
-        let _region = fori_core::trace::region("index", "ensure_full_index");
-        let mut writer = self.sparse_writer(false)?;
+        let _region =
+            fori_core::trace::region("index", if sparse { "expand_index_to_pattern" } else { "ensure_full_index" });
+        let mut writer = self.sparse_writer(sparse)?;
         for slot in self.slots() {
             let entry = self.entry(slot)?;
             if entry.mode == 0o040000 {

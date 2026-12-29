@@ -5,9 +5,9 @@ use fori_index::{Cursor, Index};
 use fori_repo::{Attributes, Repository, Resolved};
 use std::collections::HashMap;
 
-enum Source<'a, H: HashKind> {
-    Index(Cursor<'a, H>),
-    Tree(HashMap<Vec<u8>, Id<H>>),
+struct Source<'a, H: HashKind> {
+    index: Option<Cursor<'a, H>>,
+    dirs: HashMap<Vec<u8>, Id<H>>,
 }
 pub struct SnapshotAttributes<'a, H: HashKind, F> {
     source: Source<'a, H>,
@@ -18,10 +18,10 @@ pub struct SnapshotAttributes<'a, H: HashKind, F> {
 }
 impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>> SnapshotAttributes<'a, H, F> {
     pub fn from_index(repo: &Repository, index: &'a Index<H>, read: F) -> Result<Self> {
-        Self::open(repo, Source::Index(index.cursor()), read)
+        Self::open(repo, Source { index: Some(index.cursor()), dirs: HashMap::new() }, read)
     }
     pub fn from_tree(repo: &Repository, root: Id<H>, read: F) -> Result<Self> {
-        Self::open(repo, Source::Tree(HashMap::from([(Vec::new(), root)])), read)
+        Self::open(repo, Source { index: None, dirs: HashMap::from([(Vec::new(), root)]) }, read)
     }
     fn open(repo: &Repository, source: Source<'a, H>, read: F) -> Result<Self> {
         let mut result = Self { source, read, attrs: Attributes::open(repo)?, active: Vec::new(), scratch: Vec::new() };
@@ -30,40 +30,40 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<ObjectKind>> Snap
     }
     fn enter(&mut self, base: &[u8]) -> Result<()> {
         if !self.attrs.resume(base) {
-            let id = match &mut self.source {
-                Source::Index(cursor) => {
-                    let file = crate::scan::path(base).join(".gitattributes");
-                    cursor
-                        .get(file.as_os_str().as_encoded_bytes(), 0)?
-                        .filter(|e| e.mode & 0o170000 == 0o100000)
-                        .map(|e| e.id)
+            let Source { index, dirs } = &mut self.source;
+            let mut blob = None;
+            if let Some(cursor) = index {
+                let file = crate::scan::path(base).join(".gitattributes");
+                let name = file.as_os_str().as_encoded_bytes();
+                blob = cursor.get(name, 0)?.filter(|e| e.mode & 0o170000 == 0o100000).map(|e| e.id);
+                if !base.is_empty()
+                    && let Some(dir) = name.strip_suffix(b".gitattributes")
+                    && let Some(entry) = cursor.get(dir, 0)?.filter(|e| e.mode == DIRECTORY)
+                {
+                    dirs.insert(base.to_vec(), entry.id);
                 }
-                Source::Tree(dirs) => {
-                    let mut blob = None;
-                    if let Some(id) = dirs.get(base).copied() {
-                        self.scratch.clear();
-                        if (self.read)(&id, &mut self.scratch)? != ObjectKind::Tree {
-                            return Err(Error::corrupt("expected attributes source tree"));
+            }
+            if let Some(id) = dirs.get(base).copied() {
+                self.scratch.clear();
+                if (self.read)(&id, &mut self.scratch)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected attributes source tree"));
+                }
+                for entry in TreeIter::<H>::new(&self.scratch) {
+                    let e = entry?;
+                    if e.item.mode == DIRECTORY {
+                        let mut child = base.to_vec();
+                        if !child.is_empty() {
+                            child.push(b'/')
                         }
-                        for entry in TreeIter::<H>::new(&self.scratch) {
-                            let e = entry?;
-                            if e.item.mode == DIRECTORY {
-                                let mut child = base.to_vec();
-                                if !child.is_empty() {
-                                    child.push(b'/')
-                                }
-                                child.extend_from_slice(e.name);
-                                dirs.insert(child, e.item.id);
-                            } else if e.name == b".gitattributes" && e.item.mode & 0o170000 == 0o100000 {
-                                blob = Some(e.item.id)
-                            }
-                        }
+                        child.extend_from_slice(e.name);
+                        dirs.insert(child, e.item.id);
+                    } else if e.name == b".gitattributes" && e.item.mode & 0o170000 == 0o100000 {
+                        blob = Some(e.item.id)
                     }
-                    blob
                 }
-            };
+            }
             self.scratch.clear();
-            if let Some(id) = id
+            if let Some(id) = blob
                 && (self.read)(&id, &mut self.scratch)? != ObjectKind::Blob
             {
                 return Err(Error::corrupt("expected attributes blob"));

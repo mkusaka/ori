@@ -6,7 +6,6 @@ use crate::{
 };
 use fori_core::{Error, HashKind, ObjectKind, RepoPath, Result, hash_object};
 use fori_diff::Item;
-use fori_index::Comparison;
 use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
 use std::io::{self, Write};
 
@@ -37,7 +36,6 @@ pub(super) fn apply<H: HashKind>(
             _ => Err(Error::corrupt("expected attribute blob")),
         })?;
     let policy = index::policy(ctx)?;
-    let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut updates = Updates::for_image(&base);
     let mut names = Vec::new();
     let mut dirty = Vec::new();
@@ -48,6 +46,10 @@ pub(super) fn apply<H: HashKind>(
     let mut data = Vec::new();
     for slot in base.index.slots() {
         let entry = base.index.entry(slot)?;
+        if entry.mode == fori_diff::DIRECTORY {
+            protected.push(entry.path);
+            continue;
+        }
         if entry.stage != 0 {
             if protected.last().copied() != Some(entry.path) {
                 protected.push(entry.path);
@@ -96,12 +98,14 @@ pub(super) fn apply<H: HashKind>(
         } else if let Some(actual) = &disk {
             if !include {
                 // A populated skip-worktree path is local work until proved otherwise.
-                let clean = !entry.flags.skip_worktree
+                // A stale or cleared stat cache is not proof of a local edit.
+                if !entry.flags.skip_worktree
                     && !entry.flags.intent_to_add
-                    && entry.stat.compare(entry.mode, &actual.stat, actual.mode, policy, entry.id == empty, false)
-                        == Comparison::Clean;
-                if clean
-                    && cleaner.read_raw(entry.path, &mut data)?
+                    && actual.mode & 0o170000 == 0o100000
+                    && entry.mode & 0o170000 == 0o100000
+                    && index::mode(actual, Some(entry.mode), policy)? == entry.mode
+                    && !cleaner.would_convert(entry.path)?
+                    && cleaner.read_raw_stat(entry.path, &mut data)?.as_ref() == Some(actual)
                     && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id
                 {
                     change = true;

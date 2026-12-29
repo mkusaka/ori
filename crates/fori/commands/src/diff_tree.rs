@@ -823,7 +823,22 @@ fn compare<H: HashKind>(
     let store = if fetched { ctx.objects::<H>().map_err(after_fetch)? } else { store };
     let index = if policy.is_some() || opts.cached {
         let base = crate::ls_files::snapshot(&ctx.repo)?;
-        Some(crate::sparse_checkout::expand_snapshot(ctx, base)?)
+        // Staged comparisons already walk changed directory IDs. Only a populated
+        // boundary or the special empty-tree worktree walk needs logical rows.
+        let mut expand = false;
+        if policy.is_some() && base.index.extension(b"sdir").is_some() {
+            expand = before == Some(fori_core::hash_object(fori_core::ObjectKind::Tree, b"")?);
+            let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            for slot in base.index.slots() {
+                if let Some(dir) = base.index.path(slot)?.strip_suffix(b"/")
+                    && work.stat(fori_core::RepoPath::new(dir)?)?.is_some()
+                {
+                    expand = true;
+                    break;
+                }
+            }
+        }
+        Some(if expand { crate::sparse_checkout::expand_snapshot(ctx, base)? } else { (base, false) })
     } else {
         None
     };

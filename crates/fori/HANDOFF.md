@@ -13,7 +13,7 @@ The stash loss and late loose-object freshening were addressed in `eb1851f7`. Ke
 ## Next checks
 
 - Run the [stash overlap checks](tests/compat/overlap.py) added in `1a5bd26d`. After the pop and a delayed `pack-refs`, check the restored stash tip and log, not just the loose reference. Check the restored worktree and index too.
-- Repeat the [sparse comparisons](STATUS.md#implementation-and-checks) on Linux. For t1092, check the trace for index expansion and the call log for fallback separately. For t7418, the superproject should advance its gitlink without updating the child until `submodule update` runs.
+- Repeat the [sparse comparisons](STATUS.md#implementation-and-checks) on Linux. For t1092, check the trace for index expansion and the call log for fallback separately. In case 107, distinguish the first checkout and reset inside the cone from the later edits outside it. In case 75, inspect the physical rows after `read-tree -mu base HEAD rename-base` before resetting. For t7418, the superproject should advance its gitlink without updating the child until `submodule update` runs.
 - Check the [sparse profile](../../.github/workflows/fori-profile.yml) artifact for `sparse-counts.jsonl`: expect 14 commands per client, 100,000 tracked files and 1,000 inside the cone. `sparse.json` alone contains timings, not work counts.
 
 - Inspect [writer baselines](tests/compat/writers.py) and [fault injection](tests/compat/faults.py). The [later writer run](STATUS.md#finished-ci-evidence) reached both `send-pack` sites. Recheck migration close errors and the missed `pull` interruption on a build containing `baacacf7`.

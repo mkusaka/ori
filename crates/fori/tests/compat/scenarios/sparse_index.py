@@ -963,6 +963,8 @@ def apply_outside(r):
     patch = r.setup('diff', 'HEAD^', 'HEAD')
     r.setup('reset', '--hard', 'HEAD^')
     r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('apply', data=patch)
+    assert not (r.root / 'outside').exists()
     fresh = b'--- a/outside/b\n+++ b/outside/b\n@@ -1 +1 @@\n-base\n+fresh\n'
     yield step('apply', '--cached', data=fresh)
     yield step('ls-files', '-s', '--sparse')
@@ -1034,6 +1036,76 @@ def hidden_manifest(r):
     yield step('submodule', 'add', '../missing')
     assert not (r.root / '.gitmodules').exists()
     assert not (r.root / 'missing').exists()
+
+
+def sparse_delta(r):
+    for path in ('in/a', 'out/sub/b', 'other/c'):
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('out/sub/b', b'changed\n')
+    r.write('out/sub/new', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changed')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    r.write('in/a', b'local\n')
+    yield step('diff')
+    yield step('diff', '--cached', 'HEAD^')
+    yield step('diff-index', '-p', 'HEAD^')
+    yield step('ls-files', '--sparse', '-t')
+
+
+def sparse_cone_change(r):
+    for name in ('in/a', 'out/sub/b', 'other/c'):
+        r.write(name, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('sparse-checkout', 'set', 'out/sub')
+    assert (r.root / 'out/sub/b').is_file() and not (r.root / 'other').exists()
+    yield step('sparse-checkout', 'add', 'in')
+    yield step('ls-files', '--sparse', '-t')
+
+
+def cached_sparse_attributes(r):
+    r.write('in/a', b'base\n')
+    r.write('out/.gitattributes', b'* parent\n')
+    r.write('out/sub/.gitattributes', b'b child\n')
+    r.write('out/sub/b', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'in')
+    yield step('check-attr', '--cached', 'parent', 'child', '--', 'out/sub/b', 'in/a', 'out/sub/b')
+    assert not (r.root / 'out').exists()
+
+
+def sparse_patch_source(r):
+    merge_branches(r)
+    r.setup('sparse-checkout', 'set', '--sparse-index', 'inside')
+    yield step('checkout', 'HEAD^', '--patch', data=b'y\n')
+    assert (r.root / 'inside/file').read_bytes() == b'base\n'
+    yield step('reset', '--patch', data=b'y\n')
+    yield step('ls-files', '--sparse', '-s')
+
+
+def sparse_pull_paths(collapsed, option):
+    def scenario(r):
+        for path in ('in/keep', 'in/drop', 'out/skip'):
+            r.write(path, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('checkout', '-qb', 'topic')
+        r.setup('rm', 'in/drop')
+        r.write('in/new', b'added\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'change paths')
+        r.setup('checkout', '-q', 'main')
+        r.setup('sparse-checkout', 'set', '--sparse-index' if collapsed else '--no-sparse-index', 'in')
+        yield step('pull', option, '.', 'topic')
+        assert (r.root / 'in/new').read_bytes() == b'added\n'
+        assert not (r.root / 'in/drop').exists() and not (r.root / 'out').exists()
+        yield step('ls-files', '--sparse', '-t')
+    return scenario
 
 
 def pull_sparse(r):
@@ -1203,6 +1275,13 @@ cases['sparse.merge-populated-child'] = merge_populated_child
 cases['sparse.merge-continue-outside'] = merge_continue_outside
 cases['sparse.hidden-manifest'] = hidden_manifest
 cases['sparse.pull'] = pull_sparse
+cases['sparse.pull-paths'] = sparse_pull_paths(False, '--ff-only')
+cases['sparse.pull-collapsed'] = sparse_pull_paths(True, '--ff-only')
+cases['sparse.pull-rebase'] = sparse_pull_paths(True, '--rebase')
+cases['sparse.patch-source'] = sparse_patch_source
+cases['sparse.delta'] = sparse_delta
+cases['sparse.cone-change'] = sparse_cone_change
+cases['sparse.cached-attributes'] = cached_sparse_attributes
 cases['sparse.racy-source-checkout'] = racy_source_checkout
 cases['sparse.restore-source'] = restore_source
 cases['sparse.stash-create'] = stash_create(False)

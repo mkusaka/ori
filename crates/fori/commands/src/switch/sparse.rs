@@ -6,7 +6,7 @@ use fori_work::checkout::Plan;
 
 // Keep directory rows when both trees use the same sparse boundaries.
 // A new or removed boundary still needs the full checkout planner.
-pub(super) fn target<H: HashKind>(
+pub(crate) fn target<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     work: &Worktree,

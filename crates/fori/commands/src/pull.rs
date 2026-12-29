@@ -337,12 +337,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let integration = if opts.dry {
         fetch::Integration::None
     } else if ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        if opts.recurse
-            || update_current
-            || head.id.is_none()
-            || opts.rebase == Some(true)
-            || opts.autostash == Some(true)
-        {
+        if opts.recurse || update_current || head.id.is_none() || opts.autostash == Some(true) {
             return Err(Error::unsupported("sparse pull requires ordinary fast-forward"));
         }
         fetch::Integration::MergeGitlinks

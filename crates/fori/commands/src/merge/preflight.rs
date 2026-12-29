@@ -132,7 +132,36 @@ pub(crate) fn sparse_pull<H: HashKind>(
     if !fori_diff::merge::staged_paths(&source, old, &snapshot.index)?.is_empty() {
         return Err(Error::unsupported("sparse pull with staged changes"));
     }
+    let work = fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    if snapshot.index.extension(b"sdir").is_some()
+        && crate::switch::sparse_target(ctx, objects, &work, &snapshot, new)?.is_none()
+    {
+        return Err(Error::unsupported("pull changes a sparse boundary"));
+    }
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &snapshot.index)?;
+    let policy = effects::index::policy(ctx)?;
+    let mut bytes = Vec::new();
     fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+        if change.before.is_none() != change.after.is_none()
+            && change.before.or(change.after).is_some_and(|item| item.mode & 0o170000 == 0o100000)
+            && rules.includes(change.path)
+        {
+            let path = RepoPath::new(change.path)?;
+            if let Some(old) = change.before {
+                if cleaner.would_convert(change.path)?
+                    || !cleaner.read_raw_stat(change.path, &mut bytes)?.is_some_and(|s| {
+                        s.mode & 0o170000 == 0o100000
+                            && effects::index::mode(&s, Some(old.mode), policy).ok() == Some(old.mode)
+                    })
+                    || fori_core::hash_object(ObjectKind::Blob, &bytes)? != old.id
+                {
+                    return Err(Error::unsupported("dirty or filtered sparse pull deletion"));
+                }
+            } else if work.blocker(path)?.is_some() || work.stat(path)?.is_some() {
+                return Err(Error::unsupported("obstructed sparse pull addition"));
+            }
+            return Ok(());
+        }
         if replacement(&change)
             || matches!((change.before, change.after), (Some(a), Some(b))
             if a.mode == 0o160000 && b.mode == a.mode && rules.includes_entry(change.path, true))

@@ -246,23 +246,40 @@ pub(super) fn lock<H: HashKind>(
     reservation.bind(base)
 }
 
-// Tree construction must see the new leaves without publishing blobs before
-// the final sparse image and the original index under lock are both checked.
-struct PatchTrees<'a, H: HashKind> {
+// A sparse leaf may be a patched blob or a newly overlaid directory tree.
+pub(crate) struct SparseTrees<'a, H: HashKind> {
     existing: crate::stage::Store<'a, H>,
-    blobs: std::collections::HashSet<Id<H>>,
+    leaves: std::collections::HashSet<Id<H>>,
     pending: std::cell::RefCell<fori_odb::Transaction<'a, H>>,
 }
 
-impl<H: HashKind> fori_diff::ReadTrees<H> for PatchTrees<'_, H> {
+impl<'a, H: HashKind> SparseTrees<'a, H> {
+    pub(crate) fn new(store: &'a fori_odb::ObjectStore<H>) -> Self {
+        Self {
+            existing: crate::stage::Store(store),
+            leaves: Default::default(),
+            pending: std::cell::RefCell::new(store.transaction()),
+        }
+    }
+    pub(crate) fn leaf(&mut self, kind: ObjectKind, bytes: &[u8]) -> Result<Id<H>> {
+        let id = self.pending.get_mut().write(kind, bytes)?;
+        self.leaves.insert(id);
+        Ok(id)
+    }
+    pub(crate) fn commit(self) -> Result<()> {
+        self.pending.into_inner().commit()
+    }
+}
+
+impl<H: HashKind> fori_diff::ReadTrees<H> for SparseTrees<'_, H> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         self.existing.read_tree(id, out)
     }
 }
 
-impl<H: HashKind> fori_diff::PublishTrees<H> for PatchTrees<'_, H> {
+impl<H: HashKind> fori_diff::PublishTrees<H> for SparseTrees<'_, H> {
     fn verify(&self, ids: &[Id<H>]) -> Result<()> {
-        for batch in ids.split(|id| self.blobs.contains(id)).filter(|batch| !batch.is_empty()) {
+        for batch in ids.split(|id| self.leaves.contains(id)).filter(|batch| !batch.is_empty()) {
             self.existing.verify(batch)?;
         }
         Ok(())
@@ -282,16 +299,11 @@ pub(super) fn publish_sparse<H: HashKind>(
     rules: &crate::sparse_checkout::Rules,
 ) -> Result<()> {
     let advise = ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
-    let mut trees = PatchTrees {
-        existing: crate::stage::Store(store),
-        blobs: Default::default(),
-        pending: std::cell::RefCell::new(store.transaction()),
-    };
+    let mut trees = SparseTrees::new(store);
     let mut updates = Updates::for_image(&base);
     for change in changes {
         let Some((bytes, mode)) = &change.result else { return Err(Error::unsupported("sparse patch deletion")) };
-        let id = trees.pending.get_mut().write(ObjectKind::Blob, bytes)?;
-        trees.blobs.insert(id);
+        let id = trees.leaf(ObjectKind::Blob, bytes)?;
         updates.push(&change.name, Action::Stage(0, id, *mode, Default::default(), Default::default()));
     }
     let image = updates.project(ctx, &base)?;
@@ -305,7 +317,7 @@ pub(super) fn publish_sparse<H: HashKind>(
     // Replaying the same stages on this projection only fills in stat data.
     let checked = reservation.bind(base)?.check(ctx, updates)?;
     checked.publish_sparse(ctx, None, || {
-        trees.pending.into_inner().commit()?;
+        trees.commit()?;
         if advise {
             crate::sparse_checkout::expansion_advice(ctx);
         }

@@ -12,7 +12,15 @@ pub(crate) fn read_expanded<H: HashKind>(ctx: &Context<'_>) -> Result<(Snapshot<
     expand_snapshot(ctx, Snapshot::<H>::read(&ctx.repo.layout.index_file)?)
 }
 
-pub(crate) fn expand_snapshot<H: HashKind>(ctx: &Context<'_>, mut base: Snapshot<H>) -> Result<(Snapshot<H>, bool)> {
+pub(crate) fn expand_snapshot<H: HashKind>(ctx: &Context<'_>, base: Snapshot<H>) -> Result<(Snapshot<H>, bool)> {
+    expand_to(ctx, base, None)
+}
+
+pub(super) fn expand_to<H: HashKind>(
+    ctx: &Context<'_>,
+    mut base: Snapshot<H>,
+    rules: Option<&super::Rules>,
+) -> Result<(Snapshot<H>, bool)> {
     let sparse = base.index.extension(b"sdir").is_some();
     if sparse {
         let time = base.metadata.as_ref().map(StatData::from).unwrap_or_default().mtime;
@@ -21,7 +29,15 @@ pub(crate) fn expand_snapshot<H: HashKind>(ctx: &Context<'_>, mut base: Snapshot
         // Shared tree objects can represent exponentially many logical paths.
         // Charge the expanded names, not just the compressed index bytes.
         let mut budget = 256usize * 1024 * 1024;
-        base.index = base.index.expand_sparse(time, false, |dir, writer| {
+        let work = rules.map(|_| fori_work::checkout::Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+        base.index = base.index.rewrite_sparse(time, false, rules.is_some(), |dir, writer| {
+            if let (Some(rules), Some(work)) = (rules, &work)
+                && !rules.descend(dir.path)
+                && let Some(name) = dir.path.strip_suffix(b"/")
+                && work.stat(RepoPath::new(name)?)?.is_none()
+            {
+                return writer.push(dir);
+            }
             path.clear();
             path.extend_from_slice(dir.path);
             expand(&Store(&store), writer, &mut path, dir.id, 0, &mut budget)

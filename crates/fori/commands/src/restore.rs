@@ -1,5 +1,6 @@
 //! Project paths from the index or a tree onto the index, worktree, or both.
 pub(super) mod conflict;
+mod overlay;
 pub(crate) mod patch;
 use crate::{
     Context, ExitStatus, checkout_index,
@@ -46,6 +47,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--worktree" | b"-W" => opts.work = true,
+            b"--overlay" => opts.overlay = true,
+            b"--no-overlay" => opts.overlay = false,
             b"--staged" | b"-S" => opts.staged = true,
             b"--no-recurse-submodules" => opts.recurse = false,
             b"--recurse-submodules" => opts.recurse = true,
@@ -64,6 +67,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             name if name.starts_with(b"-") => return Err(Error::unsupported("restore option")),
             _ => opts.paths.push(arg.clone()),
         }
+    }
+    if opts.overlay && (opts.source.is_none() || !opts.staged) {
+        return Err(Error::unsupported("overlay restore without staged source"));
     }
     dispatch(ctx, opts)
 }
@@ -380,6 +386,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let base = &snapshot;
     let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut directories = Vec::new();
+    let mut pending = crate::apply::SparseTrees::new(&objects);
+    let mut budget = 256usize * 1024 * 1024;
     let trees = Store(&objects).materialize(ctx)?;
     let source = if base.index.extension(b"sdir").is_some() {
         if !sparse || base.index.conflicts().len() != 0 {
@@ -404,9 +412,6 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 }
                 let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
                 if entry.id != id {
-                    if opts.overlay {
-                        return Err(Error::unsupported("overlay restore of changed sparse directory"));
-                    }
                     let root = ctx.repo.layout.prefix.is_empty()
                         && matches!(opts.paths.as_slice(), [p] if p == "." || p == ":/");
                     if !root {
@@ -427,7 +432,17 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                         if objects.header(&id)?.0 != ObjectKind::Tree {
                             return Err(Error::corrupt("invalid restore tree"));
                         }
-                        directories.push((entry.path.to_vec(), id, entry.flags));
+                        let id = if opts.overlay {
+                            if !trees.can_skip_subtrees() {
+                                return Err(Error::unsupported("sparse overlay with replacements"));
+                            }
+                            overlay::union(&Store(&objects), &mut pending, entry.id, id, 0, &mut budget)?
+                        } else {
+                            id
+                        };
+                        if id != entry.id {
+                            directories.push((entry.path.to_vec(), id, entry.flags));
+                        }
                     }
                 }
                 Ok(true)
@@ -437,6 +452,22 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         Leaves::read(&trees, root)?
     };
+    // Worktree overlays must expose changed leaves. The logical splice keeps
+    // destination-only files skipped, while a staged-only union can stay collapsed.
+    let project = opts.work && opts.overlay && !directories.is_empty();
+    let (snapshot, source, recollapse) = if project {
+        crate::merge::preflight::index(ctx, &base.index)?;
+        if select(ctx, &opts, &base.index, &source)?.is_none() {
+            return Ok(ExitStatus::Failure);
+        }
+        let rules = base.sparse_rules(ctx, true)?.ok_or_else(|| Error::unsupported("inactive sparse overlay"))?;
+        let (expanded, _) = crate::sparse_checkout::expand_snapshot(ctx, snapshot)?;
+        directories.clear();
+        (expanded, Leaves::read(&trees, root)?, Some(rules))
+    } else {
+        (snapshot, source, None)
+    };
+    let base = &snapshot;
     let all = !sparse
         && root.is_none()
         && !opts.staged
@@ -653,6 +684,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     if opts.staged || root.is_none() {
         updates.force_write = true;
+        let union = opts.overlay && !directories.is_empty();
         for (path, id, flags) in directories {
             updates.push(&path, Action::Stage(0, id, fori_diff::DIRECTORY, StatData::default(), flags));
         }
@@ -697,7 +729,23 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             };
             updates.push(path.as_bytes(), action);
         }
-        lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?.publish(ctx)?;
+        let payload = if union {
+            let image = updates.project(ctx, base)?;
+            let plan = image.splice(&[], &Default::default())?.discard_tree();
+            Some(fori_diff::trees_for_splice(&pending, &plan)?.1)
+        } else {
+            None
+        };
+        let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
+        if let Some(rules) = &recollapse {
+            checked.recollapse(ctx, rules)?;
+            checked.publish(ctx)?;
+        } else if let Some(payload) = payload {
+            checked.prime(ctx, &payload)?;
+            checked.publish_after(ctx, || pending.commit())?;
+        } else {
+            checked.publish(ctx)?;
+        }
     } else {
         drop(lock);
     }

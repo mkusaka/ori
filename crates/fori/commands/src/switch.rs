@@ -26,6 +26,7 @@ use std::{
 mod detached;
 pub(super) mod nested;
 mod sparse;
+pub(super) use sparse::target as sparse_target;
 
 #[derive(Default)]
 struct Options<'a> {
@@ -83,6 +84,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if let [source, option, rest @ ..] = args
+        && !source.as_bytes().starts_with(b"-")
+        && matches!(option.as_bytes(), b"-p" | b"--patch")
+    {
+        let args = std::iter::once(source).chain(rest).cloned().collect::<Vec<_>>();
+        fori_core::trace::mode("patch");
+        return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, &args);
+    }
     if let Some((option, rest)) = args.split_first()
         && matches!(option.as_bytes(), b"-p" | b"--patch")
     {

@@ -81,9 +81,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
-    // Cached attributes can be inside collapsed sparse directories. Read
-    // their logical entries without rewriting the physical index.
-    let base = if o.cached {
+    // Attribute lookup follows sparse trees, but objectmode needs the leaf entry itself.
+    let base = if o.cached && o.attrs.contains(&b"builtin_objectmode".as_slice()) {
         crate::sparse_checkout::read_expanded::<H>(ctx)?.0
     } else {
         Snapshot::<H>::read(&ctx.repo.layout.index_file)?

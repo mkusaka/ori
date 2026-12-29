@@ -447,7 +447,12 @@ fn collect<H: HashKind>(
     source: Option<Id<H>>,
 ) -> Result<Vec<File<H>>> {
     working::check_write_config(ctx)?;
-    crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+    let sparse = snapshot.sparse_rules(ctx, true)?;
+    if sparse.is_some() && matches!(destination, Destination::Index | Destination::ApplyBoth | Destination::Both) {
+        crate::merge::preflight::index(ctx, &snapshot.index)?;
+    } else {
+        crate::merge::preflight::checked_index(ctx, &snapshot.index, false)?;
+    }
     let tree = if source.is_some() || matches!(destination, Destination::Stash | Destination::Apply) {
         source
     } else if destination == Destination::Work {
@@ -455,7 +460,17 @@ fn collect<H: HashKind>(
     } else {
         revision::head::<H>(&ctx.repo.layout)?.id.map(|id| revision::tree(objects, id, &mut Vec::new())).transpose()?
     };
-    let leaves = Leaves::read(&Store(objects), tree)?;
+    let leaves = if let Some(rules) = &sparse {
+        fori_diff::staged(&Store(objects), tree, &snapshot.index, fori_diff::Intent::Show, |change| {
+            if !rules.includes(change.path) {
+                return Err(Error::unsupported("interactive patch changes sparse directory"));
+            }
+            Ok(())
+        })?;
+        Leaves::explicit(&Store(objects), tree, &snapshot.index)?
+    } else {
+        Leaves::read(&Store(objects), tree)?
+    };
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &snapshot.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     working::preflight_racy(snapshot, &mut cleaner)?;
@@ -475,7 +490,7 @@ fn collect<H: HashKind>(
         if e.is_some() {
             current = cursor.advance()?;
         }
-        if e.is_some_and(|e| e.stage != 0) || !spec.matches(name, None)? {
+        if e.is_some_and(|e| e.stage != 0 || e.mode == fori_diff::DIRECTORY) || !spec.matches(name, None)? {
             continue;
         }
         let index = e.map(|v| Item { mode: v.mode, id: v.id });

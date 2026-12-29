@@ -48,19 +48,12 @@ impl PullDefaults {
         let diff = (opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx, opts.compact)).transpose()?;
         crate::rerere::enabled(ctx)?;
         let snapshot = pending_index::<H>(ctx, false, "Pulling")?;
-        if let Some(rules) = crate::sparse_checkout::Rules::open(ctx)? {
+        if ctx.repo.config.boolean("core.sparsecheckout", false)? {
             let index = &snapshot.index;
-            if opts.ours
-                || opts.squash
-                || opts.autostash
-                || !opts.methods.is_empty()
-                || opts.ff == FastForward::Never
-                || index.extension(b"sdir").is_some()
-            {
-                return Err(Error::unsupported("sparse pull strategy or collapsed index"));
+            if opts.ours || opts.squash || opts.autostash || !opts.methods.is_empty() || opts.ff == FastForward::Never {
+                return Err(Error::unsupported("sparse pull strategy"));
             }
-            super::preflight::sparse_merge(ctx, index)?;
-            super::preflight::sparse_paths(index, &rules, &mut fori_work::Cleaner::new(&ctx.repo, index)?)?;
+            super::preflight::index(ctx, index)?;
         } else {
             super::preflight::checked_index(ctx, &snapshot.index, true)?;
         }
