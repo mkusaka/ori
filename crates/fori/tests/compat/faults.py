@@ -15,6 +15,7 @@ import sys
 import tempfile
 import time
 
+import io_errors
 import writers
 from mixed_checks import check, controls
 from run import Repo, KINDS, binary
@@ -395,11 +396,12 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
         raise RuntimeError('retry changed references or logs')
 
 
-def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None):
+def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False):
     import overlap
     with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
         base = Path(td).resolve()
-        initial = None
+        io = getattr(opts, 'io_errors', False)
+        initial = opts.io_seed if io else None
         if kind:
             initial = Repo(base / 'seed', opts.upstream, kind)
             for name in ('one', 'two'):
@@ -407,7 +409,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None)
                 initial.setup('add', name)
                 initial.setup('commit', '-qm', name)
             initial.a, initial.b = initial.setup('rev-parse', 'HEAD^', 'HEAD').decode().splitlines()
-        r = overlap.Repo(base, opts.fori, {}, False, seed=initial)
+        r = overlap.Repo(base, opts.upstream if oracle else opts.fori, {}, False, seed=initial)
         cmd, data = stack.enter_context(writers.fixture(r, writer))
         tip = r.oid()
         if kind:
@@ -429,10 +431,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None)
         lock.write_bytes(b'held')
         inode = lock.stat()
         log = r.base / 'trace'
-        args = overlap.argv(opts.fori, cmd)
+        args = overlap.argv(r.exe, cmd)
         editor = writer == 'config-edit'
         mac = kind and sys.platform == 'darwin' and not probe
-        if not probe and not mac:
+        if not io and not probe and not mac:
             calls = EFFECT_TRACE + (',%desc' if kind else '')
             if writer == 'send-pack':
                 calls += ',sendto'
@@ -454,17 +456,35 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None)
         if writer == 'backfill':
             # Only the writer may fetch. Recovery must not heal missing objects.
             env.pop('GIT_NO_LAZY_FETCH')
-        if mac and fault:
+        if io:
+            if editor:
+                env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
+            if not oracle:
+                receipts = writers.acknowledged(r)
+            if writer == 'refs-migrate':
+                before = migration_state(r)
+            p, events = io_errors.run(opts.trace_env, base, r.root, args, env, data, io_site, writer)
+            if oracle:
+                if io_site:
+                    return p.returncode
+                if p.returncode:
+                    raise RuntimeError(('Git baseline', p.returncode, p.stderr[:160]))
+                return events
+        elif mac and fault:
             p = mac_migration_error(r, args, fault[1])
         else:
             p = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
         if not os.path.samestat(inode, lock.stat()) or lock.read_bytes() != b'held':
             raise RuntimeError('foreign lock changed')
         lock.unlink()
-        trace = '' if probe or mac else log.read_text(errors='replace')
+        trace = '' if probe or mac or io else log.read_text(errors='replace')
         if kind and migration_state(r) != before:
             raise RuntimeError('changed refs or reflogs during migration')
-        if fault:
+        if io_site:
+            writers.check_locks(r)
+            if writer == 'refs-migrate' and migration_state(r) != before:
+                raise RuntimeError('changed refs or reflogs during migration')
+        elif fault:
             if not mac and trace.count('(INJECTED)') != len(fault[0]):
                 raise RuntimeError(('missed operation error', fault, p.stderr))
             check_migration_error(r, cmd, p, before, keys, fault[1], original)
@@ -485,33 +505,50 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None)
                 path.unlink()
         # Operator cleanup ends here. Upstream must still see previously
         # acknowledged refs, staged blobs and work, and be able to publish.
+        interrupted = site or (io_site and p.returncode)
         if writer == 'remote-http':
             received = r.root / 'received'
-            if (not site or received.exists()) and received.read_bytes() != r.expected_resource:
+            if (not interrupted or received.exists()) and received.read_bytes() != r.expected_resource:
                 raise RuntimeError('incomplete download published')
         published = r.b if writer == 'am-apply' else getattr(r, 'published', tip)
         observed = r.oid()
-        if observed not in ({tip, published} if site else {published}):
+        if observed not in ({tip, published} if interrupted else {published}):
             raise RuntimeError(('unexpected tip', observed, tip, published))
         for phase in ('before', 'after'):
             if r.oid('keep-tip') != tip or r.oid() != observed:
                 raise RuntimeError(('lost history', phase))
             if r.git('ls-files -s -- one') != stage or (r.root / 'one').read_bytes() != work:
                 raise RuntimeError(('lost stage or work', phase))
+            if io:
+                writers.check_acknowledged(r, receipts, writer)
+                if writer == 'graph-expire':
+                    r.git('commit-graph verify')
             r.git('fsck --full --strict')
             if phase == 'before':
+                if io_site:
+                    writers.check_peer(r, writer, tip, interrupted)
+                    retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
+                    writers.check_locks(r)
+                    if retry.returncode:
+                        raise RuntimeError(('retry', retry.returncode, retry.stderr[:200], 'initial', p.returncode, p.stderr[:160]))
+                    if r.oid() != published:
+                        raise RuntimeError('retry did not publish expected tip')
+                    observed = published
+                    if writer == 'refs-migrate':
+                        if migration_state(r) != before or r.git('rev-parse --show-ref-format') != cmd.split('=')[-1].encode():
+                            raise RuntimeError('retry changed refs or reflogs or failed to switch formats')
+                    if writer == 'backfill':
+                        r.git('cat-file -e ' + r.missing)
+                    if writer == 'remote-http' and received.read_bytes() != r.expected_resource:
+                        raise RuntimeError('retry did not publish download')
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:
             raise RuntimeError('failed continuation')
-        if writer in ('push', 'send-pack'):
-            peer = r.base / 'source'
-            if r.git('rev-parse main', cwd=peer).decode() != r.b:
-                raise RuntimeError('lost receiving branch')
-            actual = r.git('for-each-ref --format=%(objectname) refs/heads/published', cwd=peer).decode()
-            if actual not in ({'', tip} if site else {tip}):
-                raise RuntimeError(('unexpected remote tip', actual))
-            r.git('fsck --full --strict', cwd=peer)
+        writers.check_peer(r, writer, tip, site)
+        if io:
+            writers.check_locks(r)
+            return p.returncode if io_site else events
         if kind and (foreign / 'HEAD').read_bytes() != b'untouched':
             raise RuntimeError('foreign stage changed')
         sites = list(write_sites(trace, transport=writer == 'send-pack'))
@@ -530,6 +567,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None)
 def effects(opts):
     # overlap binds its default executable when defining Repo.run.
     os.environ['FORI_GIT'] = str(opts.upstream)
+    if opts.io_errors:
+        return io_errors.effects(opts, effect_trial)
     failures = planned = recovered = 0
     trials = [(w, k) for w in opts.effects for k in (KINDS if w == 'refs-migrate' else [None])]
     for writer, kind in trials:
@@ -577,10 +616,13 @@ if __name__=='__main__':
     parser.add_argument('--trials',type=int,default=3)
     parser.add_argument('--effects', nargs='+', choices=writers.WRITERS,
                         help='Linux writer kills and migration errors; macOS migration errors')
+    parser.add_argument('--io-errors', action='store_true', help='replay each --effects I/O site with ENOSPC and EIO')
     parser.add_argument('--probe', action='store_true', help='only run effects fixtures and upstream recovery')
     options = parser.parse_args()
+    if options.io_errors and (not options.effects or options.probe):
+        parser.error('--io-errors requires --effects without --probe')
     if options.effects:
-        mac = sys.platform == 'darwin' and options.effects == ['refs-migrate']
+        mac = sys.platform == 'darwin' and (options.io_errors or options.effects == ['refs-migrate'])
         if len(set(options.effects)) != len(options.effects) or (not options.probe and sys.platform != 'linux' and not mac):
             parser.error('expected unique writer names and Linux, macOS refs-migrate or --probe')
         sys.exit(effects(options))

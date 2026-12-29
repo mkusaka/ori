@@ -1,0 +1,118 @@
+/* Included by overlap.py only for the disposable error trials. */
+#include <sys/uio.h>
+#include <sys/socket.h>
+#include <limits.h>
+
+/* One independent O_APPEND description per event. Its offset after write
+ * gives a unique ordinal even when several threads or helpers race. */
+static int event(const char *op, const char *path) {
+    int saved = errno;
+    const char *log = getenv("OV_IO_LOG"), *wanted = getenv("OV_IO_OP");
+    if (!log || (wanted && strcmp(op,wanted))) return 0;
+    char row[1024] = {0};
+    int n = snprintf(row,sizeof row,"%s %s",op,path);
+    if (n < 0 || n >= sizeof row) _exit(125);
+    int fd = REAL(open)(log,O_WRONLY|O_APPEND|O_CLOEXEC);
+    if (fd < 0 || REAL(write)(fd,row,sizeof row) != sizeof row) _exit(125);
+    off_t end = lseek(fd,0,SEEK_CUR);
+    if (REAL(close)(fd) || end <= 0) _exit(125);
+    if (wanted && end / sizeof row == strtoul(getenv("OV_IO_NTH"),NULL,10)) {
+        if (mkdir(getenv("OV_IO_HIT"),0700)) _exit(125);
+        errno = atoi(getenv("OV_IO_ERR"));
+        return 1;
+    }
+    errno = saved;
+    return 0;
+}
+
+static int descriptor(const char *op, int fd) {
+    int saved = errno;
+    struct stat st;
+    char path[PATH_MAX];
+    if (!getenv("OV_IO_LOG") || fstat(fd,&st)) {
+        errno = saved;
+        return 0;
+    }
+    if (fd > 2 && getenv("OV_IO_SEND") && !strcmp(op,"write") &&
+        (S_ISSOCK(st.st_mode) || S_ISFIFO(st.st_mode))) return event("send","socket");
+    if (!strcmp(op,"fsync") ? !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) :
+        (!S_ISREG(st.st_mode) || (fcntl(fd,F_GETFL) & O_ACCMODE) == O_RDONLY)) {
+        errno = saved;
+        return 0;
+    }
+#ifdef __APPLE__
+    if (fcntl(fd,F_GETPATH,path)) _exit(125);
+#else
+    char name[64];
+    snprintf(name,sizeof name,"/proc/self/fd/%d",fd);
+    ssize_t n = readlink(name,path,sizeof path);
+    if (n < 0 || n == sizeof path) _exit(125);
+    path[n] = 0;
+#endif
+    errno = saved;
+    return event(op,path);
+}
+
+#ifdef __APPLE__
+#define BYTES(f) static ssize_t watch_##f
+#else
+#define BYTES(f) ssize_t f
+#endif
+#define DATA(f,type,size) BYTES(f)(int fd, type data, size n) { \
+    if (descriptor("write",fd)) return -1; return REAL(f)(fd,data,n); } RECORD(f)
+DATA(write,const void *,size_t)
+DATA(writev,const struct iovec *,int)
+#define POSITIONED(f,type,size,offset) BYTES(f)(int fd, type data, size n, offset at) { \
+    if (descriptor("write",fd)) return -1; return REAL(f)(fd,data,n,at); } RECORD(f)
+POSITIONED(pwrite,const void *,size_t,off_t)
+POSITIONED(pwritev,const struct iovec *,int,off_t)
+#ifndef __APPLE__
+POSITIONED(pwrite64,const void *,size_t,off64_t)
+POSITIONED(pwritev64,const struct iovec *,int,off64_t)
+#endif
+#define SYNC(f) WRAP(f)(int fd) { if (descriptor("fsync",fd)) return -1; return REAL(f)(fd); } RECORD(f)
+SYNC(fsync)
+#ifndef __APPLE__
+SYNC(fdatasync)
+#endif
+WRAP(close)(int fd) {
+    int fail = descriptor("close",fd), error = errno;
+    int result = REAL(close)(fd);
+    /* A delayed write error still consumes the descriptor. */
+    if (fail) { errno = error; return -1; }
+    return result;
+}
+RECORD(close)
+WRAP(renameat)(int x,const char *a,int y,const char *b) {
+    if (event("rename",b)) return -1;
+    return REAL(renameat)(x,a,y,b);
+}
+RECORD(renameat)
+#ifdef __APPLE__
+WRAP(renamex_np)(const char *a,const char *b,unsigned int flags) {
+    if (event("rename",b)) return -1;
+    return REAL(renamex_np)(a,b,flags);
+}
+RECORD(renamex_np)
+#define RENAME_FLAGS renameatx_np
+#else
+#define RENAME_FLAGS renameat2
+#endif
+#define EXTENDED(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
+    if (event("rename",b)) return -1; return REAL(f)(x,a,y,b,flags); } RECORD(f)
+EXTENDED(RENAME_FLAGS)
+WRAP(unlinkat)(int dir,const char *path,int flags) {
+    if (getenv("OV_IO_UNLINK") && event("unlink",path)) return -1;
+    return REAL(unlinkat)(dir,path,flags);
+}
+RECORD(unlinkat)
+BYTES(send)(int fd,const void *data,size_t n,int flags) {
+    if (getenv("OV_IO_SEND") && event("send","socket")) return -1;
+    return REAL(send)(fd,data,n,flags);
+}
+RECORD(send)
+BYTES(sendto)(int fd,const void *data,size_t n,int flags,const struct sockaddr *to,socklen_t len) {
+    if (getenv("OV_IO_SEND") && event("send","socket")) return -1;
+    return REAL(sendto)(fd,data,n,flags,to,len);
+}
+RECORD(sendto)

@@ -54,6 +54,11 @@ TRACE = r'''
 #define REAL(f) ((__typeof__(&f))dlsym(RTLD_NEXT,#f))
 #define RECORD(f)
 #endif
+#ifdef IO_ERRORS
+#include "io_errors.c"
+#else
+#define event(op,path) 0
+#endif
 __attribute__((constructor)) static void loaded(void) {
     const char *probe = getenv("OV_PROBE");
     if (probe && mkdir(probe,0700)) _exit(125);
@@ -102,14 +107,17 @@ static void gate(const char *kind, const char *path) {
     errno = saved;
 }
 #define TWO(f) WRAP(f)(const char *a, const char *b) { \
+    if (event(#f,b)) return -1; \
     gate(#f,b); int r = REAL(f)(a,b); if (!r) gate("after-" #f,b); return r; } RECORD(f)
 TWO(rename)
 TWO(link)
 WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
+    if (event("link",b)) return -1;
     gate("link",b); int r = REAL(linkat)(x,a,y,b,flags); if (!r) gate("after-link",b); return r;
 }
 RECORD(linkat)
 WRAP(unlink)(const char *p) {
+    if (getenv("OV_IO_UNLINK") && event("unlink",p)) return -1;
     gate("unlink",p); int r = REAL(unlink)(p); if (!r) gate("after-unlink",p); return r;
 }
 RECORD(unlink)
@@ -139,10 +147,12 @@ FOPEN(fopen64)
 '''
 
 
-def build_trace(base):
+def build_trace(base, *, io_errors=False):
     lib = base / 'trace.so'
     darwin = sys.platform == 'darwin'
     flags = ['-dynamiclib'] if darwin else ['-shared', '-ldl']
+    if io_errors:
+        flags += ['-DIO_ERRORS', '-I', str(Path(__file__).resolve().parent)]
     sp.run(['cc', '-fPIC', '-x', 'c', '-', '-o', lib, *flags], input=TRACE.encode(), check=True)
     return {'DYLD_INSERT_LIBRARIES' if darwin else 'LD_PRELOAD': str(lib)}
 
@@ -174,7 +184,7 @@ def stderr_excerpt(msg, limit):
 
 
 class Repo:
-    def __init__(self, base, exe, trace, table, seed=None, *, existing=None):
+    def __init__(self, base, exe, trace, table, seed=None, *, algorithm=None, existing=None):
         self.base, self.exe, self.trace = base, exe, trace
         self.upstream = existing.git if existing else GIT
         self.root = existing.root if existing else base / 'repo'
@@ -198,7 +208,8 @@ class Repo:
             shutil.copytree(seed.root, self.root, dirs_exist_ok=True)
             self.a, self.b = seed.a, seed.b
         else:
-            self.git('init -q -b main --ref-format=' + ('reftable' if table else 'files'))
+            init = 'init -q -b main --ref-format=' + ('reftable' if table else 'files')
+            self.git(init + (' --object-format=' + algorithm if algorithm else ''))
             self.a = self.commit('one')
             self.b = self.commit('two')
         self.refusal = None

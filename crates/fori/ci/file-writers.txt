@@ -5,7 +5,6 @@ commands/src/archive/remote.rs File::create
 commands/src/bugreport.rs File::create_new file.write_all fs::create_dir_all
 commands/src/bundle/create.rs Lock::take lock.commit lock.write_all
 commands/src/clean/dirs.rs fs::unlinkat
-commands/src/commit_graph.rs .persist_new .set_modified Lock::take*5 TempFile::new fs::create_dir_all fs::remove_file*2 lock.commit lock.write_all temp.write_all writeln!*2
 commands/src/credential/cache.rs DirBuilder::new
 commands/src/credential/cache/daemon.rs .write fs::remove_file
 commands/src/credential/store.rs Lock::take_index lock.commit
@@ -18,6 +17,7 @@ commands/src/effects/absorb.rs .persist_new .set_permissions Lock::take*2 TempFi
 commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .write Lock::take*2 TempFile::new*3 fs::create_dir fs::create_dir_all*2 fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions import:symlink lock.commit lock.write_all symlink temp.write_all*2
 commands/src/effects/claim.rs DirBuilder::new fs::create_dir*2 fs::remove_dir_all fs::rename import:renameat_with renameat_with
 commands/src/effects/clean.rs .unlink*2 fs::unlinkat
+commands/src/effects/commit_graph.rs .persist_new .set_modified Lock::take*5 TempFile::new fs::create_dir_all fs::remove_file*2 lock.commit lock.write_all temp.write_all writeln!*2
 commands/src/effects/config.rs .set_permissions*2 .write Lock::take lock.commit lock.write_all*2
 commands/src/effects/download.rs .persist_new TempFile::new*2 fs::create_dir_all
 commands/src/effects/driver.rs TempFile::new temp.write_all

@@ -3,6 +3,7 @@ pub(crate) mod absorb;
 pub(crate) mod bootstrap;
 pub(crate) mod claim;
 pub(crate) mod clean;
+pub(crate) mod commit_graph;
 pub(crate) mod config;
 pub(crate) mod download;
 pub(crate) mod driver;

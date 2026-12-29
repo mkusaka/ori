@@ -85,6 +85,9 @@ for table in (PATH_WRITERS, REF_WRITERS, OBJECT_WRITERS, OUTPUT_WRITERS, MERGE_W
     DRIVER.update((case, args.split()[0]) for case, args in table.items())
 WRITERS = tuple(DRIVER)
 
+# Deletion-only fixtures have no data or rename site to interrupt.
+UNLINK_ONLY = {'clean', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
+
 # Only the client's own file effects are in scope, not output to a pipe,
 # cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
 NO_FILE_EFFECT = set('''
@@ -119,6 +122,56 @@ def fixture(r, name):
         url = 'http://' + urlsplit(base).netloc + '/resource'
         r.expected_resource = RESOURCE
         yield ['remote-http', url], f'get {url} received\n\n'.encode()
+
+
+def acknowledged(r):
+    # Preserve objects that existed before this command, even if it moves a
+    # branch or replaces an index entry. A promisor fixture starts with a hole.
+    objects = r.git('--no-replace-objects rev-list --objects --no-object-names --missing=print --all')
+    ids = {oid for oid in objects.splitlines() if not oid.startswith(b'?')}
+    for entry in r.git('ls-files -s -z').split(b'\0'):
+        if entry and not entry.startswith(b'160000 '):
+            ids.add(entry.split()[1])
+    refs = dict(line.split() for line in r.git('for-each-ref --format=%(refname) %(objectname)').splitlines())
+    return sorted(ids), refs
+
+
+def check_acknowledged(r, receipts, writer):
+    ids, refs = receipts
+    current = dict(line.split() for line in r.git('for-each-ref --format=%(refname) %(objectname)').splitlines())
+    # HEAD is checked against the fixture's expected old and new tips separately.
+    moving = {b'refs/heads/main'}
+    if writer == 'filter-branch':
+        moving.add(b'refs/heads/topic')
+    if writer == 'notes-merge':
+        moving.add(b'refs/notes/commits')
+    for name, oid in refs.items():
+        if name not in current or (name not in moving and current[name] != oid):
+            raise RuntimeError(('lost acknowledged reference', name, oid, current.get(name)))
+    actual = r.git('--no-replace-objects cat-file --batch-check=%(objectname)', b'\n'.join(ids) + b'\n')
+    if actual.splitlines() != ids:
+        raise RuntimeError(('lost acknowledged objects', sorted(set(ids) - set(actual.splitlines()))))
+    if writer == 'stash-save' and (r.root/'two').read_bytes() != b'saved\n':
+        if r.git('show refs/stash:two') != b'saved':
+            raise RuntimeError('lost stashed work')
+
+
+def check_locks(r):
+    stale = sorted(str(p.relative_to(r.base)) for pattern in ('*.lock', 'gc.pid') for p in r.base.rglob(pattern))
+    if stale:
+        raise RuntimeError(('stale locks', stale))
+
+
+def check_peer(r, writer, tip, interrupted):
+    if writer not in ('push', 'send-pack'):
+        return
+    peer = r.base / 'source'
+    if r.git('rev-parse main', cwd=peer).decode() != r.b:
+        raise RuntimeError('lost receiving branch')
+    actual = r.git('for-each-ref --format=%(objectname) refs/heads/published', cwd=peer).decode()
+    if actual not in ({'', tip} if interrupted else {tip}):
+        raise RuntimeError(('unexpected remote tip', actual))
+    r.git('fsck --full --strict', cwd=peer)
 
 
 def pack_input(r, ids):

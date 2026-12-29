@@ -36,6 +36,7 @@ jobs:
       races: ${{ steps.plan.outputs.races }}
       kills: ${{ steps.plan.outputs.kills }}
       effects: ${{ steps.plan.outputs.effects }}
+      io: ${{ steps.plan.outputs.io }}
       series: ${{ steps.plan.outputs.series }}
     steps:
       - &checkout
@@ -136,6 +137,45 @@ jobs:
         with:
           name: writer-sites-${{ matrix.shard }}
           path: run.log
+  io:
+    needs: plan
+    if: needs.plan.outputs.io != ''
+    name: writer errors ${{ matrix.os }} ${{ matrix.shard }}
+    timeout-minutes: 60
+    strategy:
+      max-parallel: 4
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.io) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          mode: tests
+      - shell: bash
+        working-directory: crates/fori
+        run: |
+          # Direct Linux syscalls and static binaries bypass LD_PRELOAD.
+          if [[ "$RUNNER_OS" == Linux ]]; then export RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc'; fi
+          cargo build --locked --release -p fori -p fori-net --bins --features fori-net/plain-http
+          host=$(rustc -vV | awk '/^host:/ {print $2}')
+          echo "FORI=$PWD/target/$host/release/fori" >> "$GITHUB_ENV"
+      - shell: bash
+        env:
+          WRITERS: ${{ matrix.writers }}
+        run: |
+          read -ra names <<< "$WRITERS"
+          result=0
+          for kind in sha1-files sha256-files sha1-reftable sha256-reftable; do
+            python3 -u "$SUITE/faults.py" --upstream "$FORI_GIT" --fori "$FORI" --kind "$kind" \
+              --io-errors --effects "${names[@]}" 2>&1 | tee "$kind.log" || result=1
+          done
+          exit "$result"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: writer-errors-${{ matrix.os }}-${{ matrix.shard }}
+          path: '*.log'
   sequences:
     needs: plan
     if: needs.plan.outputs.series != ''

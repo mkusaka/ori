@@ -1,13 +1,12 @@
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus};
-use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256, TempFile};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_history::{BloomWrite, Graph, Peel, peel};
 use fori_odb::{ObjectStore, PackIndex};
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -274,14 +273,14 @@ pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<boo
 }
 
 #[derive(Default)]
-struct ChainFiles<H: HashKind> {
-    local: Vec<(Id<H>, PathBuf, Stamp)>,
-    borrowed: Vec<(PathBuf, Stamp)>,
+pub(crate) struct ChainFiles<H: HashKind> {
+    pub(crate) local: Vec<(Id<H>, PathBuf, Stamp)>,
+    pub(crate) borrowed: Vec<(PathBuf, Stamp)>,
     fixed_layers: usize,
 }
 
 impl<H: HashKind> ChainFiles<H> {
-    fn load(&mut self, store: &ObjectStore<H>, dir: &Path, path: &Path) -> Result<Graph<H>> {
+    pub(crate) fn load(&mut self, store: &ObjectStore<H>, dir: &Path, path: &Path) -> Result<Graph<H>> {
         let stamp = Stamp::get(path)?.ok_or_else(changed_graph)?;
         if stamp.len > 256 * 66 {
             return Err(Error::corrupt("oversized commit-graph chain"));
@@ -414,7 +413,6 @@ fn generate<H: HashKind>(
     if old_single.is_some() && old_chain.is_some() {
         return Err(changed_graph());
     }
-    let target = if split { &chain } else { &single };
     // A whole rewrite derives its closure from the objects, not from the
     // old cache. Never reuse corrupt rows for --append or a chain update.
     let rebuild = old_single.is_some() && !split && !opts.append;
@@ -502,7 +500,6 @@ fn generate<H: HashKind>(
     {
         tips.extend(graph.commit_ids());
     }
-    let previous = files.local;
     // A prior expiration grace period may have left unreferenced layers.
     // Snapshot them before publication, never sweep entries created later.
     let mut stale = Vec::new();
@@ -510,7 +507,7 @@ fn generate<H: HashKind>(
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().is_some_and(|ext| ext == "graph")
-                && !previous.iter().any(|(_, prior, _)| *prior == path)
+                && !files.local.iter().any(|(_, prior, _)| *prior == path)
                 && let Ok(Some(stamp)) = Stamp::get(&path)
                 && opts.expire.map_or_else(|| stamp.expired(), |time| stamp.older_than_or_equal(time))
                 && !marked(&path)
@@ -568,162 +565,21 @@ fn generate<H: HashKind>(
     };
     let _task = opts.maintenance.map(|_| fori_core::trace::region("maintenance", "commit-graph"));
     let sync = storage.fsync_commit_graph.then_some(storage.fsync_method);
-    let parent = if split { &split_dir } else { &info };
-    fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;
-    let mut lock = Lock::take(target, FileMode::ReadOnly)?;
-    // The old layout remains the active one until the replacement is
-    // completely published. Hold its own writer lock across the switch.
-    let retiring =
-        if split { old_single.map(|stamp| (&single, stamp)) } else { old_chain.map(|stamp| (&chain, stamp)) };
-    let _old_lock = retiring.map(|(path, _)| Lock::take(path, FileMode::ReadOnly)).transpose()?;
-    if old_single != Stamp::get(&single)?
-        || old_chain != Stamp::get(&chain)?
-        || (old_single.is_some() && marked(&single))
-        || retiring.is_some_and(|(path, _)| marked(path))
-    {
-        return Err(changed_graph());
-    }
-    for (path, stamp) in &files.borrowed {
-        if !stamp.matches(path) {
-            return Err(changed_graph());
-        }
-    }
-    for (_, path, stamp) in &previous {
-        if Stamp::get(path)? != Some(*stamp) {
-            return Err(changed_graph());
-        }
-    }
-    if split {
-        if old_single.is_some()
-            && let Some(graph) = &base
-        {
-            let id = graph.layer_ids().next().ok_or_else(changed_graph)?;
-            let data = fs::read(&single).map_err(|e| Error::io("read graph", &single, e))?;
-            if old_single != Stamp::get(&single)? {
-                return Err(changed_graph());
-            }
-            install_layer(&split_dir, id, &data, sync)?;
-        }
-        install_layer(&split_dir, layer.checksum, &layer.bytes, sync)?;
-        if let Some(base) = &base {
-            for id in base.layer_ids() {
-                writeln!(lock, "{id}").map_err(|e| Error::io("write graph chain", target, e))?;
-            }
-        }
-        writeln!(lock, "{}", layer.checksum).map_err(|e| Error::io("write graph chain", target, e))?;
-    } else {
-        lock.write_all(&layer.bytes).map_err(|e| Error::io("write graph", target, e))?;
-    }
-    if let Some(method) = sync {
-        fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync graph", target, e))?;
-    }
-    let installed = lock.file().metadata().map_err(|e| Error::io("stat graph lock", target, e))?;
-    lock.commit()?;
-    if let Some((path, stamp)) = retiring {
-        let _replacement = Lock::take(target, FileMode::ReadOnly)?;
-        let current = Stamp::get(target)?.ok_or_else(changed_graph)?;
-        if current.device != installed.dev()
-            || current.inode != installed.ino()
-            || current.len != installed.len()
-            || marked(path)
-            || Stamp::get(path)? != Some(stamp)
-        {
-            return Err(changed_graph());
-        }
-        fs::remove_file(path).map_err(|e| Error::io("retire old graph layout", path, e))?;
-    }
-    // Do not race a writer starting just after commit(). Losing this lock
-    // only postpones collection of unreferenced, immutable graph layers.
-    if (!previous.is_empty() || !stale.is_empty())
-        && let Ok(_guard) = Lock::take(target, FileMode::ReadOnly)
-        && split_dir.symlink_metadata().is_ok_and(|meta| meta.is_dir())
-    {
-        // A whole graph supersedes the chain. Block a concurrent split
-        // writer from adopting an orphan while we consider removing it.
-        let _chain_guard = if !split && old_chain.is_none() {
-            let Ok(guard) = Lock::take(&chain, FileMode::ReadOnly) else { return Ok(ExitStatus::Success) };
-            if Stamp::get(&chain)?.is_some() {
-                return Ok(ExitStatus::Success);
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        let expected = base.iter().flat_map(Graph::layer_ids).chain([layer.checksum]);
-        let published = if split && !files.borrowed.is_empty() {
-            ChainFiles::<H>::default().load(&store, dir, &chain).is_ok_and(|g| g.layer_ids().eq(expected))
-        } else {
-            Graph::<H>::open(dir).is_some_and(|g| g.layer_ids().eq(expected) && g.verify_checksums())
-        };
-        if published {
-            for (id, path, stamp) in previous {
-                if (split && id == layer.checksum)
-                    || base.as_ref().is_some_and(|g| g.layer_ids().any(|base| base == id))
-                {
-                    continue;
-                }
-                if !stamp.matches(&path) || marked(&path) {
-                    continue;
-                }
-                // Grace starts when a layer leaves the chain, not when its
-                // commits were first indexed.
-                let now = std::time::SystemTime::now();
-                if opts
-                    .expire
-                    .is_some_and(|time| now.duration_since(std::time::UNIX_EPOCH).is_ok_and(|t| t.as_secs() > time))
-                {
-                    if let Ok(file) = fs::File::open(&path)
-                        && file.metadata().is_ok_and(|m| Stamp::from_metadata(&m) == stamp)
-                    {
-                        let _ = file.set_modified(now);
-                    }
-                } else if stamp.expired() {
-                    stale.push((path, stamp));
-                }
-            }
-            // A whole-to-split transition can adopt an orphan as its base.
-            let live = base
-                .iter()
-                .flat_map(Graph::layer_ids)
-                .chain([layer.checksum])
-                .map(|id| layer_path(&split_dir, id))
-                .collect::<std::collections::HashSet<_>>();
-            for (path, stamp) in stale {
-                if (!split || !live.contains(&path)) && !marked(&path) && stamp.matches(&path) {
-                    let _ = fs::remove_file(&path);
-                }
-            }
-        }
-    }
+    let prepared = crate::effects::commit_graph::Prepared::take(&store, dir, split, old_single, old_chain, files)?;
+    prepared.publish(base.as_ref(), &layer, sync, opts.expire, stale)?;
     Ok(ExitStatus::Success)
 }
 
-fn marked(path: &Path) -> bool {
+pub(crate) fn marked(path: &Path) -> bool {
     !matches!(path.with_extension("keep").symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
-fn changed_graph() -> Error {
+pub(crate) fn changed_graph() -> Error {
     Error::invalid("commit-graph changed while preparing update")
 }
 
-fn layer_path<H: HashKind>(dir: &Path, id: Id<H>) -> PathBuf {
+pub(crate) fn layer_path<H: HashKind>(dir: &Path, id: Id<H>) -> PathBuf {
     dir.join(format!("graph-{id}.graph"))
-}
-
-fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
-    let path = layer_path(dir, id);
-    if Stamp::get(&path)?.is_some() {
-        if fs::read(&path).map_err(|e| Error::io("read graph", &path, e))? != data {
-            return Err(Error::corrupt("existing graph differs"));
-        }
-        return Ok(());
-    }
-    let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
-    temp.write_all(data).map_err(|e| Error::io("write graph", &path, e))?;
-    if let Some(method) = sync {
-        fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync graph", &path, e))?;
-    }
-    temp.persist_new(&path)
 }
 
 pub(super) enum Check {
