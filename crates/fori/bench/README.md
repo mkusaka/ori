@@ -494,6 +494,17 @@ expected headers and bytes for all 4,608 requests. Compare `.pack` and
 work counts, not timings or page faults. Git can use mappings instead.
 The `--check` variant uses two short chains and makes no syscall trace.
 
+`ref-{backward,forward,turn}-*` keeps the same 128 target IDs, base,
+compressed delta programs and request order. Only the physical order of
+entries changes. Each target needs 49 REF links. One layout always steps
+toward lower offsets, one toward higher offsets, and one changes direction
+partway through. The smaller `--check` uses 12 targets and nine links.
+Git strictly indexes each pack. Both clients must match the reconstructed
+headers and bodies. Compare Cachegrind instructions and allocator calls
+across revisions within each layout and mode. A change in direction also
+changes locality, so comparing two layouts on one revision cannot isolate
+the cost of cycle checks. These work counts are not timings.
+
 The same job checks two distant runs of whole objects in one strictly
 indexed pack. `ascending`, `descending`, `interleaved` and `shuffled`
 use the same 1,366 IDs, every third entry in each half of a 4,096-blob

@@ -8,6 +8,7 @@ import zlib
 from pathlib import Path
 
 import bench
+import count
 import transfer_profile
 
 
@@ -57,6 +58,51 @@ def fixture(groups, depth, siblings):
     pack.extend(hashlib.sha1(pack).digest())
     sp.run([bench.A, 'index-pack', '--strict', '--stdin'], input=pack, stdout=sp.DEVNULL, check=True)
     return requests
+
+
+def ref_chain(depth, siblings, order):
+    # REF deltas may point forward. Keep the same compressed entries and IDs
+    # while changing only the order in which their bases appear in the pack.
+    bench.git('init', '-q', '-b', 'main', '--object-format=sha1')
+    body = b'base'
+    entries = [b'\x34' + zlib.compress(body)]
+    requests = []
+    for i in range(depth + siblings):
+        parent = hashlib.sha1(f'blob {len(body)}\0'.encode() + body).digest()
+        delta = bytes([len(body), len(body) + 1, 0x90, len(body), 1, i])
+        entries.append(b'\x76' + parent + zlib.compress(delta))
+        child = body + bytes([i])
+        if i < depth:
+            body = child
+        else:
+            requests.append((hashlib.sha1(f'blob {len(child)}\0'.encode() + child).digest(), child))
+    if order == 'forward':
+        entries.reverse()
+    elif order == 'turn':
+        middle = depth // 2
+        entries[:middle] = reversed(entries[:middle])
+    elif order != 'backward':
+        raise ValueError('unknown REF order')
+    pack = b'PACK\0\0\0\2' + len(entries).to_bytes(4, 'big') + b''.join(entries)
+    sp.run([bench.A, 'index-pack', '--strict', '--stdin'], input=pack + hashlib.sha1(pack).digest(),
+           stdout=sp.DEVNULL, check=True)
+    return requests
+
+
+def check_directions(root, out, binary, check):
+    import contextlib
+
+    depth, siblings = (8, 12) if check else (48, 128)
+    original = None
+    for order in ('backward', 'forward', 'turn'):
+        folder = root / ('ref-' + order)
+        folder.mkdir()
+        with contextlib.chdir(folder):
+            requests = ref_chain(depth, siblings, order)
+            if original is not None and requests != original:
+                raise ValueError('different REF targets')
+            original = requests
+            batches(root, out, binary, check, 'ref-' + order, requests)
 
 
 def streams(length):
@@ -115,5 +161,9 @@ def batches(root, out, binary, check, order, requests):
             if label == 'fori' and not row['.pack']['bytes']:
                 raise RuntimeError('missing packed read observations')
             row['requests'] = len(requests)
+            if order.startswith('ref-'):
+                work = count.linux(cmd, names, lambda: None, root, static=count.static_image(exe))
+                row.update(instructions=work['instructions'], allocations=work['allocations'])
+                print(order, mode, label, row['instructions'], 'instructions', row['allocations'], 'allocations')
             (out / f'{order}-{mode[2:]}-{label}.json').write_text(json.dumps(row, indent=2))
         print(mode, len(requests), 'shared delta' if order == 'delta' else order, 'requests equal')

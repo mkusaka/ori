@@ -33,6 +33,7 @@ jobs:
       - shell: bash
         working-directory: crates/fori
         run: |
+          sudo apt-get install -y strace valgrind
           mkdir -p target/log-control
           cp target/release/fori target/log-control/fori
           cargo build --locked --release -p fori -p fori-odb --features fori-odb/inflate-count
