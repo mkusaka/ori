@@ -370,6 +370,9 @@ impl<H: HashKind> Reader<'_, H> {
                     offset
                 }
             };
+            // Keep a window per pinned descriptor for interleaved batch requests.
+            const PINNED: usize = 64;
+            let slot = if self.pin { i.min(PINNED) } else { 0 };
             // Bound descriptors per snapshot. A descriptor pinned for batch display stays
             // valid across a rename, without sharing seek positions between readers.
             let local;
@@ -399,7 +402,7 @@ impl<H: HashKind> Reader<'_, H> {
                         return Err(err);
                     }
                 };
-                if (self.pin || !VERIFY) && i < 16 {
+                if (self.pin || !VERIFY) && i < PINNED {
                     idx.opened.get_or_init(|| (file, end))
                 } else {
                     local = (file, end);
@@ -412,7 +415,7 @@ impl<H: HashKind> Reader<'_, H> {
                 prefix(out, kind, size)
             };
             let result = self.store.resolve::<VERIFY, false, _>(
-                (idx, opened),
+                (idx, opened, slot),
                 offset,
                 id,
                 output.as_deref_mut(),
@@ -431,7 +434,7 @@ impl<H: HashKind> Reader<'_, H> {
             }
             if excluded.is_none() && !self.scratch.seen.is_empty() {
                 let result = self.store.resolve::<true, true, _>(
-                    (idx, opened),
+                    (idx, opened, slot),
                     offset,
                     id,
                     output.as_deref_mut(),
@@ -463,13 +466,17 @@ impl<H: HashKind> ObjectStore<H> {
 
     fn resolve<const VERIFY: bool, const RECOVER: bool, W: Write>(
         &self,
-        (idx, opened): (&Index<H>, &(File, u64)),
+        (idx, opened, slot): (&Index<H>, &(File, u64), usize),
         mut pos: u64,
         id: &Id<H>,
         output: Option<&mut W>,
         prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
         scratch: &mut Scratch<H>,
     ) -> Result<(ObjectKind, u64)> {
+        if scratch.windows.len() <= slot {
+            scratch.windows.resize_with(slot + 1, Default::default);
+        }
+        let window = scratch.windows.get_mut(slot).ok_or_else(invalid)?;
         let file = &opened.0;
         let end = opened.1;
         let mut target = None;
@@ -513,7 +520,7 @@ impl<H: HashKind> ObjectStore<H> {
             {
                 break (base.kind, base.data.clone());
             }
-            let mut input = scratch.window.cursor(idx.checksum, Region { file, pos, end });
+            let mut input = window.cursor(idx.checksum, Region { file, pos, end });
             let (entry, size) = header(&mut input, pos)?;
             let next = match entry {
                 Entry::Whole(kind) => {
@@ -527,12 +534,13 @@ impl<H: HashKind> ObjectStore<H> {
                             None => Decoder::new(input),
                         };
                         let buf = &mut scratch.output;
-                        // Small commits need not zero the whole streaming buffer.
-                        // Still validate objects up to 128 KiB before writing.
-                        let capacity = if size <= 4096 { 4096 } else { 131072 };
+                        // Bound both allocation and growth even for a forged pack header.
+                        let capacity =
+                            if size <= 32 << 20 { (size as usize).max(4096).next_power_of_two() } else { 128 << 10 };
                         if buf.len() < capacity {
                             buf.resize(capacity, 0);
                         }
+                        let buf = buf.get_mut(..capacity).ok_or_else(invalid)?;
                         let mut remaining = size;
                         let sink = output.ok_or_else(invalid)?;
                         if size <= buf.len() as u64 {
@@ -565,7 +573,7 @@ impl<H: HashKind> ObjectStore<H> {
                                 return Err(invalid());
                             }
                             let state = decoder.state();
-                            let input = scratch.window.cursor(idx.checksum, Region { file, pos: start, end });
+                            let input = window.cursor(idx.checksum, Region { file, pos: start, end });
                             decoder = Decoder::reuse(input, state);
                         }
                         let mut hash = VERIFY.then(|| fori_core::ObjectHasher::<H>::new(kind, size));
@@ -616,7 +624,7 @@ impl<H: HashKind> ObjectStore<H> {
         };
         while let Some((offset, start, size)) = stack.pop() {
             expand(
-                scratch.window.cursor(idx.checksum, Region { file, pos: start, end }),
+                window.cursor(idx.checksum, Region { file, pos: start, end }),
                 size,
                 &mut scratch.state,
                 &mut scratch.delta,

@@ -925,20 +925,33 @@ fn maintain<H: HashKind>(
     batch: Option<u64>,
     progress: bool,
 ) -> Result<ExitStatus> {
-    let expire = batch.is_none();
-    let limit = batch.unwrap_or(0);
     let pack_dir = dir.join("pack");
     let mut packs = catalogs::<H>(&pack_dir)?;
+    let Some(limit) = batch else {
+        let (count, unused) = store.unused_multi_pack_paths(&pack_dir)?;
+        if progress {
+            eprintln!("Finding and deleting unreferenced packfiles: {count}, done.");
+        }
+        let mut selected = Vec::new();
+        let mut retained = Vec::new();
+        for pack in packs {
+            if unused.contains(&pack.path)
+                && repack::plain(&pack.path)
+                && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none()
+            {
+                selected.push(pack);
+            } else {
+                retained.push(pack);
+            }
+        }
+        return expire_packs(writer, selected, retained);
+    };
     let mut selected = HashSet::new();
-    let pack_kept = !expire && ctx.repo.config.boolean("repack.packkeptobjects", false)?;
+    let pack_kept = ctx.repo.config.boolean("repack.packkeptobjects", false)?;
     for pack in &packs {
-        let eligible = if expire {
-            repack::plain(&pack.path)
-        } else {
-            pack.catalog.count() != 0
-                && (pack_kept || Stamp::get(&pack.path.with_extension("keep"))?.is_none())
-                && Stamp::get(&pack.path.with_extension("promisor"))?.is_none()
-        };
+        let eligible = pack.catalog.count() != 0
+            && (pack_kept || Stamp::get(&pack.path.with_extension("keep"))?.is_none())
+            && Stamp::get(&pack.path.with_extension("promisor"))?.is_none();
         if eligible && Stamp::get(&pack.path.with_extension("mtimes"))?.is_none() {
             selected.insert(pack.catalog.checksum());
         }
@@ -946,17 +959,12 @@ fn maintain<H: HashKind>(
     let mut ids = Vec::new();
     let mut counts = HashMap::new();
     let included = store.visit_multi_pack_index(dir, |id, pack| {
-        if expire {
-            selected.remove(&pack);
-        } else if limit != 0 {
+        if limit != 0 {
             *counts.entry(pack).or_insert(0u64) += 1;
         } else if selected.contains(&pack) {
             ids.push(id);
         }
     })?;
-    if progress && expire {
-        eprintln!("Finding and deleting unreferenced packfiles: {}, done.", included.len());
-    }
     let slots = included.into_iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
     selected.retain(|id| slots.contains_key(id));
     if limit != 0 {
@@ -992,34 +1000,34 @@ fn maintain<H: HashKind>(
             })?;
         }
     }
-    if selected.is_empty() {
+    if selected.len() < 2 || ids.is_empty() {
         return Ok(ExitStatus::Success);
     }
-    if !expire {
-        if selected.len() == 1 || ids.is_empty() {
-            return Ok(ExitStatus::Success);
-        }
-        if u32::try_from(ids.len()).is_err() {
-            return Err(Error::unsupported("MIDX repack too large"));
-        }
-        let options = repack_options(ctx)?;
-        if Stamp::get(&writer.path)? != writer.prior || !packs.iter().all(Pack::unchanged) {
-            return Err(Error::invalid("pack directory changed before MIDX repack"));
-        }
-        let installed = repack::install(ctx, store, &ids, &options)?;
-        let preferred = format!("pack-{}", installed.checksum);
-        packs = catalogs::<H>(&pack_dir)?;
-        if progress {
-            eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
-        }
-        // Only rows pointing into the batch were copied. Keep other rows
-        // outside the batch so expire can still retire the old packs.
-        writer.publish_index(&packs, Some(preferred.as_bytes()), Some(&selected))?;
-        drop(installed);
-        return Ok(ExitStatus::Success);
+    if u32::try_from(ids.len()).is_err() {
+        return Err(Error::unsupported("MIDX repack too large"));
     }
-    let (mut unused, mut retained): (Vec<_>, Vec<_>) =
-        packs.into_iter().partition(|p| selected.contains(&p.catalog.checksum()));
+    let options = repack_options(ctx)?;
+    if Stamp::get(&writer.path)? != writer.prior || !packs.iter().all(Pack::unchanged) {
+        return Err(Error::invalid("pack directory changed before MIDX repack"));
+    }
+    let installed = repack::install(ctx, store, &ids, &options)?;
+    let preferred = format!("pack-{}", installed.checksum);
+    packs = catalogs::<H>(&pack_dir)?;
+    if progress {
+        eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+    }
+    // Only rows pointing into the batch were copied. Keep other rows
+    // outside the batch so expire can still retire the old packs.
+    writer.publish_index(&packs, Some(preferred.as_bytes()), Some(&selected))?;
+    drop(installed);
+    Ok(ExitStatus::Success)
+}
+
+fn expire_packs<H: HashKind>(
+    writer: Writer,
+    mut unused: Vec<Pack<H>>,
+    mut retained: Vec<Pack<H>>,
+) -> Result<ExitStatus> {
     if unused.is_empty() || retained.is_empty() {
         return Ok(ExitStatus::Success);
     }

@@ -47,7 +47,7 @@ impl<H: HashKind> ObjectStore<H> {
         let dir = if midx.incremental { dir.join("multi-pack-index.d") } else { dir };
         let mut packs = Vec::new();
         for layer in &midx.layers {
-            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut visit)?);
+            packs.extend(Self::verify_layer(layer, indexes, &dir, &mut |id, index| visit(id, index.checksum()))?);
             let data = layer.data.all()?;
             if let Some(order) = order.as_deref_mut() {
                 let base = order.len();
@@ -76,11 +76,34 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(packs)
     }
 
+    /// Expiry is by pack name, not checksum: two names may have identical bytes.
+    pub fn unused_multi_pack_paths(
+        &self,
+        dir: &Path,
+    ) -> Result<(usize, std::collections::HashSet<std::path::PathBuf>)> {
+        let catalog = self.indexes(false)?;
+        let indexes = catalog.iter().as_slice();
+        let midx = MultiIndex::load(dir, indexes)?.ok_or_else(invalid)?;
+        let [layer] = midx.layers.as_slice() else { return Err(invalid()) };
+        if midx.incremental {
+            return Err(invalid());
+        }
+        let mut unused = layer
+            .packs
+            .iter()
+            .map(|slot| Ok(indexes.get(slot.ok_or_else(invalid)?).ok_or_else(invalid)?.path.clone()))
+            .collect::<Result<std::collections::HashSet<_>>>()?;
+        Self::verify_layer(layer, indexes, dir, &mut |_, index| {
+            unused.remove(&index.path);
+        })?;
+        Ok((layer.packs.len(), unused))
+    }
+
     fn verify_layer(
         midx: &Layer,
         indexes: &[super::Index<H>],
         dir: &Path,
-        visit: &mut impl FnMut(Id<H>, Id<H>),
+        visit: &mut impl FnMut(Id<H>, &super::Index<H>),
     ) -> Result<Vec<Id<H>>> {
         let end = midx.data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let (body, checksum) = midx.data.all()?.split_at(end);
@@ -133,7 +156,7 @@ impl<H: HashKind> ObjectStore<H> {
                         "incorrect object offset for oid[{cursor}] = {id}: {offset:x} != {actual:x}"
                     )));
                 }
-                visit(id, index.checksum());
+                visit(id, index);
                 last = Some(id);
                 cursor += 1;
             }

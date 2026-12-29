@@ -15,7 +15,7 @@ pub(super) struct Window<H: HashKind> {
 }
 #[derive(Default)]
 pub(super) struct Scratch<H: HashKind> {
-    pub(super) window: Window<H>,
+    pub(super) windows: Vec<Window<H>>,
     pub(super) state: Option<Inflate>,
     pub(super) output: Vec<u8>,
     pub(super) delta: Vec<u8>,

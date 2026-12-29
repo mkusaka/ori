@@ -1336,6 +1336,8 @@ def check_pack_damage(repo, tool):
     path.write_bytes(body+trailer)
     repo.setup('index-pack', str(path))
     assert repo.call(tool, ['cat-file', 'blob', oid])[:2] == (0, payload)
+    path.write_bytes(body[:15]+zlib.compress(b'b'*len(payload))+trailer)
+    assert repo.call(tool, ['cat-file', '--batch'], (oid+'\n').encode())[:2] == (128, b'')
     path.write_bytes(body[:-1]+bytes([body[-1] ^ 1])+trailer)
     assert repo.call(tool, ['cat-file', 'blob', oid])[:2] == (128, b'')
 
@@ -1832,6 +1834,18 @@ def check_packs(repo, tool, case):
         repo.setup('multi-pack-index', 'verify')
     assert len(list(packdir.glob('*.pack'))) == 1
     assert not list(packdir.glob('*.keep'))
+    if case == 'expire':
+        original, = packdir.glob('*.pack')
+        # Identical checksums, but only one name is referenced by the MIDX.
+        for prefix in ('pack-all-', 'pack-outside-'):
+            alias = packdir / original.name.replace('pack-', prefix, 1)
+            for ext in ('.idx', '.pack'):
+                shutil.copyfile(original.with_suffix(ext), alias.with_suffix(ext))
+            if prefix == 'pack-all-':
+                repo.setup('multi-pack-index', 'write', '--preferred-pack='+original.name)
+        candidate(repo, tool, 'multi-pack-index', 'expire')
+        assert set(packdir.glob('*.pack')) == {original, alias}
+        repo.setup('multi-pack-index', 'verify')
     repo.setup('fsck', '--full')
     assert objects(repo) == before
 
