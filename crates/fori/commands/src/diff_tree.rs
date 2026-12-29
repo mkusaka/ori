@@ -105,12 +105,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let header = !options.no_id && !options.quiet;
         options.no_id = true;
         let mut changes = Vec::new();
-        let status = match ctx.repo.layout.format {
-            Format::Sha1 => compare::<Sha1>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
-            Format::Sha256 => compare::<Sha256>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
+        let combined = options.combined_tree || options.remerge;
+        let separator = options.patch && options.stat;
+        let status = if combined {
+            match ctx.repo.layout.format {
+                Format::Sha1 => merge::show::<Sha1>(ctx, options, paths, name, Some(&mut changes)),
+                Format::Sha256 => merge::show::<Sha256>(ctx, options, paths, name, Some(&mut changes)),
+            }
+        } else {
+            match ctx.repo.layout.format {
+                Format::Sha1 => compare::<Sha1>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
+                Format::Sha256 => compare::<Sha256>(ctx, Command::Tree, &options, &revs, &paths, Some(&mut changes)),
+            }
         }?;
-        // Only emit the heading for a commit whose path-limited diff survived.
-        if header && !changes.is_empty() {
+        // Combined output retains the merge heading even when no path survives.
+        if header && (combined || !changes.is_empty()) {
             let oneline = format == "--pretty=oneline";
             let mut show = vec![OsString::from("-s"), OsString::from("--no-abbrev-commit")];
             if notes.is_empty() && !format.as_bytes().starts_with(b"--format=") {
@@ -124,7 +133,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 return Ok(result);
             }
             if !oneline {
-                ctx.line(if options.patch && options.stat { b"---" } else { b"" })?;
+                ctx.line(if separator { b"---" } else { b"" })?;
             }
         }
         ctx.out.write_all(&changes).map_err(output_error)?;
@@ -278,7 +287,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     } else {
         args
     };
-    let (opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
+    let (mut opts, mut revs, paths) = Options::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)?;
     if opts.merge_base {
         if revs.iter().any(|rev| rev.windows(2).any(|p| p == b"..")) {
             return Err(Error::invalid("--merge-base does not work with ranges"));
@@ -313,13 +322,13 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         }
     }
     if command == Command::Tree
-        && (opts.combined_tree || opts.separate)
+        && (opts.combined_tree || opts.separate || opts.remerge)
         && let [name] = revs.as_slice()
         && !name.windows(2).any(|w| w == b"..")
     {
         return match ctx.repo.layout.format {
-            Format::Sha1 => merge::show::<Sha1>(ctx, opts, paths, name),
-            Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name),
+            Format::Sha1 => merge::show::<Sha1>(ctx, opts, paths, name, None),
+            Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name, None),
         };
     }
     if command == Command::Diff && revs.len() >= 3 {
@@ -347,6 +356,8 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     // A later child can refuse. Keep recursive output private and skip the
     // optional index refresh until every nested comparison has succeeded.
+    opts.refresh_children =
+        command == Command::Diff && dest.is_none() && opts.patch && opts.submodule == options::Submodule::Diff;
     let mut buffered =
         (dest.is_some() || !opts.line_prefix.is_empty() || opts.patch && opts.submodule == options::Submodule::Diff)
             .then(Vec::new);
@@ -394,6 +405,33 @@ struct Output<'a, H: HashKind> {
     changed: bool,
 }
 impl<H: HashKind> Output<'_, H> {
+    // Object search includes changed directories, unlike ordinary recursive diffs.
+    fn directories(&mut self, before: Option<Id<H>>, after: Option<Id<H>>) -> Result<()> {
+        let Some(object) = &self.opts.find_object else { return Ok(()) };
+        let mut pending = vec![(Vec::new(), before, after, 0)];
+        while let Some((prefix, old, new, depth)) = pending.pop() {
+            if depth > self.opts.max_depth {
+                return Err(Error::invalid("maximum tree depth exceeded"));
+            }
+            top_level(self.store, old, new, |c| {
+                if c.before.or(c.after).is_some_and(|i| i.mode == 0o040000) {
+                    let mut path = prefix.clone();
+                    path.extend_from_slice(c.path);
+                    if [c.before, c.after].into_iter().flatten().any(|item| item.id.as_bytes() == object) {
+                        if self.opts.patch || self.opts.summary() {
+                            return Err(Error::unsupported("tree object patch or stat"));
+                        }
+                        self.push(Change { path: &path, ..c })?;
+                    }
+                    path.push(b'/');
+                    pending.push((path, c.before.map(|i| i.id), c.after.map(|i| i.id), depth + 1));
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
+    }
+
     fn push(&mut self, c: Change<'_, H>) -> Result<()> {
         let gitlink = c.before.is_some_and(|i| i.mode == 0o160000) || c.after.is_some_and(|i| i.mode == 0o160000);
         let directory = c.before.is_some_and(|i| i.mode == 0o040000) || c.after.is_some_and(|i| i.mode == 0o040000);
@@ -832,6 +870,7 @@ fn compare<H: HashKind>(
             |change| output.push(change),
         )?;
     } else if opts.recursive {
+        output.directories(before, after)?;
         tree_to_tree_with_limit(&DisplayTrees(&store), before, after, opts.max_depth, |c| output.push(c))
             .map_err(after_fetch)?;
     } else {
@@ -844,7 +883,7 @@ fn compare<H: HashKind>(
     drop(output);
     // A status preview uses the same renderer but must not refresh. Only
     // publish a validated stat plan after all diff drivers have succeeded.
-    if standalone {
+    if standalone || opts.refresh_children {
         for child in pending.children {
             child.publish(&ctx.overrides)?;
         }
@@ -1161,6 +1200,11 @@ impl LogDiff {
             });
         }
         for (pair, other) in ordered.into_iter().chain(pairs) {
+            if let Some(id) = &self.opts.find_object
+                && ![pair.old, other, pair.new].iter().any(|item| item.mode != 0 && item.id.as_bytes() == id)
+            {
+                continue;
+            }
             let path = queue::name(&candidates.paths, pair.path.clone())?;
             if !path.starts_with(&self.opts.relative) {
                 continue;
@@ -1224,6 +1268,7 @@ impl LogDiff {
             q.pairs.clear();
             q.pairs.push(selected);
         } else {
+            output.directories(before, Some(tree))?;
             tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
         }
         if trees.single && !output.changed && self.opts.bodies() && !output.queue.pairs.is_empty() {

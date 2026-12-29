@@ -294,6 +294,13 @@ def remerge(r):
     left = commit(b'left\n', '-p', 'HEAD')
     right = commit(b'right\n', '-p', 'HEAD')
     result = commit(b'resolved\n', '-p', left, '-p', right)
+    yield step('diff-tree', '-r', '-p', '--remerge-diff', '--no-commit-id', result)
+    yield step('log', '--format=%s', '-t', '--find-object=HEAD:dir')
+    yield step('diff-tree', '-t', '--name-status', '--find-object=' + left + ':dir', left)
+    yield step('diff-tree', '--find-object=' + left + ':dir', left)
+    for target in (left, right, result, 'HEAD'):
+        blob = r.setup('rev-parse', target + ':dir/file').strip().decode()
+        yield step('diff-tree', '--format=%s', '--find-object=' + blob, '-c', '--name-status', result)
     yield step('show', '--oneline', '--remerge-diff', result)
     yield step('log', '-1', '--remerge-diff', '--oneline', result, '--', 'dir/file')
     yield step('show', '--oneline', '--remerge-diff', '--diff-filter=U', result)
@@ -338,6 +345,68 @@ def mail_details(r):
     yield step('format-patch', '--stdout', '--interdiff=HEAD~2', '-1')
     yield step('format-patch', '--stdout', '--cover-letter', '--interdiff=HEAD~2', '-v2', '-1')
     yield step('-c', 'format.outputDirectory=patches', 'format-patch', '-1')
+
+
+def mail_outputs(r):
+    for n in range(3):
+        r.write('f', f'{n}\n'.encode())
+        r.setup('add', 'f')
+        r.setup('commit', '-qm', f'change {n}', '--author', 'Aë <author@example.org>')
+    for flag in ('--name-only', '--name-status', '--check', '--numstat', '--from'):
+        yield step('format-patch', '--stdout', '-1', flag)
+    yield step('format-patch', '--cover-letter', '--output=series', '-2')
+    r.write('empty', b'')
+    yield step('format-patch', '--output=empty', '--stdout', '-1')
+    yield step('format-patch', '--cover-letter', '--attach=boundary', '--base=HEAD~', '-o', 'out', '-1')
+    yield step('-c', 'format.attach=boundary', 'format-patch', '-o', 'files', '-1')
+    yield step('-c', 'format.attach=', 'format-patch', '-o', 'plain', '-1')
+    yield step('format-patch', '--stdout', '--creation-factor=100', '--range-diff=HEAD~2..HEAD~1', '-1')
+
+
+def inline_colour(r):
+    import os
+    import struct
+    r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
+    r.write('sub/f', b'ripe\n')
+    r.setup('-C', 'sub', 'add', 'f')
+    r.setup('-C', 'sub', 'commit', '-qm', 'child')
+    r.write('fruit', b'old\n')
+    r.write('.gitmodules', b'[submodule "sub"]\n path = sub\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'parent')
+    edited = r.write('sub/f', b'foul\n')
+    # As in look.racy-submodule, force the same racy edit even across a ctime tick.
+    r.setup('-C', 'sub', 'config', 'core.trustctime', 'false')
+    index = r.root/'sub/.git/index'
+    sec, ns = struct.unpack_from('>II', index.read_bytes(), 20)
+    stamp = sec * 10**9 + ns
+    for path in (edited, index):
+        os.utime(path, ns=(stamp, stamp))
+    r.write('fruit', b'ripe\n')
+    yield step('diff', '--submodule=diff', '--color-moved', '--color')
+    yield step('diff', '--submodule=diff', '--src-prefix=old/', '--dst-prefix=new/')
+
+
+def apply_operands(r):
+    r.write('empty', b'')
+    yield step('am', 'empty')
+    r.write('one', b'--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+one\n')
+    r.write('two', b'--- a/f\n+++ b/f\n@@ -1 +1 @@\n-one\n+two\n')
+    yield step('apply', '-v', 'one', 'two')
+    r.write('end', b'1\n')
+    delta = b'--- a/end\n+++ b/end\n@@ -1 +1 @@\n-1\n+2\n'
+    yield step('apply', '--ignore-space-change', '--inaccurate-eof', data=delta)
+    yield step('apply', '--check', '--ignore-whitespace', '--no-ignore-whitespace', data=delta)
+    stamp = b'\t2020-01-01 00:00:00 +0000\n'
+    yield step('apply', '-v', data=b'--- /dev/null\n+++ b/a\tb' + stamp + b'@@ -0,0 +1 @@\n+new\n')
+    header = b'diff --git a/name b/name\nnew file mode 100644\nindex 0000000..7898192\nGIT binary patch\n'
+    (r.root/'link').symlink_to('absent')
+    yield step('apply', data=b'diff --git a/link b/moved\nsimilarity index 100%\nrename from link\nrename to moved\n'
+               b'diff --git a/moved/f b/moved/f\ndeleted file mode 100644\nindex 1111111..0000000 100644\n')
+    yield step('apply', data=header + b'bogus\n')
+    yield step('apply', data=header + b'literal 1\n')
+    yield step('apply', data=b'diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-two\n+three\n'
+               b'diff --git a/f b/g\nsimilarity index 100%\ncopy from f\ncopy to g\n')
 
 
 def diff_pair_options(r):
@@ -720,6 +789,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.remerge': remerge,
          'patches.clipped-log': clipped_log,
          'patches.mail-details': mail_details,
+         'patches.mail-outputs': mail_outputs,
+         'patches.apply-operands': apply_operands,
+         'patches.inline-colour': inline_colour,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,

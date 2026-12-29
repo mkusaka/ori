@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, io::Write};
 
 #[derive(Default)]
 pub(super) struct Comparison<'a> {
+    pub factor: Option<usize>,
     pub previous: Option<&'a [u8]>,
     pub interdiff: Option<&'a [u8]>,
     pub cover: Option<bool>,
@@ -28,6 +29,7 @@ impl<'a> Comparison<'a> {
         for (_, key, value) in ctx.repo.config.entries() {
             match key {
                 b"format.subjectprefix"
+                | b"format.attach"
                 | b"format.signature"
                 | b"format.outputdirectory"
                 | b"format.signaturefile"
@@ -234,6 +236,7 @@ pub(super) fn prepare<H: HashKind>(
                 base.hex().as_bytes(),
                 tip.hex().as_bytes(),
                 spec.range_notes.as_ref().unwrap_or(&spec.notes),
+                spec.factor.unwrap_or(999),
             )?);
         }
     }

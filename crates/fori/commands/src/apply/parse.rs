@@ -62,7 +62,7 @@ fn path(value: &[u8], options: &Options, extended: bool) -> Result<Vec<u8>> {
 // A mailer may have expanded the separator tab. Require the whole
 // timestamp shape before taking anything away from a spaced filename.
 fn traditional(marker: &[u8]) -> (&[u8], &[u8]) {
-    if let Some(tab) = marker.iter().position(|&c| c == b'\t') {
+    if let Some(tab) = marker.iter().rposition(|&c| c == b'\t') {
         let (name, stamp) = marker.split_at(tab);
         return (name, stamp.trim_ascii_start());
     }
@@ -120,7 +120,6 @@ fn epoch(stamp: &[u8]) -> bool {
     matches!((minutes(h,i,m,n), minutes(a,b,c,d)), (Some(local), Some(zone)) if local - base == if *sign == b'-' { -zone } else { zone })
 }
 fn side(value: &[u8], options: &Options) -> Result<Option<Vec<u8>>> {
-    let value = value.split(|&c| c == b'\t').next().ok_or_else(bad)?;
     if value == b"/dev/null" { Ok(None) } else { path(value, options, false).map(Some) }
 }
 fn same_name(header: &[u8], options: &Options) -> Result<Vec<u8>> {
@@ -301,7 +300,32 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             return Err(Error::invalid(format!("git diff header lacks filename information at {}", at(line(input).1))));
         }
         if input.starts_with(b"GIT binary patch") || input.starts_with(b"Binary files ") {
-            p.binary = Some(super::binary::Binary::parse(&mut input, opts.reverse)?);
+            let missing = if patches.is_empty() && !opts.allow_empty {
+                "\nerror: No valid patches in input (allow with \"--allow-empty\")"
+            } else {
+                ""
+            };
+            if let Some(block) = input.strip_prefix(b"GIT binary patch\n")
+                && !block.starts_with(b"literal ")
+                && !block.starts_with(b"delta ")
+            {
+                return Err(Error::invalid(format!("unrecognized binary patch at {}{missing}", at(input))));
+            }
+            p.binary = Some(super::binary::Binary::parse(&mut input, opts.reverse).map_err(|error| {
+                if matches!(error.reason(), fori_core::Reason::Invalid(_)) {
+                    let mut number = original.split_inclusive(|&b| b == b'\n').count() + 1;
+                    if input.contains(&b'\n') {
+                        number -= input.split_inclusive(|&b| b == b'\n').count();
+                    }
+                    Error::invalid(format!(
+                        "corrupt binary patch at {}:{number}: {}{missing}",
+                        String::from_utf8_lossy(source),
+                        String::from_utf8_lossy(line(input).0)
+                    ))
+                } else {
+                    error
+                }
+            })?);
             finish(&mut p, header, opts)?;
             patches.push(p);
             continue;
@@ -318,6 +342,8 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             let ((a, old_stamp), (b, new_stamp)) = if header.is_none() {
                 (traditional(a), traditional(b))
             } else {
+                let a = a.split(|&c| c == b'\t').next().ok_or_else(bad)?;
+                let b = b.split(|&c| c == b'\t').next().ok_or_else(bad)?;
                 ((a, b"".as_slice()), (b, b"".as_slice()))
             };
             // Early Git rewrites omit the a/ and b/ prefixes on both
@@ -325,8 +351,7 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             let (old, new) = if header.is_none() && !opts.prefix.is_empty() {
                 let mut strip = opts.strip;
                 if !opts.explicit_strip {
-                    let raw = if a.starts_with(b"/dev/null") { b } else { a };
-                    let name = raw.split(|&c| c == b'\t').next().ok_or_else(bad)?;
+                    let name = if a.starts_with(b"/dev/null") { b } else { a };
                     let depth = opts.prefix.iter().filter(|&&c| c == b'/').count();
                     if !name.contains(&b'/') {
                         strip = 0;
@@ -426,10 +451,24 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             // Only the unified old-range introducer starts a fragment.
             while input.starts_with(b"@@ -") {
                 let start = input;
-                p.hunks.push(
-                    hunk::parse(&mut input, opts.reverse, opts.recount)
-                        .map_err(|_| Error::invalid(format!("corrupt patch at {}", at(start))))?,
-                );
+                let mut hunk = hunk::parse(&mut input, opts.reverse, opts.recount)
+                    .map_err(|_| Error::invalid(format!("corrupt patch at {}", at(start))))?;
+                if opts.inaccurate_eof {
+                    // Trim both final records or neither. A context record can end both sides.
+                    let last = |skip| {
+                        hunk.lines
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, l)| l.kind != skip)
+                            .and_then(|(i, l)| l.bytes.strip_suffix(b"\n").map(|bytes| (i, bytes)))
+                    };
+                    if let (Some((i, old)), Some((j, new))) = (last(hunk::Kind::Add), last(hunk::Kind::Remove)) {
+                        hunk.lines.get_mut(i).ok_or_else(bad)?.bytes = old;
+                        hunk.lines.get_mut(j).ok_or_else(bad)?.bytes = new;
+                    }
+                }
+                p.hunks.push(hunk);
             }
         }
         p.may_create =

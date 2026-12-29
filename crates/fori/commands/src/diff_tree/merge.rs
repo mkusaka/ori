@@ -10,6 +10,7 @@ pub(super) fn show<H: HashKind>(
     opts: Options,
     paths: Pathspec,
     name: &[u8],
+    capture: Option<&mut Vec<u8>>,
 ) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let rev = revision::resolve::<H>(ctx, name)?;
@@ -18,7 +19,7 @@ pub(super) fn show<H: HashKind>(
     store.read(&id, &mut raw)?;
     let commit = Commit::<H>::parse(&raw)?;
     if commit.parents().count() < 2 {
-        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, None);
+        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, capture);
     }
     if opts.check
         || opts.pickaxe.is_some()
@@ -62,9 +63,17 @@ pub(super) fn show<H: HashKind>(
             _ => revision::minimum(&ctx.repo.config, &store)?,
         };
         let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
-        diff.merge(&store, minimum, &commit, &mut body)?;
+        if diff.opts.remerge {
+            diff.remerge(ctx, &store, minimum, &commit, &mut body)?;
+        } else {
+            diff.merge(&store, minimum, &commit, &mut body)?;
+        }
         append(&body);
     }
-    ctx.out.write_all(&result).map_err(output_error)?;
+    if let Some(dest) = capture {
+        *dest = result;
+    } else {
+        ctx.out.write_all(&result).map_err(output_error)?;
+    }
     Ok(ExitStatus::Success)
 }

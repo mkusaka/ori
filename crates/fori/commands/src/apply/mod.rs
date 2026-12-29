@@ -101,9 +101,13 @@ struct Options {
     prefix: Vec<u8>,
     reverse: bool,
     recount: bool,
+    inaccurate_eof: bool,
     reject: bool,
     check: bool,
     quiet: bool,
+    verbose: bool,
+    multiple: bool,
+    quote: bool,
     rules: Rules,
     stats: stats::Output,
     apply: bool,
@@ -182,9 +186,15 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
             b"--reject" => opts.reject = true,
             b"--binary" | b"--allow-binary-replacement" => (),
             b"--ignore-space-change" | b"--ignore-whitespace" => opts.rules.ignore_space = true,
+            b"--no-ignore-space-change" | b"--no-ignore-whitespace" => opts.rules.ignore_space = false,
+            b"--inaccurate-eof" => opts.inaccurate_eof = true,
             b"--allow-overlap" => opts.rules.overlap = true,
             b"--unidiff-zero" => opts.rules.zero = true,
             b"--quiet" | b"-q" => opts.quiet = true,
+            b"--verbose" | b"-v" => {
+                opts.verbose = true;
+                opts.quiet = false;
+            }
             [b'-', key @ (b'p' | b'C'), digits @ ..] => {
                 let digits = if digits.is_empty() {
                     args.next().ok_or_else(|| Error::invalid("missing number"))?.as_bytes()
@@ -269,8 +279,9 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
         }
         opts.directory = parts.join(&b'/');
     }
-    if files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled()) {
-        return Err(Error::unsupported("multiple patch inputs"));
+    opts.multiple = files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled());
+    if opts.multiple && (opts.three || opts.reject || files.iter().any(|s| s.as_bytes() == b"-")) {
+        return Err(Error::unsupported("multiple patch inputs with three-way, rejects or stdin"));
     }
     Ok((opts, files))
 }
@@ -303,6 +314,7 @@ fn process(
     files: Vec<&OsString>,
     quote: bool,
 ) -> Result<(ExitStatus, Vec<u8>)> {
+    opts.quote = quote;
     let processing = opts.check || opts.apply || !opts.stats.enabled();
     // A fallback cannot replay a pipe. Reject repository-wide settings
     // before touching stdin, including when the patch operand is '-'.
@@ -312,15 +324,20 @@ fn process(
     let mut report = Vec::new();
     let mut status = ExitStatus::Success;
     let stdin = OsString::from("-");
+    // Stage all operands together: a later refusal must not publish an earlier patch.
+    let mut budget = crate::bounded::Budget::new(64 << 20);
+    let mut inputs = Vec::new();
     for file in files.iter().copied().chain(files.is_empty().then_some(&stdin)) {
-        // Each patch is applied and released before reading the next operand.
-        let mut budget = crate::bounded::Budget::new(64 << 20);
         let (input, name) = if file.as_bytes() == b"-" {
             (budget.stdin()?, b"<stdin>".as_slice())
         } else {
             (budget.file(&cwd.join(file))?, file.as_bytes())
         };
-        let mut patches = match parse::named(&input, &opts, name) {
+        inputs.push((input, name));
+    }
+    let mut series = Vec::new();
+    for (input, name) in &inputs {
+        let mut patches = match parse::named(input, &opts, name) {
             Ok(patches) => patches,
             Err(error) => {
                 let fori_core::Reason::Invalid(message) = error.reason() else { return Err(error) };
@@ -350,23 +367,26 @@ fn process(
         }
         report.extend(opts.stats.render(&patches, quote)?);
         if processing {
-            status = if let Some(ctx) = ctx {
-                match ctx.repo.layout.format {
-                    Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
-                    Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
-                }
-            } else {
-                if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
-                    return Ok((status, report));
-                }
-                let styles = std::iter::repeat_n(opts.rules.style, patches.len());
-                let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated| {
-                    Source::local(cwd, patch, vacated)
-                })?;
-                plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
-            };
-            break;
+            series.extend(patches);
         }
+    }
+    if !series.is_empty() {
+        let patches = series;
+        status = if let Some(ctx) = ctx {
+            match ctx.repo.layout.format {
+                Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
+                Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+            }
+        } else {
+            if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
+                return Ok((status, report));
+            }
+            let styles = std::iter::repeat_n(opts.rules.style, patches.len());
+            let plan = prepare::<Sha1>(cwd, None, &mut opts, &patches, styles, |patch, vacated| {
+                Source::local(cwd, patch, vacated)
+            })?;
+            plan.finish(cwd, &opts, |changes| index::worktree(cwd, changes, &opts.prefix, false).map(|_| ()))?
+        };
     }
     Ok((status, report))
 }
@@ -459,8 +479,12 @@ impl Plan {
         let mut image = Image::new(if p.binary.is_some() || add_add { &[] } else { &data });
         let mut rejects = Vec::new();
         let mut failed = Vec::new();
-        let verbose = opts.reject && !opts.quiet;
-        let path = String::from_utf8_lossy(name);
+        let verbose = (opts.reject || opts.verbose) && !opts.quiet;
+        let mut quoted = Vec::new();
+        if verbose {
+            fori_diff::quote_path(&mut quoted, name, opts.quote);
+        }
+        let path = String::from_utf8_lossy(if verbose { &quoted } else { name });
         if verbose {
             writeln!(self.notes, "Checking patch {path}...").map_err(crate::output_error)?;
         }
@@ -517,7 +541,7 @@ impl Plan {
             }
             rejects.extend_from_slice(hunk.raw);
         }
-        if verbose {
+        if verbose && !opts.check {
             if failed.is_empty() {
                 writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
             } else {
@@ -831,7 +855,7 @@ fn check_links(
 ) -> Result<Option<ExitStatus>> {
     // A newly renamed symlink is not yet visible in the worktree. A
     // check of the destination alone cannot detect this obstruction.
-    let mut links = HashSet::new();
+    let mut links = HashMap::<&[u8], bool>::new();
     let mut removed = HashSet::new();
     for patch in patches {
         for name in patch.old.iter().chain(patch.new.iter()) {
@@ -840,7 +864,7 @@ fn check_links(
                     continue;
                 }
                 let parent = name.split_at(i).0;
-                if !links.contains(parent) {
+                let Some(&moved) = links.get(parent) else {
                     if removed.contains(parent) {
                         break;
                     }
@@ -851,11 +875,11 @@ fn check_links(
                         "affected file '{}' is beyond a symbolic link",
                         String::from_utf8_lossy(name)
                     )));
-                }
+                };
                 // A directory-to-link patch can describe the new link
                 // before deleting the old directory's children. These
                 // deletions still address the original, no-follow tree.
-                if patch.new.is_none() && !symlink(parent)? {
+                if !moved && patch.new.is_none() && !symlink(parent)? {
                     continue;
                 }
                 let name = String::from_utf8_lossy(name);
@@ -884,7 +908,7 @@ fn check_links(
         if let Some(new) = &patch.new
             && (patch.after == Some(0o120000) || moved_link)
         {
-            links.insert(new.as_slice());
+            links.insert(new.as_slice(), moved_link);
         }
     }
     Ok(None)
@@ -906,7 +930,9 @@ fn prepare<H: HashKind>(
     for (patch, style) in patches.iter().zip(styles) {
         options.rules.style = style;
         let opts = &*options;
-        let prior = patch.old.as_ref().filter(|_| !cycle).and_then(|name| staged.get(name)).copied();
+        // A copy within one diff reads the source before other edits to it.
+        let original = cycle || patch.copy && !opts.multiple && !opts.three && !opts.reject;
+        let prior = patch.old.as_ref().filter(|_| !original).and_then(|name| staged.get(name)).copied();
         let target = patch.new.as_ref().and_then(|name| staged.get(name)).copied();
         // A deletion followed by a fresh addition has no three-way base to carry forward.
         let recreate =
@@ -932,6 +958,9 @@ fn prepare<H: HashKind>(
         let start = plan.changes.len();
         let checkouts = plan.missing.len();
         plan.prepare(root, store, patch, opts, source)?;
+        if opts.multiple && opts.verbose {
+            plan.notes.append(&mut plan.results);
+        }
         if prior.is_some() {
             plan.missing.truncate(checkouts);
         }
@@ -953,6 +982,9 @@ fn prepare<H: HashKind>(
                 }
             }
         }
+    }
+    if plan.failed && options.multiple {
+        return Err(Error::unsupported("partial application across patch inputs"));
     }
     plan.preflight()?;
     if options.target != Target::Cached && plan.changes.len() > 1 {

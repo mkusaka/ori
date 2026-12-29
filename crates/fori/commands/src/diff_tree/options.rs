@@ -96,6 +96,7 @@ pub(super) struct Options {
     pub moved: super::colour::moved::Settings,
     pub non_dense: bool,
     pub combined_tree: bool,
+    pub remerge: bool,
     pub line_prefix: Vec<u8>,
     pub separate: bool,
     pub stat: bool,
@@ -132,6 +133,7 @@ pub(super) struct Options {
     pub ignore_submodules: Option<crate::status::submodules::Ignore>,
     pub submodule: Submodule,
     pub submodule_prefix: Vec<u8>,
+    pub refresh_children: bool,
     pub reverse: bool,
     pub abbrev: Option<usize>,
     pub full_index: bool,
@@ -441,6 +443,30 @@ impl Options {
                 b"-m" if command == Command::Tree => {
                     options.separate = true;
                     options.combined_tree = false;
+                }
+                b"--remerge-diff" if command == Command::Tree => options.remerge = true,
+                b"-t"
+                    if command == Command::Tree
+                        && args
+                            .iter()
+                            .take_while(|a| *a != "--")
+                            .any(|a| a.as_bytes().starts_with(b"--find-object=")) =>
+                {
+                    options.recursive = true
+                }
+                _ if command == Command::Tree
+                    && let Some(value) = arg.strip_prefix(b"--find-object=") =>
+                {
+                    let ctx = ctx.ok_or_else(|| Error::unsupported("object search without repository"))?;
+                    options.recursive = true;
+                    options.find_object = Some(match ctx.repo.layout.format {
+                        fori_core::Format::Sha1 => {
+                            crate::revision::resolve::<fori_core::Sha1>(ctx, value)?.id.as_bytes().to_vec()
+                        }
+                        fori_core::Format::Sha256 => {
+                            crate::revision::resolve::<fori_core::Sha256>(ctx, value)?.id.as_bytes().to_vec()
+                        }
+                    });
                 }
                 b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff) => {
                     options.separate = false;
@@ -835,6 +861,11 @@ impl Options {
                 .collect();
             options.order = (!order.is_empty()).then_some(order);
         }
+        if options.remerge && (options.separate || options.combined_tree)
+            || options.find_object.is_some() && (options.pickaxe.is_some() || options.pickaxe_all)
+        {
+            return Err(Error::invalid("incompatible diff options"));
+        }
         options.recursive |= options.patch || options.summary();
         if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {
             return Err(Error::invalid("incompatible diff output options"));
@@ -887,9 +918,6 @@ impl Options {
         };
         if let Some(details) = warning {
             eprintln!("warning: Found errors in 'diff.dirstat' config variable: {details}");
-        }
-        if options.submodule == Submodule::Diff && (options.source.is_some() || options.destination.is_some()) {
-            return Err(Error::unsupported("custom prefixes with inline submodule diff"));
         }
         if options.patch && options.colour.enabled() && options.words.is_none() {
             options.whitespace = Some(Box::new(super::colour::Rules::configured(ctx, config)?));

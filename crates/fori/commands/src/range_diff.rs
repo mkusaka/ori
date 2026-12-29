@@ -144,6 +144,7 @@ pub(crate) fn commentary<H: HashKind>(
     base: &[u8],
     tip: &[u8],
     notes: &crate::log::notes::Selection,
+    factor: usize,
 ) -> Result<Vec<u8>> {
     let (a, b) = if prior.windows(2).any(|w| w == b"..") {
         (series(prior)?, span(base, tip))
@@ -158,7 +159,7 @@ pub(crate) fn commentary<H: HashKind>(
         },
         abbrev: None,
         // Rerolls describe the same series, so prefer pairing changed patches.
-        factor: 999,
+        factor,
         context: 3,
         summary: false,
         stat: false,

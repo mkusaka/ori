@@ -380,6 +380,7 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 }
             }
             b"--pickaxe-regex" => diff.push(a.clone()),
+            b"-t" if args.iter().take_while(|a| *a != "--").any(|a| a.as_bytes().starts_with(b"--find-object=")) => (),
             b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
             b"--pickaxe-all" => all = true,
             _ if let Some(value) = arg.strip_prefix(b"--find-object=") => object = Some(value.to_vec()),

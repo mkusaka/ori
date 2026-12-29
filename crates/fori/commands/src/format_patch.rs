@@ -28,6 +28,7 @@ struct Mail<'a> {
     suffix: &'a [u8],
     filename_max: usize,
     stdout: bool,
+    output: Option<&'a [u8]>,
     quiet: bool,
     root: bool,
     number: Option<bool>,
@@ -81,6 +82,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let suffix = ctx.repo.config.get("format.suffix").unwrap_or(b".patch").to_vec();
     let mut explicit_prefix = false;
     let mut rfc = b"".as_slice();
+    let attach = ctx.repo.config.raw("format.attach").map(|value| value.unwrap_or(b"2.98.0").to_vec());
     let configured_dir = ctx.repo.config.get("format.outputdirectory").map(<[u8]>::to_vec);
     let optional_base =
         ctx.repo.config.get("format.useautobase").is_some_and(|value| value.eq_ignore_ascii_case(b"whenAble"));
@@ -105,11 +107,15 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         topo: false,
         encoding: &encoding,
         paths: Vec::new(),
-        multipart: None,
+        multipart: attach
+            .as_deref()
+            .filter(|b| !b.is_empty())
+            .map(|boundary| Multipart { disposition: Disposition::Attachment, boundary }),
         numbered_files: false,
         suffix: &suffix,
         filename_max: ctx.repo.config.get("format.filenamemaxlength").map(revision::number).transpose()?.unwrap_or(64),
         stdout: false,
+        output: None,
         quiet: false,
         root: false,
         number: None,
@@ -149,6 +155,25 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--output" => {
+                opts.output = Some(iter.next().ok_or_else(|| Error::invalid("missing output path"))?.as_bytes())
+            }
+            v if let Some(path) = v.strip_prefix(b"--output=") => opts.output = Some(path),
+            b"--creation-factor" => {
+                opts.comparison.factor = Some(revision::number(
+                    iter.next().ok_or_else(|| Error::invalid("missing creation factor"))?.as_bytes(),
+                )?)
+            }
+            v if let Some(n) = v.strip_prefix(b"--creation-factor=") => {
+                opts.comparison.factor = Some(revision::number(n)?)
+            }
+            b"--name-only" | b"--name-status" | b"--check" => {
+                return Err(Error::invalid(format!("{} does not make sense", arg.to_string_lossy())));
+            }
+            b"--numstat" => {
+                opts.stat = false;
+                opts.diff.push(arg.clone());
+            }
             b"--in-reply-to" => {
                 let value = iter.next().ok_or_else(|| Error::invalid("missing in-reply-to"))?;
                 opts.comparison.reply = Some(headers::reply_id(value.as_bytes())?);
@@ -324,6 +349,18 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     {
         return Err(Error::unsupported("interdiff with range commentary, multipart or paths"));
     }
+    if opts.comparison.factor.is_some() && opts.comparison.previous.is_none() {
+        return Err(Error::invalid("the option '--creation-factor' requires '--range-diff'"));
+    }
+    if opts.output.is_some() {
+        if opts.stdout {
+            return Err(Error::invalid("options '--stdout' and '--output' cannot be used together"));
+        }
+        if opts.dir.is_some() {
+            return Err(Error::invalid("options '--output' and '--output-directory' cannot be used together"));
+        }
+        opts.stdout = true;
+    }
     if opts.stdout && opts.dir.is_some() || opts.keep && opts.number == Some(true) {
         return Ok(ExitStatus::Usage);
     }
@@ -352,8 +389,8 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     }
     if let Some(mime) = &opts.multipart {
         mime.validate()?;
-        if opts.graph || opts.comparison.previous.is_some() || !opts.stdout {
-            return Err(Error::unsupported("multipart files, graph or range commentary"));
+        if opts.graph || opts.comparison.previous.is_some() {
+            return Err(Error::unsupported("multipart graph or range commentary"));
         }
     }
     // Reserve the terminating NUL and keep at least the four-digit serial.
@@ -529,10 +566,11 @@ fn series<H: HashKind>(
                 header.extend_from_slice(id.hex().as_bytes());
             }
             header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
-            if !person.name.is_ascii() && !matches!(opts.comparison.sender, headers::Sender::Author) {
-                return Err(Error::unsupported("encoded author with sender override"));
-            }
-            text::field(&mut header, person.name, true, opts.encode, charset)?;
+            let override_from = !matches!(opts.comparison.sender, headers::Sender::Author);
+            // The shortlog and in-body From need the unencoded identity.
+            let start = header.len();
+            text::field(&mut header, person.name, false, false, charset)?;
+            let author = start..header.len();
             header.extend_from_slice(b" <");
             header.extend_from_slice(person.email);
             header.extend_from_slice(b">\nDate: ");
@@ -576,7 +614,7 @@ fn series<H: HashKind>(
             {
                 return Err(Error::unsupported("non-UTF-8 mail or control in subject"));
             }
-            message_info.push((first_line, !msg.is_ascii()));
+            message_info.push((first_line, !msg.is_ascii() || override_from && !person.name.is_ascii(), author));
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
@@ -687,6 +725,11 @@ fn series<H: HashKind>(
             headers::sender(header, content, from, cover && index == count, opts.comparison.force_from)?;
         } else if opts.comparison.force_from {
             return Err(Error::unsupported("forced in-body From without sender"));
+        } else if let Some((_, _, span)) = message_info.get(index) {
+            let tail = header.split_off(span.end);
+            let name = header.split_off(span.start);
+            text::field(header, &name, true, opts.encode, charset)?;
+            header.extend_from_slice(&tail);
         }
         if suffix.is_some() || !refs.is_empty() {
             let id = suffix.as_deref().map(|tail| match ids.get(index) {
@@ -700,7 +743,7 @@ fn series<H: HashKind>(
         final_size.charge(title.len())?;
         final_size.charge(content.len())?;
     }
-    if opts.graph && (count > 1 || cover || !opts.stdout || base.is_none()) {
+    if opts.graph && (count > 1 || cover || !opts.stdout || opts.output.is_some() || base.is_none()) {
         return Err(Error::unsupported("graph for multi-message or root format-patch"));
     }
     // A single graph mail is decorated by its boundary commit. At an
@@ -723,6 +766,7 @@ fn series<H: HashKind>(
     } else {
         ctx.cwd.clone()
     };
+    let mut stream = Vec::new();
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
         let is_cover = cover && index == 0;
         let n = opts.start.saturating_sub(usize::from(cover)).saturating_add(index);
@@ -745,7 +789,8 @@ fn series<H: HashKind>(
         let (first_line, eight_bit) = if is_cover {
             (title.len(), !title.is_ascii() || !content.is_ascii())
         } else {
-            message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?
+            let (first, eight_bit, _) = message_info.pop().ok_or_else(|| Error::invalid("missing mail metadata"))?;
+            (first, eight_bit)
         };
         text::field(&mut header, &title, false, opts.encode, charset)?;
         header.push(b'\n');
@@ -783,12 +828,15 @@ fn series<H: HashKind>(
                     .map_err(output_error)?;
             }
             ctx.out.write_all(signature).map_err(output_error)?;
-        } else if opts.stdout && mime.is_none() {
-            if index != 0 && !(cover && index == 1) {
-                ctx.out.write_all(b"\n").map_err(output_error)?;
-            }
-            ctx.out.write_all(&header).and_then(|_| ctx.out.write_all(&content)).map_err(output_error)?;
         } else {
+            let out: &mut dyn Write = if opts.output.is_some() { &mut stream } else { ctx.out };
+            if opts.stdout && index != 0 && !(cover && index == 1) {
+                out.write_all(b"\n").map_err(output_error)?;
+            }
+            if opts.stdout && mime.is_none() {
+                out.write_all(&header).and_then(|_| out.write_all(&content)).map_err(output_error)?;
+                continue;
+            }
             let mut name = reroll.clone();
             write!(name, "{n:04}-").map_err(output_error)?;
             let title = if is_cover { b"cover-letter".as_slice() } else { title.get(..first_line).unwrap_or(&title) };
@@ -803,18 +851,17 @@ fn series<H: HashKind>(
                     .pop()
                     .and_then(|offset| content.split_at_checked(offset))
                     .ok_or_else(|| Error::invalid("missing MIME part"))?;
-                if n > opts.start {
-                    ctx.out.write_all(b"\n").map_err(output_error)?;
-                }
-                ctx.out.write_all(&header).map_err(output_error)?;
-                mime.write(ctx.out, if opts.stat { &name } else { &[] }, text, patch)?;
+                mime.write(&mut header, if opts.stat { &name } else { &[] }, text, patch)?;
+            } else {
+                header.extend_from_slice(&content);
+            }
+            if opts.stdout {
+                out.write_all(&header).map_err(output_error)?;
                 continue;
             }
             let path = directory.join(std::ffi::OsStr::from_bytes(&name));
-            let mut file = std::fs::File::create(&path).map_err(|e| Error::io("create patch", &path, e))?;
-            file.write_all(&header)
-                .and_then(|_| file.write_all(&content))
-                .map_err(|e| Error::io("write patch", &path, e))?;
+            let mut file = crate::diff_tree::output_file(&path)?;
+            file.write_all(&header).map_err(|e| Error::io("write patch", &path, e))?;
             if !opts.quiet {
                 if let Some(dir) = opts.dir {
                     ctx.out.write_all(dir).map_err(output_error)?;
@@ -825,6 +872,11 @@ fn series<H: HashKind>(
                 ctx.line(&name)?;
             }
         }
+    }
+    if let Some(name) = opts.output {
+        let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
+        let mut file = crate::diff_tree::output_file(&path)?;
+        file.write_all(&stream).map_err(|e| Error::io("write patch series", &path, e))?;
     }
     Ok(ExitStatus::Success)
 }

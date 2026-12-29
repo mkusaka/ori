@@ -87,7 +87,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 const MAIL_BYTES: usize = 64 << 20;
 const MAX_LETTERS: usize = 65_536;
 
-fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
+fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Option<Vec<Letter>>> {
     let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
     let mut letters = Vec::new();
     let mut append = |raw| -> Result<()> {
@@ -100,7 +100,8 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
     };
     let stdin = OsString::from("-");
     let default = [&stdin];
-    for &file in if files.is_empty() { &default[..] } else { files } {
+    let inputs = if files.is_empty() { &default[..] } else { files };
+    for (index, &file) in inputs.iter().enumerate() {
         let data;
         if file == "-" {
             data = budget.stdin()?;
@@ -124,6 +125,9 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
             }
             data = budget.file(&path)?;
             if data.trim_ascii().is_empty() {
+                if index == 0 {
+                    return Ok(None);
+                }
                 return Err(Error::invalid(format!("empty mbox: '{}'", file.to_string_lossy())));
             }
         }
@@ -131,7 +135,7 @@ fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
             append(message)?;
         }
     }
-    Ok(letters)
+    Ok(Some(letters))
 }
 fn config(ctx: &Context<'_>) -> Result<()> {
     let cfg = &ctx.repo.config;
@@ -232,7 +236,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         } else if index.index.slots().next().is_some() {
             return Err(Error::unsupported("am on nonempty unborn index"));
         }
-        letters = input(ctx, &opts.files)?;
+        let Some(input) = input(ctx, &opts.files)? else {
+            eprintln!("Patch format detection failed.");
+            return Ok(ExitStatus::Fatal);
+        };
+        letters = input;
     }
     let mut steps = Vec::new();
     for (n, letter) in letters.iter().enumerate() {

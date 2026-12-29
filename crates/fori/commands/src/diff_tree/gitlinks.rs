@@ -177,13 +177,18 @@ impl<'a> Links<'a> {
         if !inline || !available || pair.old.id == pair.new.id && !pair.dirty.contains(&b'M') {
             return Ok(());
         }
-        if opts.colour.enabled() || opts.submodule_prefix.iter().filter(|&&b| b == b'/').count() >= 32 {
-            return Err(Error::unsupported("coloured or deep inline submodule diff"));
+        if opts.submodule_prefix.iter().filter(|&&b| b == b'/').count() >= 32 {
+            return Err(Error::unsupported("deep inline submodule diff"));
         }
         let Some(mut child) = child else {
             return Err(Error::unsupported("inline diff of absent submodule"));
         };
-        let (mut nested, _, paths) = Options::parse(&child, &[], Command::Diff)?;
+        let colour = if opts.colour.enabled() { "--color=always" } else { "--no-color" };
+        let (mut nested, _, paths) = Options::parse(&child, &[colour.into()], Command::Diff)?;
+        let (src, dst) =
+            if opts.reverse { (&opts.destination, &opts.source) } else { (&opts.source, &opts.destination) };
+        nested.source.clone_from(src);
+        nested.destination.clone_from(dst);
         nested.submodule = super::options::Submodule::Diff;
         nested.submodule_prefix.extend_from_slice(&opts.submodule_prefix);
         nested.submodule_prefix.extend_from_slice(path);
