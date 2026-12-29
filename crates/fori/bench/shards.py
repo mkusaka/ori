@@ -96,7 +96,17 @@ def format_panels():
     ]
 
 
-def hour():
+def hour(all_groups=False):
+    if all_groups:
+        return [
+            dict(id='hour-' + name, size=size, ops=ops, hour=True, algo='sha1', refs='files')
+            for name, size, ops in [
+                ('linux', 'linux', 'head branch tag show-ref config-get for-each-ref log-20 log log-path rev-list-count show staged'),
+                ('go', 'go', 'head status-clean status-untracked staged add-all commit-a stash switch-far worktree-list'),
+                ('network', 'go', 'fetch-ssh-little fetch-ssh-much clone-ssh'),
+                ('upkeep', 'small', 'upkeep'),
+            ]
+        ]
     return [
         dict(id='hour-' + size, size=size, ops=ops, hour=True, algo='sha1', refs='files')
         for size, ops in [
@@ -129,7 +139,9 @@ def design(batch, algo, refs):
 def runners(ref):
     linux, mac = "ubuntu-24.04-arm", "macos-26"
     schedules = {linux: [20] * 5, mac: [20] * 5}
-    if ref.startswith("fori-ci/ops-compact-status-"):
+    if ref.startswith('fori-ci/bench-hour-perf13-'):
+        schedules = {linux: [20, 20], mac: [20, 20]}
+    elif ref.startswith("fori-ci/ops-compact-status-"):
         # Preserve 100 pairs and balance which binary starts each pair.
         # Fewer independent hosts: report intervals, not an acceptance test.
         schedules = {linux: [34, 34, 32], mac: [50, 50]}
@@ -191,7 +203,9 @@ if __name__ == "__main__":
     if not selected and selection.exists() and os.getenv("GITHUB_REF_NAME") != "main":
         selected = selection.read_text()
     ref = os.getenv("GITHUB_REF_NAME", "")
-    if args.mode == 'bench' and (selected.strip() == 'hour' or ref.startswith('fori-ci/bench-hour-')):
+    if args.mode == 'bench' and ref.startswith('fori-ci/bench-hour-perf13-'):
+        rows = hour(all_groups=True)
+    elif args.mode == 'bench' and (selected.strip() == 'hour' or ref.startswith('fori-ci/bench-hour-')):
         ref = 'fori-ci/bench-hour-'
         rows = hour()
     else:

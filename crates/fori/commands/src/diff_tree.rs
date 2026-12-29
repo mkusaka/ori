@@ -34,6 +34,13 @@ use queue::Queue;
 use render::Render;
 use std::{cmp::Ordering, ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
+pub(crate) fn warn_rename_limit(setting: &str, needed: usize) {
+    if needed != 0 {
+        eprintln!("warning: exhaustive rename detection was skipped due to too many files.");
+        eprintln!("warning: you may want to set your {setting} variable to at least {needed} and retry the command.");
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Command {
     Tree,
@@ -587,11 +594,12 @@ impl<H: HashKind> Output<'_, H> {
                 return Ok(());
             }
         }
-        if opts.break_rewrites && opts.detection != Detection::Off {
-            self.queue.detect_rewrites(self.store, opts)?;
+        let needed = if opts.break_rewrites && opts.detection != Detection::Off {
+            self.queue.detect_rewrites(self.store, opts)?
         } else {
-            self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?;
-        }
+            self.queue.detect(self.store, opts.detection, opts.threshold, opts.limit)?
+        };
+        warn_rename_limit("diff.renameLimit", needed);
         if let Some(object) = &opts.find_object {
             self.queue
                 .pairs

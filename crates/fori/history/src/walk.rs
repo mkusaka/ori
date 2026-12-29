@@ -83,6 +83,7 @@ impl<'a, H: HashKind> History<'a, H> {
 
     /// `a..b` is `tips = [b]`, `negative = [a]`, as is `b ^a`.
     pub fn excluding(&mut self, tips: &[Id<H>], negative: &[Id<H>], options: Options) -> Result<Walk<'_, 'a, H>> {
+        self.collect_author = options.order == Order::AuthorDate;
         let mut options = options;
         options.full_history |= options.simplify_merges || options.ancestry_path;
         if options.simplify_merges && options.order == Order::Default {

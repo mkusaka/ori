@@ -4,7 +4,7 @@
 use super::{Objects, Renames, parallel};
 use crate::text::{
     is_binary,
-    rename::{File, Matches, Signature, select},
+    rename::{File, MAX_SCORE, Matches, Signature, select},
 };
 use fori_core::{HashKind, Id, Result};
 use std::collections::BTreeMap;
@@ -37,6 +37,7 @@ impl<H: HashKind> Scores<H> {
         let threads = parallel::workers(area / 512, workers);
         let limit = if config.limit == 0 { Renames::default().limit } else { config.limit };
         let first_limit = if threads > 1 { 1 } else { limit };
+        let minimum = if config.minimum == 0 { MAX_SCORE / 2 } else { config.minimum };
         let mut failure = None;
         let mut preliminary = BTreeMap::new();
         let first = select(sources, targets, config.minimum, first_limit, |i, j| {
@@ -52,7 +53,7 @@ impl<H: HashKind> Scores<H> {
                     .signatures
                     .get(&a)
                     .ok_or_else(crate::bad)?
-                    .score(self.signatures.get(&b).ok_or_else(crate::bad)?);
+                    .score_at(self.signatures.get(&b).ok_or_else(crate::bad)?, minimum);
                 if threads > 1 {
                     preliminary.insert((i, j), value);
                 }
@@ -112,7 +113,7 @@ impl<H: HashKind> Scores<H> {
                     .checked_mul(src.len())
                     .and_then(|v| v.checked_add(left.index(i).ok()?))
                     .ok_or_else(crate::bad)?;
-                window.get(offset, &src, &dst, threads)
+                window.get(offset, &src, &dst, threads, minimum)
             };
             score().unwrap_or_else(|e| {
                 failure = Some(e);
@@ -165,7 +166,14 @@ struct Window {
     scores: Vec<u16>,
 }
 impl Window {
-    fn get(&mut self, offset: usize, src: &[&Signature], dst: &[&Signature], threads: usize) -> Result<u16> {
+    fn get(
+        &mut self,
+        offset: usize,
+        src: &[&Signature],
+        dst: &[&Signature],
+        threads: usize,
+        minimum: u16,
+    ) -> Result<u16> {
         if let Some(&score) = offset.checked_sub(self.start).and_then(|i| self.scores.get(i)) {
             return Ok(score);
         }
@@ -179,7 +187,7 @@ impl Window {
             for (i, slot) in slice.iter_mut().enumerate() {
                 let pos = offset.saturating_add(start).saturating_add(i);
                 if let (Some(a), Some(b)) = (src.get(pos % src.len()), dst.get(pos / src.len())) {
-                    *slot = a.score(b);
+                    *slot = a.score_at(b, minimum);
                 }
             }
         })?;

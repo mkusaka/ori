@@ -14,14 +14,18 @@ fn receive_cache_evicts_by_capacity_and_skips_oversized_bases() {
     let limit = 1024;
     for key in 0..32 {
         cache.remember(key, Arc::new(Vec::with_capacity(400)), limit);
-        let retained: usize =
-            cache.queue.iter().map(|(_, bytes)| bytes.capacity() + size_of::<(usize, Arc<Vec<u8>>)>()).sum();
+        let retained: usize = cache.bodies.values().map(|bytes| bytes.capacity() + Bases::ENTRY).sum();
+        assert_eq!(cache.bodies.len(), cache.queue.len());
         assert_eq!(retained, cache.bytes);
         assert!(retained <= limit);
     }
     cache.remember(32, Arc::new(vec![1; limit + 1]), limit);
-    assert_eq!(cache.queue.back().map(|entry| entry.0), Some(31));
-    assert!(cache.queue.iter().all(|entry| entry.0 > 0));
+    assert_eq!(cache.queue.back(), Some(&31));
+    assert!(cache.queue.iter().all(|&key| key > 0));
+    let before = cache.bytes;
+    cache.remember(31, Arc::new(Vec::with_capacity(400)), limit);
+    assert_eq!(cache.bytes, before);
+    assert!(cache.bodies.contains_key(&30));
 }
 
 fn damaged(src: &[u8], seed: &mut u64) -> Vec<u8> {
@@ -167,6 +171,25 @@ fn loose_delta_uses_resolved_body_in_wire_order() -> Result<()> {
         assert_eq!(slots.first().and_then(|s| s.get()).map(Vec::as_slice), Some(b"b".as_slice()));
         assert_eq!(slots.last().and_then(|s| s.get()).map(Vec::as_slice), Some(b"a".as_slice()));
     }
+    Ok(())
+}
+
+#[test]
+fn whole_prefix_registered_before_the_last_page() -> Result<()> {
+    let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    let mut producer = super::flight::Producer::<Sha1>::new(file.file(), 2, 512)?;
+    let (signal, ready) = std::sync::mpsc::channel();
+    producer.observed = Some(signal);
+    let mut pack = b"PACK\0\0\0\x02\0\0\x01\0".to_vec();
+    for byte in 0..=255u8 {
+        pack.push(0x31);
+        pack.extend(compressed(&[byte])?);
+    }
+    checksum::<Sha1>(&mut pack);
+    super::scan_pages(&pack[..], &mut file, false, Some(&mut producer), false)?;
+    let work = producer.close()?.finish()?.ok_or_else(super::invalid)?;
+    assert_eq!(ready.into_iter().collect::<Vec<_>>(), [128, 256]);
+    assert_eq!(work.items.len(), 256);
     Ok(())
 }
 

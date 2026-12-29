@@ -181,6 +181,7 @@ def profile(args, root):
     exe = None if args.smoke else bench.launcher(root)
     ops = ["clone-local", "clone-ssh"] if args.size != "go" else []
     if args.size != "go-200":
+        ops.append('fetch-local-much')
         ops.extend(label for label in bench.LABELS if label.startswith(('push-', 'fetch-ssh-')))
     for _, label, _, data, command, save in bench.workloads(repo, root, ops):
         restore = save("base")
@@ -242,10 +243,19 @@ def profile(args, root):
                     if not args.smoke:
                         restore()
                         row["no_checkout_trace"] = syscalls(no_checkout, root)
-            if label in ('clone-ssh', 'fetch-ssh-much'):
+            if label in ('clone-ssh', 'fetch-ssh-much', 'fetch-local-much'):
                 receive = no_checkout if label == 'clone-ssh' else cmd
                 for threads in (1, 4):
                     row[f'threads_{threads}'] = run([client, '-c', f'pack.threads={threads}', *receive[1:]], data)
+            if client == args.b and not push and not args.smoke:
+                restore()
+                with data.open('rb') as stream:
+                    probe = sp.run(cmd, stdin=stream, stdout=sp.DEVNULL, stderr=sp.PIPE,
+                                   env=dict(os.environ, FORI_TRACE_RECEIVE='1'), check=True)
+                row['queues'] = [dict((k, int(v)) for k, v in re.findall(r'(\w+)=(\d+)', line))
+                                 for line in probe.stderr.decode(errors='replace').splitlines()
+                                 if line.startswith('receive: objects=')]
+                print(label, 'queues', row['queues'])
             if client == bench.A:
                 restore()
                 row["git_children"] = events(cmd, root, data)

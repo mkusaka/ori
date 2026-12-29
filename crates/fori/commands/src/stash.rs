@@ -834,6 +834,29 @@ fn create_inner<H: HashKind>(
     // objects as Git, but never publish a stash or clean this checkout.
     let blocked =
         recreated.iter().map(|(path, _, _)| path.as_slice()).filter(|path| !index.directory(path).is_empty()).min();
+    let batch = candidates.len() >= 64
+        && !staged
+        && !scoped
+        && !ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter."));
+    let mut page = crate::stage::BlobPage::new();
+    let record = |refresh: &mut index::Updates<H>,
+                  edits: &mut Vec<_>,
+                  (slot, mode, stat, racy_match): (fori_index::Slot, u32, StatData, bool),
+                  id|
+     -> Result<()> {
+        let entry = index.entry(slot)?;
+        if mode == entry.mode && id == entry.id {
+            if !entry.stat.matches(&stat, policy) {
+                refresh.push(entry.path, index::Action::Refresh(stat));
+            }
+        } else {
+            if racy_match {
+                refresh.push(entry.path, index::Action::Racy);
+            }
+            edits.push(Edit::Put(Entry { mode, id, stat: StatData::default(), ..entry }));
+        }
+        Ok(())
+    };
     for (slot, actual, in_scope) in candidates {
         let entry = index.entry(slot)?;
         if blocked.is_some_and(|path| entry.path > path) {
@@ -860,26 +883,33 @@ fn create_inner<H: HashKind>(
         if racy {
             refresh.compared(slot);
         }
-        if mode == entry.mode && hash_object::<H>(ObjectKind::Blob, &data)? == entry.id {
-            if !entry.stat.matches(&read.stat.stat, policy) {
-                refresh.push(entry.path, index::Action::Refresh(read.stat.stat));
+        let racy_match = racy && entry.stat.matches(&file.stat, policy);
+        let old = (mode == entry.mode).then_some(entry.id);
+        if !in_scope || staged {
+            if old.is_some() && Some(hash_object::<H>(ObjectKind::Blob, &data)?) == old {
+                if !entry.stat.matches(&read.stat.stat, policy) {
+                    refresh.push(entry.path, index::Action::Refresh(read.stat.stat));
+                }
+            } else {
+                if racy_match {
+                    refresh.push(entry.path, index::Action::Racy);
+                }
+                unstaged_match |= in_scope;
             }
             continue;
         }
-        if racy && entry.stat.matches(&file.stat, policy) {
-            refresh.push(entry.path, index::Action::Racy);
+        let meta = (slot, mode, read.stat.stat, racy_match);
+        if batch {
+            if page.push(meta, &mut data, old) {
+                page.flush(&mut transaction, |m, id, _| record(&mut refresh, &mut edits, m, id))?;
+            }
+        } else {
+            let id = transaction.write_blob_if_changed(&data, old)?;
+            record(&mut refresh, &mut edits, meta, id)?;
         }
-        if !in_scope {
-            continue;
-        }
-        if staged {
-            unstaged_match = true;
-            continue;
-        }
-        let oid = transaction.write(ObjectKind::Blob, &data)?;
-        edits.push(Edit::Put(Entry { mode, id: oid, stat: StatData::default(), ..entry }));
     }
-    if !recreated.is_empty() {
+    page.flush(&mut transaction, |m, id, _| record(&mut refresh, &mut edits, m, id))?;
+    if !recreated.is_empty() || batch {
         for (path, file, mode) in &recreated {
             if blocked.is_some_and(|stop| path.as_slice() > stop) {
                 continue;

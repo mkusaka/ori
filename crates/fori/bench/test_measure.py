@@ -209,6 +209,23 @@ class Measurement(unittest.TestCase):
         self.assertTrue(labels <= set(bench.LABELS))
         self.assertTrue(all(r['hour'] and (r['algo'], r['refs']) == ('sha1', 'files') for r in rows))
 
+    def test_hour_groups(self):
+        ref = 'fori-ci/bench-hour-perf13-1'
+        output = sp.check_output([sys.executable, bench.HERE / 'shards.py', 'bench', '--runners'],
+                                 env=dict(os.environ, GITHUB_REF_NAME=ref, OPS=''), text=True)
+        plan = {k: json.loads(v) for k, v in (line.split('=', 1) for line in output.splitlines())}
+        rows = plan['shards']
+        self.assertLessEqual(2 + len(rows) * len(plan['runners']), 20)
+        self.assertEqual({r['pairs'] for r in plan['runners']}, {20})
+        labels = {(r['size'], op) for r in rows for op in r['ops'].split()}
+        self.assertTrue(all(r['hour'] for r in rows))
+        self.assertTrue({op for _, op in labels} <= set(bench.LABELS) | {'upkeep'})
+        for r in shards.hour():
+            self.assertTrue(all((r['size'], op) in labels for op in r['ops'].split()))
+        for size, ops in [('go', 'head status-untracked staged add-all stash worktree-list fetch-ssh-much'),
+                          ('linux', 'head branch tag show-ref config-get for-each-ref log-20'), ('small', 'upkeep')]:
+            self.assertTrue(all((size, op) in labels for op in ops.split()))
+
     def test_design_batches(self):
         import join
 

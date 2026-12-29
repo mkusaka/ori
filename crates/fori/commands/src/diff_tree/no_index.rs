@@ -304,8 +304,13 @@ impl<H: HashKind> Comparison<H> {
     }
     fn emit(&mut self, directories: bool) -> Result<()> {
         let q = &mut self.queue;
-        self.opts.filesystem_renames =
-            directories && q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit)?;
+        let needed = if directories {
+            q.detect_with(None, self.opts.detection, self.opts.threshold, self.opts.limit)?
+        } else {
+            None
+        };
+        super::warn_rename_limit("diff.renameLimit", needed.unwrap_or(0));
+        self.opts.filesystem_renames = needed.is_some();
         q.filter(&self.opts);
         for pair in &q.pairs {
             let file = File {

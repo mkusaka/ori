@@ -950,6 +950,48 @@ fn plan<H: HashKind>(
     let mut cursor = base.index.cursor();
     let mut previous_conflict = Vec::new();
     let mut tracked_links = tracked_links.into_iter().peekable();
+    let batch = !opts.dry
+        && !opts.refresh
+        && !opts.verbose
+        && !opts.ignore_errors
+        && (pending.len() >= 64 || scan.untracked.len() >= 64)
+        && !ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter."));
+    let mut page = crate::stage::BlobPage::new();
+    let mut record = |updates: &mut Updates<H>,
+                      out: &mut dyn std::io::Write,
+                      (position, mode, stat, racy): (usize, u32, StatData, bool),
+                      id,
+                      data: &[u8]|
+     -> Result<()> {
+        let slot = base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?;
+        let entry = base.index.entry(slot)?;
+        if !opts.dry
+            && !opts.refresh
+            && id != entry.id
+            && let Some(cache) = blobs.as_deref_mut()
+        {
+            cache.remember(id, data);
+        }
+        if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
+            // add_to_index replaces racy entries even if hashing yields the old blob.
+            let changed = entry.stat != stat;
+            let replace_racy = racy && !opts.update_index && !watch.still_valid(slot);
+            if !opts.refresh && (changed || replace_racy || opts.renormalize || entry.flags.skip_worktree) {
+                let flags = fori_index::Flags { fsmonitor_valid: false, skip_worktree: false, ..entry.flags };
+                updates.push(entry.path, Action::Stage(0, id, mode, stat, flags));
+            } else if changed {
+                updates.push(entry.path, Action::Refresh(stat));
+            }
+        } else if !opts.refresh {
+            if opts.dry || opts.verbose {
+                show(out, entry.path, false)?;
+            }
+            if !opts.dry {
+                updates.push(entry.path, Action::Stage(0, id, mode, stat, Default::default()));
+            }
+        }
+        Ok(())
+    };
     for offset in pending {
         let actual = scan.tracked.get(offset).ok_or_else(|| Error::corrupt("scan length"))?;
         let position = start.checked_add(offset).ok_or_else(|| Error::corrupt("scan position"))?;
@@ -1039,43 +1081,27 @@ fn plan<H: HashKind>(
         if racy {
             updates.compared(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
         }
-        let id = if opts.dry || opts.refresh {
-            hash_object(ObjectKind::Blob, &data)?
+        let meta = (position, mode, read.stat.stat, racy);
+        if batch {
+            if page.push(meta, &mut data, None) {
+                page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, bytes))?;
+            }
         } else {
-            let id = transaction.write(ObjectKind::Blob, &data)?;
-            if id != entry.id
-                && let Some(cache) = blobs.as_deref_mut()
-            {
-                cache.remember(id, &data);
-            }
-            id
-        };
-        if id == entry.id && mode == entry.mode && entry.stage == 0 && !entry.flags.intent_to_add {
-            // add_to_index() treats a racy stat match as dirty, replacing
-            // the entry and invalidating its cache-tree ancestors even if
-            // hashing yields the old blob. update-index checks content first.
-            let changed = entry.stat != read.stat.stat;
-            let replace_racy = racy
-                && !opts.update_index
-                && !watch.still_valid(base.index.slot(position).ok_or_else(|| Error::corrupt("scan slot"))?);
-            if !opts.refresh && (changed || replace_racy || opts.renormalize || entry.flags.skip_worktree) {
-                // Git invalidates the replacement even when the old slot was valid.
-                let flags = fori_index::Flags { fsmonitor_valid: false, skip_worktree: false, ..entry.flags };
-                updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, flags));
-            } else if changed {
-                updates.push(entry.path, Action::Refresh(read.stat.stat));
-            }
-        } else if opts.refresh {
-            continue;
-        } else {
-            if opts.dry || opts.verbose {
-                show(ctx.out, entry.path, false)?;
-            }
-            if !opts.dry {
-                updates.push(entry.path, Action::Stage(0, id, mode, read.stat.stat, Default::default()));
-            }
+            let id = if opts.dry || opts.refresh {
+                hash_object(ObjectKind::Blob, &data)?
+            } else {
+                transaction.write(ObjectKind::Blob, &data)?
+            };
+            record(&mut updates, ctx.out, meta, id, &data)?;
         }
     }
+    page.flush(&mut transaction, |m, id, bytes| record(&mut updates, ctx.out, m, id, bytes))?;
+    let mut page = crate::stage::BlobPage::new();
+    let stage = |updates: &mut Updates<H>, (path, mode, stat): (Vec<u8>, u32, StatData), id| {
+        let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
+        updates.push(&path, Action::Stage(0, id, mode, stat, flags));
+        Ok(())
+    };
     for path in untracked() {
         if path.ends_with(b"/") || !selected(path)? {
             continue;
@@ -1124,12 +1150,17 @@ fn plan<H: HashKind>(
         if opts.dry || opts.verbose {
             show(ctx.out, path, false)?;
         }
-        if !opts.dry {
+        if batch {
+            if page.push((staged.to_vec(), mode, read.stat.stat), &mut data, None) {
+                page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
+            }
+        } else if !opts.dry {
             let id = transaction.write(ObjectKind::Blob, &data)?;
             let flags = fori_index::Flags { fsmonitor_valid: mode & 0o170000 == 0o100000, ..Default::default() };
             updates.push(staged, Action::Stage(0, id, mode, read.stat.stat, flags));
         }
     }
+    page.flush(&mut transaction, |m, id, _| stage(&mut updates, m, id))?;
     watch.apply(&ctx.repo, base, &scan, crate::monitor::Pass::Stage { start }, &mut updates)?;
     updates.check_paths(ctx)?;
     transaction.commit()?;

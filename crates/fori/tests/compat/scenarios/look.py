@@ -196,6 +196,28 @@ def diff_outputs(r):
             yield step(cmd, *opts, *revs, '--', 'a')
 
 
+def rename_matrix(r):
+    for i in range(8):
+        r.write(f'old{i}', (f'{i}keep\n' * (10 if i < 4 else 100) + 'last\n').encode())
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('branch', 'edit')
+    for i in range(8):
+        path = r.root / f'old{i}'
+        r.write(f'new{i}', b'first\n' + path.read_bytes())
+        path.unlink()
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'rename')
+    r.setup('switch', '-q', 'edit')
+    for i in range(8):
+        path = r.root / f'old{i}'
+        r.write(path.name, path.read_bytes() + b'changed\n')
+    r.setup('commit', '-qam', 'edit')
+    for limit in (7, 8, 0):
+        yield step('diff', '--name-status', '-M', f'-l{limit}', 'main^', 'main')
+        yield step('-c', f'merge.renameLimit={limit}', 'merge-tree', '--write-tree', 'main', 'edit')
+
+
 def copy_diff(r):
     seed(r)
     r.write('b', b'first\n')
@@ -993,6 +1015,7 @@ def random_walk(r):
 
 
 cases = {'look.gitlink-paths': gitlink_paths, 'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.full-diff': full_diff, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+         'look.rename-matrix': rename_matrix,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

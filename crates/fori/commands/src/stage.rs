@@ -10,6 +10,38 @@ use std::{
     path::Path,
 };
 
+/// Keep clean filters on the caller; only immutable, already converted bytes go to workers.
+pub(super) struct BlobPage<H: HashKind, T> {
+    rows: Vec<(T, Vec<u8>, Option<Id<H>>)>,
+    bytes: usize,
+}
+impl<H: HashKind, T> BlobPage<H, T> {
+    pub(super) fn new() -> Self {
+        Self { rows: Vec::new(), bytes: 0 }
+    }
+    pub(super) fn push(&mut self, meta: T, data: &mut Vec<u8>, old: Option<Id<H>>) -> bool {
+        self.bytes = self.bytes.saturating_add(data.capacity());
+        self.rows.push((meta, std::mem::take(data), old));
+        self.rows.len() >= 128 || self.bytes >= 4 << 20
+    }
+    pub(super) fn flush(
+        &mut self,
+        transaction: &mut fori_odb::Transaction<'_, H>,
+        mut apply: impl FnMut(T, Id<H>, &[u8]) -> Result<()>,
+    ) -> Result<()> {
+        if self.rows.is_empty() {
+            return Ok(());
+        }
+        let input: Vec<_> = self.rows.iter().map(|(_, bytes, old)| (bytes.as_slice(), *old)).collect();
+        let ids = transaction.write_blobs(&input)?;
+        for ((meta, data, _), id) in self.rows.drain(..).zip(ids) {
+            apply(meta, id, &data)?;
+        }
+        self.bytes = 0;
+        Ok(())
+    }
+}
+
 pub(super) struct Snapshot<H: HashKind> {
     pub index: Image<H>,
     pub metadata: Option<Metadata>,

@@ -192,6 +192,8 @@ fn scan_pages<H: HashKind>(
     let loose: LooseBodies = (retain_loose && count <= 100).then(|| (0..count).map(|_| Default::default()).collect());
     let mut page_start = stream.pos;
     let mut deltas = false;
+    // Register long whole-object prefixes during receipt, not at the first delta or EOF.
+    let overlap = count >= 256 && flight.as_ref().is_some_and(|sender| sender.workers > 1);
     for remaining in (0..count).rev() {
         stream.crc.reset();
         let offset = stream.pos;
@@ -251,11 +253,13 @@ fn scan_pages<H: HashKind>(
         });
         // A positional read by the resolver must never race the buffered
         // writer. Only hand off complete records from a flushed prefix.
-        if deltas
+        if (deltas || overlap)
             && let Some(sender) = flight.as_deref_mut()
             && (remaining == 0 || items.len() >= 128 || stream.pos.saturating_sub(page_start) >= 128 * 1024)
         {
-            stream.file.flush().map_err(io_error)?;
+            if deltas {
+                stream.file.flush().map_err(io_error)?;
+            }
             sender.send(std::mem::take(&mut items), &loose)?;
             page_start = stream.pos;
         }
@@ -276,22 +280,25 @@ fn scan_pages<H: HashKind>(
 
 #[derive(Default)]
 struct Bases {
-    queue: VecDeque<(usize, Arc<Vec<u8>>)>,
+    queue: VecDeque<usize>,
+    bodies: HashMap<usize, Arc<Vec<u8>>>,
     bytes: usize,
 }
 impl Bases {
     fn remember(&mut self, key: usize, data: Arc<Vec<u8>>, limit: usize) {
-        let cost = data.capacity().saturating_add(size_of::<(usize, Arc<Vec<u8>>)>());
-        if cost > limit {
+        let cost = data.capacity().saturating_add(Self::ENTRY);
+        if cost > limit || self.bodies.contains_key(&key) {
             return;
         }
         while self.bytes > limit - cost {
-            let Some((_, old)) = self.queue.pop_front() else { return };
-            self.bytes -= old.capacity() + size_of::<(usize, Arc<Vec<u8>>)>();
+            let Some(old) = self.queue.pop_front().and_then(|k| self.bodies.remove(&k)) else { return };
+            self.bytes -= old.capacity() + Self::ENTRY;
         }
         self.bytes += cost;
-        self.queue.push_back((key, data));
+        self.queue.push_back(key);
+        self.bodies.insert(key, data);
     }
+    const ENTRY: usize = size_of::<usize>() + size_of::<(usize, Arc<Vec<u8>>)>();
 }
 #[derive(Default)]
 struct Waiting<H: HashKind> {
@@ -320,9 +327,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let mut chain = Vec::new();
         let mut scratch = Vec::new();
         let mut data = loop {
-            if let Some((_, bytes)) =
-                self.cache.lock().map_err(|_| invalid())?.queue.iter().rev().find(|(i, _)| *i == key)
-            {
+            if let Some(bytes) = self.cache.lock().map_err(|_| invalid())?.bodies.get(&key) {
                 break bytes.clone();
             }
             let item = items.get(key).ok_or_else(invalid)?;

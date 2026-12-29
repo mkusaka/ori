@@ -93,7 +93,9 @@ def profile(args, server, label, peer, reset, command, verify):
                 argv = ['strace', '-f', '-ttt', '-s', '256', '-e', 'execve,connect', '-o', path, *argv]
             server.events = []
             start = time.monotonic_ns()
-            sp.run(argv, check=True, timeout=150, stdout=sp.DEVNULL)
+            trace = i < 0 and not args.smoke and name == 'fori'
+            sp.run(argv, check=True, timeout=150, stdout=sp.DEVNULL,
+                   env=dict(os.environ, FORI_TRACE_RECEIVE='1') if trace else None)
             end = time.monotonic_ns()
             events = server.events
             verify(i < 0)

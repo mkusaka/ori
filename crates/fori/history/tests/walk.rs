@@ -110,6 +110,27 @@ fn nested_tags() -> Test {
 }
 
 #[test]
+fn lazy_author_dates_follow_replacements_after_eviction() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\n\n")?;
+    let tip = Id::parse(repo.git(&["rev-parse", "HEAD"], "")?.trim().as_bytes())?;
+    let store = repo.store::<Sha1>()?;
+    let mut overrides = Overrides::default();
+    overrides.replace(Id::null(), tip);
+    let mut history = History::new(&store, overrides);
+    history.walk(&[Id::null()], Options::default())?;
+    let alias = history.position(Id::null())?;
+    let other = history.position(tip)?;
+    history.get(other)?;
+    assert_eq!(history.author_time(other)?, 1700000000);
+    assert_eq!(history.object_reads(), 2);
+    assert_eq!(history.author_time(alias)?, 1700000000);
+    assert_eq!(history.author_time(alias)?, 1700000000);
+    assert_eq!(history.object_reads(), 3);
+    Ok(())
+}
+
+#[test]
 fn replay_only_reuses_the_verified_tip() -> Test {
     let repo = Repo::init::<Sha1>()?;
     repo.git(&["fast-import", "--quiet"], "commit refs/heads/main\ncommitter A <a@b> 1700000000 +0000\ndata 1\nx\n\n")?;

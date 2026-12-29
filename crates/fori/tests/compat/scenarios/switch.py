@@ -1080,6 +1080,24 @@ def stash_branch(r):
     yield step('stash', 'list')
 
 
+def stash_tracked_batch(r):
+    seed(r)
+    for phase in ('add', 'commit', 'stash'):
+        for i in range(96):
+            r.write(f'files/{i}', (f'{phase} {i % 71}\n' * 50).encode())
+        if phase == 'add':
+            yield step('add', '-A')
+            yield step('ls-files', '-s')
+        elif phase == 'commit':
+            yield step('-c', 'core.looseCompression=6', 'commit', '-qam', 'batch')
+            yield step('rev-parse', 'HEAD^{tree}')
+        else:
+            (r.root / 'files/1').unlink()
+            yield step('-c', 'core.fsync=loose-object', '-c', 'core.fsyncmethod=batch', 'stash', 'push', '-q', '-m', 'batch')
+            yield step('rev-parse', 'stash^{tree}', 'stash^2^{tree}')
+            yield step('status', '--porcelain=v2')
+
+
 def stash_untracked_batch(r):
     seed(r)
     r.setup('update-index', '--skip-worktree', 'a')
@@ -2853,6 +2871,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'stash.staged': stash_staged, 'stash.staged-paths': stash_staged_paths, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
          'stash.branch': stash_branch, 'stash.status': stash_status,
          'stash.untracked-batch': stash_untracked_batch,
+         'stash.tracked-batch': stash_tracked_batch,
          'stash.during-rebase-apply': lambda r: stash_during_rebase(r, '--apply'),
          'stash.during-rebase-merge': lambda r: stash_during_rebase(r, '--merge'),
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,

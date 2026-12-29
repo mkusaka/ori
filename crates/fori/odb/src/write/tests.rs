@@ -2,6 +2,35 @@ use super::*;
 use fori_core::Sha256;
 
 #[test]
+fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let root = guard.path().with_extension("objects");
+    fs::create_dir(&root)?;
+    let store = ObjectStore::<Sha256>::open(&root, &Default::default())?;
+    let data = (0..128).map(|i| vec![i % 47; 512]).collect::<Vec<_>>();
+    let ids = data.iter().map(|b| hash_object::<Sha256>(ObjectKind::Blob, b)).collect::<Result<Vec<_>>>()?;
+    let input: Vec<_> = data.iter().zip(&ids).map(|(b, id)| (b.as_slice(), (b[0] == 0).then_some(*id))).collect();
+    for publish in [false, true] {
+        let mut batch = store.transaction();
+        assert_eq!(batch.write_blobs(&input)?, ids);
+        assert_eq!(batch.pending.len(), 46);
+        assert!(ids.iter().all(|id| !loose_path(&root, id).exists()));
+        if publish {
+            batch.commit()?;
+        }
+    }
+    assert!(!loose_path(&root, &ids[0]).exists());
+    for (id, expected) in ids.iter().zip(&data).skip(1).take(46) {
+        let mut bytes = Vec::new();
+        super::super::loose::read(&loose_path(&root, id), id, Some(&mut bytes))?;
+        assert_eq!(&bytes, expected);
+    }
+    assert!(fs::read_dir(&root)?.all(|e| e.is_ok_and(|e| e.file_name().len() == 2)));
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let mut root = guard.path().as_os_str().to_owned();

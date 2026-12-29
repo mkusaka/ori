@@ -40,6 +40,15 @@ Allow two 20-minute waves at ten concurrent slots, five minutes to plan and
 15 to join, excluding queue delays. Check both per-system summaries for ten
 valid rows. The plain-only selection is not a complete DESIGN verdict.
 
+For all seven groups and the shortfalls from run 52509511730, use
+`fori-ci/bench-hour-perf13-1` instead. Preview with
+`GITHUB_REF_NAME=fori-ci/bench-hour-perf13-1 python3 shards.py bench --runners`.
+It keeps the ten warm rows, adds the short kernel tools and `log-20`, Go
+`head`, `staged`, `status-untracked`, `add-all`, `stash` and `worktree-list`, a larger SSH fetch
+and small upkeep. Include the Git-primed cache controls and Linux cold rows.
+The four shards use two jobs per OS, 20 pairs each: 16 samples plus plan
+and join, with the same two-wave budget. This is diagnostic, not five hosts.
+
 ### Complete revision
 
 Point all twelve `fori-ci/bench-design-{local,net,upkeep}-{sha1,sha256}-{files,reftable}-1`
@@ -73,7 +82,13 @@ The paced panel repeats the SSH loopback operations with 20 ms setup delay per
 connection and a 16 MiB/s cap in the pack direction. This includes relay startup,
 not a model of per-packet latency. Service time includes backpressure and can
 overlap client work; do not subtract it to infer CPU. `profile-transfer-*` also
-compares `pack.threads=1` and `4` on no-checkout SSH clone and the larger fetch.
+compares `pack.threads=1` and `4` on no-checkout SSH clone and larger
+local and SSH fetches. A separate `FORI_TRACE_RECEIVE=1` run records `queues`
+in the transfer JSON. `profile-http-*` prints the same diagnostic on preflight.
+`send_ns` and `recv_ns` include channel overhead and scheduling for completed
+pages; `join_ns` is the remaining drain at verification. Do not sum overlapping
+intervals or compare traced HTTP durations to native runs. A direct local
+clone or an inline receiver has no queue.
 
 Unset `FORI_BENCH` for real runs. `fori-ci/bench**` runs five independent
 replicates per OS. Each size and operation panel is scheduled separately,

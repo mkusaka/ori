@@ -188,24 +188,100 @@ impl<H: HashKind> Transaction<'_, H> {
             && self.store.dirs().any(|root| touch_loose(&loose_path(root, id))))
     }
     pub fn write(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
+        self.write_unless(kind, data, None)
+    }
+    /// Compare with an index entry without freshening or staging an unchanged blob.
+    pub fn write_blob_if_changed(&mut self, data: &[u8], old: Option<Id<H>>) -> Result<Id<H>> {
+        self.write_unless(ObjectKind::Blob, data, old)
+    }
+    fn write_unless(&mut self, kind: ObjectKind, data: &[u8], unchanged: Option<Id<H>>) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
-        if self.pending.contains_key(&id) || self.existing(&id)? {
+        if Some(id) == unchanged || self.pending.contains_key(&id) || self.existing(&id)? {
             return Ok(id);
         }
         let temp = self.compressed(kind, data)?;
-        let method = match self.store.options.fsync_method {
-            FsyncMethod::Batch => FsyncMethod::default(),
-            method => method,
-        };
-        self.store.finish(&temp, method)?;
+        self.store.finish_pending(&temp)?;
         self.stage(id, temp)?;
         Ok(id)
     }
+    /// Input order is significant. An unchanged index blob needs only the comparison hash.
+    pub fn write_blobs(&mut self, blobs: &[(&[u8], Option<Id<H>>)]) -> Result<Vec<Id<H>>> {
+        let bytes = blobs.iter().fold(0usize, |n, (data, _)| n.saturating_add(data.len()));
+        let work = (blobs.len() / 32).max(bytes / (512 << 10));
+        let workers = fori_core::threads(work.min(4).min(blobs.len()));
+        if workers == 1 {
+            return blobs.iter().map(|&(data, old)| self.write_blob_if_changed(data, old)).collect();
+        }
+        let store = self.store;
+        let state = std::sync::Mutex::new((self, std::collections::BTreeSet::new()));
+        let lock = || state.lock().map_err(|_| Error::invalid("blob worker failed"));
+        let mut ids = vec![Id::null(); blobs.len()];
+        let size = blobs.len().div_ceil(workers);
+        std::thread::scope(|scope| -> Result<()> {
+            let mut tasks = Vec::new();
+            for (input, output) in blobs.chunks(size).zip(ids.chunks_mut(size)) {
+                let lock = &lock;
+                let task = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || -> Result<()> {
+                        let mut compressor = None;
+                        let mut directory = None;
+                        for (&(data, old), slot) in input.iter().zip(output) {
+                            let id = hash_object(ObjectKind::Blob, data)?;
+                            *slot = id;
+                            if Some(id) == old {
+                                continue;
+                            }
+                            {
+                                let mut state = lock()?;
+                                if !state.1.insert(id) || state.0.pending.contains_key(&id) || state.0.existing(&id)? {
+                                    continue;
+                                }
+                                if directory.is_none() {
+                                    directory = Some(state.0.private_dir()?.to_owned());
+                                }
+                            }
+                            let dir = directory.as_deref().ok_or_else(|| Error::invalid("missing object directory"))?;
+                            let temp = store.compress_temp(dir, &mut compressor, ObjectKind::Blob, data)?;
+                            store.finish_pending(&temp)?;
+                            lock()?.0.stage(id, temp)?;
+                        }
+                        Ok(())
+                    })
+                    .map_err(|e| Error::io("start blob worker", &store.root, e))?;
+                tasks.push(task);
+            }
+            for task in tasks {
+                task.join().map_err(|_| Error::invalid("blob worker failed"))??;
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    }
     fn compressed(&mut self, kind: ObjectKind, data: &[u8]) -> Result<TempFile> {
-        let level = self.store.options.compression.unwrap_or(1);
-        let mut temp = TempFile::new(self.private_dir()?, FileMode::ReadOnly)?;
+        self.private_dir()?;
+        let dir = self.dir.as_deref().ok_or_else(|| Error::invalid("missing object directory"))?;
+        self.store.compress_temp(dir, &mut self.compressor, kind, data)
+    }
+}
+impl<H: HashKind> ObjectStore<H> {
+    fn finish_pending(&self, temp: &TempFile) -> Result<()> {
+        let method = match self.options.fsync_method {
+            FsyncMethod::Batch => FsyncMethod::default(),
+            method => method,
+        };
+        self.finish(temp, method)
+    }
+    fn compress_temp(
+        &self,
+        dir: &Path,
+        compressor: &mut Option<Deflate>,
+        kind: ObjectKind,
+        data: &[u8],
+    ) -> Result<TempFile> {
+        let level = self.options.compression.unwrap_or(1);
+        let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
         if level != 1 || !tiny::encode(kind, data, &mut temp)? {
-            let z = self.compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
+            let z = compressor.get_or_insert_with(|| Deflate::new(level, true, 15));
             let result = (|| {
                 let mut out = io::BufWriter::new(&mut temp);
                 header(z, kind, data.len() as u64, &mut out)?;
@@ -220,6 +296,8 @@ impl<H: HashKind> Transaction<'_, H> {
         }
         Ok(temp)
     }
+}
+impl<H: HashKind> Transaction<'_, H> {
     fn stage(&mut self, id: Id<H>, temp: TempFile) -> Result<&Path> {
         // The private name is already unique. Only the final fanout link needs the ID.
         Ok(match self.pending.entry(id) {

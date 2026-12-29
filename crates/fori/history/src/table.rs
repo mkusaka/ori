@@ -149,6 +149,7 @@ pub struct History<'a, H: HashKind> {
     pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
     reader: fori_odb::Reader<'a, H>,
     display_only: bool,
+    pub(crate) collect_author: bool,
     overrides: Overrides<H>,
     graph: Option<Graph<H>>,
     pub(crate) changed_paths: i64,
@@ -190,6 +191,7 @@ impl<'a, H: HashKind> History<'a, H> {
         Self {
             reader: store.reader(),
             display_only: false,
+            collect_author: true,
             tree_filter: None,
             filter_prefixes: Vec::new(),
             decorated: None,
@@ -266,12 +268,15 @@ impl<'a, H: HashKind> History<'a, H> {
         if let Some(time) = row.author {
             return Ok(time);
         }
-        self.reads = self.reads.saturating_add(1);
-        self.buffered_commit = None;
-        if read_body(&mut self.reader, self.display_only, &id, &mut self.buffer)? != ObjectKind::Commit {
-            return Err(Error::invalid("expected commit"));
+        if self.buffered_commit != Some(id) {
+            let original = self.overrides.resolve(id)?;
+            self.reads = self.reads.saturating_add(1);
+            self.buffered_commit = None;
+            if read_body(&mut self.reader, self.display_only, &original, &mut self.buffer)? != ObjectKind::Commit {
+                return Err(Error::invalid("expected commit"));
+            }
+            self.buffered_commit = Some(id);
         }
-        self.buffered_commit = Some(id);
         let time = Commit::<H>::parse(&self.buffer)?.author_time();
         row.author = Some(time);
         Ok(time)
@@ -422,7 +427,7 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(Row {
             tree: commit.tree,
             time: commit.time,
-            author: Some(commit.author_time()),
+            author: self.collect_author.then(|| commit.author_time()),
             generation: u64::MAX,
             edges: start..narrow(self.edges.len())?,
         })

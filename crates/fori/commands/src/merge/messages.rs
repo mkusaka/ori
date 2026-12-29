@@ -61,6 +61,7 @@ pub(super) fn display_with_children<H: HashKind>(
     nul: bool,
     ctx: Option<&crate::Context<'_>>,
 ) -> Result<()> {
+    crate::diff_tree::warn_rename_limit("merge.renamelimit", plan.needed_rename_limit);
     let children = ctx.map(super::children::Children::new);
     for msg in &plan.messages {
         let Some((path, rest)) = msg.paths.split_first() else { return Err(Error::invalid("empty merge message")) };

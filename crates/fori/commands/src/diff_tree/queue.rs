@@ -154,7 +154,7 @@ impl<H: HashKind> Queue<H> {
         })
     }
 
-    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<()> {
+    pub(super) fn detect_rewrites(&mut self, store: &ObjectStore<H>, opts: &super::options::Options) -> Result<usize> {
         let mut original = std::collections::HashMap::new();
         let mut reader = store.reader();
         let (mut old, mut new) = (Vec::new(), Vec::new());
@@ -185,7 +185,7 @@ impl<H: HashKind> Queue<H> {
             }
             self.pairs.push(p);
         }
-        self.detect(store, opts.detection, opts.threshold, opts.limit)?;
+        let needed = self.detect(store, opts.detection, opts.threshold, opts.limit)?;
         // The two halves share a path span. Only a matched destination
         // replaces the original; a surviving source was copied, not moved.
         self.pairs.retain_mut(|p| {
@@ -205,11 +205,17 @@ impl<H: HashKind> Queue<H> {
                 p.status = b'C';
             }
         }
-        Ok(())
+        Ok(needed)
     }
 
-    pub(crate) fn detect(&mut self, store: &ObjectStore<H>, mode: Detection, minimum: u16, limit: usize) -> Result<()> {
-        self.detect_with(Some(store), mode, minimum, limit).map(drop)
+    pub(crate) fn detect(
+        &mut self,
+        store: &ObjectStore<H>,
+        mode: Detection,
+        minimum: u16,
+        limit: usize,
+    ) -> Result<usize> {
+        self.detect_with(Some(store), mode, minimum, limit).map(|n| n.unwrap_or(0))
     }
     // Raw filesystem output includes IDs only when both candidate sets existed.
     pub(super) fn detect_with(
@@ -218,9 +224,9 @@ impl<H: HashKind> Queue<H> {
         mode: Detection,
         minimum: u16,
         limit: usize,
-    ) -> Result<bool> {
+    ) -> Result<Option<usize>> {
         if mode == Detection::Off {
-            return Ok(false);
+            return Ok(None);
         }
         let mut src = Vec::new();
         let mut dst = Vec::new();
@@ -240,7 +246,7 @@ impl<H: HashKind> Queue<H> {
             }
         }
         if src.is_empty() || dst.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         // Select exact moves without opening any blobs. The score callback
         // discovers candidates after exact matches and rename limits, so a
@@ -253,7 +259,7 @@ impl<H: HashKind> Queue<H> {
             let mut score = |a: usize, b: usize| {
                 let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
                 if let (Some(x), Some(y)) = (signatures.get(&old.id), signatures.get(&new.id)) {
-                    return x.score(y);
+                    return x.score_at(y, if minimum == 0 { MAX_SCORE / 2 } else { minimum });
                 }
                 for id in [old.id, new.id] {
                     if needed.insert(id) {
@@ -337,7 +343,7 @@ impl<H: HashKind> Queue<H> {
             new.score = ((u32::from(m.score) * 100) / u32::from(MAX_SCORE)) as u16;
         }
         self.pairs.retain(|p| !matches!(p.status, 0 | b'='));
-        Ok(true)
+        Ok(Some(matches.needed_limit))
     }
 }
 

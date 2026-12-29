@@ -110,7 +110,10 @@ jobs:
             read -ra names <<< "$OPS"
             args=(--ops "${names[@]}")
             if [[ $SIZE == many ]]; then args=(); fi
-            if [[ $HOUR == true ]]; then
+            if [[ $GITHUB_REF_NAME == fori-ci/bench-hour-perf13-* ]]; then
+              args+=(--cold)
+              if [[ $OPS == *clone-ssh* ]]; then args+=(--design); fi
+            elif [[ $HOUR == true ]]; then
               args+=(--design --plain)
             else
               args+=(--cold)
@@ -143,7 +146,9 @@ jobs:
       - run: |
           shopt -s nullglob
           echo "Commit: $GITHUB_SHA" >> summary.md
-          if [[ "$GITHUB_REF_NAME" == fori-ci/ops-compact-status-* ]]; then
+          if [[ $GITHUB_REF_NAME == fori-ci/bench-hour-perf13-* ]]; then
+            echo 'Diagnostic only: two jobs per OS, not five independent replicas.' >> summary.md
+          elif [[ "$GITHUB_REF_NAME" == fori-ci/ops-compact-status-* ]]; then
             echo 'Preliminary 95% intervals: 3 Linux jobs, 2 macOS jobs per panel; not five independent replicas.' >> summary.md
           fi
           for os in ubuntu-24.04-arm macos-26; do

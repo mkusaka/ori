@@ -52,8 +52,15 @@ impl Signature {
     }
 
     pub fn score(&self, destination: &Self) -> u16 {
+        self.score_at(destination, 0)
+    }
+
+    /// Like diffcore-rename, reject impossible sizes before walking either span list.
+    pub fn score_at(&self, destination: &Self, minimum: u16) -> u16 {
         let size = self.size.max(destination.size);
-        if size == 0 {
+        if size == 0
+            || self.size.min(destination.size) as u128 * u128::from(MAX_SCORE) < size as u128 * u128::from(minimum)
+        {
             return 0;
         }
         let (common, _) = self.copied_and_added(destination);
@@ -253,6 +260,15 @@ mod tests {
         // The fifth score replaces slot zero, so it wins the tie.
         assert_eq!(result.pairs.iter().map(|p| p.source).collect::<Vec<_>>(), [4, 1, 2, 3]);
     }
+    #[test]
+    fn size_bound_includes_the_threshold() {
+        let a = Signature::new(b"a\n", false);
+        let b = Signature::new(b"a\nb\n", false);
+        assert_eq!(a.score_at(&b, 30000), 30000);
+        assert_eq!(b.score_at(&a, 30001), 0);
+        assert_eq!(a.score_at(&b, 30001), 0);
+    }
+
     #[test]
     fn final_span_and_crlf() {
         let old = Signature::new(b"a\r\nb", false);
