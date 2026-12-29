@@ -303,10 +303,16 @@ pub(super) fn changes<H: HashKind>(
     detect_renames: bool,
     mut emit: impl FnMut(Change<'_, H>) -> Result<()>,
 ) -> Result<()> {
-    let old = parent.map(|id| revision::tree(store, id, &mut Vec::new())).transpose()?;
+    let trees = crate::show::Trees::new(store);
+    let old = if let Some(id) = parent {
+        let mut buf = Vec::new();
+        Some(revision::tree_id(trees.read(&id, &mut buf)?, id, &buf)?)
+    } else {
+        None
+    };
     let mut added = false;
     let mut deleted = false;
-    staged(&Store(store), old, index, Intent::Hide, |change| {
+    staged(&trees, old, index, Intent::Hide, |change| {
         added |= !change.unmerged && change.before.is_none();
         deleted |= !change.unmerged && change.after.is_none();
         if detect_renames && added && deleted {

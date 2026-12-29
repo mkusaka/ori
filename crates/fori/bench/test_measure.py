@@ -210,6 +210,23 @@ class Measurement(unittest.TestCase):
         self.assertEqual(join.gate(["fast"], jobs)[2], "INCOMPLETE")
         self.assertIn("linux/commit-graph", join.required()["Upkeep"])
 
+    def test_design_overlap(self):
+        import join
+
+        def sample(name, ref="plain"):
+            return dict(name=name, reference=ref, cold=False, state="ok",
+                        pairs=[dict(a=dict(wall_ns=94), b=dict(wall_ns=100))] * 20)
+
+        runs = [("ubuntu", 1, [sample("go/head"), sample("go/branch")]),
+                ("macos", 2, [sample("go/head"), sample("go/branch", "sha256-files-plain")])]
+        out = io.StringIO()
+        with patch.object(join, "artifacts", return_value=runs), contextlib.redirect_stdout(out):
+            join.design("test")
+        total = len(join.required()["Asked by tools"])
+        self.assertIn(f"|sha1-files-plain|Asked by tools|1/{total}|go/head|", out.getvalue())
+        self.assertIn("(below 1.2)|INCOMPLETE|", out.getvalue())
+        self.assertIn("go/head 0.9400", out.getvalue())
+
     def test_status_replicas(self):
         self.assertEqual(len(shards.runners("main")), 10)
         self.assertEqual(len(shards.runners("fori-ci/bench-apfs-1")), 1)

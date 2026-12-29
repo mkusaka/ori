@@ -252,7 +252,11 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8], hint: Hint, report: bool, d
 }
 
 pub(super) fn tree<H: HashKind>(objects: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<Id<H>> {
-    match objects.read(&id, buf)? {
+    tree_id(objects.read(&id, buf)?, id, buf)
+}
+
+pub(super) fn tree_id<H: HashKind>(kind: ObjectKind, id: Id<H>, buf: &[u8]) -> Result<Id<H>> {
+    match kind {
         ObjectKind::Tree => Ok(id),
         ObjectKind::Commit => Id::parse(
             buf.split(|b| *b == b'\n')
@@ -481,7 +485,7 @@ pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revi
     resolve_as(ctx, arg, Hint::Any, false)
 }
 pub(super) fn resolve_as<H: HashKind>(ctx: &Context<'_>, arg: &[u8], hint: Hint, report: bool) -> Result<Revision<H>> {
-    resolve_using(ctx, arg, hint, report, Source::Logical)
+    resolve_using(ctx, arg, hint, report, Source::Logical(None))
 }
 
 pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
@@ -490,8 +494,12 @@ pub(super) fn original<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Rev
 
 enum Source<'a, H: HashKind> {
     Original,
-    Logical,
+    Logical(Option<&'a ObjectStore<H>>),
     Display(&'a ObjectStore<H>),
+}
+
+pub(super) fn strict_in<H: HashKind>(ctx: &Context<'_>, arg: &[u8], objects: &ObjectStore<H>) -> Result<Revision<H>> {
+    resolve_using(ctx, arg, Hint::Any, false, Source::Logical(Some(objects)))
 }
 
 /// Keep suffix traversal on the display command's existing object store.
@@ -543,13 +551,13 @@ fn resolve_using<H: HashKind>(
     let owned;
     let mut replacements = match source {
         Source::Original => Overrides::default(),
-        Source::Logical => crate::ranges::replacements(ctx)?,
+        Source::Logical(_) => crate::ranges::replacements(ctx)?,
         Source::Display(_) => crate::ranges::display_overrides(ctx)?,
     };
     if !suffix.is_empty() && !matches!(source, Source::Original) {
         crate::ranges::read_ancestry(ctx, &mut replacements)?;
     }
-    let objects = if let Source::Display(objects) = source {
+    let objects = if let Source::Display(objects) | Source::Logical(Some(objects)) = source {
         objects
     } else {
         owned = ctx.objects()?;

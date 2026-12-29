@@ -380,6 +380,8 @@ def checkout_detached_messages(r):
         r.setup('add', 'lost')
         r.setup('commit', '-qm', f'lost {n}')
     yield step('checkout', 'main')
+    r.setup('repack', '-adq')
+    yield step('switch', '--detach', 'HEAD~1')
 
 
 def checkout_detach_paths(r):

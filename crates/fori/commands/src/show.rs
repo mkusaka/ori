@@ -26,7 +26,7 @@ impl<'a, H: HashKind> Trees<'a, H> {
         Ok(std::mem::replace(&mut *reader, self.store.reader()))
     }
 
-    fn read(&self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
+    pub(crate) fn read(&self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {
         let mut reader = self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?;
         if !self.display_only {
             return reader.read(id, out);

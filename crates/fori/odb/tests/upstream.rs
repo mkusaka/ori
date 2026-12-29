@@ -83,6 +83,28 @@ impl Repo {
 }
 
 #[test]
+fn patch_reuse_is_display_only_and_respects_page_limits() -> Test {
+    let repo = Repo::new::<Sha1>("patch-reuse")?;
+    let name = repo.git(&["hash-object", "-w", "--stdin"], b"body");
+    let id = Id::<Sha1>::parse(name.trim_ascii())?;
+    let mut store = ObjectStore::open(repo.objects(), &Default::default())?;
+    store.reuse_display_bodies();
+    let mut buf = Vec::new();
+    store.reader().read_display(&id, &mut buf)?;
+    repo.git(&["prune", "--expire=now"], b"");
+    let mut reader = store.reader();
+    let mut small = fori_odb::Batch::new(3);
+    assert!(matches!(reader.display_into(&[id], &mut small).next(), Some(Ok(fori_odb::Body::Stream(_)))));
+    let mut page = fori_odb::Batch::new(4);
+    let mut copies = reader.display_into(&[id, id], &mut page);
+    assert_eq!(copies.len(), 2);
+    assert!(copies.all(|r| matches!(r, Ok(fori_odb::Body::Bytes(ObjectKind::Blob, b"body")))));
+    assert!(reader.read(&id, &mut buf).is_err());
+    assert!(reader.display(&id, &mut buf, |_, _, _| Ok(())).is_err());
+    Ok(())
+}
+
+#[test]
 fn display_pack_hint_falls_back_across_packs() -> Test {
     let repo = Repo::new::<Sha1>("display-hint")?;
     let mut blobs = Vec::new();

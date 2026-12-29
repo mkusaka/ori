@@ -371,6 +371,8 @@ def index_diff(r):
     r.setup('checkout', '-q', '--detach', 'HEAD')
     yield step('diff', '--cached', '--raw', '-z')
     yield step('diff', '--cached', '-p', '--', 'binary')
+    r.setup('repack', '-adq')
+    yield step('diff', '--cached', '--name-only')
 
 
 def work_diff(r):
@@ -633,6 +635,8 @@ def short_history(r):
                  ('--decorate', '--decorate-refs-exclude=tags/outer', '--oneline'),
                  ('--pretty=raw', '--no-abbrev'), ('--format=%S %s', 'main', 'topic')]:
         yield step('log', *args)
+    yield step('log', '-p', '--first-parent')
+    yield step('show', 'HEAD', 'HEAD^1')
     yield step('show', 'HEAD^1')
     yield step('show', '-c', 'main')
     for mode in ['--no-walk', '--no-walk=sorted', '--no-walk=unsorted']:

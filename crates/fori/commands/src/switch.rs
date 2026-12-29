@@ -374,6 +374,7 @@ fn resolve<H: HashKind>(
     store: &dyn RefStore<H>,
     opts: &Options<'_>,
     old: &Resolved<H>,
+    objects: &ObjectStore<H>,
 ) -> Result<Destination<H>> {
     let start = match opts.name {
         Some(b"-") => previous(store)?,
@@ -426,7 +427,7 @@ fn resolve<H: HashKind>(
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
         _ if start.windows(3).any(|w| w == b"...") => checkout_base::<H>(ctx, &start)?,
-        _ => revision::resolve::<H>(ctx, &start)?.id,
+        _ => revision::strict_in(ctx, &start, objects)?.id,
     };
     Ok(Destination { id, branch, label, start, existing })
 }
@@ -547,6 +548,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     }
     let stay =
         opts.checkout && !opts.detach && opts.create.is_none() && matches!(opts.name, None | Some(b"HEAD" | b"@"));
+    let objects = ctx.objects::<H>()?;
     let mut target = if stay {
         Destination {
             id: old.id.ok_or_else(|| Error::invalid("You are on a branch yet to be born"))?,
@@ -556,9 +558,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             existing: None,
         }
     } else {
-        resolve(ctx, &*store, &opts, &old)?
+        resolve(ctx, &*store, &opts, &old, &objects)?
     };
-    let objects = ctx.objects::<H>()?;
     let mut scratch = Vec::new();
     target.id = fori_history::peel(&objects, target.id, fori_history::Peel::To(ObjectKind::Commit), &mut scratch)?.0;
     let mut cancel = Vec::new();

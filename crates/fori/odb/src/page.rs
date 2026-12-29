@@ -28,7 +28,53 @@ impl<H: HashKind> Batch<H> {
     }
 }
 
+pub(super) struct Cached<H: HashKind> {
+    id: Id<H>,
+    kind: ObjectKind,
+    bytes: Vec<u8>,
+}
+
+impl<H: HashKind> crate::ObjectStore<H> {
+    /// Share small display bodies between a patch walk and its tree and blob readers.
+    /// Strict reads never consult this command-local cache.
+    pub fn reuse_display_bodies(&mut self) {
+        self.packs.display.resize_with(256, Default::default);
+    }
+}
+
 impl<H: HashKind> Reader<'_, H> {
+    fn display_bytes(
+        &mut self,
+        id: &Id<H>,
+        out: &mut Vec<u8>,
+        mut prefix: impl FnMut(&mut Vec<u8>, ObjectKind, u64) -> Result<()>,
+    ) -> Result<(ObjectKind, u64)> {
+        let slot = id.as_bytes().first().and_then(|&b| self.store.packs.display.get(usize::from(b)));
+        if let Some(slot) = slot
+            && let Ok(entry) = slot.lock()
+            && let Some(hit) = entry.as_ref().filter(|item| item.id == *id)
+        {
+            let size = hit.bytes.len() as u64;
+            prefix(out, hit.kind, size)?;
+            out.extend_from_slice(&hit.bytes);
+            return Ok((hit.kind, size));
+        }
+        let start = out.len();
+        let (kind, size) = self.get::<false, _>(id, Some(out), prefix)?;
+        if size <= 4096
+            && let Some(slot) = slot
+            && let Ok(mut entry) = slot.lock()
+            && let Some(bytes) = out.get(start..)
+        {
+            let mut buf = entry.take().map_or_else(Vec::new, |item| item.bytes);
+            buf.clear();
+            buf.reserve_exact(bytes.len());
+            buf.extend_from_slice(bytes);
+            *entry = Some(Cached { id: *id, kind, bytes: buf });
+        }
+        Ok((kind, size))
+    }
+
     pub fn stream(&mut self, id: &Id<H>, out: &mut impl Write) -> Result<ObjectKind> {
         self.get::<true, _>(id, Some(out), |_, _, _| Ok(())).map(|(kind, _)| kind)
     }
@@ -41,7 +87,7 @@ impl<H: HashKind> Reader<'_, H> {
     /// Display installed packed objects without rehashing. Not for verification or writes.
     pub fn read_display(&mut self, id: &Id<H>, into: &mut Vec<u8>) -> Result<ObjectKind> {
         into.clear();
-        self.get::<false, _>(id, Some(into), |_, _, _| Ok(())).map(|(kind, _)| kind)
+        self.display_bytes(id, into, |_, _, _| Ok(())).map(|(kind, _)| kind)
     }
 
     /// Performs all requests, including those following a failed read. The iterator
@@ -107,8 +153,22 @@ impl<H: HashKind> Reader<'_, H> {
         if let Some(packed) = batch.order.get_mut(run..) {
             packed.sort_unstable();
         }
+        // Pack order groups repeated blobs. A single show needs only one page span per run.
+        let mut previous = None;
         for &(_, _, ordinal) in &batch.order {
             let Some(id) = ids.get(ordinal) else { continue };
+            if display
+                && let Some((last, pos)) = previous
+                && last == id
+                && let Some(Ok(Slot::Span(kind, span))) = batch.slots.get(pos)
+            {
+                let shared = Slot::Span(*kind, span.clone());
+                if let Some(result) = batch.slots.get_mut(ordinal) {
+                    *result = Ok(shared);
+                }
+                continue;
+            }
+            previous = Some((id, ordinal));
             let start = batch.bytes.len();
             let available = batch.limit.saturating_sub(start);
             let mut stream = false;
@@ -119,9 +179,11 @@ impl<H: HashKind> Reader<'_, H> {
                 }
                 Ok(())
             };
-            let output = Some(&mut batch.bytes);
-            let result =
-                if display { self.get::<false, _>(id, output, fit) } else { self.get::<true, _>(id, output, fit) };
+            let result = if display {
+                self.display_bytes(id, &mut batch.bytes, fit)
+            } else {
+                self.get::<true, _>(id, Some(&mut batch.bytes), fit)
+            };
             let slot = match result {
                 Ok((kind, _)) => Ok(Slot::Span(kind, start..batch.bytes.len())),
                 Err(_) if stream => Ok(Slot::Stream(*id)),

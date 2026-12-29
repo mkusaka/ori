@@ -1089,7 +1089,7 @@ fn decorations<H: HashKind>(
 }
 
 fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Options) -> Result<ExitStatus> {
-    let store = ctx.display_objects::<H>()?;
+    let mut store = ctx.display_objects::<H>()?;
     if let Some(name) = &opts.object
         && let Some(diff) = &mut opts.diff
     {
@@ -1110,6 +1110,9 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && list.walk.until.is_none()
         && list.walk.parents == Default::default()
         && !list.walk.ancestry_path;
+    if !single && opts.diff.is_some() {
+        store.reuse_display_bodies();
+    }
     let mut trees = crate::show::Trees::new(&store);
     trees.single = single;
     trees.display_only = true;

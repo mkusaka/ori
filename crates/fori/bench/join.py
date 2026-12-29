@@ -113,6 +113,7 @@ def required():
 def gate(names, jobs, upkeep=False):
     panels, rng = {}, random.Random(42)
     points, boots, missing, slow = [], [], [], []
+    measured = set()
     for name in sorted(names):
         panel = tuple(i for i, job in enumerate(jobs) if name in job)
         rows = [jobs[i][name] for i in panel]
@@ -124,6 +125,7 @@ def gate(names, jobs, upkeep=False):
         ):
             missing.append(name + (" (invalid)" if rows else ""))
             continue
+        measured.add(name)
         if len(rows) < 5:
             missing.append(f"{name} ({len(rows)}/5)")
         point, boot = estimate(rows, panel, panels, rng)
@@ -132,11 +134,12 @@ def gate(names, jobs, upkeep=False):
         if point < 0.95:
             slow.append(f"{name} {point:.4f}")
     if not points:
-        return "—", "—", "INCOMPLETE", missing, slow
+        return "—", "—", "INCOMPLETE", missing, slow, measured
     means = sorted(stats.geometric_mean(b) for b in zip(*boots))
     lower = means[int(0.025 * len(means))]
     result = "INCOMPLETE" if missing else "FAIL" if slow or lower < 1.2 else "PASS"
-    return f"{stats.geometric_mean(points):.4f}", verdict(means)[0], result, missing, slow
+    interval = verdict(means)[0] + (" (below 1.2)" if lower < 1.2 else "")
+    return f"{stats.geometric_mean(points):.4f}", interval, result, missing, slow, measured
 
 
 def design(commit):
@@ -161,6 +164,8 @@ def design(commit):
             jobs[platform, ref].append(job)
     expected = required()
     results = defaultdict(set)
+    linux = {}
+    shared = []
     print(f"\n## {commit} — incomplete intervals are descriptive only")
     print("|OS / storage / reference|Group|×|95%|Verdict|Missing or invalid|Below 0.95|")
     print("|---|---|---:|---|---|---|---|")
@@ -179,12 +184,22 @@ def design(commit):
                             names = [n for n in names if n.endswith(("/head", "/status-clean"))]
                         if not names:
                             continue
-                        point, ci, result, missing, slow = gate(names, jobs[platform, key], group == "Upkeep")
+                        point, ci, result, missing, slow, measured = gate(names, jobs[platform, key], group == "Upkeep")
+                        if platform == "ubuntu":
+                            linux[key, group] = measured
+                        else:
+                            both = linux[key, group] & measured
+                            shared.append((key, group, len(names), both))
                         if group == "Network":
                             missing.extend(("limited rate/delay", "separate server time"))
                             result = "INCOMPLETE"
                         results[group].add(result)
                         print(f"|{platform} / {key}|{group}|{point}|{ci}|{result}|{', '.join(missing)}|{', '.join(slow)}|")
+    print("\nValid measurements on both systems (not necessarily five jobs; cold is Linux-only):")
+    print("|Storage / reference|Group|Both / required|Rows on both|")
+    print("|---|---|---:|---|")
+    for key, group, total, both in shared:
+        print(f"|{key}|{group}|{len(both)}/{total}|{', '.join(sorted(both)) or '—'}|")
     print("\nAcross panels:")
     for group, states in results.items():
         result = "FAIL" if "FAIL" in states else "INCOMPLETE" if "INCOMPLETE" in states else "PASS"

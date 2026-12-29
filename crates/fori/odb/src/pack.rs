@@ -208,6 +208,7 @@ pub(super) struct Packs<H: HashKind> {
     pub(super) report: Option<fn(&str)>,
     catalog: RwLock<Option<Catalog<H>>>,
     cache: Mutex<Cache<H>>,
+    pub(super) display: Vec<Mutex<Option<super::page::Cached<H>>>>,
     scratch: Mutex<Option<Scratch<H>>>,
 }
 impl<H: HashKind> ObjectStore<H> {
