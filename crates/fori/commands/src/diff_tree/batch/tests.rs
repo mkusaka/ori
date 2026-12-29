@@ -8,6 +8,7 @@ use std::{
 
 thread_local! {
     static SPANS: RefCell<Option<Vec<usize>>> = const { RefCell::new(None) };
+    pub(super) static WIDTH_BATCHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn observe(bytes: &[u8]) {
@@ -105,10 +106,12 @@ fn packed_bodies_are_read_by_offset_and_rendered_by_path() -> Result<(), Box<dyn
     argv.extend(args.iter().map(std::ffi::OsString::from));
     SPANS.replace(Some(Vec::new()));
     let mut parallel = Vec::new();
+    WIDTH_BATCHES.set(0);
     let status = crate::options::dispatch(&argv, &mut parallel)?;
     let local = SPANS.take().ok_or("no observed spans")?.len();
     assert!(matches!(status, crate::ExitStatus::Success));
     assert_eq!(parallel, out);
+    assert_eq!(WIDTH_BATCHES.get(), 1, "abbreviations must span body pages");
     assert_eq!(parallel, run(&args, b"")?);
     assert_eq!(local, if fori_core::threads(2) == 2 { 192 } else { 320 });
     println!("ordered patch: {local} of 320 files on calling thread, {} bytes identical", parallel.len());

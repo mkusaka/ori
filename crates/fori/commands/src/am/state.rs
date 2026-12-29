@@ -101,7 +101,7 @@ pub(super) struct State {
     pub quiet: bool,
 }
 impl State {
-    pub(super) fn find(ctx: &Context<'_>, opts: &mut Options<'_>) -> Result<Option<Self>> {
+    pub(super) fn find(ctx: &Context<'_>, opts: &mut Options<'_>, quit: bool) -> Result<Option<Self>> {
         let journal = Apply::at(ctx);
         let dir = journal.path();
         match dir.symlink_metadata() {
@@ -122,7 +122,8 @@ impl State {
         let number = |field| crate::revision::number(load(dir, field)?.trim_ascii());
         let next = number("next")?;
         let last = number("last")?;
-        if next == 0 || next > last || last > super::MAX_LETTERS {
+        // The last advance is durable before journal retirement. Only --quit may retire that state.
+        if next == 0 || last == 0 || last > super::MAX_LETTERS || next > last + usize::from(quit) {
             return Err(bad());
         }
         let flag = |name| match load(dir, name)?.as_slice() {

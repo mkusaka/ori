@@ -371,6 +371,24 @@ def am_resume(r):
     yield step('log', '-2', '--format=%B')
 
 
+def am_retire(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'new\n')
+    r.setup('commit', '-qam', 'change')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    assert r.call(r.git, ('am',), mail)[0] != 0
+    # The last letter advanced, but retiring the journal failed.
+    journal = r.root / '.git/rebase-apply'
+    for name in ('author-script', 'final-commit'):
+        (journal / name).unlink(missing_ok=True)
+    (journal / 'next').write_bytes(b'2\n')
+    r.write('f', b'local edit\n')
+    yield step('am', '--quit')
+    assert not journal.exists() and (r.root / 'f').read_bytes() == b'local edit\n'
+
+
 def am_abort(r):
     r.write('f', b'base\n')
     r.setup('add', 'f')
@@ -1017,6 +1035,57 @@ def everyday(r):
     yield step('-c', 'core.quotePath=false', 'commit', '-m', 'rename')
 
 
+def stat_headers(r):
+    path = 'long' * 23 + '/tail'
+    r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write(path, b'line\n' * 150)
+    r.setup('commit', '-qam', 'change')
+    r.setup('tag', '-a', 'release', '-m', 'notes')
+    yield step('log', '-1', '--stat=96', '--format=%s')
+    yield step('show', '--color=always', '--stat=32', 'release')
+    yield step('show', '--format=oneline', 'release')
+    yield step('show', '--color=always', 'release^{tree}')
+    identity = b' <a@example.org> 1111111111 +0000\n'
+    raw = (b'tree ' + r.setup('rev-parse', 'HEAD^{tree}') + b'parent ' + r.setup('rev-parse', 'HEAD^')
+           + b'author A\xfe' + identity + b'committer A' + identity + b'\n' + b'x' * 45
+           + 'é'.encode() + b'\xe0\x80\xff' * 15 + b'\n\nbody\xff\n')
+    oid = r.setup('hash-object', '-w', '-t', 'commit', '--stdin', data=raw).strip().decode()
+    yield step('format-patch', '--stdout', '-1', oid)
+    r.write('series', b'previous output\n')
+    yield step('format-patch', '--output=series', '-1', oid)
+
+
+def sequence_summary(r):
+    for name in ('a', 'b', 'c'):
+        r.write(name, (name + '\n').encode() * 20)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('a', 'b', 'c'):
+        r.setup('mv', name, name + 'é')
+        r.write(name + 'é', (name + '\n').encode() * 19 + b'x\n')
+    r.setup('commit', '-qam', 'rename')
+    tip = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('reset', '--hard', 'HEAD^')
+    yield step('-c', 'core.quotePath=false', '-c', 'diff.renameLimit=1', 'cherry-pick', tip)
+    yield step('-c', 'core.quotePath=false', '-c', 'diff.renameLimit=0', 'revert', '--no-edit', 'HEAD')
+
+
+def rewrite_scores(r):
+    r.write('a', b'a\n' * 300)
+    r.write('b', b'b\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('a', b'a\n' * 150 + b'x\n' * 150)
+    r.write('b', b'changed\n')
+    r.setup('commit', '-qam', 'rewrite')
+    yield step('diff', '-B20%/40%', 'HEAD^', 'HEAD')
+    yield step('diff', '--break-rewrites=80%/70%', 'HEAD^', 'HEAD')
+    patch = r.setup('diff', 'HEAD^', 'HEAD')
+    yield step('apply', '--reject', '--include=b', data=patch)
+
+
 def staged_rename(r):
     r.write('in/old', b'content\n' * 10)
     r.write('out/hidden', b'hidden\n')
@@ -1177,11 +1246,15 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.everyday': everyday,
          'patches.filesystem': filesystem,
          'patches.builtin-attributes': builtin_attributes,
+         'patches.stat-headers': stat_headers,
+         'patches.sequence-summary': sequence_summary,
+         'patches.rewrite-scores': rewrite_scores,
          'patches.staged-rename': staged_rename,
          'patches.missing-blobs': missing_blobs,
          'patches.diff-sources': diff_sources,
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,
+         'patches.am-retire': am_retire,
          'patches.am-abort': am_abort,
          'patches.apply-ancestor': apply_ancestor,
          'patches.apply-operands': apply_operands,

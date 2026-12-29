@@ -171,7 +171,7 @@ impl<H: HashKind> Queue<H> {
                         return Err(Error::corrupt("expected rewrite blob"));
                     }
                 }
-                super::rewrite::score(&old, &new)
+                super::rewrite::score(&old, &new, opts.break_scores)
             } else {
                 None
             };

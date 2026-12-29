@@ -61,6 +61,23 @@ pub(crate) fn compact(out: &mut Vec<u8>, old: &[u8], new: &[u8], high: bool) {
     out.extend_from_slice(end);
 }
 
+fn shortened(path: &[u8], mut width: usize, room: usize) -> &[u8] {
+    let mut start = path.len().saturating_sub(room);
+    if !path.is_ascii()
+        && let Ok(text) = std::str::from_utf8(path)
+    {
+        for (at, c) in text.char_indices() {
+            start = at + c.len_utf8();
+            width = width.saturating_sub(crate::shortlog::columns(c.encode_utf8(&mut [0; 4]).as_bytes(), true));
+            if width <= room {
+                break;
+            }
+        }
+    }
+    let tail = path.get(start..).unwrap_or_default();
+    tail.iter().position(|&c| c == b'/').and_then(|at| tail.get(at..)).unwrap_or(tail)
+}
+
 fn mode_note(old: u32, new: u32) -> &'static [u8] {
     match (old, new) {
         (0, 0o120000) => b" (new +l)",
@@ -107,8 +124,7 @@ impl Stats {
             b""
         };
         let display = self.names.get(offset..).unwrap_or_default();
-        let width =
-            std::str::from_utf8(display).map_or(display.len(), |s| s.chars().count()).saturating_add(note.len());
+        let width = crate::shortlog::columns(display, true).saturating_add(note.len());
         // Hidden rows contribute to totals and --numstat, not histogram widths.
         let visible = opts.stat_count == 0 || self.rows.len() < opts.stat_count;
         if visible {
@@ -180,15 +196,16 @@ impl Stats {
                 }
                 let path = self.names.get(range.clone()).unwrap_or_default();
                 out.push(b' ');
-                if *width > longest {
+                let (name, padding) = if *width > longest {
                     out.extend_from_slice(b"...");
-                    let tail = path.get(path.len().saturating_sub(longest.saturating_sub(3))..).unwrap_or_default();
-                    let start = tail.iter().position(|&c| c == b'/').unwrap_or_default();
-                    out.extend_from_slice(tail.get(start..).unwrap_or_default());
+                    let room = longest.saturating_sub(3);
+                    let tail = shortened(path, *width, room);
+                    (tail, room.saturating_sub(crate::shortlog::columns(tail, true)))
                 } else {
-                    out.extend_from_slice(path);
-                    out.extend(std::iter::repeat_n(b' ', longest.saturating_sub(*width)));
-                }
+                    (path, longest - *width)
+                };
+                out.extend_from_slice(name);
+                out.extend(std::iter::repeat_n(b' ', padding));
                 out.extend_from_slice(b" | ");
                 let Some(stat) = *stat else {
                     out.extend_from_slice(b"Unmerged\n");

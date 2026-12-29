@@ -78,7 +78,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         ..Options::default()
     };
     opts.mail.message_id = config.boolean("am.messageid", false)?;
-    let current = State::find(ctx, &mut opts)?;
+    let current = State::find(ctx, &mut opts, matches!(args, [arg] if arg == "--quit"))?;
     let saved = opts.clone();
     let mut args = args.iter();
     while let Some(arg) = args.next() {

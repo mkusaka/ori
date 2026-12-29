@@ -147,6 +147,7 @@ pub(super) struct Options {
     pub detection: Detection,
     pub harder: bool,
     pub break_rewrites: bool,
+    pub break_scores: (u16, u16),
     pub binary_level: Option<i32>,
     pub threshold: u16,
     pub limit: usize,
@@ -369,7 +370,6 @@ impl Options {
                 Detection::Off
             };
             options.unified = configured_patch(config)?;
-            options.stat_width = std::env::var("COLUMNS").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
             options.stat_name = usize::try_from(config.integer("diff.statnamewidth", 0)?).unwrap_or(0);
             options.stat_graph = usize::try_from(config.integer("diff.statgraphwidth", 0)?).unwrap_or(0);
         }
@@ -589,7 +589,23 @@ impl Options {
                 }
                 b"--no-textconv" => textconv = false,
                 b"--textconv" => textconv = true,
-                b"-B" | b"--break-rewrites" if ctx.is_some() => options.break_rewrites = true,
+                _ if ctx.is_some()
+                    && let Some(value) = arg
+                        .strip_prefix(b"-B")
+                        .or_else(|| arg.strip_prefix(b"--break-rewrites="))
+                        .or_else(|| (arg == b"--break-rewrites").then_some(b"".as_slice())) =>
+                {
+                    let mut fields = value.splitn(2, |&b| b == b'/');
+                    let threshold = |field: &[u8], default| -> Result<u16> {
+                        let value = if field.is_empty() { 0 } else { score(field)? };
+                        Ok(if value == 0 { default } else { value })
+                    };
+                    options.break_scores = (
+                        threshold(fields.next().unwrap_or_default(), MAX_SCORE / 2)?,
+                        threshold(fields.next().unwrap_or_default(), MAX_SCORE / 5 * 3)?,
+                    );
+                    options.break_rewrites = true;
+                }
                 b"--no-renames" => options.detection = Detection::Off,
                 b"--find-renames" => options.detection = Detection::Renames,
                 b"--find-copies" => options.detection = Detection::Copies,
@@ -879,6 +895,14 @@ impl Options {
             options.shortstat = false;
             options.merge_summary = None;
             options.dirstat = None;
+        }
+        if porcelain && options.stat && !options.explicit_width {
+            options.stat_width = std::env::var("COLUMNS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .filter(|&n| n > 0)
+                .or_else(|| rustix::termios::tcgetwinsize(std::io::stdout()).ok().map(|size| usize::from(size.ws_col)))
+                .unwrap_or(0);
         }
         options.relative.extend_from_slice(relative);
         let paths = config.pathspec(cwd_prefix, implicit.unwrap_or(iter.as_slice()))?;

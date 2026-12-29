@@ -245,6 +245,14 @@ pub(super) fn write<H: HashKind>(
 
 pub(super) use fori_history::encode_commit as encode;
 
+pub(super) fn summary_options(ctx: &Context<'_>) -> Result<(bool, usize)> {
+    let config = &ctx.repo.config;
+    Ok((
+        config.boolean("core.quotepath", true)?,
+        usize::try_from(config.integer("diff.renamelimit", 1000)?).unwrap_or(1000),
+    ))
+}
+
 pub(super) fn summary<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
@@ -293,18 +301,15 @@ impl<H: HashKind> Summary<'_, H> {
             }
         }
         let title = [title, summary.as_slice()].concat();
-        if old.is_none() {
-            // A root amendment compares against an empty tree, but HEAD exists.
-            return crate::commit::summary::print_cached(
-                ctx.out,
-                (objects, &mut Default::default()),
-                (branch, false),
-                short,
-                &title,
-                None,
-                tree,
-            );
-        }
-        crate::commit::summary::print(ctx.out, objects, branch, short, &title, old, tree)
+        let (quote, limit) = summary_options(ctx)?;
+        crate::commit::summary::print_configured(
+            ctx.out,
+            (objects, &mut Default::default()),
+            (branch, false, quote, limit),
+            short,
+            &title,
+            old,
+            tree,
+        )
     }
 }

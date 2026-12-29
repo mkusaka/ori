@@ -157,7 +157,7 @@ impl Render {
             && file.pair.old.mode & 0o170000 == 0o100000
         {
             rewritten = file.pair.clone();
-            rewritten.score = super::rewrite::score(file.old, file.new).unwrap_or_default();
+            rewritten.score = super::rewrite::score(file.old, file.new, opts.break_scores).unwrap_or_default();
             File { pair: &rewritten, ..file }
         } else {
             file

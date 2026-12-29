@@ -115,18 +115,22 @@ impl<'a, H: HashKind> Batches<'a, H> {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let mut changed = false;
+        // Probe each loose fanout directory once per queue slice, not once per body page.
+        self.widths.clear();
+        if opts.patch && !opts.full_index || opts.names == Names::Raw && !self.full_raw {
+            self.ids.clear();
+            for p in pairs {
+                self.ids.extend([p.old.id, p.new.id]);
+            }
+            self.widths.resize(self.ids.len(), 0);
+            let minimum = self.minimum()?;
+            #[cfg(test)]
+            tests::WIDTH_BATCHES.set(tests::WIDTH_BATCHES.get() + 1);
+            self.store.abbreviations(&self.ids, minimum, &mut self.widths)?;
+        }
+        let mut sizes = self.widths.as_chunks::<2>().0.iter();
         for group in pairs.chunks(64) {
             self.ids.clear();
-            self.widths.clear();
-            if opts.patch && !opts.full_index || opts.names == Names::Raw && !self.full_raw {
-                for p in group {
-                    self.ids.extend([p.old.id, p.new.id]);
-                }
-                self.widths.resize(self.ids.len(), 0);
-                let minimum = self.minimum()?;
-                self.store.abbreviations(&self.ids, minimum, &mut self.widths)?;
-                self.ids.clear();
-            }
             if opts.bodies() {
                 for p in group {
                     if p.status == b'U' {
@@ -151,7 +155,6 @@ impl<'a, H: HashKind> Batches<'a, H> {
                 }
             }
             let mut results = self.reader.read_for_display_if(self.display_only, &self.ids, &mut self.page);
-            let mut sizes = self.widths.as_chunks::<2>().0.iter();
             for pair in group {
                 let widths = sizes.next().copied().unwrap_or([usize::MAX; 2]);
                 let path = name(&q.paths, pair.path.clone())?;

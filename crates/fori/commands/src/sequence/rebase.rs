@@ -807,6 +807,9 @@ pub(crate) fn execute<H: HashKind>(
     deferred: Option<crate::fetch::submodules::Pending<H>>,
 ) -> Result<ExitStatus> {
     edit::warn_auto_comment(ctx);
+    if matches!(args, [arg] if arg == "--continue" || arg == "--skip") {
+        super::record::summary_options(ctx)?;
+    }
     if let [arg] = args
         && matches!(
             arg.as_bytes(),

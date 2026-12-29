@@ -378,10 +378,17 @@ fn process(
             let default = !opts.limits.iter().any(|(_, include)| *include);
             patches.retain(|patch| {
                 patch.name().is_ok_and(|name| {
-                    opts.limits
+                    let selected = opts
+                        .limits
                         .iter()
                         .find(|(pattern, _)| pattern.matches(name))
-                        .map_or(default, |(_, include)| *include)
+                        .map_or(default, |(_, include)| *include);
+                    if !selected && (opts.verbose || opts.reject) && !opts.quiet {
+                        let mut quoted = Vec::new();
+                        fori_diff::quote_path(&mut quoted, name, quote);
+                        eprintln!("Skipped patch '{}'.", String::from_utf8_lossy(&quoted));
+                    }
+                    selected
                 })
             });
         }

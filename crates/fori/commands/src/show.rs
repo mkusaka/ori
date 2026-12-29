@@ -63,6 +63,14 @@ pub(crate) fn object<H: HashKind>(
 ) -> Result<Option<(Id<H>, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
+    let heading = |out: &mut Vec<u8>, kind: &[u8], name: &[u8]| {
+        out.clear();
+        out.extend_from_slice(fmt.colour.slot("commit", b"\x1b[33m"));
+        out.extend_from_slice(kind);
+        out.extend_from_slice(name);
+        out.extend_from_slice(fmt.colour.reset());
+        out.push(b'\n');
+    };
     for _ in 0..128 {
         let source = if let Some(map) = replacements { map.resolve(id)? } else { id };
         match store.read(&source, &mut buf)? {
@@ -72,10 +80,8 @@ pub(crate) fn object<H: HashKind>(
                 return Ok(None);
             }
             ObjectKind::Tree => {
-                out.clear();
-                out.extend_from_slice(b"tree ");
-                out.extend_from_slice(arg);
-                out.extend_from_slice(b"\n\n");
+                heading(&mut out, b"tree ", arg);
+                out.push(b'\n');
                 for row in TreeIter::<H>::new(&buf) {
                     let entry = row?;
                     out.extend_from_slice(entry.name);
@@ -89,10 +95,7 @@ pub(crate) fn object<H: HashKind>(
             }
             ObjectKind::Tag => {
                 let tag = Tag::<H>::parse(&buf)?;
-                out.clear();
-                out.extend_from_slice(b"tag ");
-                out.extend_from_slice(tag.name);
-                out.push(b'\n');
+                heading(&mut out, b"tag ", tag.name);
                 let style = fmt.style.as_slice();
                 if style != b"oneline"
                     && let Some(tagger) = buf

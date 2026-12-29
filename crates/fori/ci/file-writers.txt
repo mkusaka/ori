@@ -52,7 +52,7 @@ commands/src/fast_import/marks.rs Lock::take fs::create_dir_all lock.commit
 commands/src/fast_import/marks/spill.rs TempFile::new
 commands/src/fast_import/mod.rs .append .create .write file.write_all
 commands/src/fetch_pack.rs .persist
-commands/src/format_patch.rs file.write_all*2 fs::create_dir_all
+commands/src/format_patch.rs .persist_new TempFile::new*2 file.write_all*2 fs::create_dir_all
 commands/src/fsck.rs .persist TempFile::new fs::create_dir writeln!
 commands/src/gc.rs Lock::take fs::remove_dir fs::remove_dir_all fs::remove_file*3 lock.commit lock.write_all write!
 commands/src/index_pack.rs .persist

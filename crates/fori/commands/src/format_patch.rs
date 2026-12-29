@@ -437,6 +437,37 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         Format::Sha256 => series::<Sha256>(ctx, &opts, capture),
     }
 }
+
+#[test]
+fn patch_replacement_keeps_old_descriptor_intact() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let mut file = fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private)?;
+    file.write_all(b"saved edit")?;
+    let mut original = std::fs::File::open(file.path())?;
+    publish(file.path(), b"replacement")?;
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut original, &mut bytes)?;
+    assert_eq!(bytes, b"saved edit");
+    assert_eq!(std::fs::read(file.path())?, b"replacement");
+    Ok(())
+}
+
+fn publish(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    match path.symlink_metadata() {
+        Ok(meta) if meta.is_file() && meta.nlink() == 1 && meta.mode() & 0o7000 == 0 => {
+            crate::effects::merge_file::replace(path, Some(meta), bytes)
+        }
+        Ok(_) => Err(Error::invalid("expected unshared regular patch output file")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let dir = path.parent().ok_or_else(|| Error::invalid("missing patch directory"))?;
+            let mut file = fori_core::TempFile::new(dir, fori_core::FileMode::Normal)?;
+            file.write_all(bytes).map_err(|e| Error::io("write patch", path, e))?;
+            file.persist_new(path)
+        }
+        Err(e) => Err(Error::io("stat", path, e)),
+    }
+}
+
 fn series<H: HashKind>(
     ctx: &mut Context<'_>,
     opts: &Mail<'_>,
@@ -534,7 +565,10 @@ fn series<H: HashKind>(
             let original = Commit::<H>::parse(raw)?;
             let source = original.encoding();
             let bytes = encoding.convert(source, raw, &mut converted)?;
-            if std::ptr::eq(bytes, raw) && (source.is_some() || charset != b"UTF-8") {
+            if std::ptr::eq(bytes, raw)
+                && (charset != b"UTF-8"
+                    || source.is_some_and(|s| !s.eq_ignore_ascii_case(b"UTF-8") && !s.eq_ignore_ascii_case(b"utf8")))
+            {
                 return Err(Error::unsupported("unconvertible patch encoding"));
             }
             let raw = bytes;
@@ -616,9 +650,8 @@ fn series<H: HashKind>(
             }
             let first_line = title.split(|&c| c == b'\n').next().map_or(0, |line| line.trim_ascii_end().len());
             let title = subject;
-            if title.contains(&b'\r') || title.contains(&0) || charset == b"UTF-8" && std::str::from_utf8(msg).is_err()
-            {
-                return Err(Error::unsupported("non-UTF-8 mail or control in subject"));
+            if title.contains(&b'\r') || title.contains(&0) {
+                return Err(Error::unsupported("control in mail subject"));
             }
             message_info.push((first_line, !msg.is_ascii() || override_from && !person.name.is_ascii(), author));
             budget.charge(header.len())?;
@@ -866,9 +899,7 @@ fn series<H: HashKind>(
                 continue;
             }
             let path = directory.join(std::ffi::OsStr::from_bytes(&name));
-            let mut file = crate::diff_tree::output_file(&path)?;
-            file.write_all(&header).map_err(|e| Error::io("write patch", &path, e))?;
-            fori_core::close(file).map_err(|e| Error::io("close patch", &path, e))?;
+            publish(&path, &header)?;
             if !opts.quiet {
                 if let Some(dir) = opts.dir {
                     ctx.out.write_all(dir).map_err(output_error)?;
@@ -882,9 +913,7 @@ fn series<H: HashKind>(
     }
     if let Some(name) = opts.output {
         let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
-        let mut file = crate::diff_tree::output_file(&path)?;
-        file.write_all(&stream).map_err(|e| Error::io("write patch series", &path, e))?;
-        fori_core::close(file).map_err(|e| Error::io("close patch series", &path, e))?;
+        publish(&path, &stream)?;
     }
     Ok(ExitStatus::Success)
 }

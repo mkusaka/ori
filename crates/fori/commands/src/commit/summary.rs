@@ -43,36 +43,12 @@ fn content<H: HashKind>(
     Ok(())
 }
 
-pub(crate) fn print<H: HashKind>(
-    out: &mut dyn Write,
-    objects: &ObjectStore<H>,
-    branch: &[u8],
-    short: &[u8],
-    title: &[u8],
-    old: Option<Id<H>>,
-    tree: Id<H>,
-) -> Result<()> {
-    print_cached(out, (objects, &mut Blobs::default()), (branch, old.is_none()), short, title, old, tree)
-}
-
 // Amending the root still diffs against an empty tree, but HEAD was not
 // unborn. Only a first commit gets the root-commit label.
-pub(crate) fn print_cached<H: HashKind>(
-    out: &mut dyn Write,
-    cache: (&ObjectStore<H>, &mut Blobs<H>),
-    (branch, unborn): (&[u8], bool),
-    short: &[u8],
-    title: &[u8],
-    old: Option<Id<H>>,
-    tree: Id<H>,
-) -> Result<()> {
-    print_configured(out, cache, (branch, unborn, true), short, title, old, tree)
-}
-
-pub(super) fn print_configured<H: HashKind>(
+pub(crate) fn print_configured<H: HashKind>(
     out: &mut dyn Write,
     (objects, blobs): (&ObjectStore<H>, &mut Blobs<H>),
-    (branch, unborn, quote): (&[u8], bool, bool),
+    (branch, unborn, quote, limit): (&[u8], bool, bool, usize),
     short: &[u8],
     title: &[u8],
     old: Option<Id<H>>,
@@ -100,7 +76,7 @@ pub(super) fn print_configured<H: HashKind>(
         queue.add(change, false);
         Ok(())
     })?;
-    queue.detect(objects, crate::diff_tree::options::Detection::Renames, 0, 1000)?;
+    queue.detect(objects, crate::diff_tree::options::Detection::Renames, 0, limit)?;
     for pair in &queue.pairs {
         before.clear();
         after.clear();

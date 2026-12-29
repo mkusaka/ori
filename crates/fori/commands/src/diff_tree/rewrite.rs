@@ -7,7 +7,7 @@ use std::io::Write;
 
 // Git diffcore-break uses separate thresholds for rename candidates and
 // displaying a surviving pair as a complete rewrite.
-pub(super) fn score(old: &[u8], new: &[u8]) -> Option<u16> {
+pub(super) fn score(old: &[u8], new: &[u8], (split, merge): (u16, u16)) -> Option<u16> {
     if old.is_empty() || old.len().max(new.len()) < 400 {
         return None;
     }
@@ -15,11 +15,14 @@ pub(super) fn score(old: &[u8], new: &[u8]) -> Option<u16> {
     let b = Signature::new(new, is_binary(new));
     let (common, added) = a.copied_and_added(&b);
     let removed = old.len().saturating_sub(common) as u128;
-    let damage = removed * 100 / old.len() as u128;
-    if removed * 2 <= old.len() as u128 && (removed + added as u128) * 2 < old.len().max(new.len()) as u128 {
+    let scale = u128::from(fori_diff::text::rename::MAX_SCORE);
+    let damage = removed * scale / old.len() as u128;
+    if damage <= u128::from(split)
+        && (removed + added as u128) * scale < old.len().max(new.len()) as u128 * u128::from(split)
+    {
         return None;
     }
-    Some(if damage >= 60 { damage as u16 } else { 0 })
+    Some(if damage >= u128::from(merge) { (damage * 100 / scale) as u16 } else { 0 })
 }
 
 fn count(data: &[u8]) -> usize {

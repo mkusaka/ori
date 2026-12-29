@@ -3,6 +3,18 @@
 use fori_core::{Error, Result};
 use std::io::Write;
 
+#[test]
+fn malformed_bytes_do_not_hide_header_controls() -> Result<()> {
+    let mut header = b"Subject: ".to_vec();
+    for raw in [b"\xff\rBcc:", b"\xff\0Bcc:"] {
+        assert!(field(&mut header, raw, false, true, b"UTF-8").is_err());
+    }
+    assert!(field(&mut header, b"\xff\nBcc:", true, true, b"UTF-8").is_err());
+    field(&mut header, b"\xff\nBcc:", false, true, b"UTF-8")?;
+    assert_eq!(header, b"Subject: =?UTF-8?q?=FF=0ABcc:?=");
+    Ok(())
+}
+
 pub(super) fn field(header: &mut Vec<u8>, raw: &[u8], address: bool, encode: bool, charset: &[u8]) -> Result<()> {
     let multiline = raw.contains(&b'\n');
     if raw.contains(&b'\r') || multiline && (address || !encode) || raw.contains(&0) {
@@ -25,39 +37,37 @@ pub(super) fn field(header: &mut Vec<u8>, raw: &[u8], address: bool, encode: boo
     }
     let open = [b"=?".as_slice(), charset, b"?q?"].concat();
     let utf8 = charset == b"UTF-8";
-    let latin;
-    let text = if utf8 {
-        std::str::from_utf8(raw).map_err(|_| Error::unsupported("non-UTF-8 mail header"))?
-    } else {
-        latin = raw.iter().copied().map(char::from).collect::<String>();
-        &latin
-    };
+    let mut rest = raw;
     header.extend_from_slice(&open);
     let mut width = header.rsplit(|&b| b == b'\n').next().map_or(0, <[u8]>::len);
-    for c in text.chars() {
-        let literal = if address {
-            c.is_ascii_alphanumeric() || "!*+-/".contains(c)
+    while let Some(&first) = rest.first() {
+        // Keep a valid scalar together when folding, but escape malformed bytes individually.
+        let len = if utf8 && !first.is_ascii() {
+            rest[..rest.len().min(4)]
+                .utf8_chunks()
+                .next()
+                .and_then(|part| part.valid().chars().next())
+                .map_or(1, char::len_utf8)
         } else {
-            c.is_ascii_graphic() && !"=?_".contains(c)
-        };
-        let size = if literal {
             1
-        } else if utf8 {
-            3 * c.len_utf8()
-        } else {
-            3
         };
+        let (bytes, tail) = rest.split_at(len);
+        rest = tail;
+        let literal = if address {
+            first.is_ascii_alphanumeric() || b"!*+-/".contains(&first)
+        } else {
+            first.is_ascii_graphic() && !b"=?_".contains(&first)
+        };
+        let size = if literal { 1 } else { 3 * len };
         if width.saturating_add(size) > 74 {
             header.extend_from_slice(b"?=\n ");
             header.extend_from_slice(&open);
             width = open.len() + 1;
         }
         if literal {
-            header.push(c as u8);
-        } else if !utf8 {
-            write!(header, "={:02X}", c as u8).map_err(crate::output_error)?;
+            header.push(first);
         } else {
-            for byte in c.encode_utf8(&mut [0; 4]).as_bytes() {
+            for byte in bytes {
                 write!(header, "={byte:02X}").map_err(crate::output_error)?;
             }
         }

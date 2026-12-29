@@ -822,7 +822,8 @@ fn record<H: HashKind>(
         summary::print_configured(
             ctx.out,
             (&objects, &mut blobs),
-            (&head.name, head.id.is_none(), quote),
+            // Ordinary commit uses the default limit, unlike sequencer summaries.
+            (&head.name, head.id.is_none(), quote, 1000),
             short,
             title,
             old_tree,

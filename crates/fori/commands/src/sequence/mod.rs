@@ -116,6 +116,9 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
     {
         return todo::quit(ctx, &*refs);
     }
+    if !matches!(args, [arg] if arg == "--abort") {
+        record::summary_options(ctx)?;
+    }
     if let [arg] = args {
         let control = match arg.as_bytes() {
             b"--skip" => Some(resume::Control::Skip),
