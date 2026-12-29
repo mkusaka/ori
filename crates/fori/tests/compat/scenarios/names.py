@@ -222,6 +222,25 @@ def validation(r):
     yield step('var', 'GIT_COMMITTER_IDENT')
 
 
+def ref_fields(r):
+    seed(r)
+    r.setup('tag', 'light')
+    r.setup('tag', '-am', 'message', 'annotated')
+    fmt = ('--format=%(signature)|%(signature:grade)|%(signature:key)|%(signature:signer)|'
+           '%(signature:fingerprint)|%(signature:primarykeyfingerprint)|%(signature:trustlevel)|%(*signature:grade)')
+    for cmd in [('for-each-ref',), ('refs', 'list'), ('branch', '--list'), ('tag', '--list')]:
+        yield step(*cmd, '--sort=bogus', '--no-sort', fmt)
+        yield step(*cmd, '--format=%(*unknown:arg)')
+        yield step(*cmd, '--format=%(authordate:invalid)')
+    yield step('for-each-ref', '--format=%(taggerdate:invalid)', 'refs/heads')
+    yield step('for-each-ref', '--format=%(authordate:invalid)', 'refs/heads/missing')
+    yield step('for-each-ref', '--format=%(authordate:)')
+    yield step('for-each-ref', '--format=%(authordate:format-local)')
+    yield step('for-each-ref', '--format=%(authordate:unix-local)')
+    yield step('for-each-ref', '--format=%(signature:invalid)')
+    yield step('for-each-ref', '--format', '-h')
+
+
 def listing(r):
     seed(r)
     r.setup('tag', '-m', 'release', 'release/v1')
@@ -533,6 +552,8 @@ esac
     r.setup('config', 'gpg.ssh.allowedSignersFile', 'allowed')
     ssh = signed(b'SSH')
     yield step('log', '-1', fmt, ssh)
+    r.setup('tag', 'signed', ssh)
+    yield step('refs', 'list', '--format=%(signature:grade) %(signature:signer) %(signature:key)', 'refs/tags/signed')
     yield step('-c', 'gpg.minTrustLevel=ultimate', 'log', '-1', '--format=%G?%n%GT%n%GS', ssh)
     r.write('bad', b'')
     yield step('log', '-1', fmt, ssh)
@@ -636,6 +657,13 @@ def auto_tracking(r):
     yield step('branch', '-D', 'side', 'other')
 
 
+def refuse_metadata(r):
+    seed(r)
+    path = r.write('.git/private-file', b'precious\n')
+    yield step('update-ref', '-d', 'private-file')
+    assert path.read_bytes() == b'precious\n'
+
+
 def linked(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked', '-b', 'busy')
@@ -707,6 +735,17 @@ def log_only(r):
     yield step('reflog', 'drop', '--all')
     yield step('reflog', 'list')
     yield step('show-ref', '--head')
+
+
+def reflog_patch(r):
+    seed(r)
+    r.write('a', b'second\n')
+    r.setup('commit', '-qam', 'second')
+    r.setup('branch', 'flip')
+    for target in ('HEAD^', 'HEAD', 'HEAD^'):
+        r.setup('update-ref', '-m', 'flip', 'refs/heads/flip', target)
+    yield step('log', '-g', '-p', 'flip')
+    yield step('log', '-g', '-p', 'main', 'flip')
 
 
 def reflog_display(r):
@@ -1049,7 +1088,10 @@ def tags(r):
     yield step('tag', '-d', 'v1', 'v2')
 
 
-cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,
+cases = {'names.ref-fields': ref_fields,
+         'names.reflog-patch': reflog_patch,
+         'names.refuse-metadata': refuse_metadata,
+         'names.log-signature-fields': log_signature_fields, 'names.reflog-display': reflog_display,
          'names.log-only': log_only, 'names.refs-changes': refs_changes, 'names.startup-queries': startup_queries, 'names.config-types': config_types, 'names.lock-errors': lock_errors, 'names.nested-branch': nested_branch, 'names.gateway': gateway, 'names.quarantine': quarantine, 'names.same-branch': same_branch, 'names.config-inline': config_inline, 'names.enumeration-errors': enumeration_errors, 'names.linked-expiry': linked_expiry,
          'names.held-locks': held_locks, 'names.ssh-signatures': ssh_signatures, 'names.expiry': expiry, 'names.x509': x509, 'names.notes': notes, 'names.rewrite-notes': rewrite_notes, 'names.edit-notes': edit_notes, 'names.migration': migration, 'names.update-log': update_log,
          'names.orphan': orphan, 'names.repairs': repairs, 'names.packed-header': packed_header, 'names.table-options': table_options,

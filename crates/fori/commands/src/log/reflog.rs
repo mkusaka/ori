@@ -80,6 +80,7 @@ pub(crate) fn show<H: HashKind>(
     let mut limit = usize::MAX;
     let mut template: Option<&[u8]> = None;
     let mut multiline = None;
+    let mut patch = false;
     let mut abbreviate = true;
     let mut date = b"".as_slice();
     let separator = args
@@ -92,6 +93,8 @@ pub(crate) fn show<H: HashKind>(
     while let Some(value) = args.next() {
         match value {
             b"--no-color" => (),
+            b"-p" | b"--patch" => patch = true,
+            b"--no-patch" => patch = false,
             _ if grep.option(value) => (),
             _ if let Some(pattern) = value.strip_prefix(b"--grep-reflog=") => {
                 messages.terms.push((super::search::Field::Message, pattern));
@@ -154,6 +157,20 @@ pub(crate) fn show<H: HashKind>(
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }
+    let diff = if patch {
+        let diff = super::LogDiff::parse(ctx, &["-p".into()])?;
+        if paths.is_some()
+            || multiline.is_none()
+            || diff.child_patches()
+            || ctx.repo.layout.common_dir.join("shallow").exists()
+            || ctx.repo.layout.common_dir.join("info/grafts").exists()
+        {
+            return Err(Error::unsupported("reflog patch options or rewritten ancestry"));
+        }
+        Some((diff, ctx.repo.config.boolean("log.showroot", true)?))
+    } else {
+        None
+    };
     // Reflog patterns form a separate header group, not commit message terms.
     messages.syntax = grep.syntax;
     messages.fold = grep.fold;
@@ -172,6 +189,7 @@ pub(crate) fn show<H: HashKind>(
         standard.map.load(ctx)?;
     }
     let mut body = Vec::new();
+    let mut changes = Vec::new();
     let mut parent_bytes = Vec::new();
     let mut first = true;
     let input = arg.unwrap_or(b"HEAD");
@@ -384,6 +402,18 @@ pub(crate) fn show<H: HashKind>(
         if multiline.is_some() {
             body.clear();
             entry.render(&standard, &mut body)?;
+            if let Some((diff, root)) = &diff {
+                let mut parents = entry.commit.parents();
+                let parent = parents.next();
+                if parents.next().is_none() && (parent.is_some() || *root) {
+                    changes.clear();
+                    diff.render(&store, minimum, parent, entry.commit.tree, &mut changes)?;
+                    if !changes.is_empty() {
+                        body.push(b'\n');
+                        body.extend_from_slice(&changes);
+                    }
+                }
+            }
             let (heading, rest) = body.split_at(body.iter().position(|&c| c == b'\n').map_or(body.len(), |i| i + 1));
             if !first {
                 ctx.line(b"")?;

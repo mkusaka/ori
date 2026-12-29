@@ -11,7 +11,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     match args.split_first() {
         Some((cmd, tail)) if cmd == "verify" => verify::run(ctx, tail),
         Some((cmd, tail)) if cmd == "migrate" => migrate::run(ctx, tail),
-        Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::run(ctx, tail),
+        Some((cmd, tail)) if cmd == "list" => crate::for_each_ref::list_command(ctx, tail, "refs list"),
         Some((cmd, tail)) if cmd == "optimize" => pack(ctx, tail),
         Some((cmd, tail)) if cmd == "exists" => crate::show_ref::exists(ctx, tail),
         Some((cmd, tail)) if cmd == "create" => change::run(ctx, change::Action::Create, tail),

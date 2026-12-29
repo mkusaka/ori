@@ -46,10 +46,10 @@ struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette) -> Result<Self> {
+    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette) -> Result<Option<Self>> {
         let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut template = default;
-        let mut sorts = Vec::new();
+        let mut sort_specs = Vec::new();
         let mut count = 0;
         let mut start_after = None;
         let mut tests = Vec::new();
@@ -110,24 +110,9 @@ impl<'a> Query<'a> {
                 b"--include-root-refs" | b"--no-include-root-refs" if value.is_none() => {
                     roots = key == b"--include-root-refs"
                 }
-                b"--no-sort" if value.is_none() => sorts.clear(),
-                b"--sort" => {
-                    let spec = required()?;
-                    let reverse = spec.starts_with(b"-");
-                    let spec = spec.strip_prefix(b"-").unwrap_or(spec);
-                    let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
-                    let mut atom = Atom::parse(version.unwrap_or(spec))?;
-                    if atom.key == b"is-base" {
-                        return Err(Error::unsupported("sorting by is-base"));
-                    }
-                    let numeric = matches!(atom.key, b"objectsize" | b"numparent")
-                        || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
-                        || atom.key.ends_with(b"date") && atom.arg.is_empty();
-                    if numeric && atom.key.ends_with(b"date") {
-                        atom.arg = b"unix";
-                    }
-                    sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
-                }
+                b"-h" if value.is_none() => return Ok(None),
+                b"--no-sort" if value.is_none() => sort_specs.clear(),
+                b"--sort" => sort_specs.push(required()?),
                 b"--points-at" => tests.push((Test::Point, required()?)),
                 b"--merged" | b"--no-merged" | b"--contains" | b"--no-contains" => {
                     let test = match key {
@@ -146,11 +131,29 @@ impl<'a> Query<'a> {
             if !patterns.is_empty() {
                 return Err(Error::invalid("cannot use --start-after with patterns"));
             }
-            if !sorts.is_empty() {
+            if !sort_specs.is_empty() {
                 return Err(Error::invalid("cannot use --start-after with custom sort options"));
             }
         }
-        sorts.reverse();
+        // Help and --no-sort take effect before sort fields are validated.
+        let mut sorts = Vec::with_capacity(sort_specs.len());
+        for spec in sort_specs.into_iter().rev() {
+            let reverse = spec.starts_with(b"-");
+            let spec = spec.strip_prefix(b"-").unwrap_or(spec);
+            let version = spec.strip_prefix(b"version:").or_else(|| spec.strip_prefix(b"v:"));
+            let field = version.unwrap_or(spec);
+            let mut atom = Atom::parse(field)?;
+            if atom.key == b"is-base" {
+                return Err(Error::unsupported("sorting by is-base"));
+            }
+            let numeric = matches!(atom.key, b"objectsize" | b"numparent")
+                || matches!(atom.key, b"contents" | b"raw") && atom.arg == b"size"
+                || atom.key.ends_with(b"date") && !field.contains(&b':');
+            if numeric && atom.key.ends_with(b"date") {
+                atom.arg = b"unix";
+            }
+            sorts.push(Sort { atom, reverse, numeric, version: version.is_some() });
+        }
         let mut format = format::Format::parse(template, Some(colour.enabled()))?;
         let compile = |raw: &'a [u8]| (raw, Pattern::new(raw, true, ignore_case));
         format.quote = styles.first().copied();
@@ -160,7 +163,7 @@ impl<'a> Query<'a> {
         {
             return Err(Error::invalid("--format=raw cannot be used with --python, --shell, --tcl"));
         }
-        Ok(Self {
+        Ok(Some(Self {
             format,
             stdin,
             ignore_case,
@@ -174,13 +177,29 @@ impl<'a> Query<'a> {
             tags: None,
             omit_empty,
             roots,
-        })
+        }))
     }
 }
 
+#[test]
+fn help_precedes_sort_validation() -> Result<()> {
+    let args = [OsString::from("--sort=bogus"), OsString::from("-h")];
+    assert!(Query::parse(&args, Default::default())?.is_none());
+    assert!(Query::parse(&args[..1], Default::default()).is_err());
+    Ok(())
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    list_command(ctx, args, "for-each-ref")
+}
+
+pub(crate) fn list_command(ctx: &mut Context<'_>, args: &[OsString], name: &str) -> Result<ExitStatus> {
     let mut input = Vec::new();
-    let mut query = Query::parse(args, ctx.colour("ui")?.auto())?;
+    let Some(mut query) = Query::parse(args, ctx.colour("ui")?.auto())? else {
+        let usage = crate::help::reserved_usage(b"for-each-ref").ok_or_else(|| Error::invalid("missing ref usage"))?;
+        ctx.line(usage.replacen("for-each-ref", name, 1).as_bytes())?;
+        return Ok(ExitStatus::Success);
+    };
     if query.conflicting_quotes {
         eprintln!("error: more than one quoting style?");
         return Ok(ExitStatus::Usage);
@@ -203,19 +222,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    let mut query = Query::parse(args, ctx.colour("tag")?)?;
+    let Some(mut query) = Query::parse(args, ctx.colour("tag")?)? else {
+        return crate::help::usage(ctx.out, b"tag");
+    };
     query.tags = Some(tags);
     dispatch(ctx, query, None)
 }
 
-pub(crate) fn validate_sort(spec: &[u8]) -> Result<()> {
-    Atom::parse(spec.strip_prefix(b"-").unwrap_or(spec))
-        .map(|_| ())
-        .map_err(|_| Error::invalid("unknown branch sorting field"))
-}
-
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    let mut query = Query::parse(args, opts.colour.clone())?;
+    let Some(mut query) = Query::parse(args, opts.colour.clone())? else {
+        return crate::help::usage(ctx.out, b"branch");
+    };
     if let Some(template) = opts.template() {
         query.format = format::Format::parse(template, Some(opts.colour.enabled()))?;
     }
@@ -243,6 +260,8 @@ struct Reader<'a, H: HashKind> {
     head: &'a [u8],
     objects: Objects<'a, H>,
     scratch: Vec<u8>,
+    signatures: std::collections::BTreeMap<Id<H>, crate::log::signatures::Details>,
+    signature_message: bool,
     tracking: &'a [tracking::Tracking<'a>],
     config: &'a fori_repo::Config,
     history: Option<fori_history::History<'a, H>>,
@@ -312,11 +331,17 @@ impl<H: HashKind> Reader<'_, H> {
         Ok(())
     }
 
-    fn field(&mut self, row: &mut Row<'_, H>, atom: Atom<'_>, out: &mut Vec<u8>) -> Result<()> {
-        self.render_field(row, atom, out).map_err(|e| missing_object(e, row.name))
+    fn field(&mut self, ctx: &Context<'_>, row: &mut Row<'_, H>, atom: Atom<'_>, out: &mut Vec<u8>) -> Result<()> {
+        self.render_field(ctx, row, atom, out).map_err(|e| missing_object(e, row.name))
     }
 
-    fn render_field(&mut self, row: &mut Row<'_, H>, atom: Atom<'_>, out: &mut Vec<u8>) -> Result<()> {
+    fn render_field(
+        &mut self,
+        ctx: &Context<'_>,
+        row: &mut Row<'_, H>,
+        atom: Atom<'_>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         match atom.key {
             b"refname" | b"symref" => {
                 let name = if atom.key == b"refname" { row.name } else { row.symref };
@@ -382,6 +407,33 @@ impl<H: HashKind> Reader<'_, H> {
                 } else {
                     row.id
                 };
+                if atom.key == b"signature" {
+                    use std::collections::btree_map::Entry;
+                    let details = match self.signatures.entry(id) {
+                        Entry::Occupied(entry) => entry.into_mut(),
+                        Entry::Vacant(entry) => {
+                            if self.objects.store.read(&id, &mut self.scratch)? != ObjectKind::Commit {
+                                return Ok(());
+                            }
+                            entry.insert(crate::log::signatures::Details::read::<H>(
+                                ctx,
+                                &self.scratch,
+                                self.signature_message,
+                            )?)
+                        }
+                    };
+                    let field = match atom.arg {
+                        b"" => b'G',
+                        b"grade" => b'?',
+                        b"key" => b'K',
+                        b"signer" => b'S',
+                        b"fingerprint" => b'F',
+                        b"primarykeyfingerprint" => b'P',
+                        b"trustlevel" => b'T',
+                        _ => return Err(Error::invalid("unknown signature field")),
+                    };
+                    return details.field(field, out);
+                }
                 self.objects.field(id, atom, out)?;
             }
         }
@@ -516,6 +568,12 @@ fn list<H: HashKind>(
             .map_or_else(|| head.as_ref().map_or(&[][..], |h| h.name.as_slice()), |(_, label)| label.as_slice()),
         objects,
         scratch: Vec::new(),
+        signatures: Default::default(),
+        signature_message: q
+            .format
+            .atoms()
+            .chain(q.sorts.iter().map(|s| s.atom))
+            .any(|a| a.key == b"signature" && a.arg.is_empty()),
         tracking: &tracking,
         config: &ctx.repo.config,
         history: None,
@@ -694,7 +752,7 @@ fn list<H: HashKind>(
             row.key_start = keys.len();
             for sort in &q.sorts {
                 let start = arena.len();
-                reader.field(row, sort.atom, &mut arena)?;
+                reader.field(ctx, row, sort.atom, &mut arena)?;
                 if q.ignore_case
                     && !sort.version
                     && let Some(key) = arena.get_mut(start..)
@@ -752,11 +810,11 @@ fn list<H: HashKind>(
                     && let Some((paint, reset)) = branches.and_then(crate::branch::List::upstream_colour)
                 {
                     out.extend_from_slice(paint);
-                    reader.field(&mut row, atom, out)?;
+                    reader.field(ctx, &mut row, atom, out)?;
                     out.extend_from_slice(reset);
                     Ok(())
                 } else {
-                    reader.field(&mut row, atom, out)
+                    reader.field(ctx, &mut row, atom, out)
                 }
             })?;
         }

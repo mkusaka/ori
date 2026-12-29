@@ -81,20 +81,24 @@ fn parse(ctx: &mut Context<'_>, args: &[OsString], sym: bool) -> Result<ExitStat
 // together. Select it for the entire transaction, not one edit at a time.
 fn linked_store<H: HashKind>(ctx: &Context<'_>, edits: &mut [Edit<'_, H>]) -> Result<Option<Box<dyn RefStore<H>>>> {
     use fori_refs::Scope;
+    // A deletion must not interpret arbitrary repository metadata as a loose ref.
+    if let Some(edit) = edits.iter().find(|edit| {
+        let name = edit.name.as_bytes();
+        matches!(edit.change, Change::Delete)
+            && !name.starts_with(b"refs/")
+            && !name.iter().all(|b| b.is_ascii_uppercase() || *b == b'_')
+    }) {
+        return Err(Error::invalid(format!(
+            "refusing to update ref with bad name '{}'",
+            String::from_utf8_lossy(edit.name.as_bytes())
+        )));
+    }
     let Some(id) = edits.iter().find_map(|edit| match edit.name.split_scope().0 {
         Scope::Linked(id) => Some(id),
         _ => None,
     }) else {
         return Ok(None);
     };
-    if let Some(edit) =
-        edits.iter().find(|e| matches!(e.name.split_scope().0, Scope::Linked(_)) && matches!(e.change, Change::Delete))
-    {
-        return Err(Error::invalid(format!(
-            "refusing to update ref with bad name '{}'",
-            String::from_utf8_lossy(edit.name.as_bytes())
-        )));
-    }
     if ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable {
         return Err(Error::unsupported("cross-worktree reftable transaction"));
     }

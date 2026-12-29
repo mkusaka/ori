@@ -193,7 +193,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut ignore_case = false;
     for value in ctx.repo.config.all("branch.sort") {
         let value = value.ok_or_else(|| Error::invalid("missing branch.sort"))?;
-        for_each_ref::validate_sort(value)?;
         forwarded.push(OsString::from("--sort"));
         forwarded.push(std::ffi::OsStr::from_bytes(value).to_owned());
     }
@@ -207,6 +206,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         match bytes {
             b"--" => options = false,
+            b"-h" => return crate::help::usage(ctx.out, b"branch"),
             b"--show-current" => current = true,
             b"--list" => list = true,
             b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),

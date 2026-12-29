@@ -50,6 +50,9 @@ pub(super) struct Atom<'a> {
 
 impl<'a> Atom<'a> {
     pub(super) fn parse(spec: &'a [u8]) -> Result<Self> {
+        if matches!(spec, b"" | b"*") {
+            return Err(Error::invalid(format!("malformed field name: {}", String::from_utf8_lossy(spec))));
+        }
         let peel = spec.starts_with(b"*");
         let mut pair = spec.strip_prefix(b"*").unwrap_or(spec).splitn(2, |&c| c == b':');
         let key = pair.next().unwrap_or_default();
@@ -87,6 +90,10 @@ impl<'a> Atom<'a> {
                 )
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
+            b"signature" => match arg {
+                b"" | b"grade" | b"key" | b"signer" | b"fingerprint" | b"primarykeyfingerprint" | b"trustlevel" => true,
+                _ => return Err(invalid_arg(arg)),
+            },
             b"subject" if matches!(arg, b"" | b"sanitize") => true,
             b"subject" => return Err(invalid_arg(arg)),
             b"HEAD" if !arg.is_empty() => return Err(Error::invalid("%(HEAD) does not take arguments")),
@@ -164,35 +171,12 @@ impl<'a> Atom<'a> {
                 true
             }
             b"authordate" | b"committerdate" | b"taggerdate" | b"creatordate" => {
-                matches!(
-                    arg,
-                    b"unix"
-                        | b"default"
-                        | b"default-local"
-                        | b"relative-local"
-                        | b"raw-local"
-                        | b"rfc-local"
-                        | b"rfc2822-local"
-                        | b"iso-strict-local"
-                        | b"iso8601-strict-local"
-                        | b"short-local"
-                        | b"iso8601-local"
-                        | b"iso-local"
-                        | b"raw"
-                        | b""
-                        | b"iso"
-                        | b"iso8601"
-                        | b"iso-strict"
-                        | b"iso8601-strict"
-                        | b"short"
-                        | b"relative"
-                        | b"rfc"
-                        | b"rfc2822"
-                        | b"local"
-                ) || arg.starts_with(b"format:")
-                    || arg.starts_with(b"format-local:")
+                // Git parses the date mode only when a matching identity exists.
+                let arg = if spec.contains(&b':') { arg } else { b"default" };
+                return Ok(Self { peel, key, arg });
             }
-            _ => false,
+            b"flag" | b"color" | b"align" | b"if" | b"then" | b"else" | b"end" | b"rest" => false,
+            _ => return Err(Error::invalid(format!("unknown field name: {}", String::from_utf8_lossy(spec)))),
         };
         if !valid {
             if key == b"rest" {

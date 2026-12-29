@@ -125,6 +125,46 @@ def interrupted_log(r):
     check(p.returncode != 0 and path.read_bytes() == before, 'discarded possible root')
 
 
+def linked_head(r, peer, table):
+    r.git('worktree add -qb topic linked')
+    r.git('branch other')
+    r.upstream = peer
+    gate = 'reftable/tables.list.lock' if table else 'HEAD.lock'
+    r.overlap('branch -m topic moved', 'create worktrees/linked/' + gate,
+              '-C linked symbolic-ref HEAD refs/heads/other', pause_candidate=True, success=(False, True),
+              receipt=lambda: check(r.git('-C linked symbolic-ref HEAD') == b'refs/heads/other', 'peer HEAD'))
+    check(not r.errors, r.errors)
+    check(r.git('-C linked symbolic-ref HEAD') == b'refs/heads/other' and r.oid('moved') == r.b, 'lost linked HEAD')
+
+
+def switch_head(r, table):
+    r.git('branch topic')
+    r.git('branch other')
+    gate = 'reftable/tables.list.lock' if table else 'HEAD.lock'
+    r.overlap('switch topic', 'create ' + gate, 'symbolic-ref HEAD refs/heads/other',
+              pause_candidate=True, success=(False, True),
+              receipt=lambda: check(r.git('symbolic-ref HEAD') == b'refs/heads/other', 'peer HEAD'))
+    check(not r.errors, r.errors)
+    check(r.git('symbolic-ref HEAD') == b'refs/heads/other', 'lost switch HEAD')
+
+
+def orphan_head(r, table):
+    r.git('branch other')
+    gate = 'worktrees/blank/' + ('reftable/tables.list.lock' if table else 'HEAD.lock')
+
+    def move_head():
+        check(r.git('-C ../blank symbolic-ref HEAD') == b'refs/heads/blank', 'initial orphan HEAD')
+        r.git('-C ../blank symbolic-ref HEAD refs/heads/other')
+        check(r.git('-C ../blank symbolic-ref HEAD') == b'refs/heads/other', 'peer HEAD')
+
+    # The first publication creates HEAD. Move it before the second takes its lock.
+    r.overlap('worktree add --orphan -q ../blank', 'create ' + gate, 'rev-parse HEAD',
+              pause_candidate=True, success=(False, True), next_gate=(gate, move_head))
+    check(not r.errors, r.errors)
+    check(r.git('-C ../blank symbolic-ref HEAD') == b'refs/heads/other', 'lost orphan HEAD')
+    check((r.dot / 'worktrees/blank/locked').is_file(), 'incomplete registration unlocked')
+
+
 def delayed_pack(r, peer, point):
     (r.root / 'one').write_text('A\n')
     r.git('stash push -qm A')
@@ -252,9 +292,15 @@ if __name__ == '__main__':
                 delayed_pack(Repo(base / f'early-{packer.name}-{tool.name}', packer, trace, False), tool, 'create')
             delayed_pack(Repo(base / f'delayed-{tool.name}', FORI, trace, False), tool, 'after-unlink')
             rename_log(Repo(base / f'rename-{tool.name}', FORI, trace, False), tool)
+            for table in (False, True):
+                linked_head(Repo(base / f'head-{tool.name}-{table}', FORI, trace, table), tool, table)
             packed_cleanup(Repo(base / f'packed-{tool.name}', tool, trace, False))
             for log in (False, True):
                 pruned_ref(Repo(base / f'{tool.name}-{log}', tool, trace, False), log)
+        for table in (False, True):
+            switch_head(Repo(base / f'switch-head-{table}', FORI, trace, table), table)
+            orphan_head(Repo(base / f'orphan-head-{table}', FORI, trace, table), table)
+        print('Stopped linked HEAD writers passed')
         pending_pack(Repo(base / 'pending', FORI, trace, False))
         print('Stopped packers and branch log transfers passed')
         for log in (False, True):

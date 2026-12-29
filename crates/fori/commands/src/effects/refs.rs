@@ -476,6 +476,23 @@ pub(crate) fn delete_names<H: HashKind>(
     publish(ctx, refs, &edits, false)
 }
 
+// Preserve the porcelain hook's null old ID, but compare the raw target while its lock is held.
+pub(crate) fn publish_observed<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    edit: Edit<'_, H>,
+    committer: &[u8],
+    before: Option<&fori_refs::Target<H>>,
+) -> Result<()> {
+    let check = || {
+        if refs.read(edit.name)?.as_ref() != before {
+            return Err(Error::invalid("reference changed during operation"));
+        }
+        Ok(())
+    };
+    Move::checked(ctx, &[edit], committer, log_policy(ctx)?)?.apply(refs, check, || Ok(()))?.finish()
+}
+
 pub(crate) fn publish_as<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,

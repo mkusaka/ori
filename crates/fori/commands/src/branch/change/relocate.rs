@@ -129,7 +129,9 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, opts:
             follow: Follow::NoDeref,
             message: &message,
         };
-        if let Err(error) = refs::publish(ctx, &*store, &[edit], false) {
+        let before = Target::Symbolic(old.clone());
+        if let Err(error) = refs::publish_observed(ctx, &*store, edit, &ctx.repo.config.reflog_ident()?, Some(&before))
+        {
             eprintln!("error: {error}");
             eprintln!("error: HEAD of working tree {} is not updated", root.display());
             failed = true;

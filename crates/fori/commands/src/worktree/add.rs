@@ -395,7 +395,20 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     };
     refs::publish_as(ctx, &*child_store, &[edit], &committer)?;
     if orphan {
-        refs::publish_as(ctx, &*child_store, &[Edit { expected: Expected::Any, ..edit }], &committer)?;
+        let before =
+            fori_refs::Target::Symbolic(branch_name.clone().ok_or_else(|| Error::invalid("missing orphan branch"))?);
+        if let Err(error) = refs::publish_observed(
+            ctx,
+            &*child_store,
+            Edit { expected: Expected::Any, ..edit },
+            &committer,
+            Some(&before),
+        ) {
+            // HEAD was already visible. Cleanup could erase a peer's update or lock.
+            pending.finish(true)?;
+            eprintln!("error: incomplete worktree retained and locked at {}", root.display());
+            return Err(error);
+        }
     }
     if let Some(bytes) = patterns {
         pending.sparse_patterns(&bytes)?;

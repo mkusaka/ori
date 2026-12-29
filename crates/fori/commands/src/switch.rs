@@ -504,6 +504,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         opts.checkout && opts.bisect.is_none(),
         matches!(opts.bisect, Some(Bisect::Reset | Bisect::QuietReset)),
     )?;
+    let before = store.read(RefName::new(b"HEAD")?)?;
     let mut old = store.resolve(RefName::new(b"HEAD")?)?;
     if old.name == b"HEAD" && opts.name.is_some() {
         old.id = old.id.filter(|id| !id.is_null());
@@ -538,7 +539,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         }
         let reason = refs::Replace::SwitchHead(fori_refs::Change::Symbolic(branch));
         let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, b"");
-        refs::publish(ctx, &*store, &[edit], false)?;
+        refs::publish_observed(ctx, &*store, edit, &ctx.repo.config.reflog_ident()?, before.as_ref())?;
         if !opts.quiet {
             eprintln!("Switched to a new branch '{}'", String::from_utf8_lossy(label));
         }
@@ -723,7 +724,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let reason = refs::Replace::SwitchHead(change);
     let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
-    refs::publish_as(ctx, &*store, &[edit], &committer)?;
+    refs::publish_observed(ctx, &*store, edit, &committer, before.as_ref())?;
     finish_operation(ctx, conflict)?;
     if !opts.quiet {
         let label = String::from_utf8_lossy(&target.label);

@@ -217,13 +217,54 @@ fn identity(
                     return Ok(());
                 }
             }
-            b"date" => return date_value(date.trim_ascii(), arg, out),
+            b"date" => {
+                let mode = arg.strip_suffix(b"-local").unwrap_or(arg);
+                match mode {
+                    b"unix" => return date_value(date.trim_ascii(), b"unix", out),
+                    b"default" | b"relative" | b"raw" | b"rfc" | b"rfc2822" | b"iso-strict" | b"iso8601-strict"
+                    | b"short" | b"iso8601" | b"iso" | b"human" => (),
+                    _ if arg == b"local" || arg.starts_with(b"format:") || arg.starts_with(b"format-local:") => (),
+                    _ if arg.starts_with(b"auto:") => return Err(Error::unsupported("automatic date mode")),
+                    _ => {
+                        let message = if arg.starts_with(b"format") {
+                            "date format missing colon separator:"
+                        } else {
+                            "unknown date format"
+                        };
+                        return Err(Error::invalid(format!("{message} {}", String::from_utf8_lossy(arg))));
+                    }
+                }
+                return date_value(date.trim_ascii(), arg, out);
+            }
             _ => return Err(Error::unsupported("identity field")),
         };
         out.extend_from_slice(value);
         break;
     }
     Ok(())
+}
+
+#[test]
+fn ref_field_diagnostics() {
+    let render = |field: &[u8]| {
+        identity(
+            b"author Test <test@example.org> 1700000000 +0000\n\n",
+            ObjectKind::Commit,
+            Atom::parse(field)?,
+            &Default::default(),
+            &mut Vec::new(),
+        )
+    };
+    for (field, message) in [
+        ("*unknown:arg", "unknown field name: *unknown:arg"),
+        ("*", "malformed field name: *"),
+        ("signature:bad", "unrecognized %(signature) argument: bad"),
+        ("authordate:bad", "unknown date format bad"),
+        ("authordate:format", "date format missing colon separator: format"),
+    ] {
+        assert_eq!(render(field.as_bytes()).err().map(|e| e.to_string()).as_deref(), Some(message));
+    }
+    assert!(render(b"taggerdate:bad").is_ok());
 }
 
 fn relative(stamp: i64, out: &mut Vec<u8>) -> Result<()> {

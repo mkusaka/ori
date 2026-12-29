@@ -77,6 +77,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let value = pair.next();
         let mut required = || value.or_else(|| args.next()).ok_or_else(|| Error::invalid("missing tag argument"));
         match key {
+            b"-h" if value.is_none() => return crate::help::usage(ctx.out, b"tag"),
             b"--message" => opt.messages.push(required()?),
             b"--trailer" => opt.trailers.push(required()?.to_vec()),
             b"--file" => opt.file = Some(required()?),
