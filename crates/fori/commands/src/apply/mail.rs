@@ -144,7 +144,74 @@ fn follow_rename<H: HashKind>(
 
 pub(crate) enum MailResult {
     Direct(ExitStatus),
-    ThreeWay(ExitStatus),
+    ThreeWay(ExitStatus, Progress),
+}
+
+// The published index loses the distinction between a clean merge, an
+// already-applied edit and an unchanged preimage. Keep it during replay.
+pub(super) enum Review {
+    Modified,
+    Merged,
+    ContentConflict,
+    AddConflict,
+    AddMerged,
+    Deleted,
+}
+
+#[derive(Default)]
+pub(crate) struct Progress {
+    pub(super) paths: std::collections::BTreeMap<Vec<u8>, Review>,
+}
+impl Progress {
+    pub(crate) fn report(&self, ctx: &mut Context<'_>, subject: &[u8], status: ExitStatus, quiet: bool) -> Result<()> {
+        use Review::*;
+        let conflict = self.paths.values().any(|item| matches!(item, ContentConflict | AddConflict | Deleted));
+        if conflict {
+            eprintln!("error: Failed to merge in the changes.");
+        }
+        if quiet {
+            return Ok(());
+        }
+        ctx.line(b"Using index info to reconstruct a base tree...")?;
+        let quote = ctx.repo.config.boolean("core.quotepath", true)?;
+        for (path, item) in &self.paths {
+            if !matches!(item, AddConflict | AddMerged) {
+                let mut line = if matches!(item, Deleted) { b"A\t" } else { b"M\t" }.to_vec();
+                fori_diff::quote_path(&mut line, path, quote);
+                ctx.line(&line)?;
+            }
+        }
+        if status == ExitStatus::Success || conflict {
+            ctx.line(b"Falling back to patching base and 3-way merge...")?;
+        }
+        for (path, item) in &self.paths {
+            match item {
+                Modified => (),
+                Deleted => ctx.line(
+                    &[
+                        b"CONFLICT (modify/delete): ".as_slice(),
+                        path,
+                        b" deleted in HEAD and modified in ",
+                        subject,
+                        b".  Version ",
+                        subject,
+                        b" of ",
+                        path,
+                        b" left in tree.",
+                    ]
+                    .concat(),
+                )?,
+                Merged | AddMerged | ContentConflict | AddConflict => {
+                    ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
+                    if !matches!(item, Merged | AddMerged) {
+                        let kind: &[u8] = if matches!(item, AddConflict) { b"add/add" } else { b"content" };
+                        ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Validate every mail in the series before am owns state. Content matching
@@ -329,7 +396,7 @@ impl<'a> MailPatch<'a> {
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
         match self.apply_mail::<H>(ctx, b"")? {
-            MailResult::Direct(status) | MailResult::ThreeWay(status) => Ok(status),
+            MailResult::Direct(status) | MailResult::ThreeWay(status, _) => Ok(status),
         }
     }
     pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<MailResult> {
@@ -344,13 +411,15 @@ impl<'a> MailPatch<'a> {
             eprintln!("error: No valid patches in input (allow with \"--allow-empty\")");
             return Ok(MailResult::Direct(ExitStatus::Failure));
         }
-        let status = execute::<H>(ctx, self.opts, &patches)?;
+        let status = execute::<H>(ctx, self.opts, &patches, None)?;
         if status == ExitStatus::Failure
             && let Some(mut opts) = self.fallback
         {
             opts.mail_subject = Some(subject.to_vec());
             opts.quiet = true;
-            return execute::<H>(ctx, opts, &patches).map(MailResult::ThreeWay);
+            let mut progress = Progress::default();
+            let status = execute::<H>(ctx, opts, &patches, Some(&mut progress))?;
+            return Ok(MailResult::ThreeWay(status, progress));
         }
         Ok(MailResult::Direct(status))
     }

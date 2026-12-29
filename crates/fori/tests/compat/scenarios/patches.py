@@ -373,6 +373,87 @@ def am_resume(r):
     yield step('log', '-2', '--format=%B')
 
 
+def mixed_mail(r):
+    r.write('untouched', b'keep\n')
+    r.write('d/file', b'base\n' + b'line\n' * 10 + b'end\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('b', b'incoming\n')
+    r.write('d/file', b'incoming\n' + b'line\n' * 10 + b'end\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'incoming')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    return mail
+
+
+def am_add_conflict(r):
+    mail = mixed_mail(r)
+    r.setup('config', 'merge.conflictStyle', 'diff3')
+    r.write('b', b'local\n')
+    r.write('d/file', b'local\n' + b'line\n' * 10 + b'end\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    yield step('am', '-3', data=mail)
+    yield step('ls-files', '-u')
+    assert len(r.setup('ls-files', '-u', '--', 'b').splitlines()) == 2
+    assert b'||||||| constructed fake ancestor\n' in (r.root / 'b').read_bytes()
+    yield step('ls-tree', '-r', 'AUTO_MERGE')
+    yield step('am', '--abort')
+    assert (r.root / 'b').read_bytes() == b'local\n'
+
+
+def am_deleted_preimage(r):
+    mail = mixed_mail(r)
+    r.setup('rm', '-q', 'd/file')
+    r.write('b', b'incoming\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'delete')
+    yield step('am', '-3', data=mail)
+    yield step('ls-files', '-u')
+    assert (r.root / 'd/file').read_bytes().startswith(b'incoming\n')
+    r.setup('add', 'd/file')
+    yield step('am', '--continue')
+    yield step('show', '--stat', '-1')
+
+
+def am_clean_fallback(r):
+    mail = mixed_mail(r)
+    # The identical addition forces fallback for a clean, non-overlapping edit.
+    r.write('b', b'incoming\n')
+    r.write('d/file', b'base\n' + b'line\n' * 10 + b'local\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    yield step('am', '-3', data=mail)
+    assert (r.root / 'd/file').read_bytes() == b'incoming\n' + b'line\n' * 10 + b'local\n'
+    yield step('rev-parse', 'AUTO_MERGE', 'HEAD^{tree}')
+    yield step('am', '-3', data=mail)
+    yield step('am', '-q', '-3', data=mail)
+
+
+def am_merge_cache(r):
+    r.write('base', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('b', b'incoming\n')
+    r.write('clean/nested/file', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'changes')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    r.write('b', b'local\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'local')
+    # Only the root is invalidated. The newly added directory remains cached.
+    yield step('am', '-3', data=mail)
+    assert (r.root / 'clean/nested/file').read_bytes() == b'new\n'
+    yield step('am', '--skip')
+    assert not (r.root / 'clean').exists()
+    r.write('.gitattributes', b'b merge=union\n')
+    yield step('am', '-3', data=mail)
+    assert (r.root / 'b').read_bytes() == b'local\nincoming\n'
+
+
 def am_added_paths(r):
     r.write('base', b'base\n')
     r.setup('add', '.')
@@ -1773,6 +1854,10 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,
          'patches.am-retire': am_retire,
+         'patches.am-add-conflict': am_add_conflict,
+         'patches.am-deleted-preimage': am_deleted_preimage,
+         'patches.am-clean-fallback': am_clean_fallback,
+         'patches.am-merge-cache': am_merge_cache,
          'patches.am-added-paths': am_added_paths,
          'patches.am-torn-next': am_torn_next,
          'patches.am-torn-last': am_torn_last,

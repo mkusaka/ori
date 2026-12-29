@@ -9,8 +9,27 @@ use fori_odb::{ObjectStore, Prefix};
 use std::{io::Write, path::Path};
 
 pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patches: &[Patch<'_>]) -> Result<()> {
-    use fori_index::{Edit, Entry, Index};
     let store = ctx.objects::<H>()?;
+    let edits = ancestor_entries(ctx, &store, patches)?;
+    let Some(path) = path else {
+        let trees = SparseTrees::new(&store);
+        let encoded = mail_index(&trees, &edits)?;
+        trees.commit()?;
+        return crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &encoded);
+    };
+    let mut bytes = Vec::new();
+    fori_index::Index::<H>::empty().splice(&edits, &Default::default())?.write(None, &mut bytes)?;
+    let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
+    lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
+    lock.commit()
+}
+
+fn ancestor_entries<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    patches: &'a [Patch<'_>],
+) -> Result<Vec<fori_index::Edit<'a, H>>> {
+    use fori_index::Index;
     let mut entries = std::collections::BTreeMap::new();
     let mut operand = None;
     for patch in patches {
@@ -25,7 +44,7 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patc
         let id = if patch.gitlink() {
             patch.link_id::<H>(true)?
         } else if let Some((prefix, _)) = patch.index {
-            ancestor_blob(&store, prefix)?
+            ancestor_blob(store, prefix)?
         } else if patch.hunks.is_empty() && patch.binary.is_none() {
             Snapshot::<H>::read(&ctx.repo.layout.index_file)?
                 .index
@@ -36,30 +55,11 @@ pub(super) fn ancestor<H: HashKind>(ctx: &Context<'_>, path: Option<&Path>, patc
         } else {
             return Err(Error::invalid("missing patch preimage"));
         };
-        if entries
-            .insert(
-                name,
-                Edit::Put(Entry {
-                    path: name,
-                    stage: 0,
-                    mode,
-                    id,
-                    stat: Default::default(),
-                    flags: Default::default(),
-                }),
-            )
-            .is_some()
-        {
+        if entries.insert(name, mail_entry(name, id, mode)).is_some() {
             return Err(Error::unsupported("duplicate ancestor path"));
         }
     }
-    let edits = entries.into_values().collect::<Vec<_>>();
-    let Some(path) = path else { return save_mail_index(ctx, &store, &edits) };
-    let mut bytes = Vec::new();
-    Index::<H>::empty().splice(&edits, &Default::default())?.write(None, &mut bytes)?;
-    let mut lock = fori_core::Lock::take(path, fori_core::FileMode::Normal)?;
-    lock.write_all(&bytes).map_err(|e| Error::io("write ancestor index", path, e))?;
-    lock.commit()
+    Ok(entries.into_values().collect())
 }
 
 fn ancestor_blob<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8]) -> Result<Id<H>> {
@@ -79,17 +79,13 @@ fn ancestor_blob<H: HashKind>(store: &ObjectStore<H>, prefix: &[u8]) -> Result<I
     }
 }
 
-fn save_mail_index<H: HashKind>(
-    ctx: &Context<'_>,
-    store: &ObjectStore<H>,
-    edits: &[fori_index::Edit<'_, H>],
-) -> Result<()> {
+fn mail_index<H: HashKind>(trees: &SparseTrees<'_, H>, edits: &[fori_index::Edit<'_, H>]) -> Result<Vec<u8>> {
     let index = fori_index::Index::empty();
     let plan = index.splice(edits, &Default::default())?;
-    let (_, cache) = crate::stage::build_trees(store, &plan)?;
+    let (_, cache) = fori_diff::trees_for_splice(trees, &plan)?;
     let mut encoded = Vec::new();
     plan.write(Some(&cache), &mut encoded)?;
-    crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &encoded)
+    Ok(encoded)
 }
 
 #[derive(Default, PartialEq, Clone, Copy)]
@@ -526,12 +522,16 @@ pub(super) fn publish<H: HashKind>(
     let mut blobs = Vec::new();
     let mut incoming_edits = Vec::new();
     let mut merged_edits = Vec::new();
-    // Identical additions have no checkout edit, but still belong to the
-    // incoming side of am's three-way merge, not to its empty ancestor.
-    let additions = opts.mail_subject.is_some() && patches.iter().all(|p| p.old.is_none() && !p.gitlink());
-    if additions {
+    // Git builds both patch-only trees even if the merge is clean or a no-op.
+    let reconstruct = opts.mail_subject.is_some()
+        && patches.iter().all(|p| !p.gitlink() && (p.old.is_none() || p.old == p.new && p.index.is_some()));
+    let ancestor = reconstruct.then(|| ancestor_entries(ctx, store, patches)).transpose()?;
+    if reconstruct {
+        // Identical paths have no checkout edit but still belong to the incoming tree.
+        let changed: std::collections::HashSet<_> = changes.iter().map(|c| c.name.as_slice()).collect();
         for patch in patches {
             if let Some(name) = &patch.new
+                && !changed.contains(name.as_slice())
                 && let Some(entry) = cursor.get(name, 0)?
             {
                 incoming_edits.push(mail_entry(name, entry.id, entry.mode));
@@ -539,7 +539,7 @@ pub(super) fn publish<H: HashKind>(
         }
     }
     for change in changes {
-        if fallback.is_some() || additions {
+        if fallback.is_some() || reconstruct {
             // The mail index contains just the incoming paths. AUTO_MERGE
             // instead overlays the conflict markers on the complete checkout.
             if let Some((data, mode)) = &change.result {
@@ -562,7 +562,7 @@ pub(super) fn publish<H: HashKind>(
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
                 blobs.push((incoming, sides.incoming.as_slice()));
                 // Git stores the synthetic empty preimage but has no stage one for add/add.
-                if sides.addition {
+                if sides.addition && opts.mail_subject.is_none() {
                     blobs.push((hash_object::<H>(ObjectKind::Blob, b"")?, b""));
                 }
                 if let Some((base, ours)) = &sides.conflict {
@@ -586,35 +586,57 @@ pub(super) fn publish<H: HashKind>(
         };
         updates.push(&change.name, action);
     }
+    let mut trees = SparseTrees::new(store);
+    let mut cache = None;
+    let mut incoming = None;
+    let mut merged_root = None;
+    if reconstruct || fallback.is_some() {
+        use fori_index::Edit;
+        // These blobs are verified and committed with their trees after index validation.
+        trees.leaves.extend(blobs.iter().map(|(id, _)| *id));
+        if let Some(edits) = ancestor {
+            let index = fori_index::Index::empty();
+            let base = index.splice(&edits, &Default::default())?;
+            fori_diff::trees_for_splice(&trees, &base)?;
+        }
+        for edits in [&mut incoming_edits, &mut merged_edits] {
+            edits.sort_unstable_by_key(|edit| match edit {
+                Edit::Put(entry) => entry.path,
+                Edit::Remove(path) | Edit::Stat(path, _) => *path,
+            });
+        }
+        incoming = Some(mail_index(&trees, &incoming_edits)?);
+        if !merged_edits.is_empty() {
+            // Git checks out the complete merge before replacing conflict paths with stages.
+            let merged = locked.base().index.splice(&merged_edits, &Default::default())?;
+            let (id, payload) = fori_diff::trees_for_splice(&trees, &merged)?;
+            let mut tree = fori_index::Index::checkout_cache(&payload, merged.len(), id)?;
+            for change in changes {
+                if change.sides.as_ref().is_some_and(|s| s.conflict.is_some()) {
+                    tree.invalidate(&change.name);
+                }
+            }
+            let mut encoded = Vec::new();
+            tree.encode(&mut encoded)?;
+            cache = Some(encoded);
+            merged_root = Some(id);
+        }
+    }
     let checked = locked.check(ctx, updates)?;
     let mut replaced = false;
     let edit = || {
-        let mut tx = store.transaction();
         for (expected, bytes) in blobs {
-            if tx.write(ObjectKind::Blob, bytes)? != expected {
+            if trees.pending.get_mut().write(ObjectKind::Blob, bytes)? != expected {
                 return Err(Error::corrupt("patch object changed"));
             }
         }
-        if additions {
-            tx.write(ObjectKind::Tree, b"")?;
+        trees.commit()?;
+        if let Some(bytes) = incoming {
+            crate::effects::sequence::Apply::save(ctx, "patch-merge-index", &bytes)?;
         }
-        tx.commit()?;
-        if additions || fallback.is_some() {
-            use fori_index::Edit;
-            for edits in [&mut incoming_edits, &mut merged_edits] {
-                edits.sort_unstable_by_key(|edit| match edit {
-                    Edit::Put(entry) => entry.path,
-                    Edit::Remove(path) | Edit::Stat(path, _) => *path,
-                });
-            }
-            save_mail_index(ctx, store, &incoming_edits)?;
-            if !merged_edits.is_empty() {
-                let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-                let merged = base.index.splice(&merged_edits, &Default::default())?;
-                let (root, _) = crate::stage::build_trees(store, &merged)?;
-                let labels = fallback.map(|subject| [b"constructed fake ancestor".as_slice(), b"HEAD", subject]);
-                crate::effects::sequence::auto_merge(ctx, store, root, labels)?;
-            }
+        if let Some(id) = merged_root {
+            let labels = fallback.map(|subject| [b"constructed fake ancestor".as_slice(), b"HEAD", subject]);
+            crate::effects::sequence::auto_merge(ctx, store, id, labels)?;
         }
         let written =
             if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
@@ -623,7 +645,7 @@ pub(super) fn publish<H: HashKind>(
         Ok(written)
     };
     if opts.target == Target::Both {
-        let result = checked.publish_paths(ctx, edit);
+        let result = checked.publish_paths_with_tree(ctx, cache.as_deref(), None::<fn(&[u8]) -> bool>, edit);
         if replaced && result.is_err() {
             advise(changes, opts.am);
         }

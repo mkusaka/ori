@@ -403,8 +403,8 @@ fn process(
         let patches = series;
         status = if let Some(ctx) = ctx {
             match ctx.repo.layout.format {
-                Format::Sha1 => execute::<Sha1>(ctx, opts, &patches)?,
-                Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
+                Format::Sha1 => execute::<Sha1>(ctx, opts, &patches, None)?,
+                Format::Sha256 => execute::<Sha256>(ctx, opts, &patches, None)?,
             }
         } else {
             if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
@@ -435,6 +435,7 @@ struct Plan {
     completed: usize,
     failed: bool,
     rejected_base: bool,
+    progress: mail::Progress,
     whitespace: Vec<u8>,
     notes: Vec<u8>,
     results: Vec<u8>,
@@ -525,13 +526,21 @@ impl Plan {
         }
         let mode = p.after.or(prior).unwrap_or(0o100644);
         if let Some(store) = store
-            && (p.old.is_some() || add_add && opts.mail_subject.is_none())
+            && (p.old.is_some() || add_add && (opts.mail_subject.is_none() || before.is_some() && Some(mode) == prior))
             && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts, self)?
         {
             if verbose && !opts.check {
                 writeln!(self.results, "Applied patch {path} cleanly.").map_err(crate::output_error)?;
             }
             self.errors = self.errors.saturating_add(merged.errors);
+            if opts.mail_subject.is_some()
+                && (add_add || p.old == p.new)
+                && before.is_some()
+                && prior == Some(mode)
+                && merged.sides.incoming == data
+            {
+                return Ok(());
+            }
             return self.record(p, before, merged.data, mode, Some(merged.sides));
         }
         if self.rejected_base {
@@ -870,7 +879,12 @@ fn sparse_plan<H: HashKind>(
     }
     Ok(sparse)
 }
-fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[parse::Patch<'_>]) -> Result<ExitStatus> {
+fn execute<H: HashKind>(
+    ctx: &Context<'_>,
+    mut options: Options,
+    patches: &[parse::Patch<'_>],
+    progress: Option<&mut mail::Progress>,
+) -> Result<ExitStatus> {
     let root = if options.target == Target::Cached && !options.reject { &ctx.cwd } else { ctx.root()? };
     let mut index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
@@ -982,6 +996,11 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     // A failed reconstruction leaves the original ancestor available to am --retry.
     if plan.rejected_base {
         index::ancestor::<H>(ctx, None, patches)?;
+    }
+    if let Some(progress) = progress
+        && !plan.failed
+    {
+        *progress = std::mem::take(&mut plan.progress);
     }
     // Rerere needs both the published stages and worktree conflict markers.
     let rerere = target != Target::Cached

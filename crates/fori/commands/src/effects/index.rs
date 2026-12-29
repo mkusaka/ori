@@ -697,7 +697,7 @@ impl<H: HashKind> CheckedIndex<H> {
         })
     }
 
-    fn publish_paths_with_tree(
+    pub(crate) fn publish_paths_with_tree(
         mut self,
         ctx: &Context<'_>,
         tree: Option<&[u8]>,
