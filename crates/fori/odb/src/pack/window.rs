@@ -60,10 +60,20 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
         const PAGE: usize = 4096;
         const SCAN: usize = 65536;
         let sequential = used != 0 && skip.saturating_sub(used as u64) < PAGE as u64;
-        let backward = used != 0 && pos < w.start && w.start - pos < w.bytes.capacity() as u64;
+        let backward = used != 0 && pos < w.start && w.start - pos < w.bytes.capacity().min(SCAN) as u64;
         let tail = w.start.saturating_add(used as u64) == self.region.end;
-        let scan = w.bytes.capacity() >= SCAN || sequential || backward && tail && used == PAGE;
-        let mut start = if scan && backward {
+        // Two adjacent backwards misses establish a descending walk even away from EOF.
+        let descending = backward
+            && w.previous.as_ref().is_some_and(|(start, _)| *start > w.start && *start - w.start <= (2 * PAGE) as u64);
+        // A large allocation from an earlier scan is not evidence of locality after a jump.
+        let nearby = used != 0 && w.start.abs_diff(pos) <= (2 * SCAN) as u64;
+        let scan =
+            sequential || nearby && w.bytes.capacity() >= SCAN || backward && used == PAGE && (tail || descending);
+        // A subtree can precede its blobs. Keep the higher span across a descending scan.
+        let keep_scan = scan && backward && w.start >= SCAN as u64 && self.region.end > (2 * SCAN) as u64;
+        let mut start = if keep_scan {
+            w.start - SCAN as u64
+        } else if scan && backward {
             // Leave a page ahead for this object and cover earlier siblings.
             pos.saturating_sub((SCAN - PAGE) as u64)
         } else if !scan && backward && tail {
@@ -84,19 +94,26 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             start = SCAN as u64;
             capacity = self.region.end as usize - SCAN;
             w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
-        } else if scan {
+        } else if scan && !keep_scan {
             w.previous = None;
-        } else if used == PAGE && (pos < w.start || w.previous.is_some()) {
+        } else if keep_scan || used == PAGE && (pos < w.start || w.previous.is_some()) {
             // Comparing two trees can alternate repeatedly between two pages.
-            // Keep the last complete page only after the first backward jump.
             let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
             std::mem::swap(old, &mut w.bytes);
             std::mem::swap(old_start, &mut w.start);
         }
         loop {
-            w.bytes.clear();
-            w.bytes.reserve_exact(capacity);
-            rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
+            if w.bytes.capacity() > capacity {
+                // spare_capacity would read the full allocation, even for one random header.
+                w.bytes.resize(capacity, 0);
+                let n =
+                    rustix::io::pread(self.region.file, &mut w.bytes[..], start).inspect_err(|_| w.bytes.clear())?;
+                w.bytes.truncate(n);
+            } else {
+                w.bytes.clear();
+                w.bytes.reserve_exact(capacity);
+                rustix::io::pread(self.region.file, rustix::buffer::spare_capacity(&mut w.bytes), start)?;
+            }
             // Never expose trailer bytes or growth past the pinned end.
             w.bytes.truncate(usize::try_from(self.region.end - start).unwrap_or(usize::MAX));
             w.start = start;
@@ -157,6 +174,47 @@ fn alternating_batch_reads_keep_the_promoted_prefix() -> io::Result<()> {
         let tail = window.previous.as_ref().map(|(start, bytes)| (*start, bytes.len()));
         assert_eq!(tail, (end <= 131072).then_some((65536, end as usize - 65536)));
     }
+    Ok(())
+}
+
+#[test]
+fn scan_windows_shrink_on_distant_probes_and_resume_in_both_directions() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let end = file.metadata()?.len();
+    let mut window = Window::<Sha1>::default();
+    let mut expected = [0; 64];
+    let mut actual = [0; 64];
+    let mut probe = |pos, size| -> io::Result<()> {
+        file.read_exact_at(&mut expected, pos)?;
+        window.cursor(Id::null(), Region { file: &file, pos, end }).read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+        assert_eq!(window.bytes.len(), size, "probe at {pos}");
+        Ok(())
+    };
+    probe(12, 4096)?;
+    probe(4200, 65536)?;
+    probe(300_000, 4096)?;
+    probe(20_000, 4096)?;
+    probe(300_000, 4096)?;
+    probe(303_200, 65536)?;
+    // A fresh descending walk need not start on the last page of the pack.
+    window = Window::default();
+    for pos in [200_000, 197_000, 194_000, 191_000, 150_000] {
+        file.read_exact_at(&mut expected, pos)?;
+        window.cursor(Id::null(), Region { file: &file, pos, end }).read_exact(&mut actual)?;
+        assert_eq!(actual, expected);
+    }
+    assert_eq!(window.bytes.len(), 65536);
+    assert!(window.start < 150_000);
+    let split = window.start + 65536;
+    assert_eq!(window.previous.as_ref().map(|(start, _)| *start), Some(split));
+    file.read_exact_at(&mut expected, split - 20)?;
+    window.cursor(Id::null(), Region { file: &file, pos: split - 20, end }).read_exact(&mut actual)?;
+    assert_eq!(actual, expected);
+    assert_eq!(window.start, split);
     Ok(())
 }
 

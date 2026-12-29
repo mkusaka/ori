@@ -357,13 +357,19 @@ def service_report(jobs):
                 print('\n### Single-service wall gaps by job')
                 print('Median paired fori − Git ms. Outside = command wall minus one nested service lifetime, '
                       'not client CPU. Medians need not add up.\n')
-                print('|Job|Operation|Pairs|Wall|Service|Outside|95% outside|Before|After|')
-                print('|---|---|---:|---:|---:|---:|---|---:|---:|')
+                print('|Job|Operation|Pairs|Wall|Service|Outside|95% outside|Before|After|Closure visits (untimed)|')
+                print('|---|---|---:|---:|---:|---:|---|---:|---:|---|')
                 printed = True
             prefix = f'|{i}|{cell(name)}|{len(pairs)}|'
+            visits = row.get('closure_objects')
+            closure = '—'
+            if visits is not None:
+                if not isinstance(visits, list) or any(type(v) is not int or v < 0 for v in visits):
+                    raise ValueError(f'invalid closure counts for {name}')
+                closure = ' + '.join(map(str, visits)) or 'no event'
             if any(p[s].get('server_calls') != 1 or not 0 < p[s].get('server_ns', 0) <= p[s]['wall_ns']
                    for p in pairs for s in 'ab'):
-                print(prefix + '—|—|—|requires one nested service per arm|—|—|')
+                print(prefix + f'—|—|—|requires one nested service per arm|—|—|{closure}|')
                 continue
 
             def gaps(key):
@@ -380,7 +386,7 @@ def service_report(jobs):
                 if not all('before_server_ns' in p[s] and valid_service_split(p[s]) for p in pairs for s in 'ab'):
                     raise ValueError(f'inconsistent service intervals for {name}')
                 split = '|'.join(f'{stats.median(gaps(k)):.3f}' for k in phases)
-            print(f'{prefix}{fields}|{verdict(boot)[0]}|{split}|')
+            print(f'{prefix}{fields}|{verdict(boot)[0]}|{split}|{closure}|')
 
 
 def main():
