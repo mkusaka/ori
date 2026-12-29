@@ -147,8 +147,10 @@ class MixedJobs(unittest.TestCase):
         job = workflow.split('\n  sequence:', 1)[1].split('\n  kills:', 1)[0]
         setup, *steps = job.split('      - name: ')
         self.assertIn('id: clients', setup)
-        trial = setup.split('-xf clients.tar', 1)[1]
-        self.assertEqual(trial.strip().splitlines()[0], 'bash crates/fori/ci/upstream.sh --verify')
+        trial = setup.split('transfer.sh restore-sequence clients.tar', 1)[1]
+        self.assertIn('test -x "$HOME/fori-work/fori"', trial)
+        transfer = (Path(__file__).resolve().parents[2] / 'ci/transfer.sh').read_text()
+        self.assertIn('bash crates/fori/ci/upstream.sh --verify', transfer)
         self.assertEqual(len(steps), 8)
         for index in range(4):
             pair = f'matrix.pairs[{index}]'
