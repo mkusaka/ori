@@ -214,9 +214,7 @@ pub(crate) fn forget(ctx: &Context<'_>) -> Result<()> {
     if !dir.try_exists().map_err(|e| fori_core::Error::io("stat", &dir, e))? {
         return Ok(());
     }
-    check_journal(&dir, None)?;
-    cleanup::remove(["todo", "head", "opts", "abort-safety"].map(|name| dir.join(name)))?;
-    std::fs::remove_dir(&dir).map_err(|e| fori_core::Error::io("remove", dir, e))
+    cleanup::retire(&dir, Some(&["todo", "head", "opts", "abort-safety"]))
 }
 
 pub(crate) fn set_operation<H: HashKind>(

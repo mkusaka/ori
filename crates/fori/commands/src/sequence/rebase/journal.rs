@@ -79,7 +79,18 @@ impl Journal {
             text.push(b'\n');
             ends.push(text.len());
             if let Some(names) = branches.get(&id) {
-                for name in names.iter().rev() {
+                for (name, occupied) in names.iter().rev() {
+                    if let Some(path) = occupied {
+                        text.extend_from_slice(b"# Ref ");
+                        text.extend_from_slice(name);
+                        text.extend_from_slice(b" checked out at '");
+                        fori_diff::quote_path(&mut text, path.as_os_str().as_encoded_bytes(), false);
+                        text.extend_from_slice(b"'\n");
+                        if let Some(end) = ends.last_mut() {
+                            *end = text.len();
+                        }
+                        continue;
+                    }
                     text.extend_from_slice(b"update-ref ");
                     text.extend_from_slice(name);
                     text.extend_from_slice(b"\n\n");
@@ -131,6 +142,13 @@ impl Journal {
         Ok(Self { text, ends, completed })
     }
     pub(super) fn resume<H: HashKind>(done: Vec<u8>, todo: &[u8]) -> Result<(Self, Vec<Step<H>>, usize)> {
+        Self::parse(done, todo, Id::parse)
+    }
+    pub(super) fn parse<H: HashKind>(
+        done: Vec<u8>,
+        todo: &[u8],
+        resolve: impl Fn(&[u8]) -> Result<Id<H>>,
+    ) -> Result<(Self, Vec<Step<H>>, usize)> {
         let mut ends = Vec::new();
         let mut offset = 0usize;
         for line in done.split_inclusive(|b| *b == b'\n') {
@@ -155,7 +173,7 @@ impl Journal {
                 // user has chosen the replacement HEAD and edited todo.
                 _ if paused => (),
                 Some(op @ (b"pick" | b"p" | b"edit" | b"e")) => {
-                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
+                    let id = resolve(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
                     ids.push(Step { id, mode: Mode::Pick });
                     paused = matches!(op, b"edit" | b"e");
                 }
@@ -164,7 +182,7 @@ impl Journal {
                     if mode == Mode::Squash && ids.is_empty() && completed == 0 {
                         return Err(Error::invalid("cannot squash without a previous commit"));
                     }
-                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
+                    let id = resolve(fields.next().ok_or_else(|| Error::invalid("missing todo commit"))?)?;
                     ids.push(Step { id, mode });
                 }
                 Some(b"fixup" | b"f") => {
@@ -179,12 +197,12 @@ impl Journal {
                     } else {
                         Mode::Fixup
                     };
-                    ids.push(Step { id: Id::parse(name)?, mode });
+                    ids.push(Step { id: resolve(name)?, mode });
                 }
                 Some(b"exec" | b"x" | b"drop" | b"d" | b"update-ref" | b"u") if fields.next().is_some() => {}
                 Some(b"noop" | b"break" | b"b" | b"label" | b"l" | b"reset" | b"t") => {}
                 Some(b"merge" | b"m") if matches!(fields.next(), Some(b"-C" | b"-c")) => {
-                    let id = Id::parse(fields.next().ok_or_else(|| Error::invalid("missing merge source"))?)?;
+                    let id = resolve(fields.next().ok_or_else(|| Error::invalid("missing merge source"))?)?;
                     ids.push(Step { id, mode: Mode::Merge });
                 }
                 _ => return Err(Error::unsupported("rebase todo command")),
@@ -276,6 +294,7 @@ impl Journal {
         ctx: &Context<'_>,
         objects: &ObjectStore<H>,
         minimum: usize,
+        onto: Id<H>,
     ) -> Result<Edited<(Self, Vec<Step<H>>)>> {
         let len = self.ends.last().copied().unwrap_or_default();
         let full = match super::edit::initial(ctx, objects, &self.text, len, minimum)? {
@@ -287,6 +306,17 @@ impl Journal {
             eprintln!("error: nothing to do");
             return Ok(Edited::Cancelled);
         }
+        // A lone merge of an existing ancestor creates no commit and needs no message.
+        let (op, name) = super::edit::word(full.trim_ascii());
+        let full = if op == b"merge"
+            && !name.iter().any(u8::is_ascii_whitespace)
+            && let Ok(side) = crate::ranges::commit(ctx, objects, name)
+            && crate::ranges::history(ctx, objects)?.is_ancestor(side, onto)?
+        {
+            b"noop\n".to_vec()
+        } else {
+            full
+        };
         let (journal, ids, _) = Self::resume(Vec::new(), &full)?;
         Ok(Edited::Ready((journal, ids)))
     }
@@ -348,7 +378,9 @@ impl Pause {
         minimum: usize,
     ) -> Result<Self> {
         let mut patch = Vec::new();
-        LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
+        if fori_history::Commit::<H>::parse(raw)?.parents().next().is_some() {
+            LogDiff::parse(ctx, &["-p".into()])?.render(objects, minimum, Some(base), tree, &mut patch)?;
+        }
         Ok(Self { author: Self::author(raw), patch })
     }
     pub(super) fn author(raw: &[u8]) -> Vec<u8> {

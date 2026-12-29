@@ -25,6 +25,7 @@ pub(super) struct Resume<H: HashKind> {
     pub rewritten: Vec<u8>,
     pub folding: Vec<Id<H>>,
     pub resolved: Option<Id<H>>,
+    pub retry: Option<super::fold::Messages>,
 }
 
 pub(super) fn autostash<H: HashKind>(ctx: &Context<'_>) -> Result<Option<Id<H>>> {
@@ -43,7 +44,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             return Err(Error::invalid("The --edit-todo action can only be used during interactive rebase."));
         }
         // Never treat an ordinary am session as a rebase.
-        if !matches!(command, b"--abort" | b"--quit" | b"--skip" | b"--continue") {
+        if !matches!(command, b"--abort" | b"--quit" | b"--skip" | b"--continue" | b"--show-current-patch") {
             return Err(Error::unsupported("apply backend rebase recovery"));
         }
     }
@@ -56,7 +57,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return super::edit::ongoing::<H>(ctx, &required("git-rebase-todo")?);
     }
     if command == b"--show-current-patch" {
-        let args = ["REBASE_HEAD".into(), "--".into()];
+        let source = if apply {
+            Id::<H>::parse(required("original-commit")?.trim_ascii_end())?.to_string()
+        } else {
+            "REBASE_HEAD".to_owned()
+        };
+        let args = [source.into(), "--".into()];
         fori_core::trace::builtin("show", &args);
         return crate::log::show(ctx, &args);
     }
@@ -174,7 +180,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         }
     }
     let done = read(&dir, "done")?;
-    let mut todo = required("git-rebase-todo")?;
+    let todo = required("git-rebase-todo")?;
     let dropped = read(&dir, "dropped")?.is_some();
     if dropped || done.is_none() {
         // A rejected first edit stops after detaching, before writing done.
@@ -183,12 +189,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             eprintln!("{}", super::missing::ADVICE);
             return Ok(ExitStatus::Failure);
         }
-        todo = super::edit::render(ctx, &objects, &todo, None)?;
     }
-    let (journal, ids, completed) = Journal::resume::<H>(done.unwrap_or_default(), &todo)?;
+    let (journal, ids, completed) = Journal::parse(done.unwrap_or_default(), &todo, |name| {
+        Id::parse(name).or_else(|_| crate::ranges::commit(ctx, &objects, name))
+    })?;
     if dropped {
         journal.begin(ctx)?;
-        if super::missing::rejected(ctx, &objects, &required("git-rebase-todo.backup")?, &todo)? {
+        let expanded = super::edit::render(ctx, &objects, &todo, None)?;
+        if super::missing::rejected(ctx, &objects, &required("git-rebase-todo.backup")?, &expanded)? {
             return Ok(ExitStatus::Failure);
         }
         state::discard(ctx, "rebase-merge/dropped")?;
@@ -219,7 +227,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         force: signoff || author_date,
         root: sentinel == Some(tip),
         strategy: crate::sequence::strategy::Strategy::load(&dir)?,
-        commit_hook: super::has_hook(ctx, "post-commit")?,
+        commit_hook: super::has_hook(ctx, "post-commit")? || super::has_hook(ctx, "prepare-commit-msg")?,
         quiet: read(&dir, "quiet")?.is_some(),
         verbose: read(&dir, "verbose")?
             .map(|_| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()]))
@@ -283,6 +291,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         if !skip && tree != base && ids.iter().any(|s| s.mode == super::fold::Mode::Merge) { Id::null() } else { tip };
     let mut chain =
         prepare(ctx, &machine, &request, Ready { tip: placeholder, tree: base }, pending, (&ids, &journal), base)?;
+    if fixups.is_none()
+        && ids.first().is_some_and(|s| s.mode.edits_fold())
+        && ids.get(1).is_some_and(|s| {
+            matches!(
+                s.mode,
+                super::fold::Mode::Squash
+                    | super::fold::Mode::Fixup
+                    | super::fold::Mode::Replace
+                    | super::fold::Mode::EditFixup
+            )
+        })
+    {
+        super::fold::resume(&objects, tip, b"", &mut chain.picks, crate::config::editor::comment(ctx)?)?;
+    }
+    let mut retry = None;
     if amend.is_none()
         && let Some(fixups) = fixups.as_deref()
         && let Some(pick) = chain.picks.first_mut()
@@ -290,21 +313,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     {
         // A checkout obstruction reschedules the command after it has
         // already joined the current combination message.
-        let previous = required("message-squash")?;
-        let number = fixups.split_inclusive(|b| *b == b'\n').count().saturating_add(2);
-        let (_, parts) = previous
-            .split_at_checked(
-                previous.iter().position(|&b| b == b'\n').ok_or_else(|| Error::invalid("invalid squash message"))?,
-            )
-            .ok_or_else(|| Error::invalid("invalid squash message"))?;
-        pick.plan.text = [
-            format!("# This is a combination of {number} commits.").as_bytes(),
-            parts.trim_ascii_end(),
-            format!("\n\n# This is the commit message #{number}:\n\n").as_bytes(),
-            pick.plan.text.trim_ascii_end(),
-            b"\n",
-        ]
-        .concat();
+        let messages = super::fold::retry_squash(&objects, tip, fixups, pick.source)?;
+        pick.plan.text = messages.render(crate::config::editor::comment(ctx)?);
+        retry = Some(messages);
         pick.mode = super::fold::Mode::CombinedSquash;
     }
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
@@ -386,6 +397,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         &request,
         super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels, notes },
         journal,
-        Some(Resume { onto, completed, skip: skip && !finish_fold, rewritten, folding, resolved }),
+        Some(Resume { onto, completed, skip: skip && !finish_fold, rewritten, folding, resolved, retry }),
     )
 }

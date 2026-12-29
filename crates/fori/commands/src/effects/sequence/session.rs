@@ -14,8 +14,7 @@ impl RebaseDir {
     }
     pub(crate) fn finish_saved(ctx: &Context<'_>) -> Result<()> {
         let Self(dir) = Self::at(ctx);
-        super::discard(ctx, "rebase-merge/autostash")?;
-        fs::remove_dir(&dir).map_err(|e| Error::io("remove", dir, e))
+        super::cleanup::retire(&dir, Some(&["autostash"]))
     }
 }
 

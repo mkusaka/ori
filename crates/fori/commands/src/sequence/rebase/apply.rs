@@ -35,11 +35,8 @@ impl<H: HashKind> Session<'_, H> {
         if next == 0 || next > last || last > 9999 {
             return Err(Error::unsupported("apply mail numbering"));
         }
-        if !required("apply-opt")?.trim_ascii().is_empty()
-            || read(dir, "autostash")?.is_some()
-            || crate::rerere::enabled(ctx)?
-            || ctx.repo.config.boolean("commit.gpgsign", false)?
-        {
+        let saved = saved::<H>(ctx, dir)?;
+        if !required("apply-opt")?.trim_ascii().is_empty() || ctx.repo.config.boolean("commit.gpgsign", false)? {
             return Err(Error::unsupported("apply rebase options"));
         }
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -76,7 +73,7 @@ impl<H: HashKind> Session<'_, H> {
             opts: Options { mail: true, signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"), ..Default::default() },
             minimum,
             strategy: merge::settings(&ctx.repo.config)?,
-            rerere: false,
+            rerere: crate::rerere::enabled(ctx)?,
         };
         let attrs = fori_index::Image::empty();
         let mut integrate = merge::replay_trees(&ctx.repo, objects, &attrs, base)?;
@@ -126,6 +123,9 @@ impl<H: HashKind> Session<'_, H> {
             let candidate = crate::commit::prepare(ctx, objects, false)?;
             if candidate.tree != base {
                 return Err(Error::invalid("index changed during rebase"));
+            }
+            if machine.rerere {
+                crate::rerere::record::<H>(ctx)?;
             }
             tip = publish(ctx, &machine, &action, tip, base, author, &text)?;
         }
@@ -180,10 +180,26 @@ impl<H: HashKind> Session<'_, H> {
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
+        if let Some(saved) = saved {
+            saved.apply_detached(ctx)?;
+        }
         state::retire_rebase(dir)?;
         Ok(ExitStatus::Success)
     }
 }
+fn saved<H: HashKind>(ctx: &Context<'_>, dir: &Path) -> Result<Option<crate::pull::autostash::Saved<H>>> {
+    read(dir, "autostash")?
+        .map(|raw| crate::pull::autostash::Saved::resume(ctx, Id::parse(raw.trim_ascii_end())?))
+        .transpose()
+}
+
+pub(super) fn finish<H: HashKind>(ctx: &Context<'_>, dir: &Path) -> Result<()> {
+    if let Some(saved) = saved::<H>(ctx, dir)? {
+        saved.apply_detached(ctx)?;
+    }
+    state::retire_rebase(dir)
+}
+
 fn publish<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,

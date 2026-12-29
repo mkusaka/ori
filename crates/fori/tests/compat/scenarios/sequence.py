@@ -2363,6 +2363,152 @@ def revert_draft(r):
     assert r.setup('log', '-1', '--format=%B').startswith(b'This reverts commit ')
 
 
+def apply_saved(mode, control):
+    def run(r):
+        divergence(r, True)
+        args = ['rebase', '--apply']
+        if mode == 'auto':
+            r.write('other', b'base')
+            r.setup('add', 'other')
+            r.setup('commit', '-qm', 'other')
+            r.write('other', b'dirty')
+            args.append('--autostash')
+        else:
+            r.setup('config', 'rerere.enabled', 'true')
+        yield step(*args, 'topic')
+        assert (r.root / '.git/rebase-apply/patch-merge-index').is_file()
+        if control == 'continue':
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+        yield step('rebase', '--' + control)
+        assert not (r.root / '.git/rebase-apply').exists()
+        if mode == 'auto':
+            assert (r.root / 'other').read_bytes() == b'dirty'
+    return run
+
+
+def am_nul_body(r):
+    divergence(r, False)
+    before = r.setup('rev-parse', 'HEAD')
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    mail = mail.replace(b'\n---\n', b'\nabc\0def\n---\n', 1)
+    yield step('am', data=mail)
+    assert r.setup('rev-parse', 'HEAD') == before
+    assert (r.root / '.git/rebase-apply/final-commit').read_bytes() == b'topic\n\nabc\0def\n'
+    yield step('am', '--abort')
+    assert not (r.root / 'topic').exists()
+
+
+def apply_auto_obstruction(r):
+    divergence(r, False)
+    r.write('file', b'dirty\n')
+    r.write('topic', b'block\n')
+    yield step('rebase', '--apply', '--autostash', 'topic')
+    assert (r.root / 'file').read_bytes() == b'dirty\n'
+    assert (r.root / 'topic').read_bytes() == b'block\n'
+    assert not (r.root / '.git/rebase-apply').exists()
+
+
+def am_fallback(r):
+    divergence(r, True)
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    yield step('am', '-3', data=mail)
+    assert (r.root / '.git/rebase-apply/patch-merge-index').is_file()
+    assert r.setup('show', 'AUTO_MERGE:file') == (r.root / 'file').read_bytes()
+    yield step('am', '--abort')
+
+
+def rebase_prepare_hook(veto):
+    def run(r):
+        divergence(r, False)
+        r.write('other', b'x')
+        r.setup('add', 'other')
+        r.setup('commit', '-qm', 'last')
+        hook = r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho "$2 $GIT_EDITOR" >>events\necho changed > "$1"\n' + (b'exit 1\n' if veto else b''))
+        hook.chmod(0o755)
+        yield step('rebase', '-i', 'topic')
+        if veto:
+            assert (r.root / '.git/rebase-merge/stopped-sha').exists()
+            hook.unlink()
+            yield step('rebase', '--continue')
+        else:
+            assert r.setup('log', '-2', '--format=%s') == b'changed\nchanged\n'
+            assert (r.root / 'events').read_bytes() == b'message :\n' * 2
+    return run
+
+
+def rebase_post_replace(r):
+    divergence(r, False)
+    r.write('other', b'x')
+    r.setup('add', 'other')
+    r.setup('commit', '-qm', 'last')
+    r.write('.git/hooks/post-commit', b'''#!/bin/sh
+test -e seen || {
+    touch seen && git update-ref HEAD "$(git commit-tree -m replacement -p HEAD^ HEAD^{tree})"
+}
+''').chmod(0o755)
+    yield step('rebase', '-i', 'topic')
+    assert r.setup('log', '-3', '--format=%s') == b'last\nreplacement\ntopic\n'
+
+
+def rebase_reword_hooks(r):
+    divergence(r, False)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo reword main > "$1"; :'
+    r.env['GIT_EDITOR'] = 'true'
+    for hook in ('pre-commit', 'prepare-commit-msg', 'commit-msg', 'post-commit', 'post-rewrite'):
+        r.write('.git/hooks/' + hook, b'#!/bin/sh\necho "${0##*/} $@ $GIT_EDITOR" >>events\n').chmod(0o755)
+    yield step('rebase', '-i', 'topic')
+    calls = (r.root / 'events').read_bytes()
+    assert b'prepare-commit-msg .git/COMMIT_EDITMSG commit HEAD true\n' in calls
+    assert calls.count(b'post-commit ') == 2
+
+
+def rebase_empty_rr(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    interrupted(r, 'rebase', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    yield step('rebase', '--continue')
+    assert (r.root / '.git/MERGE_RR').read_bytes() == b''
+
+
+def rebase_repaired_name(r):
+    divergence(r, False)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'echo bogus HEAD > "$1"; :'
+    interrupted(r, 'rebase', '-i', 'HEAD^')
+    r.write('.git/rebase-merge/git-rebase-todo', b'pick HEAD\n')
+    yield step('rebase', '--continue')
+    assert (r.root / '.git/rebase-merge/done').read_bytes() == b'pick HEAD\n'
+    assert (r.root / '.git/rebase-merge/patch').read_bytes() == b''
+
+
+def rebase_squash_obstruction(r):
+    divergence(r, False)
+    for path in ('b', 'c'):
+        r.write(path, b'new\n')
+        r.setup('add', path)
+        r.setup('commit', '-qm', path)
+    r.env['GIT_SEQUENCE_EDITOR'] = 'printf "edit main~2\\nsquash main~1\\npick main\\n" > "$1"; :'
+    r.setup('rebase', '-i', 'HEAD~3')
+    r.write('b', b'block')
+    interrupted(r, 'rebase', '--continue')
+    yield step('rebase', '--skip')
+    assert (r.root / '.git/rebase-merge/current-fixups').read_bytes().count(b'squash ') == 2
+
+
+def revert_cancel(r):
+    divergence(r, False)
+    r.env['GIT_EDITOR'] = 'false'
+    yield step('revert', '--edit', '--reference', 'HEAD')
+
+
+def amend_saved_author(r):
+    divergence(r, False)
+    r.env['GIT_AUTHOR_DATE'] = 'invalid'
+    yield step('commit', '--amend', '--no-gpg-sign', '-e')
+
+
 def rebase_resolution_hook(r):
     divergence(r, True)
     interrupted(r, 'rebase', 'topic')
@@ -2847,6 +2993,20 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-abort-untracked': rebase_abort_untracked,
          'sequence.rebase-broken-author': rebase_broken_author,
          'sequence.rebase-edited-author': rebase_edited_author, 'sequence.recursive-tree-base': recursive_tree_base,
+         **{'sequence.apply-saved-' + mode + '-' + cmd: apply_saved(mode, cmd)
+            for mode in ('auto', 'rerere') for cmd in ('continue', 'skip')},
+         'sequence.am-nul-body': am_nul_body,
+         'sequence.apply-auto-obstruction': apply_auto_obstruction,
+         'sequence.am-fallback': am_fallback,
+         'sequence.rebase-prepare-change': rebase_prepare_hook(False),
+         'sequence.rebase-prepare-veto': rebase_prepare_hook(True),
+         'sequence.rebase-post-replace': rebase_post_replace,
+         'sequence.rebase-reword-hooks': rebase_reword_hooks,
+         'sequence.rebase-empty-rr': rebase_empty_rr,
+         'sequence.rebase-repaired-name': rebase_repaired_name,
+         'sequence.rebase-squash-obstruction': rebase_squash_obstruction,
+         'sequence.revert-cancel': revert_cancel,
+         'sequence.amend-saved-author': amend_saved_author,
          'sequence.rebase-resolution-hook': rebase_resolution_hook,
          **{'sequence.rebase-chain-' + k: rebase_chain(k, skips) for k, skips in
             [('f1s3', 1), ('c1f3', 1), ('c1f3f2', 1), ('s1s0s2s0s3s0', 3), ('C1c2c3', 0), ('s1f2c3', 0)]},

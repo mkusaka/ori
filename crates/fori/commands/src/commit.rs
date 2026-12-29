@@ -393,17 +393,18 @@ fn record<H: HashKind>(
     } else {
         None
     };
-    let mut author = ctx.repo.config.author()?;
+    let mut author;
     let committer = ctx.repo.config.committer()?;
     let mut parents = Vec::new();
     let mut extra = Vec::new();
     if opts.amend {
         let commit = current.as_ref().ok_or_else(|| Error::invalid("You have nothing to amend."))?;
         parents.extend(commit.parents());
-        if !opts.reset_author {
-            author =
-                commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
-        }
+        author = if opts.reset_author {
+            ctx.repo.config.author()?
+        } else {
+            commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec()
+        };
         for header in commit.headers() {
             if ![b"tree".as_slice(), b"parent", b"author", b"committer", b"encoding", b"gpgsig", b"gpgsig-sha256"]
                 .iter()
@@ -413,6 +414,7 @@ fn record<H: HashKind>(
             }
         }
     } else {
+        author = ctx.repo.config.author()?;
         parents.extend(head.id);
         if let Some(raw) = merge {
             let tip =

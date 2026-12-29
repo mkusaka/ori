@@ -37,9 +37,12 @@ fn command<H: HashKind>(machine: &Replay<'_, H>, line: &[u8], out: &mut Vec<u8>)
         words = words.next().unwrap_or_default().splitn(2, space);
         name = words.next().ok_or_else(|| Error::invalid("missing todo commit"))?;
     }
-    let id = Id::<H>::parse(name)?;
-    let hex = id.hex();
-    out.extend_from_slice(revision::abbreviated(machine.objects, id, &hex, machine.minimum)?);
+    if let Ok(id) = Id::<H>::parse(name) {
+        let hex = id.hex();
+        out.extend_from_slice(revision::abbreviated(machine.objects, id, &hex, machine.minimum)?);
+    } else {
+        out.extend_from_slice(name);
+    }
     if let Some(rest) = words.next() {
         out.push(b' ');
         out.extend_from_slice(rest);
@@ -317,6 +320,10 @@ impl<H: HashKind> Resolution<H> {
         check_todo(ctx)?;
         if purpose != Purpose::CleanFold && config.boolean("commit.status", true)? {
             let start = template.len();
+            let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
+            if picking {
+                template.extend_from_slice(record::PICK_ADVICE);
+            }
             let hex = onto.hex();
             let short = revision::abbreviated(machine.objects, onto, &hex, machine.minimum)?;
             // Commit editor instructions and progress from Git builtin/commit.c and wt-status.c.
@@ -328,12 +335,12 @@ impl<H: HashKind> Resolution<H> {
                 template.extend_from_slice(who);
                 template.push(b'\n');
             }
-            if purpose != Purpose::Continue {
+            if picking || purpose != Purpose::Continue {
                 template.extend_from_slice(b"# Date:      ");
                 crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut template)?;
                 template.push(b'\n');
             }
-            if show_author || purpose != Purpose::Continue {
+            if show_author || picking || purpose != Purpose::Continue {
                 template.extend_from_slice(b"#\n");
             }
             template.extend_from_slice(b"# interactive rebase in progress; onto ");
@@ -371,22 +378,36 @@ impl<H: HashKind> Resolution<H> {
         } else {
             self.parent.map(|id| revision::tree(machine.objects, id, &mut Vec::new())).transpose()?
         };
+        let picking = machine.refs.resolve(fori_refs::RefName::new(b"CHERRY_PICK_HEAD")?)?.id.is_some();
         let candidate = commit::prepare(ctx, machine.objects, false)?;
         if candidate.tree != self.tree {
             return Err(Error::invalid("index changed during rebase"));
         }
         ctx.author_env = Some(commit::author_environment(&self.author)?);
+        let verify = self.purpose == Purpose::Reword;
+        if verify && ctx.commit_hook(Hook::PreCommit(&ctx.repo.layout.index_file), true)? == Outcome::Veto {
+            return Ok(None);
+        }
         let draft = crate::effects::message::Message::replay(ctx, &self.template)?;
-        if ctx.commit_hook(
-            Hook::PrepareMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?),
-            self.purpose != Purpose::CleanFold,
-        )? == Outcome::Veto
-        {
+        let hook = if verify {
+            Hook::ReuseMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?, std::ffi::OsStr::new("HEAD"))
+        } else {
+            Hook::PrepareMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?)
+        };
+        if ctx.commit_hook(hook, self.purpose != Purpose::CleanFold)? == Outcome::Veto {
             return Ok(None);
         }
         let mut edited = draft.read()?;
         if self.purpose != Purpose::CleanFold {
             edited = draft.edit(ctx, &edited)?;
+        }
+        if verify && super::has_hook(ctx, "commit-msg")? {
+            if ctx.commit_hook(Hook::CommitMessage(&ctx.repo.layout.index_file, draft.argument(ctx)?), true)?
+                == Outcome::Veto
+            {
+                return Ok(None);
+            }
+            edited = draft.read()?;
         }
         let mut text = Vec::new();
         editor::strip(&edited, Some(editor::comment(ctx)?), &mut text);
@@ -419,12 +440,13 @@ impl<H: HashKind> Resolution<H> {
         if machine.rerere {
             crate::rerere::record::<H>(ctx)?;
         }
-        ctx.hook(Hook::PostCommit)?;
+        ctx.commit_hook(Hook::PostCommit, self.purpose != Purpose::CleanFold)?;
         ctx.author_env = None;
         if self.purpose == Purpose::CleanFold {
             return Ok(Some(id));
         }
-        let author = if self.purpose == Purpose::Continue { super::identity(&self.author)?.0 } else { &self.author };
+        let author =
+            if self.purpose == Purpose::Continue && !picking { super::identity(&self.author)?.0 } else { &self.author };
         let mut subject = Vec::new();
         crate::pretty::commit_subject(&text, &mut subject);
         record::summary(ctx, machine.objects, old, self.tree, id, author, &subject)?;

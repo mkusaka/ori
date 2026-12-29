@@ -6,18 +6,23 @@ use fori_core::{Error, HashKind, Id, Result};
 use fori_refs::{Change, Expected, RefName, RefStore};
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) type Decorations<H> = BTreeMap<Id<H>, Vec<Vec<u8>>>;
+pub(super) type Decorations<H> = BTreeMap<Id<H>, Vec<(Vec<u8>, Option<std::path::PathBuf>)>>;
 pub(super) fn branches<H: HashKind>(
     ctx: &Context<'_>,
     store: &dyn RefStore<H>,
     ids: &[Id<H>],
+    current: &[u8],
+    interactive: bool,
 ) -> Result<Decorations<H>> {
     let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut branches = Decorations::new();
     ranges::ref_pages(store, b"refs/heads/", |page| {
         for row in page.rows() {
-            if selected.contains(&row.id) && in_use(ctx, store, row.name)?.is_none() {
-                branches.entry(row.id).or_default().push(row.name.to_vec());
+            if selected.contains(&row.id) && row.name != current {
+                let occupied = in_use(ctx, store, row.name)?.map(|(path, _)| path);
+                if interactive || occupied.is_none() {
+                    branches.entry(row.id).or_default().push((row.name.to_vec(), occupied));
+                }
             }
         }
         Ok(())

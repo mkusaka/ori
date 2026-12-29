@@ -28,12 +28,20 @@ fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8
     }
     let mut prepared = draft.read()?;
     if edit {
-        prepared = draft.edit(ctx, &prepared)?;
+        prepared = match draft.edit(ctx, &prepared) {
+            Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                eprintln!("error: {err}");
+                return Ok(None);
+            }
+            result => result?,
+        };
     }
     let mut cleaned = Vec::new();
     editor::strip(&prepared, if edit { Some(editor::comment(ctx)?) } else { None }, &mut cleaned);
     Ok(Some(cleaned))
 }
+
+pub(super) const PICK_ADVICE: &[u8] = b"#\n# It looks like you may be committing a cherry-pick.\n# If this is not correct, please run\n#\tgit update-ref -d CHERRY_PICK_HEAD\n# and try again.\n\n";
 
 fn template<H: HashKind>(
     ctx: &Context<'_>,
@@ -49,7 +57,7 @@ fn template<H: HashKind>(
     let pick = machine.action == Action::Pick;
     // Git builtin/commit.c and wt-status.c: editor instructions for a clean pick.
     if pick {
-        text.extend_from_slice(b"#\n# It looks like you may be committing a cherry-pick.\n# If this is not correct, please run\n#\tgit update-ref -d CHERRY_PICK_HEAD\n# and try again.\n\n");
+        text.extend_from_slice(PICK_ADVICE);
     }
     text.extend_from_slice(b"\n# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n#\n");
     if pick && let Some(end) = author.iter().rposition(|b| *b == b'>') {

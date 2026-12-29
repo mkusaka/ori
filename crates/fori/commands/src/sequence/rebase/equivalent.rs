@@ -22,7 +22,7 @@ pub(super) fn filter<H: HashKind>(
     upstream: Option<Id<H>>,
     ids: &mut Vec<Id<H>>,
 ) -> Result<()> {
-    let compare = upstream.filter(|_| !request.reapply && !request.keep_base);
+    let compare = upstream.filter(|_| !request.reapply);
     if ids.is_empty() || compare.is_none() && !request.discard_empty {
         return Ok(());
     }

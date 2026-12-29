@@ -202,7 +202,11 @@ pub(super) fn run<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     if control == Control::Skip && stopped.operation.is_none() && !stopped.safe {
-        return Err(Error::invalid("there is nothing to skip"));
+        eprintln!("error: there is nothing to skip");
+        if ctx.repo.config.boolean("advice.resolveconflict", true)? {
+            eprintln!("hint: have you committed already?\nhint: try \"git {} --continue\"", action.command());
+        }
+        return Err(Error::invalid(format!("{} failed", action.command())));
     }
     let resolution = stopped.operation.filter(|_| control == Control::Continue);
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;

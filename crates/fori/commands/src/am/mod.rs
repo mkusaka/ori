@@ -374,6 +374,37 @@ impl<H: HashKind> Session<'_, H> {
                 let status = match patch.apply_mail::<H>(ctx, subject)? {
                     MailResult::Direct(status) => status,
                     MailResult::ThreeWay(status) => {
+                        if status == ExitStatus::Failure && !self.state.quiet {
+                            let image = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+                            let mut paths = std::collections::BTreeMap::new();
+                            for slot in image.index.conflicts() {
+                                let entry = image.index.entry(slot)?;
+                                *paths.entry(entry.path).or_insert(0u8) |= 1u8 << entry.stage;
+                            }
+                            if !paths.is_empty() {
+                                ctx.line(b"Using index info to reconstruct a base tree...")?;
+                                for (&path, mask) in &paths {
+                                    if mask & 2 != 0 {
+                                        let mut line = b"M\t".to_vec();
+                                        fori_diff::quote_path(
+                                            &mut line,
+                                            path,
+                                            ctx.repo.config.boolean("core.quotepath", true)?,
+                                        );
+                                        ctx.line(&line)?;
+                                    }
+                                }
+                                ctx.line(b"Falling back to patching base and 3-way merge...")?;
+                                for (path, mask) in paths {
+                                    if mask & 12 == 12 {
+                                        ctx.line(&[b"Auto-merging ".as_slice(), path].concat())?;
+                                        let kind: &[u8] = if mask & 2 == 0 { b"add/add" } else { b"content" };
+                                        ctx.line(&[b"CONFLICT (", kind, b"): Merge conflict in ", path].concat())?;
+                                    }
+                                }
+                                eprintln!("error: Failed to merge in the changes.");
+                            }
+                        }
                         // A successful three-way fallback can produce exactly
                         // HEAD. Skip only this case, before commit hooks; an
                         // empty user resolution still needs explicit action.
@@ -428,6 +459,10 @@ impl<H: HashKind> Session<'_, H> {
             return Err(Error::invalid("No changes - did you forget to use 'git add'?"));
         }
         let committer = ctx.repo.config.committer()?;
+        if body.contains(&0) {
+            eprintln!("error: a NUL byte in commit log message not allowed.");
+            return Err(Error::invalid("failed to write commit object"));
+        }
         let bytes = fori_history::encode_commit(tree, self.head.as_slice(), &letter.author, &committer, body);
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
         let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();

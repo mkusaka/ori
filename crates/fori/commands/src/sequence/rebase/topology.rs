@@ -51,6 +51,7 @@ fn initial_join(journal: &Journal) -> Result<Option<&[u8]>> {
 }
 
 pub(super) fn links<'a, H: HashKind>(
+    ctx: &Context<'_>,
     journal: &'a Journal,
     store: &dyn RefStore<H>,
     objects: &ObjectStore<H>,
@@ -108,7 +109,17 @@ pub(super) fn links<'a, H: HashKind>(
                 continue;
             }
             b"reset" | b"t" => {
-                point = *labels.get(arg()?).ok_or_else(|| Error::invalid("unknown reset label"))?;
+                let key = arg()?;
+                let Some(&slot) = labels.get(key) else {
+                    if let Ok(rev) = crate::revision::resolve::<H>(ctx, key) {
+                        if objects.header(&rev.id)?.0 == fori_core::ObjectKind::Tree {
+                            return Err(Error::invalid(format!("object {} is a tree, not a commit", rev.id)));
+                        }
+                        return Err(Error::unsupported("reset to an external revision"));
+                    }
+                    return Err(Error::invalid(format!("could not resolve '{}'", String::from_utf8_lossy(key))));
+                };
+                point = slot;
                 continue;
             }
             b"merge" | b"m" => {
@@ -136,7 +147,7 @@ pub(super) fn links<'a, H: HashKind>(
                 Some(Join::Slots { base: a, other })
             }
             b"pick" | b"p" | b"edit" | b"e" => None,
-            b"noop" | b"drop" | b"d" | b"update-ref" | b"u" => continue,
+            b"noop" | b"drop" | b"d" | b"update-ref" | b"u" | b"exec" | b"x" => continue,
             _ => return Err(Error::unsupported("observed rebase graph")),
         };
         links.push(Link { parent: point, merge });
@@ -226,6 +237,7 @@ fn chain<H: HashKind>(objects: &ObjectStore<H>, selected: &BTreeSet<Id<H>>, mut 
 pub(super) fn generate<H: HashKind>(
     objects: &ObjectStore<H>,
     ids: &[Id<H>],
+    replay: &[Id<H>],
     head: Id<H>,
     join: Option<Id<H>>,
 ) -> Result<Vec<u8>> {
@@ -252,8 +264,10 @@ pub(super) fn generate<H: HashKind>(
     let main = chain(objects, &selected, if side.is_some() { first } else { head })?;
     let mut body = b"label onto\n\nreset onto\n".to_vec();
     let mut buf = Vec::new();
+    // Walk the full topology even when an equivalent patch drops a branch tip.
+    let replay: BTreeSet<_> = replay.iter().copied().collect();
     let mut picks = |out: &mut Vec<u8>, steps: &[Id<H>]| -> Result<()> {
-        for &id in steps {
+        for &id in steps.iter().filter(|id| replay.contains(*id)) {
             objects.read(&id, &mut buf)?;
             let commit = Commit::<H>::parse(&buf)?;
             out.extend_from_slice(b"pick ");
@@ -269,6 +283,11 @@ pub(super) fn generate<H: HashKind>(
         let shared = main.iter().zip(&other).take_while(|(a, b)| a == b).count();
         if main.len().saturating_add(other.len()).saturating_sub(shared).saturating_add(tail.len()) != ids.len() {
             return Err(Error::unsupported("complex rebase graph"));
+        }
+        if !other.iter().skip(shared).any(|id| replay.contains(id)) {
+            picks(&mut body, &main)?;
+            picks(&mut body, &tail)?;
+            return Ok(body);
         }
         let title = message::subject(tip.message());
         let label = title.strip_prefix(b"Merge branch '").and_then(|s| s.strip_suffix(b"'")).unwrap_or(b"side");

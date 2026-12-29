@@ -132,7 +132,6 @@ impl Mail {
 
 impl Series {
     fn open<H: HashKind>(&self, ctx: &Context<'_>, onto: Id<H>, signoff: bool) -> Result<()> {
-        Apply::create(ctx)?;
         let messages = self.mails.iter().map(|mail| &mail.raw).chain(&self.tail);
         for (i, raw) in messages.enumerate() {
             Apply::save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
@@ -210,7 +209,7 @@ impl<H: HashKind> Session<'_, H> {
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, machine.refs)?;
-        state::retire_rebase(dir)?;
+        super::finish::<H>(ctx, dir)?;
         Ok(ExitStatus::Success)
     }
 }

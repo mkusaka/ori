@@ -41,13 +41,7 @@ impl Apply {
         if !matches()? {
             return Err(bad());
         }
-        if quit {
-            for name in ["next", "last"] {
-                let path = state.0.join(name);
-                fs::remove_file(&path).map_err(|e| Error::io("remove am counter", path, e))?;
-            }
-        }
-        fs::remove_dir(&state.0).map_err(|e| Error::io("remove am directory", &state.0, e))?;
+        super::cleanup::retire(&state.0, Some(if quit { &["next", "last"] } else { &[] }))?;
         Ok(true)
     }
     pub(crate) fn create(ctx: &Context<'_>) -> Result<Self> {
@@ -96,11 +90,6 @@ impl Apply {
         Ok(files)
     }
     pub(crate) fn finish(self) -> Result<()> {
-        // Never recursively remove a peer's lock, including a new file
-        // created after this snapshot. A nonempty directory is an error.
-        for path in self.journal()? {
-            fs::remove_file(&path).map_err(|e| Error::io("remove am state", path, e))?;
-        }
-        fs::remove_dir(&self.0).map_err(|e| Error::io("finish am", self.0, e))
+        super::cleanup::retire_rebase(&self.0)
     }
 }

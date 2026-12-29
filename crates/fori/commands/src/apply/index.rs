@@ -310,8 +310,37 @@ pub(super) fn publish<H: HashKind>(
             check_entry()
         });
     }
+    let fallback = opts
+        .mail_subject
+        .as_deref()
+        .filter(|_| changes.iter().any(|c| c.sides.as_ref().is_some_and(|s| s.conflict.is_some())));
     let mut blobs = Vec::new();
+    let mut incoming_edits = Vec::new();
+    let mut merged_edits = Vec::new();
     for change in changes {
+        if fallback.is_some() {
+            // The mail index contains just the incoming paths. AUTO_MERGE
+            // instead overlays the conflict markers on the complete checkout.
+            if let Some((data, mode)) = &change.result {
+                let incoming = change.sides.as_ref().map_or(data.as_slice(), |s| s.incoming.as_slice());
+                let put = |id| {
+                    fori_index::Edit::Put(fori_index::Entry {
+                        path: &change.name,
+                        stage: 0,
+                        id,
+                        mode: *mode,
+                        flags: Default::default(),
+                        stat: Default::default(),
+                    })
+                };
+                incoming_edits.push(put(hash_object::<H>(ObjectKind::Blob, incoming)?));
+                let id = hash_object::<H>(ObjectKind::Blob, data)?;
+                merged_edits.push(put(id));
+                blobs.push((id, data.as_slice()));
+            } else {
+                merged_edits.push(fori_index::Edit::Remove(&change.name));
+            }
+        }
         let action = if let Some((data, mode)) = &change.result {
             if let Some(sides) = &change.sides {
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
@@ -350,6 +379,19 @@ pub(super) fn publish<H: HashKind>(
             }
         }
         tx.commit()?;
+        if let Some(subject) = fallback {
+            use crate::effects::sequence;
+            let index = fori_index::Index::empty();
+            let incoming = index.splice(&incoming_edits, &Default::default())?;
+            let (_, cache) = crate::stage::build_trees(store, &incoming)?;
+            let mut encoded = Vec::new();
+            incoming.write(Some(&cache), &mut encoded)?;
+            sequence::Apply::save(ctx, "patch-merge-index", &encoded)?;
+            let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+            let merged = base.index.splice(&merged_edits, &Default::default())?;
+            let (root, _) = crate::stage::build_trees(store, &merged)?;
+            sequence::auto_merge(ctx, store, root, Some([b"constructed fake ancestor", b"HEAD", subject]))?;
+        }
         let written =
             if opts.target == Target::Both { worktree(root, changes, &opts.prefix, true)? } else { Vec::new() };
         check_entry()?;

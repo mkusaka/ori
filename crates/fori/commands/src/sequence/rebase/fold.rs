@@ -143,7 +143,7 @@ impl Messages {
         self.parts.push((mode, msg.to_vec()));
     }
 
-    fn render(&self, prefix: &[u8]) -> Vec<u8> {
+    pub(super) fn render(&self, prefix: &[u8]) -> Vec<u8> {
         let mut text = prefix.to_vec();
         text.extend_from_slice(format!(" This is a combination of {} commits.\n", self.parts.len()).as_bytes());
         for (i, (mode, message)) in self.parts.iter().enumerate() {
@@ -209,10 +209,19 @@ pub(super) fn resume<H: HashKind>(
     picks: &mut [Pick<H>],
     prefix: &[u8],
 ) -> Result<()> {
+    let messages = previous(objects, base, prior)?;
+    let count = picks
+        .iter()
+        .take_while(|p| matches!(p.mode, Mode::Squash | Mode::Fixup | Mode::Replace | Mode::EditFixup))
+        .count();
+    combine_group(objects, messages, picks.split_at_mut(count).0, prefix)
+}
+
+fn previous<H: HashKind>(objects: &ObjectStore<H>, base: Id<H>, prior: &[u8]) -> Result<Messages> {
     let mut raw = Vec::new();
     objects.read(&base, &mut raw)?;
     let mut messages = Messages::new(Commit::<H>::parse(&raw)?.message());
-    for row in prior.split(|&b| b == b'\n') {
+    for row in prior.split(|&b| b == b'\n').filter(|_| !prior.is_empty()) {
         let (mode, hex) = if let Some(hex) = row.strip_prefix(b"fixup -c ") {
             (Mode::EditFixup, hex)
         } else if let Some(hex) = row.strip_prefix(b"fixup ") {
@@ -226,11 +235,20 @@ pub(super) fn resume<H: HashKind>(
         objects.read(&id, &mut raw)?;
         messages.push(mode, id, Commit::<H>::parse(&raw)?.message());
     }
-    let count = picks
-        .iter()
-        .take_while(|p| matches!(p.mode, Mode::Squash | Mode::Fixup | Mode::Replace | Mode::EditFixup))
-        .count();
-    combine_group(objects, messages, picks.split_at_mut(count).0, prefix)
+    Ok(messages)
+}
+
+pub(super) fn retry_squash<H: HashKind>(
+    objects: &ObjectStore<H>,
+    head: Id<H>,
+    prior: &[u8],
+    source: Id<H>,
+) -> Result<Messages> {
+    let mut messages = previous(objects, head, prior)?;
+    let mut raw = Vec::new();
+    objects.read(&source, &mut raw)?;
+    messages.push(Mode::Squash, source, Commit::<H>::parse(&raw)?.message());
+    Ok(messages)
 }
 
 fn replacement(msg: &[u8]) -> &[u8] {
