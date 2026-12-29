@@ -47,6 +47,13 @@ jobs:
           cp crates/fori/target/release/examples/official-wrapper "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
           tar -C "$ORI_WORK" -cf build.tar upstream git fori fori-http fori-tls
+      - name: Report the HTTP test certificate version
+        shell: bash
+        run: |
+          version=$(RANDFILE_PATH="$RUNNER_TEMP/.rnd" openssl req -config "$ORI_WORK/upstream/t/lib-httpd/ssl.cnf" \
+            -new -x509 -nodes -keyout /dev/null 2>/dev/null | openssl x509 -noout -text | awk '/Version:/ {print $2}')
+          [[ $version =~ ^[123]$ ]]
+          echo "HTTP test certificate version: $version"
       - name: Check Git using the HTTP and HTTPS remote helpers
         run: |
           export GIT_EXEC_PATH="$ORI_WORK/upstream" GIT_TEMPLATE_DIR="$ORI_WORK/upstream/templates/blt"

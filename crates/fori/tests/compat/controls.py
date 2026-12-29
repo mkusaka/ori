@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Run each mutation in a separate executable, against a real upstream."""
 import argparse
+import os
+import subprocess
+from unittest.mock import patch
 from pathlib import Path
 import shlex
 import sys
@@ -93,10 +96,89 @@ def linked_files(r):
     yield ('status','--porcelain=v2','-z'), b''
 
 
+def harness_controls(git):
+    import faults
+    import io_errors
+    import sequences
+
+    with tempfile.TemporaryDirectory() as td:
+        install = Path(td)/'fori-work/upstream-install'
+        (install/'bin').mkdir(parents=True)
+        (install/'bin/git').symlink_to(git)
+        env = dict(os.environ, HOME=td, RUNNER_TEMP=td, GIT_EXEC_PATH=str(install/'libexec/git-core'))
+
+        def verify():
+            return subprocess.run(['bash', 'crates/fori/ci/upstream.sh', '--verify'],
+                                  cwd=Path(__file__).resolve().parents[4], env=env, capture_output=True)
+
+        assert b'helper directory' in verify().stderr
+        helpers = install/'libexec/git-core'
+        helpers.mkdir(parents=True)
+        for helper in ('git-submodule', 'git-http-backend'):
+            (helpers/helper).symlink_to(git)
+        assert b'missing its info template' in verify().stderr
+        template = install/'share/git-core/templates/info/exclude'
+        template.parent.mkdir(parents=True)
+        template.touch()
+        assert verify().returncode == 0
+
+    unlink = ('unlink', 1, 'object')
+    rmdir = ('rmdir', 1, 'fanout')
+    assert io_errors.descriptor_free('prune-loose', [unlink, rmdir])
+    assert not io_errors.descriptor_free('prune-loose', [rmdir])
+    assert not io_errors.descriptor_free('prune-loose', [unlink, ('write', 1, 'file')])
+    assert not io_errors.descriptor_free('multi-pick', [unlink])
+    assert io_errors.descriptor_free('apply-link', [('rename', 1, 'pointer')])
+    assert not io_errors.descriptor_free('apply-link', [('rename', 1, 'other')])
+
+    os.environ['FORI_GIT'] = str(git)
+    opts = argparse.Namespace(upstream=git, fori=git, io_errors=False, probe=False)
+    for writer in ('sparse-set', 'multi-pick', 'rebase-ff', 'merge-driver', *getattr(faults.writers, 'STASH_POP', ())):
+        with patch('os.utime', wraps=os.utime) as touch:
+            faults.effect_trial(opts, writer, probe=True)
+        aged = {Path(call.args[0]).name for call in touch.call_args_list
+                if call.args[1:] == ((1000000000, 1000000000),)}
+        assert {'one', 'two'} <= aged and (writer != 'sparse-set' or 'file' in aged), writer
+    for writer in ('sparse-set', 'multi-pick'):
+        opts.effects = [writer]
+        missed = RuntimeError(('missed kill', ('openat', 138)))
+        for fresh, result, status in [('openat', None, 0), ('openat', missed, 1), ('rename', None, 1)]:
+            trials = [[('openat', 138)], missed, [(fresh, 137)], result]
+            with patch.object(faults, 'effect_trial', side_effect=trials) as trial, patch('builtins.print'):
+                assert faults.effects(opts) == status
+                if not status:
+                    assert trial.call_args.args[-1] == ('openat', 137)
+    with tempfile.TemporaryDirectory() as td:
+        repo = argparse.Namespace(base=Path(td))
+        path = repo.base/'a'
+        path.touch()
+        os.utime(path, (10, 10))
+        with patch('time.time_ns', return_value=10_990_000_000), patch('time.sleep') as pause:
+            for cmd in ('merge-recursive-theirs', 'status'):
+                sequences.pair_clock([repo], {'tree': '.', 'args': [cmd]})
+                pause.assert_called_once()
+                pause.reset_mock()
+            os.utime(path, (9, 9))
+            sequences.pair_clock([repo], {'tree': '.', 'args': ['status']})
+            pause.assert_not_called()
+
+    opts.trials = 3
+    for outcome in (True, False):
+        with patch.object(faults, 'attempt', side_effect=[False] * 3 + [outcome]) as attempt:
+            try:
+                assert faults.timed_kills(opts, faults.random.Random(42)) == 1 and outcome
+            except SystemExit as error:
+                assert not outcome and 'no timed kill' in str(error)
+            delays = [call.kwargs['delay'] for call in attempt.call_args_list]
+            assert delays[3] == min(delays[:3]) / 2
+    print('PASS installation, descriptor-free, non-racy writer and bounded replay controls')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream',required=True,type=binary)
     git = parser.parse_args().upstream
+    harness_controls(git)
     failed = False
     for change, wanted in [('stdout','stdout'),('exit','exit'),('reflog','logs/HEAD'),
                            ('table-log','reftable/'),('stat','stat'),('hook','events'),('lock','index.lock'),

@@ -615,6 +615,15 @@ def persistent_retirement(opts, site):
         r.git('fsck --full --strict')
 
 
+def descriptor_free(writer, events):
+    # Replacing a symlink publishes by rename without opening a file.
+    if writer == 'apply-link':
+        return events == [('rename', 1, 'pointer')]
+    # Pruning can also remove empty fanout directories.
+    ops = {event[0] for event in events}
+    return writer in writers.UNLINK_ONLY and 'unlink' in ops and ops <= {'unlink', 'rmdir'}
+
+
 def effects(opts, trial):
     import overlap
     failures = planned = passed = 0
@@ -642,8 +651,8 @@ def effects(opts, trial):
                     if writer == 'checkout-topic':
                         linked_checkout(opts)
                 trials = list(replays(writer, candidate))
-                ops = {event[0] for event, _, _ in trials}
-                if 'close' not in ops and ops != {'unlink'}:
+                events = [event for event, _, _ in trials]
+                if not any(op == 'close' for op, _, _ in events) and not descriptor_free(writer, events):
                     raise RuntimeError('no writable close to inject')
                 if writer == 'multi-pick' and sum(
                         op == 'rename' and path == '.git/sequencer/todo' for op, _, path in candidate) != 2:
