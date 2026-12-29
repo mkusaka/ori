@@ -93,7 +93,10 @@ refusals, not instructions to invoke another Git client.
   individual reads and transaction outcomes), `GIT_TRACE_CURL` (HTTP worker),
   `GIT_TRACE2`, `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` are diagnostic
   streams. Trace2 destinations and selectors use system/global `trace2.*`
-  settings or the corresponding environment variables. The command buffers
+  settings or the corresponding environment variables. Selected parameters
+  include common repository and command values, not `config.worktree`.
+  Early or limited queries may read configuration again for these diagnostics;
+  a failed lookup leaves only values already available. The command buffers
   records until it rules out refusal. The standalone client runs simple
   `version` and single-name `check-ref-format` aliases in a child of its own.
   Other built-in aliases and embedded drivers run in process. Shell and query

@@ -369,6 +369,17 @@ impl Config {
         config.append(command);
         config.expand_standalone()
     }
+    /// Values for an explicitly selected early trace, never command policy
+    /// or trace destinations. Discovery retains ownership and bare checks.
+    pub fn trace_values(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
+        match Repository::open(cwd, options, false, Selection::default(), Extensions::Trace) {
+            Ok(repo) => Ok(repo.config),
+            Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "not a git repository") => {
+                Self::standalone(cwd, options.overrides)
+            }
+            Err(e) => Err(e),
+        }
+    }
     /// Re-read only the primary sources for `config --no-includes`. Repository
     /// discovery and trust have already run with the normal include policy.
     pub fn unexpanded(cwd: &Path, args: &[OsString], repo: Option<&Repository>) -> Result<Self> {
@@ -598,6 +609,7 @@ fn files_payload_is_relative_to_common_directory() {
 #[derive(PartialEq)]
 enum Extensions {
     Standard,
+    Trace,
     RefDirs,
     Bootstrap,
     CompatReader,
@@ -762,6 +774,7 @@ impl Repository {
             if !nested
                 && !explicit
                 && f.root.is_none()
+                && extensions != Extensions::Trace
                 && let Some(report) = IMPLICIT_BARE.get()
             {
                 report(&protected, &f.git);
@@ -881,7 +894,7 @@ impl Repository {
         };
         let precious_objects = local.boolean("extensions.preciousobjects", false)?;
         let partial_clone = local.get("extensions.partialclone").map(Vec::from);
-        let per_tree = local.boolean("extensions.worktreeconfig", false)?;
+        let per_tree = extensions != Extensions::Trace && local.boolean("extensions.worktreeconfig", false)?;
         if per_tree {
             load(&mut local, Scope::Worktree, f.git.join("config.worktree"), selection)?
         }

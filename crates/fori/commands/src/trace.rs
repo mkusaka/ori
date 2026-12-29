@@ -3,7 +3,7 @@
 use fori_core::trace::target;
 
 use fori_core::{FileDigest, HashKind, Sha1, trace::Event};
-use fori_repo::{Config, Layout, Pattern, Scope};
+use fori_repo::{Config, DiscoverOptions, Layout, Pattern, Scope};
 use jiff::Timestamp;
 use std::path::Path;
 use std::{
@@ -37,6 +37,10 @@ fn setting(config: &Config, var: &str, key: &str) -> Option<String> {
             .find(|(src, k, _)| matches!(src.scope, Scope::System | Scope::Global) && *k == key.as_bytes())
             .and_then(|(_, _, v)| v.map(|b| String::from_utf8_lossy(b).into_owned()))
     })
+}
+
+fn selectors(value: &str) -> impl Iterator<Item = &str> {
+    value.split(',').map(str::trim_ascii).filter(|s| !s.is_empty())
 }
 
 fn enabled(value: &str) -> bool {
@@ -85,6 +89,7 @@ struct Session {
     main_thread: std::thread::ThreadId,
     worktree: Option<std::path::PathBuf>,
     hierarchy: String,
+    listed_params: bool,
     start: Instant,
     limit: usize,
     nesting: usize,
@@ -183,7 +188,7 @@ pub(super) fn legacy(message: std::fmt::Arguments<'_>) {
 }
 
 pub(super) fn local(config: &Config) {
-    with(|s| s.params(config, true));
+    with(|s| s.params(config, true, None));
 }
 
 pub(super) struct Setup<'a> {
@@ -194,21 +199,33 @@ pub(super) struct Setup<'a> {
 
 pub(super) fn implicit_bare(config: &Config, path: &Path) {
     if ACTIVE.get().is_none() {
-        begin(config, None, "");
+        begin(config, None, "", None);
     }
     with(|s| {
         s.observe(Event::Data { category: "setup", key: "implicit-bare-repository", value: &path.to_string_lossy() })
     });
 }
 
-pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
+pub(super) fn early(cwd: &Path, options: DiscoverOptions<'_>, name: &str) -> fori_core::Result<()> {
+    begin(&Config::early(cwd)?, None, name, Some((cwd, options)));
+    Ok(())
+}
+
+pub(super) fn begin(
+    config: &Config,
+    layout: Option<Setup<'_>>,
+    name: &str,
+    lookup: Option<(&Path, DiscoverOptions<'_>)>,
+) {
     if ACTIVE.get().is_some() {
         with(|s| {
             if let Some(layout) = layout {
                 s.repository(layout);
-                s.params(config, true);
             }
             s.name(name);
+            if !s.listed_params {
+                s.params(config, false, lookup);
+            }
         });
         return;
     }
@@ -259,6 +276,7 @@ pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
         main_thread: std::thread::current().id(),
         worktree: None,
         hierarchy: env::var("GIT_TRACE2_PARENT_NAME").unwrap_or_default(),
+        listed_params: false,
         nesting: setting(config, "GIT_TRACE2_EVENT_NESTING", "trace2.eventnesting")
             .and_then(|v| v.parse().ok())
             .filter(|&n| n > 0)
@@ -280,8 +298,8 @@ pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
     }
     if !name.is_empty() {
         s.name(name);
+        s.params(config, false, lookup);
     }
-    s.params(config, false);
     if advertise {
         fori_core::trace::advertise(s.sid.clone());
     }
@@ -487,11 +505,21 @@ impl Session {
         );
     }
 
-    fn params(&mut self, cfg: &Config, local_only: bool) {
-        if let Some(keys) = setting(cfg, "GIT_TRACE2_CONFIG_PARAMS", "trace2.configparams") {
-            let patterns: Vec<_> = keys.split(',').map(|k| Pattern::new(k.as_bytes(), false, true)).collect();
-            for (src, k, v) in cfg.entries().filter(|(_, k, _)| patterns.iter().any(|p| p.matches(k))) {
-                if local_only && src.scope != Scope::Local {
+    fn params(&mut self, cfg: &Config, local_only: bool, lookup: Option<(&Path, DiscoverOptions<'_>)>) {
+        self.listed_params = true;
+        if !(self.normal.on() || self.event.on() || self.perf.on()) {
+            return;
+        }
+        if let Some(keys) = setting(cfg, "GIT_TRACE2_CONFIG_PARAMS", "trace2.configparams")
+            && selectors(&keys).next().is_some()
+        {
+            let patterns: Vec<_> = selectors(&keys).map(|k| Pattern::new(k.as_bytes(), false, true)).collect();
+            // Early and projected commands may not have loaded the selected
+            // values. Never use the additional read for selectors or policy.
+            let full = lookup.and_then(|(cwd, options)| Config::trace_values(cwd, &options).ok());
+            let values = full.as_ref().unwrap_or(cfg);
+            for (src, k, v) in values.entries().filter(|(_, k, _)| patterns.iter().any(|p| p.matches(k))) {
+                if src.scope == Scope::Worktree || (local_only && src.scope != Scope::Local) {
                     continue;
                 }
                 let scope = format!("{:?}", src.scope).to_ascii_lowercase();
@@ -499,7 +527,7 @@ impl Session {
             }
         }
         if !local_only && let Some(keys) = setting(cfg, "GIT_TRACE2_ENV_VARS", "trace2.envvars") {
-            for key in keys.split(',').filter(|k| !k.is_empty() && !k.contains('=')) {
+            for key in selectors(&keys).filter(|k| !k.contains('=')) {
                 if let Some(v) = env::var_os(key) {
                     self.param("command", key, Some(&v.to_string_lossy()));
                 }
