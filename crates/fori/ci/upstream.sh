@@ -6,9 +6,13 @@ set -euo pipefail
 export ORI_WORK="$HOME/fori-work" ORI_GIT_SRC="$RUNNER_TEMP/git-src"
 FORI_GIT=$ORI_WORK/upstream-install/bin/git
 verify() {
-  local helpers
+  local helpers version
   "$FORI_GIT" version --build-options
-  [[ $("$FORI_GIT" version) == "git version ${tag#v}"* ]]
+  version=$("$FORI_GIT" version)
+  if [[ $version != "git version ${tag#v}" ]]; then
+    echo "Expected Git ${tag#v}, got $version" >&2
+    exit 1
+  fi
   helpers=$("$FORI_GIT" --exec-path)
   if [[ ! $helpers -ef $ORI_WORK/upstream-install/libexec/git-core || ! -x $helpers/git-submodule || ! -x $helpers/git-http-backend ]]; then
     echo 'The Git helper directory does not match this installation.' >&2

@@ -27,6 +27,8 @@ Set `FORI_GIT` to the absolute path of the [pinned Git executable](../../compat/
 python3 tests/compat/run.py --upstream "$FORI_GIT" --fori "$FORI_BINARY" --filter '^first$'
 ```
 
+To audit a single comparison artifact, check out the tested revision and use its scenario selection. For example, run `python3 tests/compat/results.py upstream-self-sha1-files.zip sha1-files --self-test` for a full Git self-comparison. Older reports without paired command counts cannot establish coverage. A `not exercised` row is not a pass.
+
 Check each [hash and reference combination](tests/compat/run.py). See [BUILD.md](BUILD.md) for the HTTP and TLS helpers and dynamic builds for Linux interposition. Run Clippy and focused tests for affected packages. Leave long mixed runs and benchmarks to CI.
 
 ## CI backlog

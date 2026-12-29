@@ -2,8 +2,8 @@
 set -eu
 script=crates/fori/tests/compat/$1.py
 if [[ ! -f $script ]]; then
-  echo "::notice::$script not present yet"
-  exit 0
+  echo "::error::Missing comparison script: $script" >&2
+  exit 1
 fi
 rc=0
 if [[ $1 == controls ]]; then
@@ -11,14 +11,23 @@ if [[ $1 == controls ]]; then
   { echo '### Controls'; echo '```'; head -c 8000 controls.txt; echo; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
   exit "$rc"
 fi
-python3 "$script" --upstream "${FORI_GIT%/bin/git}" --fori "$FORI" --jobs "$(getconf _NPROCESSORS_ONLN)" --kinds "$2" --filter "${FORI_FILTER:-}" --json "$1.json" || rc=$?
-python3 - "$1.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
-import collections,json,sys
-rows=json.load(open(sys.argv[1]))
-print('###',sys.argv[1])
-if isinstance(rows,list):
-    print(dict(collections.Counter(r['result'] for r in rows)))
-else:
-    print(json.dumps(rows)[:2000])
-PY
+# An interrupted invocation must not upload stale results from the checkout.
+report=run.json
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  report=$(mktemp -d "$RUNNER_TEMP/compat.XXXXXXXX")/run.json
+  echo "report=$report" >> "$GITHUB_OUTPUT"
+fi
+python3 "$script" --upstream "${FORI_GIT%/bin/git}" --fori "$FORI" --jobs "$(getconf _NPROCESSORS_ONLN)" --kinds "$2" --filter "${FORI_FILTER:-}" --json "$report" || rc=$?
+if [[ ! -s $report ]]; then
+  echo '::error::No compatibility report produced' >&2
+  if ((rc != 0)); then exit "$rc"; fi
+  exit 1
+fi
+args=("$report" "$2" --filter "${FORI_FILTER:-}")
+if [[ $FORI -ef $FORI_GIT ]]; then
+  args+=(--self-test)
+fi
+python3 -B crates/fori/tests/compat/results.py "${args[@]}" >> "$GITHUB_STEP_SUMMARY" || {
+  if ((rc == 0)); then rc=1; fi
+}
 exit "$rc"
