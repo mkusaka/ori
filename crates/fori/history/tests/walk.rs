@@ -323,6 +323,37 @@ fn first_page() -> Test {
     Ok(())
 }
 
+#[test]
+fn stale_paint_retracts_a_newer_dated_ancestor() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    let mut input = String::new();
+    // Both tips reach b1 directly and through b3 -> b2 -> b1. Without generations,
+    // b1 is popped as a candidate before the better common ancestor b3.
+    for (i, time, parents) in [
+        (1, 3, ""),
+        (2, 1, "from :1\n"),
+        (3, 2, "from :2\n"),
+        (4, 4, "from :1\nmerge :3\n"),
+        (5, 5, "from :3\nmerge :1\n"),
+    ] {
+        writeln!(
+            input,
+            "commit refs/heads/b{i}\nmark :{i}\ncommitter A <a@b> 170000000{time} +0000\ndata 1\n{i}\n{parents}"
+        )?;
+    }
+    repo.git(&["fast-import", "--quiet"], &input)?;
+    let ids = repo.list::<Sha1>(&["rev-parse", "b3", "b4", "b5"])?;
+    let &[base, left, right] = ids.as_slice() else { return Err("missing tips".into()) };
+    assert_eq!(repo.list::<Sha1>(&["merge-base", "--all", "b4", "b5"])?, [base]);
+    let store = repo.store()?;
+    let mut history = History::new(&store, Overrides::default());
+    assert_eq!(history.merge_base(left, right)?, Some(base));
+    assert_eq!(history.merge_bases(right, &[left])?, [base]);
+    let counts = history.ahead_behind(left, right)?;
+    assert_eq!((counts.ahead, counts.behind), (1, 1));
+    Ok(())
+}
+
 fn random_history<H: HashKind>() -> Test {
     let repo = Repo::init::<H>()?;
     let mut input = String::new();

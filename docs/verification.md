@@ -61,11 +61,17 @@ installing them. The workflow runs this advisory check even on a tool cache hit.
 In GitHub Actions (`.github/workflows/proofs.yml`), the proofs run on Linux x86_64 when
 `FORI_LINUX_X64` names a runner, otherwise on Linux arm64. The tools cache is keyed by
 architecture and the contents of `tools.sh`. The weekly schedule runs all items; a manual run
-runs all of them or those named. A push selects new or changed proof rows and items whose
-recorded inputs in `compat/verify/costs.tsv` changed. For Verus the runner also reads each current
-harness's direct `#[path]` and sibling modules, so adding a module does not require refreshing the
-timing table. Keep those imports at the root: the runner selects the harness on every push if it
-finds nested file imports or an unsupported include. Kani builds `gitcore`. Without a recorded
+runs all of them or those named. The workflow's path filters decide which main pushes qualify.
+With `BEFORE` empty, each qualifying push that runs checks the full inventory. This is necessary
+when only the latest pending push is kept: its immediate predecessor may never have run.
+
+For a local comparison, `BEFORE=<commit> sh compat/verify/ci.sh list` selects new or changed
+proof rows and items whose recorded inputs in `compat/verify/costs.tsv` changed. The same
+selection applies to a workflow that supplies a base commit. For Verus the runner also reads
+each current harness's direct `#[path]` and sibling modules, so adding a module does not require
+refreshing the timing table. Keep those imports at the root: the runner selects the harness on
+every comparison if it finds nested file imports or an unsupported include. Kani builds `gitcore`.
+Without a recorded
 file list, it runs unless the changes are confined to `crates/fori`, Verus Rust sources under
 `compat/verify`, the proof table and this document. Changed rows and mutation targets still run.
 Recorded Kani lists can miss files used only for types or constants. Run everything for each candidate.
@@ -473,6 +479,32 @@ error. Rust tests exercise component lookup and recursion, including similar
 sibling names, and record the boundary probes. Verus does not check the path
 split, binary search, recursive caller, edit classification, prefix comparison,
 index ordering, or whether a cached object exists and has the right contents.
+
+### F13 — merge-base painting
+
+`compat/verify/fori_paint.rs` imports `crates/fori/history/src/reach/paint.rs`,
+used by `Frontier::add` and `History::paint` in `reach.rs`. Verus checks three local decisions:
+
+* `Side::joined` combines marks independently of arrival order, grouping and duplicates.
+  Opposite sides meet at `Common`. An `Older` mark (a strict ancestor of an already
+  discovered common commit) dominates even an earlier `Common` mark.
+* `Side::parents` records only a live common commit as a candidate. It propagates
+  `Older` from that commit and preserves other marks. Only a first-base search
+  strictly below the generation ceiling can finish on the candidate instead.
+* `Goal::stop` cannot stop with common work pending or with both sides pending.
+  Below the ceiling a base search needs both sides to continue in the absence of
+  common work; counts need either side. At or above the ceiling even stale work
+  can change counts or eliminate a candidate. Only a base search with at most
+  one live candidate and no pending non-stale work can stop there.
+
+The harness composes opposite arrivals with propagation to a previously marked
+parent and proves it cannot become another candidate. It assumes the caller supplies
+accurate pre-pop counts, live candidate count, generation and ceiling. This is not a
+proof of heap order, requeuing, graph validity, termination or the final set of bases.
+`stale_paint_retracts_a_newer_dated_ancestor` exercises the walk against Git on a
+five-commit graph where stale paint must pass through an intermediate parent.
+Controls change the join, candidate and inherited marks, stopping goals, counts and
+strict generation comparisons.
 
 ## Properties
 

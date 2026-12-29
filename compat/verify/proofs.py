@@ -79,6 +79,7 @@ DELTA_SEGMENT = "crates/fori/odb/src/delta/segment.rs"
 TABLE_SEARCH = "crates/fori/odb/src/table/search.rs"
 SEEK_BLOCK = "crates/fori/refs/src/table/decode/seek/block.rs"
 CACHE_DECISION = "crates/fori/index/src/cache/decision.rs"
+PAINT = "crates/fori/history/src/reach/paint.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -390,6 +391,26 @@ PROOFS = [
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
         ("covers", CACHE_DECISION, "inside(end - 1)?", "matches!(inside(end - 1), Ok(true))",
          "postcondition not satisfied"),
+    ]),
+    ("F13", "verus", "compat/verify/fori_paint.rs", set(), [
+        ("joined", PAINT, "if self as u8 == other as u8", "if self as u8 != other as u8", "postcondition not satisfied"),
+        ("joined", PAINT, "|| matches!(other, Self::Older)", "", "postcondition not satisfied"),
+        ("joined", PAINT, "matches!(self, Self::Older) || ", "", "postcondition not satisfied"),
+        ("joined", PAINT, "            Self::Common\n", "            self\n", "postcondition not satisfied"),
+        ("parents", PAINT, "if matches!(self, Self::Common)", "if matches!(self, Self::Older)",
+         "postcondition not satisfied"),
+        ("parents", PAINT, "matches!(goal, Goal::First)", "!matches!(goal, Goal::Counts)", "postcondition not satisfied"),
+        ("parents", PAINT, "&& generation < ceiling;", "&& generation <= ceiling;", "postcondition not satisfied"),
+        ("parents", PAINT, "then_some(Self::Older)", "then_some(Self::Common)", "postcondition not satisfied"),
+        ("parents", PAINT, "(false, Some(self))", "(false, Some(Self::Older))", "postcondition not satisfied"),
+        ("stop", PAINT, "if common == 0 {", "if common <= 1 {", "postcondition not satisfied"),
+        ("stop", PAINT, "if left == 0 && right == 0 {", "if left == 0 || right == 0 {", "postcondition not satisfied"),
+        ("stop", PAINT, "if generation < ceiling ||", "if generation <= ceiling ||", "postcondition not satisfied"),
+        ("stop", PAINT, "!matches!(self, Self::Counts) && live <= 1", "live <= 1", "postcondition not satisfied"),
+        ("stop", PAINT, "&& live <= 1) {", "&& live <= 2) {", "postcondition not satisfied"),
+        ("stop", PAINT, "else if !matches!(self, Self::Counts) && generation < ceiling", "else if generation < ceiling",
+         "postcondition not satisfied"),
+        ("stop", PAINT, "generation < ceiling && (left", "generation <= ceiling && (left", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
