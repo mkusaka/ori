@@ -236,8 +236,10 @@ impl Guard {
         if slot.get().moved() {
             return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
         }
-        if new {
+        if new || !slot.get().editable {
             slot.get().check_identity().map_err(|e| Error::io("check draft", &self.0, e))?;
+        }
+        if new {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
             // The caller reports this failure; Drop must not retry against a different file.
             slot.remove().unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
@@ -493,9 +495,20 @@ impl ClosedLock {
         self.guard.publish(&self.target, false)
     }
 
+    /// Install the locked draft only if the destination is still absent.
+    pub fn persist_new(self) -> Result<()> {
+        self.guard.persist_new(&self.target)
+    }
+
     /// On rename failure the lock must still exclude writers during rollback.
     pub fn commit_or_rollback(self, rollback: impl FnOnce() -> Result<()>) -> Result<()> {
         self.guard.publish(&self.target, false).inspect_err(|_| {
+            // Release the registry before rollback takes other locks.
+            let owned = live().get(&self.guard.1).is_some_and(|f| !f.moved() && f.check_identity().is_ok());
+            if !owned {
+                eprintln!("warning: cannot verify lock '{}'; skipping rollback", self.path().display());
+                return;
+            }
             if let Err(error) = rollback() {
                 eprintln!("warning: rollback failed: {error}");
             }

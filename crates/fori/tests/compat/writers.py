@@ -307,15 +307,56 @@ def check_merge_backup(r, retry):
     r.merge_backup = {str(backup.relative_to(r.base)): (backup.stat().st_mode, r.merge_input)}
 
 
-def check_first_failure(r, writer, result):
-    if writer == 'mergetool' and (r.root/'two.orig').exists():
+def check_reset_commit(r, writer, result, old, new):
+    warning = b'warning: HEAD was updated to '
+    if r.oid() == old:
+        if warning in result.stderr:
+            raise RuntimeError('reported a reset that did not commit')
+        return False
+    expected = warning + f'{new} (previously {old}); do not retry'.encode()
+    lines = result.stderr.splitlines()
+    # The HEAD transaction reports status 1; later state cleanup can fail fatally.
+    error = {1: b'error: ', 128: b'fatal: '}.get(result.returncode)
+    if (not error or not any(line.startswith(error) for line in lines)
+            or [line for line in lines if line.startswith(warning)] != [expected]
+            or r.oid('main') != new or r.oid('ORIG_HEAD') != old
+            or r.oid('HEAD@{1}') != old or r.oid('main@{1}') != old or r.git('symbolic-ref HEAD') != b'refs/heads/main'):
+        raise RuntimeError(('unverified late reset failure', result.returncode, result.stderr[:300]))
+    check_publication(r, writer)
+    return True
+
+
+TRACKING_FETCH = ('fetch', 'module-fetch', 'fetch-shallow')
+MERGE_STATE = ('MERGE_HEAD', 'MERGE_MODE', 'MERGE_MSG')
+TOOL_OUTPUT = '../.fori-stage-#/right/two'
+
+
+def check_first_failure(r, writer, result, site=None):
+    if (writer in TRACKING_FETCH and site and site[0] == 'write'
+            and site[2] in ('.git/reftable/tmp', '.git/reftable/tables.list.lock')
+            and r.git('for-each-ref --format=%(refname) refs/remotes/') == b'refs/remotes/origin/main'):
+        incoming = r.fetched.decode() if writer == 'module-fetch' else r.incoming
+        if writer == 'fetch-shallow':
+            check_publication(r, writer)
+        if result.returncode != 128 or r.oid('FETCH_HEAD') != incoming or r.oid('origin/main') != incoming:
+            raise RuntimeError('incomplete tracking update before compaction')
+        r.tracking_published = True
+    elif writer == 'mergetool' and (r.root/'two.orig').exists():
         r.merge_input = (r.root/'two').read_bytes()
         if r.merge_input != b'remote\n' or (r.root/'two.orig').read_bytes() != b'two\n':
             raise RuntimeError('damaged merge input or original backup')
-    elif writer == 'difftool-writeback' and (r.base/'edited').is_dir():
-        # A failed write-back keeps the completed edit outside the worktree.
+    elif writer == 'difftool-writeback':
+        completed = (r.base/'edited').is_dir()
+        child = site and site[2] == TOOL_OUTPUT and site[0] in ('write', 'close')
+        right = b'tool edit\n'
+        if child:
+            if completed or result.returncode != {'write': 2, 'close': 3}[site[0]]:
+                raise RuntimeError('diff tool failure was not propagated')
+            if site[0] == 'write':
+                right = b''
+        # The failed child can leave a truncated draft, never a truncated worktree file.
         stages = list(r.base.glob('.fori-stage-*'))
-        if stages:
+        if child or (completed and stages):
             stage, = stages
             if (os.fsencode(stage/'right') not in result.stderr or (r.root/'two').read_bytes() != b'local edit\n'):
                 raise RuntimeError('missing write-back recovery location or original input')
@@ -324,7 +365,7 @@ def check_first_failure(r, writer, result):
                 if directory.is_symlink() or not directory.is_dir():
                     raise RuntimeError('invalid write-back directory')
                 r.retained_edit[str(directory.relative_to(r.base))] = directory.stat().st_mode
-            for side, data in [('left', b'two\n'), ('right', b'tool edit\n')]:
+            for side, data in [('left', b'two\n'), ('right', right)]:
                 path = stage/side/'two'
                 if path.is_symlink() or not path.is_file() or path.read_bytes() != data:
                     raise RuntimeError('damaged write-back image')
@@ -356,7 +397,8 @@ ACCEPTED_RETRY = {
     'stash-reset': 'A clean retry need not repeat the interrupted reset metadata update.',
     'pop-staged': 'The restored file can remain staged if the first unstage failed.',
     'pop-compaction': 'The pop committed, but its final two tables have not been combined.',
-    'tool-images': 'The failed write-back retained the named input and completed edit for recovery.',
+    'fetch-compaction': 'Retry combined the published tracking table with the new origin/HEAD update.',
+    'tool-images': 'The failed write-back retained the named input and verified draft for recovery.',
     'merge-backup': 'The retry retained its named input rather than overwriting the original backup.',
     'reset-log': 'Retry can repeat the HEAD line written before the branch log failed.',
     'reset-table': 'Retry after table publication can repeat the same HEAD reset record during compaction.',
@@ -459,12 +501,38 @@ def uncompacted_pop(expected, actual):
     return split == actual
 
 
+def compacted_fetch(expected, actual):
+    # Only the final symbolic remote HEAD and its log may move into the preceding table.
+    root = 'repo/.git/reftable/'
+    stack = root + 'tables.list'
+    merged = expected.copy()
+    mode, names = merged[stack]
+    if len(names.splitlines()) != 2:
+        return False
+    base, head = names.decode().splitlines()
+    permissions, table = merged.pop(root + base)
+    other, tail = merged.pop(root + head)
+    first, end = table['range']
+    update = end + 1
+    ref = ('ref', b'refs/remotes/origin/HEAD')
+    log = ('log', ref[1], update)
+    if (permissions != other or ref in table or log in table or tail['range'] != (update, update)
+            or tail.get(ref) != (0, 3, b'refs/remotes/origin/main')
+            or set(tail) != {'version', 'width', 'range', ref, log}
+            or any(table[key] != tail[key] for key in ('width', 'version'))):
+        return False
+    name = f'0x{first:012x}-0x{update:012x}-SALT.ref'
+    merged[stack] = mode, (name + '\n').encode()
+    merged[root + name] = permissions, table | {'range': (first, update), ref: (update - first, *tail[ref][1:]), log: tail[log]}
+    return merged == actual
+
+
 def retry_difference(r, writer, path, changed, expected, actual):
     log = 'repo/.git/logs/HEAD'
     if writer == 'mergetool' and path == '.git/index.lock' and hasattr(r, 'merge_backup'):
         if expected.keys().isdisjoint(r.merge_backup) and actual == expected | r.merge_backup:
             return 'merge-backup'
-    if writer == 'difftool-writeback' and path == '.fori-new-#' and hasattr(r, 'retained_edit'):
+    if writer == 'difftool-writeback' and path in ('.fori-new-#', TOOL_OUTPUT) and hasattr(r, 'retained_edit'):
         if expected.keys().isdisjoint(r.retained_edit) and actual == expected | r.retained_edit:
             return 'tool-images'
     if (writer in ('reset-merge', 'reset-keep') and path == '.git/logs/refs/heads/main'
@@ -480,6 +548,9 @@ def retry_difference(r, writer, path, changed, expected, actual):
             old[log] = mode, lines + [lines[-1]]
             if old == new:
                 return 'reset-table'
+    if (writer in TRACKING_FETCH and getattr(r, 'tracking_published', False)
+            and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and compacted_fetch(expected, actual)):
+        return 'fetch-compaction'
     if (writer == 'stash-pop' and getattr(r, 'pop_committed', False)
             and path in ('.git/reftable/tmp', '.git/reftable/tables.list.lock') and uncompacted_pop(expected, actual)):
         return 'pop-compaction'
@@ -733,6 +804,11 @@ def check_publication(r, writer):
         if (r.git('symbolic-ref HEAD') != b'refs/heads/topic' or r.oid(':three') != r.oid('HEAD:three')
                 or (r.root/'three').read_bytes() != r.git('show HEAD:three') + b'\n'):
             raise RuntimeError('incomplete topic checkout')
+    elif writer == 'module-fetch':
+        if (r.git('rev-parse origin/main') != r.fetched or r.git('rev-parse FETCH_HEAD') != r.fetched
+                or r.git('-C sub rev-parse origin/main') != r.fetched):
+            raise RuntimeError('incomplete recursive fetch')
+        r.git('-C sub fsck --full --strict')
     elif writer == 'fetch-shallow':
         if (r.dot/'shallow').read_text().splitlines() != [r.incoming] or r.oid('origin/main') != r.incoming:
             raise RuntimeError('missing fetch boundary')
@@ -794,6 +870,8 @@ def check_publication(r, writer):
     elif writer in ('module-rm', 'module-rm-populated', 'module-rm-embedded'):
         if (r.root/'sub').exists() or r.git('ls-files -- sub') or (r.root/'.gitmodules').read_bytes().strip():
             raise RuntimeError('incomplete submodule removal')
+    elif writer == 'difftool' and (r.root/'out/observed').read_bytes() != r.run('show HEAD:two').stdout:
+        raise RuntimeError('incomplete diff tool output')
     elif writer == 'difftool-writeback' and (r.root/'two').read_bytes() != b'tool edit\n':
         raise RuntimeError('tool edit not published')
     elif writer in ('rerere-replay', 'merge-driver') and (r.root/'two').read_bytes() != b'resolved\n':
@@ -850,6 +928,16 @@ def check_rebase_restart(r, original, receipts):
         raise RuntimeError(('failed to resume original branch', p.returncode, p.stderr[:160]))
     check_acknowledged(r, receipts, 'rebase-ff')
     r.git('fsck --full --strict')
+
+
+def check_listed_tables(r, child=False):
+    tables = r.dot/('modules/sub/reftable' if child else 'reftable')
+    if child and r.git('-C sub rev-parse --show-ref-format') == b'files':
+        listed = set()
+    else:
+        listed = set((tables/'tables.list').read_text().splitlines())
+    if any(path.name not in listed for path in tables.glob('*.ref')):
+        raise RuntimeError('failed list publication stranded a table')
 
 
 def check_locks(r):

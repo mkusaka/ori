@@ -29,6 +29,11 @@ ROLLUP_LOCKS = ('.git/objects/pack/multi-pack-index.lock',
 RETIRED = '.git/.fori-stage-#/retired'
 
 
+def reset_table_site(opts, writer, path):
+    return (writer in ('reset-keep', 'reset-merge') and path.startswith('.git/reftable/')
+            and opts.fori != opts.upstream)
+
+
 def retired_unlink(op, path):
     return op == 'unlink' and (path == RETIRED or path.startswith(RETIRED + '/'))
 
@@ -150,6 +155,26 @@ int main(int argc, char **argv) {
         int fd = open(argv[1],O_WRONLY|O_APPEND);
         return fd < 0 || write(fd,text,sizeof text-1) != sizeof text-1 || close(fd);
     }
+    if (argc == 3 && !strcmp(argv[1],"observe")) {
+        int input = open(argv[2],O_RDONLY);
+        if (input < 0) return 4;
+        int fd = open("out/observed",O_WRONLY|O_TRUNC|O_CREAT,0666);
+        if (fd < 0) return 4;
+        char buf[4096];
+        ssize_t n;
+        while ((n = read(input,buf,sizeof buf)) > 0)
+            if (write(fd,buf,n) != n) return 2;
+        if (close(fd)) return 3;
+        return n < 0 || close(input);
+    }
+    if (argc == 3 && !strcmp(argv[1],"writeback")) {
+        /* Shell redirection can hide a failed close from the caller. */
+        const char text[] = "tool edit\n";
+        int fd = open(argv[2],O_WRONLY|O_TRUNC);
+        if (fd < 0) return 4;
+        if (write(fd,text,sizeof text-1) != sizeof text-1) return 2;
+        return close(fd) ? 3 : 0;
+    }
     int fd = open("data",O_CREAT|O_WRONLY|O_TRUNC,0600);
     if (fd < 0) return 2;
     if (getenv("OV_IO_FULL")) {
@@ -167,6 +192,26 @@ int main(int argc, char **argv) {
     return 0;
 }
 '''
+
+
+def check_fetch_compaction():
+    root = 'repo/.git/reftable/'
+    stack = root + 'tables.list'
+    base = '0x000000000001-0x000000000005-SALT.ref'
+    head = '0x000000000006-0x000000000006-SALT.ref'
+    both = '0x000000000001-0x000000000006-SALT.ref'
+    ref, log = ('ref', b'refs/remotes/origin/HEAD'), ('log', b'refs/remotes/origin/HEAD', 6)
+    target = b'refs/remotes/origin/main'
+    header = {'version': 1, 'width': 20}
+    first = {**header, 'range': (1, 5), ('ref', target): (4, 1, ('incoming',))}
+    tail = {**header, 'range': (6, 6), ref: (0, 3, target), log: ('old', 'incoming')}
+    combined = {**first, 'range': (1, 6), ref: (5, 3, target), log: tail[log]}
+    expected = {stack: (33188, f'{base}\n{head}\n'.encode()), root + base: (33188, first), root + head: (33188, tail)}
+    actual = {stack: (33188, (both + '\n').encode()), root + both: (33188, combined)}
+    assert writers.compacted_fetch(expected, actual)
+    assert not writers.compacted_fetch(expected, dict(actual, extra=b''))
+    for edit in ({ref: (4, 3, target)}, {log: None}, {'range': (1, 7)}):
+        assert not writers.compacted_fetch(expected, actual | {root + both: (33188, combined | edit)})
 
 
 def check_pop_compaction():
@@ -236,6 +281,7 @@ def controls(trace, base):
     early, _, late = purposes([guard, held, guard])
     assert early != late == list(purposes([held, guard]))[-1]
     check_pop_compaction()
+    check_fetch_compaction()
     assert list(replays('add-path', [('write', 1, index)])) == [
         (('write', 1, index), ('write', index, 1), full) for full in (True, False)]
     chunks = [('write', n, index) for n in range(1, 5)]
@@ -458,6 +504,14 @@ def effects(opts, trial):
                     raise RuntimeError(('missing mandatory publication site', required))
                 if writer == 'reset-hard' and any(op == 'write' and path == 'one' for op, _, path in candidate):
                     raise RuntimeError('unnecessary reset write risks truncating an unchanged file')
+                if writer in ('merge-pending', 'merge-driver') and opts.fori != opts.upstream:
+                    drafts = {(op, path) for op, _, path in candidate}
+                    if not all((op, f'.git/{name}.lock') in drafts for name in writers.MERGE_STATE for op in ('write', 'close')):
+                        raise RuntimeError('missing pending merge draft write or close')
+                tool_path = {'difftool': 'out/observed', 'difftool-writeback': writers.TOOL_OUTPUT}.get(writer)
+                if tool_path and opts.fori != opts.upstream:
+                    if not {'write', 'close'} <= {op for op, _, path in candidate if path == tool_path}:
+                        raise RuntimeError('missing diff tool output write or close')
                 if writer == 'linked-remove' and opts.fori != opts.upstream:
                     if ('unlink', 1, RETIRED + '/gitdir.lock') not in candidate:
                         raise RuntimeError('missing private registration cleanup')
@@ -486,8 +540,15 @@ def effects(opts, trial):
                     try:
                         diagnostics = []
                         retirement = writer == 'linked-remove' and retired_unlink(op, path)
+                        reset_table = reset_table_site(opts, writer, path)
+                        tool_output = path == tool_path and op in ('write', 'close')
+                        compare_image = op == 'write' or retirement or reset_table or tool_output
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
-                                                  baseline=baseline if op == 'write' or retirement else None)
+                                                  baseline=baseline if compare_image else None)
+                        if tool_output and (not code or retry_error):
+                            raise RuntimeError(('ignored child failure or failed write-back retry', code, retry_error))
+                        if reset_table and op == 'write' and not code:
+                            raise RuntimeError('ignored reset table write failure')
                         if (not code and opts.fori != opts.upstream and writer == 'repack-rollup' and op == 'close'
                                 and path.removesuffix(' (deleted)') in ROLLUP_LOCKS):
                             raise RuntimeError('ignored rollup lock close')

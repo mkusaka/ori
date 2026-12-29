@@ -23,7 +23,7 @@ fn publication() -> Test {
     assert_eq!(fs::read(&target)?, b"candidate");
     let own = Lock::take(&target, FileMode::Private)?.close()?;
     let mut hook = Command::new("sh");
-    hook.env("GIT_INDEX_FILE", own.path())
+    hook.env("GIT_INDEX_FILE", own.editable_path())
         .args(["-c", r#"printf hook > "$GIT_INDEX_FILE.lock" && mv "$GIT_INDEX_FILE.lock" "$GIT_INDEX_FILE""#]);
     assert_eq!(fori_core::child::hook(hook, None)?, 0);
     own.commit()?;
@@ -76,6 +76,53 @@ fn closed_draft_rechecks_source_and_never_clobbers_destination() -> Test {
     fs::write(&target, b"winner")?;
     assert!(pending.persist_new(&target).is_err());
     assert_eq!(fs::read(&target)?, b"winner");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn replaced_lock_is_not_published_or_used_for_rollback() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-publish-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("tables.list");
+    fs::write(&target, b"original")?;
+    let mut lock = Lock::take(&target, FileMode::Normal)?;
+    lock.write_all(b"ours")?;
+    let closed = lock.close()?;
+    let path = closed.path().to_owned();
+    let stamp = path.metadata()?.modified()?;
+    fs::rename(&path, dir.join("ours"))?;
+    fs::write(&path, b"peer")?;
+    fs::File::open(&path)?.set_modified(stamp)?;
+    let mut rolled_back = false;
+    let result = closed.commit_or_rollback(|| {
+        rolled_back = true;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(!rolled_back);
+    assert_eq!(fs::read(&target)?, b"original");
+    assert_eq!(fs::read(&path)?, b"peer");
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
+
+#[test]
+fn failed_rename_keeps_ownership_during_rollback() -> Test {
+    let dir = std::env::temp_dir().join(format!("fori-rollback-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let target = dir.join("directory");
+    fs::create_dir(&target)?;
+    let closed = Lock::take(&target, FileMode::Normal)?.close()?;
+    let mut rolled_back = false;
+    let result = closed.commit_or_rollback(|| {
+        assert!(matches!(Lock::take(&target,0o666),Err(e) if matches!(e.reason(),Reason::Locked(_))));
+        rolled_back = true;
+        Ok(())
+    });
+    assert!(result.is_err());
+    assert!(rolled_back);
+    assert!(!dir.join("directory.lock").exists());
     fs::remove_dir_all(dir)?;
     Ok(())
 }

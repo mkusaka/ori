@@ -48,17 +48,19 @@ pub(crate) fn bisect_checked(ctx: &Context<'_>, unexpected: bool) -> Result<()> 
     }
     Ok(())
 }
+pub(super) const BISECT_FILES: [&str; 8] = [
+    "BISECT_ANCESTORS_OK",
+    "BISECT_LOG",
+    "BISECT_RUN",
+    "BISECT_NAMES",
+    "BISECT_TERMS",
+    "BISECT_FIRST_PARENT",
+    "BISECT_RESET_WHEN_FOUND",
+    "BISECT_START",
+];
+
 pub(crate) fn reset_bisect(ctx: &Context<'_>) -> Result<()> {
-    for name in [
-        "BISECT_ANCESTORS_OK",
-        "BISECT_LOG",
-        "BISECT_RUN",
-        "BISECT_NAMES",
-        "BISECT_TERMS",
-        "BISECT_FIRST_PARENT",
-        "BISECT_RESET_WHEN_FOUND",
-        "BISECT_START",
-    ] {
+    for name in BISECT_FILES {
         let path = ctx.repo.layout.git_dir.join(name);
         if let Err(error) = std::fs::remove_file(&path)
             && error.kind() != std::io::ErrorKind::NotFound

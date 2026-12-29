@@ -159,11 +159,93 @@ pub(crate) mod resolution;
 mod todo;
 pub(crate) use todo::{Publication, ReplayFile, TodoFile};
 
-pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
-    let path = ctx.repo.layout.git_dir.join(name);
+fn draft(dir: &std::path::Path, name: &str, data: &[u8]) -> Result<fori_core::ClosedLock> {
+    let path = dir.join(name);
     let mut file = fori_core::Lock::take(&path, 0o666)?;
     file.write_all(data).map_err(|e| Error::io("write", &path, e))?;
-    file.commit()
+    file.close()
+}
+
+pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
+    if name == "BISECT_START" {
+        return fresh_bisect(ctx, &[(name, data)], || Ok(()));
+    }
+    draft(&ctx.repo.layout.git_dir, name, data)?.commit()
+}
+
+pub(crate) fn fresh_bisect(
+    ctx: &Context<'_>,
+    files: &[(&str, &[u8])],
+    publish_refs: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    install_bisect(&ctx.repo.layout.git_dir, files, publish_refs)
+}
+
+fn install_bisect(
+    dir: &std::path::Path,
+    files: &[(&str, &[u8])],
+    publish_refs: impl FnOnce() -> Result<()>,
+) -> Result<()> {
+    let mut locks = Vec::new();
+    for name in session::BISECT_FILES.into_iter().rev() {
+        let data = files.iter().find(|(key, _)| *key == name).map(|(_, data)| *data);
+        locks.push((data.is_some(), draft(dir, name, data.unwrap_or_default())?));
+    }
+    if !locks[0].0 || locks.iter().filter(|(publish, _)| *publish).count() != files.len() {
+        return Err(Error::invalid("invalid fresh bisect state"));
+    }
+    let check = || {
+        for name in session::BISECT_FILES {
+            let path = dir.join(name);
+            match path.symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("inspect", path, e)),
+                Ok(_) => return Err(Error::invalid(format!("bisect state already exists: {name}"))),
+            }
+        }
+        Ok(())
+    };
+    check()?;
+    publish_refs()?;
+    check()?;
+    // Publish the session marker last. A peer ignoring the locks still wins creation.
+    for (publish, lock) in locks.into_iter().rev() {
+        if publish {
+            lock.persist_new()?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn fresh_bisect_preserves_peer_state() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::fs;
+    let dir = std::env::temp_dir().join(format!("fori-bisect-{}", std::process::id()));
+    fs::create_dir(&dir)?;
+    let files: &[(&str, &[u8])] = &[("BISECT_START", b"main\n"), ("BISECT_LOG", b"log\n"), ("BISECT_NAMES", b"\n")];
+    let start = dir.join("BISECT_START");
+    let peer = dir.join("BISECT_TERMS");
+    assert!(install_bisect(&dir, files, || Err(Error::invalid("ref changed"))).is_err());
+    assert_eq!(fs::read_dir(&dir)?.count(), 0);
+    assert!(
+        install_bisect(&dir, files, || {
+            assert!(dir.join("BISECT_LOG.lock").exists());
+            fs::write(&peer, b"peer").map_err(|e| Error::io("write", &peer, e))
+        })
+        .is_err()
+    );
+    assert!(install_bisect(&dir, files, || panic!("published over existing state")).is_err());
+    assert!(!start.exists());
+    assert_eq!(fs::read(&peer)?, b"peer");
+    assert_eq!(fs::read_dir(&dir)?.count(), 1);
+    fs::remove_file(peer)?;
+    install_bisect(&dir, files, || Ok(()))?;
+    for (name, data) in files {
+        assert_eq!(fs::read(dir.join(name))?, *data);
+    }
+    assert_eq!(fs::read_dir(&dir)?.count(), files.len());
+    fs::remove_dir_all(dir)?;
+    Ok(())
 }
 
 pub(crate) fn convert_grafts(ctx: &Context<'_>, data: &[u8], publish: impl FnOnce() -> Result<()>) -> Result<()> {
@@ -274,9 +356,14 @@ pub(crate) fn pending_merge<H: HashKind>(
         lines.extend_from_slice(head.hex().as_bytes());
         lines.push(b'\n');
     }
-    state(ctx, "MERGE_HEAD", &lines)?;
-    state(ctx, "MERGE_MODE", if no_ff { b"no-ff" } else { b"" })?;
-    state(ctx, "MERGE_MSG", message)
+    // Finish every write and close before exposing the first marker in Git's order.
+    let dir = &ctx.repo.layout.git_dir;
+    let head = draft(dir, "MERGE_HEAD", &lines)?;
+    let mode = draft(dir, "MERGE_MODE", if no_ff { b"no-ff" } else { b"" })?;
+    let msg = draft(dir, "MERGE_MSG", message)?;
+    head.commit()?;
+    mode.commit()?;
+    msg.commit()
 }
 
 /// Even an absent AUTO_MERGE has a reference-transaction hook boundary.
