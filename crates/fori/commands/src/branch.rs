@@ -211,7 +211,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--list" => list = true,
             b"--no-sort" | b"--omit-empty" | b"--no-omit-empty" => forwarded.push(arg.clone()),
             b"--ignore-case" | b"--no-ignore-case" => ignore_case = bytes == b"--ignore-case",
-            b"--no-all" | b"--no-remotes" => {
+            b"--no-all" | b"--no-remotes" | b"--man" | b"--html" | b"--info" => {
                 eprintln!(
                     "error: unknown option `{}'",
                     String::from_utf8_lossy(bytes.strip_prefix(b"--").unwrap_or(bytes))

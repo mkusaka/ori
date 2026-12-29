@@ -149,6 +149,20 @@ def config_inline(r):
     yield step('config', '--file', 'cfg', '--unset', 'sec.a]b.value')
 
 
+def config_bytes(r):
+    r.write('included', b'[a]\n key = included\n')
+    r.write('cfg', b'\xef\xbb\xbf[a]\r\n key = old\\\r\n more\r\n[include]\r\n path = included\r\n'
+                   b'[a] # keep\r\n key = last # comment\\\r\n other = stay\r\n')
+    yield step('config', 'get', '--file', 'cfg', '--includes', '--all', 'a.key')
+    yield step('config', 'set', '--file', 'cfg', '--all', 'a.key', 'new')
+    yield step('config', 'unset', '--file', 'cfg', 'a.key')
+    yield step('config', 'unset', '--file', 'cfg', 'a.other')
+    yield step('config', 'rename-section', '--file', 'cfg', 'include', 'saved')
+    yield step('config', 'remove-section', '--file', 'cfg', 'saved')
+    r.env['GIT_EDITOR'] = 'printf "# edited\\n" >>'
+    yield step('config', 'edit', '--file', 'cfg')
+
+
 def config_edits(r):
     # A separate image for each seed. The runner compares every file after each step.
     for index in range(500 if os.environ.get('FORI_NAMES_STRESS') == '1' else 1):
@@ -211,6 +225,7 @@ def held_locks(r):
 
 def validation(r):
     seed(r)
+    yield step('branch', '--man', '--help')
     for args in [
         ('refs/heads/next',), ('refs/heads/bad.lock',), ('one',),
         ('--allow-onelevel', 'one'), ('--normalize', '///refs//tags/v1'),
@@ -1014,6 +1029,35 @@ def ref_uri_linked(r):
     yield step('-C', '../linked', 'refs', 'list', '--include-root-refs')
 
 
+def ref_uri_readers(r):
+    target = alternate_store(r, r.base / 'other' / '.git')
+    r.setup('config', 'core.repositoryformatversion', '1')
+    r.setup('config', 'extensions.refStorage', target + '://../../other/.git')
+    r.setup('tag', 'release')
+    yield step('config', 'get', '--local', '--show-origin', 'extensions.refStorage')
+    yield step('check-ref-format', '--branch', 'topic')
+    yield step('worktree', 'list', '--porcelain')
+    yield step('tag', '--list', 'rel*')
+    yield step('branch', '-avv')
+    yield step('symbolic-ref', '--short', '--quiet', 'HEAD')
+    yield step('reflog', 'list')
+    yield step('reflog', 'exists', 'HEAD')
+    yield step('reflog', 'show', '--format=%H', 'HEAD')
+    yield step('reflog', 'expire', '--dry-run', '--all')
+
+
+def ref_spelling(r):
+    seed(r)
+    r.setup('config', 'core.precomposeunicode', 'true')
+    yield step('tag', 'Alpha')
+    yield step('show-ref', '--verify', '--quiet', 'refs/tags/alpha')
+    yield step('tag', 'alpha')
+    yield step('branch', 'cafe\u0301')
+    yield step('check-ref-format', '--branch', 'cafe\u0301')
+    yield step('rev-parse', '--verify', 'cafe\u0301')
+    yield step('for-each-ref', '--format=%(refname)')
+
+
 def ref_uri_writers(r):
     alternate = r.root / '.git/alternate'
     target = alternate_store(r, alternate)
@@ -1245,6 +1289,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.head-target': head_target,
          'names.ref-uri': ref_uri,
          'names.ref-uri-writers': ref_uri_writers,
+         'names.ref-uri-readers': ref_uri_readers,
+         'names.ref-spelling': ref_spelling,
+         'names.config-bytes': config_bytes,
          'names.config-diagnostics': config_diagnostics,
          'names.ref-uri-init': ref_uri_init,
          'names.ref-uri-clone': ref_uri_clone,

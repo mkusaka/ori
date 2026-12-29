@@ -108,9 +108,10 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
     config.parse(Source { scope: Scope::Command, file: None }, bytes)?;
     let mut values = config.entries();
     let mut result: Vec<Section> = Vec::new();
-    let mut offset = 0usize;
+    let text = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(bytes);
+    let mut offset = bytes.len() - text.len();
     let mut comment = false;
-    let mut lines = bytes.split_inclusive(|&b| b == b'\n');
+    let mut lines = text.split_inclusive(|&b| b == b'\n');
     while let Some(line) = lines.next() {
         let start = offset;
         offset = offset.checked_add(line.len()).ok_or_else(invalid)?;
@@ -143,7 +144,7 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
                 insertion: offset,
                 entries: 0,
                 matches: Vec::new(),
-                comments: comment,
+                comments: comment || matches!(rest.first(), Some(b'#' | b';')),
             });
             comment = false;
             if matches!(rest.first(), None | Some(b'#' | b';')) {
@@ -153,7 +154,8 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
         }
         let (_, key, value) = values.next().ok_or_else(invalid)?;
         let mut physical = line;
-        while continued(physical) {
+        let mut quoted = false;
+        while continued(physical, &mut quoted) {
             physical = lines.next().ok_or_else(invalid)?;
             offset = offset.checked_add(physical.len()).ok_or_else(invalid)?;
         }
@@ -172,10 +174,18 @@ fn sections(bytes: &[u8], mut matches: impl FnMut(&[u8], Option<&[u8]>) -> bool)
     Ok(result)
 }
 
-fn continued(line: &[u8]) -> bool {
+fn continued(line: &[u8], quoted: &mut bool) -> bool {
     let Some(text) = line.strip_suffix(b"\n") else { return false };
-    let text = text.strip_suffix(b"\r").unwrap_or(text);
-    text.iter().rev().take_while(|&&b| b == b'\\').count() % 2 == 1
+    let mut chars = text.strip_suffix(b"\r").unwrap_or(text).iter();
+    while let Some(byte) = chars.next() {
+        match byte {
+            b'\\' if chars.next().is_none() => return true,
+            b'"' => *quoted = !*quoted,
+            b'#' | b';' if !*quoted => return false,
+            _ => (),
+        }
+    }
+    false
 }
 
 pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> Result<Outcome> {
@@ -241,6 +251,7 @@ pub(crate) fn rewrite_annotated(
             if value.is_none() && group.iter().all(|s| !s.comments && s.entries == s.matches.len()) {
                 let first = group.first().ok_or_else(invalid)?;
                 out.extend_from_slice(bytes.get(cursor..first.header.start).ok_or_else(invalid)?);
+                newline(out);
                 cursor = group.last().ok_or_else(invalid)?.end;
                 continue;
             }
@@ -269,7 +280,8 @@ fn rewrite_section(bytes: &[u8], old: &[u8], new: Option<&[u8]>, copy: bool, out
     }
     let mut cursor = 0;
     for span in sections(bytes, |_, _| false)? {
-        if span.name != name {
+        // Section commands match physical headers, not the decoded first key.
+        if span.name != name || span.header.start == 3 && bytes.starts_with(b"\xef\xbb\xbf") {
             continue;
         }
         out.extend_from_slice(bytes.get(cursor..span.header.start).ok_or_else(invalid)?);

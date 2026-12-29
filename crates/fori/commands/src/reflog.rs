@@ -70,6 +70,7 @@ fn dispatch<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exi
 }
 
 fn write<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    ctx.repo.layout.check_ref_writer()?;
     let args = match args.split_first() {
         Some((first, rest)) if first == "--" => rest,
         _ if args.iter().any(|arg| arg.as_bytes().starts_with(b"-")) => return Ok(ExitStatus::Usage),
@@ -188,6 +189,9 @@ fn prune<H: HashKind>(
             opt if opt.starts_with(b"-") => return Err(Error::unsupported("reflog expiry option")),
             value => names.push(value),
         }
+    }
+    if !dry_run {
+        ctx.repo.layout.check_ref_writer()?;
     }
     if drop_log && all && !names.is_empty() {
         eprintln!("usage: references specified along with --all");

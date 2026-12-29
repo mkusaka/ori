@@ -101,6 +101,18 @@ fn ref_config(key: &[u8]) -> bool {
     )
 }
 
+fn command_args<'a>(
+    name: &[u8],
+    config: &fori_repo::Config,
+    words: &'a [OsString],
+) -> Result<std::borrow::Cow<'a, [OsString]>> {
+    // These builtins parse revisions and refnames directly, outside Git's parse_options().
+    if matches!(name, b"rev-parse" | b"check-ref-format") {
+        return Ok(std::borrow::Cow::Borrowed(words));
+    }
+    fori_repo::precompose_args(config, words)
+}
+
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
     if let Some(value) = env::var_os("GIT_TRACE_FSMONITOR")
         && !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
@@ -382,7 +394,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             init_args.extend_from_slice(words);
             words = &init_args;
         }
-        let args = fori_repo::precompose_args(&config, words)?;
+        let args = command_args(name, &config, words)?;
         let pager = crate::pager::select(&config, name, &args, pagination, &cwd)?;
         crate::pager::run(pager, out, |out| {
             let mut ctx = Standalone { config, cwd: cwd.clone(), overrides: overrides.clone(), out };
@@ -425,16 +437,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             _ => Repository::discover_with(&cwd, &options),
         }
     };
-    let ref_writer = matches!(name, b"update-ref" | b"branch" | b"tag" | b"symbolic-ref" | b"reflog")
-        || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
-    let reads_refs = || match (name, args.as_slice()) {
-        (b"for-each-ref" | b"show-ref" | b"rev-parse", _) => true,
+    // Mixed commands check write authority after parsing their operation.
+    let ref_writer =
+        name == b"update-ref" || (name == b"worktree" && args.as_slice().first().is_some_and(|arg| arg == "add"));
+    let supports_ref_dirs = || match (name, args.as_slice()) {
+        (b"for-each-ref" | b"show-ref" | b"rev-parse" | b"check-ref-format", _) => true,
         (b"refs", [op, ..]) => op == "list" || op == "exists",
-        (b"symbolic-ref", [arg]) => !arg.as_bytes().starts_with(b"-"),
-        (b"branch" | b"tag", []) => true,
-        (b"branch", [arg]) => arg == "--show-current",
-        (b"config", [op]) => op == "list" || op == "--list",
-        (b"config", [op, key]) => (op == "get" || op == "--get") && !key.as_bytes().starts_with(b"-"),
+        (b"worktree", [op, ..]) => op == "list",
+        (b"symbolic-ref" | b"branch" | b"tag" | b"reflog" | b"config", _) => true,
         _ => false,
     };
     let discover = || match discover() {
@@ -453,10 +463,10 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         }
         Err(e)
             if matches!(e.reason(), fori_core::Reason::Unsupported(what) if what == "reference storage URI or backend")
-                && (ref_writer || reads_refs()) =>
+                && (ref_writer || supports_ref_dirs()) =>
         {
             let repo = Repository::discover_with_ref_dirs(&cwd, &options)?;
-            if ref_writer && !reads_refs() {
+            if ref_writer {
                 repo.layout.check_ref_writer()?;
             }
             Ok(repo)
@@ -534,7 +544,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     } else {
         args.as_slice()
     };
-    let args = fori_repo::precompose_args(&repo.config, words)?;
+    let args = command_args(name, &repo.config, words)?;
     // Git consults use_optional_locks() for status, not for unrelated commands.
     let optional_locks = if name == b"status" { optional_locks? } else { optional_locks.unwrap_or(true) };
     repo.optional_locks = optional_locks;

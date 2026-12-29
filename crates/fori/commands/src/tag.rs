@@ -177,6 +177,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if opt.delete && opt.names.is_empty() {
         return Ok(ExitStatus::Success);
     }
+    ctx.repo.layout.check_ref_writer()?;
     if !opt.delete && opt.sign.is_none() {
         opt.sign = Some(
             ctx.repo.config.boolean("tag.gpgsign", false)?

@@ -160,6 +160,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => opts.names.push(arg),
         }
     }
+    if !opts.dry || opts.merged.is_empty() {
+        ctx.repo.layout.check_ref_writer()?;
+    }
     if opts.recurse == Some(true) {
         if !ctx.repo.config.boolean("submodule.propagatebranches", false)? {
             return Err(Error::invalid(

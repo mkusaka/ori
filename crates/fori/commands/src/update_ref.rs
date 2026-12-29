@@ -201,6 +201,9 @@ fn symref<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
         [name, target] if !opts.delete => (*name, Some(*target)),
         _ => return Ok(ExitStatus::Usage),
     };
+    if target.is_some() || opts.delete {
+        ctx.repo.layout.check_ref_writer()?;
+    }
     let refs = crate::effects::refs::store::<H>(ctx)?;
     let reference = RefName::new(name)?;
     let change = if let Some(target) = target {

@@ -27,6 +27,9 @@ struct Command<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some((action, args)) = Args::parse(args)? else { return Ok(ExitStatus::Usage) };
+    if ctx.repo.layout.ref_payload.is_some() && !matches!(action, Action::Get | Action::List) {
+        return Err(Error::unsupported("config write with alternate reference storage"));
+    }
     let input = input_config(Some(ctx), &ctx.cwd, &ctx.overrides, action, &args)?;
     execute(
         &mut Command {
