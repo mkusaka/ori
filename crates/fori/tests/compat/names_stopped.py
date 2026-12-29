@@ -75,13 +75,14 @@ def failed_list(base, trace, command):
 
     before = stack()
     tip = r.oid('refs/stash')
-    events, hit = base / 'events', base / 'hit'
-    events.touch()
-    with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP='write',
-                    OV_IO_LEAF=str(directory / 'tables.list.lock'), OV_IO_NTH='1',
-                    OV_IO_ERR=str(errno.ENOSPC), OV_IO_HIT=str(hit)):
-        result = r.run(command, exe=FORI)
-    check(hit.is_dir() and result.returncode and stack() == before, (command, result, stack().keys()))
+    for op, leaf, error in (('write', 'tables.list.lock', errno.ENOSPC), ('rename', 'tables.list', errno.EIO)):
+        events, hit = base / f'{op}-events', base / f'{op}-hit'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op,
+                        OV_IO_LEAF=str(directory / leaf), OV_IO_NTH='1',
+                        OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=FORI)
+        check(hit.is_dir() and result.returncode and stack() == before, (command, op, result, stack().keys()))
     r.run(command, exe=FORI).check_returncode()
     listed = (directory / 'tables.list').read_text().splitlines()
     check(set(stack()) == {'tables.list', *listed}, command)
@@ -93,6 +94,48 @@ def failed_list(base, trace, command):
             check(len(listed) == 1, listed)
         else:
             check(r.oid('new') == r.b, command)
+    r.git('fsck --full --strict')
+
+
+def replaced_table(base, trace, target):
+    r = Repo(base, FORI, trace, True)
+    (r.root / 'two').write_bytes(b'saved\n')
+    r.git('stash push -qm saved')
+    tip = r.oid('refs/stash')
+    directory = r.dot / 'reftable'
+    lock = directory / 'tables.list.lock'
+    listing = directory / 'tables.list'
+    original = listing.read_bytes()
+    before = set(directory.glob('*.ref'))
+    peer = base / 'peer'
+
+    def replace():
+        table, = set(directory.glob('*.ref')) - before
+        path = lock if target == 'lock' else table
+        stat = path.stat()
+        peer.write_bytes(b'x' * stat.st_size)
+        os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        path.unlink()
+        path.hardlink_to(peer)
+
+    # A replacement must stop publication before rename. Also exercise rollback on a failed second link.
+    events, hit = base / 'events', base / 'injected'
+    events.touch()
+    op, leaf, nth = ('link', '*.ref', '2') if target == 'rollback' else ('rename', 'tables.list', '1')
+    r.env.update(OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(directory / leaf),
+                 OV_IO_NTH=nth, OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
+    command = 'update-ref refs/heads/new HEAD' if target == 'update' else 'stash drop'
+    r.overlap(command, 'after-link ref', 'show-ref --verify refs/heads/main',
+              pause_candidate=True, held=('reftable/tables.list.lock',), receipt=replace, success=(False, True))
+    check(not r.errors and listing.read_bytes() == original, (target, r.errors))
+    check(hit.is_dir() == (target == 'rollback'), target)
+    check(not r.git('for-each-ref refs/heads/new'), target)
+    if target == 'lock':
+        check(lock.samefile(peer), target)
+    else:
+        table, = set(directory.glob('*.ref')) - before
+        check(table.samefile(peer) and not list(directory.glob('*.lock')), table)
+    check(r.oid('refs/stash') == tip and r.git('show stash:two') == b'saved', target)
     r.git('fsck --full --strict')
 
 
@@ -149,6 +192,8 @@ if __name__ == '__main__':
         failed_list(root / 'update', injection, 'update-ref refs/heads/new HEAD')
         failed_list(root / 'drop', injection, 'stash drop')
         failed_list(root / 'compact', injection, 'pack-refs --all')
+        for target in ('update', 'table', 'lock', 'rollback'):
+            replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
         for algo in ('sha1', 'sha256'):
