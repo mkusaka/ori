@@ -37,6 +37,8 @@ Run `FORI_GIT=/path/to/git FORI=/path/to/fori python3 overlap.py -j 3` from this
 
 ## Mixed schedules
 
+Pushes to `fori-ci/mixed**` run races and kills on Linux ARM64 and macOS for all four kinds, reftable first. Dispatch `fori-mixed.yml` with `part` set to `races`, `kills`, `series` or `all`. `systems` and `kinds` accept space-separated runner labels and kind names; empty means all three systems and all four kinds. `seeds` is the series count per kind on each chosen system, starting at zero. The default 170 creates 36 series jobs across the full matrix. Each job splits up to 60 seeds into four disjoint lanes. Differences do not stop later seeds; all logs and failing prefixes are retained and any failed lane fails the job. Each race job runs seeds 2002 and 2001 for ten minutes each with separate artifacts. Each interruption job requests 250 recovered kills.
+
 ```bash
 d=crates/fori/tests/compat
 args=(--upstream .work/upstream-install --fori "$FORI_BINARY" --kind sha256-reftable)

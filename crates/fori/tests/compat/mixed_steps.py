@@ -168,6 +168,10 @@ sh-i18n--envsubst --variables 'Hello $USER ${name}'
 web--browse
 bugreport --no-diagnose -o ../base -s test
 diagnose --mode=stats -o ../base -s test
+request-pull initial ../origin main
+replay --onto initial initial..main
+mergetool --tool=mixed --no-prompt -- a
+history fixup --dry-run HEAD
 '''.strip().splitlines() if s.split()[0] in DRIVERS]
 
 PATCH = 'diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n-first\n+patched\n'
@@ -203,6 +207,10 @@ def fixture(r, kind):
     r.setup('-C', '../origin', 'config', 'maintenance.auto', 'false')
     r.setup('-C', '../origin', 'config', 'gc.auto', '0')
     r.setup('remote', 'add', 'origin', '../origin')
+    if 'mergetool' in DRIVERS:
+        # Never start a desktop tool or wait for confirmation during a replay.
+        r.setup('config', 'mergetool.mixed.cmd', 'cp "$REMOTE" "$MERGED"')
+        r.setup('config', 'mergetool.mixed.trustExitCode', 'true')
     r.write('../base', b'first\n')
     r.write('../theirs', b'theirs\n')
     pack, _ = incoming(r)

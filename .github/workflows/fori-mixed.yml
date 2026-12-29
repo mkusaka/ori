@@ -1,59 +1,62 @@
 name: fori mixed
 on:
   workflow_dispatch:
+    inputs:
+      part:
+        description: Checks to run
+        type: choice
+        options: [races, kills, series, all]
+        default: all
+      kinds:
+        description: 'Space separated: sha1-reftable sha256-reftable sha256-files sha1-files (empty: all)'
+        type: string
+      systems:
+        description: 'Space separated: ubuntu-24.04-arm macos-26 ubuntu-24.04 (empty: all)'
+        type: string
+      seeds:
+        description: Series seeds per kind on each system (17 x 10 by default)
+        type: number
+        default: 170
   push:
     branches: ['fori-ci/mixed**']
 permissions:
   contents: read
 concurrency:
-  group: fori-mixed-${{ github.ref }}
+  group: fori-mixed-${{ github.ref }}-${{ inputs.part || 'push' }}
   cancel-in-progress: true
 env:
   RUSTUP_TOOLCHAIN: 1.100.1
   FORI: ${{ github.workspace }}/crates/fori/target/release/fori
   SUITE: crates/fori/tests/compat
 jobs:
-  sequences:
-    name: series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
-    timeout-minutes: 29
-    strategy:
-      # Runners are few and shared with other runs.
-      max-parallel: 5
-      fail-fast: false
-      matrix:
-        os: &platforms [ubuntu-24.04-arm, ubuntu-24.04, macos-26]
-        kind: &kinds [sha1-files, sha256-files, sha1-reftable, sha256-reftable]
-        seed: [0, 17, 34, 51, 68, 85, 102, 119, 136, 153]
-    runs-on: ${{ matrix.os }}
+  plan:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 5
+    outputs:
+      races: ${{ steps.plan.outputs.races }}
+      kills: ${{ steps.plan.outputs.kills }}
+      series: ${{ steps.plan.outputs.series }}
     steps:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: ./crates/fori/ci
-      - shell: bash
-        run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
-          python3 "$SUITE/sequences.py" "${args[@]}" --controls
-          python3 -u "$SUITE/sequences.py" "${args[@]}" --seed '${{ matrix.seed }}' --count 17 --steps 100 2>&1 | tee run.log
-      - if: ${{ !cancelled() }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
-          path: |
-            run.log
-            mixed-failures/
+      - id: plan
+        env:
+          PART: ${{ inputs.part }}
+          KINDS: ${{ inputs.kinds }}
+          SYSTEMS: ${{ inputs.systems }}
+          SEEDS: ${{ inputs.seeds }}
+        run: python3 "$SUITE/mixed_jobs.py"
   races:
-    name: concurrent ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
-    timeout-minutes: 29
+    needs: plan
+    if: needs.plan.outputs.races != ''
+    name: concurrent ${{ matrix.os }} ${{ matrix.kind }} seeds 2002 2001
+    timeout-minutes: 45
     strategy:
-      # Runners are few and shared with other runs.
       max-parallel: 2
       fail-fast: false
-      matrix:
-        os: *platforms
-        kind: *kinds
-        seed: [2001, 2002]
+      matrix: ${{ fromJSON(needs.plan.outputs.races) }}
     runs-on: ${{ matrix.os }}
     steps:
       - *checkout
@@ -63,29 +66,33 @@ jobs:
         run: command -v strace || sudo apt-get install -y strace
       - shell: bash
         run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}')
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
           python3 "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --controls
-          if [[ '${{ matrix.seed }}' == 2002 ]]; then args+=(--pack-race); fi
-          python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --log receipts.jsonl --seconds 600 2>&1 | tee run.log
+          mkdir 2002 2001
+          python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2002 --pack-race --log 2002/receipts.jsonl --seconds 600 2>&1 | tee 2002/run.log
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
-          path: |
-            receipts.jsonl
-            receipts.failure/
-            run.log
+          name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2002
+          path: 2002/
+      - shell: bash
+        run: |
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
+          python3 -u "$SUITE/concurrent_mixed.py" "${args[@]}" --seed 2001 --log 2001/receipts.jsonl --seconds 600 2>&1 | tee 2001/run.log
+      - if: ${{ !cancelled() && hashFiles('2001/run.log') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: concurrent-${{ matrix.os }}-${{ matrix.kind }}-seed-2001
+          path: 2001/
   kills:
-    name: interrupted ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
+    needs: plan
+    if: needs.plan.outputs.kills != ''
+    name: interrupted ${{ matrix.os }} ${{ matrix.kind }} seed 3001
     timeout-minutes: 29
     strategy:
-      # Runners are few and shared with other runs.
       max-parallel: 3
       fail-fast: false
-      matrix:
-        os: *platforms
-        kind: *kinds
-        seed: [3001, 3002, 3003, 3004, 3005]
+      matrix: ${{ fromJSON(needs.plan.outputs.kills) }}
     runs-on: ${{ matrix.os }}
     steps:
       - *checkout
@@ -93,11 +100,37 @@ jobs:
       - *trace
       - shell: bash
         run: |
-          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}')
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}' --seed 3001)
           python3 "$SUITE/faults.py" "${args[@]}" --controls
-          python3 -u "$SUITE/faults.py" "${args[@]}" --sample 50 2>&1 | tee run.log
+          python3 -u "$SUITE/faults.py" "${args[@]}" --sample 250 2>&1 | tee run.log
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
+          name: interrupted-${{ matrix.os }}-${{ matrix.kind }}-seed-3001
           path: run.log
+  sequences:
+    needs: plan
+    if: needs.plan.outputs.series != ''
+    name: series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
+    timeout-minutes: 29
+    strategy:
+      max-parallel: 5
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.series) }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - *checkout
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          args=(--upstream "$FORI_GIT" --fori "$FORI" --kind '${{ matrix.kind }}')
+          python3 "$SUITE/sequences.py" "${args[@]}" --controls
+          python3 -u "$SUITE/mixed_jobs.py" --kind '${{ matrix.kind }}' --seed '${{ matrix.seed }}' --count '${{ matrix.count }}' 2>&1 | tee run.log
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: series-${{ matrix.os }}-${{ matrix.kind }}-seed-${{ matrix.seed }}
+          path: |
+            run.log
+            series-*.log
+            mixed-failures/
