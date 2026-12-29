@@ -139,6 +139,57 @@ def replaced_table(base, trace, target):
     r.git('fsck --full --strict')
 
 
+def collapse_failure(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic/old')
+    r.git('config branch.topic/old.description original')
+    ref = 'refs/heads/topic'
+    log = 'logs/' + ref
+    command = 'branch -m topic/old topic'
+    original = (r.dot / log / 'old').read_bytes()
+    config = (r.dot / 'config').read_bytes()
+    sites = [('close', ref + '.lock', 1), ('close', log + '.lock', 1),
+             ('close', 'tmp_fori_*', 1), ('close', 'tmp_fori_*', 2), ('link', log, 1), ('link', ref, 1)]
+    for i, (op, leaf, nth) in enumerate(sites):
+        events, hit = base / f'events{i}', base / f'hit{i}'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(r.dot / leaf),
+                        OV_IO_NTH=str(nth), OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            result = r.run(command, exe=FORI)
+        check(hit.is_dir() and result.returncode == 128 and op.encode() in result.stderr, (i, result))
+        check(r.oid('topic/old') == r.b and (r.dot / log / 'old').read_bytes() == original, i)
+        check((r.dot / 'config').read_bytes() == config and not (r.dot / 'logs/refs/.tmp-renamed-log').exists(), i)
+        check(not list(r.dot.rglob('*.lock')) and not list(r.dot.glob('tmp_fori_*')), i)
+    r.run(command, exe=FORI).check_returncode()
+    check(r.oid('topic') == r.b and (r.dot / log).read_bytes().startswith(original), command)
+    check(r.git('config branch.topic.description') == b'original', command)
+    r.git('fsck --full --strict')
+
+
+def collapse_replacement(base, trace):
+    r = Repo(base, FORI, trace, False)
+    r.git('branch topic/old')
+    log = r.dot / 'logs/refs/heads/topic'
+    original = (log / 'old').read_bytes()
+    peer = base / 'peer'
+
+    def replace():
+        # A new sibling prevents the final reference link after the log was installed.
+        directory = r.dot / 'refs/heads/topic'
+        directory.mkdir()
+        (directory / 'sibling').write_text(r.a + '\n')
+        peer.write_bytes(log.read_bytes())
+        log.unlink()
+        log.hardlink_to(peer)
+
+    r.overlap('branch -m topic/old topic', 'after-link logs/refs/heads/topic', 'show-ref --verify refs/heads/main',
+              pause_candidate=True, held=('refs/heads/topic.lock', 'logs/refs/heads/topic.lock'),
+              receipt=replace, success=(False, True))
+    check(not r.errors and log.samefile(peer), r.errors)
+    check(r.oid('topic/old') == r.b and r.oid('topic/sibling') == r.a, 'lost branch')
+    check((r.dot / 'logs/refs/.tmp-renamed-log').read_bytes() == original, 'lost original log')
+
+
 def cleanup_error(base, trace):
     r = Repo(base, FORI, trace, False)
     lock = r.dot / 'refs/heads/main.lock'
@@ -187,6 +238,7 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        collapse_failure(root / 'collapse', injection)
         deletion_close(root / 'stash', injection, 'stash drop')
         deletion_close(root / 'log', injection, 'reflog drop refs/stash')
         failed_list(root / 'update', injection, 'update-ref refs/heads/new HEAD')
@@ -196,6 +248,7 @@ if __name__ == '__main__':
             replaced_table(root / 'replacement' / target, injection, target)
         trace = build_trace(root)
         require_dynamic(FORI, trace, root)
+        collapse_replacement(root / 'collapse-peer', trace)
         for algo in ('sha1', 'sha256'):
             pop_close(root / f'pop-{algo}', injection, algo)
             for tables in (False, True):
