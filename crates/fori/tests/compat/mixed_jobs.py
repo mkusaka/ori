@@ -35,6 +35,11 @@ IO_COST = {
     'module-rm': 25, 'commit-amend': 20, 'commit-staged': 20, 'reset-hard': 20,
     'checkout-topic': 20, 'init': 20, 'init-db': 20, 'bundle': 20,
     'remote-http': 20, 'remote-https': 20, 'http-fetch': 35,
+    # Newly measured baseline intervals in mixed-io-4 and -5, relative to clone-local.
+    'pull-auto': 170, 'checkout-merge': 110, 'multi-pick': 100, 'rebase-auto': 95,
+    'merge-driver': 70, 'stash-untracked': 60, 'merge-autostash': 60, 'module-rm-embedded': 60,
+    'pop-untracked': 55, 'pop-quiet': 50, 'fetch-shallow': 40, 'push-quiet': 40,
+    'module-move': 40, 'reset-merge': 30, 'reset-keep': 30, 'repack-cruft': 30, 'module-rm-populated': 30,
 }
 
 
@@ -44,7 +49,8 @@ def io_jobs(linux):
     # the most expensive writer. Assign the longest tasks to the lightest job.
     tasks = [(IO_COST.get(name, 10), kind, name) for name in IO_WRITERS for kind in KINDS]
     tasks.sort(key=lambda task: -task[0])
-    for system, count in ((linux, 6), ('macos-26', 12)):
+    # The first three macOS shards in mixed-io-2 spent 14–17 minutes in trials alone.
+    for system, count in ((linux, 6), ('macos-26', 24)):
         loads = [0] * count
         jobs = [{} for _ in loads]
         for cost, kind, name in tasks:
@@ -101,6 +107,39 @@ def plan(event, part, kinds, systems, seeds, ref='', *, x64=False):
     return matrices
 
 
+def writer_shards(matrices):
+    # Keep race and interruption results independent, but share each platform's build.
+    systems = {'ubuntu-24.04': 'x64', 'ubuntu-24.04-arm': 'arm', 'macos-26': 'macos'}
+    result = {}
+    for name, matrix in matrices.items():
+        if name not in ('races', 'kills'):
+            result[name] = matrix
+            continue
+        for row in matrix['include']:
+            group = f"{name}_{systems[row['os']]}"
+            result.setdefault(group, {'include': []})['include'].append(row)
+    return result
+
+
+def native_shards(matrices):
+    # Each push matrix waits only for the matching native build.
+    if 'series' in matrices:
+        groups = {'ubuntu-24.04-arm': 'series_arm', 'ubuntu-24.04': 'series_x64'}
+        rows = matrices['series']['include']
+    elif 'io' in matrices:
+        rows = matrices['io']['include']
+        # The loopback volume always needs x64, even when all writer trials use ARM.
+        arm = any(row['os'] == 'ubuntu-24.04-arm' for row in rows)
+        groups = {'macos-26': 'io_macos', 'ubuntu-24.04-arm': 'io_linux',
+                  'ubuntu-24.04': 'io_volume' if arm else 'io_linux'}
+    else:
+        return matrices
+    result = {}
+    for row in rows:
+        result.setdefault(groups[row['os']], {'include': []})['include'].append(row)
+    return result
+
+
 def series(command, seed, count):
     # Each lane owns its logs. The replay filenames already include kind and
     # seed, so no two lanes publish the same witness or history.
@@ -148,11 +187,9 @@ def main():
     matrices = plan(os.environ['GITHUB_EVENT_NAME'], os.environ.get('PART', 'all'),
                     os.environ.get('KINDS', ''), os.environ.get('SYSTEMS', ''), int(os.environ.get('SEEDS') or 170),
                     os.environ.get('GITHUB_REF_NAME', ''), x64=bool(os.environ.get('FORI_LINUX_X64')))
-    # Push shards can share native clients without waiting for the other architecture.
-    if os.environ['GITHUB_EVENT_NAME'] == 'push' and 'series' in matrices:
-        for row in matrices.pop('series')['include']:
-            name = 'series_arm' if row['os'] == 'ubuntu-24.04-arm' else 'series_x64'
-            matrices.setdefault(name, {'include': []})['include'].append(row)
+    if os.environ['GITHUB_EVENT_NAME'] == 'push':
+        matrices = native_shards(matrices)
+    matrices = writer_shards(matrices)
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for name, matrix in matrices.items():
             print(name, len(matrix['include']), 'jobs')
