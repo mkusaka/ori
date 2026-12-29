@@ -191,6 +191,31 @@ def edited_gitfile(base, trace):
     print('PASS nested move retained in-place gitfile edit', flush=True)
 
 
+def failed_difftool(base):
+    r = Repo(base, FORI, {}, False)
+    r.env['TMPDIR'] = str(base)
+    files = {'one': b'first edit\n', 'two': b'second edit\n'}
+    for name, data in files.items():
+        (r.root/name).write_bytes(data)
+    index = (r.dot/'index').read_bytes()
+    for trust, expected in (('--no-trust-exit-code', 0), ('--trust-exit-code', 2)):
+        command = f'difftool -d --no-symlinks {trust} -t probe'
+        r.git(['config', 'difftool.probe.cmd', 'exit 2'])
+        unchanged = r.run(command, exe=FORI)
+        check(unchanged.returncode == expected and b'edits retained' not in unchanged.stderr, (trust, unchanged))
+        r.git(['config', 'difftool.probe.cmd', 'echo draft >"$REMOTE/one"; : >"$REMOTE/two"; exit 2'])
+        result = r.run(command, exe=FORI)
+        check(result.returncode == 2, (trust, result.returncode, result.stderr))
+        for name, data in files.items():
+            check((r.root/name).read_bytes() == data, ('lost worktree edit', name))
+        check((r.dot/'index').read_bytes() == index, 'changed index')
+        _, sep, draft = result.stderr.partition(b'edits retained in ')
+        right = Path(os.fsdecode(draft.rstrip(b'\n')))
+        check(sep and right.is_relative_to(base) and (right/'one').read_bytes() == b'draft\n'
+              and (right/'two').read_bytes() == b'', ('missing recovery files', result.stderr))
+    print('PASS failed directory tool preserved worktree and named edits', flush=True)
+
+
 def descriptor_limit(base, table):
     source = Repo(base/'source', FORI, {}, table)
     dest = Repo(base/'dest', FORI, {}, table)
@@ -215,6 +240,7 @@ def main():
         nested_move(base/'nested')
         trace = build_trace(base)
         if FORI != GIT:
+            failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):

@@ -149,7 +149,7 @@ impl Tool {
         remote: &OsStr,
         counter: &OsStr,
         total: &OsStr,
-    ) -> Result<ExitStatus> {
+    ) -> Result<u8> {
         let mut session = Session::from(ctx);
         session.direct = true;
         if let Some(root) = session.repo.and_then(|repo| repo.layout.worktree.as_deref()) {
@@ -165,7 +165,7 @@ impl Tool {
         remote: &OsStr,
         counter: &OsStr,
         total: &OsStr,
-    ) -> Result<ExitStatus> {
+    ) -> Result<u8> {
         if self.prompt
             && let Some(path) = merged
         {
@@ -191,7 +191,7 @@ impl Tool {
             loop {
                 let mut byte = [0];
                 if input.read(&mut byte).map_err(|e| Error::io("read answer", "stdin", e))? == 0 {
-                    return Ok(if self.trust { ExitStatus::Failure } else { ExitStatus::Success });
+                    return Ok(1);
                 }
                 if byte == *b"\n" {
                     break;
@@ -202,7 +202,7 @@ impl Tool {
                 answer.extend_from_slice(&byte);
             }
             if answer.trim_ascii() == b"n" {
-                return Ok(ExitStatus::Success);
+                return Ok(0);
             }
         }
         let mut cmd = match &self.launch {
@@ -290,7 +290,12 @@ impl Tool {
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => 126,
             Err(e) => return Err(Error::io("run diff tool", cmd.get_program(), e)),
         };
-        Ok(if code >= 126 || code != 0 && self.trust { ExitStatus::Code(code) } else { ExitStatus::Success })
+        Ok(code)
+    }
+
+    // Trust controls reporting, not whether a directory draft is safe to publish.
+    pub(super) fn reported(&self, code: u8) -> ExitStatus {
+        if code >= 126 || code != 0 && self.trust { ExitStatus::Code(code) } else { ExitStatus::Success }
     }
 }
 
@@ -353,7 +358,7 @@ fn files(mut ctx: Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let trust = ctx.config.boolean("difftool.trustexitcode", false)?;
     let tool = Tool::prepare(ctx.config, None, None, None, prompt, trust)?.ok_or_else(Tool::unconfigured)?;
     let one = OsStr::new("1");
-    match tool.invoke(&mut ctx, Some(left), left, right, one, one)? {
+    match tool.reported(tool.invoke(&mut ctx, Some(left), left, right, one, one)?) {
         ExitStatus::Success => Ok(ExitStatus::Failure),
         status => Ok(status),
     }
@@ -376,11 +381,11 @@ fn dispatch(ctx: &mut Session<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let total = variable("GIT_DIFF_PATH_TOTAL").unwrap_or_default();
     if dir {
         let [local, remote] = args else { return Ok(ExitStatus::Usage) };
-        return tool.invoke(ctx, None, local, remote, &i, &total);
+        return Ok(tool.reported(tool.invoke(ctx, None, local, remote, &i, &total)?));
     }
     let (batches, _) = args.as_chunks::<7>();
     for [name, local, _, _, remote, _, _] in batches {
-        let result = tool.invoke(ctx, Some(name), local, remote, &i, &total)?;
+        let result = tool.reported(tool.invoke(ctx, Some(name), local, remote, &i, &total)?);
         if result != ExitStatus::Success {
             return Ok(result);
         }

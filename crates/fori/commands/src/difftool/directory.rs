@@ -52,7 +52,7 @@ fn concurrent_edit_survives_write_back() -> Result<()> {
     let edit = image.left.join("replacement");
     bootstrap::write_new(&edit, b"concurrent")?;
     fs::rename(&edit, &file).map_err(|e| Error::io("replace", &file, e))?;
-    assert!(image.sync(&image.left, path, b"original", &meta).is_err());
+    assert!(image.sync(&image.left, path, b"original", &meta, 0).is_err());
     assert_eq!(fs::read(&file).map_err(|e| Error::io("read", &file, e))?, b"concurrent");
     Ok(())
 }
@@ -138,19 +138,19 @@ impl Images {
     }
 
     pub(super) fn run(self, ctx: &mut Context<'_>, tool: &Tool) -> Result<ExitStatus> {
-        let status =
+        let code =
             tool.launch(ctx, None, self.left.as_os_str(), self.right.as_os_str(), OsStr::new("1"), OsStr::new("1"))?;
         for (path, before, meta) in &self.copies {
-            if let Err(e) = self.sync(ctx.root()?, path, before, meta) {
+            if let Err(e) = self.sync(ctx.root()?, path, before, meta, code) {
                 eprintln!("warning: cannot update {}: {e}; edits retained in {}", path.display(), self.right.display());
                 self.scratch.retain();
-                return Ok(ExitStatus::Failure);
+                return Ok(if code == 0 { ExitStatus::Failure } else { ExitStatus::Code(code) });
             }
         }
-        Ok(status)
+        Ok(tool.reported(code))
     }
 
-    fn sync(&self, root: &Path, path: &Path, before: &[u8], meta: &fs::Metadata) -> io::Result<()> {
+    fn sync(&self, root: &Path, path: &Path, before: &[u8], meta: &fs::Metadata, code: u8) -> io::Result<()> {
         let leaf = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
         let image = parent(&self.right, path)?;
         let after = match regular(&image, leaf) {
@@ -164,6 +164,9 @@ impl Images {
         };
         if after == before {
             return Ok(());
+        }
+        if code != 0 {
+            return Err(io::Error::other(format!("diff tool exited with status {code}")));
         }
         let dir = parent(root, path)?;
         let check = |name| -> io::Result<()> {
