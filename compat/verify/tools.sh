@@ -1,21 +1,43 @@
 #!/bin/sh
-# Installs the tools for the proofs below $ORI_WORK/tools, on macOS (arm64) and Linux (arm64):
+# Installs the tools for the proofs below $ORI_WORK/tools, on macOS (arm64) and Linux (arm64 or x86_64):
 #   ORI_WORK=... compat/verify/tools.sh
 # The files of the releases are compared with the checksums of docs/verification.md. Needs rustup, curl, tar and unzip; nothing outside
-# of the directory is changed. What is there already is left as it is.
+# of the directory is changed. Run with --check-releases for notices only.
 set -eu
 
-KANI=0.69.0 KANI_RUST=beta-2026-12-22 VERUS=0.2026.12.20.7c69201 VERUS_RUST=1.100.1
+KANI=0.69.0 KANI_RUST=beta-2026-12-22 VERUS=0.2026.12.27.fb52791 VERUS_RUST=1.100.1
+if test "${1-}" = --check-releases; then
+	python3 - "$VERUS" "$KANI" <<'PY' || :
+import json, sys, urllib.request
+
+for repo, prefix, pin in [('verus-lang/verus', 'release/', sys.argv[1]), ('model-checking/kani', 'kani-', sys.argv[2])]:
+    try:
+        with urllib.request.urlopen(f'https://api.github.com/repos/{repo}/releases/latest', timeout=10) as response:
+            tag = json.load(response)['tag_name']
+        version = tag.removeprefix(prefix)
+        # Verus ends in a commit hash, not another version number.
+        parts = 4 if repo == 'verus-lang/verus' else 3
+        if tuple(map(int, version.split('.')[:parts])) > tuple(map(int, pin.split('.')[:parts])):
+            print(f'::notice::{repo} has release {version}; pinned to {pin}')
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        print(f'Cannot check {repo}: {error}')
+PY
+	exit 0
+fi
 CARGO_KANI=29fd63cf2359e36fcc7ec9fa0c9ff882feb07b8e2b51464df678ff4533fcef1c
 case $(uname -sm) in
 "Darwin arm64")
 	host=aarch64-apple-darwin verus=arm64-macos
 	kani_sum=88de8afd40f652852bf5062621d5f0d71a9f2bac3fc70e40a2372ac96ad3eaeb
-	verus_sum=2b4d17369c8e8e19d20455cda8ac057685c0f0735483ea964f99f4c7ba56627c ;;
+	verus_sum=9aa31006c93e010339b03eabcee58125ea1e92fdf31816a2d50788462eb720cd ;;
 "Linux aarch64")
 	host=aarch64-unknown-linux-gnu verus=arm64-linux
 	kani_sum=dbf9545e7a4d9c0daeb0e66ac095c3d9dd42aeb89acb976ccf942d41ea6925ec
-	verus_sum=56a7e8e065e86b8fb0532f5543c7290061f8c86b0788d15df8b6a8b1f22bb8aa ;;
+	verus_sum=ddbe77ddad5d4b790c0cad567b45a1445baab3bc12335178791467f7e223f7a2 ;;
+"Linux x86_64")
+	host=x86_64-unknown-linux-gnu verus=x86-linux
+	kani_sum=1e1085ea784c153027bc0160b37fc530efbebad31751158f2a8063684de23e35
+	verus_sum=5ba9497f2f90cf652b3aced4b5cb259cac6345b69f47c4c704c6a8702e78ac75 ;;
 *)
 	echo "no checksums for $(uname -sm)" >&2
 	exit 1 ;;
@@ -46,10 +68,12 @@ if ! test -d "kani-home/kani-$KANI/bin"; then
 	mkdir -p kani-home
 	tar xzf "$download/kani.tar.gz" -C kani-home
 fi
-if ! test -d "verus/verus-$verus"; then
+if ! grep -Fqx "$verus_sum" "verus/verus-$verus/.checksum" 2>/dev/null; then
 	fetch "https://github.com/verus-lang/verus/releases/download/release/$VERUS/verus-$VERUS-$verus.zip" verus.zip "$verus_sum"
 	mkdir -p verus
-	unzip -q "$download/verus.zip" -d verus
+	rm -f "verus/verus-$verus/.checksum"
+	unzip -oq "$download/verus.zip" -d verus
+	echo "$verus_sum" >"verus/verus-$verus/.checksum"
 fi
 if ! test -d "rustup/toolchains/$KANI_RUST-$host"; then
 	rustup toolchain install --no-self-update --profile minimal -c rust-src,rustc-dev,llvm-tools "$KANI_RUST-$host"
@@ -57,6 +81,9 @@ fi
 if ! test -d "rustup/toolchains/$VERUS_RUST-$host"; then
 	rustup toolchain install --no-self-update --profile minimal "$VERUS_RUST-$host"
 fi
+# A reused tools directory must run the pinned release, not the previous installation.
+RUSTUP_TOOLCHAIN="$VERUS_RUST-$host" "verus/verus-$verus/verus" --version | grep -F "Version: $VERUS"
+"verus/verus-$verus/z3" --version | grep -F 'Z3 version 4.16.0 '
 if ! test -x cargo/bin/cargo-kani; then
 	fetch "https://static.crates.io/crates/kani-verifier/kani-verifier-$KANI.crate" kani-verifier.tar.gz "$CARGO_KANI"
 	tar xzf "$download/kani-verifier.tar.gz" -C "$download"

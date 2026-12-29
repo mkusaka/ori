@@ -7,6 +7,8 @@
 # Each machine has 16 GB for one harness at a time. What does not fit is listed in docs/verification.md.
 name: Proofs
 on:
+  schedule:
+    - cron: '17 4 * * 1'
   workflow_dispatch:
     inputs:
       ids:
@@ -45,7 +47,7 @@ jobs:
       - run: python3 -B compat/verify/unsafe_headers.py
   plan:
     name: Shares
-    runs-on: ubuntu-24.04-arm
+    runs-on: &linux ${{ vars.FORI_LINUX_X64 || 'ubuntu-24.04-arm' }}
     timeout-minutes: 30
     outputs:
       matrix: ${{ steps.plan.outputs.matrix }}
@@ -54,6 +56,9 @@ jobs:
       - &checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {persist-credentials: false, fetch-depth: 2} # ci.sh gets the commit before the push
+      - name: Check for newer proof tools
+        continue-on-error: true
+        run: compat/verify/tools.sh --check-releases
       - name: The lists of what handlers call and of unsafe code fit the source
         run: |
           python3 -B compat/verify/signal_calls.py >/dev/null
@@ -72,14 +77,14 @@ jobs:
         id: cache
         with:
           path: .work/tools
-          key: proof-tools-1-${{ hashFiles('compat/verify/tools.sh') }}
+          key: &tools-key proof-tools-${{ runner.arch }}-${{ hashFiles('compat/verify/tools.sh') }}
       - if: steps.plan.outputs.any && steps.cache.outputs.cache-hit != 'true'
         run: compat/verify/tools.sh
   proofs:
     name: ${{ matrix.share }} of ${{ matrix.of }}
     needs: plan
     if: needs.plan.outputs.any
-    runs-on: ubuntu-24.04-arm
+    runs-on: *linux
     timeout-minutes: 350
     strategy:
       fail-fast: false
@@ -91,7 +96,7 @@ jobs:
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: .work/tools
-          key: proof-tools-1-${{ hashFiles('compat/verify/tools.sh') }}
+          key: *tools-key
           fail-on-cache-miss: true
       - run: sh compat/verify/ci.sh libraries
       - run: sh compat/verify/ci.sh run "$SHARE"
