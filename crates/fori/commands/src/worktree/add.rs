@@ -396,6 +396,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     }
     let common = &ctx.repo.layout.common_dir;
     let existing = candidate.clear()?;
+    let reuse_root = existing.is_some();
     let reason = if locked { reason.unwrap_or(b"added with --lock") } else { b"initializing" };
     let mut pending = Pending::begin(common, OsStr::from_bytes(&registration), reason)?;
     let root = pending.prepare(parent, &path, existing)?;
@@ -504,7 +505,26 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 let status = reset::run(&mut child, &options)?;
                 child.repo.layout.worktree = Some(child.cwd.clone());
                 if status == ExitStatus::Success {
+                    // Moving individual entries into an existing directory changes their ctimes.
+                    let index =
+                        reuse_root.then(|| crate::effects::index::LockedIndex::<H>::take(&child)).transpose()?;
                     pending.publish_checkout(staged)?;
+                    if let Some(index) = index {
+                        let base = index.base();
+                        let scan = fori_work::scan(&child.repo, &base.index, fori_work::Untracked::No)?;
+                        let (_, updates) = crate::status::refresh_after(
+                            &child,
+                            base,
+                            &objects,
+                            &scan,
+                            Some(crate::status::Refresh::Checkout),
+                            |_, _, _, _| {},
+                            || Ok(()),
+                        )?;
+                        if !updates.is_empty() {
+                            index.check(&child, updates)?.publish_sparse(&child, None, || Ok(Vec::new()))?;
+                        }
+                    }
                 }
                 Ok(status)
             })();

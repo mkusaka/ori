@@ -167,7 +167,7 @@ impl Claimed {
         }
     }
 
-    pub(super) fn directory_handle(&self) -> Result<&File> {
+    pub(crate) fn directory_handle(&self) -> Result<&File> {
         if !self.ours() {
             return Err(Error::invalid("staging directory changed"));
         }

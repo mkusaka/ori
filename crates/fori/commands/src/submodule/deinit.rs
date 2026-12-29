@@ -4,7 +4,10 @@ use super::{Selection, foreach, mapping, sync};
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
-    effects::submodule::Deinit,
+    effects::{
+        index::{Action, LockedIndex, Updates},
+        submodule::Deinit,
+    },
     output_error, rev_parse, revision, sparse_checkout, stage,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
@@ -90,20 +93,35 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
                 edits.push((file, old, std::mem::take(&mut new)));
                 unset = true;
             }
-            Removal::check(&dir, repo, entry.id, force)?
+            Removal::check(&dir, repo, entry.id, force, &display, ctx.optional_locks)?
         } else if dir.exists() {
             if dir.read_dir().map_err(|e| Error::io("inspect", &dir, e))?.next().is_some() {
                 return Err(Error::unsupported("deinit nonempty unpopulated directory"));
             }
             let modules = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
-            let file = mapping::directory(&modules, module.name)?.join("config");
+            let admin = mapping::directory(&modules, module.name)?;
+            let file = admin.join("config");
             if !file.try_exists().map_err(|e| Error::io("inspect", &file, e))? {
                 return Err(Error::unsupported("deinit missing submodule config"));
             }
             let (old, _) = sync::read(&file)?;
             new.clear();
             if config::edit::rewrite(&old, request, &mut new)? != Outcome::Missing {
-                return Err(Error::unsupported("deinit disconnected worktree"));
+                let repo = Repository::discover_absorbed(&admin, &ctx.overrides)?;
+                if repo.layout.git_dir != admin
+                    || repo.layout.common_dir != admin
+                    || repo.layout.format != H::FORMAT
+                    || repo.config.all("core.worktree").count() != 1
+                    || repo.config.get("core.worktree") != Some(&rev_parse::relative(&admin, &dir))
+                    || !admin
+                        .join("worktrees")
+                        .symlink_metadata()
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                {
+                    return Err(Error::unsupported("deinit disconnected worktree"));
+                }
+                edits.push((file, old, std::mem::take(&mut new)));
+                unset = true;
             }
             Removal::Empty
         } else {
@@ -166,10 +184,23 @@ enum Removal {
     Files { dir: File, files: Vec<(OsString, std::fs::Metadata)> },
 }
 impl Removal {
-    fn check<H: HashKind>(path: &Path, repo: Repository, target: Id<H>, force: bool) -> Result<Self> {
+    fn check<H: HashKind>(
+        path: &Path,
+        repo: Repository,
+        target: Id<H>,
+        force: bool,
+        display: &[u8],
+        optional_locks: bool,
+    ) -> Result<Self> {
+        let modified = || {
+            Error::invalid(format!(
+                "Submodule work tree '{}' contains local modifications; use '-f' to discard them",
+                String::from_utf8_lossy(display)
+            ))
+        };
         let image = stage::Snapshot::<H>::read(&repo.layout.index_file)?;
         if !force && revision::head::<H>(&repo.layout)?.id != Some(target) {
-            return Err(Error::unsupported("deinit modified submodule HEAD"));
+            return Err(modified());
         }
         let dir = File::from(
             fs::open(path, OFlags::DIRECTORY | OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC, Mode::empty())
@@ -179,6 +210,8 @@ impl Removal {
         let mut files = Vec::new();
         let mut data = Vec::new();
         let mut cursor = image.index.cursor();
+        let mut untracked = false;
+        let mut updates = Updates::for_image(&image);
         let mut dot = None;
         while let Some(row) = entries.read() {
             let row = row.map_err(|e| Error::io("inspect", path, e.into()))?;
@@ -192,7 +225,13 @@ impl Removal {
                 dot = Some(meta);
                 continue;
             }
-            let Some(entry) = cursor.get(name, 0)? else { return Err(Error::unsupported("deinit untracked files")) };
+            let Some(entry) = cursor.get(name, 0)? else {
+                if force {
+                    return Err(Error::unsupported("deinit untracked files"));
+                }
+                untracked = true;
+                continue;
+            };
             if !matches!(entry.mode, 0o100644 | 0o100755) || entry.flags.intent_to_add || entry.flags.skip_worktree {
                 return Err(Error::unsupported("deinit special index entry"));
             }
@@ -204,7 +243,11 @@ impl Removal {
                     || hash_object::<H>(ObjectKind::Blob, &data)? != entry.id
                     || (meta.mode() & 0o100 != 0) != (entry.mode == 0o100755)
                 {
-                    return Err(Error::unsupported("deinit modified file or conversion"));
+                    return Err(modified());
+                }
+                let stat = fori_index::StatData::from(&meta);
+                if stat != entry.stat {
+                    updates.push(name, Action::Refresh(stat));
                 }
             }
             files.push((OsStr::from_bytes(name).to_owned(), meta));
@@ -214,11 +257,21 @@ impl Removal {
         }
         if !force {
             let mut sink = std::io::sink();
-            let child = super::children::context(repo, path.to_owned(), &[], &mut sink);
+            let mut child = super::children::context(repo, path.to_owned(), &[], &mut sink);
+            if untracked {
+                // The dirtiness check refreshes clean tracked paths even when loose files veto removal.
+                child.optional_locks = optional_locks;
+                if !updates.is_empty()
+                    && let Some(index) = LockedIndex::optional(&child, image)
+                {
+                    index.check(&child, updates)?.publish_sparse(&child, None, || Ok(Vec::new()))?;
+                }
+                return Err(modified());
+            }
             let objects = child.objects::<H>()?;
             let tree = revision::tree(&objects, target, &mut data)?;
             if !fori_diff::merge::staged_paths(&stage::Store(&objects), tree, &image.index)?.is_empty() {
-                return Err(Error::unsupported("deinit staged changes"));
+                return Err(modified());
             }
         }
         files.push((OsString::from(".git"), dot.ok_or_else(|| Error::invalid("missing submodule gitfile"))?));

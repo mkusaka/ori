@@ -52,19 +52,70 @@ impl Pointer {
     }
 
     pub(crate) fn verify(&self, repo: &Repository) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        self.check_file(root)?;
+        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir) {
+            return Err(Error::invalid("submodule gitfile target changed"));
+        }
+        Ok(())
+    }
+
+    fn check_file(&self, root: &Path) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
         let dot = root.join(".git");
         let pin = self.0.metadata().map_err(|e| Error::io("inspect", &dot, e))?;
         if !pin.is_file()
             || pin.len() > 4096
             || pin.nlink() != 1
             || !dot.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (pin.dev(), pin.ino()))
-            || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir)
         {
             return Err(Error::invalid("submodule gitfile changed during checkout"));
         }
         Ok(())
+    }
+}
+
+// When an embedded parent moves, the leaf's gitfile still names the old
+// location. Revalidate the pinned pair, not a path read through that gitfile.
+pub(crate) struct Relink {
+    pointer: Pointer,
+    root: PathBuf,
+    target: PathBuf,
+    admin: fs::File,
+    original: Vec<u8>,
+    config: Vec<u8>,
+}
+
+impl Relink {
+    pub(crate) fn prepare(repo: &Repository, root: PathBuf, target: PathBuf) -> Result<Self> {
+        let admin = &repo.layout.git_dir;
+        let pointer = Pointer::pin(repo)?;
+        let original = read(&root.join(".git"), 4096)?.0;
+        let config = read(&admin.join("config"), 16 * 1024 * 1024)?.0;
+        let admin = super::registration::pin(admin)?;
+        Ok(Self { pointer, root, target, admin, original, config })
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let verify = || {
+            self.pointer.check_file(&self.root)?;
+            let pin = self.admin.metadata().map_err(|e| Error::io("inspect", &self.target, e))?;
+            if !self.target.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (pin.dev(), pin.ino()))
+                || read(&self.root.join(".git"), 4096)?.0 != self.original
+                || read(&self.target.join("config"), 16 * 1024 * 1024)?.0 != self.config
+            {
+                return Err(Error::invalid("nested repository changed during absorption"));
+            }
+            Ok(())
+        };
+        verify()?;
+        let mut repo = Repository::discover_absorbed(&self.target, &[])?;
+        if repo.layout.common_dir != self.target || repo.layout.git_dir != self.target {
+            return Err(Error::invalid("unexpected nested repository"));
+        }
+        repo.layout.worktree = Some(self.root.clone());
+        rewrite(&repo, verify)
     }
 }
 

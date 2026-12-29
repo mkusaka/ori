@@ -388,10 +388,11 @@ fn prepare<'a>(
     crate::remote::validate(name)?;
     // An existing repository named `foo:bar` is local, not scp syntax.
     let candidate = cwd.join(path(raw));
-    let mut url = if raw.contains(&b':')
-        && !raw.windows(3).any(|w| w == b"://")
-        && (candidate.join(".git").exists() || candidate.join("HEAD").is_file())
-    {
+    let scheme = raw.windows(3).any(|w| w == b"://");
+    let scp = raw.split(|&b| b == b'/').next().is_some_and(|part| part.contains(&b':')) && !scheme;
+    let local_name =
+        raw.contains(&b':') && !scheme && (candidate.join(".git").exists() || candidate.join("HEAD").is_file());
+    let mut url = if local_name {
         candidate.as_os_str().as_bytes().to_vec()
     } else {
         transfer::config::fetch_url(config, None, Some(raw))?
@@ -567,7 +568,7 @@ fn prepare<'a>(
     }
     // An insteadOf rule selects the transport, not the URL recorded in
     // the new repository. A local path still needs its absolute spelling.
-    let original = raw.windows(3).any(|w| w == b"://").then_some(raw);
+    let original = (scheme || scp && !local_name).then_some(raw);
     let request = Request { cwd, config, dest, local, opts, remote, original, overrides, seed };
     Ok(Some((format, request, peer)))
 }

@@ -25,6 +25,7 @@ fn main() -> Test {
         Fixture::new(hash)?.amend_hooks()?;
         Fixture::new(hash)?.amend_notes()?;
         Fixture::new(hash)?.linked_paths(hash)?;
+        Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.manual_resolution()?;
         Fixture::new(hash)?.replaced_ancestors()?;
         Fixture::new(hash)?.dispatch_and_status()?;
@@ -667,7 +668,23 @@ echo post >>.git/seen"#,
         Ok(())
     }
 
+    fn absorb_nested(&self, hash: &str) -> Test {
+        self.setup(&["init", "-q", &format!("--object-format={hash}"), "parent"])?;
+        self.setup(&["-C", "parent", "-c", "protocol.file.allow=always", "submodule", "add", "../", "nested"])?;
+        self.setup(&["-C", "parent", "commit", "-qm", "nested"])?;
+        self.setup(&["submodule", "add", "./parent", "parent"])?;
+        let index = fs::read(self.dir.join("parent/.git/index"))?;
+        let head = self.driver(&["-C", "parent/nested", "rev-parse", "HEAD"])?.stdout;
+        self.driver(&["submodule", "absorbgitdirs"])?;
+        assert_eq!(fs::read(self.dir.join(".git/modules/parent/index"))?, index);
+        assert!(self.dir.join(".git/modules/parent/modules/nested/config").is_file());
+        assert_eq!(self.driver(&["-C", "parent/nested", "rev-parse", "HEAD"])?.stdout, head);
+        assert!(self.driver(&["-C", "parent", "status", "--porcelain"])?.stdout.is_empty());
+        Ok(())
+    }
+
     fn linked_paths(&self, hash: &str) -> Test {
+        use std::os::unix::fs::MetadataExt;
         for existing in [false, true] {
             let root = self.dir.join("retry");
             if existing {
@@ -687,9 +704,21 @@ echo post >>.git/seen"#,
             fs::remove_file(self.dir.join(".git/hooks/reference-transaction"))?;
             self.driver(&add)?;
             assert_eq!(fs::read(root.join("a"))?, b"one\n");
+            let meta = root.join("a").metadata()?;
+            let debug = self.setup(&["-C", "retry", "ls-files", "--debug", "a"])?;
+            assert!(String::from_utf8(debug.stdout)?.contains(&format!(
+                "ctime: {}:{}\n",
+                meta.ctime(),
+                meta.ctime_nsec()
+            )));
             self.setup(&["worktree", "remove", "retry"])?;
         }
         self.setup(&["worktree", "add", "-b", "linked", "linked"])?;
+        // A same-depth move needs only the registration backlink to change.
+        let pointer = fs::File::open(self.dir.join("linked/.git"))?;
+        self.driver(&["worktree", "move", "linked", "moved"])?;
+        assert_eq!(pointer.metadata()?.ino(), fs::metadata(self.dir.join("moved/.git"))?.ino());
+        self.driver(&["worktree", "move", "moved", "linked"])?;
         self.compare(&["-C", "linked", "rev-parse", "--git-common-dir"])?;
         self.compare(&["-C", "linked", "rev-parse", "--path-format=relative", "--git-common-dir"])?;
         self.setup(&["init", "-q", &format!("--object-format={hash}"), "sub"])?;

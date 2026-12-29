@@ -2218,6 +2218,50 @@ def registered_child(r):
     r.setup('commit', '-qm', 'register')
 
 
+def module_deinit_empty(r):
+    import shutil
+    registered_child(r)
+    shutil.rmtree(r.root / 'sub')
+    (r.root / 'sub').mkdir()
+    yield step('submodule', 'deinit', 'sub')
+    assert b'worktree =' not in (r.root / '.git/modules/sub/config').read_bytes()
+
+
+def module_deinit_dirty(r):
+    registered_child(r)
+    r.write('sub/a', b'local')
+    yield step('submodule', 'deinit', 'sub')
+    assert (r.root / 'sub/a').read_bytes() == b'local'
+    r.write('sub/a', b'two')
+    r.write('sub/loose', b'foreign')
+    yield step('submodule', 'deinit', 'sub')
+    assert (r.root / 'sub/loose').read_bytes() == b'foreign'
+
+
+def module_absorb_linked(r):
+    seed(r)
+    module_source(r)
+    r.setup('worktree', 'add', '--relative-paths', '-q', '--detach', '../linked')
+    r.setup('-C', '../linked', 'init', '-q', 'parent')
+    r.setup('-C', '../linked/parent', 'commit', '--allow-empty', '-qm', 'parent')
+    r.setup('-C', '../linked', 'submodule', 'add', './parent', 'parent')
+    assert (r.base / 'linked/parent/.git').is_dir()
+    yield step('-C', '../linked', 'submodule', 'absorbgitdirs')
+    assert (r.base / 'linked/parent/.git').is_file()
+    assert (r.root / '.git/worktrees/linked/modules/parent/config').is_file()
+    assert not (r.root / '.git/modules/parent').exists()
+
+
+def module_new_layout(r):
+    seed(r)
+    registered_child(r)
+    r.setup('init', '-q', '../outer')
+    r.setup('-C', '../outer', '-c', 'protocol.file.allow=always', 'submodule', 'add', '../repo', 'middle')
+    r.setup('-C', '../outer/middle', 'reset', '--hard', 'HEAD^')
+    yield step('-C', '../outer', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--recursive')
+    assert (r.base / 'outer/middle/sub/a').read_bytes() == b'two'
+
+
 def module_configured(r):
     registered_child(r)
     r.setup('config', 'core.repositoryformatversion', '1')
@@ -2243,6 +2287,9 @@ def module_missing_reference(r):
         yield step('-c', 'protocol.file.allow=always', 'clone', '--recursive', option, '../bare-copy', '../repo', '../' + dest)
         assert (r.base / dest / '.git/objects/info/alternates').is_file()
         assert (r.base / dest / 'sub/a').exists() == (dest == 'optional')
+        if dest == 'required':
+            yield step('-C', '../required', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init')
+            assert not (r.base / 'required/sub/a').exists()
 
 
 def module_readd(r):
@@ -2291,6 +2338,18 @@ def module_shallow(r):
     r.setup('-C', '../copy', 'config', 'submodule.sub.url', 'file://' + str(r.base / 'child'))
     yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--init', '--depth=1')
     assert r.setup('-C', '../copy/sub', 'rev-list', '--count', 'HEAD') == b'1\n'
+
+
+def module_shallow_pin(r):
+    registered_child(r)
+    pin = r.setup('rev-parse', ':sub').strip()
+    r.setup('-C', '../child', 'commit', '--allow-empty', '-qm', 'later')
+    r.setup('clone', '../repo', '../copy')
+    r.setup('-C', '../copy', 'config', 'submodule.sub.url', 'file://' + str(r.base / 'child'))
+    yield step('-C', '../copy', '-c', 'protocol.file.allow=always', 'submodule', 'update', '--quiet', '--init', '--depth=1')
+    assert r.setup('-C', '../copy/sub', 'rev-parse', 'HEAD').strip() == pin
+    assert r.setup('-C', '../copy/sub', 'rev-list', '--count', 'HEAD') == b'1\n'
+    assert (r.base / 'copy/sub/a').read_bytes() == b'two'
 
 
 def module_nested_command(r):
@@ -2403,10 +2462,7 @@ def module_alias(r, scheme):
     r.env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='url.' + str(r.base) + '/.insteadOf',
                  GIT_CONFIG_VALUE_0=scheme, GIT_CONFIG_KEY_1='protocol.file.allow', GIT_CONFIG_VALUE_1='always')
     url = scheme + 'child'
-    if scheme == 'local:':
-        r.setup('submodule', 'add', url, 'sub')
-    else:
-        yield step('submodule', 'add', url, 'sub')
+    yield step('submodule', 'add', url, 'sub')
     assert r.setup('-C', 'sub', 'config', 'remote.origin.url') == url.encode() + b'\n'
     assert r.setup('-C', 'sub', 'reflog', 'show', '--format=%gs', 'HEAD') == b'clone: from ' + url.encode() + b'\n'
     r.setup('-C', 'sub', 'remote', 'rename', 'origin', 'upstream')
@@ -2693,6 +2749,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.linked-modules': linked_modules,
          'submodule.move-link': module_move,
          'submodule.duplicate-link': module_duplicate,
+         'submodule.deinit-empty': module_deinit_empty,
+         'submodule.deinit-dirty': module_deinit_dirty,
+         'submodule.absorb-linked': module_absorb_linked,
+         'submodule.new-layout': module_new_layout,
          'submodule.configured-reader': module_configured,
          'submodule.reference-levels': module_reference,
          'submodule.nested-command': module_nested_command,
@@ -2702,6 +2762,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.forced-readd': module_readd,
          'submodule.retained-command': module_retained_command,
          'submodule.shallow-child': module_shallow,
+         'submodule.shallow-pin': module_shallow_pin,
          'submodule.update-merge': lambda r: module_update_strategy(r, 'merge'),
          'submodule.update-rebase': lambda r: module_update_strategy(r, 'rebase'),
          'submodule.update-command': module_update_command,

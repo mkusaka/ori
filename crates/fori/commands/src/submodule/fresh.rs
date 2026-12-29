@@ -1,6 +1,7 @@
 //! Local, explicitly permitted clone targets. Inspect every destination and
 //! source tree (including grandchildren) before the first registration.
 use super::{mapping, url};
+use crate::effects::{bootstrap, claim, gitlink};
 use crate::{Context, ExitStatus, Standalone, clone, rev_parse, revision, stage, switch, transfer};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
 use fori_repo::{Config, Repository};
@@ -15,6 +16,7 @@ mod reconnect;
 
 enum Source<H: HashKind> {
     Clone(Vec<u8>),
+    Shallow(claim::Claimed),
     Retained(reconnect::Retained<H>),
 }
 
@@ -29,13 +31,17 @@ pub(super) struct Fresh<H: HashKind> {
     config: Config,
 }
 
-fn local_path(config: &Config, source: &[u8]) -> Result<PathBuf> {
+fn local_path(config: &Config, cwd: &Path, source: &[u8]) -> Result<PathBuf> {
     use fori_net::endpoint::Endpoint;
     // Inspect the endpoint that clone will use, but retain the original URL in config.
     let actual = transfer::config::fetch_url(config, None, Some(source))?;
-    // Clone currently preserves the original spelling only for scheme URLs.
     if actual != source && !source.windows(3).any(|w| w == b"://") {
-        return Err(Error::unsupported("submodule clone would lose the original URL and reflog spelling"));
+        let candidate = cwd.join(OsStr::from_bytes(source));
+        if !source.split(|&b| b == b'/').next().is_some_and(|part| part.contains(&b':'))
+            || candidate.try_exists().map_err(|e| Error::io("inspect", &candidate, e))?
+        {
+            return Err(Error::unsupported("ambiguous rewritten submodule source"));
+        }
     }
     if !source.iter().chain(&actual).any(u8::is_ascii_control)
         && transfer::allowed(config, "file", false)?
@@ -131,7 +137,7 @@ impl<H: HashKind> Fresh<H> {
             source
         };
         Self::check_config(ctx, name)?;
-        let src = local_path(&config, source)?;
+        let src = local_path(&config, &ctx.cwd, source)?;
         let repo = local_source(&src, &ctx.overrides)?;
         if repo.layout.format != H::FORMAT {
             return Err(Error::unsupported("submodule object format"));
@@ -205,6 +211,7 @@ impl<H: HashKind> Fresh<H> {
                 let (repo, cwd) = plan.open(ctx, &self.path, &self.admin)?;
                 super::children::context(repo, cwd, &ctx.overrides, &mut sink)
             }
+            Source::Shallow(_) => return Err(Error::invalid("unexpected shallow add")),
             Source::Clone(source) => {
                 let client = Standalone {
                     cwd: ctx.cwd.clone(),
@@ -362,7 +369,7 @@ impl<H: HashKind> Fresh<H> {
         }
         let (dir, admin) = destination(root, common, path, name)?;
         let config = Config::standalone(ctx.cwd, ctx.overrides)?;
-        let src = local_path(&config, source)?;
+        let src = local_path(&config, ctx.cwd, source)?;
         let repo = local_source(&src, ctx.overrides)?;
         let git = &repo.layout.git_dir;
         if repo.layout.format != H::FORMAT
@@ -401,21 +408,12 @@ impl<H: HashKind> Fresh<H> {
         }
         // file:// uses upload-pack, not a copy of the whole object store.
         // A dangling object in the source need not arrive with the clone.
+        if ctx.shallow.is_some()
+            && (!source.starts_with(b"file:///") || transfer::config::fetch_url(&config, None, Some(source))? != source)
+        {
+            return Err(Error::unsupported("shallow submodule requires file transport"));
+        }
         if source.starts_with(b"file:///") {
-            // Prove the pinned commit arrives with the initial shallow clone.
-            // A subsequent direct fetch needs separate negotiation and boundary checks.
-            if let Some(depth) = ctx.shallow {
-                let mut current = revision::head::<H>(&child.repo.layout)?.id;
-                let mut data = Vec::new();
-                for _ in 1..depth.get() {
-                    let Some(id) = current.filter(|id| *id != target) else { break };
-                    objects.read(&id, &mut data)?;
-                    current = fori_history::Commit::<H>::parse(&data)?.parents().next();
-                }
-                if current != Some(target) {
-                    return Err(Error::unsupported("pinned commit outside initial shallow submodule clone"));
-                }
-            }
             let refs = revision::refs::<H>(&child.repo.layout)?;
             let mut history = crate::ranges::history(&child, &objects)?;
             let mut reachable = false;
@@ -560,6 +558,85 @@ impl<H: HashKind> Fresh<H> {
         Ok((repo, cwd, self.target))
     }
 
+    // Keep both negotiated packs and the shallow file private until every
+    // sibling has a verified target. A local copy would ignore --depth.
+    pub(super) fn stage_shallow(
+        &mut self,
+        ctx: &Context<'_>,
+        policy: clone::modules::Policy,
+        quiet: bool,
+        no_fetch: bool,
+    ) -> Result<()> {
+        let Some(depth) = policy.depth else { return Ok(()) };
+        let Source::Clone(source) = &self.source else { return Err(Error::unsupported("shallow reconnect")) };
+        if policy.filter.is_some() {
+            return Err(Error::unsupported("combined shallow and filtered submodule"));
+        }
+        use std::os::unix::fs::MetadataExt;
+        let staging = claim::Claimed::scratch(Some(ctx.root()?))?;
+        let device = |path: &Path| path.metadata().map(|m| m.dev()).map_err(|e| Error::io("stat", path, e));
+        let parent = self
+            .admin
+            .ancestors()
+            .skip(1)
+            .find(|p| p.is_dir())
+            .ok_or_else(|| Error::invalid("missing modules parent"))?;
+        if staging.path().starts_with(&ctx.repo.layout.common_dir) || device(staging.path())? != device(parent)? {
+            return Err(Error::unsupported("shallow clone needs private staging on the repository filesystem"));
+        }
+        let mut sink = io::sink();
+        let client = Standalone {
+            cwd: ctx.cwd.clone(),
+            config: Config::standalone(&ctx.cwd, &ctx.overrides)?,
+            overrides: ctx.overrides.clone(),
+            out: &mut sink,
+        };
+        let admin = staging.path().join("admin");
+        let mut child = clone::modules::checkout::<H>(
+            client,
+            source,
+            staging.path().join("tree"),
+            admin.clone(),
+            true,
+            None,
+            policy,
+        )?;
+        if !child.objects::<H>()?.contains(&self.target)? {
+            if no_fetch {
+                return Err(Error::unsupported("shallow pin requires a separate fetch"));
+            }
+            let mut args = vec![format!("--depth={depth}").into(), "--no-recurse-submodules".into()];
+            if quiet {
+                args.push("--quiet".into());
+            }
+            let remote = child.repo.config.get("clone.defaultremotename").unwrap_or(b"origin");
+            args.extend([OsStr::from_bytes(remote).to_owned(), self.target.to_string().into()]);
+            if crate::fetch::run(&mut child, &args)? != ExitStatus::Success {
+                return Err(Error::invalid("Direct fetching of that commit failed."));
+            }
+        }
+        let objects = child.objects::<H>()?;
+        let tree = revision::tree(&objects, self.target, &mut Vec::new())?;
+        fori_diff::staged(
+            &stage::Store(&objects),
+            Some(tree),
+            &fori_index::Image::empty(),
+            fori_diff::Intent::Show,
+            |change| {
+                if let Some(item) = change.before
+                    && item.mode != 0o160000
+                    && objects.header(&item.id)?.0 != ObjectKind::Blob
+                {
+                    return Err(Error::corrupt("invalid shallow checkout object"));
+                }
+                Ok(())
+            },
+        )?;
+        crate::config::set_local(&child, b"core.worktree", None)?;
+        self.source = Source::Shallow(staging);
+        Ok(())
+    }
+
     pub(super) fn install(
         self,
         ctx: &mut Context<'_>,
@@ -570,6 +647,41 @@ impl<H: HashKind> Fresh<H> {
     ) -> Result<()> {
         let source = match self.source {
             Source::Clone(source) => source,
+            Source::Shallow(staging) => {
+                if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+                    != (self.dir.clone(), self.admin.clone())
+                {
+                    return Err(Error::invalid("shallow destination changed"));
+                }
+                if !quiet {
+                    eprintln!("Cloning into '{}'...", self.dir.display());
+                }
+                bootstrap::directory(self.admin.parent().ok_or_else(|| Error::invalid("missing modules directory"))?)?;
+                claim::move_new_at(staging.directory_handle()?, Path::new("admin"), rustix::fs::CWD, &self.admin)
+                    .map_err(|e| Error::io("publish shallow repository", &self.admin, e.into()))?;
+                let repo = Repository::discover_absorbed(&self.admin, &ctx.overrides)?;
+                let cwd = gitlink::reconnect(ctx, &self.path, &repo)?;
+                let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
+                let mut child = super::children::context(repo, cwd, &ctx.overrides, ctx.out);
+                let args =
+                    ["-q".into(), "--detach".into(), "--no-recurse-submodules".into(), self.target.to_string().into()];
+                if switch::checkout(&mut child, &args)? != ExitStatus::Success {
+                    return Err(Error::invalid("shallow submodule checkout failed"));
+                }
+                if !quiet {
+                    ctx.line(
+                        &[
+                            b"Submodule path '".as_slice(),
+                            &rev_parse::relative(top, &self.dir),
+                            b"': checked out '",
+                            self.target.hex().as_bytes(),
+                            b"'",
+                        ]
+                        .concat(),
+                    )?;
+                }
+                return Ok(());
+            }
             Source::Retained(plan) => {
                 if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
                     != (self.dir.clone(), self.admin.clone())

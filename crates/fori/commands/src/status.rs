@@ -752,6 +752,7 @@ pub(super) fn refresh<H: HashKind>(
 pub(super) enum Refresh {
     Status(Untracked, Option<Ignore>),
     Commit,
+    Checkout,
     UpdateIndex { really: bool, ignore_submodules: bool },
 }
 
@@ -764,7 +765,13 @@ pub(super) fn refresh_after<H: HashKind, T>(
     mut changed: impl FnMut(fori_index::Slot, u8, u32, [u8; 4]),
     reserve: impl FnOnce() -> Result<T>,
 ) -> Result<(T, Updates<H>)> {
-    let policy = working::policy(ctx)?;
+    let mut policy = working::policy(ctx)?;
+    if matches!(refresh, Some(Refresh::Checkout)) {
+        // Record the exact post-rename stat even when later comparisons ignore subsecond changes.
+        policy.nanoseconds = true;
+        policy.check_stat = true;
+        policy.trust_ctime = true;
+    }
     let mut updates = Updates::for_image(base);
     // Stat-clean paths need neither a worktree descriptor nor attribute
     // sources. Open the cleaner on the first possible content comparison.
@@ -773,7 +780,7 @@ pub(super) fn refresh_after<H: HashKind, T>(
     if scan.tracked.len() != base.index.len() {
         return Err(Error::corrupt("worktree scan length"));
     }
-    let sparse = matches!(refresh, Some(Refresh::Status(..) | Refresh::Commit))
+    let sparse = matches!(refresh, Some(Refresh::Status(..) | Refresh::Commit | Refresh::Checkout))
         && ctx.repo.config.boolean("core.sparsecheckout", false)?;
     let mut checks = Vec::new();
     let empty_blob = hash_object::<H>(ObjectKind::Blob, b"")?;

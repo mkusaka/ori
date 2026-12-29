@@ -504,7 +504,7 @@ pub(super) fn run<H: HashKind>(ctx: &Context<'_>, cmd: &[u8], args: &[OsString])
         let moved = source.relocate(pins, &target, &backlink, || candidate.clear().map(drop))?;
         moved.publish(&link).map_err(|e| {
             Error::invalid(format!(
-                "worktree moved from '{}' to '{}', links not updated: {e}",
+                "could not finish worktree move from '{}' to '{}': {e}",
                 wt.root.display(),
                 target.display()
             ))

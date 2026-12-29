@@ -363,7 +363,10 @@ pub(crate) struct MovedRoot<'a> {
 impl MovedRoot<'_> {
     pub(crate) fn publish(self, link: &[u8]) -> Result<()> {
         let file = self.target.join(".git");
-        let mut lock = Lock::take(&file, FileMode::Normal)?;
+        let contents = [b"gitdir: ".as_slice(), link].concat();
+        let lock = (link_data(&file)?.as_deref() != Some(&contents))
+            .then(|| Lock::take(&file, FileMode::Normal))
+            .transpose()?;
         self.source.check()?;
         if canonical(&self.target)? != self.target
             || !unchanged(&self.target, &self.pins.root)
@@ -371,10 +374,35 @@ impl MovedRoot<'_> {
         {
             return Err(Error::invalid("worktree changed during move"));
         }
-        lock.write_all(&[b"gitdir: ".as_slice(), link, b"\n"].concat())
-            .map_err(|e| Error::io("move worktree link", &file, e))?;
-        lock.commit()?;
-        self.source.pointer.commit()
+        if let Some(mut lock) = lock {
+            lock.write_all(&[contents.as_slice(), b"\n"].concat())
+                .map_err(|e| Error::io("move worktree link", &file, e))?;
+            lock.commit()?;
+            return self.source.pointer.commit();
+        }
+        // An unchanged gitfile can travel back with its pinned directory.
+        // Never replace a root recreated by another process.
+        let wt = self.source.wt;
+        if !self.target.join(".git.lock").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            || linked_dir(&self.target)? != wt.dir
+        {
+            return Err(Error::invalid("worktree changed or locked"));
+        }
+        if let Err(error) = self.source.pointer.commit() {
+            if unchanged(&self.target, &self.pins.root)
+                && unchanged(&file, &self.pins.gitfile)
+                && unchanged(&wt.dir, &self.source.directory)
+                && link_data(&file)?.as_deref() == Some(&contents)
+                && link_data(&wt.dir.join("gitdir"))?.is_some_and(|back| {
+                    let dot = wt.root.join(".git");
+                    back == dot.as_os_str().as_bytes() || back == crate::rev_parse::relative(&wt.dir, &dot)
+                })
+            {
+                let _ = super::claim::move_new(&self.target, &wt.root);
+            }
+            return Err(error);
+        }
+        Ok(())
     }
 }
 impl LinkedRoot {

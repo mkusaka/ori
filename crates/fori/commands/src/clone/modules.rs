@@ -46,6 +46,31 @@ fn destination(root: &Path, path: &[u8]) -> Result<PathBuf> {
     Ok(dir)
 }
 
+fn child_reference(objects: &Path, name: &[u8]) -> Result<PathBuf> {
+    let git = objects
+        .parent()
+        .filter(|_| objects.ends_with("objects"))
+        .ok_or_else(|| Error::unsupported("nonstandard alternate object root"))?;
+    destination(&destination(git, b"modules")?, name)
+}
+
+pub(crate) fn missing_reference(repo: &Repository, name: &[u8]) -> Result<Option<PathBuf>> {
+    if repo.config.get("submodule.alternatelocation") != Some(b"superproject")
+        || repo.config.get("submodule.alternateerrorstrategy").unwrap_or(b"die") != b"die"
+    {
+        return Ok(None);
+    }
+    let mut alternates = Vec::new();
+    super::reference::inherited(&repo.layout.objects_dir, &mut alternates)?;
+    for objects in alternates {
+        let path = child_reference(&objects, name)?;
+        if !path.try_exists().map_err(|e| Error::io("inspect alternate", &path, e))? {
+            return Ok(Some(path));
+        }
+    }
+    Ok(None)
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Policy {
     pub(crate) jobs: Option<usize>,
@@ -191,11 +216,7 @@ pub(super) fn populate<H: HashKind>(
         let mut args = Vec::new();
         if let Some(mode) = strategy {
             for objects in &alternates {
-                let git = objects
-                    .parent()
-                    .filter(|_| objects.ends_with("objects"))
-                    .ok_or_else(|| Error::unsupported("nonstandard alternate object root"))?;
-                let reference = destination(&destination(git, b"modules")?, name)?;
+                let reference = child_reference(objects, name)?;
                 if !reference.is_dir() {
                     let message = format!(
                         "submodule '{}' cannot add alternate: path '{}' does not exist",

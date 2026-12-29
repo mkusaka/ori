@@ -169,6 +169,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     }
     let recursive::Descendants { mut fresh, populated } = plan.descendants.unwrap_or_default();
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
+    for clone in &mut plan.clones {
+        clone.stage_shallow(ctx, plan.opts.clone, plan.opts.quiet, plan.opts.no_fetch)?;
+    }
     if plan.register {
         let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
         if !super::execute::<H>(ctx, super::Operation::Init, &mut listing, paths, 0)? {
@@ -275,6 +278,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
                 .and_then(|()| writeln!(child.out, "': checked out '{target}'"))
                 .map_err(output_error)?;
         }
+        if plan.opts.init && !fresh.is_empty() {
+            let mut listing = super::status::Listing { quiet: plan.opts.quiet, ..Default::default() };
+            let cwd = std::mem::replace(&mut child.cwd, top.clone());
+            super::execute::<H>(&child, super::Operation::Init, &mut listing, &[], 0)?;
+            child.cwd = cwd;
+        }
         for nested in fresh.drain(..) {
             nested.install(&mut child, plan.opts.quiet, true, &top, plan.opts.clone)?;
         }
@@ -310,6 +319,7 @@ impl<H: HashKind> Plan<H> {
         let modules = mapping::by_path(&cfg)?;
         let mut selection = Selection::new(ctx, paths)?;
         let mut pending = Vec::new();
+        let mut missing_refs = Vec::new();
         let mut last_conflict = None;
         for slot in image.index.slots() {
             let entry = image.index.entry(slot)?;
@@ -344,6 +354,17 @@ impl<H: HashKind> Plan<H> {
             let mut active = selection.active(ctx, module.name, entry.path)?;
             let known = config.get(&format!("{key}.url"));
             let update = config.get(&format!("{key}.update"));
+            if self.opts.init
+                && (active || !paths.is_empty() || selection.active_paths.is_none())
+                && config.get("submodule.alternatelocation").is_some()
+                && foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_none()
+                && !mapping::directory(&mapping::directory(&ctx.repo.layout.git_dir, b"modules")?, module.name)?
+                    .exists()
+                && let Some(reference) = crate::clone::modules::missing_reference(&ctx.repo, module.name)?
+            {
+                missing_refs.push((name, entry.path.to_vec(), reference));
+                continue;
+            }
             if self.opts.init
                 && (!paths.is_empty() || selection.active_paths.is_none() || active)
                 && (!active || known.is_none() || (module.update.is_some() && update.is_none()))
@@ -495,7 +516,7 @@ impl<H: HashKind> Plan<H> {
                     let (Some(before), Destination::Local(to)) = (head, &target) else {
                         return Err(Error::unsupported("recursive submodule update requiring fetch"));
                     };
-                    let nested = recursive::plan(&child, before, *to, self.opts.no_fetch, &ctx.cwd)?;
+                    let nested = recursive::plan(&child, before, *to, self.opts.no_fetch, self.opts.init, &ctx.cwd)?;
                     if self.changes.is_empty() {
                         self.descendants = Some(nested);
                     } else if !nested.fresh.is_empty() || !nested.populated.is_empty() {
@@ -507,13 +528,33 @@ impl<H: HashKind> Plan<H> {
                 let mut sink = io::sink();
                 let child = super::children::context(repo, ctx.cwd.clone(), &ctx.overrides, &mut sink);
                 let before = self.strategy.is_some();
-                self.visit(&child, &[], depth + 1)?;
+                if !self.visit(&child, &[], depth + 1)? {
+                    eprintln!("fatal: Failed to recurse into submodule path '{}'", String::from_utf8_lossy(&display));
+                    return Ok(false);
+                }
                 if !before && self.strategy.is_some() {
                     self.parents.push(display);
                 }
             }
         }
         if !selection.matched(paths)? {
+            return Ok(false);
+        }
+        if let Some((first, path, _)) = missing_refs.first() {
+            let report = |name: &str, reference: &std::path::Path| {
+                eprintln!(
+                    "fatal: submodule '{name}' cannot add alternate: path '{}/' does not exist",
+                    reference.display()
+                );
+            };
+            for (name, path, reference) in &missing_refs {
+                report(name, reference);
+                eprintln!("Failed to clone '{}'. Retry scheduled", String::from_utf8_lossy(path));
+            }
+            let retry = crate::clone::modules::missing_reference(&ctx.repo, first.as_bytes())?
+                .ok_or_else(|| Error::invalid("submodule reference changed during update"))?;
+            report(first, &retry);
+            eprintln!("Failed to clone '{}' a second time, aborting", String::from_utf8_lossy(path));
             return Ok(false);
         }
         if depth == 0 {

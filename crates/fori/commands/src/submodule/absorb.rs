@@ -4,7 +4,7 @@ use super::{Selection, foreach, mapping, sync};
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
-    effects::absorb::Prepared,
+    effects::{absorb::Prepared, gitlink::Relink, registration},
     rev_parse, sparse_checkout,
 };
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
@@ -21,6 +21,7 @@ struct Migration {
     config: Vec<u8>,
     replacement: Vec<u8>,
     display: Vec<u8>,
+    nested: Option<Relink>,
 }
 
 pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -63,17 +64,18 @@ pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Option<Plan>
 impl Plan {
     pub(crate) fn apply(self) -> Result<()> {
         let ready = self.0.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
-        for migration in ready {
+        for (migration, nested) in ready {
             migration.publish()?;
+            if let Some(nested) = nested {
+                nested.publish()?;
+            }
         }
         Ok(())
     }
 }
 
-// Retained descendants can move with their owner only when there is no
-// checked-out worktree, alternate store or other backlink to update. Never
-// use a retained child's config to locate its worktree.
-fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8) -> Result<()> {
+// Only an independently verified indexed leaf can have a live backlink.
+fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8, connected: Option<&Path>) -> Result<()> {
     let modules = source.join("modules");
     match modules.symlink_metadata() {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -95,7 +97,7 @@ fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8) -> Result<
         }
         let child = fori_repo::Repository::discover_absorbed(&dir, &ctx.overrides)?;
         if child.layout.format != H::FORMAT
-            || child.config.raw("core.worktree").is_some()
+            || child.config.raw("core.worktree").is_some() && Some(dir.as_path()) != connected
             || child.config.raw("extensions.worktreeconfig").is_some()
             || !child.layout.alternates.is_empty()
             || ["worktrees", "objects/info/alternates", "config.lock", "index.lock", "HEAD.lock"]
@@ -104,7 +106,7 @@ fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8) -> Result<
         {
             return Err(Error::unsupported("relocating connected or shared submodule storage"));
         }
-        retained::<H>(ctx, &dir, depth + 1)?;
+        retained::<H>(ctx, &dir, depth + 1, None)?;
     }
     Ok(())
 }
@@ -119,12 +121,23 @@ fn visit<H: HashKind>(
     if depth >= 32 {
         return Err(Error::invalid("submodule recursion too deep"));
     }
-    if ctx.repo.layout.git_dir != ctx.repo.layout.common_dir
-        || ctx.repo.config.raw("extensions.submodulepathconfig").is_some()
-    {
-        return Err(Error::unsupported("non-default submodule layout"));
-    }
     let root = ctx.root()?;
+    let layout = &ctx.repo.layout;
+    if ctx.repo.config.raw("extensions.submodulepathconfig").is_some() {
+        return Err(Error::unsupported("configured submodule layout"));
+    }
+    if layout.git_dir != layout.common_dir {
+        let admin = &layout.git_dir;
+        let dot = root.join(".git");
+        if admin.parent() != Some(layout.common_dir.join("worktrees").as_path())
+            || registration::linked_dir(root)? != *admin
+            || registration::link_data(&admin.join("commondir"))?.as_deref() != Some(b"../..")
+            || registration::link_data(&admin.join("gitdir"))?
+                .is_none_or(|back| back != dot.as_os_str().as_bytes() && back != rev_parse::relative(admin, &dot))
+        {
+            return Err(Error::invalid("unverified linked submodule parent"));
+        }
+    }
     let (snapshot, _) = sparse_checkout::read_expanded::<H>(ctx)?;
     let manifest = mapping::load(ctx, &snapshot)?;
     let modules = mapping::by_path(&manifest)?;
@@ -172,14 +185,42 @@ fn visit<H: HashKind>(
             )));
         }
         let child = crate::stage::Snapshot::<H>::read(&repo.layout.index_file)?;
-        for slot in child.index.slots() {
-            if matches!(child.index.entry(slot)?.mode, 0o160000 | 0o040000) {
-                return Err(Error::unsupported("absorb embedded nested repository"));
-            }
-        }
-        retained::<H>(ctx, &source, depth)?;
+        let mut sink = io::sink();
+        let parent = super::children::context(repo, dir.clone(), &ctx.overrides, &mut sink);
         let base = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
         let target = mapping::directory(&base, module.name)?;
+        let mut nested = None;
+        let mut connected = None;
+        for slot in child.index.slots() {
+            let link = child.index.entry(slot)?;
+            if link.mode == 0o040000 || link.stage != 0 {
+                return Err(Error::unsupported("sparse or unmerged nested index"));
+            }
+            if link.mode != 0o160000 {
+                continue;
+            }
+            if nested.is_some() || parent.repo.config.raw("extensions.submodulepathconfig").is_some() {
+                return Err(Error::unsupported("multiple or configured nested repositories"));
+            }
+            let manifest = mapping::load_from(None, &child, || parent.objects::<H>())?;
+            let mappings = mapping::by_path(&manifest)?;
+            let name = mappings.get(link.path).ok_or_else(|| Error::unsupported("unmapped nested submodule"))?.name;
+            let root = foreach::populated(&parent.repo, &dir, link.path, name)?
+                .ok_or_else(|| Error::unsupported("unpopulated nested submodule"))?;
+            let leaf = Child::open(&root, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
+            let admin = mapping::directory(&source.join("modules"), name)?;
+            if name.contains(&b'/')
+                || leaf.layout.git_dir != admin
+                || leaf.config.all("core.worktree").count() != 1
+                || !admin.join("modules").symlink_metadata().is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Err(Error::unsupported("non-leaf nested submodule storage"));
+            }
+            nested =
+                Some(Relink::prepare(&leaf, root, target.join("modules").join(std::ffi::OsStr::from_bytes(name)))?);
+            connected = Some(admin);
+        }
+        retained::<H>(ctx, &source, depth, connected.as_deref())?;
         if target.exists()
             || target.ancestors().take_while(|p| *p != base).any(|p| p.join("HEAD").exists())
             || plan.iter().any(|m| m.target.starts_with(&target) || target.starts_with(&m.target))
@@ -204,13 +245,13 @@ fn visit<H: HashKind>(
         if config::edit::rewrite(&config, request, &mut replacement)? != Outcome::Changed {
             return Err(Error::invalid("multiple core.worktree values"));
         }
-        plan.push(Migration { source, target, config, replacement, display: rev_parse::relative(top, &dir) });
+        plan.push(Migration { source, target, config, replacement, display: rev_parse::relative(top, &dir), nested });
     }
     selection.matched(paths)
 }
 
 impl Migration {
-    fn prepare(self) -> Result<Prepared> {
-        Prepared::prepare(self.source, self.target, self.config, self.replacement, self.display)
+    fn prepare(self) -> Result<(Prepared, Option<Relink>)> {
+        Ok((Prepared::prepare(self.source, self.target, self.config, self.replacement, self.display)?, self.nested))
     }
 }
