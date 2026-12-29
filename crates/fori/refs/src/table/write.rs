@@ -5,7 +5,7 @@ use crate::{
     publish::creates,
     transaction::{hook_line, log_record, notify},
 };
-use fori_core::{Error, FileMode, HashKind, Id, Lock, Result, TempFile};
+use fori_core::{Error, FileMode, HashKind, Id, Lock, Reason, Result, TempFile};
 use std::{
     cmp::Reverse,
     collections::BTreeSet,
@@ -39,11 +39,22 @@ pub(super) enum ListEdit<'a> {
 }
 
 impl Publication {
-    fn install(self) -> Result<(PathBuf, fs::Metadata)> {
+    fn install(self, installed: &mut Vec<(PathBuf, fs::Metadata)>) -> Result<()> {
         let expected = self.table.file().metadata().map_err(|e| Error::io("inspect table", self.table.path(), e))?;
-        self.table.persist_new(&self.path)?;
+        let draft = self.table.path().to_owned();
+        if let Err(error) = self.table.persist_new(&self.path) {
+            // Only unlink fails after the link succeeded. A link collision is never ours to undo.
+            if let Reason::Io { action: "unlink", path, .. } = error.reason()
+                && *path == draft
+            {
+                installed.push((self.path, expected.clone()));
+                installed.push((draft, expected));
+            }
+            return Err(error);
+        }
+        installed.push((self.path, expected));
         crate::published();
-        Ok((self.path, expected))
+        Ok(())
     }
 
     pub(super) fn publish(self, mut list: Lock, original: &[u8], edit: ListEdit<'_>, settings: Settings) -> Result<()> {
@@ -88,7 +99,7 @@ impl Publication {
         };
         let install = || {
             for draft in std::iter::once(self).chain(deletion) {
-                installed.push(draft.install()?);
+                draft.install(&mut installed)?;
             }
             if let Some(check_inputs) = validate {
                 check_inputs()?;

@@ -185,24 +185,26 @@ impl<H: HashKind> Files<H> {
         path.push(os(bare.as_bytes())?);
         Ok(path)
     }
+}
 
-    /// Resolve the storage link before choosing either the lock or the staging
-    /// name. Keep using this path through the final rename, not the link.
-    pub(crate) fn packed_destination(&self) -> Result<PathBuf> {
-        let mut path = self.common.join("packed-refs");
-        for _ in 0..5 {
-            match fs::read_link(&path) {
-                Ok(target) => {
-                    path.pop();
-                    path.push(target);
-                }
-                Err(e) if missing(&e) || e.kind() == io::ErrorKind::InvalidInput => return Ok(path),
-                Err(e) => return Err(Error::io("resolve packed references", path, e)),
+/// Resolve the storage link before choosing either the lock or the staging
+/// name. Keep using this path through the final rename, not the link.
+pub(crate) fn packed_destination(common: &Path) -> Result<PathBuf> {
+    let mut path = common.join("packed-refs");
+    for _ in 0..5 {
+        match fs::read_link(&path) {
+            Ok(target) => {
+                path.pop();
+                path.push(target);
             }
+            Err(e) if missing(&e) || e.kind() == io::ErrorKind::InvalidInput => return Ok(path),
+            Err(e) => return Err(Error::io("resolve packed references", path, e)),
         }
-        Err(Error::invalid("too many packed-refs symlinks"))
     }
+    Err(Error::invalid("too many packed-refs symlinks"))
+}
 
+impl<H: HashKind> Files<H> {
     pub(crate) fn packed(&self) -> Result<Vec<u8>> {
         Self::packed_at(&self.common.join("packed-refs"))
     }
@@ -290,6 +292,7 @@ impl<H: HashKind> Files<H> {
 
 mod batch;
 mod display;
+pub(crate) use display::same as same_generation;
 fn log_files(root: &Path, private: Option<bool>, out: &mut Vec<Vec<u8>>) -> Result<()> {
     let mut pending = vec![root.to_owned()];
     while let Some(dir) = pending.pop() {

@@ -27,13 +27,13 @@ impl<H: HashKind> Files<H> {
 }
 
 #[cfg(unix)]
-fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+pub(crate) fn same(a: &fs::Metadata, b: &fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let stamp = |m: &fs::Metadata| (m.dev(), m.ino(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec());
     stamp(a) == stamp(b)
 }
 #[cfg(not(unix))]
-fn same(_: &fs::Metadata, _: &fs::Metadata) -> bool {
+pub(crate) fn same(_: &fs::Metadata, _: &fs::Metadata) -> bool {
     false
 }
 
