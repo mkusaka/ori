@@ -1499,6 +1499,24 @@ def check_import_sources(repo, tool):
     git('fsck', '--full')
 
 
+def check_expiry_pass(repo, tool):
+    seed(repo)
+    git = repo.setup
+    tip = git('rev-parse', 'HEAD').strip()
+    child = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', 'child').strip()
+    other = git('commit-tree', 'HEAD^{tree}', '-m', 'other').strip()
+    for name, target in [('a-live', child), ('b-dead', other), ('c-live', child)]:
+        git('branch', name)
+        git('update-ref', 'refs/heads/' + name, target.decode())
+    git('repack', '-ad')
+    candidate(repo, tool, '-c', 'gc.reflogExpire=never', '-c', 'gc.reflogExpireUnreachable=all',
+              'maintenance', 'run', '--task=reflog-expire', '--no-detach')
+    for name in ['a-live', 'c-live']:
+        assert git('reflog', 'show', '--format=%H', name).splitlines() == [child, tip]
+    assert not git('reflog', 'show', '--format=%H', 'b-dead').strip()
+    git('fsck', '--full', '--strict', '--no-dangling')
+
+
 def check_small_history(repo, tool):
     seed(repo)
     for i in range(150):
@@ -2773,6 +2791,7 @@ def main():
                   'filter-kept',
                   'filter-pack-kept',
                   'small-repack',
+                  'expiry-pass',
                   'small-history',
                   'tiny-gc',
                   'resurrected',
@@ -2876,6 +2895,8 @@ def main():
                 check_gc_worktrees(repo, args.fori.resolve())
             elif case == 'partial-bitmap':
                 check_partial_bitmap(repo, args.fori.resolve())
+            elif case == 'expiry-pass':
+                check_expiry_pass(repo, args.fori.resolve())
             elif case == 'small-history':
                 check_small_history(repo, args.fori.resolve())
             elif case == 'tiny-gc':

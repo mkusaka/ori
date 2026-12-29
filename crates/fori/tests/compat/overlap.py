@@ -141,7 +141,7 @@ static void deletion(const char *dir, const char *phase, const char *path) {
     errno = saved;
 }
 WRAP(unlink)(const char *p) {
-    if (getenv("OV_IO_UNLINK") && event("unlink",p)) return -1;
+    if (getenv("OV_IO_UNLINK") && event("unlink",p)) { gate("failed-unlink",p); return -1; }
     const char *dir = getenv("OV_DELETE_DIR");
     int saved = errno;
     struct stat st;

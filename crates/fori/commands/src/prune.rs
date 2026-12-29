@@ -180,6 +180,7 @@ fn plan_roots<H: HashKind>(
     operations: &mut Vec<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
     let expiry = expire_logs.then(|| crate::reflog::expire::Policy::new(ctx, [None, None])).transpose()?;
+    let mut history = None;
     let mut roots = Vec::new();
     let layout = &ctx.repo.layout;
     let dirs = fsck::worktrees(layout)?;
@@ -196,7 +197,7 @@ fn plan_roots<H: HashKind>(
                 if dir != layout.git_dir && key.split_scope().0 == fori_refs::Scope::Shared {
                     continue;
                 }
-                let cut = policy.cut(ctx, refs.as_ref(), key)?;
+                let cut = policy.cut_with_history(ctx, refs.as_ref(), key, &mut history)?;
                 let log = refs.reflog(key)?;
                 for (pos, entry) in log.checked_entries().rev().enumerate() {
                     let entry = entry?;

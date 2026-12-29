@@ -6,7 +6,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-pub(crate) struct Policy<'a> {
+pub(crate) struct Policy<'a, H: HashKind> {
+    objects: std::cell::OnceCell<fori_odb::ObjectStore<H>>,
     explicit: [Option<u64>; 2],
     defaults: [u64; 2],
     patterns: Vec<(&'a [u8], [u64; 2])>,
@@ -65,10 +66,11 @@ fn date(raw: &[u8], now: u64, option: Option<&str>) -> Result<u64> {
     Ok(cutoff)
 }
 
-impl<'a> Policy<'a> {
+impl<'a, H: HashKind> Policy<'a, H> {
     pub(crate) fn new(ctx: &'a Context<'_>, args: [Option<&[u8]>; 2]) -> Result<Self> {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("invalid clock"))?.as_secs();
         let mut policy = Self {
+            objects: std::cell::OnceCell::new(),
             explicit: [None; 2],
             defaults: [now.saturating_sub(90 * 86400), now.saturating_sub(30 * 86400)],
             patterns: Vec::new(),
@@ -104,11 +106,16 @@ impl<'a> Policy<'a> {
         Ok(policy)
     }
 
-    pub(crate) fn cut<H: HashKind>(
-        &self,
+    pub(crate) fn cut(&self, ctx: &Context<'_>, refs: &dyn RefStore<H>, name: RefName<'_>) -> Result<LogCut<H>> {
+        self.cut_with_history(ctx, refs, name, &mut None)
+    }
+
+    pub(crate) fn cut_with_history<'p>(
+        &'p self,
         ctx: &Context<'_>,
         refs: &dyn RefStore<H>,
         name: RefName<'_>,
+        walk: &mut Option<fori_history::History<'p, H>>,
     ) -> Result<LogCut<H>> {
         let [total, unreachable] = self
             .patterns
@@ -137,15 +144,25 @@ impl<'a> Policy<'a> {
         if candidates.is_empty() {
             return Ok(LogCut::Before(total));
         }
-        let objects = ctx.objects::<H>()?;
+        let objects = match self.objects.get() {
+            Some(objects) => objects,
+            None => {
+                let objects = ctx.objects::<H>()?;
+                self.objects.get_or_init(|| objects)
+            }
+        };
         let mut data = Vec::new();
-        let mut commit = |id| match fori_history::peel(&objects, id, fori_history::Peel::Tags, &mut data) {
+        let mut commit = |id| match fori_history::peel(objects, id, fori_history::Peel::Tags, &mut data) {
             Ok((id, ObjectKind::Commit)) => Ok(Some(id)),
             Ok(_) => Ok(None),
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(e),
         };
-        let mut history = ranges::history(ctx, &objects)?;
+        // Share parsed commits, never the reachability decision for a different tip.
+        let history = match walk {
+            Some(history) => history,
+            None => walk.insert(ranges::history(ctx, objects)?),
+        };
         let mut todo = Vec::new();
         if name.as_bytes() == b"HEAD" {
             ranges::ref_pages(refs, b"refs/", |page| {

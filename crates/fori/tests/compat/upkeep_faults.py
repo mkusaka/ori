@@ -1,4 +1,4 @@
-"""Replay each observed upkeep mutation in a fresh store, then retry without repairs."""
+"""Compare recovery at each client's own mutation sites on identical disposable stores."""
 import argparse
 from collections import Counter
 import errno
@@ -49,44 +49,83 @@ def result(repo):
                      for idx in repo.packs.glob('*.idx'))
     refs = sorted(str(p.relative_to(repo.dot)) for p in (repo.dot / 'refs').rglob('*') if p.is_file())
     tables = repo.dot / 'reftable/tables.list'
-    files = sorted(p.name for p in repo.packs.glob('*') if p.suffix in ('.idx', '.pack', '.rev', '.keep'))
+    files = sorted(p.suffix for p in repo.packs.glob('*') if p.suffix in ('.pack', '.rev') and p.with_suffix('.idx').exists())
     table_count = len(tables.read_bytes().splitlines()) if tables.exists() else 0
-    return (loose, indexes, files, refs, table_count, len(list(tables.parent.glob('*.ref'))),
+    return (loose, indexes, files, refs, table_count,
             [(repo.dot / path).exists() for path in ('gc.pid', 'packed-refs', 'info/refs', 'objects/info/packs',
                                                     'objects/info/commit-graph', 'objects/pack/multi-pack-index')])
 
 
-def execute(repo, trace, command, target=None, error=None):
+def pattern(name):
+    name = re.sub(r'tmp_fori_\d+_\d+', 'tmp_fori_*', name)
+    name = re.sub(r'\.tmp-\d+-pack-', '.tmp-*-pack-', name)
+    name = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.(?:ref|temp))', r'\1????????', name)
+    return re.sub(r'(tmp_(?:idx|pack|rev|graph)_|info/(?:refs|packs)_|\.temp\.)[a-zA-Z0-9]{6}', r'\1??????', name)
+
+
+def execute(repo, trace, tool, command, target=None, error=None, peer=None):
     log, hit = repo.base / 'io.log', repo.base / 'hit'
     log.write_bytes(b'')
     env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_UNLINK='1', OV_IO_CREATE='1')
     if target:
-        op, nth, path, pattern = target
-        env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_LEAF=pattern, OV_IO_HIT=str(hit))
+        op, nth, path, leaf = target
+        env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_LEAF=leaf, OV_IO_HIT=str(hit))
         if error == 'SIGKILL':
             env['OV_IO_KILL'] = '1'
         else:
             env['OV_IO_ERR'] = str(getattr(errno, error))
-    p = subprocess.run(argv(FORI, command), env=env, cwd=repo.root, capture_output=True, timeout=20)
-    events = list(sites(log, repo.root))
+    if peer:
+        stopped, go = repo.base / 'stopped', repo.base / 'go'
+        env.update(OV_OP='failed-unlink', OV_PATH=peer.name, OV_HIT=str(stopped), OV_GO=str(go))
+    with subprocess.Popen(argv(tool, command), env=env, cwd=repo.root, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        if peer:
+            deadline = time.monotonic() + 10
+            try:
+                while not stopped.exists():
+                    check(p.poll() is None and time.monotonic() < deadline, 'missed failed unlink')
+                    time.sleep(.005)
+                rev = peer.with_suffix('.rev')
+                replacement = repo.base / 'replacement'
+                shutil.copyfile(rev, replacement)
+                stamp = replacement.stat().st_ino
+                replacement.replace(rev)
+            finally:
+                go.touch()
+        _, err = p.communicate(timeout=20)
+    if peer:
+        check(p.returncode and rev.stat().st_ino == stamp, 'removed a concurrent reverse index')
+        print('PASS replacement after failed pack unlink', flush=True)
+    # A Git helper may be the injected process. Never clean up a live group.
+    try:
+        os.killpg(p.pid, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise AssertionError(('writer still alive', p.pid))
+    events = [(op, n, pattern(path)) for op, n, path in sites(log, repo.root)]
     if target:
         check(hit.is_dir() and len(events) >= nth and events[nth-1] == (op, nth, path),
               ('missed or shifted injection', op, nth, path, events[nth-1:nth]))
         hit.rmdir()
-        check(p.returncode == -signal.SIGKILL if error == 'SIGKILL' else p.returncode in (0, 1, 128, 255),
-              (target, error, p.returncode, p.stderr[:200]))
+        killed = error == 'SIGKILL'
+        if tool == GIT and killed:
+            # The hit is created immediately before raise; a parent can catch a child failure.
+            check(p.returncode == -signal.SIGKILL or p.returncode >= 0 and p.returncode != 125, (target, err))
+        else:
+            check(p.returncode == -signal.SIGKILL if killed else p.returncode in (0, 1, 128, 255),
+                  (target, error, p.returncode, err[:200]))
         return
-    check(not p.returncode, ('baseline', command, p.returncode, p.stderr[:240]))
+    check(not p.returncode, ('baseline', command, p.returncode, err[:240]))
     raw = log.read_bytes()
     counts = Counter()
     targets = []
     for i, (op, _, path) in enumerate(events):
         # Count repeated operations per destination, not in readdir order.
         name = os.fsdecode(raw[i*1024:(i+1)*1024].rstrip(b'\0')).split(' ', 1)[1]
-        pattern = re.sub(r'tmp_fori_\d+_\d+', 'tmp_fori_*', name)
-        pattern = re.sub(r'(0x[0-9a-f]+-0x[0-9a-f]+-)[0-9a-f]{8}(?=\.ref)', r'\1????????', pattern)
-        counts[op, pattern] += 1
-        targets.append((op, counts[op, pattern], path, pattern))
+        leaf = pattern(name)
+        counts[op, leaf] += 1
+        targets.append((op, counts[op, leaf], path, leaf))
     return targets
 
 
@@ -99,6 +138,78 @@ def check_auto(repo, trace):
         check(not p.returncode and hit.exists() == opened, (cmd, 'index open', hit.exists(), p.stderr[:120]))
         if opened:
             hit.rmdir()
+
+
+def locks(repo):
+    found = {}
+    for path in repo.dot.rglob('*.lock'):
+        st = path.lstat()
+        check(path.is_file() and not path.is_symlink() and st.st_nlink == 1 and path.resolve() == path,
+              ('not a private lock', path))
+        found[path] = (st.st_dev, st.st_ino, st.st_ctime_ns, path.read_bytes())
+    return found
+
+
+def recover(repo, tool, command, names, expected, done):
+    # The seed has no locks and the only writer group has exited. Snapshot
+    # before even the first retry; a substituted lock must never be removed.
+    dead = locks(repo)
+    stage = repo.dot / 'packed-refs.new'
+    staged = stage.lstat() if stage.is_file() else None
+    verify(repo, names, expected)
+    retry = repo.run(command, exe=tool)
+    verify(repo, names, expected)
+    effects = set()
+    if dead:
+        check(locks(repo) == dead, 'lock changed during retry')
+        if not retry.returncode or not any(os.fsencode(p.name) in retry.stderr for p in dead):
+            for p in dead:
+                effects.add(('skip' if not retry.returncode else 'unnamed', pattern(p.name)))
+        print('dead', tool.name, retry.returncode, sorted(p.name for p in dead), retry.stderr[:160], flush=True)
+        for path, stamp in dead.items():
+            check(locks(repo).get(path) == stamp, 'lost dead lock ownership')
+            path.unlink()
+        retry = repo.run(command, exe=tool)
+        verify(repo, names, expected)
+    check(not locks(repo), 'new lock after retry')
+    repo.git('fsck --full --strict --no-dangling')
+    if retry.returncode or result(repo) not in done:
+        # Compare a named, surviving staging obstruction separately. It is
+        # not a lock and the harness has no permission to delete it.
+        named = (repo.dot / 'packed-refs.lock' in dead and retry.returncode and staged and stage.is_file()
+                 and os.path.samestat(staged, stage.lstat()) and os.fsencode(stage.name) in retry.stderr)
+        effects.add(('blocked-stage' if named else 'incomplete', retry.returncode))
+        print('retry', retry.returncode, retry.stderr[:180], flush=True)
+    for path in repo.packs.iterdir():
+        if path.suffix == '.keep':
+            effects.add(('pin', path.suffix))
+        elif path.suffix in ('.rev', '.pack') and not path.with_suffix('.idx').exists():
+            effects.add(('orphan', path.suffix))
+    tables = repo.dot / 'reftable/tables.list'
+    if tables.exists():
+        current = set(tables.read_text().splitlines())
+        for path in tables.parent.glob('*.ref'):
+            if path.name not in current:
+                effects.add(('orphan', pattern(path.name)))
+    return effects
+
+
+def phase(target):
+    op, _, path, _ = target
+    # Match publication boundaries, not client-specific temporary filenames.
+    if path.startswith('.git/reftable/'):
+        if path.endswith('.ref') and op == 'unlink':
+            return path
+        if path.endswith('.ref') or path.endswith('tables.list') or path.endswith('tables.list.lock'):
+            return 'publish-table'
+        return 'prepare-table'
+    if path.endswith('packed-refs.new'):
+        return 'stage-refs'
+    if path.startswith('.git/objects/pack/') and 'multi-pack-index' not in path:
+        if op == 'unlink' and Path(path).name.startswith('pack-'):
+            return 'retire' + Path(path).suffix
+        return 'publish-pack'
+    return path.removesuffix(' (deleted)')
 
 
 def replay(base, trace, args):
@@ -126,52 +237,67 @@ def replay(base, trace, args):
     saved = base / 'saved'
     shutil.copytree(r.root, saved)
     command = COMMANDS[args.command]
-    targets = execute(r, trace, command)
-    verify(r, names, expected)
-    done = [result(r)]
-    # The second loose-objects pass also cleans duplicates packed by the first.
-    if args.command == 'maintenance':
-        check(not r.run(command, exe=FORI).returncode, 'clean repeat refused')
-        done.append(result(r))
-        verify(r, names, expected)
-    ops = {op for op, *_ in targets}
-    check('unlink' in ops and (args.command == 'prune' or 'write' in ops), ('missing mutation coverage', ops))
-    if args.command == 'prune':
-        check(not loose.exists(), 'no duplicate pruned')
-    print('baseline', args.kind, command, sorted(ops), flush=True)
+    check(not locks(r), 'lock in seed')
     deadline = time.monotonic() + 480
     failures = []
-    selected = []
-    for number, target in enumerate(targets, 1):
-        if args.site and number not in args.site:
-            continue
-        selected.append(number)
-        print('site', number, *target[:3], flush=True)
-        if args.list:
-            continue
-        for error in ERRORS:
-            check(time.monotonic() < deadline, 'replay budget exceeded')
-            shutil.rmtree(r.root)
-            shutil.copytree(saved, r.root)
-            execute(r, trace, command, target, error)
+    reference = {}
+
+    def reset():
+        shutil.rmtree(r.root)
+        shutil.copytree(saved, r.root)
+
+    for tool, subset in [(GIT, args.git_site), (FORI, args.site)]:
+        reset()
+        targets = execute(r, trace, tool, command)
+        verify(r, names, expected)
+        done = [result(r)]
+        if args.command == 'maintenance':
+            check(not r.run(command, exe=tool).returncode, 'clean repeat refused')
+            done.append(result(r))
             verify(r, names, expected)
-            retry = r.run(command, exe=FORI)
+        ops = {op for op, *_ in targets}
+        check('unlink' in ops and (args.command == 'prune' or 'write' in ops or
+              tool == GIT and args.command == 'pack-refs' and 'rename' in ops), ('missing mutation coverage', ops))
+        if args.command == 'prune':
+            check(not loose.exists(), 'no duplicate pruned')
+        print('baseline', tool.name, args.kind, command, sorted(ops), flush=True)
+        if tool == FORI and args.command == 'repack' and not args.list:
+            reset()
+            old = next(r.packs.glob('pack-*.pack'))
+            retire = next(t for t in targets if t[0] == 'unlink' and t[2].endswith(old.name))
+            execute(r, trace, tool, command, retire, 'EIO', peer=old)
             verify(r, names, expected)
-            locks = [str(p.relative_to(r.dot)) for p in r.dot.rglob('*.lock')]
-            actual = result(r)
-            if retry.returncode or locks or actual not in done:
-                failures.append((number, error))
-                labels = ('loose', 'indexes', 'pack files', 'refs', 'stack', 'table files', 'metadata')
-                changed = [key for key, a, b in zip(labels, actual, done[0], strict=True) if a != b]
-                extra = sorted(set(actual[2]) - set(done[0][2]))
-                print('INCOMPLETE', number, error, 'retry', retry.returncode, locks, changed, extra,
-                      retry.stderr[:180], flush=True)
-            r.git('fsck --full --strict --no-dangling')
-    check(selected and (not args.site or set(selected) == set(args.site)), ('missing requested site', args.site))
+        check(not subset or set(subset) <= set(range(1, len(targets)+1)), ('missing requested site', subset))
+        for number, target in enumerate(targets, 1):
+            if subset and number not in subset:
+                continue
+            print('site', tool.name, number, *target[:3], flush=True)
+            if args.list:
+                continue
+            for error in args.error or ERRORS:
+                check(time.monotonic() < deadline, 'replay budget exceeded')
+                reset()
+                execute(r, trace, tool, command, target, error)
+                effects = recover(r, tool, command, names, expected, done)
+                if effects:
+                    print('effects', tool.name, number, error, sorted(effects), flush=True)
+                key = (phase(target), error)
+                if tool == GIT:
+                    reference.setdefault(key, []).append(effects)
+                else:
+                    # Never combine exceptions from two different Git interruptions.
+                    worse = min((effects - allowed for allowed in reference.get(key, [])), key=len, default=effects)
+                    if not worse and any(k == 'blocked-stage' for k, _ in effects):
+                        print('MATCHED BLOCKER', number, error, key[0], flush=True)
+                    if worse or any(k == 'incomplete' for k, _ in effects):
+                        label = 'WORSE' if worse else 'BOTH INCOMPLETE'
+                        print(label, args.kind, args.command, number, error, key[0], sorted(worse or effects), flush=True)
+                        failures.append((number, error, sorted(worse or effects)))
+        if not args.list:
+            print('both clients read every receipt before and after retry', tool.name, args.error or ERRORS, flush=True)
     if not args.list:
-        print('both clients read every receipt before and after retry', ERRORS, selected, flush=True)
-        check(not failures, ('identical retry incomplete', failures))
-        print('PASS', args.kind, command, 'identical retries', selected)
+        check(not failures, ('WORSE or incomplete', failures))
+        print('PASS', args.kind, command, 'paired recovery')
 
 
 if __name__ == '__main__':
@@ -179,10 +305,13 @@ if __name__ == '__main__':
     parser.add_argument('--kind', required=True, choices=['sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable'])
     parser.add_argument('--command', required=True, choices=COMMANDS)
     parser.add_argument('--site', type=int, action='append')
+    parser.add_argument('--git-site', type=int, action='append')
+    parser.add_argument('--error', choices=ERRORS, action='append')
     parser.add_argument('--list', action='store_true')
     args = parser.parse_args()
     with TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         trace = build_trace(base, io_errors=True)
-        require_dynamic(FORI, trace, base)
+        for tool in GIT, FORI:
+            require_dynamic(tool, trace, base)
         replay(base, trace, args)

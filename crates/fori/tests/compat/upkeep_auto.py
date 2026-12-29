@@ -137,6 +137,81 @@ def failed_upkeep(base, trace, command):
     r.git('fsck --full --strict --no-dangling')
 
 
+FETCH_PEERS = {
+    'commit': 'commit --allow-empty -qm peer',
+    'fetch': 'fetch -q ../source other:refs/remotes/source/other',
+    'gc': 'gc --no-detach',
+    'worktree': 'worktree add -q -b peer ../linked HEAD',
+}
+
+
+def fetch_overlap(base, trace, case):
+    r = Repo(base, FORI, trace, False, algorithm='sha1')
+    r.git('repack -ad')
+    sample(r, 2)
+    r.git('clone -q --no-local . ../source')
+    r.git('-C ../source commit --allow-empty -qm remote')
+    tip = r.git('-C ../source rev-parse HEAD').decode()
+    r.git('-C ../source switch -qc other')
+    r.git('-C ../source commit --allow-empty -qm other')
+    other = r.git('-C ../source rev-parse HEAD').decode()
+    hook = r.dot / 'hooks/pre-auto-gc'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\necho start >>.git/started\nexit ' + ('1' if case == 'veto' else '0') + '\n')
+    hook.chmod(0o755)
+    hit, go = base / 'hit', base / 'go'
+    env = dict(r.env, **trace, OV_OP='link', OV_PATH='.idx', OV_HIT=str(hit), OV_GO=str(go))
+    cmd = ['-c', 'maintenance.strategy=gc', '-c', 'maintenance.autoDetach=true',
+           '-c', 'maintenance.auto=' + ('false' if case == 'disabled' else 'true'),
+           '-c', 'gc.auto=' + ('0' if case == 'gc-zero' else '1')]
+    if case == 'failure':
+        cmd += ['-c', 'gc.pruneExpire=invalid-date']
+    cmd += ['fetch', '-q']
+    if case == 'no-auto':
+        cmd.append('--no-auto-maintenance')
+    cmd += ['../source', 'main:refs/remotes/source/main']
+    lock = r.dot / 'objects/maintenance.lock'
+    pid = r.dot / 'gc.pid'
+    before = r.oid()
+    prior = set(r.packs.glob('*.idx'))
+    try:
+        p = subprocess.run(argv(FORI, cmd), env=env, cwd=r.root, capture_output=True, timeout=15)
+        check(not p.returncode and r.oid('refs/remotes/source/main') == tip, (case, p.returncode, p.stderr))
+        if case in FETCH_PEERS:
+            deadline = time.monotonic() + 15
+            while not hit.exists() and lock.exists() and time.monotonic() < deadline:
+                time.sleep(.01)
+            check(hit.exists() and lock.exists() and pid.exists(), ('not detached at publication', case, p.stderr))
+            peer = r.run(FETCH_PEERS[case], exe=GIT)
+            if case == 'gc':
+                check(peer.returncode == 128 and b'already running' in peer.stderr, peer.stderr)
+            else:
+                check(not peer.returncode, (case, peer.stderr))
+        else:
+            check(not hit.exists() and not lock.exists() and not pid.exists(), (case, 'unexpected GC'))
+            check((b'automatic maintenance failed' in p.stderr) == (case == 'failure'), (case, p.stderr))
+        check((r.dot / 'started').exists() == (case in FETCH_PEERS or case == 'veto'), (case, 'hook'))
+    finally:
+        go.touch()
+    deadline = time.monotonic() + 15
+    while lock.exists() or pid.exists():
+        check(time.monotonic() < deadline, ('stuck worker', case))
+        time.sleep(.01)
+    check(not list(r.dot.rglob('*.lock')) and not (r.dot / 'gc.log').exists(), (case, 'worker failed'))
+    check(bool(set(r.packs.glob('*.idx')) - prior) == (case in FETCH_PEERS), (case, 'wrong pack publication'))
+    check(r.oid('refs/remotes/source/main') == tip, 'lost fetched tip')
+    if case == 'commit':
+        check(r.oid('HEAD^') == before, 'lost peer commit')
+    if case == 'fetch':
+        check(r.oid('refs/remotes/source/other') == other, 'lost peer fetch')
+    if case == 'worktree':
+        check(r.git('-C ../linked rev-parse HEAD').decode() == before == r.oid('peer'), 'lost worktree')
+    for tool in (GIT, FORI):
+        fsck = r.run('fsck --full --strict --no-dangling', exe=tool)
+        check(not fsck.returncode, (case, tool.name, fsck.stderr))
+    print('PASS fetch', case, 'detached' if hit.exists() else 'foreground', flush=True)
+
+
 def main():
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
@@ -154,6 +229,8 @@ def main():
                     del result['ids'], result['refs'], result['placement']
                 print(json.dumps(dict(number=number, action=action, case=case, diff=diff, **row)), flush=True)
                 check(not row['git']['status'] and not any(k in diff for k in ('ids', 'refs', 'status')), (number, diff))
+                if number == 26:
+                    check(not diff and row['git']['hook'] and row['git']['tasks'] == ['geometric-repack'], (number, diff))
                 if action != 'fetch':
                     check('hook' not in diff, ('scheduling hook', number))
                     if action in ('commit', 'merge', 'rebase'):
@@ -170,6 +247,13 @@ def main():
                                           'rebase topic', 'pull --no-rebase --no-edit . topic', 'pull --rebase . topic'), 61):
             failed_upkeep(root / str(number), trace, command)
             print(json.dumps(dict(number=number, command=command, case='failed-upkeep', published=True)), flush=True)
+        for case in (*FETCH_PEERS,
+                     'disabled',
+                     'gc-zero',
+                     'no-auto',
+                     'veto',
+                     'failure'):
+            fetch_overlap(root / case, trace, case)
 
 
 if __name__ == '__main__':

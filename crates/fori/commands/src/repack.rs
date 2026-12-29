@@ -1612,21 +1612,29 @@ impl<H: HashKind> Old<H> {
             && Stamp::get(&rev)? == self.reverse
             && self.pack.same_pack()
         {
-            fs::remove_file(path).map_err(|e| Error::io("remove old pack", path, e))?;
-            if let Some(stamp) = self.ages
+            let removal = fs::remove_file(path);
+            if removal.is_ok()
+                && let Some(stamp) = self.ages
                 && unpublished()?
                 && Stamp::get(path)?.is_none()
                 && stamp.matches(&ages)
             {
-                let _ = fs::remove_file(ages);
+                let _ = fs::remove_file(&ages);
             }
+            // The optional reverse index can retire with the index even if
+            // unlinking the original pack failed. Never discard its ages.
             if let Some(stamp) = self.reverse
                 && unpublished()?
-                && Stamp::get(path)?.is_none()
+                && (if removal.is_ok() {
+                    Stamp::get(path)?.is_none()
+                } else {
+                    self.pack.same_pack() && Stamp::get(&ages)? == self.ages
+                })
                 && stamp.matches(&rev)
             {
                 let _ = fs::remove_file(rev);
             }
+            removal.map_err(|e| Error::io("remove old pack", path, e))?;
         }
         Ok(())
     }

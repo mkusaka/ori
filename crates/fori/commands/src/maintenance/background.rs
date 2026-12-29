@@ -51,7 +51,11 @@ pub(crate) fn spawn(ctx: &Context<'_>, command: &str, args: &[OsString]) -> Resu
             // No task due, lock contention, or an error before detaching.
             let status =
                 fori_core::child::wait(&mut child).map_err(|e| Error::io("wait for maintenance", &binary, e))?;
-            Ok(ExitStatus::Code(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1)))
+            if status.success() {
+                Ok(ExitStatus::Success)
+            } else {
+                Ok(ExitStatus::Code(status.code().and_then(|n| u8::try_from(n).ok()).unwrap_or(1)))
+            }
         }
         Err(e) => Err(Error::io("wait for maintenance", &binary, e)),
     }
