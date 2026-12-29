@@ -11,13 +11,22 @@ pub(super) struct Sideband<R, W> {
     pending: Vec<u8>,
     offset: usize,
     diagnostics: W,
+    style: super::Diagnostics,
     continued: bool,
     done: bool,
 }
 
 impl<R: Read, W: Write> Sideband<R, W> {
-    pub(super) fn new(input: R, diagnostics: W) -> Self {
-        Self { packets: Reader::new(input), pending: Vec::new(), offset: 0, diagnostics, continued: false, done: false }
+    pub(super) fn new(input: R, diagnostics: W, style: super::Diagnostics) -> Self {
+        Self {
+            packets: Reader::new(input),
+            pending: Vec::new(),
+            offset: 0,
+            diagnostics,
+            style,
+            continued: false,
+            done: false,
+        }
     }
 
     pub(super) fn finish(mut self) -> io::Result<()> {
@@ -30,7 +39,7 @@ impl<R: Read, W: Write> Sideband<R, W> {
 
 // Git sideband.c:demultiplex_sideband. Prefix every physical line, not
 // just every packet: a nested server error is not a client refusal.
-fn diagnostic(out: &mut impl Write, continued: &mut bool, data: &[u8]) -> io::Result<()> {
+fn diagnostic(style: &super::Diagnostics, out: &mut impl Write, continued: &mut bool, data: &[u8]) -> io::Result<()> {
     for part in data.split_inclusive(|b| matches!(b, b'\n' | b'\r')) {
         if !*continued {
             out.write_all(b"remote: ")?;
@@ -38,14 +47,14 @@ fn diagnostic(out: &mut impl Write, continued: &mut bool, data: &[u8]) -> io::Re
         if let Some((&end, text)) = part.split_last()
             && matches!(end, b'\r' | b'\n')
         {
-            out.write_all(text)?;
+            style.render(out, text)?;
             if *continued || !text.is_empty() {
                 out.write_all(b"        ")?;
             }
             out.write_all(&[end])?;
             *continued = false;
         } else {
-            out.write_all(part)?;
+            style.render(out, part)?;
             *continued = true;
         }
     }
@@ -64,9 +73,11 @@ impl<R: Read, W: Write> Read for Sideband<R, W> {
                     self.pending.extend_from_slice(body);
                     self.offset = 0;
                 }
-                Packet::Data([2, body @ ..]) => diagnostic(&mut self.diagnostics, &mut self.continued, body)?,
+                Packet::Data([2, body @ ..]) => {
+                    diagnostic(&self.style, &mut self.diagnostics, &mut self.continued, body)?
+                }
                 Packet::Data([3, body @ ..]) => {
-                    diagnostic(&mut self.diagnostics, &mut self.continued, body)?;
+                    diagnostic(&self.style, &mut self.diagnostics, &mut self.continued, body)?;
                     if self.continued {
                         self.diagnostics.write_all(b"\n")?;
                     }
@@ -102,7 +113,7 @@ mod tests {
         }
         Packet::Flush.encode(&mut wire)?;
         let mut err = Vec::new();
-        let mut stream = Sideband::new(wire.as_slice(), &mut err);
+        let mut stream = Sideband::new(wire.as_slice(), &mut err, Default::default());
         let mut inner = [0; 4];
         stream.read_exact(&mut inner)?;
         assert_eq!(&inner, b"0000");

@@ -88,7 +88,7 @@ pub fn scan_pages<H: HashKind>(
         && mode != Untracked::No
     {
         let dirs = crate::tracked::Directory::build(image.slots().map(|slot| image.path(slot)), sparse)?;
-        let result = scan::listing(repo, image, mode, dirs, fd, vec![None; image.len()])?;
+        let result = scan::listing(repo, image, mode, dirs, fd, vec![None; image.len()], None)?;
         let paths = &result.untracked;
         let mut ordinals = image.slots();
         for stats in result.tracked.chunks(PAGE) {

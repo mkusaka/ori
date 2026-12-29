@@ -4,7 +4,7 @@ use crate::{
     output_error, revision,
     stage::Snapshot,
 };
-use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
+use fori_core::{Error, Format, HashKind, Reason, Result, Sha1, Sha256};
 use fori_repo::Attribute;
 use fori_work::{Cleaner, SnapshotAttributes};
 use std::ffi::OsString;
@@ -73,9 +73,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Ok(ExitStatus::Negative);
         }
     }
-    if o.all {
-        return Err(Error::unsupported("check-attr --all declaration order"));
-    }
     match ctx.repo.layout.format {
         Format::Sha1 => check::<Sha1>(ctx, o),
         Format::Sha256 => check::<Sha256>(ctx, o),
@@ -89,9 +86,23 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
     let repo = &ctx.repo;
     let high = repo.config.boolean("core.quotepath", true)?;
     let read = |id: &fori_core::Id<H>, out: &mut Vec<u8>| store.read(id, out);
-    let mut snapshot = if let Some(source) = o.source {
-        let rev = revision::resolve::<H>(ctx, source)?;
-        let tree = revision::tree(&store, rev.id, &mut Vec::new())?;
+    let env = std::env::var_os("GIT_ATTR_SOURCE");
+    let requested = o.source.or_else(|| env.as_ref().map(|s| s.as_bytes()));
+    let tree = if let Some(source) = requested.or_else(|| repo.config.get("attr.tree")) {
+        let result =
+            revision::resolve::<H>(ctx, source).and_then(|rev| revision::tree(&store, rev.id, &mut Vec::new()));
+        match result {
+            Ok(tree) => Some(tree),
+            Err(e) if !matches!(e.reason(), Reason::Invalid(_) | Reason::Missing(_)) => return Err(e),
+            // A configured default can point at an unborn branch. Only an
+            // explicit request makes a missing revision fatal.
+            Err(_) if requested.is_none() => None,
+            Err(_) => return Err(Error::invalid("bad --attr-source or GIT_ATTR_SOURCE")),
+        }
+    } else {
+        None
+    };
+    let mut snapshot = if let Some(tree) = tree.filter(|_| !o.cached) {
         Some(SnapshotAttributes::from_tree(repo, tree, read)?)
     } else if o.cached || repo.layout.worktree.is_none() {
         Some(SnapshotAttributes::from_index(repo, &base.index, read)?)
@@ -107,15 +118,27 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
     let sep: &[u8] = if o.nul { b"\0" } else { b": " };
     let end: &[u8] = if o.nul { b"\0" } else { b"\n" };
     let mut warned = 0;
+    let mut diagnosed = 0;
     paths(&o.files, o.nul, |raw| {
         let path = relative(repo.layout.worktree.as_deref(), &repo.layout.prefix, raw)?;
         let directory = raw.ends_with(b"/");
         let mode = if o.attrs.contains(&b"builtin_objectmode".as_slice()) {
             let indexed = cursor.get(&path, 0)?.map(|e| e.mode);
             if let Some(cleaner) = &mut work {
-                let stat = cleaner.stat(&path)?.ok_or_else(|| Error::invalid("cannot stat attribute path"))?;
+                let stat = cleaner.stat(&path)?.ok_or_else(|| {
+                    Error::invalid(format!(
+                        "unable to stat '{}': No such file or directory",
+                        String::from_utf8_lossy(&path)
+                    ))
+                })?;
                 Some(match stat.mode & 0o170000 {
                     0o040000 if indexed == Some(0o160000) => 0o160000,
+                    0o040000
+                        if indexed.is_none()
+                            && crate::ls_files::gitlink::<H>(repo, &ctx.overrides, &path)?.is_some() =>
+                    {
+                        0o160000
+                    }
                     0o100000 if stat.mode & 0o100 != 0 => 0o100755,
                     0o100000 => 0o100644,
                     other => other,
@@ -139,19 +162,23 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
             );
         }
         warned = attrs.negative_patterns();
+        for diagnostic in attrs.diagnostics().iter().skip(diagnosed) {
+            let _ = writeln!(std::io::stderr(), "{diagnostic}");
+        }
+        diagnosed = attrs.diagnostics().len();
         quoted.clear();
         if o.nul {
             quoted.extend_from_slice(raw);
         } else {
             fori_diff::quote_path(&mut quoted, raw, high);
         }
-        for key in &o.attrs {
-            let value: &[u8] = match attrs.get(key) {
+        let mut emit = |key: &[u8], attr: Attribute<'_>| -> Result<()> {
+            let value: &[u8] = match attr {
                 Attribute::Set => b"set".as_slice(),
                 Attribute::Unset => b"unset",
                 Attribute::Value(v) => v,
-                Attribute::Unspecified if *key == b"builtin_objectmode" => match mode {
-                    Some(0o040000) => b"40000",
+                Attribute::Unspecified if key == b"builtin_objectmode" => match mode {
+                    Some(0o040000) => b"040000",
                     Some(0o100644) => b"100644",
                     Some(0o100755) => b"100755",
                     Some(0o120000) => b"120000",
@@ -162,6 +189,27 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatu
             };
             for bytes in [quoted.as_slice(), sep, key, sep, value, end] {
                 ctx.out.write_all(bytes).map_err(output_error)?;
+            }
+            Ok(())
+        };
+        if o.all {
+            for (key, value) in attrs.iter() {
+                emit(key, value)?;
+            }
+        } else {
+            for key in &o.attrs {
+                emit(key, attrs.get(key))?;
+            }
+        }
+        if snapshot.is_none()
+            && let Some(cleaner) = &mut work
+        {
+            for file in cleaner.take_attribute_symlinks() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "warning: unable to access '{}': Too many levels of symbolic links",
+                    file.display()
+                );
             }
         }
         if o.stdin {

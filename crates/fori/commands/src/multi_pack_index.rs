@@ -66,7 +66,7 @@ fn execute<H: HashKind>(
     if action == b"verify" {
         return verify(&store, dir, progress);
     }
-    let mut writer = Writer::prepare(ctx, dir)?;
+    let mut writer = Writer::prepare(ctx, dir, bitmap)?;
     if matches!(action, b"expire" | b"repack") {
         if writer.prior.is_none() {
             return Ok(ExitStatus::Success);
@@ -82,6 +82,9 @@ fn execute<H: HashKind>(
     }
     if progress {
         eprintln!("Adding packfiles to multi-pack-index: {}, done.", packs.len());
+    }
+    if bitmap && writer.capture_bitmap(&store, dir, Some(&packs))? {
+        return Ok(ExitStatus::Success);
     }
     let preferred = preferred.and_then(|raw| {
         let name = raw.strip_suffix(b".idx").or_else(|| raw.strip_suffix(b".pack")).unwrap_or(raw);
@@ -154,6 +157,20 @@ pub(super) fn verify<H: HashKind>(store: &ObjectStore<H>, dir: &Path, progress: 
                 eprintln!("fatal: {message}");
                 Ok(ExitStatus::Fatal)
             }
+            Reason::Corrupt(message)
+                if [
+                    "multi-pack-index hash version",
+                    "terminating chunk",
+                    "final chunk",
+                    "improper chunk",
+                    "chunk id",
+                ]
+                .iter()
+                .any(|prefix| message.starts_with(prefix)) =>
+            {
+                eprintln!("error: {message}\nerror: multi-pack-index file exists, but failed to parse");
+                Ok(ExitStatus::Failure)
+            }
             Reason::Corrupt(message) => {
                 eprintln!("{message}");
                 Ok(ExitStatus::Failure)
@@ -190,16 +207,107 @@ fn select_packs<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
     Ok(())
 }
 
+// When not writing a new MIDX, invalidate the previous one only if a
+// verified replacement actually supersedes one of its indexed packs.
+pub(super) struct Existing<H: HashKind> {
+    stamp: Stamp,
+    members: HashSet<fori_core::Id<H>>,
+    sidecars: Vec<(std::path::PathBuf, Stamp)>,
+}
+impl<H: HashKind> Existing<H> {
+    pub(super) fn inspect(store: &ObjectStore<H>, root: &Path) -> Result<Option<Self>> {
+        use std::io::{Seek, SeekFrom};
+        let dir = root.join("pack");
+        if Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some() {
+            return Err(Error::unsupported("incremental multi-pack-index"));
+        }
+        let path = dir.join("multi-pack-index");
+        let Some(stamp) = Stamp::get(&path)? else { return Ok(None) };
+        let members = store.visit_multi_pack_index(root, |_, _| ())?.into_iter().collect();
+        let mut sum = [0u8; 32];
+        let bytes = sum.get_mut(..H::LEN).ok_or_else(|| Error::invalid("hash size"))?;
+        let mut file = fs::File::open(&path).map_err(|e| Error::io("open", &path, e))?;
+        file.seek(SeekFrom::End(-(H::LEN as i64)))
+            .and_then(|_| file.read_exact(bytes))
+            .map_err(|e| Error::io("read", &path, e))?;
+        let checksum = fori_core::Id::<H>::from_bytes(bytes).ok_or_else(|| Error::corrupt("missing MIDX checksum"))?;
+        let mut sidecars = Vec::new();
+        for ext in ["bitmap", "rev"] {
+            let side = dir.join(format!("multi-pack-index-{checksum}.{ext}"));
+            if let Some(identity) = Stamp::get(&side)? {
+                sidecars.push((side, identity));
+            }
+        }
+        if !stamp.matches(&path) {
+            return Err(Error::invalid("multi-pack-index changed"));
+        }
+        Ok(Some(Self { stamp, members, sidecars }))
+    }
+    pub(super) fn invalidate(self, dir: &Path, old: &[repack::Old<H>]) -> Result<Option<Stamp>> {
+        if !old.iter().any(|p| self.members.contains(&p.pack.catalog.checksum())) {
+            return Ok(Some(self.stamp));
+        }
+        let path = dir.join("multi-pack-index");
+        let _lock = Lock::take(&path, FileMode::Normal)?;
+        if !self.stamp.matches(&path) || Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some() {
+            return Err(Error::invalid("multi-pack-index changed"));
+        }
+        fs::remove_file(&path).map_err(|e| Error::io("remove MIDX", &path, e))?;
+        for (side, stamp) in self.sidecars {
+            if stamp.matches(&side) {
+                fs::remove_file(&side).map_err(|e| Error::io("remove MIDX sidecar", &side, e))?;
+            }
+        }
+        Ok(None)
+    }
+}
+
 pub(super) struct Writer {
     path: std::path::PathBuf,
     chain: std::path::PathBuf,
     prior: Option<Stamp>,
     pub(super) bitmap: Option<Bitmaps>,
+    old_bitmap: Option<(std::path::PathBuf, Stamp)>,
     version: u8,
     sync: bool,
 }
 impl Writer {
-    pub(super) fn prepare(ctx: &Context<'_>, dir: &Path) -> Result<Self> {
+    pub(super) fn capture_bitmap<H: HashKind>(
+        &mut self,
+        store: &ObjectStore<H>,
+        dir: &Path,
+        packs: Option<&[Pack<H>]>,
+    ) -> Result<bool> {
+        if let Some(previous) = Existing::inspect(store, dir)? {
+            if Some(previous.stamp) != self.prior {
+                return Err(Error::invalid("multi-pack-index changed"));
+            }
+            self.old_bitmap = previous.sidecars.into_iter().find(|(p, _)| p.extension().is_some_and(|s| s == "bitmap"));
+            if let Some(packs) = packs
+                && let Some((bitmap, stamp)) = &self.old_bitmap
+                && previous.members.len() == packs.len()
+                && packs.iter().all(|pack| {
+                    pack.path.file_name().is_some_and(|name| name.as_bytes().starts_with(b"pack-"))
+                        && previous.members.contains(&pack.catalog.checksum())
+                        && pack.unchanged()
+                })
+            {
+                let mut header = [0u8; 5];
+                fs::File::open(&self.path)
+                    .and_then(|mut f| f.read_exact(&mut header))
+                    .map_err(|e| Error::io("read", &self.path, e))?;
+                if header[4] == self.version
+                    && fori_odb::verify_bitmap_checksum::<H>(bitmap).is_ok()
+                    && stamp.matches(bitmap)
+                    && previous.stamp.matches(&self.path)
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    pub(super) fn prepare(ctx: &Context<'_>, dir: &Path, bitmap: bool) -> Result<Self> {
         let storage = ctx.storage()?;
         if storage.shared_repository != 0 {
             return Err(Error::unsupported("shared MIDX permissions"));
@@ -214,11 +322,18 @@ impl Writer {
         }
         let prior = Stamp::get(&path)?;
         if prior.is_some() {
-            let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+            let mut data = Vec::new();
+            fs::File::open(&path)
+                .and_then(|file| file.take(12 + 256 * 12).read_to_end(&mut data))
+                .map_err(|e| Error::io("read", &path, e))?;
             let count = *data.get(6).ok_or_else(|| Error::corrupt("truncated MIDX"))?;
             for i in 0..usize::from(count) {
                 let at = 12 + i * 12;
-                if !matches!(data.get(at..at + 4), Some(b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF")) {
+                let id = data.get(at..at + 4);
+                if bitmap && matches!(id, Some(b"RIDX" | b"BTMP")) {
+                    continue;
+                }
+                if !matches!(id, Some(b"PNAM" | b"OIDF" | b"OIDL" | b"OOFF" | b"LOFF")) {
                     return Err(Error::unsupported("MIDX with extra chunks"));
                 }
             }
@@ -226,10 +341,10 @@ impl Writer {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
         }
-        Ok(Self { path, chain, prior, version, bitmap: None, sync: storage.fsync_pack_metadata })
+        Ok(Self { path, chain, prior, version, bitmap: None, old_bitmap: None, sync: storage.fsync_pack_metadata })
     }
     pub(super) fn publish<H: HashKind>(self, packs: &[Pack<H>], preferred: Option<&[u8]>) -> Result<Stamp> {
-        let Self { path, chain, prior, version, sync, bitmap } = self;
+        let Self { path, chain, prior, version, sync, bitmap, mut old_bitmap } = self;
         let indexes = packs.iter().map(|p| &p.catalog);
         let (bytes, sidecar) = if let Some(bitmaps) = bitmap {
             let oldest = packs
@@ -261,13 +376,31 @@ impl Writer {
             return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
         }
         if let Some((file, data)) = sidecar {
-            bitmap::install(&file, &data, sync)?;
+            if old_bitmap.as_ref().is_some_and(|(old, _)| *old == file) {
+                let (_, stamp) = old_bitmap.take().ok_or_else(|| Error::invalid("missing bitmap"))?;
+                bitmap::replace(&file, &data, sync, stamp)?;
+            } else {
+                bitmap::install(&file, &data, sync)?;
+            }
             if !packs.iter().all(|p| p.unchanged()) {
                 return Err(Error::invalid("pack changed while publishing bitmap"));
             }
         }
+        let written = lock.file().metadata().map_err(|e| Error::io("stat MIDX", &path, e))?;
         lock.commit()?;
-        Stamp::get(&path)?.ok_or_else(|| Error::invalid("MIDX vanished after install"))
+        let installed = Stamp::get(&path)?
+            .filter(|s| s.published_from(&written))
+            .ok_or_else(|| Error::invalid("MIDX changed after install"))?;
+        // Reacquire the lock for cleanup: another writer could have switched
+        // back to the old checksum between commit and this point.
+        if let Some((old, stamp)) = old_bitmap
+            && let Ok(_guard) = Lock::take(&path, FileMode::Normal)
+            && installed.matches(&path)
+            && stamp.matches(&old)
+        {
+            let _ = fs::remove_file(old);
+        }
+        Ok(installed)
     }
 }
 

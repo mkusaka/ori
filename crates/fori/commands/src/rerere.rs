@@ -353,7 +353,42 @@ fn replace(root: &Path, name: RepoPath<'_>, expected: &[u8], data: &[u8]) -> Res
     change().map_err(|e| Error::io("write", path, e))
 }
 
+/// A successful ordinary commit has no unmerged stages. Only paths
+/// already in MERGE_RR can need checkout conversion or autoupdate.
+pub(crate) fn preflight_commit<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    let entries = load::<H>(&ctx.repo.layout.git_dir.join("MERGE_RR"))?;
+    if entries.is_empty() {
+        return Ok(());
+    }
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let objects = ctx.objects::<H>()?;
+    let auto = ctx.repo.config.boolean("rerere.autoupdate", false)?;
+    let mut cleaner =
+        fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
+    for name in entries.keys() {
+        marker(&cleaner.checkout_attributes(name)?)?;
+        if auto && cleaner.stat(name)?.is_some() {
+            cleaner.preflight(name)?;
+        }
+    }
+    Ok(())
+}
+fn marker(attrs: &fori_repo::Resolved<'_>) -> Result<u16> {
+    match attrs.get(b"conflict-marker-size") {
+        Attribute::Value(v) => u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size")),
+        _ => Ok(7),
+    }
+}
+
 pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+    // A hook may have changed attributes after preflight. The command
+    // has already published state and cannot be handed off for retry.
+    record_inner::<H>(ctx).map_err(|e| match e.reason() {
+        fori_core::Reason::Unsupported(reason) => Error::invalid(format!("cannot record resolution: {reason}")),
+        _ => e,
+    })
+}
+fn record_inner<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join("MERGE_RR");
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let mut entries = load::<H>(&path)?;
@@ -364,16 +399,13 @@ pub(crate) fn record<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let conflicts = conflicts(&image.index)?;
     let mut names: BTreeSet<_> = before.keys().map(Vec::as_slice).collect();
     names.extend(conflicts.into_iter().filter_map(|(name, mask)| (mask == 3).then_some(name)));
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let objects = ctx.objects::<H>()?;
+    let mut cleaner =
+        fori_work::Cleaner::with_blobs(&ctx.repo, &image.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     let mut files = Vec::new();
     for name in names {
-        let width = match cleaner.attributes(name, false)?.get(b"conflict-marker-size") {
-            Attribute::Value(v) => {
-                u16::try_from(revision::number(v)?).map_err(|_| Error::invalid("invalid marker size"))?
-            }
-            _ => 7,
-        };
-        if auto {
+        let width = marker(&cleaner.checkout_attributes(name)?)?;
+        if auto && cleaner.stat(name)?.is_some() {
             cleaner.preflight(name)?;
         }
         files.push((RepoPath::new(name)?, width));
@@ -461,7 +493,8 @@ fn autoupdate<H: HashKind>(ctx: &Context<'_>, image: stage::Snapshot<H>, names: 
     let lock = LockedIndex::after_preflight(ctx, image)?;
     let base = lock.base();
     let mut updates = Updates::for_image(base);
-    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?.for_add();
+    let mut cleaner =
+        fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?.for_add();
     let mut data = Vec::new();
     let mut cursor = base.index.cursor();
     for name in names {

@@ -171,9 +171,6 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Optio
     }
     if autostash {
         crate::pull::autostash::check(ctx)?;
-        if squash {
-            return Err(Error::unsupported("squash with autostash"));
-        }
     }
     let commit = commit.unwrap_or(!squash);
     Ok(Options {

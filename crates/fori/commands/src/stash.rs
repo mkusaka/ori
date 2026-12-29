@@ -277,7 +277,17 @@ pub(crate) fn create<H: HashKind>(
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let index = &snapshot.index;
     if index.conflicts().len() != 0 {
-        return Ok(ExitStatus::Failure);
+        let mut previous = None;
+        for slot in index.conflicts() {
+            let path = index.path(slot)?;
+            if previous.replace(path) != Some(path) {
+                ctx.line(&[path, b": needs merge"].concat())?;
+            }
+        }
+        if crate::write_tree::verify(index).is_err() && !quiet {
+            eprintln!("Cannot save the current index state");
+        }
+        return Ok(ExitStatus::Fatal);
     }
     let exact = index.cache_tree()?.and_then(|root| root.valid) == Some((index.len(), base.tree));
     if push && !exact {
@@ -312,8 +322,12 @@ pub(crate) fn create<H: HashKind>(
         }
     }
     let policy = index::policy(ctx)?;
-    let scan = fori_work::scan(&ctx.repo, index, include.unwrap_or(fori_work::Untracked::No))?;
-    let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec))?;
+    let (scan, empty_dirs) = if let Some(mode) = include.filter(|_| push && !scoped) {
+        fori_work::scan_with_empty(&ctx.repo, index, mode)?
+    } else {
+        (fori_work::scan(&ctx.repo, index, include.unwrap_or(fori_work::Untracked::No))?, Default::default())
+    };
+    let extras = untracked::Extras::scan(ctx, index, scan.untracked, scoped.then_some(&spec), empty_dirs)?;
     let empty = hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut candidates = Vec::new();
     let mut attrs = (push && exact)
@@ -354,6 +368,32 @@ pub(crate) fn create<H: HashKind>(
         }
         candidates.push((slot, actual, in_scope));
     }
+    // stash_working_tree starts with the index tree, then feeds diff-index
+    // against HEAD into update-index. An added entry missing from disk is
+    // absent on both sides of that diff, so its staged blob stays in W.
+    let mut additions = std::collections::HashSet::new();
+    let mut recreated = Vec::new();
+    let missing = candidates.iter().any(|(_, actual, selected)| *selected && actual.is_none());
+    if !exact && !staged {
+        fori_diff::staged(&Store(&objects), Some(base.tree), index, fori_diff::Intent::Show, |change| {
+            if change.before.is_none() && missing {
+                additions.insert(change.path.to_vec());
+            }
+            // Conversely a staged deletion is always reported against
+            // HEAD. update-index --add --remove reads the path again even
+            // if the new file is also saved in the untracked parent.
+            if change.after.is_none()
+                && (!scoped || spec.matches(change.path, None)?)
+                && let Some(file) = cleaner.stat(change.path)?
+                && matches!(file.mode & 0o170000, 0o100000 | 0o120000)
+            {
+                cleaner.preflight(change.path)?;
+                let mode = index::mode(&file, None, policy)?;
+                recreated.push((change.path.to_vec(), file, mode));
+            }
+            Ok(())
+        })?;
+    }
     let original;
     let reverse = if staged {
         original = crate::restore::Leaves::read(&Store(&objects), Some(base.tree))?;
@@ -379,7 +419,9 @@ pub(crate) fn create<H: HashKind>(
                 unstaged_match = true;
                 break;
             }
-            edits.push(Edit::Remove(entry.path));
+            if !additions.contains(entry.path) {
+                edits.push(Edit::Remove(entry.path));
+            }
             continue;
         };
         let mode = index::mode(&file, Some(entry.mode), policy)?;
@@ -409,9 +451,36 @@ pub(crate) fn create<H: HashKind>(
         let oid = transaction.write(ObjectKind::Blob, &data)?;
         edits.push(Edit::Put(Entry { mode, id: oid, stat: StatData::default(), ..entry }));
     }
+    if !recreated.is_empty() {
+        for (path, file, mode) in &recreated {
+            data.clear();
+            let read = cleaner.read(path, file, &mut data)?;
+            refresh.filter_ran |= read.filter_ran;
+            let id = transaction.write(ObjectKind::Blob, &data)?;
+            edits.push(Edit::Put(Entry {
+                path,
+                mode: *mode,
+                stage: 0,
+                id,
+                stat: StatData::default(),
+                flags: Default::default(),
+            }));
+        }
+        edits.sort_unstable_by_key(|edit| match edit {
+            Edit::Remove(path) | Edit::Stat(path, _) => *path,
+            Edit::Put(entry) => entry.path,
+        });
+    }
     transaction.commit()?;
     let tree_store = Store(&objects);
-    let index_tree = fori_diff::trees_from_index(&tree_store, index)?;
+    // Explicit create leaves the saved index in place. Keep the TREE
+    // payload from that same traversal, as write_index_as_tree does.
+    let (index_tree, saved_cache) = if !push && capture.is_none() && !exact {
+        let (tree, payload) = fori_diff::trees_for_splice(&tree_store, &index.splice(&[], &Default::default())?)?;
+        (tree, Some(payload))
+    } else {
+        (fori_diff::trees_from_index(&tree_store, index)?, None)
+    };
     let staged_match = if paths.is_empty() {
         index_tree != base.tree
     } else {
@@ -468,7 +537,11 @@ pub(crate) fn create<H: HashKind>(
     if !push {
         if let Some(lock) = reservation {
             refresh.force_write = true;
-            lock.bind(snapshot)?.check(ctx, refresh)?.publish(ctx)?;
+            let mut checked = lock.bind(snapshot)?.check(ctx, refresh)?;
+            if let Some(payload) = saved_cache {
+                checked.prime(ctx, &payload)?;
+            }
+            checked.publish(ctx)?;
         }
         ctx.line(stash.hex().as_bytes())?;
         return Ok(ExitStatus::Success);

@@ -1,3 +1,4 @@
+mod remote;
 mod tar;
 mod zip;
 use crate::{Context, ExitStatus, Standalone, output_error, pretty, revision};
@@ -39,6 +40,9 @@ fn list(out: &mut dyn Write) -> Result<ExitStatus> {
     Ok(ExitStatus::Success)
 }
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if remote::requested(args) {
+        return remote::run(&ctx.config, &ctx.cwd, ctx.out, args);
+    }
     if matches!(args,[s] if s=="--list"||s=="-l") {
         list(ctx.out)
     } else {
@@ -46,6 +50,9 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
     }
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    if remote::requested(args) {
+        return remote::run(&ctx.repo.config, &ctx.cwd, ctx.out, args);
+    }
     let mut opts = Options {
         kind: Kind::Tar,
         level: -1,

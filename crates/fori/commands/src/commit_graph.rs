@@ -192,6 +192,39 @@ fn pack_tips<H: HashKind>(store: &ObjectStore<H>, path: &Path, tips: &mut Vec<Id
     Ok(())
 }
 
+fn referenced<H: HashKind>(
+    store: &ObjectStore<H>,
+    refs: &dyn fori_refs::RefStore<H>,
+    tips: &mut Vec<Id<H>>,
+) -> Result<()> {
+    let mut scratch = Vec::new();
+    crate::ranges::ref_pages(refs, b"refs/", |page| {
+        for row in page.rows() {
+            let (id, kind) = peel(store, row.id, Peel::Tags, &mut scratch)?;
+            if kind == ObjectKind::Commit {
+                tips.push(id);
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(super) fn needed<H: HashKind>(ctx: &Context<'_>, limit: usize) -> Result<bool> {
+    if limit == 0 {
+        return Ok(true);
+    }
+    let store = ctx.objects::<H>()?;
+    let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
+    let mut tips = Vec::new();
+    referenced(&store, refs.as_ref(), &mut tips)?;
+    let graph = if ctx.repo.config.boolean("core.commitgraph", true)? {
+        Graph::<H>::open_for_walk(&ctx.repo.layout.objects_dir)
+    } else {
+        None
+    };
+    Graph::needs_layer(&store, &tips, graph.as_ref(), limit)
+}
+
 fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     if !store.dirs().any(|d| d == dir) {
@@ -226,15 +259,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     let mut scratch = Vec::new();
     let packs = dir.join("pack");
     if opts.reachable {
-        crate::ranges::ref_pages(refs.as_ref(), b"refs/", |page| {
-            for row in page.rows() {
-                let (id, kind) = peel(&store, row.id, Peel::Tags, &mut scratch)?;
-                if kind == ObjectKind::Commit {
-                    tips.push(id);
-                }
-            }
-            Ok(())
-        })?;
+        referenced(&store, refs.as_ref(), &mut tips)?;
     } else if opts.stdin_commits || opts.stdin_packs {
         let mut input = io::stdin().lock();
         let mut line = Vec::new();

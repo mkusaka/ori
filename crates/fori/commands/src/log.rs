@@ -155,6 +155,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], show: bool) -> Result<Exit
                 minimum = Some(revision::number(arg.strip_prefix(b"--abbrev=").unwrap_or_default())?.max(4))
             }
             _ if arg.starts_with(b"--date=") => fmt.date = arg.strip_prefix(b"--date=").unwrap_or_default().to_vec(),
+            b"--pretty" => {
+                fmt.style = b"medium".to_vec();
+                fmt.separator = false;
+            }
             _ if arg.starts_with(b"--pretty=") || arg.starts_with(b"--format=") => {
                 let value = arg.splitn(2, |&b| b == b'=').nth(1).unwrap_or_default();
                 fmt.separator = value.starts_with(b"format:");

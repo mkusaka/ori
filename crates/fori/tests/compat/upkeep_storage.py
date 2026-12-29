@@ -27,6 +27,7 @@ def check_bitmap(repo, tool, case):
     repo.setup('branch', 'base')
     if case == 'multi':
         repo.setup('repack', '-adn')
+        repo.setup('multi-pack-index', 'write', '--bitmap')
     # Cross a 64-bit word boundary. An empty blob and an annotated tag also
     # exercise object classes not accounted for by commit counts.
     for i in range(70):
@@ -38,7 +39,12 @@ def check_bitmap(repo, tool, case):
     before = objects(repo)
     if case == 'multi':
         repo.setup('repack', '-dn')
-        candidate(repo, tool, 'multi-pack-index', 'write', '--bitmap')
+        args = ['multi-pack-index', 'write', '--bitmap', '--preferred-pack=pack-.idx']
+        for expected in (b"warning: unknown preferred pack: 'pack-.idx'\n", b''):
+            code, out, err = repo.call(tool, args)
+            assert (code, out, err) == (0, b'', expected), (code, out, err)
+            assert len(list((repo.root / '.git/objects/pack').glob('multi-pack-index-*.bitmap'))) == 1
+            repo.setup('multi-pack-index', 'verify')
     elif case == 'combined':
         candidate(repo, tool, 'repack', '-adbn', '--write-midx')
     else:
@@ -261,6 +267,18 @@ def check_source_pin(repo, tool):
     repo.setup('fsck', '--full')
 
 
+def check_filter_preflight(repo, tool):
+    seed(repo)
+    repo.setup('repack', '-adn')
+    repo.setup('init', '--bare', '../filtered.git')
+    before = repo.state(raw=True)
+    args = ['-c', 'gc.repackFilter=blob:none', '-c', 'gc.repackFilterTo=../filtered.git/objects/pack/pack',
+            '-c', 'gc.cruftPacks=false', 'gc', '--no-detach']
+    code, out, err = repo.call(tool, args)
+    assert code and not out and b'not supported by fori yet: filtered gc repack' in err, (code, out, err)
+    assert repo.state(raw=True) == before
+
+
 def check_empty_midx(repo, tool):
     refs = repo.setup('rev-parse', '--show-ref-format').strip().decode()
     repo.setup('init', '-q', '--bare', '--object-format=' + repo.algo, '--ref-format=' + refs, '../empty.git')
@@ -284,6 +302,16 @@ def check_packs(repo, tool, case):
     assert len(list(packdir.glob('*.pack'))) == 2
     if case == 'geometry':
         candidate(repo, tool, 'repack', '--geometric=2', '-dn')
+    elif case == 'indexed-repack':
+        repo.setup('multi-pack-index', 'write', '--bitmap')
+        assert list(packdir.glob('multi-pack-index-*.bitmap'))
+        candidate(repo, tool, 'repack', '-adkn')
+        assert not list(packdir.glob('multi-pack-index*'))
+        repo.setup('multi-pack-index', 'write', '--bitmap')
+        snapshot = {p.name: p.read_bytes() for p in packdir.glob('multi-pack-index*')}
+        candidate(repo, tool, 'repack', '-adkn')
+        assert snapshot == {p.name: p.read_bytes() for p in packdir.glob('multi-pack-index*')}
+        repo.setup('multi-pack-index', 'verify')
     elif case == 'index':
         candidate(repo, tool, 'repack', '-adn', '--write-midx')
         repo.setup('multi-pack-index', 'verify')
@@ -304,14 +332,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention', 'empty-midx']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'empty-midx':
+            if case == 'filter-preflight':
+                check_filter_preflight(repo, args.fori.resolve())
+            elif case == 'empty-midx':
                 check_empty_midx(repo, args.fori.resolve())
             elif case == 'retention':
                 check_retention(repo, args.fori.resolve())

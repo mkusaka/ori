@@ -55,6 +55,9 @@ impl Options {
             blank_boundary: ctx.repo.config.boolean("blame.blankboundary", false)?,
             ..Default::default()
         };
+        if ctx.repo.config.raw("color.blame.highlightrecent") == Some(None) {
+            return Err(Error::invalid("missing value for 'color.blame.highlightrecent'"));
+        }
         opts.diff_options.indent_heuristic = ctx.repo.config.boolean("diff.indentheuristic", true)?;
         if let Some(value) = ctx.repo.config.get("diff.algorithm") {
             opts.algorithm(value)?;

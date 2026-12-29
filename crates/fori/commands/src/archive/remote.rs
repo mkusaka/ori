@@ -1,0 +1,153 @@
+//! The remote side is an installed upload-archive server, never a local
+//! archive command. Only pkt-lines cross this process boundary.
+use crate::{ExitStatus, output_error, transfer};
+use fori_core::{Error, Result};
+use fori_net::{
+    endpoint::Endpoint,
+    packet::{self, Band, Packet, Reader},
+    process::{Upload, Version},
+};
+use fori_repo::Config;
+use std::{
+    ffi::{OsStr, OsString},
+    io::{self, Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::Path,
+    process::Command,
+};
+
+pub(super) fn requested(args: &[OsString]) -> bool {
+    args.iter().take_while(|s| s.as_bytes() != b"--").any(|s| s == "--remote" || s.as_bytes().starts_with(b"--remote="))
+}
+fn receive(input: impl Read, out: &mut dyn Write, progress: &mut dyn Write) -> io::Result<()> {
+    let mut reader = Reader::new(input);
+    let bad = || io::Error::new(io::ErrorKind::InvalidData, "invalid upload-archive response");
+    if !matches!(reader.read()?, Packet::Data(b"ACK\n" | b"ACK")) || reader.read()? != Packet::Flush {
+        return Err(bad());
+    }
+    loop {
+        match reader.read()? {
+            Packet::Flush => return Ok(()),
+            Packet::Data(bytes) => match packet::sideband(bytes)? {
+                Band::Pack(data) => out.write_all(data)?,
+                Band::Progress(msg) => progress.write_all(msg)?,
+                Band::Fatal(msg) => return Err(io::Error::other(String::from_utf8_lossy(msg).into_owned())),
+            },
+            _ => return Err(bad()),
+        }
+    }
+}
+pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+    let mut args = args.iter();
+    let mut remote = None;
+    let mut output = None;
+    let mut end = false;
+    let mut forwarded = Vec::new();
+    let mut format = false;
+    while let Some(arg) = args.next() {
+        let s = arg.as_bytes();
+        if !end {
+            match s {
+                b"--remote" => {
+                    remote = Some(args.next().ok_or_else(|| Error::invalid("missing archive remote"))?.as_bytes());
+                    continue;
+                }
+                b"-o" | b"--output" => {
+                    output = Some(args.next().ok_or_else(|| Error::invalid("missing archive output"))?.as_bytes());
+                    continue;
+                }
+                s if let Some(value) = s.strip_prefix(b"--remote=") => {
+                    remote = Some(value);
+                    continue;
+                }
+                s if let Some(value) = s.strip_prefix(b"--output=") => {
+                    output = Some(value);
+                    continue;
+                }
+                s if s.starts_with(b"--format=") => format = true,
+                b"--" => end = true,
+                b"-v" | b"--verbose" | b"--list" | b"-l" | [b'-', b'0'..=b'9'] => (),
+                s if s.starts_with(b"--prefix=") || s.starts_with(b"--mtime=") => (),
+                [b'-', ..] => return Err(Error::unsupported("remote archive option")),
+                _ => (),
+            }
+        }
+        forwarded.push(s);
+    }
+    if !format && let Some(path) = output {
+        if path.ends_with(b".zip") {
+            forwarded.insert(0, b"--format=zip");
+        } else if path.ends_with(b".tgz") || path.ends_with(b".tar.gz") {
+            forwarded.insert(0, b"--format=tar.gz");
+        }
+    }
+    let name = remote.ok_or_else(|| Error::invalid("missing archive remote"))?;
+    let urls = transfer::config::urls(config, name, false, true)?;
+    let url = urls.first().ok_or_else(|| Error::invalid("missing archive URL"))?;
+    let Endpoint::Local(path) = Endpoint::parse(url)? else {
+        return Err(Error::unsupported("nonlocal upload-archive"));
+    };
+    if !transfer::allowed(config, "file", true)? {
+        return Err(Error::invalid("transport 'file' not allowed"));
+    }
+    let mut request = Vec::new();
+    for arg in forwarded {
+        if arg.len() > packet::MAX_DATA - 10 || arg.contains(&b'\n') {
+            return Err(Error::invalid("invalid archive argument"));
+        }
+        Packet::Data(&[b"argument ", arg, b"\n"].concat()).encode(&mut request).map_err(output_error)?;
+    }
+    Packet::Flush.encode(&mut request).map_err(output_error)?;
+    let mut server = Command::new("git-upload-archive");
+    server.current_dir(cwd);
+    let mut child = Upload::local_version(server, &path, Version::V0).map_err(transfer::transport_error)?;
+    child.input.write_all(&request).map_err(transfer::transport_error)?;
+    let mut file = if let Some(name) = output {
+        let target = cwd.join(OsStr::from_bytes(name));
+        Some(std::fs::File::create(&target).map_err(|e| Error::io("write archive", target, e))?)
+    } else {
+        None
+    };
+    let dest: &mut dyn Write = match &mut file {
+        Some(f) => f,
+        None => out,
+    };
+    receive(&mut child.output, dest, &mut io::stderr().lock())
+        .map_err(|e| Error::io("receive archive", "remote", e))?;
+    child.finish().map_err(|e| Error::io("finish upload-archive", "remote", e))?;
+    Ok(ExitStatus::Success)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn damaged_responses() -> io::Result<()> {
+        let mut response = Vec::new();
+        for packet in [
+            Packet::Data(b"ACK\n"),
+            Packet::Flush,
+            Packet::Data(b"\x02message"),
+            Packet::Data(b"\x01bytes"),
+            Packet::Flush,
+        ] {
+            packet.encode(&mut response)?;
+        }
+        let mut out = Vec::new();
+        let mut progress = Vec::new();
+        receive(response.as_slice(), &mut out, &mut progress)?;
+        assert_eq!(out, b"bytes");
+        assert_eq!(progress, b"message");
+        for n in 0..4096usize {
+            let mut data = response.clone();
+            let width = data.len();
+            if let Some(b) = data.get_mut(n % width) {
+                *b ^= (n / width) as u8;
+            }
+            if n % 3 == 0 {
+                data.truncate(n % width);
+            }
+            let _ = receive(data.as_slice(), &mut io::sink(), &mut io::sink());
+        }
+        Ok(())
+    }
+}

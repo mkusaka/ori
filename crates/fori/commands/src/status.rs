@@ -1,7 +1,7 @@
 //! Collect before locking (Git builtin/commit.c:1628). A stale optional refresh is discarded,
 //! never recomputed: a filter may already have observed the first scan.
 mod columns;
-mod long;
+pub(crate) mod long;
 mod renames;
 mod submodules;
 use crate::{

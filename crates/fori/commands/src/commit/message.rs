@@ -427,16 +427,28 @@ fn trailer(message: &mut Vec<u8>, line: &[u8], config: &fori_repo::Config) {
 
 /// Git interprets invalid UTF-8 bytes in the commit buffer as Latin-1.
 pub(crate) fn repair_utf8(bytes: &mut Vec<u8>) {
-    if std::str::from_utf8(bytes).is_ok() {
+    // Git commit.c: Unicode noncharacters are valid Rust scalars, but
+    // each byte of their encoding is repaired separately as Latin-1.
+    fn noncharacter(ch: char) -> bool {
+        matches!(ch, '\u{fdd0}'..='\u{fdef}') || (u32::from(ch) & 0xffff) >= 0xfffe
+    }
+    if bytes.is_ascii() || std::str::from_utf8(bytes).is_ok_and(|s| !s.chars().any(noncharacter)) {
         return;
     }
     let mut fixed = String::with_capacity(bytes.len());
     for chunk in bytes.utf8_chunks() {
-        fixed.push_str(chunk.valid());
+        for ch in chunk.valid().chars() {
+            if noncharacter(ch) {
+                fixed.extend(ch.encode_utf8(&mut [0; 4]).bytes().map(char::from));
+            } else {
+                fixed.push(ch);
+            }
+        }
         fixed.extend(chunk.invalid().iter().copied().map(char::from));
     }
     *bytes = fixed.into_bytes();
-    let _ = std::io::Write::write_all(&mut io::stderr(), b"Warning: commit message did not conform to UTF-8.\n");
+    // Git commit.c: commit_utf8_warn.
+    let _ = std::io::Write::write_all(&mut io::stderr(), b"Warning: commit message did not conform to UTF-8.\nYou may want to amend it after fixing the message, or set the config\nvariable i18n.commitEncoding to the encoding your project uses.\n");
 }
 
 /// Default non-editor cleanup: remove trailing spaces and squeeze blank lines; retain comments.

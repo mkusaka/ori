@@ -6,6 +6,7 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt};
 
 pub(crate) mod autostash;
+mod fork;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Ff {
@@ -163,7 +164,7 @@ fn target<H: HashKind>(ctx: &Context<'_>) -> Result<Id<H>> {
 
 // The integration drivers normally inspect the target tree and replay
 // range. Pull cannot wait for those checks: fetch publishes tracking refs.
-fn preflight_local<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, rebase: bool) -> Result<()> {
+fn preflight_local<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut work = None;
     for slot in image.index.slots() {
@@ -178,22 +179,6 @@ fn preflight_local<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, rebase: b
         let path = fori_core::RepoPath::new(entry.path)?;
         if tree.stat(path)?.is_some_and(|s| s.mode & 0o170000 == 0o040000) && !tree.vacant_after(path, |_| false)? {
             return Err(Error::unsupported("pull with populated submodule"));
-        }
-    }
-    if rebase && let Some(tip) = tip {
-        let objects = ctx.objects::<H>()?;
-        let mut graph = ranges::history(ctx, &objects)?;
-        // A merge already reachable from the current upstream is not
-        // part of the local replay range. Stop at its first shared parent.
-        let upstream = revision::resolve::<H>(ctx, b"@{upstream}").ok().map(|v| v.id);
-        let bases = if let Some(upstream) = upstream { graph.merge_bases(tip, &[upstream])? } else { Vec::new() };
-        let mut pos = graph.position(tip)?;
-        while !bases.contains(&graph.id(pos)?) {
-            match graph.get(pos)?.parents {
-                [] => break,
-                [parent] => pos = *parent,
-                _ => return Err(Error::unsupported("nonlinear rebase history")),
-            }
         }
     }
     Ok(())
@@ -238,9 +223,15 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     merge::preflight_pull(ctx, &opts.merge)?;
     if !opts.dry {
-        preflight_local::<H>(ctx, head.id, opts.rebase == Some(true))?;
+        preflight_local::<H>(ctx)?;
     }
+    let mut fork = None;
     if opts.rebase == Some(true) {
+        if !opts.dry
+            && let Some(tip) = head.id
+        {
+            fork = fork::preflight(ctx, tip, head.name.strip_prefix(b"refs/heads/"), &opts.fetch)?;
+        }
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
         rebase::preflight_pull(ctx, &opts.rebase_args)?;
         if !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
@@ -306,8 +297,14 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
     }
     if opts.rebase == Some(true) && !forward {
-        for arg in opts.rebase_args.iter_mut().rev().take(2) {
-            *arg = next.to_string().into();
+        // A fork already contained in the fetched history is redundant.
+        // Otherwise do not replay commits discarded by an upstream rewind.
+        let upstream = match fork {
+            Some(id) if !graph.is_ancestor(id, next)? => id,
+            _ => next,
+        };
+        for (arg, id) in opts.rebase_args.iter_mut().rev().zip([upstream, next]) {
+            *arg = id.to_string().into();
         }
         rebase::pull(ctx, &opts.rebase_args, &action)
     } else {

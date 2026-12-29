@@ -50,14 +50,20 @@ pub(super) fn preview_index<H: HashKind>(
     Ok((tree, source.pending.into_inner()))
 }
 
+pub(super) enum Start<H: HashKind> {
+    Staged,
+    Ready(Id<H>, Plan<H>),
+}
+
 pub(super) fn start<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
     tip: Id<H>,
     index: &fori_index::Image<H>,
-) -> Result<(Id<H>, Plan<H>)> {
+) -> Result<Start<H>> {
     if machine.opts.no_commit {
-        return preview_index(ctx, machine.objects, index);
+        let (tree, plan) = preview_index(ctx, machine.objects, index)?;
+        return Ok(Start::Ready(tree, plan));
     }
     merge::preflight::index(ctx, index)?;
     if index.conflicts().len() > 0 {
@@ -66,9 +72,9 @@ pub(super) fn start<H: HashKind>(
     let objects = machine.objects;
     let tree = revision::tree(objects, tip, &mut Vec::new())?;
     if !fori_diff::merge::staged_paths(&stage::Store(objects), tree, index)?.is_empty() {
-        return Err(Error::invalid("local changes would be overwritten by replay"));
+        return Ok(Start::Staged);
     }
-    Ok((tree, Plan::default()))
+    Ok(Start::Ready(tree, Plan::default()))
 }
 
 pub(super) struct Prepared<H: HashKind> {

@@ -19,6 +19,11 @@ def merge_file(r):
     r.write('base', b'binary\0input')
     yield step('merge-file', '-p', *paths)
     yield step('merge-file', '-q', *paths)
+    yield step('merge-file', '-p', 'base', 'missing', 'right')
+    yield step('merge-file', '-p', 'missing', 'base', 'right')
+    yield step('merge-file', '-q', 'left', 'missing', 'right')
+    yield step('merge-file', '-p', '.', 'left', 'right')
+    yield step('merge-file', '-p', '--object-id', 'missing', *blobs[1:])
 
 
 def merge_tree(r):
@@ -48,6 +53,20 @@ def merge_tree(r):
     r.setup('config', 'merge.conflictStyle', 'diff3')
     yield step('merge-tree', '--merge-base=base', '-z', 'main', 'side')
     yield step('merge-tree', '--stdin', '--messages', data=b'main side\nbase -- side main\nmain main\n')
+
+
+def tree_bad_inputs(r):
+    divergence(r, True)
+    yield step('merge-tree', '--merge-base=main', '--stdin')
+    for spec, heads in [('main:file', ('main', 'topic')), ('main:', ('main~', 'main'))]:
+        oid = r.setup('rev-parse', spec).strip().decode()
+        path = r.root / '.git/objects' / oid[:2] / oid[2:]
+        saved = r.root / '.git/test-missing'
+        path.rename(saved)
+        try:
+            yield step('merge-tree', '--write-tree', *heads)
+        finally:
+            saved.rename(path)
 
 
 def tree_attributes(r):
@@ -170,6 +189,36 @@ def ignored(mode):
         assert (r.root / 'ignored').read_bytes() == (b'valuable\n' if mode == 'ffkeep' else b'incoming\n')
         if mode.endswith('stash'):
             assert (r.root / 'b').read_bytes() == b'dirty\n'
+    return run
+
+
+def strategy_backup(staged):
+    def run(r):
+        divergence(r, True)
+        if staged:
+            r.write('space here', b'valuable\n')
+            (r.root / 'space here').chmod(0o755)
+            r.setup('add', '-A')
+        else:
+            r.write('file', b'valuable\n')
+        yield step('merge', '--no-edit', 'topic')
+        name = 'space here' if staged else 'file'
+        assert (r.root / name).read_bytes() == b'valuable\n'
+        assert r.setup('show', 'AUTO_MERGE:' + name) == b'valuable\n'
+    return run
+
+
+def squash_autostash(mode):
+    def run(r):
+        divergence(r, mode == 'conflict')
+        if mode == 'ff':
+            r.setup('reset', '-q', '--hard', 'main~')
+        r.write('file', b'unstaged\n')
+        yield step('merge', '--squash', '--autostash', 'topic')
+        if mode == 'ff':
+            assert (r.root / 'file').read_bytes() == b'unstaged\n'
+        else:
+            r.setup('rev-parse', '--verify', 'MERGE_AUTOSTASH')
     return run
 
 
@@ -433,6 +482,30 @@ def merge_stat_config(r):
         r.setup('config', '--unset', 'merge.' + key)
 
 
+def rebase_empty(policy):
+    def run(r):
+        r.write('numbers', b'1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n')
+        r.write('letters', b'a\nb\nc\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('switch', '-qc', 'upstream')
+        r.write('letters', b'a\nb\n')
+        r.setup('commit', '-qam', 'letters')
+        r.write('numbers', b'1\n2\n3\n4\nfive\n6\n7\n8\n9\nten\n')
+        r.setup('commit', '-qam', 'five and ten')
+        r.setup('switch', '-q', 'main')
+        r.write('numbers', b'1\n2\n3\n4\nfive\n6\n7\n8\n9\n10\n')
+        r.setup('commit', '-qam', 'five')
+        r.setup('commit', '--allow-empty', '-qm', 'intentionally empty')
+        r.write('letters', b'a\nb\n')
+        r.setup('commit', '-qam', 'same patch, new message')
+        yield step('rebase', '--merge', '--empty=' + policy, 'upstream')
+        if policy == 'stop':
+            r.setup('rebase', '--skip')
+        assert r.setup('rev-list', '--count', 'upstream..HEAD').strip() == (b'2' if policy == 'keep' else b'1')
+    return run
+
+
 def rebase_fork_tag(r):
     r.setup('commit', '--allow-empty', '-qm', 'one')
     r.setup('tag', 'B')
@@ -509,6 +582,32 @@ def linked_replay(r):
     r.cwd = r.base / 'linked'
     yield step('cherry-pick', 'topic')
     yield step('cherry-pick', '--abort')
+
+
+def rerere_commit(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    yield step('commit', '--allow-empty', '-qm', 'empty')
+    interrupted(r, 'merge', '--squash', 'topic')
+    r.write('file', b'resolution\n')
+    r.setup('add', 'file')
+    hook = '.git/hooks/post-commit'
+    r.write(hook, b'#!/bin/sh\ntest ! -e .git/MERGE_MSG && test ! -s .git/MERGE_RR && cat .git/rr-cache/*/postimage >.git/seen\n')
+    (r.root / hook).chmod(0o755)
+    yield step('commit', '-qm', 'remember')
+    assert (r.root / '.git/seen').read_bytes() == b'resolution\n'
+
+
+def staged_replay(r):
+    divergence(r, False)
+    r.write('extra_file', b'local\n')
+    r.setup('add', 'extra_file')
+    for command in ('revert', 'cherry-pick'):
+        yield step(command, 'HEAD')
+        yield step(command, 'HEAD~..HEAD')
+        r.setup(command, '--quit')
+    yield step('rebase', 'topic')
+    assert r.setup('show', ':extra_file') == b'local\n'
 
 
 def dirty_replay(r):
@@ -931,11 +1030,15 @@ def range_skip(r):
 
 cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
             ('ff', 'ffstash', 'ffkeep', 'div', 'divstash', 'divkeep', 'pick', 'revert', 'rebase', 'rebasestash')},
+         **{'merge.squash-autostash-' + mode: squash_autostash(mode) for mode in ('ff', 'div', 'conflict')},
          'merge.divblocked': autostash_blocked(True), 'merge.ffblocked': autostash_blocked(False),
          **{'merge.autostash-' + mode: autostash(mode) for mode in ('ff', 'clean', 'abort', 'quit')},
          'sequence.rebase-edit-branch': rebase_edit(False), 'sequence.rebase-edit-detached': rebase_edit(True),
          **{'sequence.rules-' + mode: replay_rules(mode) for mode in ('removed', 'add', 'drop', 'diradd', 'dirdrop')},
+         'merge-tree.bad-inputs': tree_bad_inputs,
+         'merge.backup-staged': strategy_backup(True), 'merge.backup-dirty': strategy_backup(False),
          'merge.stat-config': merge_stat_config, 'sequence.rebase-fork-tag': rebase_fork_tag,
+         **{'sequence.rebase-empty-' + mode: rebase_empty(mode) for mode in ('drop', 'keep', 'stop')},
          'sequence.rebase-editor-failure': rebase_editor_failure,
          'sequence.rebase-apply-abort': rebase_apply_recover('--abort'),
          'sequence.rebase-apply-quit': rebase_apply_recover('--quit'),
@@ -954,6 +1057,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-interactive': rebase_interactive,
          'sequence.rebase-edit-todo': rebase_edit_todo, 'sequence.rebase-hooks': rebase_hooks, 'merge.fetched': fetched_merge, 'sequence.rebase-bases': rebase_bases, 'sequence.rebase-root-onto': rebase_root_onto,
          'sequence.random-rebase': random_history('rebase'), 'sequence.random-merge': random_history('merge'),
+         'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.lock': locked_replay,
          'merge.described': described_merge, 'merge.ours': ours_merge,
          'sequence.middle-skip': replay_middle('--skip'),

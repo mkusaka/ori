@@ -221,14 +221,16 @@ fn initial_version(config: &fori_repo::Config) -> Result<u32> {
     let (version, source) = if let Some(value) = std::env::var_os("GIT_INDEX_VERSION") {
         (value.to_str().and_then(|s| s.parse::<u32>().ok()), "GIT_INDEX_VERSION")
     } else {
-        (u32::try_from(config.integer("index.version", 2)?).ok(), "index.version")
+        (u32::try_from(config.integer("index.version", 3)?).ok(), "index.version")
     };
     if let Some(version @ 2..=4) = version {
         return Ok(version);
     }
     use std::io::Write;
-    let _ = writeln!(std::io::stderr(), "warning: {source} set, but the value is invalid.\nUsing version 2");
-    Ok(2)
+    // Git read-cache.c: INDEX_FORMAT_DEFAULT; encoding downgrades to
+    // version 2 when no entry needs extended flags.
+    let _ = writeln!(std::io::stderr(), "warning: {source} set, but the value is invalid.\nUsing version 3");
+    Ok(3)
 }
 
 // Racy entries outside the command's pathspec may need a content check
@@ -365,7 +367,7 @@ pub(crate) struct CheckedIndex<H: HashKind> {
 impl<H: HashKind> CheckedIndex<H> {
     pub(crate) fn tree(&mut self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<Id<H>> {
         let (tree, encoded) = self.updates.splice(ctx, &self.base, |plan| {
-            let (tree, payload) = fori_diff::trees_for_splice(&crate::stage::Store(objects), plan)?;
+            let (tree, payload) = crate::stage::build_trees(objects, plan)?;
             let encoded = if !self.updates.is_empty() || self.base.index.extension(b"TREE") != Some(payload.as_slice())
             {
                 let mut bytes = Vec::new();
@@ -383,11 +385,11 @@ impl<H: HashKind> CheckedIndex<H> {
     /// The real index retains other staged changes. Revert them only in
     /// the private image used by commit hooks, never publishing that image.
     pub(crate) fn partial(
-        &self,
+        self,
         ctx: &Context<'_>,
         objects: &fori_odb::ObjectStore<H>,
         mut undo: Updates<H>,
-    ) -> Result<(Id<H>, fori_core::ClosedLock)> {
+    ) -> Result<(Id<H>, Held, fori_core::ClosedLock)> {
         if !undo.image.as_ref().is_some_and(|id| std::rc::Rc::ptr_eq(id, &self.base.identity())) {
             return Err(Error::invalid("partial plan for different index"));
         }
@@ -399,14 +401,19 @@ impl<H: HashKind> CheckedIndex<H> {
         }
         let mut bytes = Vec::new();
         let tree = undo.splice(ctx, &self.base, |plan| {
-            let (tree, payload) = fori_diff::trees_for_splice(&crate::stage::Store(objects), plan)?;
+            let (tree, payload) = crate::stage::build_trees(objects, plan)?;
             plan.write(Some(&payload), &mut bytes)?;
             Ok(tree)
         })?;
+        // Prepare both images first, then follow builtin/commit.c: the real
+        // index write notifies before the private lock even exists.
+        let held = self.close(ctx)?;
         let path = ctx.repo.layout.git_dir.join(format!("next-index-{}", std::process::id()));
         let mut lock = Lock::take(&path, fori_core::FileMode::Normal)?;
         write(ctx, &mut lock, &bytes)?;
-        Ok((tree, lock.close()?))
+        let temporary = lock.close()?;
+        ctx.post_index_change(true, false)?;
+        Ok((tree, held, temporary))
     }
 
     pub(crate) fn prime(&mut self, ctx: &Context<'_>, payload: &[u8]) -> Result<()> {

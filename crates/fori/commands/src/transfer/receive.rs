@@ -121,8 +121,16 @@ pub(crate) fn fetch<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
     let mut wants: Vec<_> = tips.collect();
-    wants.sort_unstable();
-    wants.dedup();
+    // Git fetch-pack.c sorts the advertised refs by name, not OID.
+    // A clone already provides them in that order (HEAD first). Changing
+    // the order by hash also changes the server's pack traversal.
+    if matches!(options.source, Source::Clone | Source::RejectShallow) {
+        let mut seen = std::collections::HashSet::with_capacity(wants.len());
+        wants.retain(|id| seen.insert(*id));
+    } else {
+        wants.sort_unstable();
+        wants.dedup();
+    }
     let mut boundary = Boundary::<H>::open(options.dir, depth)?;
     if depth.is_none() {
         let mut present = Vec::new();

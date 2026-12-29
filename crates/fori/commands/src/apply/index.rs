@@ -28,10 +28,12 @@ impl Source {
         store: &ObjectStore<H>,
         patch: &Patch<'_>,
         target: Target,
+        vacated: bool,
     ) -> Result<Option<Self>> {
         let root = ctx.root()?;
         let mut cursor = index.index.cursor();
-        if patch.old != patch.new
+        if !vacated
+            && patch.old != patch.new
             && let Some(new) = &patch.new
             && (target != Target::Cached && files::stat(root, new)?.is_some()
                 || target != Target::Worktree && cursor.get(new, 0)?.is_some())
@@ -46,11 +48,13 @@ impl Source {
                 source.identity = Some(id);
                 source.mode = Some(id.mode());
             } else if target == Target::Worktree {
-                return Ok(None);
+                return Ok(patch.may_create.then_some(source));
             }
         }
         if target != Target::Worktree {
-            let Some(entry) = cursor.get(name, 0)? else { return Ok(None) };
+            let Some(entry) = cursor.get(name, 0)? else {
+                return Ok((patch.may_create && source.identity.is_none()).then_some(source));
+            };
             if entry.flags.skip_worktree || entry.flags.intent_to_add || !matches!(entry.mode, 0o100644 | 0o100755) {
                 return Err(Error::unsupported("nonregular patch index entry"));
             }

@@ -278,7 +278,7 @@ fn resolve<H: HashKind>(
         return Err(Error::invalid(format!("invalid reference: {}", String::from_utf8_lossy(&label))));
     };
     if let Some(name) = branch.as_deref().filter(|name| *name != old.name) {
-        crate::worktree::check_branch(ctx, store, name)?;
+        crate::worktree::check_branch(ctx, store, name, false)?;
     }
     let id = match (opts.create, existing) {
         (None, Some(id)) => id,
@@ -310,7 +310,7 @@ pub(super) fn remote_for<H: HashKind>(
         return Ok(None);
     }
     let mut found = None;
-    let mut ambiguous = false;
+    let mut matches = 0;
     for (_, key, value) in ctx.repo.config.entries() {
         let Some(remote) = key.strip_prefix(b"remote.").and_then(|s| s.strip_suffix(b".fetch")) else { continue };
         let spec = crate::transfer::refspec::Spec::fetch(value.unwrap_or_default())?;
@@ -328,10 +328,14 @@ pub(super) fn remote_for<H: HashKind>(
         if ctx.repo.config.get("checkout.defaultremote") == Some(remote) {
             return Ok(Some(dest));
         }
-        ambiguous |= found.replace(dest).is_some();
+        matches += 1;
+        found = Some(dest);
     }
-    if ambiguous {
-        return Err(Error::invalid("matched multiple remote tracking branches"));
+    if matches > 1 {
+        return Err(Error::invalid(format!(
+            "'{}' matched multiple ({matches}) remote tracking branches",
+            String::from_utf8_lossy(short)
+        )));
     }
     Ok(found)
 }
@@ -361,7 +365,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         if store.resolve(branch)?.id.is_some() {
             return Err(Error::invalid("branch already exists"));
         }
-        crate::worktree::check_branch(ctx, &*store, &full)?;
+        crate::worktree::check_branch(ctx, &*store, &full, false)?;
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             expected: Expected::Any,
@@ -406,6 +410,16 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     let committer = ctx.repo.config.committer()?;
     refs::log_policy(ctx)?;
     let messages = detached::prepare(ctx, &objects, &*store, &old, &target, &opts, stay)?;
+    let mut tracking_report = Vec::new();
+    let destination = if stay { Some(old.name.as_slice()) } else { target.branch.as_deref() };
+    if !opts.quiet
+        && !opts.detach
+        && !opts.orphan
+        && opts.create.is_none()
+        && let Some(name) = destination.and_then(|r| r.strip_prefix(b"refs/heads/"))
+    {
+        crate::status::long::tracking(ctx, &objects, name, target.id, true, false, &mut tracking_report)?;
+    }
     let operation = if opts.force {
         Operation::Discard
     } else if opts.discard {
@@ -415,7 +429,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     let mut changes = Vec::new();
     let report = !opts.quiet && !opts.discard && !opts.orphan && (opts.create.is_none() || from != Some(to));
-    let force = !opts.plain_create || opts.create.is_none() || opts.name.is_some() || opts.orphan;
+    // A branch created from implicit HEAD by switch (or plain checkout -b)
+    // skips merge_working_tree altogether. Even -f must not discard edits,
+    // lock the index, clear REUC, or recompute the cache tree in this case.
+    let do_merge = !opts.plain_create || opts.create.is_none() || opts.name.is_some() || opts.orphan;
     let mut retry = false;
     let mut conflict = false;
     let extra = Extras {
@@ -426,8 +443,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         retry: opts.merge.then_some(&mut retry),
         preserve_ignored: opts.preserve_ignored && !opts.force,
     };
-    if !install(ctx, &objects, from, to, operation, force, extra)? {
-        let Some(base) = from.filter(|_| retry) else { return Ok(ExitStatus::Failure) };
+    if do_merge && !install(ctx, &objects, from, to, operation, true, extra)? {
+        let Some(base) = from.filter(|_| retry) else {
+            return Ok(if opts.discard { ExitStatus::Fatal } else { ExitStatus::Failure });
+        };
         let label = old.name.strip_prefix(b"refs/heads/").unwrap_or(&old.name);
         let labels = [label, target.label.as_slice(), b"local".as_slice()];
         let ignored = if opts.preserve_ignored { Ignored::Preserve } else { Ignored::Overwrite };
@@ -440,6 +459,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     }
     if stay {
         clear_state(ctx, &*store, &committer)?;
+        ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
         return post_checkout(ctx, old.id, target.id, true);
     }
     if !messages.previous.is_empty() {
@@ -493,6 +513,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             eprintln!("Switched to branch '{label}'");
         }
     }
+    ctx.out.write_all(&tracking_report).map_err(crate::output_error)?;
     post_checkout(ctx, old.id, target.id, true)
 }
 
@@ -738,6 +759,7 @@ fn install<H: HashKind>(
     let mut missing_parent = b"".as_slice();
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
+    let ignore_case = ctx.repo.config.boolean("core.ignorecase", false)?;
     let mut prime = true;
     let mut rules = None;
     let mut updates = Updates::for_image(base);
@@ -875,7 +897,7 @@ fn install<H: HashKind>(
                         } else {
                             // The blocking file may be tracked under a spelling
                             // that sorts after its prospective children.
-                            blocked.push((paths.len(), parent));
+                            blocked.push((paths.len(), parent, false));
                         }
                     }
                     None
@@ -883,6 +905,20 @@ fn install<H: HashKind>(
             }
         };
         if let Some(file) = actual {
+            // Reject a directory-to-file replacement before scheduling any
+            // child removals. A deletion alone may leave the empty cwd.
+            if file.mode & 0o170000 == 0o040000
+                && next.is_some_and(|item| item.mode != 0o160000)
+                && work.is_cwd(state.path)?
+            {
+                let label = String::from_utf8_lossy(path);
+                if discard || unrefreshed {
+                    eprintln!("error: Refusing to remove '{label}' since it is the current working directory.");
+                } else {
+                    eprintln!("error: Refusing to remove the current working directory:\n\t{label}\n\nAborting");
+                }
+                return Ok(false);
+            }
             state.disk = if file.mode & 0o170000 == 0o040000 && next.is_some_and(|item| item.mode == 0o160000) {
                 // The gitlink changes, not the nested worktree. The writer
                 // will recognize the existing directory and leave it intact.
@@ -938,7 +974,17 @@ fn install<H: HashKind>(
                 }
             };
         }
-        if operation == Operation::DiscardTracked
+        // A case-only rename can sort in either direction. Defer the new
+        // spelling until the old tracked path has passed its own stat and
+        // content checks. A dirty/staged old path cannot authorize a write.
+        if ignore_case
+            && entry.is_none()
+            && next.is_some()
+            && actual.is_some_and(|file| file.mode & 0o170000 != 0o040000)
+            && (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
+        {
+            blocked.push((paths.len(), state.path, true));
+        } else if operation == Operation::DiscardTracked
             && (state.disk == Disk::Untracked || (preserve_ignored && state.disk == Disk::Ignored))
         {
             return Err(untracked_reset(path));
@@ -946,19 +992,28 @@ fn install<H: HashKind>(
         paths.push(state);
     }
     let mut removing = std::collections::HashMap::new();
-    if !blocked.is_empty() && ctx.repo.config.boolean("core.ignorecase", false)? {
+    if !blocked.is_empty() && ignore_case {
         for candidate in &paths {
-            if candidate.disk != Disk::Missing && matches!(candidate.decide(mode), Ok(Change::Replace(_))) {
+            if candidate.index.is_some()
+                && candidate.disk != Disk::Missing
+                && matches!(candidate.decide(mode), Ok(Change::Replace(None)))
+            {
                 removing.insert(candidate.path.as_bytes().to_ascii_lowercase(), candidate.path);
             }
         }
     }
-    for (slot, parent) in blocked {
+    for (slot, parent, leaf) in blocked {
         if let Some(&alias) = removing.get(&parent.as_bytes().to_ascii_lowercase())
-            && let Some(file) = work.stat(alias)?
-            && file.nlink == 1
-            && work.stat(parent)? == Some(file)
+            && work.same_file(alias, parent)?
         {
+            if leaf {
+                // Only remove the old name. A second unlink could delete a
+                // replacement created between the two removals.
+                paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout alias"))?.disk = Disk::Missing;
+            }
+            continue;
+        }
+        if force && leaf {
             continue;
         }
         if discard {

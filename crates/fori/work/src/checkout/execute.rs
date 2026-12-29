@@ -253,12 +253,57 @@ impl Worktree {
 
     // Git preserves the caller's real cwd, not the effective -C prefix.
     // Compare identities so linked paths and case aliases work, too.
+    /// Two case variants must actually refer to the same directory entry.
+    /// Matching only folded names would lose unrelated paths on a case-
+    /// sensitive volume, and hard links have distinct names even on APFS.
+    pub fn same_file(&self, old: RepoPath<'_>, new: RepoPath<'_>) -> Result<bool> {
+        let stat = |name: RepoPath<'_>| {
+            self.at(name.as_bytes(), |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW))
+                .map_err(|e| Error::io("check checkout alias", path(name.as_bytes()), e.into()))
+        };
+        let first = stat(old)?;
+        let second = stat(new)?;
+        Ok(first.st_nlink == 1
+            && second.st_nlink == 1
+            && (first.st_dev, first.st_ino) == (second.st_dev, second.st_ino))
+    }
+
+    /// Check the actual startup directory, not the command's -C prefix.
+    /// Compare full-width identities rather than the truncated index stat.
+    pub fn is_cwd(&self, name: RepoPath<'_>) -> Result<bool> {
+        let st = self
+            .at(name.as_bytes(), |dir, leaf| fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW))
+            .map_err(|e| Error::io("inspect checkout directory", path(name.as_bytes()), e.into()))?;
+        Ok((st.st_dev, st.st_ino) == (self.cwd.st_dev, self.cwd.st_ino))
+    }
+
     fn rmdir(&self, dir: BorrowedFd<'_>, leaf: &[u8]) -> rustix::io::Result<()> {
         let candidate = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
         if (candidate.st_dev, candidate.st_ino) == (self.cwd.st_dev, self.cwd.st_ino) {
             return Err(Errno::BUSY);
         }
         fs::unlinkat(dir, leaf, AtFlags::REMOVEDIR)
+    }
+
+    /// Stash -u cleans empty directories as well as the files saved in its
+    /// third parent. Never unlink a non-directory replacement or a new child.
+    pub fn prune_empty(&self, path: RepoPath<'_>, expected: crate::FileStat) -> Result<()> {
+        let name = path.as_bytes();
+        let result = self.at(name, |dir, leaf| {
+            let stat = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+            if fs::FileType::from_raw_mode(stat.st_mode) != fs::FileType::Directory
+                || crate::FileStat::from(stat) != expected
+            {
+                return Err(Errno::AGAIN);
+            }
+            self.rmdir(dir, leaf)
+        });
+        match result {
+            Ok(()) => self.prune_parents(name),
+            Err(Errno::NOENT | Errno::BUSY | Errno::NOTEMPTY | Errno::EXIST | Errno::AGAIN) => (),
+            Err(e) => return Err(Error::io("remove empty directory", crate::scan::path(name), e.into())),
+        }
+        Ok(())
     }
 
     fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
@@ -271,9 +316,13 @@ impl Worktree {
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(()),
             Err(e) => return Err(Error::io("remove", path(name), e.into())),
         }
-        if !prune {
-            return Ok(());
+        if prune {
+            self.prune_parents(name);
         }
+        Ok(())
+    }
+
+    fn prune_parents(&self, name: &[u8]) {
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
             let Some(prefix) = parent.get(..i) else { break };
@@ -282,7 +331,6 @@ impl Worktree {
             }
             parent = prefix;
         }
-        Ok(())
     }
 
     fn mkdir(&self, name: &[u8]) -> Result<()> {

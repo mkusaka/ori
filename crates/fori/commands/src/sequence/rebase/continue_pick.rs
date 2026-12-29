@@ -47,6 +47,59 @@ pub(super) struct Position<'a, H: HashKind> {
     pub journal: &'a Journal,
     pub completed: usize,
 }
+impl<H: HashKind> Position<'_, H> {
+    pub(super) fn empty(self, machine: &Replay<'_, H>, source: Id<H>, title: &[u8]) -> Result<()> {
+        let hex = self.onto.hex();
+        let onto = String::from_utf8_lossy(revision::abbreviated(machine.objects, self.onto, &hex, machine.minimum)?);
+        // Empty replay advice and todo progress from Git builtin/commit.c and wt-status.c.
+        eprintln!(
+            "The previous cherry-pick is now empty, possibly due to conflict resolution.\nIf you wish to commit it anyway, use:\n\n    git commit --allow-empty\n\nOtherwise, please use 'git rebase --skip'\ninteractive rebase in progress; onto {onto}"
+        );
+        let show = |i| -> Result<()> {
+            let mut line = Vec::new();
+            command(machine, self.journal.line(i)?, &mut line)?;
+            eprint!("{}", String::from_utf8_lossy(line.strip_prefix(b"# ").unwrap_or(&line)));
+            Ok(())
+        };
+        let n = self.completed;
+        if n == 1 {
+            eprintln!("Last command done (1 command done):");
+        } else {
+            eprintln!("Last commands done ({n} commands done):");
+        }
+        for i in n.saturating_sub(2)..n {
+            show(i)?;
+        }
+        if n > 2 {
+            eprintln!("  (see more in file .git/rebase-merge/done)");
+        }
+        let remaining = self.journal.count().saturating_sub(n);
+        match remaining {
+            0 => eprintln!("No commands remaining."),
+            1 => eprintln!("Next command to do (1 remaining command):"),
+            _ => eprintln!("Next commands to do ({remaining} remaining commands):"),
+        }
+        for i in (n..self.journal.count()).take(2) {
+            show(i)?;
+        }
+        if remaining > 0 {
+            eprintln!("  (use \"git rebase --edit-todo\" to view and edit)");
+        }
+        if let Some(branch) = self.branch.strip_prefix(b"refs/heads/") {
+            eprintln!("You are currently rebasing branch '{}' on '{onto}'.", String::from_utf8_lossy(branch));
+        } else {
+            eprintln!("You are currently rebasing.");
+        }
+        let hex = source.hex();
+        let short = revision::abbreviated(machine.objects, source, &hex, machine.minimum)?;
+        eprintln!(
+            "  (all conflicts fixed: run \"git rebase --continue\")\n\nnothing to commit, working tree clean\nCould not apply {}... # {}",
+            String::from_utf8_lossy(short),
+            String::from_utf8_lossy(title)
+        );
+        Ok(())
+    }
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Purpose {
     Continue,

@@ -165,6 +165,7 @@ fn push<'a, H: HashKind>(
     let mut plan = Plan::default();
     let fetch = remote.field(config, b".fetch")?.into_iter().map(Spec::fetch).collect::<Result<Vec<_>>>()?;
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
+    let diagnostics = transfer::diagnostics::style(config);
     let (listing, session) = Listing::<H>::read(transfer::open_push(config, &ctx.cwd, url)?)?;
     let advertised: HashMap<_, _> = listing.advertised().collect();
     if specs.is_empty() && !opts.tags {
@@ -309,7 +310,7 @@ fn push<'a, H: HashKind>(
             ..Default::default()
         };
         let statuses = session
-            .push(&changes, opts.atomic, |stdin| {
+            .push_with(diagnostics, &changes, opts.atomic, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
                 store.write_pack(&ids, &bases, &options, &mut writer).map_err(io::Error::other)?;
                 writer.flush()

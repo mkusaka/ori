@@ -176,7 +176,20 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression.or(self.options.compression).unwrap_or(1)) {
             return Err(Error::invalid("invalid pack compression"));
         }
-        let mut temp = TempFile::new(&self.root.join("pack"), FileMode::ReadOnly)?;
+        let dir = self.root.join("pack");
+        let mut temp = match TempFile::new(&dir, FileMode::ReadOnly) {
+            Err(error) if error.is_not_found() => {
+                // A freshly initialized repository can legitimately lack
+                // objects/pack. Another receiver may be creating it too.
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => crate::write::shared(&dir, self.options.shared_repository)?,
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => (),
+                    Err(e) => return Err(Error::io("create pack directory", dir, e)),
+                }
+                TempFile::new(&dir, FileMode::ReadOnly)?
+            }
+            result => result?,
+        };
         let mut producer = super::flight::Producer::new(
             temp.file(),
             options.workers.unwrap_or(4),

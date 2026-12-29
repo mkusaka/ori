@@ -47,6 +47,10 @@ pub(super) fn description(key: &str) -> &str {
         "hasdotdot" => "hasDotdot: contains '..'",
         "hasdotgit" => "hasDotgit: contains '.git'",
         "largepathname" => "largePathname: contains excessively large pathname",
+        "gitmodulessymlink" => "gitmodulesSymlink: .gitmodules is a symbolic link",
+        "gitattributessymlink" => "gitattributesSymlink: .gitattributes is a symlink",
+        "gitignoresymlink" => "gitignoreSymlink: .gitignore is a symlink",
+        "mailmapsymlink" => "mailmapSymlink: .mailmap is a symlink",
         "duplicateentries" => "duplicateEntries: contains duplicate file entries",
         "treenotsorted" => "treeNotSorted: not properly sorted",
         "missingemail" => "missingEmail: invalid author/committer line - missing email",
@@ -62,7 +66,19 @@ pub(super) fn description(key: &str) -> &str {
         "baddate" => "badDate: invalid author/committer line - bad date",
         "baddateoverflow" => "badDateOverflow: invalid author/committer line - date causes integer overflow",
         "badtimezone" => "badTimezone: invalid author/committer line - bad time zone",
+        "zeropaddeddate" => "zeroPaddedDate: invalid author/committer line - zero-padded date",
+        "missingtree" => "missingTree: invalid format - expected 'tree' line",
+        "badtreesha1" => "badTreeSha1: invalid 'tree' line format - bad sha1",
+        "badparentsha1" => "badParentSha1: invalid 'parent' line format - bad sha1",
+        "missingauthor" => "missingAuthor: invalid format - expected 'author' line",
+        "multipleauthors" => "multipleAuthors: invalid format - multiple 'author' lines",
+        "missingcommitter" => "missingCommitter: invalid format - expected 'committer' line",
         "nulincommit" => "nulInCommit: NUL byte in the commit object body",
+        "missingobject" => "missingObject: invalid format - expected 'object' line",
+        "badobjectsha1" => "badObjectSha1: invalid 'object' line format - bad sha1",
+        "missingtypeentry" => "missingTypeEntry: invalid format - expected 'type' line",
+        "badtype" => "badType: invalid 'type' value",
+        "missingtagentry" => "missingTagEntry: invalid format - expected 'tag' line",
         "badtagname" => "badTagName: invalid 'tag' name: wrong name format",
         "missingtaggerentry" => "missingTaggerEntry: invalid format - expected 'tagger' line",
         "extraheaderentry" => "extraHeaderEntry: invalid format - extra header(s) after 'tagger'",
@@ -97,7 +113,7 @@ impl<H: HashKind> Inspection<H> {
     ) -> Result<()> {
         let silent = Fsck { suppress: true, ..Default::default() };
         let policy = if self.policy.skipped(id) { &silent } else { &self.policy };
-        let policy = &Report { policy, object: Some((id, kind)) };
+        let policy = &Report { policy, object: (!id.is_null()).then_some((id, kind)) };
         match kind {
             ObjectKind::Commit => commit(bytes, policy, link),
             ObjectKind::Tree => tree(bytes, policy, &mut self.files, link),

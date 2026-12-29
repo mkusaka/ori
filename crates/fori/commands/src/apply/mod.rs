@@ -20,7 +20,7 @@ use fori_work::Cleaner;
 use image::{Image, Rules, Whitespace};
 use index::{Source, Target};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ffi::OsString,
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
@@ -30,6 +30,8 @@ use std::{
 #[derive(Default)]
 struct Options {
     strip: usize,
+    explicit_strip: bool,
+    allow_empty: bool,
     directory: Vec<u8>,
     reverse: bool,
     recount: bool,
@@ -108,6 +110,7 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
             b"--apply" => opts.apply = true,
             b"-R" | b"--reverse" => opts.reverse = true,
             b"--recount" => opts.recount = true,
+            b"--allow-empty" => opts.allow_empty = true,
             b"--reject" => opts.reject = true,
             b"--binary" | b"--allow-binary-replacement" => (),
             b"--ignore-space-change" | b"--ignore-whitespace" => opts.rules.ignore_space = true,
@@ -129,6 +132,7 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
                 })?;
                 if *key == b'p' {
                     opts.strip = n;
+                    opts.explicit_strip = true;
                 } else {
                     opts.rules.context = Some(n);
                 }
@@ -163,6 +167,13 @@ fn options<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<(Options, Vec<
     }
     if opts.check && !opts.apply && ctx.repo.config.get("apply.whitespace").is_none() && !explicit_space {
         opts.rules.whitespace = Whitespace::Ignore;
+    }
+    if opts.directory.starts_with(b"./") {
+        let mut dir = opts.directory.as_slice();
+        while let Some(tail) = dir.strip_prefix(b"./") {
+            dir = tail;
+        }
+        opts.directory = dir.to_vec();
     }
     if files.len() > 1 && (opts.check || opts.apply || !opts.stats.enabled()) {
         return Err(Error::unsupported("multiple patch inputs"));
@@ -200,6 +211,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 return Ok(ExitStatus::Fatal);
             }
         };
+        if patches.is_empty() {
+            continue;
+        }
         if opts.reverse {
             patches.reverse();
         }
@@ -385,7 +399,7 @@ impl Plan {
             if !rejects.is_empty() {
                 let mut name = new.clone();
                 name.extend_from_slice(b".rej");
-                let expected = files::stat(root, &name)?;
+                let expected = files::reject_target(root, &name)?;
                 self.changes.push(Change { name, expected, result: Some((rejects, 0o100644)), sides: None });
             }
         }
@@ -461,8 +475,11 @@ fn preflight<H: HashKind>(
     check_settings(ctx, opts)?;
     let mut styles = Vec::with_capacity(patches.len());
     let mut cleaner = Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| store.read(id, buf).map(|_| ()))?;
-    if opts.target != Target::Worktree && index.index.conflicts().next().is_some() {
-        return Err(Error::unsupported("apply to unmerged index"));
+    if opts.target != Target::Worktree {
+        if index.index.conflicts().next().is_some() {
+            return Err(Error::unsupported("apply to unmerged index"));
+        }
+        crate::working::preflight_racy(index, &mut cleaner)?;
     }
     for patch in patches {
         let mut style = opts.rules.style;
@@ -492,14 +509,76 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
     let styles = preflight(ctx, &options, patches, &index, &store)?;
+    if options.target != Target::Cached {
+        // A newly renamed symlink is not yet visible in the worktree. A
+        // check of the destination alone cannot detect this obstruction.
+        let mut links = HashSet::new();
+        for patch in patches {
+            for name in patch.old.iter().chain(patch.new.iter()) {
+                if name.iter().enumerate().any(|(i, &b)| b == b'/' && links.contains(name.split_at(i).0)) {
+                    let name = String::from_utf8_lossy(name);
+                    if patch.old.is_some() {
+                        writeln!(io::stderr().lock(), "error: {name}: No such file or directory")
+                            .map_err(crate::output_error)?;
+                    } else {
+                        writeln!(io::stderr().lock(), "error: affected file '{name}' is beyond a symbolic link")
+                            .map_err(crate::output_error)?;
+                        return Ok(ExitStatus::Fatal);
+                    }
+                    return Ok(ExitStatus::Failure);
+                }
+            }
+            if (patch.rename || patch.copy)
+                && let (Some(old), Some(new)) = (&patch.old, &patch.new)
+                && files::symlink(root, old)?
+            {
+                links.insert(new.as_slice());
+            }
+        }
+    }
     let mut plan = Plan::default();
+    // Separate diffs in a concatenated patch see earlier results. Keep a
+    // single physical preimage and only publish the final image per path.
+    let mut staged = HashMap::<Vec<u8>, usize>::new();
     for (patch, style) in patches.iter().zip(styles) {
         options.rules.style = style;
         let opts = &options;
-        if let Some(source) = Source::load(ctx, &index, &store, patch, opts.target)? {
-            plan.prepare(root, &store, patch, opts, source)?;
-        } else {
+        let prior = patch.old.as_ref().and_then(|name| staged.get(name)).copied();
+        let target = patch.new.as_ref().and_then(|name| staged.get(name)).copied();
+        if (prior.is_some() || target.is_some()) && (opts.three || opts.reject || patch.copy) {
+            return Err(Error::unsupported("overlapping three-way, reject or copy patch"));
+        }
+        if patch.new != patch.old && target.and_then(|i| plan.changes.get(i)).is_some_and(|c| c.result.is_some()) {
             plan.reject(patch.name()?, opts);
+            continue;
+        }
+        let source = if let Some(i) = prior {
+            let earlier = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
+            earlier.result.take().map(|(bytes, mode)| Source { identity: earlier.expected, mode: Some(mode), bytes })
+        } else {
+            Source::load(ctx, &index, &store, patch, opts.target, target.is_some())?
+        };
+        let Some(source) = source else {
+            plan.reject(patch.name()?, opts);
+            continue;
+        };
+        let start = plan.changes.len();
+        let checkouts = plan.missing.len();
+        plan.prepare(root, &store, patch, opts, source)?;
+        if prior.is_some() {
+            plan.missing.truncate(checkouts);
+        }
+        if patches.len() > 1 && !opts.reject && !opts.three {
+            let pending = plan.changes.split_off(start);
+            for change in pending {
+                if let Some(&i) = staged.get(&change.name) {
+                    let original = plan.changes.get_mut(i).ok_or_else(|| Error::invalid("invalid pending change"))?;
+                    original.result = change.result;
+                } else {
+                    staged.insert(change.name.clone(), plan.changes.len());
+                    plan.changes.push(change);
+                }
+            }
         }
     }
     plan.preflight()?;

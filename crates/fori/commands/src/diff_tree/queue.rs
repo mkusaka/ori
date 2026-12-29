@@ -116,7 +116,7 @@ impl<H: HashKind> Queue<H> {
         let mut signatures = std::collections::HashMap::<Id<H>, Signature>::new();
         let matches = loop {
             ids.clear();
-            let matches = rename::select(&src, &dst, minimum, limit, |a, b| {
+            let mut score = |a: usize, b: usize| {
                 let (Some(old), Some(new)) = (src.get(a), dst.get(b)) else { return 0 };
                 if let (Some(x), Some(y)) = (signatures.get(&old.id), signatures.get(&new.id)) {
                     return x.score(y);
@@ -127,7 +127,11 @@ impl<H: HashKind> Queue<H> {
                     }
                 }
                 0
-            });
+            };
+            let mut matches = rename::select(&src, &dst, minimum, limit, &mut score);
+            if mode == Detection::Copies && matches.pairs.len() < dst.len() && !matches.pairs.is_empty() {
+                copies(&src, &dst, minimum, limit, score, &mut matches);
+            }
             if ids.is_empty() {
                 break matches;
             }
@@ -154,7 +158,9 @@ impl<H: HashKind> Queue<H> {
             }
         };
         let bad = || Error::corrupt("invalid rename ordinal");
-        for m in matches.pairs {
+        // A removed source remains available for copies up to its final
+        // destination in queue order, which consumes the deletion as a rename.
+        for m in matches.pairs.into_iter().rev() {
             let i = *sources.get(m.source).ok_or_else(bad)?;
             let j = *destinations.get(m.destination).ok_or_else(bad)?;
             let old = self.pairs.get_mut(i).ok_or_else(bad)?;
@@ -171,4 +177,53 @@ impl<H: HashKind> Queue<H> {
         self.pairs.retain(|p| p.status != 0);
         Ok(())
     }
+}
+
+// Reuse already matched sources for remaining destinations. Exact matches
+// precede the rename limit and never need signatures or blob reads.
+fn copies<I: Ord>(
+    src: &[File<'_, I>],
+    dst: &[File<'_, I>],
+    minimum: u16,
+    limit: usize,
+    mut score: impl FnMut(usize, usize) -> u16,
+    matches: &mut rename::Matches,
+) {
+    let mut used: Vec<_> = matches.pairs.iter().filter_map(|m| Some((m.source, src.get(m.source)?))).collect();
+    used.sort_unstable_by_key(|(i, f)| (&f.id, *i));
+    let threshold = if minimum == 0 { MAX_SCORE / 2 } else { minimum };
+    let exhaustive = threshold < MAX_SCORE
+        && (limit == 0
+            || src.len().saturating_mul(dst.len().saturating_sub(used.len())) <= limit.saturating_mul(limit));
+    let mut taken = matches.pairs.iter().map(|p| p.destination).peekable();
+    let mut extra = Vec::new();
+    for (j, new) in dst.iter().enumerate() {
+        if taken.next_if_eq(&j).is_some() {
+            continue;
+        }
+        let start = used.partition_point(|(_, f)| f.id < new.id);
+        let regular = new.mode & 0o170000 == 0o100000;
+        let exact = used
+            .iter()
+            .skip(start)
+            .take_while(|(_, f)| f.id == new.id)
+            .take(100)
+            .find(|(_, f)| f.mode == new.mode || regular && f.mode & 0o170000 == 0o100000);
+        let best = if let Some(&(i, _)) = exact {
+            Some((MAX_SCORE, i))
+        } else if regular && exhaustive {
+            used.iter()
+                .filter(|(_, f)| f.mode & 0o170000 == 0o100000)
+                .map(|&(i, _)| (score(i, j), i))
+                .filter(|&(s, _)| s >= threshold)
+                .max_by_key(|&(s, i)| (s, std::cmp::Reverse(i)))
+        } else {
+            None
+        };
+        if let Some((score, source)) = best {
+            extra.push(rename::Pair { source, destination: j, score });
+        }
+    }
+    matches.pairs.extend(extra);
+    matches.pairs.sort_unstable_by_key(|p| p.destination);
 }

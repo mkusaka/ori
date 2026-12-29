@@ -1,7 +1,7 @@
 //! Rebase uses the pick planner. A run with no observers builds its full
 //! chain of commit bodies before writing anything. The starting checkout
 //! and the final tree, rather than every temporary tree, cross the index.
-use super::{Action, Options, Ready, Replay, message, plan, record};
+use super::{Action, Options, Ready, Redundant, Replay, message, plan, record};
 use crate::{
     Context, ExitStatus,
     effects::{
@@ -45,6 +45,8 @@ struct Request<'a> {
     author_date: bool,
     quiet: bool,
     reapply: bool,
+    redundant: Redundant,
+    discard_empty: bool,
     force: bool,
 }
 fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
@@ -69,6 +71,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
     let mut author_date = false;
     let mut quiet = false;
     let mut reapply = false;
+    let mut empty = None;
+    let mut discard_empty = false;
     let mut force = false;
     let mut root = false;
     let mut keep_base = false;
@@ -82,6 +86,12 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
             b"--signoff" => signoff = true,
             b"--committer-date-is-author-date" => author_date = true,
             b"--reapply-cherry-picks" => reapply = true,
+            b"--no-reapply-cherry-picks" => reapply = false,
+            b"--keep-empty" => discard_empty = false,
+            b"--no-keep-empty" => discard_empty = true,
+            b"--empty=keep" => empty = Some(Redundant::Keep),
+            b"--empty=drop" => empty = Some(Redundant::Drop),
+            b"--empty=stop" | b"--empty=ask" => empty = Some(Redundant::Stop),
             b"-f" | b"--force-rebase" | b"--no-ff" => force = true,
             b"-q" | b"--quiet" => quiet = true,
             b"--merge" | b"-m" => {}
@@ -131,6 +141,14 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString]) -> Result<Request<'a>> {
         autostash,
         update_refs,
         merges,
+        discard_empty,
+        redundant: empty.unwrap_or(if interactive {
+            Redundant::Stop
+        } else if exec.is_empty() {
+            Redundant::Drop
+        } else {
+            Redundant::Keep
+        }),
         autosquash: autosquash.unwrap_or(interactive && ctx.repo.config.boolean("rebase.autosquash", false)?),
         exec,
         upstream,
@@ -148,6 +166,7 @@ mod apply;
 mod continue_pick;
 mod control;
 mod edit;
+mod equivalent;
 mod fold;
 mod journal;
 mod topology;
@@ -158,6 +177,7 @@ enum Outcome<H: HashKind> {
     FastForward,
     Commit(Id<H>, Vec<u8>),
     Drop,
+    Empty(Pause),
     Conflict(Pause),
 }
 struct Pick<H: HashKind> {
@@ -266,9 +286,11 @@ fn prepare<H: HashKind>(
             tree = original.tree;
             tip = source;
             Outcome::FastForward
-        } else if step.merged.root == tree && original.tree != step.base {
-            if !request.reapply {
-                return Err(Error::unsupported("duplicate rebase patch detection"));
+        } else if step.merged.root == tree && original.tree != step.base && request.redundant != Redundant::Keep {
+            if request.redundant == Redundant::Stop {
+                let pause = Pause::prepare(ctx, machine.objects, &scratch, step.base, original.tree, machine.minimum)?;
+                picks.push(Pick { source, mode, plan: step, commit: Outcome::Empty(pause) });
+                break;
             }
             Outcome::Drop
         } else {
@@ -399,7 +421,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         }
         revision::tree(&objects, before, &mut Vec::new())?
     } else {
-        let (old, _) = plan::start(ctx, &machine, before, &image.index)?;
+        let plan::Start::Ready(old, _) = plan::start(ctx, &machine, before, &image.index)? else {
+            eprintln!(
+                "error: cannot rebase: Your index contains uncommitted changes.\nerror: Please commit or stash them."
+            );
+            return Ok(ExitStatus::Failure);
+        };
         let scan = fori_work::scan(&ctx.repo, &image.index, fori_work::Untracked::No)?;
         let mut dirty = false;
         crate::status::refresh_after(ctx, &image, &objects, &scan, None, |_, _, _, _| dirty = true, || Ok(()))?;
@@ -477,6 +504,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         return Ok(ExitStatus::Success);
     }
     ids.reverse();
+    if !request.merges {
+        equivalent::filter(ctx, &machine, &request, &mut graph, before, upstream, &mut ids)?;
+    }
     let mut pending = fori_diff::merge::Plan::default();
     let tree = if let Some((empty, _)) = &synthetic {
         pending.trees.insert(*empty, Vec::new());
@@ -829,6 +859,20 @@ impl<H: HashKind> Chain<H> {
                 }
                 rewrite(&mut rewritten, pick.source, head);
                 continue;
+            }
+            if let Outcome::Empty(pause) = pick.commit {
+                if !rewritten.is_empty() {
+                    state::state(ctx, "rebase-merge/rewritten-list", &rewritten)?;
+                }
+                state::auto_merge(ctx, pick.plan.merged.root, None)?;
+                state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
+                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
+                pause.save(ctx, pick.source, &pick.plan.text)?;
+                state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
+                let position = continue_pick::Position { branch, onto, journal: &journal, completed: number };
+                position.empty(machine, pick.source, message::subject(&pick.plan.text))?;
+                return Ok(ExitStatus::Failure);
             }
             if let Outcome::Conflict(pause) = pick.commit {
                 if !rewritten.is_empty() {

@@ -129,10 +129,22 @@ impl Bitmaps {
 }
 
 pub(crate) fn install(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+    stage(path, bytes, sync)?.persist_new(path)
+}
+
+pub(crate) fn replace(path: &Path, bytes: &[u8], sync: bool, stamp: super::Stamp) -> Result<()> {
+    let staged = stage(path, bytes, sync)?;
+    if !stamp.matches(path) {
+        return Err(Error::invalid("MIDX bitmap changed"));
+    }
+    staged.persist(path)
+}
+
+fn stage(path: &Path, bytes: &[u8], sync: bool) -> Result<TempFile> {
     let mut file = TempFile::new(path.parent().ok_or_else(invalid)?, FileMode::ReadOnly)?;
     file.write_all(bytes).map_err(|e| Error::io("write bitmap", path, e))?;
     if sync {
         fori_core::fsync(file.file()).map_err(|e| Error::io("sync bitmap", path, e))?;
     }
-    file.persist_new(path)
+    Ok(file)
 }

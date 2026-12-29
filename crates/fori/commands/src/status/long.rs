@@ -54,6 +54,24 @@ pub(super) fn heading<H: HashKind>(
         out.extend_from_slice(if opts.preview { b"\nInitial commit\n\n" } else { b"\nNo commits yet\n\n" });
         return Ok(());
     };
+    let start = out.len();
+    tracking(ctx, store, name, tip, opts.ahead_behind, opts.preview, out)?;
+    if out.len() != start {
+        out.push(b'\n');
+    }
+    Ok(())
+}
+
+/// Common status and checkout tracking block, without a trailing blank line.
+pub(crate) fn tracking<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    name: &[u8],
+    tip: fori_core::Id<H>,
+    ahead_behind: bool,
+    preview: bool,
+    out: &mut Vec<u8>,
+) -> Result<()> {
     let config = &ctx.repo.config;
     let upstream = crate::for_each_ref::tracking::read(config)?
         .into_iter()
@@ -63,6 +81,8 @@ pub(super) fn heading<H: HashKind>(
     if upstream.is_none() && comparisons.is_none() {
         return Ok(());
     }
+    let hints = config.boolean("advice.statushints", true)?;
+    let start = out.len();
     let mapped = revision::push::destination(config, name).ok();
     let push = mapped.as_ref().map(|(_, target)| target.as_slice());
     let mut seen = [false; 2];
@@ -88,47 +108,84 @@ pub(super) fn heading<H: HashKind>(
         if std::mem::replace(&mut seen[slot], true) {
             continue;
         }
-        let short =
-            target.strip_prefix(b"refs/heads/").or_else(|| target.strip_prefix(b"refs/remotes/")).unwrap_or(target);
+        let short = target
+            .strip_prefix(b"refs/heads/")
+            .or_else(|| target.strip_prefix(b"refs/remotes/"))
+            .or_else(|| target.strip_prefix(b"refs/"))
+            .unwrap_or(target);
         let upstream = revision::refs::<H>(&ctx.repo.layout)?.resolve(RefName::new(target)?)?.id;
         let short = String::from_utf8_lossy(short);
         let mut hint = "";
-        match upstream {
-        None if !is_upstream=>continue,
-        None => {
-            hint = "  (use \"git branch --unset-upstream\" to fixup)\n";
-            writeln!(out, "Your branch is based on '{short}', but the upstream is gone.")
-        },
-        Some(id) if id == tip => writeln!(out, "Your branch is up to date with '{short}'."),
-        Some(_) if !opts.ahead_behind => {
-            if is_push {hint="  (use \"git status --ahead-behind\" for details)\n";}
-            writeln!(out, "Your branch and '{short}' refer to different commits.")
-        },
-        Some(id) => {
-            let counts = crate::ranges::history(ctx, store)?.ahead_behind(tip, id)?;
-            hint = match (counts.ahead, counts.behind) {
-                (_, 0) if is_push => "  (use \"git push\" to publish your local commits)\n",
-                (0, _) if is_upstream => "  (use \"git pull\" to update your local branch)\n",
-                (a,b) if a!=0 && b!=0 && is_upstream && !opts.preview => "  (use \"git pull\" if you want to integrate the remote branch with yours)\n",
-                _ => "",
-            };
-            match (counts.ahead, counts.behind) {
-                (n, 0) => writeln!(out, "Your branch is ahead of '{short}' by {n} commit{}.", if n == 1 { "" } else { "s" }),
-                (0,n)=>{
-                    writeln!(out, "Your branch is behind '{short}' by {n} commit{}, and can be fast-forwarded.", if n == 1 { "" } else { "s" }).map_err(output_error)?;
-                    if opts.hints && !is_upstream && let Some((remote,_))=&mapped && let Some(branch)=target.strip_prefix(b"refs/remotes/").and_then(|s|s.strip_prefix(*remote)).and_then(|s|s.strip_prefix(b"/")) {
-                        writeln!(out,"  (use \"git pull {} {}\" to update your local branch)",String::from_utf8_lossy(remote),String::from_utf8_lossy(branch)).map_err(output_error)?;
-                    }
-                    Ok(())
-                },
-                (a, b) => writeln!(out, "Your branch and '{short}' have diverged,\nand have {a} and {b} different commits each, respectively."),
-            }
+        if upstream.is_none() && !is_upstream {
+            continue;
         }
-    }.map_err(output_error)?;
-        if opts.hints {
+        if out.len() != start {
+            out.push(b'\n');
+        }
+        let result = match upstream {
+            None => {
+                hint = "  (use \"git branch --unset-upstream\" to fixup)\n";
+                writeln!(out, "Your branch is based on '{short}', but the upstream is gone.")
+            }
+            Some(id) if id == tip => writeln!(out, "Your branch is up to date with '{short}'."),
+            Some(_) if !ahead_behind => {
+                if is_push {
+                    hint = "  (use \"git status --ahead-behind\" for details)\n";
+                }
+                writeln!(out, "Your branch and '{short}' refer to different commits.")
+            }
+            Some(id) => {
+                let counts = crate::ranges::history(ctx, store)?.ahead_behind(tip, id)?;
+                hint = match (counts.ahead, counts.behind) {
+                    (_, 0) if is_push => "  (use \"git push\" to publish your local commits)\n",
+                    (0, _) if is_upstream => "  (use \"git pull\" to update your local branch)\n",
+                    (a, b) if a != 0 && b != 0 && is_upstream && !preview => {
+                        "  (use \"git pull\" if you want to integrate the remote branch with yours)\n"
+                    }
+                    _ => "",
+                };
+                match (counts.ahead, counts.behind) {
+                    (n, 0) => writeln!(
+                        out,
+                        "Your branch is ahead of '{short}' by {n} commit{}.",
+                        if n == 1 { "" } else { "s" }
+                    ),
+                    (0, n) => {
+                        writeln!(
+                            out,
+                            "Your branch is behind '{short}' by {n} commit{}, and can be fast-forwarded.",
+                            if n == 1 { "" } else { "s" }
+                        )
+                        .map_err(output_error)?;
+                        if hints
+                            && !is_upstream
+                            && let Some((remote, _)) = &mapped
+                            && let Some(branch) = target
+                                .strip_prefix(b"refs/remotes/")
+                                .and_then(|s| s.strip_prefix(*remote))
+                                .and_then(|s| s.strip_prefix(b"/"))
+                        {
+                            writeln!(
+                                out,
+                                "  (use \"git pull {} {}\" to update your local branch)",
+                                String::from_utf8_lossy(remote),
+                                String::from_utf8_lossy(branch)
+                            )
+                            .map_err(output_error)?;
+                        }
+                        Ok(())
+                    }
+                    (a, b) => writeln!(
+                        out,
+                        "Your branch and '{short}' have diverged,\nand have {a} and {b} different commits each, respectively."
+                    ),
+                }
+            }
+        };
+        result.map_err(output_error)?;
+        if hints {
             out.extend_from_slice(hint.as_bytes());
         }
-        out.push(b'\n');
     }
     Ok(())
 }

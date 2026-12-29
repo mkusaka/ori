@@ -21,6 +21,7 @@ struct Options {
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Options::default();
     let mut literal = false;
+    let mut protected = false;
     for arg in args {
         let word = arg.as_bytes();
         if !literal && word.starts_with(b"-") {
@@ -44,6 +45,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
         } else {
+            // A literal .git component can never be an untracked candidate.
+            // Remember the exclusion: an empty selection must not mean all.
+            if word.split(|&b| b == b'/').any(|part| part.eq_ignore_ascii_case(b".git")) {
+                protected = true;
+                continue;
+            }
             opts.specs.push(add::normalize(&ctx.repo.layout.prefix, word)?);
         }
     }
@@ -52,6 +59,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if !opts.dry && !opts.force && ctx.repo.config.boolean("clean.requireforce", true)? {
         return Err(Error::invalid("clean requires -f, -n or -i"));
+    }
+    if protected && opts.specs.is_empty() {
+        return Ok(ExitStatus::Success);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => clean::<Sha1>(ctx, &opts),
@@ -65,6 +75,32 @@ fn clean<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatu
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if base.index.extension(b"sdir").is_some() {
         return Err(Error::unsupported("clean sparse index"));
+    }
+    // An unreadable untracked directory cannot be enumerated. For a single
+    // explicit root with ignores disabled, rmdir can still prove emptiness
+    // atomically. Never infer that descendants are safe to remove.
+    if opts.all
+        && !opts.dry
+        && let [name] = opts.specs.as_slice()
+        && !name.is_empty()
+        && !name.contains(&b'/')
+        && ctx.repo.layout.prefix.is_empty()
+        && base.index.conflicts().next().is_none()
+        && base.index.cursor().get(name, 0)?.is_none()
+        && base.index.directory(&[name.as_slice(), b"/"].concat()).is_empty()
+        && let Some(dir) = dirs::unreadable(&root, name)?
+    {
+        if !base.unchanged(&ctx.repo.layout.index_file) {
+            return Err(Error::invalid("index changed during clean"));
+        }
+        dir.remove(&root)?;
+        if !opts.quiet {
+            let mut line = b"Removing ".to_vec();
+            fori_diff::quote_path(&mut line, &[name.as_slice(), b"/"].concat(), quote);
+            line.push(b'\n');
+            ctx.out.write_all(&line).map_err(output_error)?;
+        }
+        return Ok(ExitStatus::Success);
     }
     // An absent skip-worktree ignore file still protects untracked files.
     // Load the fallback before planning even a single removal.

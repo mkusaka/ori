@@ -320,6 +320,25 @@ impl Config {
         Ok((c, crate::parameters::command(args)?))
     }
 }
+fn explicit_bare_only(config: &Config) -> Result<bool> {
+    let mut explicit = false;
+    for (source, key, value) in config.entries() {
+        if key != b"safe.barerepository" {
+            continue;
+        }
+        explicit = match value {
+            Some(b"explicit") => true,
+            Some(b"all") => false,
+            None => return Err(Error::invalid("missing value for 'safe.barerepository'")),
+            Some(_) => {
+                let origin =
+                    source.file.as_ref().map_or_else(|| "command-line config".to_owned(), |p| p.display().to_string());
+                return Err(Error::invalid(format!("unable to parse 'safe.barerepository' from {origin}")));
+            }
+        };
+    }
+    Ok(explicit)
+}
 impl Repository {
     /// Probe only the supplied directory or gitfile, without reading config
     /// or searching parents. A literal directory retains its input spelling.
@@ -349,13 +368,16 @@ impl Repository {
                 check_owner(&cwd, &f, &protected)?;
             }
             if f.root.is_none()
-                && protected.get("safe.barerepository") == Some(b"explicit")
+                && explicit_bare_only(&protected)?
                 && !f.git.ends_with(".git")
                 && ![b"/.git/worktrees/".as_slice(), b"/.git/modules/"]
                     .iter()
                     .any(|p| memchr::memmem::find(f.git.as_os_str().as_bytes(), p).is_some())
             {
-                return Err(Error::invalid("bare repository discovery disabled"));
+                return Err(Error::invalid(format!(
+                    "cannot use bare repository '{}' (safe.bareRepository is 'explicit')",
+                    f.git.display()
+                )));
             }
         }
         let mut local = Config::default();

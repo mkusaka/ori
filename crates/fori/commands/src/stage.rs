@@ -118,6 +118,47 @@ impl<H: HashKind> PublishTrees<H> for Store<'_, H> {
     }
 }
 
+// cache-tree.c builds all missing subtrees in one object transaction. The
+// builder reads only pre-existing cached trees and leaves, never a pending
+// subtree. Publish the batch before a hook or a prefix lookup can see its ID.
+struct TreeBatch<'a, H: HashKind> {
+    existing: Store<'a, H>,
+    pending: std::cell::RefCell<fori_odb::Transaction<'a, H>>,
+}
+impl<H: HashKind> ReadTrees<H> for TreeBatch<'_, H> {
+    fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
+        self.existing.read_tree(id, out)
+    }
+}
+impl<H: HashKind> PublishTrees<H> for TreeBatch<'_, H> {
+    fn verify(&self, ids: &[Id<H>]) -> Result<()> {
+        self.existing.verify(ids)
+    }
+    fn store(&self, data: &[u8]) -> Result<Id<H>> {
+        self.pending.borrow_mut().write(ObjectKind::Tree, data)
+    }
+}
+impl<'a, H: HashKind> TreeBatch<'a, H> {
+    fn new(objects: &'a ObjectStore<H>) -> Self {
+        Self { existing: Store(objects), pending: std::cell::RefCell::new(objects.transaction()) }
+    }
+}
+pub(super) fn build_trees<H: HashKind>(
+    objects: &ObjectStore<H>,
+    plan: &fori_index::Splice<'_, H>,
+) -> Result<(Id<H>, Vec<u8>)> {
+    let batch = TreeBatch::new(objects);
+    let result = fori_diff::trees_for_splice(&batch, plan)?;
+    batch.pending.into_inner().commit()?;
+    Ok(result)
+}
+pub(super) fn index_tree<H: HashKind>(objects: &ObjectStore<H>, index: &fori_index::Index<H>) -> Result<Id<H>> {
+    let batch = TreeBatch::new(objects);
+    let id = fori_diff::trees_from_index(&batch, index)?;
+    batch.pending.into_inner().commit()?;
+    Ok(id)
+}
+
 pub(super) fn changes<H: HashKind>(
     store: &ObjectStore<H>,
     parent: Option<Id<H>>,

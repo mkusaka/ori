@@ -17,6 +17,7 @@ use fori_work::{
 pub(super) struct Extras {
     paths: Paths,
     stats: Vec<Option<FileStat>>,
+    empty_dirs: Vec<(Vec<u8>, FileStat)>,
 }
 impl Extras {
     pub(super) fn scan<H: HashKind>(
@@ -24,6 +25,7 @@ impl Extras {
         image: &Image<H>,
         paths: Paths,
         spec: Option<&fori_repo::Pathspec>,
+        directories: Paths,
     ) -> Result<Self> {
         let mut stats = Vec::with_capacity(paths.len());
         if !paths.is_empty() {
@@ -44,7 +46,23 @@ impl Extras {
                 stats.push(Some(file));
             }
         }
-        Ok(Self { paths, stats })
+        // Empty directories alone never cause a stash. They are removed by
+        // the equivalent of git clean -d only after a successful push.
+        let mut empty_dirs = Vec::with_capacity(directories.len());
+        if !directories.is_empty() {
+            let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+            for name in directories.iter() {
+                let path = RepoPath::new(name)?;
+                if let Some(file) = work.stat(path)?
+                    && file.mode & 0o170000 == 0o040000
+                    && image.cursor().get(name, 0)?.is_none()
+                    && !work.is_cwd(path)?
+                {
+                    empty_dirs.push((name.to_vec(), file));
+                }
+            }
+        }
+        Ok(Self { paths, stats, empty_dirs })
     }
     pub(super) fn is_empty(&self) -> bool {
         !self.stats.iter().any(Option::is_some)
@@ -82,7 +100,7 @@ impl Extras {
         Ok(fori_diff::trees_for_splice(&Store(objects), &empty.splice(&edits, &Default::default())?)?.0)
     }
     pub(super) fn remove<H: HashKind>(&self, ctx: &Context<'_>) -> Result<()> {
-        if self.is_empty() {
+        if self.is_empty() && self.empty_dirs.is_empty() {
             return Ok(());
         }
         let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
@@ -97,6 +115,9 @@ impl Extras {
         removals.sort_by_cached_key(|path| std::cmp::Reverse(path.as_bytes().iter().filter(|b| **b == b'/').count()));
         let plan = Plan::<H> { removals, directories: Vec::new(), files: Vec::new(), edits: Vec::new() };
         work.execute(&plan, |_| Ok(Vec::new()))?;
+        for (name, expected) in &self.empty_dirs {
+            work.prune_empty(RepoPath::new(name)?, *expected)?;
+        }
         Ok(())
     }
 }

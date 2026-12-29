@@ -139,6 +139,7 @@ struct Walk<'a, H: HashKind> {
     index: &'a Index<H>,
     cache: Option<crate::cache::Recorder<'a, H>>,
     paths: crate::Paths,
+    empty: Option<crate::Paths>,
     pending: Vec<u8>,
     candidates: Vec<(std::ops::Range<usize>, bool, bool)>,
     ignore: Ignore,
@@ -173,6 +174,7 @@ impl<H: HashKind> Walk<'_, H> {
                 index: self.index,
                 cache: self.cache.as_ref().map(|c| c.fork()),
                 paths: Default::default(),
+                empty: self.empty.as_ref().map(|_| crate::Paths::default()),
                 pending: Vec::new(),
                 candidates: Vec::new(),
                 ignore: self.ignore.clone(),
@@ -199,6 +201,9 @@ impl<H: HashKind> Walk<'_, H> {
                 self.local_rules = Some(false);
             }
             self.paths.append(other.paths);
+            if let (Some(left), Some(right)) = (&mut self.empty, other.empty) {
+                left.append(right);
+            }
             return Ok(());
         }
         let len = self.prefix.len();
@@ -350,6 +355,7 @@ impl<H: HashKind> Walk<'_, H> {
         collapse: bool,
     ) -> Result<bool> {
         let mut has_rules = false;
+        let mut empty = tracked.start == tracked.end && !self.prefix.is_empty();
         let lookup = tracked.lookup();
         // DirEntry owns a CString on Linux. RawDir lends names from one
         // getdents buffer per worker, reused before descending.
@@ -376,7 +382,13 @@ impl<H: HashKind> Walk<'_, H> {
             let name = entry.file_name().to_bytes();
             #[cfg(target_os = "macos")]
             let name = self.unicode.name(name, &mut self.composed);
-            if matches!(name, b"." | b".." | b".git") || self.fold && name.eq_ignore_ascii_case(b".git") {
+            if matches!(name, b"." | b"..") {
+                continue;
+            }
+            // An ignored file, special file or repository marker still
+            // prevents rmdir. Count it before filtering the listing.
+            empty = false;
+            if name == b".git" || self.fold && name.eq_ignore_ascii_case(b".git") {
                 continue;
             }
             let key = if self.fold && name.iter().any(u8::is_ascii_uppercase) {
@@ -432,6 +444,9 @@ impl<H: HashKind> Walk<'_, H> {
                 self.candidates.push((start..self.pending.len(), directory, indexed.is_some()))
             }
         }
+        if empty && let Some(dirs) = &mut self.empty {
+            dirs.push(&self.prefix, false);
+        }
         Ok(has_rules)
     }
     fn untracked_dir(&mut self, fd: OwnedFd, depth: usize, indexed: bool) -> Result<bool> {
@@ -452,6 +467,28 @@ impl<H: HashKind> Walk<'_, H> {
     }
 }
 pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untracked) -> Result<Scan> {
+    scan_inner(repo, index, untracked, None)
+}
+/// Return physically empty untracked leaf directories separately from files.
+/// The caller must still check the directory identity before removal.
+pub fn scan_with_empty<H: HashKind>(
+    repo: &Repository,
+    index: &Index<H>,
+    untracked: Untracked,
+) -> Result<(Scan, crate::Paths)> {
+    if !matches!(untracked, Untracked::All | Untracked::Unfiltered) {
+        return Err(Error::invalid("empty directories require a complete untracked scan"));
+    }
+    let mut empty = crate::Paths::default();
+    let result = scan_inner(repo, index, untracked, Some(&mut empty))?;
+    Ok((result, empty))
+}
+fn scan_inner<H: HashKind>(
+    repo: &Repository,
+    index: &Index<H>,
+    untracked: Untracked,
+    empty: Option<&mut crate::Paths>,
+) -> Result<Scan> {
     let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing worktree"))?;
     let fd = fs::open(root, flags() | OFlags::DIRECTORY, Mode::empty())
         .map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -470,7 +507,7 @@ pub fn scan<H: HashKind>(repo: &Repository, index: &Index<H>, untracked: Untrack
         (0..index.len()).map(|_| cursor.advance()?.map(|e| e.path).ok_or_else(|| Error::corrupt("short index"))),
         sparse,
     )?;
-    listing(repo, index, untracked, dirs, fd, tracked)
+    listing(repo, index, untracked, dirs, fd, tracked, empty)
 }
 pub(crate) fn listing<H: HashKind>(
     repo: &Repository,
@@ -479,10 +516,16 @@ pub(crate) fn listing<H: HashKind>(
     mut dirs: Directory<'_>,
     fd: OwnedFd,
     mut tracked: Vec<Option<FileStat>>,
+    empty: Option<&mut crate::Paths>,
 ) -> Result<Scan> {
     let rules = if untracked == Untracked::Unfiltered { Ignore::default() } else { Ignore::open(repo)? };
     let mut walk = Walk::new(repo, index, untracked, rules)?;
+    walk.empty = empty.as_ref().map(|_| crate::Paths::default());
     walk.visit(fd, &mut dirs, &mut tracked, 0, crate::tracked::workers(index.len()))?;
+    if let (Some(output), Some(mut dirs)) = (empty, walk.empty) {
+        dirs.sort();
+        *output = dirs;
+    }
     walk.paths.sort();
     Ok(Scan { tracked, untracked: walk.paths })
 }
@@ -542,6 +585,7 @@ impl<'a, H: HashKind> Walk<'a, H> {
             index,
             cache: None,
             paths: Default::default(),
+            empty: None,
             pending: Vec::new(),
             candidates: Vec::new(),
             ignore,

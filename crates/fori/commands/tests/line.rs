@@ -26,6 +26,7 @@ fn main() -> Test {
         Fixture::new(hash)?.worktree_edits()?;
         Fixture::new(hash)?.index_info()?;
         Fixture::new(hash)?.commit_editor()?;
+        Fixture::new(hash)?.commit_noncharacters()?;
         Fixture::new(hash)?.select_patch()?;
         Fixture::new(hash)?.menu()?;
         Fixture::new(hash)?.racy_cache_tree()?;
@@ -129,6 +130,27 @@ impl Fixture {
 
     fn standalone_queries(&self) -> Test {
         use std::os::unix::fs::PermissionsExt;
+        // Only protected config is visible until the user explicitly trusts
+        // the repository. A config query must not read its local values.
+        self.setup(&["config", "daily.untrusted", "local"])?;
+        let global = self.dir.join(".git/test-global");
+        let dubious = |args: &[&str]| -> Test<Output> {
+            Ok(self
+                .command(true)?
+                .env("GIT_TEST_ASSUME_DIFFERENT_OWNER", "1")
+                .env("GIT_CONFIG_GLOBAL", &global)
+                .args(args)
+                .output()?)
+        };
+        let hidden = dubious(&["config", "--get", "daily.untrusted"])?;
+        assert_eq!(hidden.status.code(), Some(1), "{hidden:?}");
+        assert!(hidden.stdout.is_empty());
+        assert_eq!(dubious(&["status", "--porcelain"])?.status.code(), Some(128));
+        let path = self.dir.canonicalize()?;
+        let allow = dubious(&["config", "--global", "--add", "safe.directory", path.to_str().ok_or("fixture path")?])?;
+        assert!(allow.status.success(), "{allow:?}");
+        assert_eq!(dubious(&["config", "--get", "daily.untrusted"])?.stdout, b"local\n");
+        assert!(dubious(&["status", "--porcelain"])?.status.success());
         let dir = self.dir.join("outside");
         fs::create_dir(&dir)?;
         self.write("outside/link", b"gitdir: ../.git\n")?;
@@ -252,6 +274,18 @@ impl Fixture {
         Ok(())
     }
 
+    fn commit_noncharacters(&self) -> Test {
+        self.write("message", "café\n\n\u{10fffe}\u{fdd0}\u{fdef}\u{1ffff}\n".as_bytes())?;
+        let args = ["commit", "-q", "--allow-empty", "-F", "message"];
+        let expected = self.setup(&args)?;
+        let id = self.setup(&["rev-parse", "HEAD"])?.stdout;
+        self.setup(&["reset", "--soft", "HEAD^"])?;
+        let actual = self.driver(&args)?;
+        assert_eq!(actual.stderr, expected.stderr);
+        assert_eq!(self.setup(&["rev-parse", "HEAD"])?.stdout, id);
+        Ok(())
+    }
+
     fn commit_editor(&self) -> Test {
         self.write("draft", b"a draft\n# private\n")?;
         self.write("edit.sh", b"test -f \"$GIT_INDEX_FILE\" || exit 1\necho written >>\"$1\"\n")?;
@@ -311,7 +345,27 @@ impl Fixture {
         self.write("a", b"second\n")?;
         self.compare(&["commit", "--dry-run"])?;
         self.compare(&["commit", "--porcelain"])?;
+        self.install(
+            "post-index-change",
+            r#"test -f .git/index.lock
+private=no
+for f in .git/next-index-*.lock; do if test -f "$f"; then private=yes; fi; done
+echo "$* $private" >>.git/seen"#,
+        )?;
+        self.install(
+            "post-commit",
+            r#"test ! -f .git/index.lock
+for f in .git/next-index-*.lock; do test ! -f "$f"; done
+echo post >>.git/seen"#,
+        )?;
+        let missing = self.command(true)?.args(["commit", "--only", "-qm", "missing", "--", "never"]).output()?;
+        assert_eq!(missing.status.code(), Some(1));
+        assert_eq!(missing.stderr, b"error: pathspec 'never' did not match any file(s) known to git\n");
+        assert!(!self.dir.join(".git/seen").exists());
         self.driver(&["commit", "--only", "-qm", "only a", "--", "a"])?;
+        assert_eq!(fs::read(self.dir.join(".git/seen"))?, b"0 0 no\n1 0 yes\npost\n");
+        fs::remove_file(self.dir.join(".git/hooks/post-index-change"))?;
+        fs::remove_file(self.dir.join(".git/hooks/post-commit"))?;
         assert_eq!(self.setup(&["ls-tree", "--name-only", "HEAD"])?.stdout, b"a\n");
         assert_eq!(self.setup(&["show", "HEAD:a"])?.stdout, b"second\n");
         assert_eq!(self.setup(&["status", "--porcelain"])?.stdout, b"A  other\n");
@@ -456,7 +510,14 @@ impl Fixture {
         self.setup(&["commit", "-qm", "seed"])?;
         let index = self.dir.join(".git/index");
         let seed = fs::read(&index)?;
-        for args in [&["add", "-u"][..], &["add", "--refresh", "a"], &["update-index", "a"]] {
+        for args in [
+            &["add", "-u"][..],
+            &["add", "-A"],
+            &["stage", "--", "a"],
+            &["add", "--refresh", "a"],
+            &["update-index", "a"],
+            &["status", "--porcelain=v2", "-z"],
+        ] {
             let mut expected = Vec::new();
             for driver in [false, true] {
                 fs::write(&index, &seed)?;

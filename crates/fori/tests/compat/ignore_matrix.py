@@ -73,6 +73,33 @@ def matrix(r, tool):
     (r.root/'nested').mkdir()
     (r.root/'nested/.gitignore').symlink_to('patterns')
     compare(r, tool, ['check-ignore', 'nested/file'], diagnostic=True)
+    (r.root/'.gitignore').unlink()
+    r.write('.gitattributes', b'plain test=old\n')
+    r.setup('add', '.gitattributes')
+    r.setup('commit', '-qm', 'source')
+    r.write('.gitattributes', b'plain test=index\n')
+    r.setup('add', '.gitattributes')
+    r.write('.gitattributes', b'plain test=work\n')
+    for before, after in [([], []), ([], ['--source=HEAD']), ([], ['--source=HEAD', '--cached']),
+                          (['-c', 'attr.tree=HEAD'], []), (['-c', 'attr.tree=missing'], []),
+                          (['--attr-source=HEAD'], []), (['--attr-source=missing'], [])]:
+        compare(r, tool, [*before, 'check-attr', *after, 'test', '--', 'plain'], diagnostic=True)
+    r.env['GIT_ATTR_SOURCE'] = 'HEAD'
+    compare(r, tool, ['check-attr', 'test', '--', 'plain'], diagnostic=True)
+    r.env.pop('GIT_ATTR_SOURCE')
+    r.setup('init', '-q', '--object-format='+r.algo, 'inner')
+    r.setup('-C', 'inner', 'commit', '--allow-empty', '-qm', 'submodule')
+    for flags in ([], ['--cached']):
+        compare(r, tool, ['check-attr', *flags, 'builtin_objectmode', '--', 'inner', 'plain', 'sub', 'link'])
+    r.write('.gitattributes', b'[attr]macro zeta -alpha\n* macro binary extra\nplain builtin_objectmode=123\n')
+    r.write('.git/info/attributes', b'* override\n')
+    r.write('sub/.gitattributes', b'* extra=local nested\n')
+    compare(r, tool, ['check-attr', '--all', '--', 'plain', 'sub/item.bin'], diagnostic=True)
+    compare(r, tool, ['check-attr', '-az', '--stdin'], b'plain\0sub/item.bin\0', diagnostic=True)
+    compare(r, tool, ['check-attr', 'builtin_objectmode', '--', 'plain'], diagnostic=True)
+    (r.root/'.gitattributes').unlink()
+    (r.root/'.gitattributes').symlink_to('patterns')
+    compare(r, tool, ['check-attr', 'test', '--', 'plain'], diagnostic=True)
     r.setup('fsck', '--full', '--strict')
 
 

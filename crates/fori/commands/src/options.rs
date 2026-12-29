@@ -238,7 +238,11 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             Err(error)
                 if git_dir.is_none()
                     && worktree.is_none()
-                    && matches!(error.reason(),fori_core::Reason::Invalid(message) if message=="not a git repository") =>
+                    // Let config set safe.directory using only trusted standalone
+                    // sources. Never reuse the rejected repository or its config.
+                    && matches!(error.reason(), fori_core::Reason::Invalid(message)
+                        if message == "not a git repository" || (name == b"config"
+                            && message.starts_with("detected dubious ownership in repository"))) =>
             {
                 if name == b"grep" && (attr_source.is_some() || env::var_os("GIT_ATTR_SOURCE").is_some()) {
                     return Err(Error::invalid("cannot use --attr-source or GIT_ATTR_SOURCE without repo"));

@@ -91,7 +91,20 @@ pub(super) fn execute<H: HashKind>(
     todo: Todo<H>,
 ) -> Result<ExitStatus> {
     let image = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    let (tree, pending) = super::plan::start(ctx, machine, tip, &image.index)?;
+    let super::plan::Start::Ready(tree, pending) = super::plan::start(ctx, machine, tip, &image.index)? else {
+        let hint = ctx.repo.config.boolean("advice.commitbeforemerge", true)?;
+        let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
+        if todo.persist {
+            let _ = todo.begin(ctx, machine, tip, false, !refresh.published && refresh.blocked.is_none())?;
+            state::state(ctx, "sequencer/todo", &todo.text)?;
+        }
+        let action = machine.action.command();
+        eprintln!("error: your local changes would be overwritten by {action}.");
+        if hint {
+            eprintln!("hint: commit your changes or stash them to proceed.");
+        }
+        return Err(Error::invalid(format!("{action} failed")));
+    };
     let mut batch = Batch::prepare(ctx, machine, tree, pending, todo)?;
     let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
     batch.defer &= refresh.clean && refresh.blocked.is_none();
@@ -111,6 +124,35 @@ fn lock_failure(path: &std::path::Path, action: super::Action) -> Error {
         path.display()
     );
     Error::invalid(format!("{} failed", action.command()))
+}
+
+impl<H: HashKind> Todo<H> {
+    fn begin(
+        &self,
+        ctx: &Context<'_>,
+        machine: &Replay<'_, H>,
+        tip: Id<H>,
+        resuming: bool,
+        refreshed: bool,
+    ) -> Result<Option<std::path::PathBuf>> {
+        if !self.persist {
+            return Ok(None);
+        }
+        if !resuming {
+            state::begin(ctx)?;
+            let start = [tip.hex().as_bytes(), b"\n"].concat();
+            state::state(ctx, "sequencer/head", &start)?;
+            options(ctx, machine)?;
+            state::state(ctx, "sequencer/abort-safety", &start)?;
+        }
+        // Entering a list (including the empty tail after --skip) is
+        // observable even when both transient refs are already absent.
+        let blocked = if refreshed { None } else { state::refresh_replay(ctx, machine.objects)? };
+        let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
+        state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
+        state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
+        Ok(blocked)
+    }
 }
 
 pub(super) struct Batch<H: HashKind> {
@@ -173,23 +215,7 @@ impl<H: HashKind> Batch<H> {
                 return Err(Error::corrupt("invalid index tree"));
             }
         }
-        if todo.persist && !resuming {
-            state::begin(ctx)?;
-            state::state(ctx, "sequencer/head", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
-            options(ctx, machine)?;
-            state::state(ctx, "sequencer/abort-safety", &[ready.tip.hex().as_bytes(), b"\n"].concat())?;
-        }
-        let mut blocked = None;
-        if todo.persist {
-            // Entering a list (including the empty tail after --skip) is
-            // observable even when both transient refs are already absent.
-            if !refreshed {
-                blocked = state::refresh_replay(ctx, machine.objects)?;
-            }
-            let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_LABELS"));
-            state::operation_head(ctx, machine.refs, b"AUTO_MERGE", None)?;
-            state::operation_head(ctx, machine.refs, b"REBASE_HEAD", None)?;
-        }
+        let mut blocked = todo.begin(ctx, machine, ready.tip, resuming, refreshed)?;
         let count = plans.len();
         for (number, ((id, offset), plan)) in todo.steps.into_iter().zip(plans).enumerate() {
             if todo.persist && (!defer || number == 0) {

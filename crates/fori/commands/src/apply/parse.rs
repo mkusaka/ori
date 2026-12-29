@@ -12,6 +12,7 @@ pub(super) struct Patch<'a> {
     pub before: Option<u32>,
     pub after: Option<u32>,
     pub rename: bool,
+    pub may_create: bool,
     pub score: usize,
     pub copy: bool,
     pub hunks: Vec<Hunk<'a>>,
@@ -240,7 +241,25 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &[u8]) -> R
             })?);
             // Early Git rewrites omit the a/ and b/ prefixes on both
             // marker lines. Accept them only if the git header agrees.
-            let (old, new) = if let Some(header) = header
+            let (old, new) = if header.is_none()
+                && !opts.explicit_strip
+                && (!a.contains(&b'/') || a == b"/dev/null")
+                && (!b.contains(&b'/') || b == b"/dev/null")
+            {
+                // A traditional unified diff often uses file.orig/file with
+                // no directory component. The shorter name is the target.
+                let bare = Options { strip: 0, directory: opts.directory.clone(), ..Default::default() };
+                let mut old = side(a, &bare)?;
+                let mut new = side(b, &bare)?;
+                if let (Some(left), Some(right)) = (&old, &new) {
+                    if left.strip_suffix(b".orig") == Some(right.as_slice()) {
+                        old = new.clone();
+                    } else if right.strip_suffix(b".orig") == Some(left.as_slice()) {
+                        new = old.clone();
+                    }
+                }
+                (old, new)
+            } else if let Some(header) = header
                 && opts.strip == 1
                 && a == b
                 && !a.contains(&b'/')
@@ -268,13 +287,15 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &[u8]) -> R
                 );
             }
         }
+        p.may_create =
+            header.is_none() && !opts.reverse && p.hunks.first().is_some_and(|h| h.old == 0 && h.removed == 0);
         if p.hunks.is_empty() && !p.rename && !p.copy && p.after.is_none() {
             return Err(Error::invalid(format!("patch with only garbage at {}", at(input))));
         }
         finish(&mut p, header, opts)?;
         patches.push(p);
     }
-    if patches.is_empty() {
+    if patches.is_empty() && !opts.allow_empty {
         return Err(Error::invalid("No valid patches in input (allow with --allow-empty)"));
     }
     Ok(patches)

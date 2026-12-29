@@ -168,6 +168,26 @@ def tree_diff(r):
     yield step('diff-tree', '--name-only', 'HEAD^', 'HEAD')
 
 
+def diff_outputs(r):
+    seed(r)
+    r.write('a', b'one two\nline\nlast\n')
+    r.setup('commit', '-qam', 'before')
+    r.write('a', b'one  two\nline \n\nlast changed\n')
+    r.setup('commit', '-qam', 'after')
+    r.write('a', b'one two\nline\nlast\n')
+    # Exercise the same renderer through each driver, including plumbing
+    # where the default format, object IDs and exit status differ.
+    for cmd, revs in [('diff-tree', ['HEAD^', 'HEAD']), ('diff-index', ['HEAD']),
+                      ('diff-files', []), ('diff', [])]:
+        for opts in [('--raw', '-z'), ('--name-only',), ('--name-status', '-z'),
+                     ('--stat',), ('--numstat',), ('--shortstat',), ('-p', '-U1'),
+                     ('-M', '--name-status'), ('-C', '-p'), ('--exit-code',),
+                     ('--quiet',), ('-p', '--ignore-all-space'), ('-p', '--ignore-space-change'),
+                     ('-p', '--ignore-space-at-eol'), ('-p', '--ignore-cr-at-eol'),
+                     ('-p', '--ignore-blank-lines')]:
+            yield step(cmd, *opts, *revs, '--', 'a')
+
+
 def copy_diff(r):
     seed(r)
     r.write('b', b'first\n')
@@ -176,6 +196,17 @@ def copy_diff(r):
     r.setup('commit', '-qm', 'copy')
     for opts in [('--name-status',), ('--numstat', '-z'), ('-p',), ('--stat',), ('--raw', '-z')]:
         yield step('diff', '-C', *opts, 'HEAD^', 'HEAD')
+    source = b''.join(b'line %04d\n' % i for i in range(50))
+    r.write('source', source)
+    r.setup('add', 'source')
+    r.setup('commit', '-qm', 'source')
+    (r.root/'source').unlink()
+    for edits in (0, 1):
+        r.write('source.1', source.replace(b'0000', b'EDIT', edits))
+        r.write('source.2', source.replace(b'001', b'xyz', edits*4))
+        r.setup('add', '-A')
+        yield step('diff-index', '-C', '-p', '-U0', 'HEAD')
+        yield step('diff', '--cached', '-C', '--name-status', '-z')
 
 
 def embedded(r):
@@ -362,6 +393,7 @@ def tabs_tags(r):
         yield step('show', '-s', '--pretty='+fmt)
         yield step('show', '-s', '--expand-tabs=4', '--pretty='+fmt)
     yield step('log', '--no-expand-tabs', '-1')
+    yield step('show', '-s', '--pretty', '--expand-tabs=4')
 
 
 def diff_config(r):
@@ -421,6 +453,34 @@ def mailmap_config(r):
     for source in ['mailmap.file=aliases', 'mailmap.blob=HEAD:aliases', 'mailmap.blob=bogus', 'mailmap.file=missing']:
         yield step('-c', source, 'log', '-1', '--format=%aN %aE %cN %cE %an %ae')
         yield step('-c', source, 'show', '-s', '--format=fuller')
+
+
+def refresh_index(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'second')
+    for args in [('diff', '--name-only', '-z'), ('diff', '--name-only', '--', 'a'),
+                 ('diff', 'HEAD'), ('diff', '--quiet'), ('diff', '--exit-code'),
+                 ('--no-optional-locks', 'diff', '--name-only'),
+                 ('-c', 'diff.autoRefreshIndex=false', 'diff', '--name-only')]:
+        r.setup('read-tree', 'HEAD')
+        yield step(*args)
+        yield step('diff-files', '--name-only', '-z')
+    r.setup('read-tree', 'HEAD')
+    r.write('a', b'dirty\n')
+    yield step('diff', '--name-only', '--', 'a')
+    yield step('diff-files', '--name-only')
+    yield step('diff', '--name-only', '-z')
+    yield step('diff-files', '--name-only')
+    ids = [r.setup('hash-object', '-w', '--stdin', data=b).strip().decode()
+           for b in [b'base', b'ours', b'theirs']]
+    records = ''.join(f'100644 {oid} {n}\tconflict\n' for n, oid in enumerate(ids, 1))
+    r.setup('update-index', '--index-info', data=records.encode())
+    for body in (b'ours', b'resolution'):
+        r.write('conflict', body)
+        for flag in ('--name-only', '--name-status', '--raw'):
+            yield step('diff', flag, '-z', '--', 'conflict')
 
 
 def stale_stat(r):
@@ -671,7 +731,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

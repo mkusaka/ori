@@ -7,7 +7,7 @@ use std::io::Write;
 pub(crate) struct Tracking<'a> {
     pub branch: &'a [u8],
     remote: &'a [u8],
-    merge: &'a [u8],
+    pub(crate) merge: &'a [u8],
     pub(crate) target: Vec<u8>,
 }
 

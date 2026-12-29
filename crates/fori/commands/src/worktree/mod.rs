@@ -95,14 +95,22 @@ pub(crate) fn registrations(ctx: &Context<'_>) -> Result<Vec<Registration>> {
     Ok(out)
 }
 
-pub(super) fn check_branch<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, branch: &[u8]) -> Result<()> {
+pub(super) fn check_branch<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &dyn RefStore<H>,
+    branch: &[u8],
+    include_current: bool,
+) -> Result<()> {
     for wt in registrations(ctx)? {
-        if wt.bare || wt.dir == ctx.repo.layout.git_dir {
+        if wt.bare || (!include_current && wt.dir == ctx.repo.layout.git_dir) {
             continue;
         }
         let mut occupied = store.resolve(RefName::new(&wt.head)?)?.name == branch;
         let short = branch.strip_prefix(b"refs/heads/").unwrap_or(branch);
         for file in ["rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START"] {
+            if file == "BISECT_START" && !wt.dir.join("BISECT_LOG").exists() {
+                continue;
+            }
             if read(&wt.dir.join(file))?.is_some_and(|name| name == branch || name == short) {
                 occupied = true;
             }

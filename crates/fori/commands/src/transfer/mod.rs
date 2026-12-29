@@ -1,4 +1,5 @@
 pub(crate) mod config;
+pub(crate) mod diagnostics;
 pub(crate) mod local;
 pub(crate) mod map;
 mod negotiate;
@@ -11,7 +12,7 @@ pub(crate) mod updates;
 use fori_core::{Error, Result};
 use fori_net::{
     endpoint::Endpoint,
-    process::{Ssh, Version},
+    process::{Family, Ssh, Version},
     session::Negotiated,
 };
 use fori_repo::Config;
@@ -66,16 +67,23 @@ pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negot
 }
 
 pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
-    open_upload(config, cwd, url, None)
+    open_upload(config, cwd, url, None, None)
 }
 
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Negotiated> {
     let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
-    open_upload(config, cwd, &remote.url, upload)
+    open_upload(config, cwd, &remote.url, upload, None)
 }
 
-fn open_upload(config: &Config, cwd: &Path, url: &[u8], upload: Option<&OsStr>) -> Result<Negotiated> {
-    let (endpoint, ssh) = connection(config, url)?;
+pub(crate) fn open_upload(
+    config: &Config,
+    cwd: &Path,
+    url: &[u8],
+    upload: Option<&OsStr>,
+    family: Option<Family>,
+) -> Result<Negotiated> {
+    let (endpoint, mut ssh) = connection(config, url)?;
+    ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
         let source = cwd.join(path);
         if source.is_file() {
@@ -89,7 +97,9 @@ fn open_upload(config: &Config, cwd: &Path, url: &[u8], upload: Option<&OsStr>) 
             }
         }
     }
-    let version = match config.raw("protocol.version") {
+    // Git protocol.c:get_protocol_version_config: explicit config wins.
+    let default = env::var_os("GIT_TEST_PROTOCOL_VERSION").filter(|v| !v.is_empty());
+    let version = match config.raw("protocol.version").or_else(|| default.as_deref().map(|v| Some(v.as_bytes()))) {
         Some(Some(b"0")) => Version::V0,
         Some(Some(b"1")) => Version::V1,
         Some(Some(b"2")) | None => Version::V2,

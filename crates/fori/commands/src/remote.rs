@@ -10,6 +10,16 @@ use std::{
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    // Unlike a valueless URL, a missing tagOpt only warns (remote.c).
+    for (_, key, value) in ctx.repo.config.entries() {
+        if value.is_none()
+            && key.starts_with(b"remote.")
+            && key.ends_with(b".tagopt")
+            && key.len() > b"remote..tagopt".len()
+        {
+            eprintln!("warning: missing value for '{}'", String::from_utf8_lossy(key));
+        }
+    }
     let mut args = args.iter().map(|arg| arg.as_bytes()).peekable();
     let verbose = args.next_if(|arg| matches!(*arg, b"-v" | b"--verbose")).is_some();
     match args.next() {

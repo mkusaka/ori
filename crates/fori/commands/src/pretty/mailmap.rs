@@ -4,12 +4,22 @@ use fori_core::{Error, Format, HashKind, ObjectKind, Result, Sha1, Sha256};
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt, path::Path};
 
 #[derive(Default)]
-pub(crate) struct Map(Vec<Rule>);
+pub(crate) struct Map {
+    bytes: Vec<u8>,
+    rules: Vec<Rule>,
+    heads: Vec<Option<usize>>,
+}
 struct Rule {
-    old_name: Vec<u8>,
-    old_email: Vec<u8>,
-    name: Vec<u8>,
-    email: Vec<u8>,
+    old_name: std::ops::Range<usize>,
+    old_email: std::ops::Range<usize>,
+    name: std::ops::Range<usize>,
+    email: std::ops::Range<usize>,
+    previous: Option<usize>,
+}
+// Index by length and first byte, leaving the full case-insensitive
+// comparison to the few candidates in the bucket. Latest rule wins.
+fn bucket(email: &[u8]) -> usize {
+    (email.len().wrapping_mul(31) ^ usize::from(email.first().map_or(0, u8::to_ascii_lowercase))) & 255
 }
 fn address(s: &[u8]) -> Option<(&[u8], &[u8], &[u8])> {
     let (name, rest) = s.split_at(s.iter().position(|&b| b == b'<')?);
@@ -47,7 +57,7 @@ impl Map {
         let Ok(rev) = crate::revision::resolve::<H>(ctx, name) else { return Ok(()) };
         let mut data = Vec::new();
         if ctx.objects::<H>()?.read(&rev.id, &mut data)? == ObjectKind::Blob {
-            self.parse(&data);
+            self.parse(data);
         } else {
             eprintln!("error: mailmap is not a blob: {}", String::from_utf8_lossy(name));
         }
@@ -61,38 +71,60 @@ impl Map {
             _ => {}
         }
         let bytes = std::fs::read(path).map_err(|e| Error::io("read mailmap", path, e))?;
-        self.parse(&bytes);
+        self.parse(bytes);
         Ok(())
     }
-    fn parse(&mut self, bytes: &[u8]) {
-        for line in bytes.split(|&b| b == b'\n') {
+    fn parse(&mut self, bytes: Vec<u8>) {
+        let start = self.bytes.len();
+        if start == 0 {
+            self.bytes = bytes;
+        } else {
+            self.bytes.extend(bytes);
+        }
+        let Some(input) = self.bytes.get(start..) else { return };
+        self.heads.resize(256, None);
+        self.rules.reserve(input.len() / 64);
+        // Keep file storage rather than allocating four strings per rule.
+        let span = |field: &[u8]| {
+            if field.is_empty() {
+                return 0..0;
+            }
+            let at = field.as_ptr().addr().saturating_sub(self.bytes.as_ptr().addr());
+            at..at.saturating_add(field.len())
+        };
+        for line in input.split(|&b| b == b'\n') {
             let line = line.split(|&b| b == b'#').next().unwrap_or_default();
             let Some((name, email, rest)) = address(line) else { continue };
             let (old_name, old_email, email) = match address(rest) {
                 Some((old, addr, _)) => (old, addr, email),
                 None => (b"".as_slice(), email, b"".as_slice()),
             };
-            self.0.push(Rule {
-                old_name: old_name.to_vec(),
-                old_email: old_email.to_vec(),
-                name: name.to_vec(),
-                email: email.to_vec(),
+            let Some(head) = self.heads.get_mut(bucket(old_email)) else { continue };
+            self.rules.push(Rule {
+                old_name: span(old_name),
+                old_email: span(old_email),
+                name: span(name),
+                email: span(email),
+                previous: head.replace(self.rules.len()),
             });
         }
     }
     pub(crate) fn apply<'a>(&'a self, p: Person<'a>) -> Person<'a> {
         let mut result = p;
-        for rule in self.0.iter().rev() {
-            if !rule.old_email.eq_ignore_ascii_case(p.email)
-                || !rule.old_name.is_empty() && !rule.old_name.eq_ignore_ascii_case(p.name)
+        let field = |span: &std::ops::Range<usize>| self.bytes.get(span.clone()).unwrap_or_default();
+        let mut next = self.heads.get(bucket(p.email)).copied().flatten();
+        while let Some(rule) = next.and_then(|i| self.rules.get(i)) {
+            next = rule.previous;
+            if !field(&rule.old_email).eq_ignore_ascii_case(p.email)
+                || !rule.old_name.is_empty() && !field(&rule.old_name).eq_ignore_ascii_case(p.name)
             {
                 continue;
             }
             if !rule.name.is_empty() {
-                result.name = &rule.name;
+                result.name = field(&rule.name);
             }
             if !rule.email.is_empty() {
-                result.email = &rule.email;
+                result.email = field(&rule.email);
             }
             break;
         }

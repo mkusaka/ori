@@ -3,7 +3,7 @@ use crate::{
     rules::{self, Matcher},
 };
 use fori_core::Result;
-use std::{borrow::Cow, collections::HashMap, path::Path};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attribute<'a> {
@@ -32,7 +32,9 @@ struct Layer {
 #[derive(Debug, Default)]
 pub struct Attributes {
     fold: bool,
-    names: HashMap<Box<[u8]>, usize>,
+    names: HashMap<Arc<[u8]>, usize>,
+    declared: Vec<Arc<[u8]>>,
+    pending_info: Option<Vec<u8>>,
     assignments: Vec<Assignment>,
     layers: Vec<Layer>,
     inactive: HashMap<Box<[u8]>, Layer>,
@@ -40,6 +42,7 @@ pub struct Attributes {
     values: Vec<Option<usize>>,
     pending: Vec<usize>,
     negative_patterns: usize,
+    diagnostics: Vec<String>,
 }
 pub(crate) fn valid(name: &[u8]) -> bool {
     !name.is_empty()
@@ -110,9 +113,9 @@ impl Attributes {
                 a.push(b"", &data)
             }
         }
-        if let Some(data) = rules::read(&repo.layout.common_dir.join("info/attributes"), false)? {
-            a.info = a.compile(b"", &data)
-        }
+        // Git interns names in root, info, then subdirectory order, even
+        // though info has highest priority when resolving each path.
+        a.pending_info = rules::read(&repo.layout.common_dir.join("info/attributes"), false)?;
         Ok(a)
     }
     fn id(&mut self, name: &[u8]) -> usize {
@@ -120,7 +123,9 @@ impl Attributes {
             return *i;
         }
         let i = self.names.len();
-        self.names.insert(name.into(), i);
+        let name = Arc::<[u8]>::from(name);
+        self.declared.push(name.clone());
+        self.names.insert(name, i);
         self.values.push(None);
         i
     }
@@ -146,11 +151,27 @@ impl Attributes {
         if data.len() >= 100 * 1024 * 1024 {
             return layer;
         }
-        for (_, line) in rules::lines(data) {
+        for (number, line) in rules::lines(data) {
             if line.len() >= 2048 {
+                self.diagnostics.push(format!("warning: ignoring overly long attributes line {number}"));
                 continue;
             }
             let Some((pattern, rest)) = fields(line) else { continue };
+            if let Some(name) = rest.split(u8::is_ascii_whitespace).find_map(|field| {
+                let key = field.split(|b| *b == b'=').next()?;
+                let name = key.strip_prefix(b"-").or_else(|| key.strip_prefix(b"!")).unwrap_or(key);
+                name.starts_with(b"builtin_").then_some(name)
+            }) {
+                let dir = String::from_utf8_lossy(base);
+                let sep = if base.is_empty() { "" } else { "/" };
+                self.diagnostics.push(format!(
+                    "{} is not a valid attribute name: {dir}{sep}.gitattributes:{number}",
+                    String::from_utf8_lossy(name)
+                ));
+                continue;
+            }
+            let macro_id =
+                pattern.strip_prefix(b"[attr]").filter(|name| base.is_empty() && valid(name)).map(|name| self.id(name));
             let Some(assignments) = rest
                 .split(u8::is_ascii_whitespace)
                 .filter(|s| !s.is_empty())
@@ -163,9 +184,9 @@ impl Attributes {
             // before it stays in the pattern until wildcard compilation.
             if pattern.starts_with(b"!") {
                 self.negative_patterns = self.negative_patterns.saturating_add(1);
-            } else if let Some(name) = pattern.strip_prefix(b"[attr]") {
-                if base.is_empty() && valid(name) {
-                    layer.macros.insert(self.id(name), assignments);
+            } else if pattern.starts_with(b"[attr]") {
+                if let Some(id) = macro_id {
+                    layer.macros.insert(id, assignments);
                 }
             } else {
                 layer.rules.push(Rule { matcher: Matcher::new(&pattern, self.fold), assignments })
@@ -173,8 +194,20 @@ impl Attributes {
         }
         layer
     }
+    /// Diagnostics are consumed by the driver once, even if it visits the same layer again.
+    pub fn take_diagnostics(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.diagnostics)
+    }
+    fn load_info(&mut self) {
+        if let Some(data) = self.pending_info.take() {
+            self.info = self.compile(b"", &data);
+        }
+    }
     /// Supply the selected worktree, index or tree image in increasing precedence.
     pub fn push(&mut self, base: &[u8], data: &[u8]) {
+        if !base.is_empty() {
+            self.load_info();
+        }
         let layer = self.compile(base, data);
         self.layers.push(layer)
     }
@@ -197,6 +230,7 @@ impl Attributes {
     /// Resolve from highest priority downward. Claiming an attribute before
     /// expanding its macro also terminates cyclic definitions.
     pub fn query(&mut self, path: &[u8], directory: bool) -> Resolved<'_> {
+        self.load_info();
         self.values.fill(None);
         for layer in std::iter::once(&self.info).chain(self.layers.iter().rev()) {
             let Some(name) = rules::relative(&layer.base, path, self.fold) else { continue };
@@ -234,6 +268,9 @@ impl<'a> Resolved<'a> {
     pub fn negative_patterns(&self) -> usize {
         self.0.negative_patterns
     }
+    pub fn diagnostics(&self) -> &[String] {
+        &self.0.diagnostics
+    }
     fn at(&self, id: usize) -> Attribute<'a> {
         let Some(index) = self.0.values[id] else { return Attribute::Unspecified };
         let a = &self.0.assignments[index];
@@ -243,8 +280,8 @@ impl<'a> Resolved<'a> {
         self.0.names.get(name).map_or(Attribute::Unspecified, |id| self.at(*id))
     }
     pub fn iter(&self) -> impl Iterator<Item = (&[u8], Attribute<'a>)> {
-        self.0.names.iter().filter_map(|(name, id)| {
-            let value = self.at(*id);
+        self.0.declared.iter().enumerate().filter_map(|(id, name)| {
+            let value = self.at(id);
             (value != Attribute::Unspecified).then_some((name.as_ref(), value))
         })
     }

@@ -64,17 +64,36 @@ impl Identity {
         if self.mode & 0o100 != 0 { 0o100755 } else { 0o100644 }
     }
 }
-fn inspect(p: &Parent<'_>) -> Result<Option<Identity>> {
+fn inspect(p: &Parent<'_>, allow_link: bool) -> Result<Option<Identity>> {
     match fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Err(Errno::NOENT) => Ok(None),
         Err(e) => Err(Error::io("stat patch target", p.leaf, e.into())),
-        Ok(stat) if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile => Ok(Some(Identity::from(stat))),
+        Ok(stat)
+            if FileType::from_raw_mode(stat.st_mode) == FileType::RegularFile
+                || allow_link && FileType::from_raw_mode(stat.st_mode) == FileType::Symlink =>
+        {
+            Ok(Some(Identity::from(stat)))
+        }
         Ok(_) => Err(Error::invalid("patch target is not a regular file")),
     }
 }
 pub(super) fn stat(root: &Path, name: &[u8]) -> Result<Option<Identity>> {
     let Some(p) = parent(root, name, false)? else { return Ok(None) };
-    inspect(&p)
+    inspect(&p, false)
+}
+// A reject replaces the leaf itself (including a dangling symlink). Never
+// dereference it or relax the no-follow checks for its parent directories.
+pub(super) fn reject_target(root: &Path, name: &[u8]) -> Result<Option<Identity>> {
+    let Some(p) = parent(root, name, false)? else { return Ok(None) };
+    inspect(&p, true)
+}
+pub(super) fn symlink(root: &Path, name: &[u8]) -> Result<bool> {
+    let Some(p) = parent(root, name, false)? else { return Ok(false) };
+    match fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(s) => Ok(FileType::from_raw_mode(s.st_mode) == FileType::Symlink),
+        Err(Errno::NOENT) => Ok(false),
+        Err(e) => Err(Error::io("stat patch target", p.leaf, e.into())),
+    }
 }
 pub(super) fn read(root: &Path, name: &[u8], expected: Identity) -> Result<Vec<u8>> {
     let Some(p) = parent(root, name, false)? else { return Err(changed()) };
@@ -106,7 +125,7 @@ pub(super) fn write(
     result: Option<(&[u8], u32)>,
 ) -> Result<Option<fori_index::StatData>> {
     let Some(p) = parent(root, name, result.is_some())? else { return Err(changed()) };
-    if inspect(&p)? != expected {
+    if inspect(&p, name.ends_with(b".rej"))? != expected {
         return Err(changed());
     }
     if expected.is_some() {

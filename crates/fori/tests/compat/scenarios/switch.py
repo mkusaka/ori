@@ -327,6 +327,79 @@ def conflict(r):
         b'100644 ' + oid + b' %d\ta\n' % i for i, oid in enumerate(ids, 1)))
 
 
+def switch_undo(r):
+    conflict(r)
+    r.write('a', b'resolved')
+    r.setup('add', 'a')
+    assert r.setup('ls-files', '--resolve-undo')
+    r.write('a', b'local')
+    original = (r.root / '.git/index').read_bytes()
+    yield step('switch', '-c', 'branch')
+    r.write('.git/index.lock', b'foreign')
+    yield step('switch', '-f', '-c', 'another')
+    assert (r.root / 'a').read_bytes() == b'local'
+    assert (r.root / '.git/index').read_bytes() == original
+
+
+def stash_unmerged(r):
+    conflict(r)
+    r.write('extra', b'local')
+    yield step('stash', 'push', '-u')
+    yield step('stash', 'create')
+
+
+def stash_recreated(r):
+    seed(r)
+    r.setup('rm', '-q', 'a')
+    r.write('a', b'recreated')
+    yield step('stash', 'push', '-u', '-m', 'recreated')
+    assert r.setup('show', 'stash:a') == r.setup('show', 'stash^3:a') == b'recreated'
+
+
+def stash_missing_add(r):
+    seed(r)
+    r.write('shape/nested', b'staged')
+    r.setup('add', 'shape/nested')
+    (r.root / 'shape/nested').unlink()
+    (r.root / 'shape').rmdir()
+    r.write('shape', b'untracked')
+    yield step('stash', 'push', '-u', '-m', 'df')
+    assert r.setup('show', 'stash:shape/nested') == b'staged'
+    assert r.setup('show', 'stash^3:shape') == b'untracked'
+
+
+def stash_empty_dirs(r):
+    seed(r)
+    r.write('.gitignore', b'ignored/\n')
+    r.setup('add', '.gitignore')
+    r.setup('commit', '-qm', 'ignore')
+    for path in ('empty/leaf', 'ignored/leaf'):
+        (r.root / path).mkdir(parents=True)
+    yield step('stash', 'push', '-u')
+    assert (r.root / 'empty/leaf').is_dir()
+    r.write('extra', b'file')
+    yield step('stash', 'push', '-u')
+    assert not (r.root / 'empty').exists() and (r.root / 'ignored/leaf').is_dir()
+    r.write('extra', b'other')
+    yield step('stash', 'push', '-a')
+    assert not (r.root / 'ignored').exists()
+
+
+def stash_conflict_extras(r):
+    seed(r)
+    r.setup('worktree', 'add', '-b', 'other', '../linked')
+    r.write('a', b'ours\n')
+    r.setup('commit', '-am', 'ours')
+    r.cwd = r.base / 'linked'
+    (r.cwd / 'a').write_bytes(b'theirs\n')
+    (r.cwd / '日本語').write_bytes(b'extra\n')
+    yield step('stash', 'push', '-u', '-m', 'extras')
+    r.cwd = r.root
+    yield step('stash', 'pop')
+    assert (r.root / '日本語').read_bytes() == b'extra\n'
+    assert r.setup('ls-files', '-u') and r.setup('stash', 'list')
+
+
 def read_undo(r):
     conflict(r)
     r.write('a', b'resolved')
@@ -639,6 +712,27 @@ def checkout_blocker(r):
         yield step('checkout-index', '-f', '-a')
 
 
+def cwd_replace(r):
+    seed(r)
+    r.write('d', b'flat\n')
+    r.setup('add', 'd')
+    r.setup('commit', '-qm', 'flat')
+    r.setup('branch', 'topic')
+    (r.root / 'd').unlink()
+    for name in ('a', 'b'):
+        r.write('d/' + name, name.encode())
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'nested')
+    r.cwd = r.root / 'd'
+    index = (r.root / '.git/index').read_bytes()
+    for args in [('switch', '-q', 'topic'), ('switch', '-q', '-f', 'topic'),
+                 ('reset', '-q', '--hard', 'topic'), ('read-tree', '--reset', '-u', 'topic')]:
+        for prefix in [(), ('-C', '..')]:
+            yield step(*prefix, *args)
+            assert (r.root / '.git/index').read_bytes() == index
+            assert [(r.cwd / name).read_bytes() for name in ('a', 'b')] == [b'a', b'b']
+
+
 def checkout_cwd(r):
     seed(r)
     r.setup('branch', 'prev')
@@ -817,6 +911,33 @@ def gitlinks(r):
     r.write('module/nested', b'must survive')
     yield step('switch', 'empty')
     yield step('switch', 'main')
+
+
+@pin_replaced
+def spelling(r):
+    seed(r)
+    names = [('Readme.md', 'README.md'), ('Notes/page', 'notes/page'),
+             ('Docs/Item', 'docs/item'), ('Café.md', 'café.md')]
+    for src, _ in names:
+        r.write(src, b'one\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'before')
+    r.setup('switch', '-qc', 'topic')
+    for src, dest in names:
+        r.setup('rm', '-q', '--', src)
+        r.write(dest, b'two\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'after')
+    r.setup('switch', '-q', 'main')
+    for hook in ('post-index-change', 'post-checkout'):
+        r.write('.git/hooks/' + hook, b'#!/bin/sh\necho "$*" >>.git/seen\n').chmod(0o755)
+    yield step('switch', '-q', 'topic')
+    yield step('switch', '-q', 'main')
+    yield step('read-tree', '-mu', 'HEAD', 'topic')
+    yield step('reset', '--hard', '-q', 'main')
+    r.write('Readme.md', b'local\n')
+    yield step('switch', '-q', 'topic')
+    assert (r.root / 'Readme.md').read_bytes() == b'local\n'
 
 
 def collisions(r):
@@ -1079,6 +1200,36 @@ def worktree_remote(r):
     yield step('worktree', 'list', '--porcelain', '-z')
 
 
+def checkout_tracking(r):
+    seed(r)
+    r.setup('branch', '--track', 'behind', 'main')
+    r.write('a', b'next')
+    r.setup('commit', '-qam', 'next')
+    yield step('checkout', 'behind')
+    yield step('checkout', 'HEAD')
+    yield step('switch', 'behind')
+    yield step('checkout', '--detach', 'behind')
+
+
+def worktree_bisect(r):
+    seed(r)
+    r.setup('switch', '--detach')
+    r.write('.git/BISECT_LOG', b'bisect\n')
+    r.write('.git/BISECT_START', b'main\n')
+    yield step('worktree', 'add', '../busy', 'main')
+    assert not (r.base / 'busy').exists()
+
+
+def stash_cache(r):
+    seed(r)
+    r.write('dir/f', b'base')
+    r.setup('add', 'dir')
+    r.setup('commit', '-qm', 'base')
+    r.write('dir/f', b'staged')
+    r.setup('add', 'dir')
+    yield step('stash', 'create', 'cache')
+
+
 def worktree_bad_head(r):
     seed(r)
     r.setup('symbolic-ref', 'HEAD', 'refs/heads/badbranch')
@@ -1212,6 +1363,10 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'worktree.manage': worktree_manage, 'worktree.prune': worktree_prune,
          'worktree.options': worktree_options, 'worktree.orphan': worktree_orphan, 'worktree.unborn': worktree_unborn, 'worktree.bad-head': worktree_bad_head,
          'update-ref.explicit': explicit_transaction, 'update-ref.quoted': quoted_transaction,
+         'checkout.tracking': checkout_tracking, 'stash.recreated': stash_recreated,
+         'switch.spelling': spelling, 'worktree.bisect': worktree_bisect, 'stash.cache': stash_cache,
+         'switch.cwd-replace': cwd_replace, 'switch.undo': switch_undo, 'stash.unmerged': stash_unmerged, 'stash.missing-add': stash_missing_add,
+         'stash.conflict-extras': stash_conflict_extras, 'stash.empty-dirs': stash_empty_dirs,
          'worktree.remote': worktree_remote, 'worktree.failure': worktree_failure, 'worktree.reuse': worktree_reuse, 'switch.sparse': sparse, 'worktree.repair': worktree_repair,
          'checkout.detached-messages': checkout_detached_messages, 'checkout.detach-paths': checkout_detach_paths, 'checkout.log': checkout_log, 'checkout.bisect': checkout_bisect, 'worktree.relative': worktree_relative,
          'worktree.relative-manage': relative_manage,

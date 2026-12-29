@@ -41,6 +41,8 @@ struct Options<'a> {
     no_tags: bool,
     local: Option<bool>,
     copy: bool,
+    family: Option<fori_net::process::Family>,
+    upload: Option<&'a OsStr>,
 }
 
 mod modules;
@@ -49,11 +51,32 @@ fn path(bytes: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(bytes))
 }
 fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
-    let mut url = url;
-    while let Some(short) = url.strip_suffix(b"/") {
-        url = short;
+    // Git dir.c:git_url_basename strips userinfo only in the authority.
+    let mut url = url.windows(3).position(|v| v == b"://").and_then(|i| url.get(i + 3..)).unwrap_or(url);
+    let authority = url.split(|&b| b == b'/').next().unwrap_or_default();
+    if let Some(at) = authority.iter().rposition(|&b| b == b'@') {
+        url = url.get(at + 1..).unwrap_or_default();
     }
-    let url = url.strip_suffix(b"/.git").unwrap_or(url);
+    while let Some((&end, rest)) = url.split_last()
+        && (end == b'/' || end.is_ascii_whitespace())
+    {
+        url = rest;
+    }
+    if let Some(parent) = url.strip_suffix(b"/.git")
+        && !parent.is_empty()
+    {
+        url = parent;
+        while let Some(rest) = url.strip_suffix(b"/") {
+            url = rest;
+        }
+    }
+    if !url.contains(&b'/')
+        && let Some(colon) = url.iter().rposition(|&b| b == b':')
+        && let Some((host, port)) = url.split_at_checked(colon)
+        && port.iter().skip(1).all(u8::is_ascii_digit)
+    {
+        url = host;
+    }
     let name = url.rsplit(|&b| b == b'/' || b == b':').next().unwrap_or_default();
     let name = name.strip_suffix(b".git").unwrap_or(name);
     if matches!(name, b"" | b"." | b"..") {
@@ -90,6 +113,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--depth" => {
                 opts.depth = Some(fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?))
             }
+            b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
             b"--ref-storage-format" | b"--ref-format" => opts.init.refs = Some(init::storage(required()?)?),
             b"--object-storage-format" => opts.init.object_storage = Some(required()?),
             _ if value.is_some() => return Err(Error::unsupported("clone option value")),
@@ -101,6 +125,8 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                 opts.no_tags = true;
             }
             b"-q" | b"--quiet" => opts.init.quiet = true,
+            b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
+            b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
             b"-n" | b"--no-checkout" => opts.no_checkout = true,
             b"--single-branch" => single = Some(true),
             b"--no-single-branch" => single = Some(false),
@@ -159,7 +185,16 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     }
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
     RefName::qualified(&[b"refs/remotes/", name, b"/HEAD"].concat())?;
-    let mut url = transfer::config::fetch_url(config, None, Some(raw))?;
+    // An existing repository named `foo:bar` is local, not scp syntax.
+    let candidate = cwd.join(path(raw));
+    let mut url = if raw.contains(&b':')
+        && !raw.windows(3).any(|w| w == b"://")
+        && (candidate.join(".git").exists() || candidate.join("HEAD").is_file())
+    {
+        candidate.as_os_str().as_bytes().to_vec()
+    } else {
+        transfer::config::fetch_url(config, None, Some(raw))?
+    };
     let mut local = None;
     if let Endpoint::Local(dir) = Endpoint::parse(&url)? {
         let dir = cwd.join(dir);
@@ -205,8 +240,11 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         }
     }
     let remote = Remote::new(name, url);
-    let peer = transfer::open(config, cwd, &remote.url)?;
-    let request = Request { cwd, config, dest, display, local, opts, remote, overrides };
+    if !opts.init.quiet {
+        eprintln!("Cloning into {}'{}'...", if opts.init.bare { "bare repository " } else { "" }, display.display());
+    }
+    let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
+    let request = Request { cwd, config, dest, local, opts, remote, overrides };
     match peer.format() {
         Format::Sha1 => create::<Sha1>(request, peer, out),
         Format::Sha256 => create::<Sha256>(request, peer, out),
@@ -217,7 +255,6 @@ struct Request<'a> {
     cwd: &'a Path,
     config: &'a Config,
     dest: PathBuf,
-    display: PathBuf,
     local: Option<PathBuf>,
     opts: Options<'a>,
     remote: Remote<'a>,
@@ -225,7 +262,7 @@ struct Request<'a> {
 }
 
 fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Write) -> Result<ExitStatus> {
-    let Request { cwd, config, dest, display, local, opts, remote, overrides } = request;
+    let Request { cwd, config, dest, local, opts, remote, overrides } = request;
     let (listing, session) = Listing::<H>::read(peer)?;
     if opts.depth.is_some() && !session.supports_depth() {
         return Err(Error::unsupported("server lacks v2 shallow support"));
@@ -282,9 +319,6 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         no_tags: opts.no_tags,
     };
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
-    if !init.quiet {
-        eprintln!("Cloning into {}'{}'...", if bare { "bare repository " } else { "" }, display.display());
-    }
     let (git, _, pending) = init.create(cwd, &dest, config)?;
     let mut ctx = Context {
         repo: if let Some(worktree) = &init.worktree {
@@ -309,7 +343,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     }
     let refs = refs::store::<H>(&ctx)?;
     let store = ctx.objects::<H>()?;
-    let mut tips: Vec<_> = plan.rows.iter().map(|row| row.id).chain(head).collect();
+    let mut tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
     if opts.filter {
@@ -357,7 +391,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
     let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
     let _extra_pack;
     if !extra.rows.is_empty() && local.is_none() {
-        let peer = transfer::open(config, cwd, &remote.url)?;
+        let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
         let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
         _extra_pack = receive::fetch(&options, session, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?;
     }
@@ -400,7 +434,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Negotiated, out: &mut dyn Wri
         let mut present = present.into_iter();
         ids.retain(|_| !present.next().unwrap_or(false));
         if !ids.is_empty() {
-            let peer = transfer::open(config, cwd, &remote.url)?;
+            let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
             let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
             _checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
         }

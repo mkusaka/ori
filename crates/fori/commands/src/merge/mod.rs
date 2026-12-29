@@ -77,7 +77,11 @@ impl<H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'static>>> merge::Objects
             out.extend_from_slice(data);
             return Ok(());
         }
-        if self.objects.read(&id, out)? != ObjectKind::Blob {
+        let kind = self.objects.read(&id, out).map_err(|err| match err.reason() {
+            fori_core::Reason::Missing(_) => Error::invalid(format!("unable to read blob object {id}")),
+            _ => err,
+        })?;
+        if kind != ObjectKind::Blob {
             return Err(Error::corrupt("expected blob"));
         }
         Ok(())
@@ -127,6 +131,30 @@ pub(super) fn compute<H: HashKind>(
     integrate(ctx, objects, input, &options).map(|(merged, _)| merged)
 }
 
+// The private merge planner can reuse a trivial tree without opening it.
+// The command must not advertise a missing root as a successful result.
+fn verify_trivial<H: HashKind>(objects: &ObjectStore<H>, [base, left, right]: [Id<H>; 3]) -> Result<()> {
+    if base != left && base != right && left != right {
+        return Ok(());
+    }
+    for id in [base, left, right] {
+        if id == fori_core::hash_object(ObjectKind::Tree, b"")? {
+            continue;
+        }
+        match objects.header(&id) {
+            Ok((ObjectKind::Tree, _)) => (),
+            Err(e) if !matches!(e.reason(), fori_core::Reason::Missing(_)) => return Err(e),
+            _ => {
+                eprintln!(
+                    "error: Could not read {id}\nerror: collecting merge info failed for trees {base}, {left}, {right}"
+                );
+                return Err(Error::invalid("failure to merge"));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(super) enum Input<H: HashKind> {
     Trees([Id<H>; 3]),
     Heads([Id<H>; 2], bool),
@@ -164,7 +192,10 @@ pub(super) fn integrate<H: HashKind>(
         }),
     };
     let ([a, b], unrelated) = match input {
-        Input::Trees(trees) => return Ok((merge::trees(&source, trees, options)?, Vec::new())),
+        Input::Trees(trees) => {
+            verify_trivial(objects, trees)?;
+            return Ok((merge::trees(&source, trees, options)?, Vec::new()));
+        }
         Input::Heads(heads, unrelated) => (heads, unrelated),
     };
     let mut buf = Vec::new();
@@ -188,6 +219,9 @@ pub(super) fn integrate<H: HashKind>(
     let bases = common(&[b], a)?;
     if !unrelated && bases.is_empty() {
         return Err(Error::invalid("refusing to merge unrelated histories"));
+    }
+    if let [base] = bases.as_slice() {
+        verify_trivial(objects, [base.tree, heads[0], heads[1]])?;
     }
     let merged = merge::recursive(&source, heads, &bases, options, common)?;
     let label = match bases.as_slice() {

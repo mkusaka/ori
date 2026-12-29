@@ -1,7 +1,7 @@
 //! Parse the untrusted manifest as data only: never resolve includes, run
 //! update commands or feed its keys to the repository config loader.
-use crate::index_pack;
-use fori_core::{Error, RepoPath, Result};
+use crate::{Context, index_pack, stage::Snapshot};
+use fori_core::{Error, HashKind, ObjectKind, RepoPath, Result};
 use fori_repo::{Config, Scope, Source};
 use rustix::fs::{Mode, OFlags, open};
 use std::{
@@ -15,7 +15,40 @@ use std::{
 
 const MAX_SIZE: u64 = 16 * 1024 * 1024;
 
+pub(super) fn load<H: HashKind>(ctx: &Context<'_>, image: &Snapshot<H>) -> Result<Config> {
+    let mut cursor = image.index.cursor();
+    let entry = cursor.get(b".gitmodules", 0)?;
+    if entry.is_some_and(|e| e.mode & 0o170000 != 0o100000) {
+        return Err(Error::invalid("non-regular .gitmodules index entry"));
+    }
+    if entry.is_none() {
+        for stage in 1..=3 {
+            if cursor.get(b".gitmodules", stage)?.is_some() {
+                return Err(Error::invalid("unmerged .gitmodules"));
+            }
+        }
+    }
+    if let Some(config) = read(ctx.root()?)? {
+        return Ok(config);
+    }
+    let Some(entry) = entry else { return Ok(Config::default()) };
+    let store = ctx.objects::<H>()?;
+    let (kind, size) = store.header(&entry.id)?;
+    if kind != ObjectKind::Blob || size > MAX_SIZE {
+        return Err(Error::invalid("invalid .gitmodules blob"));
+    }
+    let mut bytes = Vec::new();
+    if store.read(&entry.id, &mut bytes)? != kind || bytes.len() as u64 != size {
+        return Err(Error::corrupt("changed .gitmodules blob"));
+    }
+    parse(&bytes)
+}
+
 pub(super) fn read(root: &Path) -> Result<Option<Config>> {
+    contents(root)?.map(|(bytes, _)| parse(&bytes)).transpose()
+}
+
+pub(super) fn contents(root: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>> {
     let path = root.join(".gitmodules");
     let fd = match open(&path, OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC, Mode::empty()) {
         Ok(fd) => fd,
@@ -23,14 +56,15 @@ pub(super) fn read(root: &Path) -> Result<Option<Config>> {
         Err(e) => return Err(Error::io("open", &path, e.into())),
     };
     let file = fs::File::from(fd);
-    if !file.metadata().map_err(|e| Error::io("inspect", &path, e))?.is_file() {
+    let metadata = file.metadata().map_err(|e| Error::io("inspect", &path, e))?;
+    if !metadata.is_file() {
         return Err(Error::invalid("expected a regular .gitmodules file"));
     }
     let mut bytes = Vec::new();
     if file.take(MAX_SIZE + 1).read_to_end(&mut bytes).map_err(|e| Error::io("read", &path, e))? as u64 > MAX_SIZE {
         return Err(Error::invalid(".gitmodules too large"));
     }
-    parse(&bytes).map(Some)
+    Ok(Some((bytes, metadata.permissions())))
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Config> {

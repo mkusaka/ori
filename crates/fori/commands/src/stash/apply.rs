@@ -102,7 +102,7 @@ pub(super) fn run<H: HashKind>(
             if ours == base { b"Version stash was based on" } else { b"Updated upstream" },
             b"Stashed changes",
         ];
-        let mut failed = false;
+        let mut outcome = ExitStatus::Success;
         if base == commit.tree {
             // merge_ort_nonrecursive short-circuits before AUTO_MERGE when
             // the stashed tree is the base (typically an untracked-only stash).
@@ -114,11 +114,24 @@ pub(super) fn run<H: HashKind>(
         } else {
             let (result, _) =
                 merge::integrate(ctx, &objects, merge::Input::Trees([base, ours, commit.tree]), &options)?;
-            failed = !merge::checkout::publish(ctx, &objects, ours, &result, options.labels)? || !result.plan.clean();
+            let mut messages = Vec::new();
+            if !quiet {
+                let [_, ours, theirs] = options.labels;
+                merge::display(&mut messages, &result.plan, [ours, theirs], false)?;
+            }
+            let installed = merge::checkout::publish(ctx, &objects, ours, &result, options.labels)?;
+            if installed {
+                ctx.out.write_all(&messages).map_err(crate::output_error)?;
+            }
+            if !installed {
+                outcome = ExitStatus::Fatal;
+            } else if !result.plan.clean() {
+                outcome = ExitStatus::Failure;
+            }
         }
         // Git goes directly to restore_untracked on merge conflicts. Leave
         // stages intact and keep the stash, but still recover its third tree.
-        if failed {
+        if outcome != ExitStatus::Success {
             if index {
                 eprintln!("Index was not unstashed.");
             }
@@ -131,7 +144,7 @@ pub(super) fn run<H: HashKind>(
             && !super::untracked::restore(ctx, &objects, tree)?
         {
             eprintln!("error: could not restore untracked files from stash");
-            failed = true;
+            outcome = ExitStatus::Fatal;
         }
         if !quiet {
             let status = crate::status::run(ctx, &[])?;
@@ -139,11 +152,11 @@ pub(super) fn run<H: HashKind>(
                 return Ok(status);
             }
         }
-        if failed {
+        if outcome != ExitStatus::Success {
             if verb == b"pop" {
                 ctx.line(b"The stash entry is kept in case you need it again.")?;
             }
-            return Ok(ExitStatus::Failure);
+            return Ok(outcome);
         }
     }
     if remove {

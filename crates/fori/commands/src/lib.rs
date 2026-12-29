@@ -18,6 +18,7 @@ mod cherry;
 mod clean;
 mod clone;
 pub(crate) mod colour;
+mod column;
 mod commit;
 mod commit_graph;
 mod commit_tree;
@@ -50,6 +51,8 @@ mod maintenance;
 mod merge;
 mod merge_base;
 mod merge_file;
+mod merge_index;
+mod merge_one_file;
 mod merge_ours;
 mod merge_tree;
 mod mktag;
@@ -245,6 +248,8 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"rev-list", rev_list::run),
     (b"merge-base", merge_base::run),
     (b"merge-file", merge_file::run, RepositoryIfThere(merge_file::standalone)),
+    (b"merge-index", merge_index::run),
+    (b"merge-one-file", merge_one_file::run),
     (b"merge-ours", merge_ours::run),
     (b"merge-tree", merge_tree::run),
     (b"merge", merge::run),
@@ -320,6 +325,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"check-ignore", check_ignore::run),
     (b"check-mailmap", check_mailmap::run),
     (b"cherry", cherry::run),
+    (b"column", column::run, RepositoryIfThere(column::standalone)),
     (b"hash-object", hash_object::run, RepositoryIfThere(hash_object::standalone)),
     (b"interpret-trailers", mail::interpret, RepositoryIfThere(mail::interpret_standalone)),
     (b"mailinfo", mail::mailinfo, RepositoryIfThere(mail::info_standalone)),

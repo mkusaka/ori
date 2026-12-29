@@ -41,6 +41,30 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     }
 }
 
+fn failed_strategy<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    backup: Option<Id<H>>,
+) -> Result<ExitStatus> {
+    eprintln!("Merge with strategy ort failed.");
+    // Checkout refused before replacing any path. Leave the originals
+    // untouched rather than resetting them and applying the backup, but
+    // publish the same AUTO_MERGE tree as stash apply --index.
+    if let Some(id) = backup {
+        let mut raw = Vec::new();
+        objects.read(&id, &mut raw)?;
+        let stash = fori_history::Commit::<H>::parse(&raw)?;
+        let tree = stash.tree;
+        let mut parents = stash.parents();
+        let base = parents.next().ok_or_else(|| Error::corrupt("missing stash parent"))?;
+        let index = parents.next().ok_or_else(|| Error::corrupt("missing stash index"))?;
+        let index_tree = revision::tree(objects, index, &mut Vec::new())?;
+        let staged = revision::tree(objects, base, &mut Vec::new())? != index_tree;
+        sequence::restore_backup(ctx, objects, index_tree, tree, staged)?;
+    }
+    Ok(ExitStatus::Code(2))
+}
+
 fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<(Id<H>, Vec<u8>)> {
     let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
     if !path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?.is_file() {
@@ -199,6 +223,36 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         super::display(&mut output, &merged.plan, [b"HEAD", name], false)?;
         super::preflight::target(ctx, &objects, old, merged.root, Some(&merged.plan))?;
         let diff = (clean && opts.commit && opts.stat && !opts.quiet).then(|| super::stat::prepare(ctx)).transpose()?;
+        // Even without --autostash, merge saves tracked changes for a
+        // failed strategy. Keep its unreferenced WIP and index commits.
+        let staged = if autostash {
+            Vec::new()
+        } else {
+            fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?
+        };
+        let mut backup = None;
+        let refresh = if autostash {
+            None
+        } else {
+            let refresh = sequence::Strategy::check(ctx, &objects, snapshot)?;
+            if (refresh.dirty || !staged.is_empty())
+                && crate::stash::create(ctx, &*store, false, &[], Some(&mut backup))? != ExitStatus::Success
+            {
+                return Err(Error::invalid("stash failed"));
+            }
+            Some(refresh)
+        };
+        if !staged.is_empty() {
+            original(ctx, &*store, before)?;
+            if let Some(refresh) = refresh {
+                refresh.publish(ctx, &objects)?;
+            }
+            eprintln!("error: Your local changes to the following files would be overwritten by merge:");
+            for path in staged {
+                eprintln!("  {}", String::from_utf8_lossy(&path));
+            }
+            return failed_strategy(ctx, &objects, backup);
+        }
         super::install(&objects, &merged.plan)?;
         let stats = if let Some(diff) = diff {
             super::stat::render(diff, &objects, old, merged.root, minimum)?
@@ -218,15 +272,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         }
         original(ctx, &*store, before)?;
         let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
-        sequence::prepare_strategy(ctx, &objects)?;
+        let refresh = match refresh {
+            Some(refresh) => refresh,
+            None => sequence::Strategy::check(ctx, &objects, stage::Snapshot::read(&ctx.repo.layout.index_file)?)?,
+        };
+        refresh.publish(ctx, &objects)?;
         if !opts.ours && !checkout::installed(ctx, &objects, old, &merged, [&label, b"HEAD", name])? {
             // A failed strategy is distinct from a completed merge with
             // conflicts, and from refusal on the fast-forward path.
-            eprintln!("Merge with strategy ort failed.");
+            let status = failed_strategy(ctx, &objects, backup)?;
             if let Some(saved) = saved {
                 saved.apply(ctx)?;
             }
-            return Ok(ExitStatus::Code(2));
+            return Ok(status);
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         if clean && opts.commit {
@@ -255,6 +313,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         }
         if clean {
             eprintln!("Automatic merge went well; stopped before committing as requested");
+            if autostash {
+                ctx.line(b"When finished, apply stashed changes with `git stash pop`")?;
+            }
             return Ok(ExitStatus::Success);
         }
         if rerere {
@@ -306,6 +367,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             ctx.line(text)?;
         }
         super::squash::publish(ctx, &message, &stats)?;
+        if saved.is_some() {
+            super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
+        }
         sequence::finish_merge(ctx, &*store)?;
         return Ok(ExitStatus::Success);
     }

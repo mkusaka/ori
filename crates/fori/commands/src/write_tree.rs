@@ -49,7 +49,7 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
     } else {
         let index = Snapshot::<H>::read(path)?;
         verify(&index.index)?;
-        subtree(&store, fori_diff::trees_from_index(&store, &index.index)?, prefix)?
+        subtree(&store, crate::stage::index_tree(&objects, &index.index)?, prefix)?
     };
     ctx.line(id.hex().as_bytes())?;
     Ok(ExitStatus::Success)
@@ -57,7 +57,7 @@ fn write<H: HashKind>(ctx: &mut Context<'_>, prefix: &[u8]) -> Result<ExitStatus
 
 // As in cache-tree.c, validate the entire image before emitting even the
 // first subtree. A name like docs-1 sorts between docs and docs/file.
-fn verify<H: HashKind>(image: &fori_index::Image<H>) -> Result<()> {
+pub(super) fn verify<H: HashKind>(image: &fori_index::Image<H>) -> Result<()> {
     let mut errors = 0;
     for slot in image.conflicts() {
         let entry = image.entry(slot)?;

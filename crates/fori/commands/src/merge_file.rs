@@ -108,9 +108,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         if Id::<H>::from_hex(name.as_bytes()) == Some(empty) {
             continue;
         }
-        let id = revision::resolve::<H>(ctx, name.as_bytes())?.id;
+        let id = match revision::resolve::<H>(ctx, name.as_bytes()) {
+            Ok(value) => value.id,
+            Err(e) if matches!(e.reason(), fori_core::Reason::Unsupported(_)) => return Err(e),
+            Err(_) => {
+                if !opts.quiet {
+                    eprintln!("error: object '{}' does not exist", name.to_string_lossy());
+                }
+                return Ok(ExitStatus::Negative);
+            }
+        };
         if store.read(&id, buf)? != ObjectKind::Blob {
             return Err(Error::invalid("not a blob"));
+        }
+        if binary(name, buf, opts.quiet) {
+            return Ok(ExitStatus::Negative);
         }
     }
     finish(ctx.out, opts, inputs, |_, bytes| {
@@ -135,7 +147,21 @@ fn files(cwd: &std::path::Path, out: &mut dyn std::io::Write, opts: Options<'_>)
     let mut inputs = [Vec::new(), Vec::new(), Vec::new()];
     for (name, buf) in opts.names.into_iter().zip(&mut inputs) {
         let path = cwd.join(name);
-        *buf = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
+        *buf = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if !opts.quiet {
+                    let op = if path.metadata().is_err() { "stat" } else { "open" };
+                    let error = e.to_string();
+                    let reason = error.split_once(" (os error ").map_or(error.as_str(), |(message, _)| message);
+                    eprintln!("error: Could not {op} {}: {reason}", name.to_string_lossy());
+                }
+                return Ok(ExitStatus::Negative);
+            }
+        };
+        if binary(name, buf, opts.quiet) {
+            return Ok(ExitStatus::Negative);
+        }
     }
     finish(out, opts, inputs, |dest, bytes| {
         let path = cwd.join(dest);
@@ -144,20 +170,22 @@ fn files(cwd: &std::path::Path, out: &mut dyn std::io::Write, opts: Options<'_>)
     })
 }
 
+// Inputs are checked in argument order, so a binary first file wins
+// over a missing second file. These are command errors, not fatal exits.
+fn binary(name: &std::ffi::OsStr, buf: &[u8], quiet: bool) -> bool {
+    let binary = fori_diff::text::is_binary(buf);
+    if binary && !quiet {
+        eprintln!("error: Cannot merge binary files: {}", name.to_string_lossy());
+    }
+    binary
+}
+
 fn finish(
     out: &mut dyn std::io::Write,
     opts: Options<'_>,
     inputs: [Vec<u8>; 3],
     save: impl FnOnce(&OsString, &[u8]) -> Result<Option<fori_core::Hex>>,
 ) -> Result<ExitStatus> {
-    for (name, buf) in opts.names.into_iter().zip(&inputs) {
-        if fori_diff::text::is_binary(buf) {
-            if !opts.quiet {
-                eprintln!("error: Cannot merge binary files: {}", name.to_string_lossy());
-            }
-            return Ok(ExitStatus::Negative);
-        }
-    }
     let [ours, base, theirs] = inputs;
     let outcome = Merger::default().merge_file(&base, &ours, &theirs, opts.settings)?;
     let status = ExitStatus::Code(u8::try_from(outcome.conflicts).unwrap_or(127).min(127));

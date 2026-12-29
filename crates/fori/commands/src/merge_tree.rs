@@ -76,8 +76,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         };
         return req.one(ctx, &objects, base, [left, right]);
     }
-    if base.is_some() || !names.is_empty() {
-        return Ok(ExitStatus::Usage);
+    if base.is_some() {
+        return Err(Error::invalid("options '--merge-base' and '--stdin' cannot be used together"));
     }
     let mut input = io::stdin().lock();
     let mut line = Vec::new();
@@ -90,9 +90,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         let (base, names) = match (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) {
             (Some(a), Some(b), None, None, None) if b != b"--" => (None, [a, b]),
             (Some(base), Some(b"--"), Some(a), Some(b), None) => (Some(base), [a, b]),
-            _ => return Err(Error::invalid("malformed merge-tree input")),
+            _ => {
+                return Err(Error::invalid(format!(
+                    "malformed input line: '{}'.",
+                    String::from_utf8_lossy(line.split(|b| *b == b' ').next().unwrap_or_default().trim_ascii())
+                )));
+            }
         };
-        req.one(ctx, &objects, base, names)?;
+        // A streaming request may already have emitted earlier trees. Never
+        // offer a handoff after consuming the caller's input.
+        req.one(ctx, &objects, base, names).map_err(|e| match e.reason() {
+            fori_core::Reason::Unsupported(reason) => Error::invalid(format!("cannot merge input: {reason}")),
+            _ => e,
+        })?;
         ctx.out.flush().map_err(output_error)?;
     }
     Ok(ExitStatus::Success)

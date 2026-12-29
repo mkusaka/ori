@@ -138,6 +138,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"-q" | b"--quiet" => quiet = true,
             b"--not" => negate = !negate,
+            group @ (b"--bisect" | b"--all" | b"--branches" | b"--tags" | b"--remotes") if !verify => {
+                match layout.format {
+                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, negate, &mut line)?,
+                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, negate, &mut line)?,
+                }
+            }
+            b"--path-format" => return Err(Error::invalid("--path-format requires an argument")),
             b"--path-format=absolute" => absolute = Some(true),
             b"--path-format=relative" => absolute = Some(false),
             b"--symbolic" => names = Names::Symbolic,
@@ -216,6 +223,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             b"--is-inside-git-dir" => line(if ctx.cwd.starts_with(&layout.git_dir) { b"true" } else { b"false" }),
+            b"--is-shallow-repository" => {
+                let shallow = std::env::var_os("GIT_SHALLOW_FILE")
+                    .map(|path| if path.is_empty() { None } else { Some(ctx.cwd.join(path)) })
+                    .unwrap_or_else(|| Some(layout.common_dir.join("shallow")));
+                let present = shallow.is_some_and(|path| path.is_file());
+                line(if present { b"true" } else { b"false" });
+            }
+            b"--show-superproject-working-tree" => {
+                if let Some(root) = superproject(ctx)? {
+                    line(root.as_os_str().as_bytes());
+                }
+            }
             b"--is-bare-repository" => {
                 let bare = layout.worktree.is_none() && ctx.repo.config.boolean("core.bare", true)?;
                 line(if bare { b"true" } else { b"false" });
@@ -228,6 +247,32 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Format::Sha1 => b"sha1",
                     Format::Sha256 => b"sha256",
                 });
+            }
+            b"--show-object-format=compat" => {
+                line(ctx.repo.config.get("extensions.compatobjectformat").unwrap_or_default())
+            }
+            value if let Some(mode) = value.strip_prefix(b"--show-object-format=") => {
+                return Err(Error::invalid(format!(
+                    "unknown mode for --show-object-format: {}",
+                    String::from_utf8_lossy(mode)
+                )));
+            }
+            value
+                if let Some(raw) = value
+                    .strip_prefix(b"--since=")
+                    .or_else(|| value.strip_prefix(b"--after="))
+                    .or_else(|| value.strip_prefix(b"--until="))
+                    .or_else(|| value.strip_prefix(b"--before=")) =>
+            {
+                let stamp = fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| Error::invalid("date"))?)
+                    .map_err(|_| Error::unsupported("revision date"))?;
+                let (seconds, _) = stamp.split_once(' ').ok_or_else(|| Error::invalid("date"))?;
+                let key = if value.starts_with(b"--since=") || value.starts_with(b"--after=") {
+                    "max-age"
+                } else {
+                    "min-age"
+                };
+                line(format!("--{key}={seconds}").as_bytes());
             }
             // Discovery accepts only the files object backend, independently
             // of the repository's object hash and reference storage.
@@ -334,6 +379,78 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 // Only do the extra index/tree and disk probes for a failed, nonquiet
 // request. A successful lookup must not pay for spelling suggestions.
+fn group_refs<H: HashKind>(
+    ctx: &Context<'_>,
+    group: &[u8],
+    names: Names,
+    negate: bool,
+    line: &mut impl FnMut(&[u8]),
+) -> Result<()> {
+    let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let mut visit = |prefix: &[u8], exclude: bool| {
+        crate::ranges::ref_pages(store.as_ref(), prefix, |page| {
+            for row in page.rows() {
+                let mut value = match names {
+                    Names::Id => row.id.hex().as_bytes().to_vec(),
+                    Names::Full | Names::Symbolic => row.name.to_vec(),
+                    Names::Abbrev => render::<H>(ctx, row.name, None, names)?,
+                };
+                if exclude != negate {
+                    value.insert(0, b'^');
+                }
+                line(&value);
+            }
+            Ok(())
+        })
+    };
+    match group {
+        b"--branches" => visit(b"refs/heads/", false),
+        b"--remotes" => visit(b"refs/remotes/", false),
+        b"--tags" => visit(b"refs/tags/", false),
+        b"--all" => visit(b"refs/", false),
+        _ => {
+            let terms = crate::ranges::optional(&ctx.repo.layout.git_dir.join("BISECT_TERMS"))?;
+            let mut terms = terms.split(|&b| b == b'\n').filter(|s| !s.is_empty());
+            for (default, exclude) in [(b"bad".as_slice(), false), (b"good", true)] {
+                let term = terms.next().unwrap_or(default);
+                visit(&[b"refs/bisect/".as_slice(), term].concat(), exclude)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn superproject(ctx: &Context<'_>) -> Result<Option<std::path::PathBuf>> {
+    fn tracked<H: HashKind>(index: &Path, name: &[u8]) -> Result<bool> {
+        let base = crate::stage::Snapshot::<H>::read(index)?;
+        let mut cursor = base.index.cursor();
+        for stage in 0..=3 {
+            if cursor.get(name, stage)?.is_some_and(|entry| entry.mode == 0o160000) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+    let Some(worktree) = ctx.repo.layout.worktree.as_ref() else { return Ok(None) };
+    let Some(parent) = worktree.parent() else { return Ok(None) };
+    let repo = match fori_repo::Repository::discover(parent, &ctx.overrides) {
+        Ok(repo) => repo,
+        Err(e) if matches!(e.reason(),fori_core::Reason::Invalid(s) if s=="not a git repository") => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let Some(root) = repo.layout.worktree else { return Ok(None) };
+    let Ok(relative) = worktree.strip_prefix(&root) else { return Ok(None) };
+    let name = relative.as_os_str().as_bytes();
+    if name.is_empty() {
+        return Ok(None);
+    }
+    let found = match repo.layout.format {
+        Format::Sha1 => tracked::<Sha1>(&repo.layout.index_file, name)?,
+        Format::Sha256 => tracked::<Sha256>(&repo.layout.index_file, name)?,
+    };
+    Ok(found.then_some(root))
+}
+
 fn diagnose<H: HashKind>(ctx: &Context<'_>, name: &[u8], raw: &[u8]) -> Result<()> {
     if name.is_empty() && raw.starts_with(b"/") {
         return Ok(());

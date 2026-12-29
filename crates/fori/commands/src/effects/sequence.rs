@@ -1,25 +1,76 @@
 use super::refs;
 use crate::Context;
-use fori_core::{Error, HashKind, Result};
+use fori_core::{Error, HashKind, Id, Result};
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::io::Write;
 
-/// save_state's stash child writes unconditionally. The strategy refresh
-/// observes the parent's original racy entries, even after that child wrote.
-pub(crate) fn prepare_strategy<H: HashKind>(ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
-    let mut parent_racy = false;
-    for saving in [true, false] {
+/// Reuse the parent refresh to decide whether save_state needs to make
+/// a private stash. No lock is taken until the strategy has been checked.
+pub(crate) struct Strategy<H: HashKind> {
+    base: crate::stage::Snapshot<H>,
+    updates: super::index::Updates<H>,
+    pub(crate) dirty: bool,
+}
+impl<H: HashKind> Strategy<H> {
+    pub(crate) fn check(
+        ctx: &Context<'_>,
+        objects: &fori_odb::ObjectStore<H>,
+        base: crate::stage::Snapshot<H>,
+    ) -> Result<Self> {
+        let mut dirty = false;
+        let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
+        let updates =
+            crate::status::refresh(ctx, &base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| dirty = true)?;
+        Ok(Self { base, updates, dirty })
+    }
+    pub(crate) fn publish(self, ctx: &Context<'_>, objects: &fori_odb::ObjectStore<H>) -> Result<()> {
+        let Self { base, mut updates, .. } = self;
+        let parent_racy = updates.force_write;
+        // The stash child writes unconditionally. The next refresh observes
+        // the parent's original racy entries, even after that child wrote.
+        updates.force_write = true;
+        super::index::LockedIndex::reserve(ctx, &base)?.bind(base)?.check(ctx, updates)?.publish(ctx)?;
         let lock = super::index::LockedIndex::<H>::take(ctx)?;
         let base = lock.base();
         let scan = fori_work::scan(&ctx.repo, &base.index, fori_work::Untracked::No)?;
         let mut updates = crate::status::refresh(ctx, base, objects, &scan, fori_work::Untracked::No, |_, _, _, _| {})?;
-        if saving {
-            parent_racy = updates.force_write;
-        }
-        updates.force_write |= saving || parent_racy;
-        lock.check(ctx, updates)?.publish(ctx)?;
+        updates.force_write |= parent_racy;
+        lock.check(ctx, updates)?.publish(ctx)
     }
-    Ok(())
+}
+
+/// Reproduce stash apply --index metadata without resetting user files.
+/// Restoring a staged tree primes TREE; unstaging worktree edits instead
+/// invalidates their cache-tree paths and their stat records.
+pub(crate) fn restore_backup<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    index: Id<H>,
+    work: Id<H>,
+    staged: bool,
+) -> Result<()> {
+    use super::index::{Action, LockedIndex, Updates};
+    let store = crate::stage::Store(objects);
+    let lock = LockedIndex::<H>::take(ctx)?;
+    let base = lock.base();
+    if !fori_diff::merge::staged_paths(&store, index, &base.index)?.is_empty() {
+        return Err(Error::invalid("index changed during merge"));
+    }
+    let mut updates = Updates::for_image(base);
+    if !staged {
+        fori_diff::tree_to_tree(&store, Some(index), Some(work), |change| {
+            if let Some(item) = change.before {
+                updates.push(change.path, Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
+            }
+            Ok(())
+        })?;
+    }
+    let mut checked = lock.check(ctx, updates)?;
+    if staged && checked.tree(ctx, objects)? != index {
+        return Err(Error::invalid("stash index changed"));
+    }
+    auto_merge(ctx, work, None)?;
+    checked.publish(ctx)
 }
 
 /// The sequencer refreshes once before starting the list. Unlike the

@@ -149,7 +149,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                 current.ok_or_else(|| Error::invalid("am state"))?.finish()?;
                 return Ok(ExitStatus::Success);
             }
-            Action::Continue | Action::Skip => (),
+            Action::Continue | Action::Skip => config(ctx)?,
         }
         if !state.safe(head)? {
             return Err(Error::unsupported("am after moving HEAD"));
@@ -165,9 +165,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
         if opts.action != Action::Start {
             return Err(Error::invalid("Resolve operation not in progress, we are not resuming."));
         }
+        // Hook/configuration refusals must leave a piped mbox unread.
+        config(ctx)?;
         letters = input(ctx, &opts.files)?;
     }
-    config(ctx)?;
     let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if current.is_none() {
         if let Some(id) = head {

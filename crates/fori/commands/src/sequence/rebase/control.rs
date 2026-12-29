@@ -146,6 +146,13 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         action: b"rebase",
         quiet: read(&dir, "quiet")?.is_some(),
         reapply: true,
+        redundant: if read(&dir, "keep_redundant_commits")?.is_some() {
+            super::Redundant::Keep
+        } else if read(&dir, "drop_redundant_commits")?.is_some() {
+            super::Redundant::Drop
+        } else {
+            super::Redundant::Stop
+        },
         force: true,
         ..Default::default()
     };

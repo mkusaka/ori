@@ -2,6 +2,18 @@
 use fori_repo::{Attribute, Attributes, Ignore};
 use std::{env, fs, path::Path, process::Command};
 #[test]
+fn declaration_order_is_stable_across_queries() {
+    let mut attrs = Attributes::new(false);
+    attrs.push(b"", b"[attr]macro zeta -alpha\n* macro binary extra\nx bogus builtin_objectmode=123\n");
+    for name in [b"x", b"y"] {
+        let resolved = attrs.query(name, false);
+        let keys: Vec<_> = resolved.iter().map(|(key, _)| key).collect();
+        assert_eq!(keys, [b"binary".as_slice(), b"diff", b"merge", b"text", b"macro", b"zeta", b"alpha", b"extra"]);
+        assert_eq!(resolved.diagnostics(), ["builtin_objectmode is not a valid attribute name: .gitattributes:3"]);
+    }
+}
+
+#[test]
 fn negative_patterns_warn_once_per_declaration() {
     let mut attrs = Attributes::new(false);
     attrs.push(b"", b"!bad test=no\n\"!quoted\" test=no\n\\!ok test=yes\n!unused\n");

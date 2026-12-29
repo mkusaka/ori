@@ -71,6 +71,7 @@ def remote_track(r):
 def edit_remote(r):
     seed(r)
     yield step('remote', 'add', '--no-tags', 'up', '.')
+    yield step('-c', 'remote.up.tagOpt', 'remote')
     yield step('remote', 'add', 'up', 'duplicate')
     yield step('remote', 'set-url', 'up', 'first')
     yield step('remote', 'set-url', '--add', 'up', 'second')
@@ -510,6 +511,23 @@ def init_templates(r):
     r.setup('-C', '../work', 'fsck', '--full', '--strict')
 
 
+def clone_ssh_arguments(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    script = r.write('../ssh', b'''#!/bin/sh
+echo "$*" >>../ssh-args
+exec git-upload-pack .
+''')
+    script.chmod(0o755)
+    r.env.update(GIT_SSH='../ssh', GIT_SSH_VARIANT='ssh', GIT_TEST_PROTOCOL_VERSION='0')
+    for url, dest, flags in [('fixture:src', 'src', []), ('ssh://fixture:2222/src///.git/', 'other', ['-4']),
+                             ('ssh://user@fixture:2222/', 'fixture', ['-6'])]:
+        yield step('clone', '-q', '--template=', '--ref-format='+refs, *flags, url, *(['other'] if dest=='other' else []))
+        r.setup('-C', dest, 'fsck', '--full', '--strict')
+    assert (r.base/'ssh-args').read_text().splitlines() == ["fixture git-upload-pack 'src'",
+        "-4 -p 2222 fixture git-upload-pack '/src///.git/'", "-6 -p 2222 user@fixture git-upload-pack '/'"]
+
+
 def clone_worktree(r):
     r.write('file', b'incoming\n')
     r.setup('add', 'file')
@@ -711,6 +729,32 @@ def pull_changes(r, ssh=False, unborn=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def pull_rewritten(r, ssh=False):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    if ssh:
+        ssh_script(r)
+    r.setup('remote', 'add', 'origin', 'fixture:../source' if ssh else '../source')
+    r.setup('config', 'branch.main.remote', 'origin')
+    r.setup('config', 'branch.main.merge', 'refs/heads/main')
+    r.write('../source/obsolete', b'removed by upstream rewrite\n')
+    r.setup('-C', '../source', 'add', 'obsolete')
+    r.setup('-C', '../source', 'commit', '-qm', 'obsolete')
+    r.setup('fetch', '-q', 'origin')
+    r.setup('reset', '-q', '--hard', 'origin/main')
+    r.write('local', b'keep this change\n')
+    r.setup('add', 'local')
+    r.setup('commit', '-qm', 'local')
+    r.setup('-C', '../source', 'reset', '-q', '--hard', 'HEAD^')
+    r.write('../source/new', b'replacement\n')
+    r.setup('-C', '../source', 'add', 'new')
+    r.setup('-C', '../source', 'commit', '-qm', 'replacement')
+    yield step('pull', '-q', '--rebase', *(['origin', 'main'] if ssh else []))
+    assert not (r.root/'obsolete').exists() and (r.root/'local').read_bytes() == b'keep this change\n'
+    assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'origin/main')
+    r.setup('fsck', '--full', '--strict')
+
+
 def pull_dirty(r, ssh=False):
     seed(r)
     r.setup('clone', '-q', '--no-local', '.', '../source')
@@ -801,6 +845,12 @@ exit 1
     yield step('push', '--porcelain', 'origin', 'main')
     hook.write_bytes(b'#!/bin/sh\ncat >/dev/null\necho hello >&2\n')
     yield step('push', '--porcelain', 'origin', 'HEAD:main', 'HEAD:next')
+    hook.write_bytes(b'''#!/bin/sh
+cat >/dev/null
+printf '  ERROR: message\\nwarning: test\\nhinting: plain\\nSUCCESS\\n\\033[31mred\\033[m\\033[2K\\007\\n' >&2
+''')
+    yield step('-c', 'color.remote=always', '-c', 'color.remote.error=blue',
+               'push', '--porcelain', 'origin', 'HEAD:refs/heads/keywords')
     hook.unlink()
     r.setup('-C', '../peer', 'config', 'transfer.fsckObjects', 'true')
     # Isolate the intentionally invalid sender from the checked repository.
@@ -854,7 +904,7 @@ if test -f veto; then exit 1; fi
     r.setup('fsck', '--full', '--strict')
 
 
-cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.worktree': clone_worktree, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
+cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
@@ -868,6 +918,7 @@ cases = {'init.environment': init_environment, 'init.formats': init_repo, 'init.
          'fetch.lock-hooks': fetch_lock_hooks, 'fetch.all': fetch_all, 'fetch.legacy': legacy_remote, 'clone.separate': separate_clone, 'clone.recursive': recursive_clone,
          'fetch.dwim': fetch_dwim, 'fetch.lock': fetch_lock, 'fetch.options': fetch_options, 'push.local': push_roundtrip, 'push.ssh': lambda r: push_roundtrip(r, ssh=True),
          'pull.local': pull_changes, 'pull.ssh': lambda r: pull_changes(r, ssh=True),
+         'pull.rewritten': pull_rewritten, 'pull.rewritten-ssh': lambda r: pull_rewritten(r, ssh=True),
          'pull.unborn': lambda r: pull_changes(r, unborn=True), 'pull.unborn-destination': pull_into_unborn,
          'pull.unborn-ignored': lambda r: initial_obstruction(r, ignored=True), 'pull.unborn-untracked': initial_obstruction,
          'fetch.uploadpack': custom_upload,

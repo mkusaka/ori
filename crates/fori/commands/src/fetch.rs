@@ -524,8 +524,39 @@ fn porcelain<H: HashKind>(out: &mut Vec<u8>, flag: u8, old: Id<H>, new: Id<H>, d
     }
 }
 
+fn pretty_ref(name: &[u8]) -> &[u8] {
+    name.strip_prefix(b"refs/remotes/")
+        .or_else(|| name.strip_prefix(b"refs/heads/"))
+        .or_else(|| name.strip_prefix(b"refs/tags/"))
+        .unwrap_or(name)
+}
+
+fn display_url(mut url: &[u8]) -> &[u8] {
+    while let Some(shorter) = url.strip_suffix(b"/") {
+        url = shorter;
+    }
+    if url.len() > 5 { url.strip_suffix(b".git").unwrap_or(url) } else { url }
+}
+
 fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>], url: &[u8]) {
     let mut displayed = false;
+    // Git builtin/fetch.c:refcol_width excludes long lines and updates
+    // without a destination from the width estimate.
+    let mut width = 10;
+    if !opts.porcelain && !opts.quiet {
+        let columns = std::env::var("COLUMNS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(80);
+        for row in rows {
+            if let Some(dst) = row.dest
+                && row.source != b"HEAD"
+                && (opts.verbose || row.action != Action::Same)
+            {
+                let len = pretty_ref(row.source).len();
+                if 25 + len + pretty_ref(dst.as_bytes()).len() < columns {
+                    width = width.max(len);
+                }
+            }
+        }
+    }
     for row in rows {
         if row.action == Action::Same && !opts.verbose || row.dest.is_none() && opts.no_head && !opts.dry_run {
             continue;
@@ -537,7 +568,7 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
         } else if !opts.quiet {
             let mut err = io::stderr().lock();
             if !displayed {
-                let _ = writeln!(err, "From {}", String::from_utf8_lossy(url));
+                let _ = writeln!(err, "From {}", String::from_utf8_lossy(display_url(url)));
                 displayed = true;
             }
             let (kind, source) = if let Some(short) = row.source.strip_prefix(b"refs/heads/") {
@@ -557,14 +588,10 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
                 Action::Reject => "[rejected]",
                 Action::Advance | Action::Replace => "",
             };
-            let dst = dst
-                .strip_prefix(b"refs/remotes/")
-                .or_else(|| dst.strip_prefix(b"refs/heads/"))
-                .or_else(|| dst.strip_prefix(b"refs/tags/"))
-                .unwrap_or(dst);
+            let dst = pretty_ref(dst);
             let _ = writeln!(
                 err,
-                " {} {summary:<17} {:<10} -> {}",
+                " {} {summary:<17} {:<width$} -> {}",
                 char::from(flag),
                 String::from_utf8_lossy(source),
                 String::from_utf8_lossy(dst)
@@ -573,7 +600,7 @@ fn report<H: HashKind>(out: &mut Vec<u8>, opts: &Options, rows: &[Update<'_, H>]
     }
 }
 
-fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], mut url: &[u8], append: bool) -> Result<()> {
+fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], url: &[u8], append: bool) -> Result<()> {
     let dir = &ctx.repo.layout.git_dir;
     let path = dir.join("FETCH_HEAD");
     let mut file = TempFile::new(dir, FileMode::Normal)?;
@@ -588,10 +615,7 @@ fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], mut url: &
             Err(e) => return Err(Error::io("inspect", &path, e)),
         }
     }
-    while let Some(shorter) = url.strip_suffix(b"/") {
-        url = shorter;
-    }
-    let url = url.strip_suffix(b".git").unwrap_or(url);
+    let url = display_url(url);
     let mut data = Vec::new();
     let mut output = io::BufWriter::new(file.file_mut());
     for row in rows.iter().filter(|r| r.entry != Entry::Tracking) {

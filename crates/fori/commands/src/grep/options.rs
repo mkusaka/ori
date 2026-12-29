@@ -263,13 +263,19 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
     p.opts.line = config.boolean("grep.linenumber", false)?;
     p.opts.column = config.boolean("grep.column", false)?;
     p.settings.utf = super::utf_locale();
-    p.settings.syntax = match config.get("grep.patterntype") {
+    let pattern_type = match config.raw("grep.patterntype") {
+        Some(None) => return Err(Error::invalid("missing value for 'grep.patterntype'")),
+        other => other.flatten(),
+    };
+    p.settings.syntax = match pattern_type {
         None | Some(b"default") if config.boolean("grep.extendedregexp", false)? => Syntax::Extended,
         None | Some(b"default" | b"basic") => Syntax::Basic,
         Some(b"extended") => Syntax::Extended,
         Some(b"fixed") => Syntax::Fixed,
         Some(b"perl") => Syntax::Perl,
-        _ => return Err(Error::unsupported("grep.patternType")),
+        Some(value) => {
+            return Err(Error::invalid(format!("bad grep.patterntype argument: {}", String::from_utf8_lossy(value))));
+        }
     };
     let mut args = args.iter();
     while let Some(arg) = args.as_slice().first() {
@@ -310,6 +316,21 @@ pub(super) fn parse(config: &fori_repo::Config, cwd: &Path, args: &[OsString]) -
         }
     }
     p.finish(args.as_slice())
+}
+
+#[test]
+fn expression_groups() -> Result<()> {
+    let config = fori_repo::Config::default();
+    let cwd = Path::new(".");
+    assert!(parse(&config, cwd, &[OsString::from("(")]).is_err());
+    let args = ["--column", "--not", "(", "--not", "-e", "foo", "--or", "--not", "-e", "baz", ")"].map(OsString::from);
+    let opts = parse(&config, cwd, &args)?;
+    let body = b"foo\nbaz\nx foo baz\n";
+    let candidate = opts.candidate(body).ok_or_else(|| Error::invalid("excluded nested expression"))?;
+    let mut result = super::Matches::default();
+    opts.search(candidate, b"a", super::FileKind::default(), &mut result)?;
+    assert_eq!(result.bytes, b"a:3:x foo baz\n");
+    Ok(())
 }
 
 #[test]

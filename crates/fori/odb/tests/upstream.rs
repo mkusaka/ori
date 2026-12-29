@@ -402,6 +402,7 @@ impl std::io::Read for One<'_> {
 }
 fn receive<H: HashKind>(pack: &[u8]) -> Test {
     let oracle = Repo::new::<H>("oracle")?;
+    fs::remove_dir(oracle.objects().join("pack"))?;
     oracle.git(&["index-pack", "--stdin", "--rev-index"], pack);
     let unpacked = Repo::new::<H>("unpacked")?;
     let loose = ObjectStore::<H>::open(unpacked.objects(), &Default::default())?;
@@ -421,6 +422,7 @@ fn receive<H: HashKind>(pack: &[u8]) -> Test {
         ObjectStore::<H>::open(target.objects(), &StoreOptions { delta_cache_bytes: Some(0), ..Default::default() })?;
     let opts = fori_odb::ReceiveOptions::default();
     let strict = fori_odb::ReceiveOptions { strict: true, ..Default::default() };
+    fs::remove_dir(&dir)?;
     let received = store.receive(One(pack), &strict)?;
     let verified = received.verify(&mut &store)?;
     assert!(fs::read_dir(&dir)?.flatten().all(|e| e.path().extension().is_none()));

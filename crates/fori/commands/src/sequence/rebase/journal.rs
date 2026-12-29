@@ -62,6 +62,7 @@ impl Journal {
         let mut text = Vec::new();
         let mut ends = Vec::new();
         let mut scratch = Vec::new();
+        let mut parent = Vec::new();
         for (i, &step) in ids.iter().enumerate() {
             let id = step.id;
             objects.read(&id, &mut scratch)?;
@@ -70,6 +71,11 @@ impl Journal {
             text.extend_from_slice(id.hex().as_bytes());
             text.extend_from_slice(b" # ");
             text.extend_from_slice(message::subject(commit.message()));
+            if let Some(id) = commit.parents().next()
+                && revision::tree(objects, id, &mut parent)? == commit.tree
+            {
+                text.extend_from_slice(b" # empty");
+            }
             text.push(b'\n');
             ends.push(text.len());
             if let Some(names) = branches.get(&id) {
@@ -222,8 +228,12 @@ impl Journal {
         if request.signoff {
             write(ctx, "signoff", b"--signoff\n")?;
         }
+        match request.redundant {
+            super::Redundant::Drop => write(ctx, "drop_redundant_commits", b"")?,
+            super::Redundant::Keep => write(ctx, "keep_redundant_commits", b"")?,
+            super::Redundant::Stop => (),
+        }
         if !request.interactive {
-            write(ctx, if request.exec.is_empty() { "drop_redundant_commits" } else { "keep_redundant_commits" }, b"")?;
             write(ctx, "git-rebase-todo.backup", &self.text)?;
         }
         Ok(())

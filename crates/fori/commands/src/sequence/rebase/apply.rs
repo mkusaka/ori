@@ -54,7 +54,6 @@ impl<H: HashKind> Session<'_, H> {
         let mut rewritten = read(dir, "rewritten")?.unwrap_or_default();
         let minimum = revision::minimum(&ctx.repo.config, objects)?;
         let hex = onto.hex();
-        let short = revision::abbreviated(objects, onto, &hex, minimum)?;
         let mut raw = Vec::new();
         objects.read(&source, &mut raw)?;
         let commit = Commit::<H>::parse(&raw)?;
@@ -162,13 +161,14 @@ impl<H: HashKind> Session<'_, H> {
         state::state(ctx, "rebase-apply/rewritten", &rewritten)?;
         let _ = ctx.hook(Hook::Rebased(&rewritten));
         if branch != b"detached HEAD" {
-            let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", short].concat();
+            let log = [b"rebase (finish): ".as_slice(), branch, b" onto ", hex.as_bytes()].concat();
             update(ctx, refs, branch, Expected::Id(original), Change::Set(tip), &log)?;
             let log = [b"rebase (finish): returning to ".as_slice(), branch].concat();
             update(ctx, refs, b"HEAD", Expected::Id(tip), Change::Symbolic(RefName::new(branch)?), &log)?;
         }
         state::operation_head(ctx, refs, b"REBASE_HEAD", None)?;
-        state::finish_merge(ctx, refs)?;
+        // finish_rebase deletes the ref, not am's MERGE_LABELS file.
+        state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
         fs::remove_dir_all(dir).map_err(|e| Error::io("remove", dir, e))?;
         Ok(ExitStatus::Success)
     }

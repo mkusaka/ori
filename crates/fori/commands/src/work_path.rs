@@ -14,6 +14,14 @@ pub(super) struct Parent<'a> {
 }
 
 pub(super) fn parent<'a>(root: &Path, name: &'a [u8]) -> Result<Parent<'a>> {
+    open_parent(root, name, None)
+}
+
+pub(super) fn destination<'a>(root: &Path, name: &'a [u8], source: &[u8]) -> Result<Parent<'a>> {
+    open_parent(root, name, Some(source))
+}
+
+fn open_parent<'a>(root: &Path, name: &'a [u8], source: Option<&[u8]>) -> Result<Parent<'a>> {
     RepoPath::new(name)?;
     let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::DIRECTORY | OFlags::NOFOLLOW;
     let mut dir = fs::open(root, flags, Mode::empty()).map_err(|e| Error::io("open worktree", root, e.into()))?;
@@ -21,7 +29,27 @@ pub(super) fn parent<'a>(root: &Path, name: &'a [u8]) -> Result<Parent<'a>> {
     let leaf = OsStr::from_bytes(parts.next_back().ok_or_else(|| Error::invalid("empty path"))?);
     for part in parts {
         let sub = OsStr::from_bytes(part);
-        dir = fs::openat(&dir, sub, flags, Mode::empty()).map_err(|e| Error::io("open directory", sub, e.into()))?;
+        dir = fs::openat(&dir, sub, flags, Mode::empty()).map_err(|e| {
+            if let Some(source) = source
+                && matches!(e, Errno::NOENT | Errno::NOTDIR | Errno::LOOP)
+            {
+                // O_NOFOLLOW on a symlink can produce either ELOOP or ENOTDIR.
+                // Inspect the failed component only for the diagnostic.
+                let kind =
+                    fs::statat(&dir, sub, AtFlags::SYMLINK_NOFOLLOW).map(|s| fs::FileType::from_raw_mode(s.st_mode));
+                let reason = match kind {
+                    Ok(fs::FileType::Symlink) => "destination is beyond a symbolic link",
+                    Ok(_) => "destination is not a directory",
+                    Err(_) => "destination directory does not exist",
+                };
+                return Error::invalid(format!(
+                    "{reason}, source={}, destination={}",
+                    String::from_utf8_lossy(source),
+                    String::from_utf8_lossy(name)
+                ));
+            }
+            Error::io("open directory", sub, e.into())
+        })?;
     }
     Ok(Parent { dir, leaf })
 }

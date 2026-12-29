@@ -52,6 +52,13 @@ fn refuses_path_escape_and_symlinks() -> Result<()> {
     assert!(files::write(&dir, b"link/out", None, Some((b"x", 0o100644))).is_err());
     assert!(!dir.join("out").exists());
     assert!(files::stat(&dir, b"link").is_err());
+    let reject = dir.join("f.rej");
+    std::os::unix::fs::symlink("absent", &reject).map_err(|e| Error::io("symlink", &reject, e))?;
+    let identity = files::reject_target(&dir, b"f.rej")?;
+    files::write(&dir, b"f.rej", identity, Some((b"reject", 0o100644)))?;
+    assert!(!dir.join("absent").exists());
+    assert!(!reject.is_symlink());
+    assert_eq!(std::fs::read(&reject).map_err(|e| Error::io("read", &reject, e))?, b"reject");
     std::fs::remove_dir_all(&dir).map_err(|e| Error::io("remove", dir, e))
 }
 #[test]

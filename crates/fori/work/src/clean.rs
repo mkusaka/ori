@@ -11,7 +11,10 @@ use rustix::{
     fs::{self, AtFlags, Mode, OFlags},
     io::Errno,
 };
-use std::{fs::File, io::Read};
+use std::{
+    fs::File,
+    io::{Read, Write},
+};
 
 pub struct Cleaned {
     pub filter_ran: bool,
@@ -24,6 +27,7 @@ pub struct Cleaner<'a, H: HashKind, F = Reader<H>> {
     filters: crate::process::Filters,
     conversion: &'a fori_repo::Conversion,
     writing: bool,
+    symlinks: Vec<std::path::PathBuf>,
     repo: &'a Repository,
     index: Cursor<'a, H>,
     attrs: Attributes,
@@ -46,6 +50,7 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             filters: Default::default(),
             conversion: &repo.policies()?.conversion,
             writing: false,
+            symlinks: Vec::new(),
             repo,
             index: index.cursor(),
             attrs: Attributes::open(repo)?,
@@ -76,8 +81,11 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
                     file.take(LIMIT).read_to_end(&mut data).map_err(|e| Error::io("read", ".gitattributes", e))?;
                 }
             }
-            Err(Errno::NOENT | Errno::LOOP) => {
+            Err(err @ (Errno::NOENT | Errno::LOOP)) => {
                 let file = path(base).join(".gitattributes");
+                if err == Errno::LOOP {
+                    self.symlinks.push(file.clone());
+                }
                 if let Some(entry) = self.index.get(file.as_os_str().as_encoded_bytes(), 0)? {
                     (self.blobs)(&entry.id, &mut data)?;
                 }
@@ -85,6 +93,9 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
             Err(e) => return Err(Error::io("open", ".gitattributes", e.into())),
         }
         self.attrs.push(base, &data);
+        if self.writing {
+            self.warn_attributes();
+        }
         Ok(())
     }
     fn fd(&self) -> Result<&OwnedFd> {
@@ -127,9 +138,18 @@ impl<'a, H: HashKind, F: FnMut(&Id<H>, &mut Vec<u8>) -> Result<()>> Cleaner<'a, 
         }
         Ok(Some(stat))
     }
+    fn warn_attributes(&mut self) {
+        for diagnostic in self.attrs.take_diagnostics() {
+            let _ = writeln!(std::io::stderr(), "{diagnostic}");
+        }
+    }
+    pub fn take_attribute_symlinks(&mut self) -> Vec<std::path::PathBuf> {
+        std::mem::take(&mut self.symlinks)
+    }
     #[must_use]
     pub fn for_add(mut self) -> Self {
         self.writing = true;
+        self.warn_attributes();
         self
     }
     pub fn attributes(&mut self, name: &[u8], directory: bool) -> Result<fori_repo::Resolved<'_>> {

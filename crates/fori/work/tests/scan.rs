@@ -115,6 +115,25 @@ fn porcelain() {
     }
     let repo = Repository::discover(Path::new("."), &[]).unwrap();
     assert_eq!(fori_core::file_threads(index.len()), 1);
+    for dir in ["tracked/empty", "blank/leaf", "hidden", "occupied"] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write("occupied/ignored", []).unwrap();
+    fs::write(".gitignore", b"hidden/\nignored\n").unwrap();
+    for mode in [Untracked::All, Untracked::Unfiltered] {
+        let (files, empty) = fori_work::scan_with_empty(&repo, &index, mode).unwrap();
+        let mut expected = vec![b"blank/leaf".as_slice(), b"tracked/empty"];
+        if mode == Untracked::Unfiltered {
+            expected.insert(1, b"hidden");
+        }
+        assert_eq!(empty.iter().collect::<Vec<_>>(), expected);
+        assert!(files.untracked.iter().eq(scan(&repo, &index, mode).unwrap().untracked.iter()));
+    }
+    fs::remove_dir_all("blank").unwrap();
+    fs::remove_dir_all("occupied").unwrap();
+    fs::remove_dir("tracked/empty").unwrap();
+    fs::remove_dir("hidden").unwrap();
+    fs::remove_file(".gitignore").unwrap();
     let mut folders = std::collections::BTreeSet::new();
     let mut seed = 9382u32;
     for i in 0..75 {

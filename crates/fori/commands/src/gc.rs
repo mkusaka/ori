@@ -90,7 +90,7 @@ fn start(
 
 // Git's approximate loose count samples one fanout and rounds the threshold
 // up to the next multiple of 256. Kept packs don't count toward a full GC.
-fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
+pub(super) fn automatic<H: HashKind>(ctx: &Context<'_>) -> Result<Option<bool>> {
     let root = &ctx.repo.layout.objects_dir;
     let cfg = &ctx.repo.config;
     let threshold = usize::try_from(cfg.integer("gc.auto", 6700)?).unwrap_or(0);
@@ -196,6 +196,11 @@ fn finish_collection<H: HashKind>(
     old_log: Option<Stamp>,
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
+    // Filtering can put the only copy of an object in a different store.
+    // Refuse before acquiring locks or expiring any reflog.
+    if cfg.get("gc.repackfilter").is_some() || cfg.get("gc.repackfilterto").is_some() {
+        return Err(Error::unsupported("filtered gc repack"));
+    }
     if cfg.get("gc.bigpackthreshold").is_some()
         || cfg.get("gc.maxcruftsize").is_some()
         || cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft"))

@@ -329,7 +329,17 @@ impl Batch<'_> {
                     } else if let Some(s) = input.strip_prefix(b"info ") {
                         (false, s)
                     } else {
-                        return Err(Error::invalid("invalid batch command"));
+                        let text = String::from_utf8_lossy(&input);
+                        let reason = match input.as_slice() {
+                            [] => "empty command in input".into(),
+                            [c, ..] if c.is_ascii_whitespace() => format!("whitespace before command: '{text}'"),
+                            b"flush" => "flush is only for --buffer mode".into(),
+                            s if s.starts_with(b"flush") => "flush takes no arguments".into(),
+                            s if s.starts_with(b"info") => "info requires arguments".into(),
+                            s if s.starts_with(b"contents") => "contents requires arguments".into(),
+                            _ => format!("unknown command: '{text}'"),
+                        };
+                        return Err(Error::invalid(reason));
                     }
                 }
             };

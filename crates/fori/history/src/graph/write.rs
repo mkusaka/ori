@@ -54,6 +54,12 @@ impl<H: HashKind> Graph<H> {
         Ok(Generation { level: u32::try_from(raw.generation).map_err(|_| invalid())?, date })
     }
 
+    /// Test an automatic write threshold without sorting commits, computing
+    /// generations, or walking past the requested number of new commits.
+    pub fn needs_layer(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&Self>, limit: usize) -> Result<bool> {
+        Ok(Plan::discover(store, tips, base, limit)?.rows.len() >= limit)
+    }
+
     pub fn has_changed_paths(&self) -> bool {
         self.layers.iter().any(|layer| !layer.chunks.filters.is_empty())
     }
@@ -104,12 +110,15 @@ impl<'a, H: HashKind> Plan<'a, H> {
         Ok(pos)
     }
 
-    fn collect(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>) -> Result<Self> {
+    fn discover(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>, limit: usize) -> Result<Self> {
         let start = base.and_then(|graph| graph.layers.last()).map_or(0, |layer| layer.end);
         let mut plan = Self { base, start, rows: Vec::new(), edges: Vec::new(), order: Vec::new() };
         let mut slots = HashMap::new();
         for &tip in tips {
             plan.intern(&mut slots, tip)?;
+            if plan.rows.len() >= limit {
+                return Ok(plan);
+            }
         }
         let mut reader = store.reader();
         let mut buf = Vec::new();
@@ -120,17 +129,28 @@ impl<'a, H: HashKind> Plan<'a, H> {
             }
             let first = plan.edges.len();
             let commit = Commit::<H>::collect(&buf, |parent| {
+                if plan.rows.len() >= limit {
+                    return Ok(());
+                }
                 let slot = plan.intern(&mut slots, parent)?;
                 plan.edges.push(slot);
                 Ok(())
             })?;
+            if plan.rows.len() >= limit {
+                return Ok(plan);
+            }
             let row = plan.rows.get_mut(cursor).ok_or_else(invalid)?;
             row.tree = commit.tree;
             row.time = commit.time;
             row.parents = first..plan.edges.len();
             cursor += 1;
         }
-        drop(slots);
+        Ok(plan)
+    }
+
+    fn collect(store: &ObjectStore<H>, tips: &[Id<H>], base: Option<&'a Graph<H>>) -> Result<Self> {
+        let mut plan = Self::discover(store, tips, base, usize::MAX)?;
+        let start = plan.start;
         plan.order = (0..plan.rows.len()).collect();
         plan.order.sort_unstable_by_key(|&i| plan.rows.get(i).map(|row| row.id));
         for (rank, &i) in plan.order.iter().enumerate() {

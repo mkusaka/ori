@@ -56,7 +56,10 @@ fn parse(args: &[OsString]) -> Result<Option<Options<'_>>> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let Some(o) = parse(args)? else { return Ok(ExitStatus::Usage) };
+    // Git consults the size threshold only for regular-file inputs,
+    // not for streaming stdin or a device such as /dev/null.
     if let Some(value) = ctx.repo.config.get("core.bigfilethreshold")
+        && (o.paths || o.files.iter().any(|name| ctx.cwd.join(OsStr::from_bytes(name)).is_file()))
         && ctx.repo.config.integer("core.bigfilethreshold", 0)? < 0
     {
         return Err(Error::invalid(format!(

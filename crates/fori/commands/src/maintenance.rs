@@ -12,6 +12,7 @@ enum Task {
     Graph,
     Loose,
     Geometric,
+    Incremental,
     PackRefs,
     Expire,
     Gc,
@@ -22,10 +23,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if action == "register" || action == "unregister" {
         return register::run(ctx, rest, action == "unregister");
     }
-    if action != "run" {
+    let query = action == "is-needed";
+    if action != "run" && !query {
         return Err(Error::unsupported("maintenance subcommand"));
     }
-    let (child, rest) = background::enter(rest)?;
+    let (child, rest) = if query { (false, rest) } else { background::enter(rest)? };
     let mut detach = false;
     let mut auto = false;
     let mut quiet = true;
@@ -41,15 +43,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 auto = false;
                 continue;
             }
-            b"--quiet" => {
+            b"--quiet" if !query => {
                 quiet = true;
                 continue;
             }
-            b"--no-quiet" => {
+            b"--no-quiet" if !query => {
                 quiet = false;
                 continue;
             }
-            b"--detach" | b"--no-detach" => {
+            b"--detach" | b"--no-detach" if !query => {
                 detach = arg == "--detach";
                 continue;
             }
@@ -62,6 +64,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Some(t) if t.eq_ignore_ascii_case(b"pack-refs") => Task::PackRefs,
             Some(t) if t.eq_ignore_ascii_case(b"loose-objects") => Task::Loose,
             Some(t) if t.eq_ignore_ascii_case(b"geometric-repack") => Task::Geometric,
+            Some(t) if query && t.eq_ignore_ascii_case(b"incremental-repack") => Task::Incremental,
             Some(t) if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
             Some(t) if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
             _ => return Err(Error::unsupported("maintenance task or option")),
@@ -71,11 +74,21 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         tasks.push(task);
     }
+    if query && !auto {
+        return Ok(ExitStatus::Success);
+    }
     if tasks.is_empty() {
         tasks = configured(ctx)?;
-        if tasks.is_empty() {
-            return Ok(ExitStatus::Success);
-        }
+    }
+    if query {
+        let due = match ctx.repo.layout.format {
+            fori_core::Format::Sha1 => needed::<fori_core::Sha1>(ctx, &tasks)?,
+            fori_core::Format::Sha256 => needed::<fori_core::Sha256>(ctx, &tasks)?,
+        };
+        return Ok(if due { ExitStatus::Success } else { ExitStatus::Failure });
+    }
+    if tasks.is_empty() {
+        return Ok(ExitStatus::Success);
     }
     if detach && !child && tasks.iter().any(|t| matches!(t, Task::Graph | Task::Gc | Task::Loose | Task::Geometric)) {
         return background::spawn(ctx, "maintenance", rest);
@@ -85,6 +98,55 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         fori_core::Format::Sha1 => dispatch::<fori_core::Sha1>(ctx, run, &tasks),
         fori_core::Format::Sha256 => dispatch::<fori_core::Sha256>(ctx, run, &tasks),
     }
+}
+
+fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<bool> {
+    let cfg = &ctx.repo.config;
+    let root = &ctx.repo.layout.objects_dir;
+    for task in tasks {
+        let due = match task {
+            Task::Graph => match graph_limit(ctx, true)? {
+                Some(limit) => commit_graph::needed::<H>(ctx, limit)?,
+                None => false,
+            },
+            Task::Expire => expire_due::<H>(ctx)?,
+            Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
+            Task::Geometric => crate::repack::geometric_due::<H>(ctx, true)?.is_some(),
+            Task::Loose => {
+                let limit = cfg.integer("maintenance.loose-objects.auto", 100)?;
+                let mut count = 0i64;
+                if limit > 0 {
+                    crate::count_objects::loose_files::<H>(root, |_, id| {
+                        count = count.saturating_add(i64::from(id.is_some()));
+                        Ok(())
+                    })?;
+                }
+                limit != 0 && count >= limit
+            }
+            Task::Incremental => {
+                let limit = cfg.integer("maintenance.incremental-repack.auto", 10)?;
+                if !cfg.boolean("core.multipackindex", true)? || limit == 0 {
+                    continue;
+                }
+                if limit < 0 {
+                    return Ok(true);
+                }
+                let store = ctx.objects::<H>()?;
+                let mut count = 0i64;
+                for dir in store.dirs() {
+                    let indexed = store.visit_multi_pack_index(dir, |_, _| ())?;
+                    let packs = crate::prune_packed::midx_catalogs::<H>(&dir.join("pack"))?;
+                    count = count.saturating_add(packs.len().saturating_sub(indexed.len()) as i64);
+                }
+                count >= limit
+            }
+            Task::PackRefs => return Err(Error::unsupported("pack-refs auto query")),
+        };
+        if due {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: bool) -> Result<ExitStatus> {

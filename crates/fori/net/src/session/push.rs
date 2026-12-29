@@ -1,4 +1,5 @@
 //! receive-pack v0: no replay, even if the final response is lost.
+mod diagnostics;
 mod sideband;
 use super::{Session, line};
 use crate::{
@@ -6,6 +7,7 @@ use crate::{
     packet::{Packet, Reader},
     unsupported,
 };
+pub use diagnostics::{Controls, Diagnostics};
 use fori_core::{HashKind, Id};
 use std::{
     collections::HashMap,
@@ -83,7 +85,17 @@ impl<H: HashKind> Session<H> {
     /// Once writing begins the child owns the outcome. A failure here may
     /// mean that the peer committed, so callers must not retry this request.
     pub fn push(
+        self,
+        changes: &[Update<'_, H>],
+        atomic: bool,
+        write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
+    ) -> io::Result<Vec<Status>> {
+        self.push_with(Diagnostics::default(), changes, atomic, write_pack)
+    }
+
+    pub fn push_with(
         mut self,
+        diagnostics: Diagnostics,
         changes: &[Update<'_, H>],
         atomic: bool,
         write_pack: impl FnOnce(&mut ChildStdin) -> io::Result<()>,
@@ -129,7 +141,7 @@ impl<H: HashKind> Session<H> {
         }
         let input = BufReader::new(&mut self.upload.output);
         let statuses = if self.caps.sideband {
-            let mut stream = sideband::Sideband::new(input, io::stderr().lock());
+            let mut stream = sideband::Sideband::new(input, io::stderr().lock(), diagnostics);
             let statuses = report(&mut stream, changes)?;
             stream.finish()?;
             statuses

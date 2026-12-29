@@ -6,6 +6,7 @@ use fori_refs::{Files, RefName, RefStore, Resolved};
 use fori_repo::{Layout, RefStorage};
 
 pub(super) mod push;
+mod reflog;
 
 pub(super) fn refs<H: HashKind>(layout: &Layout) -> Result<Box<dyn RefStore<H>>> {
     refs_with_sync(layout, false)
@@ -87,8 +88,9 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
     };
     let store = refs::<H>(&ctx.repo.layout)?;
     let (name, log) = if let Some((branch, suffix)) = name.strip_suffix(b"}").and_then(|s| {
-        let mut parts = s.splitn(2, |c| *c == b'{');
-        Some((parts.next()?, parts.next()?))
+        let mut parts = s.rsplitn(2, |c| *c == b'{');
+        let suffix = parts.next()?;
+        Some((parts.next()?, suffix))
     }) {
         let branch = branch.strip_suffix(b"@").ok_or_else(missing)?;
         let push = suffix.eq_ignore_ascii_case(b"p") || suffix.eq_ignore_ascii_case(b"push");
@@ -96,26 +98,52 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
             let current;
             let branch = if matches!(branch, b"" | b"HEAD") {
                 current = store.resolve(RefName::new(b"HEAD")?)?;
-                current.name.strip_prefix(b"refs/heads/").ok_or_else(missing)?
+                current
+                    .name
+                    .strip_prefix(b"refs/heads/")
+                    .ok_or_else(|| Error::invalid("HEAD does not point to a branch"))?
             } else {
-                branch.strip_prefix(b"refs/heads/").unwrap_or(branch)
+                // The selector takes a branch name, not a fully qualified ref.
+                branch
             };
             let target = if push {
                 push::target(&ctx.repo.config, branch)?
             } else {
-                crate::for_each_ref::tracking::read(&ctx.repo.config)?
-                    .into_iter()
-                    .find(|t| t.branch == branch && !t.target.is_empty())
-                    .ok_or_else(missing)?
-                    .target
+                let tracking = crate::for_each_ref::tracking::read(&ctx.repo.config)?;
+                let Some(record) = tracking.into_iter().find(|t| t.branch == branch) else {
+                    let local = [b"refs/heads/".as_slice(), branch].concat();
+                    let label = String::from_utf8_lossy(branch);
+                    let message = if store.resolve(RefName::new(&local)?)?.id.is_none() {
+                        format!("no such branch: '{label}'")
+                    } else {
+                        format!("no upstream configured for branch '{label}'")
+                    };
+                    return Err(Error::invalid(message));
+                };
+                if record.target.is_empty() {
+                    return Err(Error::invalid(format!(
+                        "upstream branch '{}' not stored as a remote-tracking branch",
+                        String::from_utf8_lossy(record.merge)
+                    )));
+                }
+                record.target
             };
             let target = store.resolve(RefName::new(&target)?)?;
             return Ok(Revision { id: target.id.ok_or_else(missing)?, name: Some(target.name), mode: None });
         }
-        if !suffix.iter().all(u8::is_ascii_digit) {
-            return Err(Error::unsupported("reflog date or selector"));
+        let selector = reflog::Selector::parse(suffix)?;
+        if branch.ends_with(b"}") {
+            // Resolve one branch shorthand before consulting its reflog. Do
+            // not recurse through an unbounded chain of user selectors.
+            if branch.iter().filter(|&&c| c == b'{').count() != 1 {
+                return Err(missing());
+            }
+            let prior = base::<H>(ctx, branch)?;
+            let full = prior.name.ok_or_else(missing)?;
+            let id = selector.select(&store.reflog(RefName::new(&full)?)?, prior.id, branch, &full)?;
+            return Ok(Revision { id, name: None, mode: None });
         }
-        (branch, Some(number(suffix)?))
+        (branch, Some(selector))
     } else {
         (name, None)
     };
@@ -143,16 +171,9 @@ fn base<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Revision<H>> {
         let Ok(reference) = RefName::new(candidate) else { continue };
         let resolved = store.resolve(reference)?;
         let Some(mut id) = resolved.id else { continue };
-        if let Some(n) = log {
+        if let Some(selector) = log {
             let log_ref = if name.is_empty() { RefName::new(&resolved.name)? } else { reference };
-            let log = store.reflog(log_ref)?;
-            id = log.at_index(n).ok_or_else(|| {
-                Error::invalid(format!(
-                    "log for '{}' only has {} entries",
-                    String::from_utf8_lossy(&resolved.name),
-                    log.entries().count()
-                ))
-            })?;
+            id = selector.select(&store.reflog(log_ref)?, id, name, &resolved.name)?;
         }
         return Ok(Revision { id, name: log.is_none().then_some(resolved.name), mode: None });
     }
@@ -302,7 +323,20 @@ fn search<H: HashKind>(
 }
 
 pub(super) fn resolve<H: HashKind>(ctx: &Context<'_>, arg: &[u8]) -> Result<Revision<H>> {
-    let mut parts = arg.splitn(2, |b| *b == b':');
+    // Colons within a reflog clock or a subject search are not tree paths.
+    let mut braced = false;
+    let mut parts = arg.splitn(2, |&b| match b {
+        b'{' => {
+            braced = true;
+            false
+        }
+        b'}' => {
+            braced = false;
+            false
+        }
+        b':' => !braced,
+        _ => false,
+    });
     let spec = parts.next().ok_or_else(missing)?;
     let path = parts.next();
     if spec.is_empty() {

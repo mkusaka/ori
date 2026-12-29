@@ -138,6 +138,19 @@ fn write_new(file: &Path, bytes: &[u8]) -> Result<()> {
     temp.persist_new(file)
 }
 
+// As with --exec-path, derive the installation prefix from this binary.
+// A template can install executable hooks: never search PATH or the source
+// repository for it. Unpacked builds can supply GIT_TEMPLATE_DIR.
+fn installed_template() -> Option<PathBuf> {
+    let exe = env::current_exe().ok()?;
+    let bin = exe.parent()?;
+    if !bin.ends_with("bin") {
+        return None;
+    }
+    let template = bin.parent()?.join("share/git-core/templates");
+    template.is_dir().then_some(template)
+}
+
 fn copy_template(source: &Path, dest: &Path) -> Result<()> {
     for entry in fs::read_dir(source).map_err(|e| Error::io("read template", source, e))? {
         let entry = entry.map_err(|e| Error::io("read template", source, e))?;
@@ -434,7 +447,8 @@ impl Options<'_> {
             .template
             .map(Path::to_owned)
             .or_else(|| env::var_os("GIT_TEMPLATE_DIR").map(PathBuf::from))
-            .or(config.path("init.templatedir")?);
+            .or(config.path("init.templatedir")?)
+            .or_else(installed_template);
         if let Some(dir) = &template
             && !dir.as_os_str().is_empty()
             && let Ok(source) = cwd.join(dir).canonicalize()

@@ -476,13 +476,13 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
         eprintln!("error: {err}");
         inventory.errors |= 8;
     }
-    let mut log_names = Vec::new();
+    let mut names = Names::default();
     if tips.is_empty() {
-        log_names = reference_roots(ctx, &dirs, opts.logs, |id, source| snapshot.push((id, source)))?;
+        collect_roots(ctx, &dirs, opts.logs, Some(&mut names), |id, source| snapshot.push((id, source)))?;
     } else {
         for arg in tips {
             match revision::resolve::<H>(ctx, arg) {
-                Ok(tip) => snapshot.push((tip.id, Root::Reference)),
+                Ok(tip) => snapshot.push((tip.id, Root::Argument)),
                 Err(err) => inventory.corrupt(err),
             }
         }
@@ -519,8 +519,7 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             if let Root::Log(slot) = source
                 && !inventory.nodes.get(id).is_some_and(|node| node.present)
             {
-                let name = log_names.get(*slot).map_or(b"".as_slice(), Vec::as_slice);
-                eprintln!("error: {}: invalid reflog entry {id}", String::from_utf8_lossy(name));
+                eprintln!("error: {}: invalid reflog entry {id}", names.get(*slot));
                 inventory.errors |= 2;
                 return false;
             }
@@ -536,7 +535,11 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
             node.present = store.contains(&id)?;
         }
         if !node.present {
-            eprintln!("error: invalid reference to {id}");
+            match source {
+                Root::Argument => eprintln!("error: invalid reference to {id}"),
+                Root::Log(slot) => eprintln!("error: {}: invalid reflog entry {id}", names.get(slot)),
+                Root::Reference(slot) => eprintln!("error: {}: invalid sha1 pointer {id}", names.get(slot)),
+            }
             inventory.errors |= 2;
             continue;
         };
@@ -550,8 +553,11 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
                 }
             }
         }
-        if matches!(source, Root::Branch) && node.kind != Some(ObjectKind::Commit) {
-            eprintln!("error: branch points to non-commit {id}");
+        if node.kind != Some(ObjectKind::Commit)
+            && let Root::Reference(slot) = source
+            && names.get(slot).starts_with("refs/heads/")
+        {
+            eprintln!("error: {}: not a commit", names.get(slot));
             inventory.errors |= 8;
         }
         have_refs |= !matches!(source, Root::Log(_));
@@ -662,35 +668,62 @@ pub(super) fn worktree_refs<H: HashKind>(layout: &Layout, dir: &Path) -> Box<dyn
 
 #[derive(Clone, Copy)]
 pub(super) enum Root {
-    Branch,
-    Reference,
+    Argument,
+    Reference(usize),
     Log(usize),
+}
+
+// Keep diagnostic names in one buffer, shared by all entries of each log.
+// Reachability-only callers need no copies of the names.
+#[derive(Default)]
+struct Names(Vec<u8>);
+impl Names {
+    fn add(&mut self, name: &[u8]) -> usize {
+        let start = self.0.len();
+        self.0.extend_from_slice(name);
+        self.0.push(0);
+        start
+    }
+    fn get(&self, slot: usize) -> std::borrow::Cow<'_, str> {
+        let tail = self.0.get(slot..).unwrap_or_default();
+        String::from_utf8_lossy(tail.split(|b| *b == 0).next().unwrap_or_default())
+    }
 }
 
 pub(super) fn reference_roots<H: HashKind>(
     ctx: &Context<'_>,
     dirs: &[PathBuf],
     logs: bool,
+    visit: impl FnMut(Id<H>, Root),
+) -> Result<()> {
+    collect_roots(ctx, dirs, logs, None, visit)
+}
+
+fn collect_roots<H: HashKind>(
+    ctx: &Context<'_>,
+    dirs: &[PathBuf],
+    logs: bool,
+    mut names: Option<&mut Names>,
     mut visit: impl FnMut(Id<H>, Root),
-) -> Result<Vec<Vec<u8>>> {
-    let mut log_names = Vec::new();
+) -> Result<()> {
+    let mut record = |name: &[u8]| names.as_deref_mut().map_or(0, |names| names.add(name));
     for (i, dir) in dirs.iter().enumerate() {
         let refs = worktree_refs::<H>(&ctx.repo.layout, dir);
         if let Some(id) = refs.resolve(RefName::new(b"HEAD")?)?.id {
-            visit(id, Root::Reference);
+            visit(id, Root::Reference(record(b"HEAD")));
         }
         if logs {
             for name in refs.reflog_names()? {
                 let log = refs.reflog(RefName::new(&name)?)?;
+                let slot = record(&name);
                 for row in log.checked_entries() {
                     let row = row?;
                     for id in [row.old, row.new] {
                         if !id.is_null() {
-                            visit(id, Root::Log(log_names.len()));
+                            visit(id, Root::Log(slot));
                         }
                     }
                 }
-                log_names.push(name);
             }
         }
         let prefixes: &[&[u8]] =
@@ -698,11 +731,11 @@ pub(super) fn reference_roots<H: HashKind>(
         for prefix in prefixes {
             ranges::ref_pages(refs.as_ref(), prefix, |page| {
                 for row in page.rows() {
-                    visit(row.id, if row.name.starts_with(b"refs/heads/") { Root::Branch } else { Root::Reference });
+                    visit(row.id, Root::Reference(record(row.name)));
                 }
                 Ok(())
             })?;
         }
     }
-    Ok(log_names)
+    Ok(())
 }

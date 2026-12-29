@@ -21,18 +21,22 @@ struct Walk<'a> {
     out: &'a mut dyn Write,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool, helper: bool) -> Result<ExitStatus> {
     let mut recursive = false;
     while let Some((option, rest)) = args.split_first() {
         match option.as_bytes() {
-            b"--" => {
+            b"--" if helper => {
                 args = rest;
                 break;
             }
             b"--recursive" => recursive = true,
-            b"--no-recursive" => recursive = false,
+            b"--no-recursive" if helper => recursive = false,
             b"-q" | b"--quiet" => quiet = true,
-            b"--no-quiet" => quiet = false,
+            b"--no-quiet" if helper => quiet = false,
+            flag if !helper && flag.starts_with(b"-") => {
+                let _ = writeln!(io::stderr(), "usage: git submodule foreach [--recursive] <command>");
+                return Ok(ExitStatus::Failure);
+            }
             flag if flag.starts_with(b"-") => return Err(Error::unsupported("submodule foreach option")),
             _ => break,
         }
@@ -49,19 +53,35 @@ pub(super) fn run(ctx: &mut Context<'_>, mut args: &[OsString], mut quiet: bool)
     Ok(ExitStatus::Success)
 }
 
-fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]) -> Result<Option<PathBuf>> {
+pub(super) fn populated(repo: &Repository, root: &Path, path: &[u8], name: &[u8]) -> Result<Option<PathBuf>> {
     let dir = mapping::directory(root, path)?;
     let dot = dir.join(".git");
     match dot.symlink_metadata() {
         Ok(m) if m.is_file() => {
             let modules = mapping::directory(&repo.layout.common_dir, b"modules")?;
             let expected = mapping::directory(&modules, name)?;
-            let child = Repository::discover(&dir, &[])?;
-            if child.layout.git_dir != expected || child.layout.worktree.as_deref() != Some(&dir) {
-                return Err(Error::invalid("unexpected submodule gitdir"));
+            // Resolve the pointer without loading configuration from an
+            // untrusted location outside this superproject.
+            let actual =
+                Repository::resolve_git_dir(&dir, &dot)?.ok_or_else(|| Error::invalid("invalid submodule gitfile"))?;
+            if actual != expected {
+                // Renaming the manifest section doesn't move an existing
+                // path-named gitdir. Still require a checked modules child
+                // and verify the old repository points back to this tree.
+                if name == path || actual != mapping::directory(&modules, path)? {
+                    return Err(Error::invalid("unexpected submodule gitdir"));
+                }
+                let old = Repository::discover(&dir, &[])?;
+                if old.layout.git_dir != actual || old.layout.worktree.as_deref() != Some(&dir) {
+                    return Err(Error::invalid("mismatched submodule worktree"));
+                }
             }
         }
-        Ok(m) if m.is_dir() => (),
+        Ok(m) if m.is_dir() => {
+            if Repository::resolve_git_dir(&dir, &dot)?.is_none() {
+                return Ok(None);
+            }
+        }
         Ok(_) => return Err(Error::invalid("invalid submodule gitdir")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(Error::io("inspect", dot, e)),
@@ -81,6 +101,9 @@ impl Walk<'_> {
         let mut links = Vec::new();
         for slot in snapshot.index.slots() {
             let entry = snapshot.index.entry(slot)?;
+            if entry.mode == 0o040000 {
+                return Err(Error::unsupported("sparse foreach index"));
+            }
             if entry.mode != 0o160000 {
                 continue;
             }
@@ -123,7 +146,8 @@ impl Walk<'_> {
                 }
             }
             if self.recursive && populated(repo, root, entry.path, name)?.is_some() {
-                let mut child = Repository::discover(&dir, self.overrides)?;
+                let mut child = Repository::discover(&dir, self.overrides)
+                    .map_err(|e| Error::invalid(format!("recursive foreach: {e}")))?;
                 if child.layout.worktree.as_deref() != Some(&dir) || child.layout.format != H::FORMAT {
                     return Err(Error::invalid("unexpected submodule repository"));
                 }

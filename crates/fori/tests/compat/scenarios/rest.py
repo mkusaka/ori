@@ -179,9 +179,40 @@ def submodule_foreach(r):
     yield step('-C', 'lib', 'submodule', 'foreach', '--recursive', show)
     yield step('submodule', 'foreach', '--recursive', 'read x; echo "$x"', data=b'one\ninner\ntwo\n')
     yield step('submodule', 'foreach', 'exit 3')
+    yield step('submodule--helper', 'get-default-remote', 'lib/one')
+    r.setup('-C', 'lib/one', 'remote', 'add', 'upstream', 'https://example.org/first')
+    yield step('-C', 'lib', 'submodule--helper', 'get-default-remote', '../lib/one')
+    r.setup('config', 'submodule.first.active', 'true')
+    r.setup('config', 'submodule.second.active', 'true')
+    r.setup('-C', 'lib/one', 'config', 'submodule.inner.active', 'true')
+    yield step('submodule', 'status', '--recursive')
+    r.setup('-C', 'lib/one/inner', '-c', 'maintenance.auto=false', 'commit', '-qm', 'newer', '--allow-empty')
+    yield step('submodule', 'status', '--recursive', '--cached', '--', 'lib/one')
+    yield step('-C', 'lib', 'submodule', 'status', '--recursive')
     r.setup('submodule', 'absorbgitdirs')
     yield step('-C', 'lib/one', '--git-dir=.git', 'rev-parse', '--git-dir')
     yield step('submodule', 'foreach', '--recursive', show)
+    r.setup('-C', 'lib/one/inner', 'tag', 'v2')
+    yield step('submodule', 'status', '--recursive')
+    r.setup('-C', 'lib/one', 'config', '-f', '.gitmodules', '--rename-section',
+            'submodule.inner', 'submodule.renamed')
+    yield step('submodule', 'foreach', '--recursive', show)
+
+
+def submodule_sparse(r):
+    seed(r)
+    oid = r.setup('rev-parse', 'HEAD').strip().decode('ascii')
+    r.write('.gitmodules', b'[submodule "hidden"]\n path = sub\n url = ../other\n')
+    r.setup('config', 'remote.origin.url', 'https://example.com/group/project')
+    r.setup('add', '.gitmodules')
+    r.setup('update-index', '--add', '--cacheinfo', '160000,' + oid + ',sub')
+    r.setup('commit', '-qm', 'subproject')
+    r.setup('sparse-checkout', 'set', '--no-cone', '/sub')
+    assert not (r.root / '.gitmodules').exists()
+    yield step('submodule', 'init')
+    assert r.setup('config', 'submodule.hidden.url') == b'https://example.com/group/other\n'
+    yield step('submodule', 'status')
+    assert not (r.root / '.gitmodules').exists()
 
 
 def submodule_init(r):
@@ -198,6 +229,23 @@ def submodule_init(r):
     yield step('submodule--helper', 'init')
     yield step('submodule', '--cached', 'status')
     yield step('submodule--helper', 'status', '--quiet')
+    yield step('submodule', 'set-branch', '-b', 'feature/a', 'lib/one')
+    assert r.setup('config', '-f', '.gitmodules', 'submodule.child.branch') == b'feature/a\n'
+    yield step('submodule--helper', 'set-branch', '--branch=.', 'lib/one')
+    yield step('submodule', 'set-branch', '--default', 'lib/one')
+    yield step('submodule', 'set-branch', '-d', 'lib/one')
+    yield step('submodule', 'set-url', 'lib/one', 'https://example.com/changed')
+    assert r.setup('config', 'submodule.child.url') == b'https://example.com/changed\n'
+    r.setup('config', 'remote.origin.url', 'https://example.com/team/repo')
+    yield step('submodule', 'set-url', 'lib/one', '../sibling')
+    assert r.setup('config', 'submodule.child.url') == b'https://example.com/team/sibling\n'
+    r.setup('config', 'remote.origin.url', 'host:project/repo')
+    yield step('submodule', 'sync', 'lib/one')
+    assert r.setup('config', 'submodule.child.url') == b'host:project/sibling\n'
+    lock = r.write('.gitmodules.lock', b'held')
+    before = (r.root / '.gitmodules').read_bytes()
+    yield step('submodule', 'set-branch', '-b', 'locked', 'lib/one')
+    assert (r.root / '.gitmodules').read_bytes() == before and lock.read_bytes() == b'held'
 
 
 def server_info(r):
@@ -295,7 +343,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.mktag': mktag, 'rest.whatchanged': whatchanged, 'rest.merge-ours': merge_ours,
          'rest.sparse-rules': sparse_rules, 'rest.sparse-reapply': sparse_reapply,

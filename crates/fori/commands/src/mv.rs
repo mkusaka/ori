@@ -69,7 +69,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     if to.is_empty() {
         dest.extend_from_slice(src.leaf.as_bytes());
     } else {
-        let p = work_path::parent(root, to)?;
+        let p = work_path::destination(root, to, from)?;
         if fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
             .is_ok_and(|s| FileType::from_raw_mode(s.st_mode) == FileType::Directory)
         {
@@ -86,7 +86,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     if from == dest {
         return Err(Error::invalid("source and destination are the same"));
     }
-    let dst = work_path::parent(root, &dest)?;
+    let dst = work_path::destination(root, &dest, from)?;
     match fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(s) if s.st_dev == stat.st_dev && s.st_ino == stat.st_ino => {
             return Err(Error::unsupported("case-only or hardlinked move"));

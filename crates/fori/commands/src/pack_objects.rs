@@ -64,6 +64,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if plan.stdout == plan.prefix.is_some() || (opts.thin && !plan.stdout) {
         return Ok(ExitStatus::Usage);
     }
+    if !plan.stdout && ctx.repo.config.integer("pack.packsizelimit", 0)? != 0 {
+        return Err(Error::unsupported("split output packs"));
+    }
     match ctx.repo.layout.format {
         Format::Sha1 => produce::<Sha1>(ctx, plan),
         Format::Sha256 => produce::<Sha256>(ctx, plan),
@@ -141,7 +144,8 @@ fn select<H: HashKind>(
         if input.read_until(b'\n', &mut line).map_err(|e| Error::io("read pack list", "stdin", e))? == 0 {
             break;
         }
-        let line = line.strip_suffix(b"\n").unwrap_or(&line);
+        let raw = line.as_slice();
+        let line = raw.strip_suffix(b"\n").unwrap_or(raw);
         if let Some(history) = &mut history {
             if line.is_empty() {
                 break;
@@ -155,7 +159,13 @@ fn select<H: HashKind>(
                 range.add(ctx, store, history, line)?;
             } else {
                 let name = line.strip_prefix(b"^");
-                let rev = revision::resolve::<H>(ctx, name.unwrap_or(line))?;
+                let rev = revision::resolve::<H>(ctx, name.unwrap_or(line)).map_err(|error| {
+                    if matches!(error.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Missing(_)) {
+                        Error::invalid(format!("bad revision '{}'", String::from_utf8_lossy(line)))
+                    } else {
+                        error
+                    }
+                })?;
                 if inverted ^ name.is_some() {
                     selection.bases.push(rev.id);
                 } else {
@@ -164,10 +174,12 @@ fn select<H: HashKind>(
             }
         } else {
             let token = line.split(|b| b.is_ascii_whitespace()).next().unwrap_or_default();
+            let garbage =
+                |_| Error::invalid(format!("expected object ID, got garbage:\n {}", String::from_utf8_lossy(raw)));
             if let Some(base) = token.strip_prefix(b"-") {
-                selection.bases.push(Id::parse(base)?);
+                selection.bases.push(Id::parse(base).map_err(garbage)?);
             } else {
-                selection.ids.push(Id::parse(token)?);
+                selection.ids.push(Id::parse(token).map_err(garbage)?);
             }
         }
     }

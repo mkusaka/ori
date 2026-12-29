@@ -106,6 +106,10 @@ def perform(r, inputs, item, mixed, refused):
         out = b''
     if cmd == 'pack-objects' and not code:
         out = pack_contents(r, out)
+    if cmd == 'fsck' and not code and re.fullmatch(
+            rb'(?:dangling (?:blob|tree|commit|tag) (?:[0-9a-f]{40}|[0-9a-f]{64})\n)+', out):
+        # Object traversal order depends on packing; retain multiplicity.
+        out = b''.join(sorted(out.splitlines(keepends=True)))
     if cmd in ('help', 'version'):
         # Human manuals list different sets of installed commands.
         out = bool(out)
@@ -115,13 +119,30 @@ def perform(r, inputs, item, mixed, refused):
     return {'state': state(r), 'status': code, 'stdout': out}
 
 
+def object_evidence(r, oid):
+    # A missing unreachable intermediate and a lost stash tip both first
+    # differ in the object set. Record the roots before deleting the fixture.
+    r.cwd = r.root
+    kind = r.call(r.git, ['cat-file', '-t', oid])
+    status, objects, _ = r.call(r.git, ['rev-list', '--objects', '--all', '--reflog', '--indexed-objects'])
+    reachable = None if status else any(line.split(b' ', 1)[0] == oid.encode() for line in objects.splitlines())
+    refs = r.call(r.git, ['show-ref', '--head'])[1]
+    return dict(side=r.base.name, type=kind[1].strip().decode() if not kind[0] else None,
+                reachable=reachable, refs=refs.decode(errors='replace').splitlines())
+
+
 def replay(opts, steps, refused):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
         repos = [Repo(base/side, opts.upstream, opts.kind) for side in ('oracle', 'mixed')]
         object_time = int(time.time())-3600
+        # The development binary is not installed alongside Git's templates.
+        # Give both clone/init implementations the same installation input.
+        templates = Path(opts.upstream).parent.parent/'share/git-core/templates'
         for r in repos:
             r.object_time = object_time
+            if templates.is_dir():
+                r.env['GIT_TEMPLATE_DIR'] = str(templates)
         inputs = [fixture(r, opts.kind) for r in repos]
         failure = None
         for item in steps:
@@ -130,6 +151,9 @@ def replay(opts, steps, refused):
             for field in ('refusal changed state', 'state', 'status', 'stdout'):
                 delta = difference(left.get(field), right.get(field))
                 if delta:
+                    match = re.fullmatch(r"/'objects'/b'([0-9a-f]{40,64})' (?:missing|unexpected)", delta)
+                    if match:
+                        delta += ': ' + json.dumps([object_evidence(r, match[1]) for r in repos])
                     failure = item['n'], field, delta
                     break
             if failure:

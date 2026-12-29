@@ -13,11 +13,10 @@ use crate::{
     Context, ExitStatus, add,
     effects::hooks::{Hook, Outcome},
     output_error, revision,
-    stage::{Snapshot, Store},
+    stage::Snapshot,
     status, working,
 };
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
-use fori_diff::trees_from_index;
 use fori_history::Commit;
 use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
@@ -44,7 +43,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("configured trailer rules"));
     }
     if config.raw("commit.cleanup").is_some()
-        || config.boolean("rerere.enabled", false)?
         || (opts.amend
             && (config.raw("notes.rewriteref").is_some() || std::env::var_os("GIT_NOTES_REWRITE_REF").is_some()))
         || ctx.storage()?.shared_repository != 0
@@ -125,12 +123,14 @@ pub(crate) fn prepare<H: HashKind>(ctx: &mut Context<'_>, objects: &ObjectStore<
     Ok(Candidate { tree, lock: held })
 }
 
+type PartialCandidate<H> = (Candidate<H>, Option<fori_core::ClosedLock>);
+
 fn partial<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &ObjectStore<H>,
     opts: &Options,
     head: Option<Id<H>>,
-) -> Result<(Candidate<H>, Option<fori_core::ClosedLock>)> {
+) -> Result<Option<PartialCandidate<H>>> {
     let specs = opts
         .paths
         .iter()
@@ -159,17 +159,23 @@ fn partial<H: HashKind>(
         })?;
     }
     removed.sort_unstable();
+    let mut unmatched = false;
     for (spec, raw) in specs.iter().zip(&opts.paths) {
         if !spec.is_empty()
             && base.index.cursor().get(spec, 0)?.is_none()
             && base.index.directory(spec).is_empty()
             && !removed.iter().any(|p| add::matches(spec, p))
         {
-            return Err(Error::invalid(format!(
+            unmatched = true;
+            let _ = writeln!(
+                std::io::stderr().lock(),
                 "error: pathspec '{}' did not match any file(s) known to git",
                 raw.to_string_lossy()
-            )));
+            );
         }
+    }
+    if unmatched {
+        return Ok(None);
     }
     let (locked, updates) = if opts.amend_only {
         // An empty --only selects nothing, unlike an empty add pathspec.
@@ -182,16 +188,20 @@ fn partial<H: HashKind>(
     // The published index needs its own TREE, including changes deliberately
     // omitted from the temporary commit index (builtin/commit.c:537).
     let staged = checked.tree(ctx, objects)?;
-    let (tree, temporary) = if opts.include {
-        (staged, None)
+    let (tree, held, temporary) = if opts.include {
+        (staged, checked.close(ctx)?, None)
     } else {
-        let (tree, temp) = checked.partial(ctx, objects, undo)?;
-        (tree, Some(temp))
+        let (tree, held, temp) = checked.partial(ctx, objects, undo)?;
+        (tree, held, Some(temp))
     };
-    Ok((Candidate { tree, lock: Some(checked.close(ctx)?) }, temporary))
+    Ok(Some((Candidate { tree, lock: Some(held) }, temporary)))
 }
 
 fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+    let rerere = crate::rerere::enabled(ctx)?;
+    if rerere {
+        crate::rerere::preflight_commit::<H>(ctx)?;
+    }
     let signing = match &opts.signing {
         message::Signing::Config => ctx.repo.config.boolean("commit.gpgsign", false)?.then_some(&[][..]),
         message::Signing::Disabled => None,
@@ -321,7 +331,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     } else if opts.paths.is_empty() && !opts.amend_only {
         (prepare(ctx, &objects, opts.all)?, None)
     } else {
-        partial(ctx, &objects, opts, head.id)?
+        let Some(selected) = partial(ctx, &objects, opts, head.id)? else { return Ok(ExitStatus::Failure) };
+        selected
     };
     ctx.author_env = Some(author_env);
     let layout = &ctx.repo.layout;
@@ -372,7 +383,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     }
     if pre == Outcome::Passed {
         let after = Snapshot::<H>::read(index)?;
-        candidate.tree = trees_from_index(&Store(&objects), &after.index)?;
+        candidate.tree = crate::stage::index_tree(&objects, &after.index)?;
     }
     let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
     let prepare_message = match &opts.reuse {
@@ -435,7 +446,9 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         let signature = crate::signature::sign(ctx, &body, Some(key))?;
         insert_signature(&mut body, &signature, H::FORMAT)?;
     }
-    let id = objects.write(ObjectKind::Commit, &body)?;
+    let mut transaction = objects.transaction();
+    let id = transaction.write(ObjectKind::Commit, &body)?;
+    transaction.commit()?;
     let mut stored = Vec::new();
     if objects.read(&id, &mut stored)? != ObjectKind::Commit || stored != body {
         return Err(Error::corrupt("stored commit"));
@@ -460,6 +473,11 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         message: &log,
     };
     state::commit(ctx, &*refs, edit, &committer, candidate.lock)?;
+    // The temporary partial-commit index is only for pre-publication hooks.
+    drop(temporary);
+    if rerere {
+        crate::rerere::record::<H>(ctx)?;
+    }
     if let Some(auto) = upkeep {
         auto.notify::<H>(ctx);
     }

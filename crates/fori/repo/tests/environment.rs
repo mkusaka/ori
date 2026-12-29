@@ -152,6 +152,9 @@ fn layouts() {
     safe("normal/a", "safe.directory", &format!("{home}/*"), "ok");
     safe("bare", "safe.bareRepository", "explicit", "error");
     safe("bare", "safe.bareRepository", "all", "ok");
+    safe("bare", "safe.bareRepository", "EXPLICIT", "error");
+    safe("bare", "safe.bareRepository", "", "error");
+    check("bare", &[("GIT_CONFIG_PARAMETERS", "'safe.bareRepository'")], "error");
     safe("normal/.git", "safe.bareRepository", "explicit", "ok");
     safe("normal", "core.bare", "true", "ok");
     safe("normal", "core.bare", "foo", "error");

@@ -9,6 +9,11 @@ use fori_index::{Comparison, StatOptions};
 use fori_repo::Repository;
 use fori_work::{Cleaner, Observation, Selection, Untracked, scan_pages};
 
+pub(super) struct Refresh<H: HashKind> {
+    pub base: stage::Snapshot<H>,
+    pub updates: working::Updates<H>,
+}
+
 // The tree/index walk omits unchanged paths. Merge its exceptions with the
 // ordered tracked slots, retaining tree-only deletions between slots.
 pub(super) fn compare<H: HashKind>(
@@ -18,12 +23,16 @@ pub(super) fn compare<H: HashKind>(
     policy: StatOptions,
     command: Command,
     tree: Option<Id<H>>,
-) -> Result<()> {
+    refresh: bool,
+) -> Result<Option<Refresh<H>>> {
     let base = crate::ls_files::snapshot(repo)?;
     let watch = crate::monitor::query(repo, &base)?;
     if watch.reuse && tree.is_none() {
-        return Ok(());
+        return Ok(None);
     }
+    let auto = command == Command::Diff && repo.config.boolean("diff.autorefreshindex", true)?;
+    let mut updates = working::Updates::for_image(&base);
+    let mut outside = Vec::new();
     let mut delta = Queue::default();
     let empty_tree = tree.is_some() && tree == Some(hash_object(ObjectKind::Tree, b"")?);
     if tree.is_some() && !empty_tree {
@@ -80,6 +89,21 @@ pub(super) fn compare<H: HashKind>(
                 output.push(Change { before: old, after: None, path: key, unmerged: false })?;
             }
             if !output.paths.matches(path, None)? {
+                // Once a selected stat-only difference triggers refresh, Git
+                // also refreshes clean entries outside the pathspec.
+                if refresh
+                    && auto
+                    && e.stage == 0
+                    && !e.flags.intent_to_add
+                    && !e.flags.skip_worktree
+                    && !e.flags.assume_valid
+                    && let Observation::Present(f) = obs
+                    && comparison.is_some_and(|(cmp, _)| cmp != Comparison::Clean)
+                    && f.mode & 0o170000 != 0o040000
+                    && working::mode(&f, Some(e.mode), policy)? == e.mode
+                {
+                    outside.push((slot, f));
+                }
                 continue;
             }
             if e.stage != 0 {
@@ -132,7 +156,7 @@ pub(super) fn compare<H: HashKind>(
                         };
                         output.push(Change { path, before: None, after, unmerged: true })?;
                     }
-                    if (command == Command::Diff && !output.opts.summary() && !output.opts.patch) || e.stage != 2 {
+                    if e.stage != 2 {
                         continue;
                     }
                 } else if !first {
@@ -157,11 +181,11 @@ pub(super) fn compare<H: HashKind>(
                 } else {
                     let mode = working::mode(&f, Some(e.mode), policy)?;
                     if !output.opts.bodies()
-                        && (e.stage != 0
+                        && ((!auto && e.stage != 0)
                             // Plumbing reports a stale index stat even if the
                             // file would clean to the very same blob. Only a
                             // racy *match* still requires checking contents.
-                            || (command != Command::Diff && cmp != Comparison::Clean)
+                            || (!auto && cmp != Comparison::Clean)
                             || (before.is_some_and(|old| old.id == e.id)
                                 && !e.flags.intent_to_add
                                 && (matches!(cmp, Comparison::ModeChanged | Comparison::TypeChanged)
@@ -174,8 +198,16 @@ pub(super) fn compare<H: HashKind>(
                         continue;
                     }
                     bytes.clear();
-                    cleaner.read(path, &f, &mut bytes)?;
+                    let read = cleaner.read(path, &f, &mut bytes)?;
                     let id = hash_object::<H>(ObjectKind::Blob, &bytes)?;
+                    if refresh && auto && e.stage == 0 && !e.flags.intent_to_add {
+                        updates.filter_ran |= read.filter_ran;
+                        if cmp == Comparison::Clean {
+                            updates.compared(slot);
+                        } else if id == e.id && mode == e.mode && before == Some(Item { mode, id }) {
+                            updates.push(path, working::Action::Refresh(read.stat.stat));
+                        }
+                    }
                     unknown = (id != e.id || mode != e.mode || e.flags.intent_to_add)
                         && (command != Command::Diff || !e.flags.intent_to_add);
                     if before != Some(Item { mode, id })
@@ -202,5 +234,20 @@ pub(super) fn compare<H: HashKind>(
             unmerged: false,
         })?;
     }
-    Ok(())
+    if updates.is_empty() || base.index.extension(b"link").is_some() || base.index.extension(b"sdir").is_some() {
+        return Ok(None);
+    }
+    for (slot, file) in outside {
+        let entry = base.index.entry(slot)?;
+        bytes.clear();
+        if let Ok(read) = cleaner.read(entry.path, &file, &mut bytes) {
+            updates.filter_ran |= read.filter_ran;
+            if hash_object::<H>(ObjectKind::Blob, &bytes)? == entry.id {
+                updates.push(entry.path, working::Action::Refresh(read.stat.stat));
+            }
+        }
+    }
+    working::preflight_racy(&base, &mut cleaner)?;
+    drop(cleaner);
+    Ok(Some(Refresh { base, updates }))
 }

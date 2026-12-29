@@ -16,6 +16,7 @@ def collect(args):
         repo = bench.fixture("middle", root)
         for _, name, _, data, command, save in bench.workloads(repo, root, args.ops):
             restore = save("base")
+            print(f"collecting {name}", file=sys.stderr, flush=True)
             # Aim for hundreds of samples even on sub-millisecond commands.
             starts = {"head": 400, "staged": 40, "add-single": 20, "batch": 20}.get(
                 name, 5

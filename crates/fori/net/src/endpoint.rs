@@ -90,7 +90,16 @@ impl Endpoint {
             return Ok(Self::File(path.into()));
         }
         let authority = decode(authority)?;
-        let (host, port) = host_part(authority.as_bytes())?;
+        // A colon in the userinfo is not the port separator. Only parse
+        // the host (possibly bracketed IPv6) after the final '@'.
+        let authority = authority.as_bytes();
+        let (userinfo, server) = authority
+            .iter()
+            .rposition(|&b| b == b'@')
+            .and_then(|i| authority.split_at_checked(i + 1))
+            .unwrap_or((&[], authority));
+        let (host, port) = host_part(server)?;
+        let host = if userinfo.is_empty() { host } else { OsString::from_vec([userinfo, host.as_bytes()].concat()) };
         let port = if port.is_empty() {
             None
         } else {

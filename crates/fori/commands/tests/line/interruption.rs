@@ -6,7 +6,7 @@ use std::{
 };
 
 impl Fixture {
-    fn install(&self, name: &str, body: &str) -> Test {
+    pub(super) fn install(&self, name: &str, body: &str) -> Test {
         let file = format!(".git/hooks/{name}");
         self.write(&file, format!("#!/bin/sh\nset -eu\n{body}\n").as_bytes())?;
         fs::set_permissions(self.dir.join(file), fs::Permissions::from_mode(0o755))?;
@@ -15,6 +15,14 @@ impl Fixture {
 
     pub(super) fn worktree_edits(&self) -> Test {
         self.write("a", b"unstaged\n")?;
+        let original = fs::read(self.dir.join(".git/index"))?;
+        for dest in ["missing/", "missing//"] {
+            let out = self.command(true)?.args(["mv", "a", dest]).output()?;
+            assert_eq!(out.status.code(), Some(128));
+            assert!(!self.dir.join("missing").exists());
+            assert!(self.dir.join("a").is_file());
+            assert_eq!(fs::read(self.dir.join(".git/index"))?, original);
+        }
         self.compare(&["mv", "-n", "a", "b"])?;
         self.driver(&["mv", "a", "b"])?;
         assert_eq!(self.setup(&["show", ":b"])?.stdout, b"one\n");

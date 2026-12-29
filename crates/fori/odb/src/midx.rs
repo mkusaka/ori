@@ -40,13 +40,17 @@ impl Chunks {
         let mut chunks = Self::default();
         for i in 0..count {
             let at = 12 + i * 12;
-            if word(data, at)? == 0 {
+            let id = word(data, at)?;
+            if id == 0 {
                 return Err(Error::corrupt("terminating chunk id appears earlier than expected"));
             }
             let start = usize::try_from(wide(data, at + 4)?).map_err(|_| invalid())?;
             let stop = usize::try_from(wide(data, at + 16)?).map_err(|_| invalid())?;
-            if start < 24 + 12 * count || stop > end || start > stop {
-                return Err(Error::corrupt("improper chunk offset(s)"));
+            if !start.is_multiple_of(4) {
+                return Err(Error::corrupt(format!("chunk id {id:x} not 4-byte aligned")));
+            }
+            if stop > end || start > stop {
+                return Err(Error::corrupt(format!("improper chunk offset(s) {start:x} and {stop:x}")));
             }
             let span = start..stop;
             match &bytes(data, at)? {
@@ -61,6 +65,9 @@ impl Chunks {
         let last = word(data, 12 + 12 * count)?;
         if last != 0 {
             return Err(Error::corrupt(format!("final chunk has non-zero id {last:x}")));
+        }
+        if count != 0 && wide(data, 16)? < (24 + 12 * count) as u64 {
+            return Err(Error::corrupt("improper chunk offset(s)"));
         }
         Ok(chunks)
     }

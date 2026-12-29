@@ -255,10 +255,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
             && store.resolve(name)?.id.is_some()
         {
             if force == 0 {
-                if store.resolve(RefName::new(b"HEAD")?)?.name == full && ctx.repo.layout.worktree.is_some() {
-                    return Err(Error::invalid("branch is already checked out"));
-                }
-                super::check_branch(ctx, &*store, &full)?;
+                super::check_branch(ctx, &*store, &full, true)?;
             }
             start = short;
             branch_name = Some(full);
@@ -323,7 +320,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         branch_name = Some(full);
         fori_core::Id::null()
     } else {
-        let id = revision::resolve::<H>(ctx, start.as_bytes())?.id;
+        let id = revision::resolve::<H>(ctx, start.as_bytes())
+            .map_err(|e| match e.reason() {
+                fori_core::Reason::Invalid(reason) if reason == "Needed a single revision" => {
+                    Error::invalid(format!("invalid reference: {}", start.to_string_lossy()))
+                }
+                _ => e,
+            })?
+            .id;
         fori_history::peel(&objects, id, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?.0
     };
     if checkout && !orphan {

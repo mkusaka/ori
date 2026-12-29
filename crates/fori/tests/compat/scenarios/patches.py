@@ -106,6 +106,30 @@ def apply_multiple(r):
     yield step('apply', '--index', '-R', data=patch)
 
 
+def apply_series(r):
+    r.write('f', b'a\nb\nc\nd\ne\nf\ng\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'a\nb\nc\nX\ne\nf\ng\n')
+    patch = r.setup('diff')
+    r.setup('add', 'f')
+    r.write('f', b'a\nb\nc\nX\nY\nf\ng\n')
+    patch += r.setup('diff')
+    r.setup('reset', '--hard', '-q')
+    yield step('apply', '--index', data=patch)
+    yield step('apply', '--index', '-R', data=patch)
+    yield step('apply', '--index', data=b'--- missing.orig\n+++ missing\n@@ -0,0 +1,2 @@\n+a\n+b\n')
+    r.write('.gitattributes', b'missing -whitespace\n')
+    yield step('apply', '--whitespace=error-all', data=b'--- a/missing\n+++ b/missing\n@@ -1,2 +1,2 @@\n a\n-b\n+new \n')
+
+
+def columns(r):
+    data = b'one\ntwo\nthree\nfour\nfive\nsix\nseven\neight\nnine\nten\neleven\n'
+    for mode in ('never', 'plain', 'row', 'column', 'row,dense', 'column,dense'):
+        yield step('column', '--mode=' + mode, '--width=19', '--indent=:', data=data)
+    yield step('column', '--raw-mode=17', '--padding=2', '--width=24', '--nl=!', data=data)
+
+
 def apply_missing(r):
     r.write('a', b'a\n')
     r.setup('add', 'a')
@@ -407,6 +431,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,
          'patches.apply-missing': apply_missing, 'patches.apply-multiple': apply_multiple,
+         'patches.apply-series': apply_series, 'patches.column': columns,
          'patches.am': series, 'patches.am-conflict': am_conflict,
          'patches.bundle': bundle, 'patches.bundle-create': bundle_create,
          'patches.archive': archive, 'patches.tar-id': tar_id}

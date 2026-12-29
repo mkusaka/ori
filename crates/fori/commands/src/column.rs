@@ -1,0 +1,225 @@
+use crate::{Context, ExitStatus, Standalone, output_error};
+use fori_core::{Error, Result};
+use fori_repo::Config;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Read, Write},
+    os::unix::ffi::OsStrExt,
+};
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Layout {
+    #[default]
+    Columns,
+    Rows,
+    Plain,
+}
+#[derive(Default)]
+struct Mode {
+    enabled: bool,
+    dense: bool,
+    layout: Layout,
+}
+impl Mode {
+    fn set(&mut self, input: &[u8]) -> Result<()> {
+        let mut active = None;
+        let mut layout = None;
+        for part in input.split(|b| matches!(b, b' ' | b',')).filter(|s| !s.is_empty()) {
+            match part {
+                b"always" => active = Some(true),
+                b"never" => active = Some(false),
+                b"auto" => active = Some(io::stdout().is_terminal()),
+                b"column" => layout = Some(Layout::Columns),
+                b"row" => layout = Some(Layout::Rows),
+                b"plain" => layout = Some(Layout::Plain),
+                b"dense" => self.dense = true,
+                b"nodense" => self.dense = false,
+                _ => return Err(Error::invalid("invalid column mode")),
+            }
+        }
+        if let Some(layout) = layout {
+            self.layout = layout;
+            self.enabled = true;
+        }
+        if let Some(enabled) = active {
+            self.enabled = enabled;
+        }
+        Ok(())
+    }
+}
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    display(&ctx.repo.config, ctx.out, args)
+}
+pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    display(&ctx.config, ctx.out, args)
+}
+fn number(s: &[u8]) -> Result<usize> {
+    std::str::from_utf8(s)
+        .ok()
+        .and_then(|s| s.parse::<u32>().ok())
+        .map(|n| n as usize)
+        .ok_or_else(|| Error::invalid("invalid column size"))
+}
+fn display(config: &Config, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
+    let command = args.first().and_then(|s| s.as_bytes().strip_prefix(b"--command="));
+    let mut mode = Mode::default();
+    for (_, key, value) in config.entries() {
+        if key == b"column.ui" || command.is_some_and(|cmd| key.strip_prefix(b"column.") == Some(cmd)) {
+            mode.set(value.ok_or_else(|| Error::invalid("missing column mode"))?)?;
+        }
+    }
+    let mut width = 0;
+    let mut padding = 1;
+    let mut indent = b"".as_slice();
+    let mut nl = b"\n".as_slice();
+    let mut args = args.iter().skip(usize::from(command.is_some())).map(|s| s.as_bytes());
+    while let Some(arg) = args.next() {
+        let mut fields = arg.splitn(2, |&b| b == b'=');
+        let key = fields.next().unwrap_or_default();
+        let mut value =
+            || fields.next().or_else(|| args.next()).ok_or_else(|| Error::invalid("missing column argument"));
+        match key {
+            b"--command" => return Err(Error::invalid("--command must be the first argument")),
+            b"--mode" => {
+                mode.enabled = true;
+                if let Some(s) = fields.next() {
+                    mode.set(s)?;
+                }
+            }
+            b"--no-mode" => mode.enabled = false,
+            b"--raw-mode" => {
+                let n = number(value()?)?;
+                mode.enabled = match n & 48 {
+                    16 => true,
+                    32 => io::stdout().is_terminal(),
+                    _ => false,
+                };
+                mode.dense = n & 128 != 0;
+                mode.layout = match n & 15 {
+                    0 => Layout::Columns,
+                    1 => Layout::Rows,
+                    15 => Layout::Plain,
+                    _ => return Err(Error::invalid("invalid raw layout")),
+                };
+            }
+            b"--width" => width = number(value()?)?,
+            b"--padding" => {
+                let s = value()?;
+                if s.starts_with(b"-") {
+                    return Err(Error::invalid("--padding must be non-negative"));
+                }
+                padding = number(s)?;
+            }
+            b"--indent" => indent = value()?,
+            b"--nl" => nl = value()?,
+            _ => return Ok(ExitStatus::Usage),
+        }
+    }
+    if width == 0 {
+        width =
+            std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n != 0).unwrap_or(80) - 1;
+    }
+    if !mode.enabled {
+        mode.layout = Layout::Plain;
+        indent = b"";
+        nl = b"\n";
+    }
+    let mut buf = Vec::new();
+    io::stdin().lock().read_to_end(&mut buf).map_err(|e| Error::io("read column input", "stdin", e))?;
+    let lines: Vec<_> = buf
+        .split_inclusive(|&b| b == b'\n')
+        .map(|s| {
+            let s = s.strip_suffix(b"\n").unwrap_or(s);
+            let s = s.strip_suffix(b"\r").unwrap_or(s);
+            let text = s.split(|&b| b == 0).next().unwrap_or_default();
+            (text, visible(text))
+        })
+        .collect();
+    let table = Table { lines: &lines, mode, indent, nl, padding, width: width.saturating_sub(indent.len()) };
+    table.write(out).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+// SGR sequences take no terminal cells. Invalid UTF-8 is measured in bytes.
+fn visible(mut input: &[u8]) -> usize {
+    let mut n = 0;
+    while !input.is_empty() {
+        if let Some(rest) = input.strip_prefix(b"\x1b[") {
+            let digits = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+            if let Some(s) = rest.get(digits..).and_then(|s| s.strip_prefix(b"m")) {
+                input = s;
+                continue;
+            }
+        }
+        let len = input.iter().skip(1).position(|&b| b == 27).map_or(input.len(), |p| p + 1);
+        let (s, rest) = input.split_at(len);
+        n += std::str::from_utf8(s).map_or(len, |s| s.chars().count());
+        input = rest;
+    }
+    n
+}
+struct Table<'a> {
+    lines: &'a [(&'a [u8], usize)],
+    mode: Mode,
+    indent: &'a [u8],
+    nl: &'a [u8],
+    padding: usize,
+    width: usize,
+}
+impl Table<'_> {
+    fn widths(&self, rows: usize, cols: usize) -> Vec<usize> {
+        let mut widths = vec![0; cols];
+        for (i, (_, size)) in self.lines.iter().enumerate() {
+            let x = if self.mode.layout == Layout::Rows { i % cols } else { i / rows };
+            if let Some(w) = widths.get_mut(x) {
+                *w = (*w).max(*size);
+            }
+        }
+        widths
+    }
+    fn write(&self, out: &mut dyn Write) -> io::Result<()> {
+        let count = self.lines.len();
+        if count == 0 {
+            return Ok(());
+        }
+        let widest = self.lines.iter().map(|(_, n)| *n).max().unwrap_or_default();
+        let stride = widest.saturating_add(self.padding).max(1);
+        let mut cols = if self.mode.layout == Layout::Plain { 1 } else { (self.width / stride).clamp(1, count) };
+        let mut rows = count.div_ceil(cols);
+        let mut widths = vec![widest; cols];
+        if self.mode.dense && self.mode.layout != Layout::Plain {
+            widths = self.widths(rows, cols);
+            while rows > 1 {
+                let next = count.div_ceil(rows - 1);
+                let candidate = self.widths(rows - 1, next);
+                let total = candidate.iter().fold(0usize, |sum, n| sum.saturating_add(*n).saturating_add(self.padding));
+                if total > self.width {
+                    break;
+                }
+                rows -= 1;
+                cols = next;
+                widths = candidate;
+            }
+        }
+        for y in 0..rows {
+            out.write_all(self.indent)?;
+            let mut gap = 0usize;
+            for (x, &w) in widths.iter().enumerate() {
+                let idx = if self.mode.layout == Layout::Rows {
+                    y.saturating_mul(cols).saturating_add(x)
+                } else {
+                    x.saturating_mul(rows).saturating_add(y)
+                };
+                let Some(&(text, n)) = self.lines.get(idx) else { break };
+                while gap > 0 {
+                    let part = gap.min(256);
+                    out.write_all(&[b' '; 256][..part])?;
+                    gap -= part;
+                }
+                out.write_all(text)?;
+                gap = w.saturating_sub(n).saturating_add(self.padding);
+            }
+            out.write_all(self.nl)?;
+        }
+        Ok(())
+    }
+}

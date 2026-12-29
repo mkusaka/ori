@@ -137,6 +137,11 @@ def strict(r):
     yield step('fsck', '--strict')
     yield step('-c', 'fsck.zeroPaddedFilemode=ignore', 'fsck', '--strict')
     (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
+    for name in (b'.gitmodules', b'.gitattributes .', '.\u200cgitignore'.encode(), b'.mailmap'):
+        entry = b'120000 blob ' + blob.hex().encode() + b'\t' + name + b'\n'
+        oid = r.setup('mktree', data=entry).strip().decode()
+        yield step('fsck', '--full')
+        (r.root / '.git/objects' / oid[:2] / oid[2:]).unlink()
 
 
 def worktree_roots(r):
@@ -255,6 +260,14 @@ def midx(r):
     r.setup('fsck', '--full')
     yield step('multi-pack-index', '--object-dir=.git/objects', 'verify')
     yield step('fsck', '--full')
+    path = directory / 'multi-pack-index'
+    original = path.read_bytes()
+    for offset in (0, 4, 5, 6, 12, 24, 36, 48, -1):
+        broken = bytearray(original)
+        broken[offset] ^= 32
+        path.write_bytes(broken)
+        yield step('multi-pack-index', 'verify')
+    path.write_bytes(original)
 
 
 def garbage_collect(r):

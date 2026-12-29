@@ -1,5 +1,5 @@
 //! Caller supplies already parsed endpoints, after checking protocol policy.
-use crate::{invalid, unsupported};
+use crate::invalid;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::{
     env,
@@ -258,7 +258,15 @@ impl Ssh {
             };
         }
         if kind == Variant::Simple && (port.is_some() || self.family.is_some()) {
-            return Err(unsupported("simple ssh cannot select port or address family"));
+            let feature = match self.family {
+                Some(Family::V4) => "-4",
+                Some(Family::V6) => "-6",
+                None => "setting port",
+            };
+            // This is an incompatible option for the selected SSH variant,
+            // not a missing feature of the client.
+            let error = fori_core::Error::invalid(format!("ssh variant 'simple' does not support {feature}"));
+            return Err(io::Error::new(io::ErrorKind::Unsupported, error));
         }
         let mut c = make(kind, false);
         c.arg(remote(service, path));

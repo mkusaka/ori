@@ -17,6 +17,19 @@ pub(super) struct Directory {
     device: i128,
     inode: u64,
 }
+pub(super) fn unreadable(root: &Path, name: &[u8]) -> Result<Option<Directory>> {
+    let p = work_path::parent(root, name)?;
+    if !matches!(fs::openat(&p.dir, p.leaf, OPEN, Mode::empty()), Err(Errno::ACCESS)) {
+        return Ok(None);
+    }
+    let stat = fs::statat(&p.dir, p.leaf, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|e| Error::io("stat directory", p.leaf, e.into()))?;
+    Ok((FileType::from_raw_mode(stat.st_mode) == FileType::Directory).then(|| Directory {
+        name: name.to_vec(),
+        device: i128::from(stat.st_dev),
+        inode: stat.st_ino,
+    }))
+}
 impl Directory {
     pub(super) fn remove(&self, root: &Path) -> Result<()> {
         let p = work_path::parent(root, &self.name)?;

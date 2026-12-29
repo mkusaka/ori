@@ -14,9 +14,9 @@ specific refused options as they check each command.
 | `add` | partly | Literal and wildcard paths, intent, chmod, refresh, renormalization, embedded repositories, basic interactive selection, patch and single-file edit. Attribute pathspecs, split-index writes and sparse expansion refused. |
 | `am` | partly | mbox series, rebase-apply state, continue, skip, abort. No three-way, applypatch hooks, Maildir or custom am config. |
 | `annotate` | refused |  |
-| `apply` | partly | Regular text and binary, index/cached, reverse, check, reject, stats, core.whitespace and per-path rules, three-way edits. No symlink, submodule, conversion or overlapping paths. |
+| `apply` | partly | Regular text and binary, sequential edits, index/cached, reverse, check, reject, stats, whitespace rules, three-way edits. No symlink patches, submodules, filters, or overlapping three-way edits. |
 | `archimport` | out of scope |  |
-| `archive` | partly | Local tar, tgz, ZIP, prefix, literal paths, export-ignore and basic export-subst. Deflate bytes may differ; no remote or conversion filters. |
+| `archive` | partly | Tar, tgz, ZIP, prefix, literal paths, export-ignore and basic export-subst; local upload-archive remote. Local deflate bytes may differ; no remote SSH or conversion filters. |
 | `backfill` | refused |  |
 | `bisect` | refused |  |
 | `blame` | partly | Ranges, renames, moves and copies, reverse, ignored revisions, porcelain and incremental; no textconv, ignored-line markers or external filters |
@@ -24,7 +24,7 @@ specific refused options as they check each command.
 | `bugreport` | refused |  |
 | `bundle` | partly | v2/v3 headers, simple ranges and refs, list-heads, verify and unbundle. No filtered bundles or transport integration. |
 | `cat-file` | partly | Object reads, batch and batch-command; no remote-object-info or textconv. |
-| `check-attr` | partly | Explicit names, `--cached`, `--source`, stdin, negative-pattern warnings; no `--all` yet. |
+| `check-attr` | partly | Explicit names and `--all` in declaration order, `--cached`, tree sources, stdin, object modes; limited revision syntax and diagnostics. |
 | `check-ignore` | partly | Worktree and global rules, tracked pathspecs, verbose/nonmatching, quiet, stdin and NUL; limited pathspec magic. |
 | `check-mailmap` | partly | Contacts and stdin, worktree .mailmap; no extra file or blob. |
 | `check-ref-format` | partly | Normalization, one-level names, refspec patterns and branch names; previous-checkout shorthand requires a repository. |
@@ -32,12 +32,12 @@ specific refused options as they check each command.
 | `checkout--worker` | refused |  |
 | `checkout-index` | partly | Paths, all files, force, refresh and numbered stages. No prefix, temporary output or stdin. |
 | `cherry` | partly | Patch equivalence, explicit revisions, limit, verbose and abbreviation. No message re-encoding. |
-| `cherry-pick` | partly | Single commits, ranges and recovery; no unborn HEAD or signing |
-| `clean` | partly | Untracked files, dry run, force, directories and ignore modes. Interactive, exclusions, hardlinks and nested repository removal not supported. |
-| `clone` | partly | Local and SSH, bare, mirror, branch, depth, blob:none, separate git directory. No reference or alternate object stores. |
-| `column` | refused |  |
+| `cherry-pick` | partly | Single commits, ranges, private replay, changing attributes and recovery; no unborn HEAD or signing |
+| `clean` | partly | Untracked files, dry run, force, empty directories, ignore modes and indexed skip-worktree ignore files. Interactive, exclusions, hardlinks and nested repository removal not supported. |
+| `clone` | partly | Local and SSH, bare, mirror, branch, depth and shallow sources, blob:none, separate git directory, GIT_WORK_TREE and recursive checkout. No reference or alternate object stores. |
+| `column` | partly | Pending owner review |
 | `commit` | partly | Staged, all, literal paths, include, amend, editor, template, reuse, fixup, squash, simple trailers, signing and previews. Interactive and patch selection for ordinary files. Complex trailer settings, alternate cleanup modes and sequencer states refused. |
-| `commit-graph` | partly | Write and verify whole and split graphs, corrected dates and changed paths. No --expire-time, --max-new-filters or shared writes. |
+| `commit-graph` | partly | Write and verify whole and split graphs, corrected dates, changed paths and header diagnostics. No --expire-time, --max-new-filters or shared writes. |
 | `commit-tree` | partly | Signing limited to configured signature backends; no abbreviated long flags |
 | `config` | partly | Legacy and subcommand queries, typed values, scope/origin and locked edits including sections. Refuses color and expiry-date types before output. No `--file -` or non-regular file edits. |
 | `count-objects` | partly | Verbose, human-readable, alternates and garbage. No abbreviated options. |
@@ -60,7 +60,7 @@ specific refused options as they check each command.
 | `difftool--helper` | refused |  |
 | `fast-export` | refused |  |
 | `fast-import` | refused |  |
-| `fetch` | partly | Local and SSH, refspecs, negotiation, depth, tags, prune, atomic, blob:none. No bundles, remote helpers, commit graph writes or recursive submodules. |
+| `fetch` | partly | Local and SSH, --all, configured upload-pack, refspecs, negotiation, depth, --update-shallow, tags, prune, atomic, blob:none. No bundles, remote helpers, commit graph writes or recursive submodules. |
 | `fetch-pack` | partly | Named tips, --all, --stdin, depth, keep and lock. No stateless RPC. |
 | `filter-branch` | refused |  |
 | `fmt-merge-msg` | refused |  |
@@ -68,10 +68,10 @@ specific refused options as they check each command.
 | `for-each-repo` | partly | Only registered commands; no aliases, leading global options in child, non-UTF-8 keys or installation-prefix expansion |
 | `format-patch` | partly | Numbered text series, stdout or files, stats and signatures. No binary, MIME or folded headers. |
 | `format-rev` | refused |  |
-| `fsck` | partly | Full, strict, connectivity, unreachable and lost-found. No --name-objects or partial clones. |
+| `fsck` | partly | Full, strict, connectivity, unreachable, lost-found and tree/identity diagnostics. No --name-objects or partial clones. |
 | `fsck-objects` | partly | Same as `fsck` |
 | `fsmonitor--daemon` | refused | No daemon-management subcommand. Reads an existing Git daemon socket or hooks v1/v2. `fori.watch=true` starts the separate `fori-watch` when Git FSMonitor is not configured. |
-| `gc` | partly | Auto, prune, aggressive, cruft, detach and locks. No rerere cache cleanup, stale worktree cleanup or special pack tuning. |
+| `gc` | partly | Auto, prune, aggressive, cruft, detach and locks. No filtered repacks, rerere cache cleanup, stale worktree cleanup or special pack tuning. |
 | `get-tar-commit-id` | partly | Extract commit ID from the initial global PAX comment of a Git tar stream. |
 | `grep` | partly | Worktree, index, trees and no-index; fixed, restricted POSIX and optional static PCRE2. Refuses submodules, custom function drivers and ambiguous regex semantics |
 | `hash-object` | partly | Files, stdin, stdin-paths and writes; no clean conversion for virtual paths. |
@@ -95,24 +95,24 @@ specific refused options as they check each command.
 | `mailinfo` | partly | Single-part text, Q/B and transfer decoding, scissors and in-body headers. No multipart, flowed or charset conversion. |
 | `mailsplit` | partly | mbox, Maildir, bare messages, mboxrd, CR and numbering. Partial diagnostics. |
 | `maintenance` | partly | Run, auto, detach, register and unregister. No scheduler, prefetch, incremental-repack or combined GC and loose-object tasks. |
-| `merge` | partly | Two heads, ort and ours, autostash; no octopus, squash with autostash or signed tags |
+| `merge` | partly | Two heads, ort and ours, autostash, ignored files and strategy backups; no octopus, squash with autostash or signed tags |
 | `merge-base` | partly | Two or many commits, all bases, ancestor test, octopus and fork-point. No independent mode. |
-| `merge-file` | partly | Paths and object IDs; marker size limited to 65535 |
-| `merge-index` | refused |  |
+| `merge-file` | partly | Paths and object IDs, ordered input errors and conflict counts; marker size limited to 65535 |
+| `merge-index` | partly | External merge programs, -a/-o/-q and single-path git-merge-one-file. No other Git helpers or sparse index. |
 | `merge-octopus` | refused |  |
-| `merge-one-file` | refused |  |
+| `merge-one-file` | partly | Clean text merge of three matching index stages, regular files only. No conversion, sparse checkout, additions, deletions, mode changes, binaries or conflicts. |
 | `merge-ours` | partly | Same index limits as diff-index --cached --quiet HEAD |
 | `merge-recursive` | refused |  |
 | `merge-recursive-ours` | refused |  |
 | `merge-recursive-theirs` | refused |  |
 | `merge-resolve` | refused |  |
 | `merge-subtree` | refused |  |
-| `merge-tree` | partly | Write-tree and stdin; no trivial-merge or custom drivers |
+| `merge-tree` | partly | Write-tree, stdin, explicit base and directory renames; no trivial-merge or custom drivers |
 | `mergetool` | refused |  |
 | `mktag` | partly | --strict and --no-strict; unknown fsck messages and abbreviated flags refused |
 | `mktree` | partly | Line and NUL input, batch and missing objects; diagnostics differ. |
-| `multi-pack-index` | partly | Write, verify, expire and repack, including bitmap writes. No incremental chains or shared writes. |
-| `mv` | partly | Single tracked file or symlink, dry run, force and verbose. Multiple sources, directory moves, sparse entries and case-only moves refused. |
+| `multi-pack-index` | partly | Write (including --stdin-packs and bitmap replacement), verify, expire and repack. No incremental chains or shared writes. |
+| `mv` | partly | Single tracked file or symlink, directory destinations, dry run, force and verbose. Multiple sources, directory moves, sparse entries and case-only moves refused. |
 | `name-rev` | partly | Explicit revisions and ref filters; no `--all` or `--stdin`. |
 | `notes` | partly | Flat notes trees: list, show, get-ref, add, append, edit, copy and remove. No merge, prune, fanout or symbolic notes refs. |
 | `p4` | out of scope |  |
@@ -123,16 +123,16 @@ specific refused options as they check each command.
 | `pickaxe` | partly | Same as `blame` |
 | `prune` | partly | Expiry, tips, dry-run and verbose. No shallow or partial clones, sequencer state or recent-object hooks. |
 | `prune-packed` | partly | Dry-run and removal against verified local pack and loose-object packs. Noncanonical pack names retained. |
-| `pull` | partly | Fetch and single-head merge or rebase, ff-only, unborn branch. No interactive pull or rebase-merges. |
-| `push` | partly | Local and SSH, leases, atomic, tags, delete, porcelain, pre-push and tracking. No multiple URLs, negotiation, partial or shallow push. |
+| `pull` | partly | Fetch and single-head merge or linear rebase, ff-only, autostash, unborn branch (including explicit destination). No interactive pull, rebase-merges or populated submodules. |
+| `push` | partly | Local and SSH, leases, atomic, tags, delete, porcelain, pre-push, remote hook diagnostics and tracking. No multiple URLs, negotiation, partial or shallow push. |
 | `quiltimport` | refused |  |
 | `range-diff` | refused |  |
 | `read-tree` | partly | Single tree, empty, index merges and two-tree worktree updates. No three-tree worktree update or sparse checkout. |
-| `rebase` | partly | Linear replay, interactive pick/edit/drop/break/exec/fixup/reword/squash, autosquash, update-refs, autostash and recovery; no merge commits or apply backend |
+| `rebase` | partly | Linear replay, interactive pick/edit/drop/break/exec/fixup/reword/squash, autosquash, update-refs, autostash, single fork/join with label/reset/merge -C and recovery; no nested merges or apply backend start |
 | `receive-pack` | out of scope |  |
 | `reflog` | partly | Show, list, exists, delete and expire including reachability, rewrite and updateref. No drop, stale-fix, arbitrary date expressions or full log options. |
 | `refs` | partly | List, optimize, verify and migrate. No custom fsck severity or migration with linked worktrees, shared modes or transaction hooks. |
-| `remote` | partly | List, get-url, set-url, add, remove, rename. No edits across shared or custom tracking mappings. |
+| `remote` | partly | List, get-url, set-url, add (including -f), remove, rename. No edits across shared or custom tracking mappings. |
 | `remote-ext` | refused |  |
 | `remote-fd` | refused |  |
 | `remote-ftp` | out of scope |  |
@@ -144,11 +144,11 @@ specific refused options as they check each command.
 | `replay` | refused |  |
 | `repo` | refused |  |
 | `request-pull` | refused |  |
-| `rerere` | partly | Record, reuse, autoupdate, status, remaining, forget, clear and gc; no diff or attribute pathspecs |
+| `rerere` | partly | Record on commit, reuse, autoupdate, status, remaining, forget, clear and gc; no diff or attribute pathspecs |
 | `reset` | partly | Soft, mixed, hard, keep, merge and path resets. No patch, sparse or recursive submodule reset. |
 | `restore` | partly | Worktree, staged, source, ours and theirs. No patch, sparse checkout or attribute pathspecs. |
 | `rev-list` | partly | Orders, ranges, limits, counts, sides, path simplification, glob paths, objects, stdin and full quiet connectivity. No incremental connectivity or object filters. |
-| `rev-parse` | partly | Layout, standalone environment and gitdir queries, shell quoting, verification, abbreviation, symbolic refs, index and tree paths, ancestry, ranges, upstream, push and message searches. Date selectors and full option parsing not supported. |
+| `rev-parse` | partly | Layout, standalone environment and gitdir queries, shell quoting, verification, abbreviation, symbolic refs, index and tree paths, ancestry, ranges, upstream, push and message searches. Numeric, timestamp and simple relative reflog selectors; incomplete approxidate and option coverage. |
 | `revert` | partly | Single commits, ranges and recovery; no signing |
 | `rm` | partly | Literal paths, recursive, cached, dry run and force. Sparse entries, submodules and unresolved entries refused. |
 | `send-email` | out of scope |  |
@@ -165,8 +165,8 @@ specific refused options as they check each command.
 | `stash` | partly | Push, staged, untracked, all, keep-index, paths, list, show, apply, pop, drop, clear, branch, create and store. No patch or temporary-index hooks. |
 | `status` | partly | Long, short, porcelain v1/v2, rename detection, tracking, stash, gitlinks, traditional ignored files and columns. Verbose patches and non-attribute pathspecs. Long in-progress states refused. |
 | `stripspace` | partly | Strip, strip-comments and comment-lines; option parser limited to full spellings and short options. |
-| `submodule` | partly | Top-level init (non-relative URL) and unpopulated status with literal paths only. No active pathspec, recursion, sparse or unmerged entries, or other operations. |
-| `submodule--helper` | partly | As submodule init/status, plus default gitdir lookup; no other operations |
+| `submodule` | partly | Recursive foreach and status (default layout, depth 32; no describe --contains), top-level set-branch, set-url, init and unpopulated sync. No populated or recursive sync, active pathspec, sparse directory or unmerged entries, or other operations. |
+| `submodule--helper` | partly | As submodule init/status, sync, foreach, set-branch and set-url, plus default gitdir and direct populated get-default-remote lookup; no nested remote lookup, URL rewriting or other operations |
 | `svn` | out of scope |  |
 | `switch` | partly | Branches, creation, detach, orphan, tracking, discard and merge. No sparse or recursive checkout. |
 | `symbolic-ref` | partly | Read, shorten, set and delete symbolic refs. No combined short options. |

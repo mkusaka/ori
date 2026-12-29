@@ -2,7 +2,7 @@
 //! publication: an I/O failure may leave redundant copies, never a gap.
 pub(super) mod bitmap;
 mod cruft;
-use crate::multi_pack_index::Writer;
+use crate::multi_pack_index::{Existing, Writer};
 use crate::prune_packed::{Pack, Stamp, catalogs};
 use crate::{Context, ExitStatus, count_objects, prune, prune_packed, ranges, revision};
 use fori_core::{Error, FileMode, Format, HashKind, Id, Reason, Result, Sha1, Sha256, TempFile};
@@ -242,6 +242,32 @@ pub(super) fn geometric_task<H: HashKind>(
     expire_logs: bool,
 ) -> Result<Option<Prepared<H>>> {
     let cfg = &ctx.repo.config;
+    let Some((factor, full)) = geometric_due::<H>(ctx, auto)? else { return Ok(None) };
+    let mut opts = Options::defaults(ctx)?;
+    opts.local = true;
+    opts.delete = true;
+    opts.quiet = true;
+    opts.midx = cfg.boolean("core.multipackindex", true)?;
+    opts.expire_logs = expire_logs;
+    // If the entire geometry collapses, use the same protected full repack
+    // as GC, but leave loose expiration to GC's own prune pass.
+    opts.selection = if !full {
+        Selection::Geometric(factor)
+    } else if cfg.boolean("gc.cruftpacks", true)? {
+        Selection::Cruft
+    } else {
+        Selection::Loosen
+    };
+    if cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?
+        || cfg.get("gc.maxcruftsize").is_some()
+    {
+        return Err(Error::unsupported("geometric maintenance pack layout"));
+    }
+    prepare(ctx, opts).map(Some)
+}
+
+pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Result<Option<(usize, bool)>> {
+    let cfg = &ctx.repo.config;
     let limit = if auto { cfg.integer("maintenance.geometric-repack.auto", 6700)? } else { -1 };
     if limit == 0 {
         return Ok(None);
@@ -262,27 +288,7 @@ pub(super) fn geometric_task<H: HashKind>(
     if cut == 0 && limit > 0 && !crate::gc::too_many_loose::<H>(root, limit as usize) {
         return Ok(None);
     }
-    let mut opts = Options::defaults(ctx)?;
-    opts.local = true;
-    opts.delete = true;
-    opts.quiet = true;
-    opts.midx = cfg.boolean("core.multipackindex", true)?;
-    opts.expire_logs = expire_logs;
-    // If the entire geometry collapses, use the same protected full repack
-    // as GC, but leave loose expiration to GC's own prune pass.
-    opts.selection = if cut < weights.len() {
-        Selection::Geometric(factor)
-    } else if cfg.boolean("gc.cruftpacks", true)? {
-        Selection::Cruft
-    } else {
-        Selection::Loosen
-    };
-    if cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?
-        || cfg.get("gc.maxcruftsize").is_some()
-    {
-        return Err(Error::unsupported("geometric maintenance pack layout"));
-    }
-    prepare(ctx, opts).map(Some)
+    Ok(Some((factor, cut == weights.len())))
 }
 
 fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>> {
@@ -326,7 +332,7 @@ pub(super) fn plain(path: &Path) -> bool {
 }
 
 pub(super) struct Old<H: HashKind> {
-    pack: Pack<H>,
+    pub(super) pack: Pack<H>,
     reverse: Option<Stamp>,
     ages: Option<Stamp>,
 }
@@ -337,6 +343,7 @@ struct Plan<H: HashKind> {
     cruft: Option<cruft::Cruft<H>>,
     refs: Option<Vec<u8>>,
     midx: Option<Writer>,
+    existing: Option<Existing<H>>,
     bitmap: Option<bitmap::Bitmaps>,
 }
 
@@ -350,21 +357,20 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         return Err(Error::unsupported("non-directory pack store"));
     }
     let retire = opts.delete && opts.selection != Selection::Incremental;
-    let mut midx = opts.midx.then(|| Writer::prepare(ctx, root)).transpose()?;
-    if retire
-        && !opts.midx
-        && (Stamp::get(&dir.join("multi-pack-index"))?.is_some()
-            || Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some())
+    let mut midx = opts.midx.then(|| Writer::prepare(ctx, root, opts.bitmap)).transpose()?;
+    if opts.bitmap
+        && let Some(writer) = &mut midx
     {
-        return Err(Error::unsupported("repacking indexed packs"));
+        writer.capture_bitmap(store, root, None)?;
     }
+    let existing = if retire && !opts.midx { Existing::inspect(store, root)? } else { None };
     if let Selection::Geometric(factor) = opts.selection {
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
         let (ids, old) = geometry::<H>(root, factor, retire)?;
         let refs = opts.server.then(|| server_refs(ctx, store)).transpose()?;
-        return Ok(Plan { ids, old, refs, midx, bitmap: None, cruft: None, loose: HashMap::new() });
+        return Ok(Plan { ids, old, refs, midx, existing, bitmap: None, cruft: None, loose: HashMap::new() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -468,7 +474,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if let Some(writer) = &mut midx {
         writer.bitmap = bitmap.take();
     }
-    Ok(Plan { ids, loose, old, cruft, refs, midx, bitmap })
+    Ok(Plan { ids, loose, old, cruft, refs, midx, existing, bitmap })
 }
 
 // Keep the longest geometric suffix. A rolled-up prefix can itself be too
@@ -736,6 +742,10 @@ fn apply<H: HashKind>(
             }
             replacements.push(new);
         }
+        let published = match plan.existing {
+            Some(index) => index.invalidate(&dir, &plan.old)?,
+            None => published,
+        };
         for prior in plan.old {
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;

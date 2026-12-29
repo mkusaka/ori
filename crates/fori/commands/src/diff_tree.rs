@@ -269,6 +269,8 @@ fn compare<H: HashKind>(
     } else {
         None
     };
+    let refresh = command == Command::Diff && destination.is_none();
+    let mut pending = None;
     let mut output = Output {
         store: &store,
         opts,
@@ -287,7 +289,7 @@ fn compare<H: HashKind>(
         let ((from, old), (to, new)) = if opts.reverse { (right, left) } else { (left, right) };
         output.queue.blobs(from, old, to, new);
     } else if let Some(policy) = policy {
-        worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before)?;
+        pending = worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before, refresh)?;
     } else if opts.cached {
         let index = crate::ls_files::snapshot(&ctx.repo)?;
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
@@ -298,7 +300,18 @@ fn compare<H: HashKind>(
         top_level(&store, before, after, |c| output.push(c))?;
     }
     output.flush()?;
-    Ok(if opts.exit && output.changed { ExitStatus::Failure } else { ExitStatus::Success })
+    let changed = output.changed;
+    drop(output);
+    // A status preview uses the same renderer but must not refresh. Only
+    // publish a validated stat plan after all diff drivers have succeeded.
+    if let Some(plan) = pending
+        && crate::working::check_write_config(ctx).is_ok()
+        // Unlike status, diff attempts the refresh even with GIT_OPTIONAL_LOCKS=0.
+        && let Ok(locked) = crate::working::LockedIndex::after_preflight(ctx, plan.base)
+    {
+        locked.check(ctx, plan.updates)?.refresh(ctx)?;
+    }
+    Ok(if opts.exit && changed { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
 pub(crate) struct LogDiff {
