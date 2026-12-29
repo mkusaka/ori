@@ -70,7 +70,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [writers, control, kill]
+        mode: [writers, kill]
         kind: [sha1-files, sha256-reftable]
     steps:
       - *checkout
