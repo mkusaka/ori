@@ -72,10 +72,10 @@ commands/src/mv/sparse/outgoing.rs fs::unlinkat
 commands/src/pack_objects/named.rs TempFile::new
 commands/src/prune.rs .unlink Lock::take fs::remove_file lock.commit writeln!
 commands/src/prune_packed.rs .unlink*3 fs::create_dir*5 fs::remove_dir fs::remove_dir_all*2 fs::remove_file*4 fs::rename*2 fs::write*3
-commands/src/repack.rs .persist .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::remove_file*6 tmp.write_all
+commands/src/repack.rs .persist*2 .persist_new .set_permissions TempFile::new*2 fs::create_dir fs::create_dir_all fs::remove_file*7 tmp.write_all
 commands/src/repack/cruft.rs .persist_new TempFile::new temp.write_all
 commands/src/repack/rollup.rs Lock::take*4 fs::remove_file lock.commit writeln!
-commands/src/repack/tests.rs fs::copy fs::create_dir*3 fs::remove_dir_all*3 fs::rename fs::write*3
+commands/src/repack/tests.rs fs::copy fs::create_dir*5 fs::remove_dir_all*4 fs::rename fs::write*3
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
 commands/src/trace.rs TempFile::new file.write_all
 commands/src/transfer/helper.rs TempFile::new
@@ -100,7 +100,7 @@ odb/src/produce/open/catalog/index.rs TempFile::new
 odb/src/produce/open/catalog/tests.rs TempFile::new fs::create_dir*2 fs::remove_dir_all
 odb/src/receive.rs file.write_all*2
 odb/src/receive/mutations.rs TempFile::new*4
-odb/src/receive/publish.rs .persist .persist_new File::create_new TempFile::new*6 file.write_all*2 fs::hard_link*2 fs::remove_file*5 temp.write_all*2
+odb/src/receive/publish.rs .persist*2 .persist_new File::create_new TempFile::new*7 file.write_all*3 fs::hard_link*2 fs::remove_file*5 temp.write_all*2
 odb/src/receive/stages.rs TempFile::new*2 fs::create_dir
 odb/src/receive/thin.rs .write_all_at*3
 odb/src/write.rs .set_modified .set_permissions DirBuilder::new TempFile::new*3 fs::create_dir fs::remove_dir fs::remove_file import:utimensat linkat utimensat

@@ -153,6 +153,25 @@ fn recheck_between_unlinks() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 #[test]
+fn additive_gc_preserves_peer_advertisement() -> Result<(), Box<dyn std::error::Error>> {
+    let root = std::env::temp_dir().join(format!("fori-advertise-test-{}", std::process::id()));
+    std::fs::create_dir(&root)?;
+    git(&root, &["init", "-q", "-b", "main", "--object-format=sha1"]);
+    git(&root, &["commit", "--allow-empty", "-qm", "base"]);
+    std::fs::create_dir(root.join(".git/sequencer"))?;
+    PAUSE.set(Some((Phase::Planned, &["update-server-info"])));
+    let result = crate::options::dispatch(
+        &["-C".into(), root.clone().into_os_string(), "gc".into(), "--quiet".into()],
+        &mut std::io::sink(),
+    );
+    assert!(PAUSE.take().is_none() && result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read(root.join(".git/objects/info/packs"))?, b"\n");
+    git(&root, &["fsck", "--full", "--strict"]);
+    std::fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn interleaved_collectors() -> Result<(), Box<dyn std::error::Error>> {
     let root = std::env::temp_dir().join(format!("fori-repack-test-{}", std::process::id()));
     for phase in [Phase::Planned, Phase::Published, Phase::Retiring] {

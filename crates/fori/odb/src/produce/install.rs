@@ -48,7 +48,7 @@ impl<H: HashKind> ObjectStore<H> {
             || options.explicit_keep
             || options.pack_path.is_some()
             || options.output.is_some()
-            || options.promisor.is_some()
+            || options.promisor.as_ref().is_some_and(|marker| !marker.is_empty() || options.keep.is_none())
             || options.strict
             || options.fsck_objects
             || options.fix_thin
@@ -72,6 +72,33 @@ impl<H: HashKind> ObjectStore<H> {
         if limit != 0 && count > 1 && before.len() > limit {
             return Ok(None);
         }
+        let mut publication = options.clone();
+        // Do not reclassify a peer's pack. Even an identical ordinary output
+        // must not rely on a promisor copy that a later filter could discard.
+        let path = self.root.join("pack").join(format!("pack-{}.pack", result.checksum));
+        let conflicts: &[&str] = if options.promisor.is_some() {
+            &["pack", "idx", "rev", "keep", "promisor", "mtimes", "bitmap"]
+        } else {
+            &["promisor"]
+        };
+        for suffix in conflicts {
+            let sidecar = path.with_extension(suffix);
+            match std::fs::symlink_metadata(&sidecar) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(e) => return Err(Error::io("stat", &sidecar, e)),
+                Ok(_) if !pack.version_three => {
+                    temp.discard()?;
+                    drop(rows);
+                    let alternate = PackOptions { version_three: true, ..pack.clone() };
+                    return self.install_repack_bounded(ids, &alternate, options, sources, limit, ages);
+                }
+                Ok(_) => return Err(Error::invalid("promisor pack destination already exists")),
+            }
+        }
+        if options.promisor.is_some() {
+            publication.pack_path = Some(path);
+            publication.adopt_identical = false;
+        }
         // Hold the producer inode through link and temporary-name removal. A
         // canonical file adopted instead cannot share this live inode number.
         let pinned = File::open(temp.path()).map_err(stat)?;
@@ -81,7 +108,6 @@ impl<H: HashKind> ObjectStore<H> {
             let fingerprint = RepackReceipt::fingerprint(&rows);
             Ok((fingerprint, build_sidecars(rows, result.checksum, temp.path(), options, ages)?))
         };
-        let mut publication = options.clone();
         let (fingerprint, files) =
             if options.fsync_pack && before.len() >= 8 << 20 && pack.threads != 1 && fori_core::threads(2) > 1 {
                 shared(temp.path(), mode)?;

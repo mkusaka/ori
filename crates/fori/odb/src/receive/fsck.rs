@@ -319,19 +319,28 @@ fn tag<H: HashKind>(
     let identity = if let Some(tagger) = lines.next_if(|line| line.starts_with(b"tagger ")) {
         ident(field(Some(tagger), b"tagger ")?, policy)
     } else {
-        policy.issue("missingtaggerentry")
+        policy.issue("missingtaggerentry")?;
+        Ok(())
     };
     if lines.next_if(|line| line.starts_with(b"gpgsig ") || line.starts_with(b"gpgsig-sha256 ")).is_some() {
         while lines.next_if(|line| line.starts_with(b" ")).is_some() {}
     }
     let extra = lines.next().is_some();
     if let Err(error) = identity {
-        // Only local inspection reports both headers and takes the final
-        // header status. Pack validation and new tag input fail on identity.
-        let Some((inspected, _)) = policy.object.filter(|(oid, _)| !policy.received && extra && !oid.is_null()) else {
+        // Local inspection reports both findings and takes the final header status.
+        let Some((inspected, _)) = policy.object.filter(|_| !policy.received && extra) else {
             return Err(error);
         };
-        eprintln!("error in tag {inspected}: {}", inspect::Inspection::<H>::diagnostic(&error, data));
+        let diagnostic = inspect::Inspection::<H>::diagnostic(&error, data);
+        if inspected.is_null() {
+            // Only mktag sets an explicit extra-header policy for new input.
+            if !policy.policy.levels.contains_key("extraheaderentry") {
+                return Err(error);
+            }
+            eprintln!("error: tag input does not pass fsck: {diagnostic}");
+        } else {
+            eprintln!("error in tag {inspected}: {diagnostic}");
+        }
     }
     if extra {
         policy.issue("extraheaderentry")?;

@@ -84,11 +84,12 @@ fn close_writer(file: &mut TempFile) -> Result<()> {
     let writer = std::mem::replace(file.file_mut(), reader);
     fori_core::close(writer).map_err(|e| Error::io("close", file.path(), e))
 }
-fn compare(file: &fs::File, path: &Path) -> Result<()> {
+fn compare(file: &fs::File, path: &Path) -> Result<PackStamp> {
     let other = fs::File::open(path).map_err(io_error)?;
     let len = file.metadata().map_err(io_error)?.len();
     let conflict = || Error::invalid(format!("different file already exists: {}", path.display()));
-    if other.metadata().map_err(io_error)?.len() != len {
+    let before = other.metadata().map_err(io_error)?;
+    if !before.is_file() || before.len() != len {
         return Err(conflict());
     }
     let mut a = [0; 32768];
@@ -103,7 +104,7 @@ fn compare(file: &fs::File, path: &Path) -> Result<()> {
         }
         pos += n as u64;
     }
-    Ok(())
+    Ok(PackStamp::from(before))
 }
 /// A transport may release only a keep it created. A standalone index-pack
 /// transfers ownership to its caller instead.
@@ -171,17 +172,26 @@ impl Drop for KeepGuard {
 }
 // A peer can rely on the link before either index appears. Never roll back a
 // published pack or sidecar, even after a later link fails.
-fn link(temp: TempFile, path: &Path, keep: bool) -> Result<bool> {
+fn try_link(temp: &TempFile, path: &Path) -> Result<bool> {
     match fs::hard_link(temp.path(), path) {
         Ok(()) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && path.is_file() => {
-            if !keep {
-                compare(temp.file(), path)?;
-            }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists && fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) => {
             Ok(false)
         }
         Err(e) => Err(Error::io("link", path, e)),
     }
+}
+
+// Only an existing file needs a generation check after waiting for its publisher.
+fn link(temp: TempFile, path: &Path) -> Result<Option<PackStamp>> {
+    if try_link(&temp, path)? { Ok(None) } else { compare(temp.file(), path).map(Some) }
+}
+
+fn check_adopted(path: &Path, stamp: &PackStamp) -> Result<()> {
+    if *stamp != PackStamp::from(fs::symlink_metadata(path).map_err(io_error)?) {
+        return Err(Error::invalid("pack changed during adoption"));
+    }
+    Ok(())
 }
 // Advisory locking only orders cooperating receivers. Filesystems without
 // flock still have atomic link publication and the first-publisher rule.
@@ -265,6 +275,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     let mut files = Vec::new();
     let installing = temp.is_some();
     let exclusive = installing && opts.pack_path.is_some() && !opts.adopt_identical;
+    let marked_repack = exclusive && opts.promisor.is_some();
     if exclusive && pack.try_exists().map_err(io_error)? {
         return Err(Error::invalid("pack already exists"));
     }
@@ -347,6 +358,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     let mut guard = None;
     let mut publishing = None;
     let mut published = false;
+    let mut adopted = None;
     if installing {
         let (file, path) = files.next().ok_or_else(invalid)?;
         // Synchronize the gap between the pack link and the keep link
@@ -357,7 +369,8 @@ pub(crate) fn install_index_files<H: HashKind>(
             coordinate(fd.lock())?;
             publishing = Some(fd);
         }
-        published = link(file, &path, false)?;
+        adopted = link(file, &path)?;
+        published = adopted.is_none();
         if !published && exclusive {
             return Err(Error::invalid("pack already exists"));
         }
@@ -368,6 +381,9 @@ pub(crate) fn install_index_files<H: HashKind>(
         let fd = fs::File::open(&pack).map_err(io_error)?;
         coordinate(fd.lock_shared())?;
     }
+    if marked_repack && (!published || marker.is_none() || idx.try_exists().map_err(io_error)?) {
+        return Err(Error::invalid("promisor pack changed during publication"));
+    }
     // A user's explicit index-pack --keep is a persistent request, not
     // a temporary guard for a transport or maintenance operation.
     if let Some((keep, path, message)) = pending_keep
@@ -377,7 +393,7 @@ pub(crate) fn install_index_files<H: HashKind>(
                 && !pack.with_extension("idx").try_exists().map_err(io_error)?)
     {
         let file = keep.file().try_clone().map_err(io_error)?;
-        if link(keep, &path, true)? {
+        if try_link(&keep, &path)? {
             let mut expected = message.clone();
             if !expected.is_empty() {
                 expected.push(b'\n');
@@ -389,22 +405,44 @@ pub(crate) fn install_index_files<H: HashKind>(
     // before the cruft ages have been linked.
     if cruft {
         let (file, path) = files.next().ok_or_else(invalid)?;
-        link(file, &path, false)?;
+        link(file, &path)?;
     }
-    drop(publishing);
+    let mut promisor = None;
     if let Some((file, path)) = marker {
         // Another fetch can adopt this promise as soon as the link is visible.
         // Preserve an existing marker even when the requested tips differ.
-        link(file, &path, true)?;
+        let created = try_link(&file, &path)?;
+        if marked_repack {
+            if !created || !guard.as_ref().is_some_and(KeepGuard::current) {
+                return Err(Error::invalid("promisor protection changed during publication"));
+            }
+            // Removing the private link changes ctime. Stamp the pinned inode afterwards.
+            let pinned = file.file().try_clone().map_err(io_error)?;
+            file.discard()?;
+            let stamp = PackStamp::from(pinned.metadata().map_err(io_error)?);
+            check_adopted(&path, &stamp)?;
+            promisor = Some(stamp);
+        }
     }
+    // An adopting receiver must not expose the index before the promise.
+    drop(publishing);
+    let result = ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail: Vec::new(), promisor };
     for (file, path) in files {
+        if marked_repack && !result.protected_promisor(&pack) {
+            return Err(Error::invalid("promisor protection changed before indexing"));
+        }
+        if opts.adopt_identical
+            && let Some(stamp) = &adopted
+        {
+            check_adopted(&pack, stamp)?;
+        }
         if !installing && path.try_exists().map_err(io_error)? {
             file.persist(&path)?;
         } else {
-            link(file, &path, false)?;
+            link(file, &path)?;
         }
     }
-    Ok(ReceivedPack { checksum, count, kept: guard.is_some(), guard, tail: Vec::new() })
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -440,6 +478,24 @@ mod tests {
     }
 
     #[test]
+    fn adoption_requires_identical_bytes_and_stable_path() -> Result<()> {
+        let dir = std::env::temp_dir();
+        let make = |bytes: &[u8]| -> Result<TempFile> {
+            let mut file = TempFile::new(&dir, FileMode::Private)?;
+            file.write_all(bytes).map_err(io_error)?;
+            Ok(file)
+        };
+        let existing = make(b"pack")?;
+        let path = existing.path();
+        assert!(link(make(b"peer")?, path).is_err());
+        let stamp = link(make(b"pack")?, path)?.ok_or_else(invalid)?;
+        check_adopted(path, &stamp)?;
+        make(b"pack")?.persist(path)?;
+        assert!(check_adopted(path, &stamp).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn peer_adopts_pack_after_custom_index_failure() -> Result<()> {
         let dir = std::env::temp_dir();
         let mut temp = TempFile::new(&dir, FileMode::ReadOnly)?;
@@ -451,9 +507,9 @@ mod tests {
         let checksum = hash.finish();
         temp.write_all(header).map_err(io_error)?;
         temp.write_all(checksum.as_bytes()).map_err(io_error)?;
-        assert!(link(temp, &pack, false)?);
+        assert!(link(temp, &pack)?.is_none());
         let other = TempFile::new(&dir, FileMode::ReadOnly)?;
-        assert!(link(other, &dir, false).is_err());
+        assert!(link(other, &dir).is_err());
         assert!(pack.is_file());
         // Model the other process publishing the canonical index after our pack link.
         let mut empty = b"\xfftOc\0\0\0\x02".to_vec();

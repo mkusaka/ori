@@ -201,6 +201,40 @@ fn repack<H: HashKind>(ofs: bool) -> Test {
 }
 
 #[test]
+fn promisor_repack_never_adopts_an_ordinary_pack() -> Test {
+    use fori_odb::ReceiveOptions;
+    let repo = Repo::new::<Sha1>("promisor-collision")?;
+    let store = ObjectStore::<Sha1>::open(repo.objects(), &Default::default())?;
+    let ids = [store.write(ObjectKind::Blob, b"shared")?];
+    let dir = repo.objects().join("pack");
+    let opts = PackOptions::default();
+    let ordinary = store.install_repack(&ids, &opts, &ReceiveOptions::default())?;
+    let original = dir.join(format!("pack-{}.pack", ordinary.checksum));
+    let bytes = fs::read(&original)?;
+    let marked = ReceiveOptions { promisor: Some(Vec::new()), keep: Some(b"repacking".to_vec()), ..Default::default() };
+    let new = store.install_repack(&ids, &opts, &marked)?;
+    let path = dir.join(format!("pack-{}.pack", new.checksum));
+    assert_ne!(path, original);
+    assert!(new.protected_promisor(&path));
+    assert_eq!(fs::read(&original)?, bytes);
+    assert!(!original.with_extension("promisor").exists());
+    repo.git(&["verify-pack", path.to_str().ok_or("pack path")?], b"");
+    assert!(store.install_repack(&ids, &opts, &marked).is_err());
+    assert!(new.protected_promisor(&path));
+    drop(new);
+    assert!(!path.with_extension("keep").exists() && path.with_extension("promisor").exists());
+
+    let ids = [store.write(ObjectKind::Blob, b"promised first")?];
+    let first = store.install_repack(&ids, &opts, &marked)?;
+    let path = dir.join(format!("pack-{}.pack", first.checksum));
+    let normal = store.install_repack(&ids, &opts, &ReceiveOptions::default())?;
+    assert_ne!(first.checksum, normal.checksum);
+    assert!(first.protected_promisor(&path));
+    assert!(!dir.join(format!("pack-{}.promisor", normal.checksum)).exists());
+    Ok(())
+}
+
+#[test]
 fn matching_crc_does_not_authorize_a_false_repack_id() -> Test {
     use fori_core::FileDigest;
     let (repo, _, _) = fixture::<Sha1>("repack-false-name")?;

@@ -228,7 +228,10 @@ impl<H: HashKind> Sources<H> {
         let mut sources = Self::default();
         let promises = (plan.exclude_promisor
             || plan.missing == Missing::Promisor
-            || (plan.stdout && plan.revs && plan.filter.as_ref().is_some_and(super::Filters::needs_size)))
+            || (plan.stdout
+                && plan.revs
+                && plan.missing == Missing::Error
+                && plan.filter.as_ref().is_none_or(super::Filters::needs_size)))
             && fsck::has_promisor(ctx)?;
         let mut positive = BTreeSet::new();
         let mut negative = BTreeSet::new();
