@@ -106,8 +106,60 @@ impl<'a, H: HashKind> Policy<'a, H> {
         Ok(policy)
     }
 
-    pub(crate) fn cut(&self, ctx: &Context<'_>, refs: &dyn RefStore<H>, name: RefName<'_>) -> Result<LogCut<H>> {
-        self.cut_with_history(ctx, refs, name, &mut None)
+    fn limits(&self, name: RefName<'_>) -> [u64; 2] {
+        let [total, unreachable] = self
+            .patterns
+            .iter()
+            .find(|(p, _)| fori_repo::Pattern::new(p, false, false).matches(name.as_bytes()))
+            .map(|(_, v)| *v)
+            .unwrap_or(if name.as_bytes() == b"refs/stash" { [0; 2] } else { self.defaults });
+        let [a, b] = self.explicit;
+        [a.unwrap_or(total), b.unwrap_or(unreachable)]
+    }
+
+    fn objects(&self, ctx: &Context<'_>) -> Result<&fori_odb::ObjectStore<H>> {
+        if let Some(objects) = self.objects.get() {
+            return Ok(objects);
+        }
+        let objects = ctx.objects::<H>()?;
+        Ok(self.objects.get_or_init(|| objects))
+    }
+
+    fn commit(&self, ctx: &Context<'_>, id: Id<H>, data: &mut Vec<u8>) -> Result<Option<Id<H>>> {
+        if id.is_null() {
+            return Ok(None);
+        }
+        match fori_history::peel(self.objects(ctx)?, id, fori_history::Peel::Tags, data) {
+            Ok((id, ObjectKind::Commit)) => Ok(Some(id)),
+            Ok(_) => Ok(None),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    // The auto condition counts HEAD candidates before marking reachable
+    // commits. Only the real expiry pass may decide which rows to remove.
+    pub(crate) fn due(&self, ctx: &Context<'_>, refs: &dyn RefStore<H>, mut limit: i64) -> Result<bool> {
+        let head = RefName::new(b"HEAD")?;
+        if !refs.reflog_exists(head)? {
+            return Ok(false);
+        }
+        let [total, unreachable] = self.limits(head);
+        let mut data = Vec::new();
+        for row in refs.reflog(head)?.checked_entries() {
+            let row = row?;
+            if row.timestamp < total
+                || (row.timestamp < unreachable
+                    && (self.commit(ctx, row.old, &mut data)?.is_some()
+                        || self.commit(ctx, row.new, &mut data)?.is_some()))
+            {
+                limit -= 1;
+                if limit == 0 {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn cut_with_history<'p>(
@@ -117,15 +169,7 @@ impl<'a, H: HashKind> Policy<'a, H> {
         name: RefName<'_>,
         walk: &mut Option<fori_history::History<'p, H>>,
     ) -> Result<LogCut<H>> {
-        let [total, unreachable] = self
-            .patterns
-            .iter()
-            .find(|(p, _)| fori_repo::Pattern::new(p, false, false).matches(name.as_bytes()))
-            .map(|(_, v)| *v)
-            .unwrap_or(if name.as_bytes() == b"refs/stash" { [0; 2] } else { self.defaults });
-        let [a, b] = self.explicit;
-        let total = a.unwrap_or(total);
-        let unreachable = b.unwrap_or(unreachable);
+        let [total, unreachable] = self.limits(name);
         if total == u64::MAX {
             return Ok(LogCut::All);
         }
@@ -144,24 +188,12 @@ impl<'a, H: HashKind> Policy<'a, H> {
         if candidates.is_empty() {
             return Ok(LogCut::Before(total));
         }
-        let objects = match self.objects.get() {
-            Some(objects) => objects,
-            None => {
-                let objects = ctx.objects::<H>()?;
-                self.objects.get_or_init(|| objects)
-            }
-        };
         let mut data = Vec::new();
-        let mut commit = |id| match fori_history::peel(objects, id, fori_history::Peel::Tags, &mut data) {
-            Ok((id, ObjectKind::Commit)) => Ok(Some(id)),
-            Ok(_) => Ok(None),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(e),
-        };
+        let mut commit = |id| self.commit(ctx, id, &mut data);
         // Share parsed commits, never the reachability decision for a different tip.
         let history = match walk {
             Some(history) => history,
-            None => walk.insert(ranges::history(ctx, objects)?),
+            None => walk.insert(ranges::history(ctx, self.objects(ctx)?)?),
         };
         let mut todo = Vec::new();
         if name.as_bytes() == b"HEAD" {

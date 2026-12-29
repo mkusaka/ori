@@ -216,6 +216,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Compare automatic reflog thresholds and actual expiry
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_expire_auto.py" --kind '${{ matrix.kind }}'
       - name: Check worktree pruning thresholds and late locks
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_worktrees.py" --kind '${{ matrix.kind }}' --native
@@ -315,6 +318,10 @@ jobs:
       - name: Check idle maintenance
         shell: bash
         run: python3 "$SUITE/upkeep_idle.py" --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee idle.stderr >&2) | tee idle.jsonl
+      - name: Check idle maintenance without detaching
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        shell: bash
+        run: python3 "$SUITE/upkeep_idle.py" --foreground --upstream "$FORI_GIT" --fori "$FORI" 2> >(tee foreground.stderr >&2) | tee foreground.jsonl
       - name: Check maintenance scaling
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         shell: bash
@@ -327,6 +334,8 @@ jobs:
             scale.jsonl
             idle.jsonl
             idle.stderr
+            foreground.jsonl
+            foreground.stderr
   retention:
     if: startsWith(github.ref_name, 'fori-ci/upkeep-mac-')
     runs-on: ${{ vars.FORI_MACOS || 'macos-26' }}
