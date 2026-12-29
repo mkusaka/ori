@@ -74,7 +74,10 @@ pub(crate) struct Children(HashMap<Vec<u8>, Vec<u8>>);
 
 pub(crate) fn partial(repo: &Repository) -> bool {
     repo.layout.partial_clone.is_some()
-        || repo.config.entries().any(|(_, key, _)| key.starts_with(b"remote.") && key.ends_with(b".promisor"))
+        || repo.config.entries().any(|(_, key, _)| {
+            let Some(remote) = key.strip_prefix(b"remote.") else { return false };
+            !remote.starts_with(b"/") && (remote.ends_with(b".promisor") || remote.ends_with(b".partialclonefilter"))
+        })
 }
 
 /// Diff may need a child after its checkout has been removed or replaced

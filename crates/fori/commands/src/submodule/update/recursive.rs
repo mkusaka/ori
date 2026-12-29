@@ -13,13 +13,13 @@ pub(super) fn plan<H: HashKind>(
     ctx: &Context<'_>,
     from: Id<H>,
     to: Id<H>,
-    no_fetch: bool,
-    init: bool,
+    options: &super::Options,
     top: &std::path::Path,
 ) -> Result<Descendants<H>> {
     if ctx.repo.config.boolean("submodule.recurse", false)? || children::partial(&ctx.repo) {
         return Err(Error::unsupported("recursive child checkout policy"));
     }
+    let init = options.init;
     let objects = ctx.objects::<H>()?;
     let mut buf = Vec::new();
     let old = revision::tree(&objects, from, &mut buf)?;
@@ -124,7 +124,8 @@ pub(super) fn plan<H: HashKind>(
     }
     let requests =
         requests.iter().map(|&(path, name, ref source, target)| Request { path, name, source, target }).collect();
-    let fresh = Fresh::batch(ctx, requests, true, no_fetch, 1, None)?;
+    let fresh =
+        Fresh::batch(ctx, requests, true, options.no_fetch, 1, None, (!options.ignore_shallow).then_some(&cfg))?;
     if changed && fresh.iter().any(Fresh::retained) {
         return Err(Error::unsupported("changing retained nested layout"));
     }

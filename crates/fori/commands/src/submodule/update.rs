@@ -40,6 +40,7 @@ struct Options {
     init: bool,
     remote: bool,
     no_fetch: bool,
+    ignore_shallow: bool,
     jobs: Option<usize>,
 }
 enum Destination<H: HashKind> {
@@ -87,6 +88,7 @@ fn jobs(value: &[u8]) -> Result<usize> {
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Result<ExitStatus> {
     let mut opts = Options { quiet, ..Default::default() };
+    let mut storage = b"files".as_slice();
     let mut iter = args.iter();
     while let Some(arg) = iter.as_slice().first() {
         match arg.as_bytes() {
@@ -101,6 +103,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             b"--rebase" => opts.strategy = Some(Strategy::Rebase),
             b"--recursive" => opts.recursive = true,
             b"--init" => opts.init = true,
+            b"--recommend-shallow" | b"--no-recommend-shallow" => opts.ignore_shallow = arg == "--no-recommend-shallow",
             b"--dissociate" | b"--no-dissociate" => opts.references.dissociate = arg == "--dissociate",
             b"--reference" => {
                 iter.next();
@@ -120,10 +123,13 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
             a if let Some(value) = a.strip_prefix(b"--depth=") => {
                 opts.clone.depth = Some(crate::transfer::shallow::number(value)?)
             }
-            b"--filter" | b"--ref-storage-format" | b"--depth" => {
+            a if let Some(value) = a.strip_prefix(b"--object-storage-format=") => storage = value,
+            b"--filter" | b"--ref-storage-format" | b"--object-storage-format" | b"--depth" => {
                 iter.next();
                 let Some(value) = iter.next() else { return Ok(ExitStatus::Usage) };
-                if arg == "--depth" {
+                if arg == "--object-storage-format" {
+                    storage = value.as_bytes();
+                } else if arg == "--depth" {
                     opts.clone.depth = Some(crate::transfer::shallow::number(value.as_bytes())?);
                 } else if arg == "--ref-storage-format" {
                     opts.clone.refs = Some(crate::init::storage(value.as_bytes())?);
@@ -146,6 +152,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], quiet: bool) -> Resu
         }
         iter.next();
     }
+    super::check_object_storage(storage)?;
     if opts.clone.filter.is_some() && !opts.init {
         eprintln!("usage: git submodule update --init --filter=<filter-spec> [--] [<path>...]");
         return Ok(ExitStatus::Usage);
@@ -225,6 +232,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options, paths: &[OsString]
     let references = &plan.opts.references;
     initial.check_references(ctx, &plan.opts, &fresh)?;
     let changes = batch::prepare(ctx, plan.changes, populated, plan.opts.force)?;
+    for child in &mut fresh {
+        child.stage_shallow(ctx, plan.opts.clone, plan.opts.quiet, plan.opts.no_fetch)?;
+    }
     if !initial.install(ctx, &plan.opts, paths)? {
         return Ok(ExitStatus::Failure);
     }
@@ -349,7 +359,18 @@ impl<H: HashKind> Initial<H> {
     }
 
     fn check_references(&self, ctx: &Context<'_>, opts: &Options, fresh: &[Fresh<H>]) -> Result<()> {
-        if self.clones.iter().chain(fresh).any(|child| !child.retained()) {
+        let mut children = self.clones.iter().chain(fresh);
+        let recommended = children.clone().map(Fresh::recommendations).sum::<usize>();
+        if recommended != 0
+            && (!opts.references.paths.is_empty() || opts.references.dissociate || opts.clone.filter.is_some())
+        {
+            return Err(Error::unsupported("recommended shallow submodule with references or filter"));
+        }
+        // Each staged admin pins a private directory until publication.
+        if recommended > 32 {
+            return Err(Error::unsupported("too many recommended shallow submodules"));
+        }
+        if children.any(|child| !child.retained()) {
             if (opts.recursive || !ctx.repo.layout.prefix.is_empty())
                 && opts.references.paths.iter().any(|p| p.is_relative())
             {
@@ -623,7 +644,7 @@ impl<H: HashKind> Plan<H> {
                     let (Some(before), Destination::Local(to)) = (head, &target) else {
                         return Err(Error::unsupported("recursive submodule update requiring fetch"));
                     };
-                    let nested = recursive::plan(&child, before, *to, self.opts.no_fetch, self.opts.init, &ctx.cwd)?;
+                    let nested = recursive::plan(&child, before, *to, &self.opts, &ctx.cwd)?;
                     if self.changes.is_empty() {
                         self.descendants = Some(nested);
                     } else if !nested.fresh.is_empty() || !nested.populated.is_empty() {
@@ -697,6 +718,7 @@ impl<H: HashKind> Plan<H> {
                 self.opts.no_fetch || self.strategy.is_some(),
                 width,
                 self.opts.clone.depth,
+                (!self.opts.ignore_shallow).then_some(&cfg),
             )?;
         }
         if depth == 1 && initial.needed() {

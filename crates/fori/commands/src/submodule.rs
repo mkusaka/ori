@@ -32,6 +32,15 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+// Fresh only admits the default files layout. Unlike clone, the submodule
+// helper accepts format names, never an object directory payload.
+fn check_object_storage(value: &[u8]) -> Result<()> {
+    if value != b"files" {
+        return Err(Error::invalid(format!("unknown object storage format '{}'", String::from_utf8_lossy(value))));
+    }
+    Ok(())
+}
+
 pub(crate) fn manifest_section(bytes: &[u8], path: &[u8]) -> Result<Option<Vec<u8>>> {
     let config = mapping::parse(bytes)?;
     Ok(mapping::by_path(&config)?.get(path).map(|entry| [b"submodule.".as_slice(), entry.name].concat()))

@@ -27,6 +27,7 @@ pub(super) struct Fresh<H: HashKind> {
     dir: PathBuf,
     admin: PathBuf,
     target: Id<H>,
+    recommended: bool,
     nested: Vec<Self>,
     config: Config,
 }
@@ -108,6 +109,7 @@ fn locations(root: &Path, common: &Path, path: &[u8], name: &[u8]) -> Result<(Pa
 #[derive(Clone, Copy)]
 struct Inputs<'a> {
     adding: bool,
+    recommendations: Option<&'a Config>,
     shallow: Option<std::num::NonZeroU32>,
     cwd: &'a Path,
     overrides: &'a [OsString],
@@ -161,7 +163,7 @@ impl<H: HashKind> Fresh<H> {
             let target =
                 revision::head::<H>(&retained.layout)?.id.ok_or_else(|| Error::invalid("missing child HEAD"))?;
             let request = Request { path, name, source, target };
-            let plan = Self::batch(ctx, vec![request], false, true, 1, None)?
+            let plan = Self::batch(ctx, vec![request], false, true, 1, None, None)?
                 .pop()
                 .filter(Self::retained)
                 .ok_or_else(|| Error::invalid("retained submodule disappeared"))?;
@@ -298,7 +300,7 @@ impl<H: HashKind> Fresh<H> {
         Self::check_config(ctx, request.name)?;
         let mut budget = 1_000_000usize;
         Self::inspect(
-            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow: None, adding },
+            Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow: None, adding, recommendations: None },
             ctx.root()?,
             &ctx.repo.layout.git_dir,
             request,
@@ -315,11 +317,12 @@ impl<H: HashKind> Fresh<H> {
         no_fetch: bool,
         jobs: usize,
         shallow: Option<std::num::NonZeroU32>,
+        recommendations: Option<&Config>,
     ) -> Result<Vec<Self>> {
         for request in &requests {
             Self::check_config(ctx, request.name)?;
         }
-        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow, adding: false };
+        let input = Inputs { cwd: &ctx.cwd, overrides: &ctx.overrides, shallow, recommendations, adding: false };
         let root = ctx.root()?;
         let common = &ctx.repo.layout.git_dir;
         let inspect = |request: Request<'_, H>| {
@@ -344,6 +347,7 @@ impl<H: HashKind> Fresh<H> {
                     dir,
                     admin,
                     target: request.target,
+                    recommended: false,
                     nested: Vec::new(),
                     config: Config::standalone(input.cwd, input.overrides)?,
                 });
@@ -437,7 +441,11 @@ impl<H: HashKind> Fresh<H> {
         }
         // file:// uses upload-pack, not a copy of the whole object store.
         // A dangling object in the source need not arrive with the clone.
-        if ctx.shallow.is_some()
+        let recommended = match ctx.recommendations {
+            Some(cfg) => clone::modules::recommends_shallow(cfg, name)? && source.starts_with(b"file:///"),
+            None => false,
+        };
+        if (recommended || ctx.shallow.is_some())
             && (!source.starts_with(b"file:///") || transfer::config::fetch_url(&config, None, Some(source))? != source)
         {
             return Err(Error::unsupported("shallow submodule requires file transport"));
@@ -505,7 +513,7 @@ impl<H: HashKind> Fresh<H> {
                     raw.to_vec()
                 };
                 let plan = Self::inspect(
-                    ctx,
+                    Inputs { recommendations: ctx.recommendations.map(|_| &manifest), ..ctx },
                     &dir,
                     &admin,
                     Request { path: &path, name: module.name, source: &source, target: id },
@@ -523,6 +531,7 @@ impl<H: HashKind> Fresh<H> {
             dir,
             admin,
             target,
+            recommended,
             nested,
             config,
         })
@@ -588,6 +597,10 @@ impl<H: HashKind> Fresh<H> {
         Ok((repo, cwd, self.target))
     }
 
+    pub(super) fn recommendations(&self) -> usize {
+        usize::from(self.recommended) + self.nested.iter().map(Self::recommendations).sum::<usize>()
+    }
+
     // Keep both negotiated packs and the shallow file private until every
     // sibling has a verified target. A local copy would ignore --depth.
     pub(super) fn stage_shallow(
@@ -597,7 +610,12 @@ impl<H: HashKind> Fresh<H> {
         quiet: bool,
         no_fetch: bool,
     ) -> Result<()> {
-        let Some(depth) = policy.depth else { return Ok(()) };
+        for child in &mut self.nested {
+            child.stage_shallow(ctx, policy, quiet, no_fetch)?;
+        }
+        if !self.recommended && policy.depth.is_none() {
+            return Ok(());
+        }
         let Source::Clone(source) = &self.source else { return Err(Error::unsupported("shallow reconnect")) };
         if policy.filter.is_some() {
             return Err(Error::unsupported("combined shallow and filtered submodule"));
@@ -628,23 +646,14 @@ impl<H: HashKind> Fresh<H> {
             (staging.path().join("tree"), admin.clone()),
             true,
             None,
-            policy,
+            if self.recommended {
+                clone::modules::Policy { depth: std::num::NonZeroU32::new(1), ..policy }
+            } else {
+                policy
+            },
             &Default::default(),
         )?;
-        if !child.objects::<H>()?.contains(&self.target)? {
-            if no_fetch {
-                return Err(Error::unsupported("shallow pin requires a separate fetch"));
-            }
-            let mut args = vec![format!("--depth={depth}").into(), "--no-recurse-submodules".into()];
-            if quiet {
-                args.push("--quiet".into());
-            }
-            let remote = child.repo.config.get("clone.defaultremotename").unwrap_or(b"origin");
-            args.extend([OsStr::from_bytes(remote).to_owned(), self.target.to_string().into()]);
-            if crate::fetch::run(&mut child, &args)? != ExitStatus::Success {
-                return Err(Error::invalid("Direct fetching of that commit failed."));
-            }
-        }
+        clone::modules::fetch_pin(&mut child, self.target, policy.depth, quiet, no_fetch)?;
         let objects = child.objects::<H>()?;
         let tree = revision::tree(&objects, self.target, &mut Vec::new())?;
         fori_diff::staged(
@@ -676,8 +685,29 @@ impl<H: HashKind> Fresh<H> {
         policy: clone::modules::Policy,
         references: &clone::modules::References,
     ) -> Result<()> {
-        let source = match self.source {
-            Source::Clone(source) => source,
+        let mut child = match self.source {
+            Source::Clone(source) => {
+                if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
+                    != (self.dir.clone(), self.admin.clone())
+                {
+                    return Err(Error::invalid("submodule destination changed"));
+                }
+                let client = Standalone {
+                    cwd: ctx.cwd.clone(),
+                    config: self.config,
+                    overrides: ctx.overrides.clone(),
+                    out: &mut *ctx.out,
+                };
+                clone::modules::checkout(
+                    client,
+                    &source,
+                    (self.dir.clone(), self.admin),
+                    quiet,
+                    checkout.then_some(self.target),
+                    policy,
+                    references,
+                )?
+            }
             Source::Shallow(staging) => {
                 if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
                     != (self.dir.clone(), self.admin.clone())
@@ -699,19 +729,7 @@ impl<H: HashKind> Fresh<H> {
                 if switch::checkout(&mut child, &args)? != ExitStatus::Success {
                     return Err(Error::invalid("shallow submodule checkout failed"));
                 }
-                if !quiet {
-                    ctx.line(
-                        &[
-                            b"Submodule path '".as_slice(),
-                            &rev_parse::relative(top, &self.dir),
-                            b"': checked out '",
-                            self.target.hex().as_bytes(),
-                            b"'",
-                        ]
-                        .concat(),
-                    )?;
-                }
-                return Ok(());
+                child
             }
             Source::Retained(plan) => {
                 if locations(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
@@ -735,26 +753,6 @@ impl<H: HashKind> Fresh<H> {
                 return Ok(());
             }
         };
-        if destination(ctx.root()?, &ctx.repo.layout.git_dir, &self.path, &self.name)?
-            != (self.dir.clone(), self.admin.clone())
-        {
-            return Err(Error::invalid("submodule destination changed"));
-        }
-        let client = Standalone {
-            cwd: ctx.cwd.clone(),
-            config: self.config,
-            overrides: ctx.overrides.clone(),
-            out: &mut *ctx.out,
-        };
-        let mut child = clone::modules::checkout(
-            client,
-            &source,
-            (self.dir.clone(), self.admin),
-            quiet,
-            checkout.then_some(self.target),
-            policy,
-            references,
-        )?;
         if !checkout {
             return Ok(());
         }
