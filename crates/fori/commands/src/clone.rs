@@ -48,7 +48,9 @@ struct Options<'a> {
     copy: bool,
     shared: bool,
     bundle_uri: Option<&'a [u8]>,
-    proxy: Option<&'a [u8]>,
+    settings: Vec<(&'a [u8], &'a [u8])>,
+    dissociate: bool,
+    borrowed: bool,
     references: Vec<(&'a Path, bool)>,
     alternates: Vec<PathBuf>,
     family: Option<fori_net::process::Family>,
@@ -113,7 +115,7 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &mut ctx.overrides, args)? else {
+    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args)? else {
         return Ok(ExitStatus::Usage);
     };
     match format {
@@ -125,14 +127,16 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
 fn prepare<'a>(
     cwd: &'a Path,
     config: &'a mut Config,
-    overrides: &'a mut Vec<OsString>,
+    overrides: &'a [OsString],
     args: &'a [OsString],
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
     if config.boolean("init.defaultsubmodulepathconfig", false)? {
         return Err(Error::unsupported("submodule path configuration extension"));
     }
-    let mut opts = Options { reject_shallow: config.boolean("clone.rejectshallow", false)?, ..Options::default() };
+    let mut opts = Options::default();
+    let mut reject_shallow = None;
     let mut single = None;
+    let mut shallow = None;
     let mut args = args.iter().map(|s| s.as_bytes());
     // Options can follow the source URL. Only -- ends option parsing.
     let mut operands = Vec::with_capacity(2);
@@ -158,18 +162,33 @@ fn prepare<'a>(
             {
                 opts.jobs = Some(modules::jobs(n)?)
             }
-            b"-c" | b"--config" => {
-                let setting = required()?;
-                let Some((name, proxy)) = setting.split_at_checked(b"http.proxy=".len()) else {
-                    return Err(Error::unsupported("clone configuration"));
-                };
-                if !name.eq_ignore_ascii_case(b"http.proxy=") || proxy.contains(&b'@') || opts.proxy.is_some() {
-                    return Err(Error::unsupported("clone configuration"));
+            b"--dissociate" if value.is_none() => opts.dissociate = true,
+            b"--no-dissociate" if value.is_none() => opts.dissociate = false,
+            _ if key == b"--config" || key.starts_with(b"-c") => {
+                let setting = if key.len() > 2 && key.starts_with(b"-c") { &arg[2..] } else { required()? };
+                let mut fields = setting.splitn(2, |&b| b == b'=');
+                let name = fields.next().unwrap_or_default();
+                let value = fields.next().unwrap_or(b"true");
+                if name.eq_ignore_ascii_case(b"http.proxy") {
+                    if value.contains(&b'@') {
+                        return Err(Error::unsupported("clone proxy credentials"));
+                    }
+                    transfer::http::validate_proxy(value)?;
                 }
-                transfer::http::validate_proxy(proxy)?;
-                opts.proxy = Some(proxy);
-                overrides.push(OsStr::from_bytes(setting).to_owned());
-                *config = Config::standalone(cwd, overrides)?;
+                // Local clone settings must not grant trust to the source or change the planned layout.
+                match name.to_ascii_lowercase().as_slice() {
+                    b"core.worktree"
+                    | b"core.bare"
+                    | b"core.repositoryformatversion"
+                    | b"safe.directory"
+                    | b"safe.barerepository"
+                    | b"include.path" => return Err(Error::unsupported("clone repository configuration")),
+                    key if key.starts_with(b"extensions.") || key.starts_with(b"includeif.") => {
+                        return Err(Error::unsupported("clone repository configuration"));
+                    }
+                    _ => (),
+                }
+                opts.settings.push((name, value));
             }
             b"--bundle-uri" => opts.bundle_uri = Some(required()?),
             b"--reference" | b"--reference-if-able" => {
@@ -178,14 +197,9 @@ fn prepare<'a>(
             b"--separate-git-dir" => opts.init.separate = Some(path(required()?)),
             b"--filter" => opts.filter = Some(receive::blob_filter(required()?)?),
             b"--depth" | b"--shallow-since" | b"--shallow-exclude" => {
-                if opts.depth.is_some() {
+                if shallow.replace((key, required()?)).is_some() {
                     return Err(Error::unsupported("combined shallow options"));
                 }
-                opts.depth = Some(if key == b"--depth" {
-                    fori_net::protocol::Depth::Absolute(transfer::shallow::number(required()?)?)
-                } else {
-                    transfer::shallow::revision(key, required()?)?
-                });
             }
             b"--upload-pack" | b"-u" => opts.upload = Some(OsStr::from_bytes(required()?)),
             b"--server-option" => opts.server.push(required()?.to_vec()),
@@ -228,14 +242,23 @@ fn prepare<'a>(
             b"--no-also-filter-submodules" => opts.also_filter = Some(false),
             b"--recurse-submodules" | b"--recursive" => opts.recursive = true,
             b"--no-recurse-submodules" | b"--no-recursive" => opts.recursive = false,
-            b"--reject-shallow" => opts.reject_shallow = true,
-            b"--no-reject-shallow" => opts.reject_shallow = false,
+            b"--reject-shallow" => reject_shallow = Some(true),
+            b"--no-reject-shallow" => reject_shallow = Some(false),
             b"--no-hardlinks" => opts.copy = true,
             b"-s" | b"--shared" => opts.shared = true,
             b"--no-shared" => opts.shared = false,
             _ => return Err(Error::unsupported("clone option")),
         }
     }
+    if !opts.settings.is_empty() {
+        let mut settings = Vec::new();
+        for &(name, value) in &opts.settings {
+            settings.push(OsStr::from_bytes(&[name, b"=", value].concat()).to_owned());
+        }
+        settings.extend_from_slice(overrides);
+        *config = Config::standalone(cwd, &settings)?;
+    }
+    opts.reject_shallow = reject_shallow.unwrap_or(config.boolean("clone.rejectshallow", false)?);
     let mut args = operands.into_iter().chain(args);
     let Some(raw) = args.next() else { return Ok(None) };
     // Refuse unsupported storage URIs before even launching a service.
@@ -250,7 +273,19 @@ fn prepare<'a>(
     if args.next().is_some() {
         return Ok(None);
     }
-    if opts.bundle_uri.is_some() && (opts.depth.is_some() || opts.filter.is_some() || opts.mirror) {
+    if let Some((key, value)) = shallow {
+        if opts.bundle_uri.is_some() {
+            return Err(Error::invalid(
+                "options '--bundle-uri' and '--depth/--shallow-since/--shallow-exclude' cannot be used together",
+            ));
+        }
+        opts.depth = Some(if key == b"--depth" {
+            fori_net::protocol::Depth::Absolute(transfer::shallow::number(value)?)
+        } else {
+            transfer::shallow::revision(key, value)?
+        });
+    }
+    if opts.bundle_uri.is_some() && (opts.filter.is_some() || opts.mirror) {
         return Err(Error::unsupported("bundle URI with depth, filter or mirror"));
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
@@ -382,11 +417,6 @@ fn prepare<'a>(
             } else {
                 opts.depth = None;
                 local = Some(layout.objects_dir.clone());
-                for &(reference, optional) in &opts.references {
-                    if let Some(dir) = reference::resolve(cwd, &source_args, reference, optional, layout.format)? {
-                        opts.alternates.push(dir);
-                    }
-                }
                 if opts.shared {
                     // A shared clone records the user's absolute spelling,
                     // while explicit --reference entries use real paths.
@@ -398,10 +428,17 @@ fn prepare<'a>(
                 } else {
                     reference::inherited(&layout.objects_dir, &mut opts.alternates)?;
                 }
+                // A borrowed store needs the reachable closure; without one, preserve normal local copy checks.
+                if opts.dissociate && (!opts.references.is_empty() || !opts.alternates.is_empty()) {
+                    opts.borrowed = !opts.alternates.is_empty();
+                    opts.alternates.clear();
+                    local = None;
+                }
                 // No service process is necessary for an ordinary local
                 // copy. Leave filtered advertisements and custom protocol
                 // or upload-pack behavior to the requested service.
-                if opts.upload.is_none()
+                if local.is_some()
+                    && opts.upload.is_none()
                     && server.empty()
                     && opts.filter.is_none()
                     && std::env::var_os("GIT_NAMESPACE").is_none()
@@ -423,9 +460,6 @@ fn prepare<'a>(
     if opts.verbose && local.is_none() && !daemon {
         return Err(Error::unsupported("verbose non-local clone"));
     }
-    if !opts.references.is_empty() && local.is_none() {
-        return Err(Error::unsupported("references for non-local clones"));
-    }
     let seed =
         opts.bundle_uri.map(|uri| bundles::prepare(config, cwd, uri, &dest)).transpose()?.flatten().map(Box::new);
     let remote = Remote::new(name, url);
@@ -443,6 +477,29 @@ fn prepare<'a>(
         let peer = server.apply(peer)?;
         (peer.format(), Source::Remote(Box::new(peer)))
     };
+    if !opts.references.is_empty() {
+        if local.is_none()
+            && !opts.dissociate
+            && (opts.depth.is_some()
+                || opts.filter.is_some()
+                || config.raw("core.alternaterefscommand").is_some()
+                || config.get("core.alternaterefsprefixes").is_some_and(|s| s.iter().any(|b| b"*?[".contains(b))))
+        {
+            return Err(Error::unsupported("non-local clone reference with partial history or custom enumeration"));
+        }
+        let source_args = reference::protected(cwd, config, overrides);
+        let mut dirs = Vec::new();
+        for &(reference, optional) in &opts.references {
+            if let Some(dir) = reference::resolve(cwd, &source_args, reference, optional, format)? {
+                if opts.dissociate {
+                    opts.borrowed = true;
+                } else {
+                    dirs.push(dir);
+                }
+            }
+        }
+        opts.alternates.splice(..0, dirs);
+    }
     // An insteadOf rule selects the transport, not the URL recorded in
     // the new repository. A local path still needs its absolute spelling.
     let original = raw.windows(3).any(|w| w == b"://").then_some(raw);
@@ -483,7 +540,7 @@ fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<
     let (mut listing, session) = match peer {
         Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
         Source::Remote(mut peer) => {
-            if !opts.mirror {
+            if !opts.mirror && remote.field(config, b".fetch")?.is_empty() {
                 transfer::server::clone_prefixes(&mut peer, opts.branch, !opts.no_tags)
                     .map_err(transfer::transport_error)?;
             }
@@ -610,13 +667,17 @@ fn download<'a, H: HashKind>(
         && !opts.mirror
         && (remote.url.starts_with(b"http://")
             || remote.url.starts_with(b"https://")
-            || remote.url.starts_with(b"file://"))
+            || remote.url.starts_with(b"file://")
+            || remote.url.starts_with(b"git://"))
         && config.boolean("transfer.bundleuri", false)?
         && let Some(transfer::source::Download::Wire(wire)) = session.as_mut()
     {
         let lines = wire.advertised_bundles().map_err(transfer::transport_error)?;
         // A local server is not the user: it cannot authorize reads of arbitrary files.
-        if !lines.is_empty() && (!remote.url.starts_with(b"file://") || transfer::allowed(config, "file", false)?) {
+        if !lines.is_empty()
+            && !remote.url.starts_with(b"git://")
+            && (!remote.url.starts_with(b"file://") || transfer::allowed(config, "file", false)?)
+        {
             seed = Some(Box::new(bundles::advertised(config, cwd, &remote.url, &dest, &lines)?));
         }
     }
@@ -625,8 +686,11 @@ fn download<'a, H: HashKind>(
     let empty = listing.advertised().next().is_none();
     let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
-    let selection = Spec::fetch(&mapping)?;
-    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags, None)? };
+    let mut selections = vec![Spec::fetch(&mapping)?];
+    for spec in remote.field(config, b".fetch")? {
+        selections.push(Spec::fetch(spec)?);
+    }
+    let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &selections, tags, None)? };
     let origin = init::Origin {
         name: remote.name,
         url: recorded_url,
@@ -638,10 +702,54 @@ fn download<'a, H: HashKind>(
     let sticky = opts.recursive && config.boolean("submodule.stickyrecursiveclone", false)?;
     let init = init::Options { hash: Some(H::FORMAT), branch: short, origin: Some(origin), ..opts.init };
     let (git, _, pending) = init.create(cwd, &dest, config)?;
+    if !opts.settings.is_empty()
+        && let Some(origin) = &init.origin
+    {
+        // Git writes clone settings before the generated remote. In particular,
+        // user fetch refspecs must precede the default mapping in config --get-all.
+        let fields = [
+            (b".url".as_slice(), Some(origin.url)),
+            (b".tagOpt", origin.no_tags.then_some(b"--no-tags".as_slice())),
+            (b".fetch", origin.fetch),
+            (b".mirror", origin.mirror.then_some(b"true".as_slice())),
+        ];
+        let mut generated = fields
+            .into_iter()
+            .filter_map(|(suffix, value)| value.map(|v| ([b"remote.", origin.name, suffix].concat(), v)))
+            .collect::<Vec<_>>();
+        if H::FORMAT == Format::Sha256 {
+            generated.push((b"extensions.objectformat".to_vec(), b"sha256"));
+        }
+        let path = git.join("config");
+        for (key, value) in &generated {
+            let request = config::Request::Pair {
+                key,
+                value: None,
+                matcher: config::Matcher::Fixed(value),
+                all: false,
+                append: false,
+            };
+            if config::edit::apply(&path, request)? != config::Outcome::Changed {
+                return Err(Error::invalid("generated remote config changed during clone"));
+            }
+        }
+        for (key, value) in opts.settings.iter().copied().chain(generated.iter().map(|(k, v)| (k.as_slice(), *v))) {
+            config::edit::apply(
+                &path,
+                config::Request::Pair {
+                    key,
+                    value: Some(value),
+                    matcher: config::Matcher::Any,
+                    all: false,
+                    append: true,
+                },
+            )?;
+        }
+    }
     // This is the private repository just initialized by this operation,
     // not a second discovery of an untrusted source directory.
     let worktree = (!bare).then(|| init.worktree.as_deref().unwrap_or(&dest));
-    let ctx = Context {
+    let mut ctx = Context {
         repo: Repository::discover_with(
             worktree.unwrap_or(&dest),
             &fori_repo::DiscoverOptions { git_dir: Some(&git), worktree, overrides },
@@ -659,9 +767,6 @@ fn download<'a, H: HashKind>(
         return Err(Error::invalid("unexpected clone repository"));
     }
     crate::trace::local(&ctx.repo.config);
-    if let Some(proxy) = opts.proxy {
-        config::set_local(&ctx, b"http.proxy", Some(proxy))?;
-    }
     if sticky {
         config::set_local(&ctx, b"submodule.recurse", Some(b"true"))?;
     }
@@ -677,7 +782,7 @@ fn download<'a, H: HashKind>(
         Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
         None => Vec::new(),
     };
-    let mut tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
+    let tips: Vec<_> = head.into_iter().chain(plan.rows.iter().map(|row| row.id)).collect();
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
     if let Some(filter) = opts.filter {
@@ -690,7 +795,7 @@ fn download<'a, H: HashKind>(
         // The sidecar describes requested names, not every advertised
         // alias of a wanted ID. Explicit single-branch clones omit HEAD.
         for (name, id) in listing.advertised() {
-            if !(selection.matches(name)
+            if !(selections.iter().any(|spec| spec.matches(name))
                 || name == b"HEAD" && (!opts.single || opts.branch.is_none())
                 || tags == Tags::All && name.starts_with(b"refs/tags/"))
             {
@@ -723,15 +828,22 @@ fn download<'a, H: HashKind>(
         {
             wire.request_tags();
         }
-        let haves = seeds.iter().map(|(_, id)| *id).collect();
-        receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.drain(..), haves).map_err(
-            |error| match error.reason() {
+        let mut haves = seeds.iter().map(|(_, id)| *id).collect();
+        if !opts.alternates.is_empty() {
+            crate::rev_list::alternate_refs(&ctx, &store, &mut haves)?;
+        }
+        let pack =
+            receive::fetch_seeded(&options, session, opts.depth.clone(), &*refs, &store, tips.iter().copied(), haves)
+                .map_err(|error| match error.reason() {
                 fori_core::Reason::Missing(_) => {
                     Error::invalid(format!("remote did not send all necessary objects: {error}"))
                 }
                 _ => error,
-            },
-        )?
+            })?;
+        if !opts.alternates.is_empty() {
+            connectivity::check(&store, &tips)?;
+        }
+        pack
     };
     if opts.filter.is_some() {
         options.promisor(Vec::new());
@@ -905,6 +1017,10 @@ fn download<'a, H: HashKind>(
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.
     drop((installed, extra_pack, checkout_packs));
+    // Git's dissociating repack also updates the public ref and pack listings.
+    if opts.borrowed && ctx.repo.config.boolean("repack.updateserverinfo", true)? {
+        crate::update_server_info::run(&mut ctx, &[])?;
+    }
     // A checkout failure must leave a usable repository for recovery.
     for directory in pending {
         directory.keep();

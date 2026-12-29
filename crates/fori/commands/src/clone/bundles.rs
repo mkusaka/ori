@@ -107,6 +107,11 @@ fn resource(config: &Config, cwd: &Path, uri: &[u8], dest: &Path, child: bool) -
             };
             temp.path().to_owned()
         }
+        // The daemon serves repositories, not loose files. A seed is optional.
+        Endpoint::Git(_) => {
+            eprintln!("warning: failed to download bundle from URI");
+            return Ok(None);
+        }
         _ => return Err(Error::unsupported("bundle URI transport")),
     };
     if !path.is_file() {

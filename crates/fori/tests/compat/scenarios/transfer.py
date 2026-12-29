@@ -8,6 +8,8 @@ def listing(r):
     r.setup('tag', '-am', 'annotated', 'v1')
     r.setup('remote', 'add', 'source', '.')
     yield step('ls-remote', '--symref', '--show-object-format')
+    yield step('ls-remote', '--upload-pack=git-upload-pack', 'source', 'HEAD')
+    yield step('ls-remote', '--exec', 'git-upload-pack', 'source', 'HEAD')
     yield step('ls-remote', '--branches', 'source', 'side')
     yield step('ls-remote', '--refs', '--tags', '.')
     yield step('ls-remote', '--sort=-refname', '.', 'v*', 'main')
@@ -1234,6 +1236,37 @@ def clone_shared(r):
         r.setup('-C', dst, 'fsck', '--full', '--strict')
 
 
+def clone_settings(r):
+    seed(r)
+    yield step('clone', '--shallow-since=01-01-2000', '--bundle-uri=bundle', '.', '../conflict')
+    assert not (r.base / 'conflict').exists()
+    r.setup('update-ref', 'refs/extra/tip', 'HEAD')
+    r.write('../template/config', b'[demo]\n    priority = template\n')
+    r.write('../admin/keep', b'')
+    yield step('clone', '-q', '--template=../template', '--separate-git-dir=../admin/.git',
+               '-c', 'demo.priority=inline', '-c', 'demo.item=', '--config=demo.item=a=b',
+               '-c', 'demo.enabled', '-c', 'remote.other.fetch=+refs/extra/*:refs/extra/*',
+               '--origin=other', '--server-option=hello', '--no-local', '.', '../configured')
+    def get(*args):
+        return r.setup('-C', '../configured', 'config', '--local', *args)
+    assert get('remote.other.url') == str(r.root).encode()+b'/.\n'
+    assert get('demo.priority') == b'inline\n'
+    assert get('--get-all', 'demo.item') == b'\na=b\n'
+    assert get('--bool', 'demo.enabled') == b'true\n'
+    assert r.setup('-C', '../configured', 'rev-parse', 'refs/extra/tip') == r.setup('rev-parse', 'HEAD')
+
+
+def clone_dissociate(r):
+    seed(r)
+    r.setup('clone', '-q', '--shared', '.', '../borrowed')
+    r.write('../template/description', b'dissociated repository\n')
+    for destination, args in [('local', ['--local', '../borrowed']), ('wire', ['--no-local', '--reference=.', '.'])]:
+        yield step('clone', '-q', '--template=../template', '--dissociate', *args, '../'+destination)
+        assert (r.base / destination / '.git/description').read_bytes() == b'dissociated repository\n'
+        assert not (r.base / destination / '.git/objects/info/alternates').exists()
+        r.setup('-C', '../'+destination, 'fsck', '--full', '--strict')
+
+
 def clone_alternates(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
@@ -2346,6 +2379,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
          'clone.alternates': clone_alternates,
+         'clone.settings': clone_settings,
+         'clone.dissociate': clone_dissociate,
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),

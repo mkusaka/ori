@@ -6,7 +6,7 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_repo::{Config, Layout, Pattern};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Write},
     ops::Range,
     os::unix::ffi::OsStrExt,
@@ -155,9 +155,17 @@ fn execute(
     let mut args = args.iter().map(|s| s.as_bytes()).peekable();
     let mut opts = Options::default();
     let mut server = Vec::new();
+    let mut upload = None;
     while let Some(arg) = args.next_if(|a| a.starts_with(b"-") && *a != b"-") {
         match arg {
             b"--" => break,
+            b"--upload-pack" | b"--exec" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                upload = Some(OsStr::from_bytes(value));
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--upload-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
+                upload = Some(OsStr::from_bytes(value));
+            }
             b"-o" | b"--server-option" => {
                 let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
                 server.push(value.to_vec());
@@ -211,7 +219,11 @@ fn execute(
     }
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
     let server = transfer::server::Options::select(config, remote.name, &server)?;
-    let peer = server.apply(transfer::open_remote(config, cwd, &remote)?)?;
+    let peer = server.apply(if upload.is_some() {
+        transfer::open_upload(config, cwd, &remote.url, upload, None)?
+    } else {
+        transfer::open_remote(config, cwd, &remote)?
+    })?;
     if requested.is_none() && !opts.quiet {
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }

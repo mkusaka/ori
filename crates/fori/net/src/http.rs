@@ -174,6 +174,20 @@ fn redacted_headers(first: String, headers: &hyper::HeaderMap) -> Vec<u8> {
             && value.as_bytes().get(..6).is_some_and(|scheme| scheme.eq_ignore_ascii_case(b"basic "))
         {
             data.extend_from_slice(b"Basic <redacted>");
+        } else if key == "cookie" && !value.as_bytes().contains(&b'"') {
+            for (i, pair) in value.as_bytes().split(|&b| b == b';').enumerate() {
+                if i != 0 {
+                    data.extend_from_slice(b"; ");
+                }
+                if let Some(end) = pair.iter().position(|&b| b == b'=') {
+                    let name = pair[..end].trim_ascii();
+                    if !name.is_empty() && name.iter().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(b)) {
+                        data.extend_from_slice(name);
+                        data.push(b'=');
+                    }
+                }
+                data.extend_from_slice(b"<redacted>");
+            }
         } else if value.is_sensitive()
             || matches!(
                 key.as_str(),
@@ -187,6 +201,15 @@ fn redacted_headers(first: String, headers: &hyper::HeaderMap) -> Vec<u8> {
         data.extend_from_slice(b"\r\n");
     }
     data
+}
+
+#[test]
+fn trace_cookie_names_only() -> io::Result<()> {
+    let request =
+        Request::builder().header("cookie", "Foo=example; Bar=; invalid").body(()).map_err(io::Error::other)?;
+    let trace = redacted_headers(String::new(), request.headers());
+    assert_eq!(trace, b"\r\nCookie: Foo=<redacted>; Bar=<redacted>; <redacted>\r\n");
+    Ok(())
 }
 
 #[test]
