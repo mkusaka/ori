@@ -91,6 +91,58 @@ fn load(dir: &Path, name: &str) -> Result<Vec<u8>> {
     };
     crate::bounded::Budget::new(limit).file(&path)
 }
+// Git truncates each counter before writing it. Only a zero-byte file is
+// evidence of an interrupted write; a numeric zero is never a valid position.
+fn counter(dir: &Path, name: &str) -> Result<usize> {
+    let data = load(dir, name)?;
+    if data.is_empty() {
+        return Ok(0);
+    }
+    let n = crate::revision::number(data.trim_ascii())?;
+    if n == 0 || data.trim_ascii() != n.to_string().as_bytes() {
+        return Err(bad());
+    }
+    Ok(n)
+}
+
+fn check_interrupted(dir: &Path, next: usize, last: usize) -> Result<()> {
+    // At setup only last can be torn. At an advance Git has removed the
+    // author and final message and updated abort-safety before writing next.
+    if last == 0 && next != 1 {
+        return Err(bad());
+    }
+    let mut letters = 0usize;
+    let mut highest = 0;
+    let inspect = |e| Error::io("inspect am state", dir, e);
+    for entry in std::fs::read_dir(dir).map_err(inspect)? {
+        let entry = entry.map_err(inspect)?;
+        if !entry.file_type().map_err(inspect)?.is_file() {
+            return Err(bad());
+        }
+        let name = entry.file_name();
+        if name.as_bytes().ends_with(b".lock") {
+            return Err(fori_core::Reason::Locked(entry.path()).into());
+        }
+        match name.as_bytes() {
+            b"next" | b"last" | b"applying" | b"apply-opt" | b"sign" | b"utf8" | b"messageid" | b"keep"
+            | b"scissors" | b"quoted-cr" | b"quiet" | b"threeway" | b"abort-safety" | b"fori-unborn" => (),
+            b"info" | b"msg" | b"patch" | b"patch-merge-index" if next == 0 => (),
+            digits => {
+                let n = crate::revision::number(digits)?;
+                if !(1..=super::MAX_LETTERS).contains(&n) || digits != format!("{n:04}").as_bytes() {
+                    return Err(bad());
+                }
+                letters += 1;
+                highest = highest.max(n);
+            }
+        }
+    }
+    if letters == 0 || letters != highest || last != 0 && last != letters {
+        return Err(bad());
+    }
+    Ok(())
+}
+
 fn tip<H: HashKind>(id: Option<Id<H>>) -> String {
     id.map_or_else(String::new, |id| format!("{id}\n"))
 }
@@ -101,7 +153,19 @@ pub(super) struct State {
     pub quiet: bool,
 }
 impl State {
-    pub(super) fn find(ctx: &Context<'_>, opts: &mut Options<'_>, quit: bool) -> Result<Option<Self>> {
+    pub(super) fn interrupted(&self) -> bool {
+        self.next == 0 || self.last == 0
+    }
+
+    // A published next and a truncated last still require normal abort cleanup.
+    pub(super) fn has_counters(ctx: &Context<'_>) -> bool {
+        let journal = Apply::at(ctx);
+        let dir = journal.path();
+        matches!((dir.join("last").symlink_metadata(), dir.join("next").symlink_metadata()),
+            (Ok(last), Ok(next)) if last.is_file() && next.is_file() && (last.len() != 0 || next.len() != 0))
+    }
+
+    pub(super) fn find(ctx: &Context<'_>, opts: &mut Options<'_>, recovery: super::Action) -> Result<Option<Self>> {
         let journal = Apply::at(ctx);
         let dir = journal.path();
         match dir.symlink_metadata() {
@@ -119,11 +183,15 @@ impl State {
         if dir.join("author-script").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
             return Err(bad());
         }
-        let number = |field| crate::revision::number(load(dir, field)?.trim_ascii());
-        let next = number("next")?;
-        let last = number("last")?;
-        // The last advance is durable before journal retirement. Only --quit may retire that state.
-        if next == 0 || last == 0 || last > super::MAX_LETTERS || next > last + usize::from(quit) {
+        let next = counter(dir, "next")?;
+        let last = counter(dir, "last")?;
+        if next == 0 || last == 0 {
+            if !matches!(recovery, super::Action::Abort | super::Action::Quit | super::Action::Skip) {
+                return Err(bad());
+            }
+            check_interrupted(dir, next, last)?;
+        } else if last > super::MAX_LETTERS || next > last + usize::from(recovery == super::Action::Quit) {
+            // Only --quit may retire a completed series.
             return Err(bad());
         }
         let flag = |name| match load(dir, name)?.as_slice() {
@@ -250,8 +318,12 @@ impl State {
         let guard = Apply::lock(ctx)?.close()?;
         if let Some(state) = prior {
             state.journal.check()?;
-            if load(state.journal.path(), "next")?.trim_ascii() != state.next.to_string().as_bytes() {
+            let dir = state.journal.path();
+            if counter(dir, "next")? != state.next || counter(dir, "last")? != state.last {
                 return Err(bad());
+            }
+            if state.interrupted() {
+                check_interrupted(dir, state.next, state.last)?;
             }
         }
         Ok(guard)

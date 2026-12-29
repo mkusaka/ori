@@ -1,5 +1,7 @@
 """Object plumbing and interchange of patches, mail and archives."""
 
+import os
+
 from . import step, _patch_payload as patch_payload, _patch_pairs
 
 
@@ -371,6 +373,71 @@ def am_resume(r):
     yield step('log', '-2', '--format=%B')
 
 
+def am_added_paths(r):
+    r.write('base', b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    for name in ('a', 'b', 'dir/c'):
+        r.write(name, b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'add')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    r.setup('reset', '--hard', '-q', 'HEAD^')
+    # An identical addition in between two new paths has no checkout edit.
+    r.write('b', b'new\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'already')
+    yield step('am', '-3', data=mail)
+    yield step('rev-parse', 'AUTO_MERGE', 'HEAD^{tree}')
+    assert r.setup('rev-parse', 'AUTO_MERGE') == r.setup('rev-parse', 'HEAD^{tree}')
+
+
+def am_torn_next(r):
+    r.write('base', b'initial\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.write('one', b'first\n')
+    r.setup('add', 'one')
+    r.setup('commit', '-qm', 'first')
+    tip = r.setup('rev-parse', 'HEAD')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    journal = r.root / '.git/rebase-apply'
+    for action in ('--quit', '--abort', '--skip'):
+        r.setup('reset', '--hard', '-q', tip.strip().decode())
+        # Recreate the window after am_next removed the message but before
+        # the new counter reached disk. The first commit is already visible.
+        assert r.call(r.git, ('am',), mail)[0] == 128
+        for name in ('author-script', 'final-commit'):
+            (journal / name).unlink()
+        (journal / 'threeway').write_bytes(b't\n')
+        (journal / 'next').write_bytes(b'')
+        r.setup('update-ref', 'ORIG_HEAD', base)
+        yield step('am', action)
+        assert not journal.exists()
+        assert r.setup('rev-parse', 'HEAD').strip() == (base.encode() if action == '--abort' else tip.strip())
+        assert (r.root / 'one').exists() == (action != '--abort')
+
+
+def am_torn_last(r):
+    r.write('f', b'base\n')
+    r.setup('add', 'f')
+    r.setup('commit', '-qm', 'base')
+    r.write('f', b'changed\n')
+    r.setup('commit', '-qam', 'change')
+    mail = r.setup('format-patch', '--stdout', '-1')
+    journal = r.root / '.git/rebase-apply'
+    for action in ('--abort', '--skip'):
+        assert r.call(r.git, ('am',), mail)[0] == 128
+        for name in ('author-script', 'final-commit', 'info', 'msg', 'patch'):
+            (journal / name).unlink(missing_ok=True)
+        (journal / 'last').write_bytes(b'')
+        # A copied working file needs a stat refresh even though its bytes match.
+        r.write('copy', b'changed\n').replace(r.root / 'f')
+        yield step('am', action)
+        assert not journal.exists() and (r.root / 'f').read_bytes() == b'changed\n'
+
+
 def am_retire(r):
     r.write('f', b'base\n')
     r.setup('add', 'f')
@@ -605,7 +672,6 @@ def mail_outputs(r):
 
 
 def inline_colour(r):
-    import os
     import struct
     r.setup('init', '-q', '--object-format=' + r.algo, 'sub')
     r.write('sub/f', b'ripe\n')
@@ -1045,6 +1111,8 @@ def everyday(r):
     r.write('bin', b'\0base')
     r.setup('add', '.')
     r.setup('commit', '-qm', 'base')
+    # Force Git to refresh the renamed entry even within one ctime tick.
+    os.utime(r.root / 'old', (1700000000,) * 2)
     r.setup('mv', 'old', 'new')
     r.write('a', b'first\r\nsecond\r\n')
     r.write('bin', b'\0changed')
@@ -1063,6 +1131,7 @@ def everyday(r):
     patch = r.setup('diff')
     r.setup('reset', '--hard')
     yield step('apply', '--3way', data=patch)
+    os.utime(r.root / 'new', (1700000000,) * 2)
     r.setup('mv', 'new', 'café')
     yield step('-c', 'core.quotePath=false', 'commit', '-m', 'rename')
 
@@ -1083,6 +1152,9 @@ def apply_inputs(r):
     r.setup('commit', '-qam', 'diverge')
     for flags in (('-3', '-v'), ('--reject', '--index'), ('--reject', '--cached'), ('--index',)):
         yield step('apply', *flags, 'a.patch', 'b.patch', 'c.patch')
+        if flags == ('--reject', '--index'):
+            # The rejected file was rewritten with unchanged bytes and old index stats.
+            os.utime(r.root / 'b', (1700000000,) * 2)
         r.setup('reset', '--hard')
         (r.root / 'b.rej').unlink(missing_ok=True)
     r.write('.gitattributes', b'b conflict-marker-size=11\n')
@@ -1701,6 +1773,9 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.trailer-edit': trailer_edit,
          'patches.am-resume': am_resume,
          'patches.am-retire': am_retire,
+         'patches.am-added-paths': am_added_paths,
+         'patches.am-torn-next': am_torn_next,
+         'patches.am-torn-last': am_torn_last,
          'patches.am-abort': am_abort,
          'patches.apply-ancestor': apply_ancestor,
          'patches.ancestor-blob': ancestor_blob,
