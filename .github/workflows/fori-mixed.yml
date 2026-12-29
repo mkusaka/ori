@@ -17,6 +17,8 @@ jobs:
     name: series ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
     timeout-minutes: 29
     strategy:
+      # Runners are few and shared with other runs.
+      max-parallel: 5
       fail-fast: false
       matrix:
         os: &platforms [ubuntu-24.04-arm, ubuntu-24.04, macos-26]
@@ -45,6 +47,8 @@ jobs:
     name: concurrent ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
     timeout-minutes: 29
     strategy:
+      # Runners are few and shared with other runs.
+      max-parallel: 2
       fail-fast: false
       matrix:
         os: *platforms
@@ -73,6 +77,8 @@ jobs:
     name: interrupted ${{ matrix.os }} ${{ matrix.kind }} seed ${{ matrix.seed }}
     timeout-minutes: 29
     strategy:
+      # Runners are few and shared with other runs.
+      max-parallel: 3
       fail-fast: false
       matrix:
         os: *platforms

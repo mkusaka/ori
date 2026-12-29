@@ -33,6 +33,8 @@ jobs:
     needs: plan
     timeout-minutes: 25
     strategy:
+      # Runners are few and shared with other runs.
+      max-parallel: 8
       fail-fast: false
       matrix:
         os: [ubuntu-24.04-arm, macos-26]

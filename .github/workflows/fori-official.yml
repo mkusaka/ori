@@ -41,6 +41,8 @@ jobs:
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 29
     strategy:
+      # Runners are few and shared with other runs.
+      max-parallel: 10
       fail-fast: false
       matrix:
         kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
