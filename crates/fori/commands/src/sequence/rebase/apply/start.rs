@@ -174,7 +174,7 @@ impl<H: HashKind> Session<'_, H> {
         chain: Chain<H>,
         notes: crate::notes::rewrite::Rewrite,
     ) -> Result<ExitStatus> {
-        let Self { dir, branch, original, onto, before: Ready { mut tip, mut tree } } = self;
+        let Self { branch, original, onto, before: Ready { mut tip, mut tree }, saved, .. } = self;
         let mut rewritten = Vec::new();
         Apply::save(ctx, "rebasing", b"")?;
         Apply::save(ctx, "apply-opt", &crate::am::encode_options(&machine.opts.patch))?;
@@ -234,12 +234,7 @@ impl<H: HashKind> Session<'_, H> {
         rebase::finish_branch(ctx, machine.refs, action, branch, original, onto, tip)?;
         super::update(ctx, machine.refs, b"REBASE_HEAD", super::Expected::Missing, super::Change::Delete, b"")?;
         state::finish_merge(ctx, machine.refs)?;
-        let saved = super::saved::<H>(ctx, dir)?;
-        if saved.is_some() {
-            rebase::check_restore(ctx, machine.refs, branch, tip)?;
-        }
-        super::restore(ctx, saved)?;
-        state::retire_rebase(dir)?;
-        Ok(ExitStatus::Success)
+        let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
+        self.finish(ctx, machine.refs, tip, restore)
     }
 }

@@ -166,7 +166,16 @@ def check_retry(base, trace, kind):
         check_changed_checkout(base/backend/'abort', kind, backend, 'reference-transaction', '--abort')
         if kind.endswith('-files'):
             check_return_lock(base/backend/'return', kind, backend)
+        for action in ('--abort', '--skip'):
+            check_reattach(base/backend/action, kind, backend, action)
+        check_reattach(base/backend/'detached', kind, backend, '--abort', detached=True)
+        for event in ('veto', 'pass', 'tip'):
+            check_saved_hook(base/backend/event, kind, backend, event)
+        for event in ('replace', 'remove', 'lock', 'rewrite', 'insert'):
+            check_saved_receipt(base/backend/event, kind, backend, event)
     check_checkout_hook(base/'checkout', kind)
+    for event in ('editor', 'current', 'forward'):
+        check_saved_hook(base/event, kind, 'rebase', event)
     check_apply_receipts(base/'apply', kind)
     check_late_apply_head(base/'late-apply', kind)
     check_replay_messages(base/'messages', kind)
@@ -283,6 +292,115 @@ def check_changed_checkout(base, kind, backend, event, action='--skip'):
     assert not code and not journal.exists() and r.setup('rev-parse', 'peer') == peer, err
     assert r.setup('rev-parse', 'stash').strip() == saved.strip()
     assert r.setup('show', 'stash:one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_reattach(base, kind, backend, action, detached=False):
+    r = Repo(base, TOOLS[0], kind)
+    args, data = series(r, backend)
+    if detached:
+        r.setup('switch', '-q', '--detach')
+    r.write('one', b'private edit\n')
+    args.insert(1, '--autostash')
+    assert r.call(TOOLS[0], args, data)[0] == 1
+    receipt = r.root/'.git'/('rebase-apply' if backend == 'apply' else 'rebase-merge')/'autostash'
+    saved = receipt.read_bytes()
+    # Preparing runs after the caller checked detached HEAD but before the ref lock.
+    target = r.setup('rev-parse', 'topic').strip() if detached else b'ref:refs/heads/topic'
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if grep -q ' %s HEAD$'; then
+    echo "$1" >>.git/phases
+    if test "$1" = preparing; then
+        git update-ref refs/heads/peer HEAD && git symbolic-ref HEAD refs/heads/peer
+    fi
+fi
+''' % target).chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', action])
+    phases = (r.root/'.git/phases').read_bytes().splitlines()
+    assert code and b'preparing' in phases and b'committed' not in phases, (phases, err)
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+    assert receipt.read_bytes() == saved and (r.root/'one').read_bytes() == b'first\n'
+    assert r.setup('show', saved.strip().decode()+':one') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_saved_hook(base, kind, backend, event):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    if event == 'forward':
+        r.setup('reset', '--hard', 'main^')
+    r.setup('branch', 'peer')
+    r.write('file', b'private edit\n')
+    args = ['rebase', '--autostash']
+    if backend == 'apply' or event == 'forward':
+        args.append('--apply')
+    receipt = r.root/'.git'/('rebase-apply' if backend == 'apply' else 'rebase-merge')/'autostash'
+    hook = 'pre-rebase'
+    script = b'git symbolic-ref HEAD refs/heads/peer\n'
+    if event == 'veto':
+        script += b'exit 1\n'
+    elif event == 'tip':
+        script = b'git update-ref HEAD topic\nexit 1\n'
+    elif event == 'editor':
+        args.append('-i')
+        hook = 'edit-todo'
+        r.env['GIT_SEQUENCE_EDITOR'] = '.git/hooks/edit-todo'
+        script += b'exit 1\n'
+    elif event == 'current':
+        hook = 'post-checkout'
+    elif event == 'forward':
+        # No mail: the last cleanup transaction runs after reattachment.
+        hook = 'post-checkout'
+        script = b'''cat >.git/hooks/reference-transaction <<'END'
+#!/bin/sh
+test "$1" = committed && grep -q ' AUTO_MERGE$' || exit 0
+git update-ref refs/heads/peer HEAD && git symbolic-ref HEAD refs/heads/peer
+END
+chmod +x .git/hooks/reference-transaction
+'''
+    r.write('.git/hooks/'+hook, b'#!/bin/sh\n'+script).chmod(0o755)
+    args.extend(['main', 'main'] if event == 'current' else ['topic'])
+    code, _, err = r.call(TOOLS[1], args)
+    assert code and b'HEAD changed' in err and b'Applied autostash' not in err, (event, err)
+    if event == 'tip':
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert r.setup('rev-parse', 'main') == r.setup('rev-parse', 'topic')
+    else:
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/peer\n'
+    assert (r.root/'file').read_bytes() == (b'base\n' if event == 'forward' else b'main\n')
+    assert r.setup('show', receipt.read_text().strip()+':file') == b'private edit\n'
+    r.setup('fsck', '--strict')
+
+
+def check_saved_receipt(base, kind, backend, event):
+    r = Repo(base, TOOLS[0], kind)
+    divergence(r, False)
+    r.write('file', b'peer edit\n')
+    r.setup('stash', 'push', '-q')
+    if event != 'insert':
+        r.write('file', b'private edit\n')
+    apply = backend == 'apply'
+    receipt = r.root/'.git'/('rebase-apply' if apply else 'rebase-merge')/'autostash'
+    hook = 'post-rewrite' if event in ('rewrite', 'insert') else 'pre-rebase'
+    script = b'#!/bin/sh\np=.git/' + receipt.parent.name.encode() + b'/autostash\n'
+    if event != 'insert':
+        script += b'cp "$p" .git/original\n'
+    script += {'remove': b'rm "$p"', 'lock': b'echo peer >"$p.lock"'}.get(event, b'git rev-parse stash >"$p"')
+    r.write('.git/hooks/'+hook, script+b'\nexit 1\n').chmod(0o755)
+    code, _, err = r.call(TOOLS[1], ['rebase', '--apply' if apply else '--merge', '--autostash', 'topic'])
+    assert code and b'Applied autostash' not in err and (r.root/'file').read_bytes() == b'main\n', err
+    if event != 'insert':
+        saved = (r.root/'.git/original').read_bytes().strip()
+        assert r.setup('show', saved.decode()+':file') == b'private edit\n'
+        if event != 'lock':
+            assert saved in err and b'autostash changed' in err, err
+    if event == 'lock':
+        assert receipt.with_suffix('.lock').read_bytes() == b'peer\n' and receipt.read_bytes().strip() == saved
+    elif event == 'remove':
+        assert not receipt.exists()
+    else:
+        assert receipt.read_bytes() == r.setup('rev-parse', 'stash')
+        assert r.setup('show', 'stash:file') == b'peer edit\n'
     r.setup('fsck', '--strict')
 
 

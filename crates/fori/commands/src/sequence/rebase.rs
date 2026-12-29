@@ -423,6 +423,8 @@ struct Original<'a, H: HashKind> {
     // argument. Only the selected branch's old tip belongs in ORIG_HEAD.
     original: Id<H>,
     checkout: Ready<H>,
+    checkout_name: &'a [u8],
+    saved: Option<Id<H>>,
     branch: &'a [u8],
     updates: updates::Updates<H>,
     labels: topology::Labels<H>,
@@ -743,6 +745,7 @@ fn clean_saved<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
     checkout: Ready<H>,
+    checkout_name: &[u8],
     image: &stage::Snapshot<H>,
     id: Id<H>,
     apply: bool,
@@ -754,25 +757,62 @@ fn clean_saved<H: HashKind>(
     } else {
         state::RebaseDir::create_saved(ctx, receipt.as_bytes())?;
     }
-    if !image.unchanged(&ctx.repo.layout.index_file)
-        || machine.refs.resolve(RefName::new(b"HEAD")?)?.id != Some(checkout.tip)
-    {
-        return Err(Error::invalid("repository changed while stashing"));
-    }
     let hex = id.hex();
     let short = revision::abbreviated(machine.objects, id, &hex, machine.minimum)?;
     ctx.line(&[b"Created autostash: ".as_slice(), short].concat())?;
     ctx.out.flush().map_err(crate::output_error)?;
+    check_saved(ctx, apply, Some(id))?;
+    check_checkout(machine.refs, checkout_name, checkout.tip)?;
+    if !image.unchanged(&ctx.repo.layout.index_file) {
+        return Err(Error::invalid("repository changed while stashing"));
+    }
     if !switch::restore_saved(ctx, machine.objects, checkout.tree, switch::Operation::DiscardTracked)? {
         return Err(Error::invalid("could not reset --hard"));
     }
     Ok(())
 }
 
-fn finish_saved<H: HashKind>(ctx: &Context<'_>, saved: Option<Id<H>>) -> Result<()> {
+// A hook can replace the receipt without changing HEAD. Never adopt its stash
+// or retire the replacement as part of this replay.
+fn check_saved<H: HashKind>(ctx: &Context<'_>, apply: bool, saved: Option<Id<H>>) -> Result<()> {
+    let dir = ctx.repo.layout.git_dir.join(if apply { "rebase-apply" } else { "rebase-merge" });
+    let raw = super::resume::read(&dir, "autostash").inspect_err(|_| {
+        if let Some(id) = saved {
+            eprintln!("hint: Verify the original autostash {id} before restoring.");
+        }
+    })?;
+    match (saved, raw) {
+        (None, None) => Ok(()),
+        (Some(id), Some(bytes)) if Id::<H>::from_hex(bytes.trim_ascii_end()) == Some(id) => {
+            super::check_locks([dir.join("autostash.lock")])
+        }
+        (Some(id), _) => Err(Error::invalid(format!(
+            "autostash changed during rebase; verify the original commit {id} instead of using the current receipt"
+        ))),
+        (None, Some(_)) => Err(Error::invalid("unexpected autostash appeared during rebase")),
+    }
+}
+
+fn finish_saved<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    checkout: (&[u8], Id<H>),
+    saved: Option<Id<H>>,
+    apply: bool,
+) -> Result<()> {
     if let Some(id) = saved {
-        crate::pull::autostash::Saved::resume(ctx, id)?.apply_detached(ctx)?;
-        state::RebaseDir::finish_saved(ctx)?;
+        let stash = crate::pull::autostash::Saved::resume(ctx, id)?;
+        check_saved(ctx, apply, saved)?;
+        check_restore(ctx, refs, checkout.0, checkout.1)?;
+        stash.apply_detached(ctx)?;
+    }
+    if apply || saved.is_some() {
+        check_saved(ctx, apply, saved)?;
+        if apply {
+            state::retire_rebase(&ctx.repo.layout.git_dir.join("rebase-apply"))?;
+        } else {
+            state::RebaseDir::finish_saved(ctx)?;
+        }
     }
     Ok(())
 }
@@ -881,6 +921,7 @@ fn start<H: HashKind>(
     };
     let resolved = refs.resolve(RefName::new(b"HEAD")?)?;
     let current = resolved.id.ok_or_else(|| Error::invalid("cannot rebase unborn HEAD"))?;
+    let checkout = (resolved.name.as_slice(), current);
     let local;
     let (before, branch) = if let Some(name) = request.other {
         local = [b"refs/heads/".as_slice(), name].concat();
@@ -1107,7 +1148,7 @@ fn start<H: HashKind>(
         }
         let saved = capture(ctx, &machine, request.autostash)?;
         if let Some(id) = saved {
-            clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id, false)?;
+            clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, false)?;
         } else if let Some(updates) = refresh {
             crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
         }
@@ -1122,7 +1163,7 @@ fn start<H: HashKind>(
                 before,
                 reference,
             )? {
-                finish_saved(ctx, saved)?;
+                finish_saved(ctx, &*refs, checkout, saved, false)?;
                 return Ok(ExitStatus::Failure);
             }
             let change =
@@ -1131,6 +1172,7 @@ fn start<H: HashKind>(
             update(ctx, &*refs, b"HEAD", Expected::Id(current), change, &log)?;
             if request.checkout_hook {
                 let _ = ctx.hook(Hook::PostCheckout(current.hex().as_str(), before.hex().as_str(), true))?;
+                check_checkout(&*refs, branch, before)?;
             }
         }
         if !request.quiet {
@@ -1138,7 +1180,7 @@ fn start<H: HashKind>(
         }
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
-        finish_saved(ctx, saved)?;
+        finish_saved(ctx, &*refs, (branch, before), saved, false)?;
         return Ok(ExitStatus::Success);
     }
     // Apply detaches before starting am. With a descendant target the
@@ -1290,7 +1332,7 @@ fn start<H: HashKind>(
     }
     // The pre-rebase hook sees the clean checkout and only the stash receipt.
     if let Some(id) = captured {
-        clean_saved(ctx, &machine, Ready { tip: current, tree: old }, &image, id, mails.is_some())?;
+        clean_saved(ctx, &machine, Ready { tip: current, tree: old }, checkout.0, &image, id, mails.is_some())?;
     } else if let Some(updates) = refresh {
         crate::effects::index::LockedIndex::after_preflight(ctx, image)?.check(ctx, updates)?.publish(ctx)?;
     }
@@ -1304,13 +1346,15 @@ fn start<H: HashKind>(
             if matches!(result, Ok(HookOutcome::Veto)) {
                 eprintln!("error: The pre-rebase hook refused to rebase.");
             }
-            if mails.is_some() && captured.is_some() {
-                apply::finish::<H>(ctx, &ctx.repo.layout.git_dir.join("rebase-apply"))?;
-            } else {
-                finish_saved(ctx, captured)?;
+            if captured.is_some() {
+                finish_saved(ctx, &*refs, checkout, captured, mails.is_some())?;
             }
             result?;
             return Ok(ExitStatus::Failure);
+        }
+        if matches!(result, Ok(HookOutcome::Passed)) {
+            check_saved(ctx, mails.is_some(), captured)?;
+            check_checkout(&*refs, checkout.0, current)?;
         }
     }
     ctx.out.write_all(&statistics).map_err(crate::output_error)?;
@@ -1335,25 +1379,27 @@ fn start<H: HashKind>(
             true,
         )? {
             eprintln!("error: Could not detach HEAD");
-            if mails.is_some() {
-                apply::finish::<H>(ctx, &ctx.repo.layout.git_dir.join("rebase-apply"))?;
-            } else {
-                finish_saved(ctx, captured)?;
-            }
+            finish_saved(ctx, &*refs, checkout, captured, mails.is_some())?;
             return Ok(ExitStatus::Failure);
         }
         detach(ctx, &*refs, &request, before, current, onto, onto)?;
         if let Some(mails) = mails {
             let dir = ctx.repo.layout.git_dir.join("rebase-apply");
-            let session =
-                apply::Session { dir: &dir, branch, original: before, onto, before: Ready { tip: onto, tree } };
+            let session = apply::Session {
+                dir: &dir,
+                branch,
+                original: before,
+                onto,
+                before: Ready { tip: onto, tree },
+                saved: captured,
+            };
             return session.start(ctx, &machine, request.action, mails, chain, notes);
         }
         ctx.line(&[b"Fast-forwarded ".as_slice(), short, b" to ", request.onto, b"."].concat())?;
         finish_branch(ctx, &*refs, request.action, branch, before, onto, onto)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
-        finish_saved(ctx, captured)?;
+        finish_saved(ctx, &*refs, (branch, onto), captured, false)?;
         return Ok(ExitStatus::Success);
     }
     if request.interactive {
@@ -1373,15 +1419,19 @@ fn start<H: HashKind>(
             }
             Ok(edit::Edited::Ready(next))
         })();
+        check_saved(ctx, false, captured)?;
+        check_checkout(&*refs, checkout.0, current)?;
         if matches!(&edited, Ok(edit::Edited::Cancelled) | Err(_))
             && let Some(id) = captured
         {
             // Restore against the current index, preserving an editor's
             // conflicting edits. If publication itself fails, keep the
             // journal (including the autostash id) for recovery.
+            check_restore(ctx, &*refs, checkout.0, current)?;
             crate::pull::autostash::Saved::resume(ctx, id)
                 .and_then(|saved| saved.apply_detached(ctx))
                 .map_err(|err| Error::invalid(format!("cannot restore autostash after editor failure: {err}")))?;
+            check_saved(ctx, false, captured)?;
         }
         journal = match edited {
             Ok(edit::Edited::Ready(next)) => next,
@@ -1438,6 +1488,8 @@ fn start<H: HashKind>(
         notes,
         original: before,
         checkout: Ready { tip: current, tree: old },
+        checkout_name: checkout.0,
+        saved: captured,
         branch,
         updates,
         labels: topology::Labels::new(),
@@ -1459,8 +1511,8 @@ fn check_checkout<H: HashKind>(refs: &dyn RefStore<H>, name: &[u8], tip: Id<H>) 
 fn check_restore<H: HashKind>(ctx: &Context<'_>, refs: &dyn RefStore<H>, branch: &[u8], tip: Id<H>) -> Result<()> {
     check_checkout(refs, branch, tip)?;
     super::check_reset_locks(ctx, branch).map_err(|error| {
-        // The branch is already published. Generic lock advice would suggest repeating the command.
-        Error::invalid(format!("HEAD was updated; verify the checkout before restoring the autostash: {error}"))
+        // Generic lock advice could suggest repeating an already published command.
+        Error::invalid(format!("verify the checkout before restoring the autostash: {error}"))
     })
 }
 
@@ -1489,7 +1541,7 @@ fn finish_branch<H: HashKind>(
     update(ctx, refs, branch, Expected::Id(original), Change::Set(head), &log)?;
     let log = [action, b" (finish): returning to ", branch].concat();
     let target = RefName::new(branch)?;
-    let expected = if attached { Expected::Symbolic(target) } else { Expected::Id(head) };
+    let expected = if attached { Expected::Symbolic(target) } else { Expected::Direct(head) };
     check_checkout(refs, previous, head)
         .and_then(|()| update(ctx, refs, b"HEAD", expected, Change::Symbolic(target), &log))
         .and_then(|()| check_checkout(refs, branch, head))
@@ -1649,7 +1701,7 @@ impl<H: HashKind> Chain<H> {
     ) -> Result<ExitStatus> {
         let refs = machine.refs;
         let objects = machine.objects;
-        let Original { original, checkout, branch, mut updates, mut labels, notes } = original;
+        let Original { original, checkout, checkout_name, saved, branch, mut updates, mut labels, notes } = original;
         let advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
         // A resumed journal is already public. In particular --skip resets
         // the conflict before locking the todo, but must not check out the
@@ -1737,15 +1789,16 @@ impl<H: HashKind> Chain<H> {
                 return Err(Error::invalid("could not discard worktree changes"));
             }
             if resume.is_none() {
-                if request.autostash
-                    && let Some(id) = control::autostash::<H>(ctx)?
-                {
+                if let Some(id) = saved {
                     // No HEAD update took place. Restore against the original
                     // tree, retaining the journal until the changes are safe.
                     let restore = merge::restore::Restore::plan(ctx, objects, id, checkout.tree)?;
+                    check_saved(ctx, false, saved)?;
+                    check_restore(ctx, refs, checkout_name, checkout.tip)?;
                     restore.apply(ctx, objects, refs)?;
                 }
                 if early || request.interactive || request.autostash {
+                    check_saved(ctx, false, saved)?;
                     journal.finish(ctx)?;
                 }
                 eprintln!("error: could not detach HEAD");
@@ -2373,14 +2426,16 @@ impl<H: HashKind> Chain<H> {
             let _ = ctx.hook(Hook::Rebased(&rewritten));
             check_checkout(refs, branch, head)?;
         }
-        if let Some(id) = control::autostash::<H>(ctx)? {
+        if let Some(id) = saved {
             let restore = merge::restore::Restore::plan(ctx, objects, id, self.end.tree)?;
+            check_saved(ctx, false, saved)?;
             check_restore(ctx, refs, branch, head)?;
             restore.apply(ctx, objects, refs)?;
         }
         let Some(updated) = updates.finish(ctx, refs, request.quiet) else {
             return Ok(ExitStatus::Failure);
         };
+        check_saved(ctx, false, saved)?;
         if let Err(error) = journal.finish(ctx) {
             // The branch is already published. Retrying the pick or aborting can undo it.
             eprintln!("fatal: {error}");
