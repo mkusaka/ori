@@ -930,7 +930,8 @@ pub(super) fn refresh_after<H: HashKind, T>(
     for (slot, file, disk, cmp, racy) in checks {
         let entry = base.index.entry(slot)?;
         data.clear();
-        let read = cleaner.read(entry.path, file, &mut data)?;
+        let prove = racy && cmp == Comparison::Clean && matches!(refresh, Some(Refresh::Commit));
+        let (read, raw) = cleaner.read_for_refresh(entry.path, file, &mut data, prove)?;
         updates.filter_ran |= read.filter_ran;
         if racy {
             updates.compared(slot);
@@ -940,6 +941,11 @@ pub(super) fn refresh_after<H: HashKind, T>(
                 materialize(&mut updates, &entry, read.stat.stat);
             } else if cmp != Comparison::Clean {
                 updates.push(entry.path, Action::Refresh(read.stat.stat));
+            } else if read.filter_ran
+                && read.stat == *file
+                && let Some(id) = raw
+            {
+                updates.filter_inputs.insert(slot, (read.stat, id));
             }
             continue;
         }

@@ -17,6 +17,7 @@ import tempfile
 import time
 
 import io_errors
+import retry_tables
 import writers
 from mixed_checks import check, controls
 from run import Repo, KINDS, binary
@@ -620,6 +621,14 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if oracle and not interrupted_io:
                 if p.returncode and writer in ('module-rm-embedded', 'module-rm-populated'):
                     print('failed unforced rm', writer, 'private tip', r.private_tip, 'events', len(events), flush=True)
+                    if (r.root/'sub/.git').is_file():
+                        # submodule_uses_gitfile suppresses this child's diagnostic. Repeat only the read probe.
+                        child = dict(env, **opts.trace_env, GIT_DIR='.git', OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1',
+                                     OV_IO_LOG=str(base/'foreach.log'))
+                        helper = subprocess.run([opts.upstream, 'submodule', 'foreach', '--quiet', '--recursive',
+                                                 'test -f .git'], cwd=r.root/'sub', env=child, input=b'',
+                                                capture_output=True, timeout=60)
+                        print('traced submodule foreach', helper.returncode, helper.stderr[:512], flush=True)
                     for query in ('rev-parse HEAD:sub :sub', '-C sub rev-parse HEAD', '-C sub status --porcelain=v2',
                                   'diff --raw --ignore-submodules=none -- sub'):
                         diagnostic = r.run(query)
@@ -758,6 +767,7 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     r.git('commit-graph verify')
             r.git('fsck --full --strict')
             if phase == 'before':
+                paired_stack = None
                 if interrupted_io:
                     writers.check_peer(r, writer, tip, interrupted)
                 if committed_checkout:
@@ -798,6 +808,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     applied = (not oracle and writer == 'stash-pop' and io_site
                                and io_site[0] == 'close' and io_site[2] == '.git/reftable/tables.list.lock'
                                and (r.root/'two').read_bytes() == b'saved\n' and r.oid(':two') == r.oid('HEAD:two'))
+                    if (not oracle and baseline and io_site and io_site[0] == 'write'
+                            and (p.returncode == 128 or (opts.fori == opts.upstream and p.returncode == 1))
+                            and writer in ('bisect-start', 'gc-full') and opts.kind.endswith('-reftable')):
+                        paired_stack = retry_tables.paired(r, writer, cmd, baseline, opts.kind.split('-')[0])
                     if (not oracle and io_site and io_errors.rerere_record_site(writer, io_site[0], io_site[2])):
                         baseline = writers.rerere_retry(r, p, baseline, opts.kind.split('-')[0])
                     if detached or applied:
@@ -807,6 +821,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     writers.check_locks(r)
                     if retry.returncode < 0:
                         raise RuntimeError(('retry signal', retry.returncode))
+                    if paired_stack and retry.returncode:
+                        raise RuntimeError(('same-state Git retry succeeded', writer, retry.returncode))
                     if applied:
                         if retry.returncode != 128 or peer.returncode != retry.returncode:
                             raise RuntimeError(('different retry after stash restoration', peer.returncode, retry.returncode))
@@ -841,7 +857,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if not interrupted_io:
                         baseline.update(image)
                     else:
-                        writers.compare_retry(baseline, image, r, writer, io_site)
+                        if paired_stack:
+                            retry_tables.verify(r, writer, baseline, image, paired_stack)
+                        # Keep the extra GC markers visible as a clean-image failure.
+                        if not paired_stack or writer != 'bisect-start':
+                            writers.compare_retry(baseline, image, r, writer, io_site)
                 r.git('status --porcelain=v2')
                 r.git('branch continued keep-tip')
         if r.oid('continued') != tip:
