@@ -28,6 +28,7 @@ fn main() -> Test {
         Fixture::new(hash)?.remove_after_refresh()?;
         Fixture::new(hash)?.absorb_nested(hash)?;
         Fixture::new(hash)?.add_shallow()?;
+        Fixture::new(hash)?.retry_failed_module_checkout()?;
         Fixture::new(hash)?.missing_module_reference()?;
         Fixture::new(hash)?.module_template()?;
         Fixture::new(hash)?.remove_busy_checkout()?;
@@ -804,6 +805,33 @@ echo post >>.git/seen"#,
         assert_eq!(fs::read(copy.join(".git/config"))?, config);
         assert!(!copy.join(".git/modules").exists());
         assert!(fs::read_dir(copy.join("child"))?.next().is_none());
+        Ok(())
+    }
+
+    fn retry_failed_module_checkout(&self) -> Test {
+        // The tree is valid, but its last component cannot be checked out.
+        let blob = String::from_utf8(self.setup(&["rev-parse", "HEAD:a"])?.stdout)?;
+        let long = "z".repeat(300);
+        self.setup(&["update-index", "--add", "--cacheinfo", "100644", blob.trim(), &long])?;
+        self.setup(&["commit", "-qm", "unmaterializable path"])?;
+        let args = ["-c", "protocol.file.allow=always", "submodule", "add", "--name", "libs/item", "./", "deps/child"];
+        let config = fs::read(self.dir.join(".git/config"))?;
+        let index = fs::read(self.dir.join(".git/index"))?;
+        let failed = self.command(true)?.args(args).output()?;
+        assert_eq!(failed.status.code(), Some(128), "{failed:?}");
+        for name in ["deps/child", ".git/modules/libs/item", ".gitmodules", ".git/index.lock", ".git/config.lock"] {
+            assert!(!self.dir.join(name).try_exists()?, "{name}");
+        }
+        assert_eq!(fs::read(self.dir.join(".git/config"))?, config);
+        assert_eq!(fs::read(self.dir.join(".git/index"))?, index);
+        self.setup(&["read-tree", "HEAD^"])?;
+        self.setup(&["commit", "-qm", "repair source"])?;
+        let added = self.driver(&args)?;
+        assert!(!String::from_utf8_lossy(&added.stderr).contains(".fori-stage-"));
+        assert_eq!(fs::read(self.dir.join("deps/child/a"))?, b"one\n");
+        assert_eq!(self.setup(&["rev-parse", ":deps/child"])?.stdout, self.setup(&["rev-parse", "HEAD"])?.stdout);
+        assert!(self.setup(&["-C", "deps/child", "status", "--porcelain"])?.stdout.is_empty());
+        self.setup(&["-C", "deps/child", "fsck", "--full", "--strict"])?;
         Ok(())
     }
 

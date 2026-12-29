@@ -12,6 +12,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod publish;
 mod reconnect;
 
 enum Source<H: HashKind> {
@@ -226,6 +227,7 @@ impl<H: HashKind> Fresh<H> {
             return Err(Error::invalid("submodule destination changed"));
         }
         let mut sink = io::sink();
+        let mut staged = None;
         let mut child = match self.source {
             Source::Retained(plan) => {
                 let (repo, cwd) = plan.open(ctx, &self.path, &self.admin)?;
@@ -239,9 +241,29 @@ impl<H: HashKind> Fresh<H> {
                     overrides: ctx.overrides.clone(),
                     out: &mut sink,
                 };
-                clone::modules::checkout::<H>(client, &source, (self.dir, self.admin), quiet, None, policy, references)?
+                staged = publish::Add::prepare(ctx, &self.dir, &self.admin)?;
+                let paths = match &staged {
+                    Some(stage) => (stage.dir.clone(), stage.admin.clone(), Some(self.dir.as_path())),
+                    None => (self.dir, self.admin, None),
+                };
+                clone::modules::checkout::<H>(client, &source, paths, quiet, None, policy, references)?
             }
         };
+        // A template hook must see the public checkout, and its writes must
+        // survive even when it vetoes the command. Inspect the installed hooks.
+        if let Some(stage) = staged.take() {
+            let hooks = fori_repo::Hooks::new(&child.repo)?;
+            let mut visible = false;
+            for event in ["post-checkout", "post-index-change", "reference-transaction"] {
+                visible |= hooks.find(event).is_some() || hooks.configured(event)?.next().is_some();
+            }
+            if visible {
+                child.cwd = stage.publish(ctx, &self.path, &self.name, &child.repo)?;
+                child.repo = Repository::discover_child(&child.cwd, &ctx.overrides)?;
+            } else {
+                staged = Some(stage);
+            }
+        }
         if progress {
             eprintln!("Preparing submodule: 50% (1/2), cloned");
         }
@@ -266,6 +288,9 @@ impl<H: HashKind> Fresh<H> {
             || revision::head::<H>(&child.repo.layout)?.id != Some(self.target)
         {
             return Err(Error::invalid("submodule checkout failed"));
+        }
+        if let Some(stage) = staged {
+            stage.publish(ctx, &self.path, &self.name, &child.repo)?;
         }
         if progress {
             eprintln!("Preparing submodule: 100% (2/2), checked out");
@@ -643,7 +668,7 @@ impl<H: HashKind> Fresh<H> {
         let mut child = clone::modules::checkout::<H>(
             client,
             source,
-            (staging.path().join("tree"), admin.clone()),
+            (staging.path().join("tree"), admin.clone(), None),
             true,
             None,
             if self.recommended {
@@ -701,7 +726,7 @@ impl<H: HashKind> Fresh<H> {
                 clone::modules::checkout(
                     client,
                     &source,
-                    (self.dir.clone(), self.admin),
+                    (self.dir.clone(), self.admin, None),
                     quiet,
                     checkout.then_some(self.target),
                     policy,

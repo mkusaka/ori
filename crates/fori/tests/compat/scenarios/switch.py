@@ -2475,6 +2475,26 @@ def module_child_paths(r):
         del r.env[key]
 
 
+def module_linked_add(r):
+    registered_child(r)
+    r.setup('-C', '../child', 'branch', 'earlier', 'HEAD^')
+    r.setup('worktree', 'add', '-q', '--detach', '../linked')
+    linked = r.base / 'linked'
+    admin = r.root / '.git/worktrees/linked/modules/team/core'
+    primary = r.root / '.git/modules/sub/config'
+    original = primary.read_bytes()
+    yield step('-C', '../linked', '-c', 'protocol.file.allow=always', 'submodule', 'add',
+               '-b', 'earlier', '--name', 'team/core', '../child', 'deps/child')
+    child = linked / 'deps/child'
+    assert (child / 'a').read_bytes() == b'one'
+    assert r.setup('-C', '../linked/deps/child', 'branch', '--show-current') == b'earlier\n'
+    assert r.setup('-C', '../linked', 'rev-parse', ':deps/child') == r.setup('-C', '../child', 'rev-parse', 'earlier')
+    assert (child / (child / '.git').read_text().strip().removeprefix('gitdir: ')).resolve() == admin
+    backlink = r.setup('config', '-f', str(admin / 'config'), 'core.worktree').strip().decode()
+    assert (admin / backlink).resolve() == child
+    assert not (r.root / '.git/modules/team').exists() and primary.read_bytes() == original
+
+
 def module_add_transport(r):
     registered_child(r)
     permit = ('-c', 'protocol.file.allow=always')
@@ -3327,6 +3347,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'submodule.active-add': module_active_add,
          'submodule.child-paths': module_child_paths,
          'submodule.add-transport': module_add_transport,
+         'submodule.linked-add': module_linked_add,
          'submodule.index-pin': module_index_pin,
          'submodule.inherited-clone': module_inherited_clone,
          'submodule.dirty-switch': module_dirty_switch,
