@@ -213,6 +213,9 @@ jobs:
       - name: Check GC worker PID and log ownership
         if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
         run: python3 "$SUITE/upkeep_gc_state.py" --kind '${{ matrix.kind }}' --worker
+      - name: Check ordered reflog deletions and concurrent append
+        if: ${{ !cancelled() && steps.oracle.outcome == 'success' }}
+        run: python3 "$SUITE/upkeep_delete.py" --kind '${{ matrix.kind }}' --race
   recovery:
     needs: interpose
     runs-on: *recovery-runner
