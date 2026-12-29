@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 # Keep the release symlink and its siblings where the native build put them.
 set -euo pipefail
-host=$(rustc -vV | awk '/^host:/ {print $2}')
-[[ -n $host ]]
 case ${1:-} in
+  pack-static|restore-static)
+    # Counts and faults run only on Linux x64 and do not install Rust.
+    [[ $RUNNER_OS == Linux && $RUNNER_ARCH == X64 ]]
+    host=x86_64-unknown-linux-gnu
+    target=target
+    archive=fori.tar
+    files=(target/release/fori)
+    ;;
   pack|restore)
     target=target
     archive=compat-clients.tar
@@ -17,8 +23,15 @@ case ${1:-} in
     ;;
   *) exit 2 ;;
 esac
+if [[ $1 != *-static ]]; then
+  host=$(rustc -vV | awk '/^host:/ {print $2}')
+  [[ -n $host ]]
+fi
 bin="$target/$host/release"
-clients=("$bin/fori" "$bin/fori-http" "$bin/fori-tls")
+clients=("$bin/fori")
+if [[ $1 != *-static ]]; then
+  clients+=("$bin/fori-http" "$bin/fori-tls")
+fi
 files+=("${clients[@]}")
 if [[ $1 == restore* ]]; then
   # Some tar implementations silently skip existing files with -k.
@@ -33,6 +46,9 @@ if [[ $1 == restore-dynamic ]]; then
   # Only checkpoint tests use this path. Damage and metrics use the release link.
   echo "FORI=$PWD/crates/fori/$bin/fori" >> "$GITHUB_ENV"
   exit 0
+fi
+if [[ $1 == *-static ]]; then
+  test "$(readlink "$FORI")" = "../$host/release/fori"
 fi
 test "$FORI" -ef "crates/fori/$bin/fori"
 if [[ $1 == pack* ]]; then

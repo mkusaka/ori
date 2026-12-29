@@ -204,7 +204,8 @@ class MixedJobs(unittest.TestCase):
     def test_overlap_keeps_native_builds_independent_and_metrics_on_release(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         jobs = workflow.split('\n  overlap-tools:', 1)[1].split('\n  self-comparison:', 1)[0]
-        producer, rest = jobs.split('\n  overlap:', 1)
+        builds, rest = jobs.split('\n  overlap:', 1)
+        producer, fallback = builds.split('\n  overlap-hosted-tools:', 1)
         linux, rest = rest.split('\n  overlap-macos:', 1)
         mac, hosted = rest.split('\n  overlap-hosted:', 1)
         self.assertNotIn('needs:', producer)
@@ -212,8 +213,19 @@ class MixedJobs(unittest.TestCase):
         self.assertIn('http: true', producer)
         self.assertIn('needs: [compat-linux-tools, overlap-tools]', linux)
         self.assertIn('needs: compat-macos-tools', mac)
-        self.assertNotIn('needs:', hosted)
-        self.assertIn('local: [true]', hosted)
+        self.assertNotIn('needs:', fallback)
+        self.assertIn('steps: &overlap-build', producer)
+        self.assertIn('steps: *overlap-build', fallback)
+        self.assertIn('if: &hosted-overlap', fallback)
+        self.assertIn('if: *hosted-overlap', hosted)
+        self.assertIn('needs: [static-tools, overlap-hosted-tools]', hosted)
+        for job in (fallback, hosted):
+            self.assertIn('os: [ubuntu-24.04]', job)
+            self.assertIn('runs-on: *platform', job)
+        self.assertIn('static: [true]', hosted)
+        for job in (linux, mac):
+            self.assertIn('static: [false]', job)
+        self.assertNotIn('matrix.local', jobs)
         self.assertEqual(jobs.count('steps: *overlap-steps'), 2)
         self.assertIn('timeout-minutes: &overlap-timeout 70', linux)
         for consumer in (mac, hosted):
@@ -232,9 +244,26 @@ class MixedJobs(unittest.TestCase):
         counts = rest.split('\n  counts:', 1)[1]
         self.assertIn('needs: static-tools', faults)
         self.assertIn('needs: [count-plan, static-tools]', counts)
-        self.assertIn('bash crates/fori/ci/static.sh "$FORI"', faults)
+        self.assertIn('compat_clients.sh pack-static', producer)
+        self.assertIn('run: *restore-static', faults)
+        restore = workflow.split('run: &restore-static |', 1)[1].split('      - if:', 1)[0]
+        self.assertIn('compat_clients.sh restore-static', restore)
+        self.assertIn('transfer.sh restore upstream.tar', restore)
         self.assertIn('- *restore-tools', counts)
         self.assertNotIn('uses: ./crates/fori/ci', faults + counts)
+
+    def test_hosted_overlap_downloads_both_builds_before_any_checkpoint(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        setup = workflow.split('steps: &overlap-steps', 1)[1].split('      - name: Stop writers', 1)[0]
+        self.assertNotIn('mode: interpose', setup)
+        self.assertNotIn('mode: release', setup)
+        self.assertIn("matrix.static && 'static-tools' || format('clients-{0}', matrix.os)", setup)
+        self.assertIn('name: overlap-clients-${{ matrix.os }}', setup)
+        self.assertIn('if: matrix.static\n        run: &restore-static', setup)
+        self.assertIn("if: runner.os == 'Linux'\n        run: bash crates/fori/ci/compat_clients.sh restore-dynamic", setup)
+        self.assertLess(setup.index('transfer.sh restore upstream.tar'), setup.index('restore-dynamic'))
+        self.assertIn('if: ${{ !matrix.static }}\n        uses: ./crates/fori/ci', setup)
+        self.assertIn('rustup toolchain install "$RUSTUP_TOOLCHAIN"', setup)
 
     def test_effects_build_serves_only_the_eight_writer_shards(self):
         from writers import WRITERS
