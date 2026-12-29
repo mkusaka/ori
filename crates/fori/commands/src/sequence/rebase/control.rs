@@ -28,9 +28,6 @@ pub(super) struct Resume<H: HashKind> {
     pub retry: Option<super::fold::Messages>,
 }
 
-pub(super) fn autostash<H: HashKind>(ctx: &Context<'_>) -> Result<Option<Id<H>>> {
-    read(&ctx.repo.layout.git_dir.join("rebase-merge"), "autostash")?.map(|v| Id::parse(v.trim_ascii_end())).transpose()
-}
 pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<ExitStatus> {
     let mut dir = ctx.repo.layout.git_dir.join("rebase-merge");
     let apply = !dir.symlink_metadata().is_ok_and(|m| m.is_dir());
@@ -86,7 +83,10 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         super::topology::Labels::load(&*refs, read(&dir, "refs-to-delete")?.unwrap_or_default())?
     };
-    let remove = || state::retire_rebase(&dir);
+    let remove = |ctx: &Context<'_>| {
+        super::check_saved(ctx, apply, saved)?;
+        state::retire_rebase(&dir)
+    };
     if command == b"--quit" {
         if let Some(id) = saved {
             crate::pull::autostash::Saved::resume(ctx, id)?;
@@ -96,7 +96,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             );
         }
         labels.finish(ctx, &*refs)?;
-        remove()?;
+        remove(ctx)?;
         return Ok(ExitStatus::Success);
     }
     let action = super::reflog_action();
@@ -225,21 +225,22 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         if let Some(target) = target {
             update(ctx, &*refs, branch, Expected::Id(original), Change::Set(original), &log)?;
             super::check_checkout(&*refs, &head.name, tip)?;
-            let expected = if reattach { Expected::Symbolic(RefName::new(&head.name)?) } else { Expected::Id(tip) };
+            let expected = if reattach { Expected::Symbolic(RefName::new(&head.name)?) } else { Expected::Direct(tip) };
             update(ctx, &*refs, b"HEAD", expected, Change::Symbolic(target), &log)?;
         } else {
-            update(ctx, &*refs, b"HEAD", Expected::Id(tip), Change::Set(original), &log)?;
+            update(ctx, &*refs, b"HEAD", Expected::Direct(tip), Change::Set(original), &log)?;
         }
         super::check_checkout(&*refs, branch, original)?;
         clear_pick(ctx, &*refs)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
         if let Some(restore) = restore {
+            super::check_saved(ctx, apply, saved)?;
             super::check_restore(ctx, &*refs, branch, original)?;
             restore.apply(ctx, &objects, &*refs)?;
         }
         labels.finish(ctx, &*refs)?;
-        remove()?;
+        remove(ctx)?;
         return Ok(ExitStatus::Success);
     }
     if command == b"--continue"
@@ -249,7 +250,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return Ok(ExitStatus::Failure);
     }
     if apply {
-        let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree } };
+        let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree }, saved };
         return match session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip") {
             Err(e)
                 if command == b"--continue"
@@ -562,7 +563,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         ctx,
         &machine,
         &request,
-        super::Original { original, checkout: Ready { tip, tree: base }, branch, updates, labels, notes },
+        super::Original {
+            original,
+            checkout: Ready { tip, tree: base },
+            checkout_name: &head.name,
+            saved,
+            branch,
+            updates,
+            labels,
+            notes,
+        },
         journal,
         Some(Resume { onto, completed, skip: skip && !finish_fold, rewritten, folding, resolved, retry }),
     )

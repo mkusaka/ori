@@ -19,6 +19,7 @@ pub(super) struct Session<'a, H: HashKind> {
     pub original: Id<H>,
     pub onto: Id<H>,
     pub before: Ready<H>,
+    pub saved: Option<Id<H>>,
 }
 
 fn envelope<H: HashKind>(mail: &[u8]) -> Result<Id<H>> {
@@ -60,7 +61,7 @@ impl<H: HashKind> Session<'_, H> {
         index: &fori_index::Image<H>,
         skip: bool,
     ) -> Result<ExitStatus> {
-        let Self { dir, branch, original, onto, before } = self;
+        let Self { dir, branch, original, onto, ref before, saved } = self;
         let required = |key: &str| read(dir, key)?.ok_or_else(|| Error::corrupt(format!("missing apply state {key}")));
         let (Some(next), Some(last)) = (read(dir, "next")?, read(dir, "last")?) else {
             eprintln!("error: incomplete rebase-apply counters; check 'git status' before restarting");
@@ -72,7 +73,7 @@ impl<H: HashKind> Session<'_, H> {
             eprintln!("error: no valid current patch in rebase-apply; verify HEAD and the original branch");
             return Ok(ExitStatus::Failure);
         }
-        let saved = saved::<H>(ctx, dir)?;
+        let restore = saved.map(|id| crate::pull::autostash::Saved::resume(ctx, id)).transpose()?;
         let patch = crate::am::decode_options(&required("apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &patch)?;
         if ctx.repo.config.boolean("commit.gpgsign", false)? {
@@ -230,32 +231,27 @@ impl<H: HashKind> Session<'_, H> {
         update(ctx, refs, b"REBASE_HEAD", Expected::Missing, Change::Delete, b"")?;
         // finish_rebase deletes the ref, not am's MERGE_LABELS file.
         state::operation_head(ctx, refs, b"AUTO_MERGE", None)?;
-        if saved.is_some() {
-            super::check_restore(ctx, refs, branch, tip)?;
+        self.finish(ctx, refs, tip, restore)
+    }
+
+    fn finish(
+        &self,
+        ctx: &mut Context<'_>,
+        refs: &dyn RefStore<H>,
+        tip: Id<H>,
+        restore: Option<crate::pull::autostash::Saved<H>>,
+    ) -> Result<ExitStatus> {
+        if let Some(stash) = restore {
+            // Applying progress on stdout precedes the autostash result on stderr.
+            ctx.out.flush().map_err(crate::output_error)?;
+            super::check_saved(ctx, true, self.saved)?;
+            super::check_restore(ctx, refs, self.branch, tip)?;
+            stash.apply_detached(ctx)?;
         }
-        restore(ctx, saved)?;
-        state::retire_rebase(dir)?;
+        super::check_saved(ctx, true, self.saved)?;
+        state::retire_rebase(self.dir)?;
         Ok(ExitStatus::Success)
     }
-}
-fn saved<H: HashKind>(ctx: &Context<'_>, dir: &Path) -> Result<Option<crate::pull::autostash::Saved<H>>> {
-    read(dir, "autostash")?
-        .map(|raw| crate::pull::autostash::Saved::resume(ctx, Id::parse(raw.trim_ascii_end())?))
-        .transpose()
-}
-
-pub(super) fn finish<H: HashKind>(ctx: &mut Context<'_>, dir: &Path) -> Result<()> {
-    restore(ctx, saved::<H>(ctx, dir)?)?;
-    state::retire_rebase(dir)
-}
-
-fn restore<H: HashKind>(ctx: &mut Context<'_>, saved: Option<crate::pull::autostash::Saved<H>>) -> Result<()> {
-    if let Some(saved) = saved {
-        // Applying progress on stdout precedes the autostash result on stderr.
-        ctx.out.flush().map_err(crate::output_error)?;
-        saved.apply_detached(ctx)?;
-    }
-    Ok(())
 }
 
 fn publish<H: HashKind>(

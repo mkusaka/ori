@@ -3248,6 +3248,28 @@ def rebase_saved_veto(r):
     assert not (r.root / '.git/rebase-merge').exists()
 
 
+def rebase_saved_other_veto(r):
+    divergence(r, False)
+    r.write('file', b'private edit\n')
+    r.write('.git/hooks/pre-rebase', b'#!/bin/sh\ncat file >seen\nexit 1\n').chmod(0o755)
+    yield step('rebase', '--apply', '--autostash', 'main', 'topic')
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert (r.root/'seen').read_bytes() == b'main\n'
+    assert (r.root/'file').read_bytes() == b'private edit\n'
+    assert not list((r.root/'.git').glob('rebase-*'))
+
+
+def rebase_saved_forward(r):
+    divergence(r, False)
+    r.setup('reset', '--hard', 'main^')
+    r.write('file', b'private edit\n')
+    yield step('rebase', '--apply', '--autostash', 'topic')
+    assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert r.setup('rev-parse', 'main') == r.setup('rev-parse', 'topic')
+    assert (r.root/'file').read_bytes() == b'private edit\n'
+    assert not list((r.root/'.git').glob('rebase-*'))
+
+
 def replay_unborn(r):
     divergence(r, False)
     r.setup('switch', '--orphan', 'empty')
@@ -3988,6 +4010,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-move-root': rebase_move_root,
          'sequence.merge-sparse-template': merge_sparse_template,
          'sequence.rebase-saved-veto': rebase_saved_veto,
+         'sequence.rebase-saved-other-veto': rebase_saved_other_veto,
+         'sequence.rebase-saved-forward': rebase_saved_forward,
          'sequence.replay-unborn': replay_unborn,
          'sequence.rebase-external-reset': rebase_external_reset,
          'sequence.rebase-merge-spine': rebase_merge_spine,
