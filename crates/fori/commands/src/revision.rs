@@ -87,6 +87,13 @@ pub(super) fn abbreviated<'a, H: HashKind>(
     hex.as_bytes().get(..width).ok_or_else(|| Error::invalid("invalid abbreviation length"))
 }
 
+pub(super) fn unknown_argument(arg: &[u8]) -> Error {
+    Error::invalid(format!(
+        "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
+        String::from_utf8_lossy(arg)
+    ))
+}
+
 fn missing() -> Error {
     Error::invalid("Needed a single revision")
 }

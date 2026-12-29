@@ -17,7 +17,7 @@ pub(super) enum Missing {
     Info,
 }
 
-fn boundary(ctx: &Context<'_>) -> Result<bool> {
+fn bitmap_boundary(ctx: &Context<'_>) -> Result<bool> {
     if let Some(value) = std::env::var_os("GIT_TEST_PACK_USE_BITMAP_BOUNDARY_TRAVERSAL") {
         return fori_repo::config_boolean(Some(value.as_encoded_bytes()));
     }
@@ -27,7 +27,7 @@ fn boundary(ctx: &Context<'_>) -> Result<bool> {
 
 // A display store can also locate objects by multi-pack index even if
 // an individual .idx entry is damaged. Keep ordinary hits header-free.
-fn present<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<bool> {
+pub(super) fn present<H: HashKind>(store: &ObjectStore<H>, id: &Id<H>) -> Result<bool> {
     if store.contains(id)? {
         return Ok(true);
     }
@@ -68,7 +68,8 @@ pub(super) fn packs<H: HashKind>(store: &ObjectStore<H>, marker: Option<&str>) -
     Ok(indexes)
 }
 
-pub(super) struct Objects<H: HashKind> {
+pub(super) struct Objects<'p, H: HashKind> {
+    boundary: Option<&'p super::promisor::Boundary<H>>,
     max_depth: usize,
     selection: Option<Rules>,
     provided: HashSet<Id<H>>,
@@ -97,18 +98,20 @@ pub(super) struct Objects<H: HashKind> {
     total: usize,
     pub(super) ids: Option<Vec<Id<H>>>,
 }
-impl<H: HashKind> Objects<H> {
+impl<'p, H: HashKind> Objects<'p, H> {
     pub(super) fn prepare(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         list: &mut Listing<'_>,
         range: &mut ranges::Range<H>,
         history: &mut History<'_, H>,
+        boundary: Option<&'p super::promisor::Boundary<H>>,
     ) -> Result<Self> {
         if list.sides && list.count {
             return Err(Error::invalid("marked counting and '--objects' cannot be used together"));
         }
         let mut result = Self {
+            boundary,
             max_depth: usize::try_from(ctx.repo.config.integer("core.maxtreedepth", 2048)?)
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
             selection: None,
@@ -326,7 +329,7 @@ impl<H: HashKind> Objects<H> {
         if !range.negative.is_empty() {
             let bitmap = list.bitmap && history.allows_bitmap();
             if bitmap
-                && boundary(ctx)?
+                && bitmap_boundary(ctx)?
                 && let Ok(Some(index)) = fori_history::Bitmap::open(
                     store,
                     None,
@@ -342,7 +345,10 @@ impl<H: HashKind> Objects<H> {
                 for tree in trees {
                     result.tree(store, tree, &mut buf)?;
                 }
-            } else if !bitmap && list.missing == Missing::Error && (!list.quiet || list.edge_hint) {
+            } else if !bitmap
+                && (list.missing == Missing::Error || list.exclude_promisor)
+                && (!list.quiet || list.edge_hint)
+            {
                 for (id, tree) in history.object_edges(&range.tips, &range.negative, &list.walk, &explicit)? {
                     result.tree(store, tree, &mut buf)?;
                     if list.edge_hint {
@@ -357,6 +363,16 @@ impl<H: HashKind> Objects<H> {
                     for (_, raw) in page.bodies() {
                         result.tree(store, Commit::<H>::parse(raw)?.tree, &mut buf)?;
                     }
+                }
+            }
+        }
+        if list.aggressive
+            && let Some(ids) = boundary
+        {
+            let mut emitted: HashSet<_> = result.edges.iter().copied().collect();
+            for id in explicit {
+                if ids.contains(&id) && emitted.insert(id) {
+                    result.edges.push(id);
                 }
             }
         }
@@ -544,6 +560,9 @@ impl<H: HashKind> Objects<H> {
     }
 
     fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
+        if self.boundary.is_some_and(|b| b.contains(&id)) {
+            return Ok(());
+        }
         let mut emit = true;
         let mut repeat = false;
         if let Some(filter) = &self.selection
@@ -589,6 +608,12 @@ impl<H: HashKind> Objects<H> {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
         }
         if self.missing != Missing::Error && !present(store, &id)? {
+            if let Some(boundary) = self.boundary {
+                if boundary.promised(store, &id)? {
+                    return Ok(());
+                }
+                return Err(Error::invalid(format!("bad tree object {id}")));
+            }
             self.absent(id, ObjectKind::Tree);
             return Ok(());
         }
@@ -671,6 +696,9 @@ impl<H: HashKind> Objects<H> {
         Ok(())
     }
     fn blob(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize) -> Result<()> {
+        if self.boundary.is_some_and(|b| b.contains(&id)) {
+            return Ok(());
+        }
         if let Some(filter) = &self.selection
             && !self.provided.contains(&id)
             && (filter.depth.is_some_and(|n| depth >= n)
@@ -692,6 +720,12 @@ impl<H: HashKind> Objects<H> {
             if self.missing == Missing::Error {
                 return Err(Error::corrupt("missing blob"));
             }
+            if let Some(boundary) = self.boundary {
+                if boundary.promised(store, &id)? {
+                    return Ok(());
+                }
+                return Err(Error::invalid(format!("missing blob object '{id}'")));
+            }
             self.absent(id, ObjectKind::Blob);
             return Ok(());
         }
@@ -707,12 +741,7 @@ impl<H: HashKind> Objects<H> {
             for pack in packs(store, Some("promisor"))? {
                 pack.verify_checksum()?;
                 for i in 0..pack.count() {
-                    let id = pack.id(i)?;
-                    if store.header(&id)?.0 == ObjectKind::Blob {
-                        continue;
-                    }
-                    let kind = store.read(&id, &mut buf)?;
-                    crate::fsck::links::<H>(kind, &buf, false, |child, _| {
+                    super::promisor::read_links(store, pack.id(i)?, &mut buf, |child| {
                         self.absent.remove(&child);
                     })?;
                     if self.absent.is_empty() {
@@ -750,7 +779,7 @@ impl<H: HashKind> Objects<H> {
     pub(super) fn finish(&mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
-            while !self.seen.contains_key(&id) {
+            while !self.seen.contains_key(&id) && !self.boundary.is_some_and(|b| b.contains(&id)) {
                 match store.header(&id)?.0 {
                     ObjectKind::Commit => break,
                     kind @ (ObjectKind::Tree | ObjectKind::Blob) => {

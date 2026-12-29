@@ -8,6 +8,7 @@ pub(super) use connectivity::alternate_refs;
 mod incremental;
 pub(crate) mod input;
 mod objects;
+mod promisor;
 use crate::{
     Context, ExitStatus, output_error, ranges,
     revision::{self, number},
@@ -43,6 +44,7 @@ pub(crate) struct Listing<'a> {
     selection: Option<filter::Rules>,
     filter_provided: bool,
     print_omitted: bool,
+    exclude_promisor: bool,
     missing: objects::Missing,
     fetch_missing: bool,
     missing_only: bool,
@@ -499,14 +501,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let checking = incremental || flags.clone().any(|arg| arg == "--connectivity-check=full" || arg == "--quiet");
     let connectivity = flags.clone().any(|arg| arg.as_bytes().starts_with(b"--connectivity-check="))
         && ["--objects", "--quiet"].iter().all(|key| flags.clone().any(|s| s == key));
-    if flags.clone().any(|arg| arg == "--exclude-promisor-objects") {
-        if !connectivity {
-            return Err(Error::unsupported("promisor exclusion outside quiet connectivity check"));
-        }
-        match ctx.repo.layout.format {
-            Format::Sha1 => connectivity::no_promisors::<Sha1>(ctx)?,
-            Format::Sha256 => connectivity::no_promisors::<Sha256>(ctx)?,
-        }
+    let exclude_promisor = flags.clone().any(|arg| arg == "--exclude-promisor-objects");
+    if exclude_promisor && !connectivity && flags.clone().any(|a| a == "--stdin") {
+        return Err(Error::unsupported("promisor exclusion with stdin"));
     }
     if connectivity {
         return match ctx.repo.layout.format {
@@ -612,6 +609,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         || timestamp
         || incremental
         || missing_only
+        || exclude_promisor
         || filter_provided
         || print_omitted
         || flags.clone().any(|a| a == "--no-filter" || a.as_bytes().starts_with(b"--filter="))
@@ -690,7 +688,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     let value = value.strip_prefix(b"--abbrev=").unwrap_or_default();
                     abbrev = Some(revision::number(value)?.max(4));
                 }
-                b"--missing-only" => (),
+                b"--missing-only" | b"--exclude-promisor-objects" => (),
                 b"--missing=error" => missing = objects::Missing::Error,
                 b"--missing=allow-any" => missing = objects::Missing::Allow,
                 b"--missing=allow-promisor" => missing = objects::Missing::Promisor,
@@ -830,7 +828,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if empty_objects {
         list.revs.clear();
     } else if list.revs.contains(&b"--ignore-missing".as_slice()) {
-        if list.objects || incremental || checking || stdin {
+        if list.objects && !exclude_promisor || incremental || checking || stdin {
             return Err(Error::refused("rev-list --ignore-missing with object, connectivity or stdin traversal"));
         }
         if list.revs.iter().all(|&arg| arg == b"--ignore-missing") {
@@ -861,6 +859,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8");
         list.header = Some(crate::log::Encoding::parse(encoding)?);
     }
+    if exclude_promisor && missing != objects::Missing::Error {
+        return Err(Error::invalid("options '--exclude_promisor_objects' and '--missing' cannot be used together"));
+    }
     if missing_only && !matches!(missing, objects::Missing::Print | objects::Missing::Info) {
         return Err(Error::invalid("--missing-only requires --missing=print or --missing=print-info"));
     }
@@ -873,6 +874,30 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         && (!list.objects || list.count || list.sides || list.has_paths() || list.walk.order != Order::Default)
     {
         return Err(Error::unsupported("missing object walk options"));
+    }
+    if exclude_promisor {
+        if bitmap
+            || test_bitmap
+            || disk_usage
+            || incremental
+            || list.verify
+            || list.unpacked
+            || list.sides
+            || list.has_paths()
+            || list.walk.order != Order::Default
+            || children
+            || list.boundary
+            || list.cherry_pick
+            || list.cherry_mark
+            || list.only_left.is_some()
+            || list.walk.ancestry_path
+            || list.walk.simplify_merges
+            || list.no_walk.is_some()
+        {
+            return Err(Error::unsupported("modified promisor exclusion walk"));
+        }
+        list.exclude_promisor = true;
+        missing = objects::Missing::Promisor;
     }
     list.missing = missing;
     list.fetch_missing = missing == objects::Missing::Error
@@ -914,7 +939,23 @@ fn show<H: HashKind>(
     if incremental && let Some(status) = incremental::verify(ctx, &store, &list)? {
         return Ok(status);
     }
+    let boundary = list.exclude_promisor.then(|| promisor::Boundary::load(ctx, &store)).transpose()?;
     let mut history = if checking { ranges::history(ctx, &store)? } else { ranges::display_history(ctx, &store)? };
+    if let Some(boundary) = &boundary {
+        boundary.tips(&store, &mut list.revs)?;
+        history.stop_at(|id| {
+            if boundary.contains(&id) {
+                return Ok(true);
+            }
+            if objects::present(&store, &id)? {
+                return Ok(false);
+            }
+            if boundary.promised(&store, &id)? {
+                return Ok(true);
+            }
+            Err(Error::invalid(format!("bad object {id}")))
+        });
+    }
     if list.missing == objects::Missing::Error
         && history.graph().is_some()
         && let Some(value) = ctx.repo.local_env("GIT_COMMIT_GRAPH_PARANOIA")
@@ -929,7 +970,7 @@ fn show<H: HashKind>(
     let filtered = list.selection.is_some();
     let mut objects = if list.objects {
         list.filter(&mut history, &store);
-        Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history)?)
+        Some(objects::Objects::prepare(ctx, &store, &mut list, &mut range, &mut history, boundary.as_ref())?)
     } else {
         let mut ignore_missing = false;
         for &arg in &list.revs {
@@ -957,9 +998,11 @@ fn show<H: HashKind>(
                 range.add(ctx, &store, &mut history, arg)?;
             } else {
                 if let Err(err) = range.add_display_tip(ctx, &store, &mut history, arg) {
-                    // An unpeeled tree or blob from --stdin is not a commit root.
-                    if let Some(id) = fori_core::Id::<H>::from_hex(arg.strip_prefix(b"^").unwrap_or(arg))
-                        && ranges::peel(&store, id, &mut Vec::new())?.is_none()
+                    // Explicit trees and blobs, including tree:path, are not commit roots.
+                    let name = arg.strip_prefix(b"^").unwrap_or(arg);
+                    if !name.starts_with(b"-")
+                        && let Ok(rev) = revision::resolve_in(ctx, name, &store)
+                        && ranges::peel(&store, rev.id, &mut Vec::new())?.is_none()
                     {
                         continue;
                     }

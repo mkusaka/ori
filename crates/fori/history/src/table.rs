@@ -140,6 +140,7 @@ fn repeated_names_keep_dense_positions() -> Result<()> {
     Ok(())
 }
 
+type Stop<'a, H> = dyn Fn(Id<H>) -> Result<bool> + Send + 'a;
 type TreeFilter<'a, H> = dyn FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a;
 type MissingParent<H> = fn(Id<H>, Id<H>) -> Error;
 
@@ -147,6 +148,7 @@ pub struct History<'a, H: HashKind> {
     pub(crate) tree_filter: Option<Box<TreeFilter<'a, H>>>,
     pub(crate) filter_prefixes: Vec<Vec<u8>>,
     pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
+    pub(crate) stops: Option<Box<Stop<'a, H>>>,
     reader: fori_odb::Reader<'a, H>,
     display_only: bool,
     pub(crate) collect_author: bool,
@@ -193,6 +195,7 @@ impl<'a, H: HashKind> History<'a, H> {
             display_only: false,
             collect_author: true,
             tree_filter: None,
+            stops: None,
             filter_prefixes: Vec::new(),
             decorated: None,
             overrides,
@@ -441,7 +444,7 @@ impl<'a, H: HashKind> History<'a, H> {
     /// is both the visited set and the queue: read_row interns each parent.
     pub fn count_reachable(mut self, tips: &[Id<H>], negative: &[Id<H>]) -> Result<usize> {
         // Resolving a range may already have interned unrelated positions.
-        if !self.names.ids.is_empty() {
+        if !self.names.ids.is_empty() || self.stops.is_some() {
             return self.excluding(tips, negative, Default::default())?.try_fold(0, |n, id| id.map(|_| n + 1));
         }
         self.collect_author = false;

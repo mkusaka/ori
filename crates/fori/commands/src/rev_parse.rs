@@ -518,10 +518,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         if !spec.contains(&b':') && !spec.windows(2).any(|s| s == b"@{") {
                             line(spec);
                             ctx.out.write_all(&output).map_err(crate::output_error)?;
-                            return Err(Error::invalid(format!(
-                                "ambiguous argument '{}': unknown revision or path not in the working tree.\nUse '--' to separate paths from revisions, like this:\n'git <command> [<revision>...] -- [<file>...]'",
-                                arg.to_string_lossy()
-                            )));
+                            return Err(revision::unknown_argument(arg.as_bytes()));
                         }
                         let mut parts = spec.splitn(2, |&b| b == b':');
                         if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
