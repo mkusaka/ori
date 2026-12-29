@@ -27,6 +27,7 @@ on:
       - 'crates/fori/odb/src/receive/publish/order.rs'
       - 'crates/fori/odb/src/delta/segment.rs'
       - 'crates/fori/odb/src/table/search.rs'
+      - 'crates/fori/refs/src/table/decode/seek/block.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
