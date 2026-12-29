@@ -227,6 +227,25 @@ def check_strategy(repo, tool):
         assert objects(repo) == before
 
 
+def check_loose_retry(repo, tool):
+    seed(repo)
+    task = ('maintenance', 'run', '--task=loose-objects', '--no-detach')
+    candidate(repo, tool, *task)
+    pack, = (repo.root / '.git/objects/pack').glob('loose-*.pack')
+    original = pack.read_bytes()
+    index = pack.with_suffix('.idx')
+    index.unlink()
+    pack.with_suffix('.rev').unlink(missing_ok=True)
+    pin = pack.with_suffix('.keep')
+    pin.write_bytes(b'peer')
+    inode = pin.stat().st_ino
+    candidate(repo, tool, *task)
+    assert pin.stat().st_ino == inode and pin.read_bytes() == b'peer'
+    assert pack.read_bytes() == original
+    repo.setup('verify-pack', str(index))
+    repo.setup('fsck', '--full', '--strict')
+
+
 def check_loose(repo, tool):
     seed(repo)
     oid = repo.setup('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
@@ -762,6 +781,132 @@ def check_boundary(repo, tool, case):
     git(*prefix, 'cat-file', '-e', oid)
 
 
+def check_promisor_overlap(repo, tool):
+    git = repo.setup
+    root = repo.root / '.git/objects'
+    ids = [git('hash-object', '-w', '--stdin', data=x).strip() for x in (b'A', b'B', b'C')]
+    oid = ids[0].decode()
+    loose = root / oid[:2] / oid[2:]
+    data = loose.read_bytes()
+    for group in (ids[:2], ids):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(group) + b'\n').strip().decode()
+        (root / 'pack' / f'pack-{digest}.promisor').touch()
+    git('prune-packed')
+    loose.parent.mkdir(exist_ok=True)
+    loose.write_bytes(data)
+    git('config', 'remote.origin.promisor', 'true')
+    candidate(repo, tool, 'repack', '--geometric=2', '-d')
+    packs = list((root / 'pack').glob('*.idx'))
+    assert len(packs) == 2 and len(list((root / 'pack').glob('*.promisor'))) == 1
+    for idx in packs:
+        git('verify-pack', str(idx))
+        rows = git('show-index', data=idx.read_bytes()).splitlines()
+        assert [row.split()[1] for row in rows] == (sorted(ids) if idx.with_suffix('.promisor').exists() else ids[:1])
+    git('fsck', '--full', '--strict')
+
+
+def check_promisor_members(repo, tool):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    missing = git('hash-object', '--stdin', data=b'absent').strip()
+    trees = [git('mktree', '--missing', data=b'100644 blob ' + missing + b'\t' + name + b'\n').strip()
+             for name in (b'one', b'two', b'three', b'four')]
+    for group in (trees[:2], trees[1:3], trees[3:]):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(group) + b'\n').strip().decode()
+        marker = directory / f'pack-{digest}.promisor'
+        marker.write_bytes(group[0] + b'\n')
+    keep = marker.with_suffix('.keep')
+    keep.write_bytes(b'peer')
+    git('prune-packed')
+    git('config', 'remote.origin.promisor', 'true')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    pinned = {p: (p.stat().st_ino, p.read_bytes()) for p in (marker, keep, marker.with_suffix('.pack'))}
+    candidate(repo, tool, 'gc', '--quiet')
+    assert all((p.stat().st_ino, p.read_bytes()) == stamp for p, stamp in pinned.items())
+    merged, = set(directory.glob('*.promisor')) - {marker}
+    assert merged.read_bytes() == b''
+    rows = git('show-index', data=merged.with_suffix('.idx').read_bytes()).splitlines()
+    assert [row.split()[1] for row in rows] == sorted(trees[:3])
+    assert objects(repo) == set(trees)
+    git('fsck', '--full', '--strict')
+
+
+def check_promisor_compaction(repo, tool, geometric):
+    git = repo.setup
+    directory = repo.root / '.git/objects/pack'
+    promised = set()
+
+    def pack(ids, marked):
+        digest = git('pack-objects', '.git/objects/pack/pack', data=b'\n'.join(ids) + b'\n').strip().decode()
+        path = directory / f'pack-{digest}.pack'
+        if marked:
+            promised.update(ids)
+            path.with_suffix('.promisor').touch()
+        return path
+
+    if geometric:
+        retained = []
+        for marked, counts in [(False, [2, 2, 14]), (True, [1, 3, 3, 20, 40])]:
+            for i, count in enumerate(counts):
+                ids = [git('hash-object', '-w', '--stdin', data=f'{marked}-{i}-{j}'.encode()).strip()
+                       for j in range(count)]
+                path = pack(ids, marked)
+                if count >= 14:
+                    retained.append(path)
+        git('prune-packed')
+        args = ['repack', '--geometric=2', '-d']
+    else:
+        seed(repo)
+        repo.write('later', b'new')
+        git('add', 'later')
+        git('commit', '-qm', 'later')
+        for rev in ('HEAD^', 'HEAD'):
+            pack([git('rev-parse', rev + '^{tree}').strip()], True)
+        args = ['gc', '--quiet']
+    git('config', 'remote.origin.promisor', 'true')
+    before = objects(repo)
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    candidate(repo, tool, *args)
+    packs = list(directory.glob('*.pack'))
+    assert len(list(directory.glob('*.promisor'))) == (3 if geometric else 1)
+    assert len(packs) == (5 if geometric else 2)
+    if geometric:
+        assert all(p in packs for p in retained)
+    actual = set()
+    for path in packs:
+        idx = path.with_suffix('.idx')
+        git('verify-pack', str(idx))
+        ids = {line.split()[1] for line in git('show-index', data=idx.read_bytes()).splitlines()}
+        if path.with_suffix('.promisor').exists():
+            actual.update(ids)
+        else:
+            assert ids.isdisjoint(promised)
+    assert actual == promised and objects(repo) == before
+    assert not list(directory.glob('*.keep'))
+    git('fsck', '--full', '--strict')
+
+
+def check_gc_sequencer_info(repo, tool):
+    seed(repo)
+    git = repo.setup
+    root = repo.root / '.git'
+    todo = root / 'sequencer/todo'
+    todo.parent.mkdir()
+    todo.write_bytes(b'pick ' + git('rev-parse', '--short', 'HEAD').strip() + b' pending\n')
+    git('tag', '-a', '-m', 'v1', 'v1')
+    refs = root / 'info/refs'
+    packs = root / 'objects/info/packs'
+    candidate(repo, tool, '-c', 'repack.updateServerInfo=false', 'gc', '--quiet')
+    assert not refs.exists() and not packs.exists()
+    git('branch', 'late')
+    git('hash-object', '-w', '--stdin', data=b'new loose object')
+    candidate(repo, tool, 'gc', '--quiet')
+    assert refs.read_bytes() == git('show-ref', '--dereference').replace(b' ', b'\t')
+    advertised = {row[2:].decode() for row in packs.read_bytes().splitlines() if row}
+    assert advertised == {p.name for p in (root / 'objects/pack').glob('*.pack')}
+    git('fsck', '--full', '--strict')
+
+
 def check_gc_retain(repo, tool, case):
     seed(repo)
     git = repo.setup
@@ -1246,6 +1391,23 @@ def check_local_tag(repo, tool):
     git('hash-object', '--literally', '-w', '-t', 'tag', '--stdin', data=header + b'\n\n')
     code, _, err = repo.call(tool, ['fsck'])
     assert code == 1 and b'badEmail' in err, err
+
+
+def check_tag_headers(repo, tool):
+    seed(repo)
+    git = repo.setup
+    header = b'object ' + git('rev-parse', 'HEAD') + b'type commit\ntag mytag\ntagger T A Gger <'
+    tag = header + b'\n > 0 +0000\n\n'
+    oid = git('hash-object', '--literally', '-t', 'tag', '--stdin', data=tag).strip()
+    for args in (['mktag', '--strict'], ['-c', 'fsck.extraHeaderEntry=error', 'mktag', '--no-strict']):
+        code, out, err = repo.call(tool, args, tag)
+        assert code == 128 and not out and b'badEmail' in err and b'extraHeaderEntry' in err, err
+    assert repo.call(tool, ['mktag', '--no-strict'], header + b'\n\n')[0] == 128
+    assert oid not in objects(repo)
+    code, out, err = repo.call(tool, ['mktag', '--no-strict'], tag)
+    assert code == 0 and out == oid + b'\n' and b'badEmail' in err and b'extraHeaderEntry' in err, err
+    assert git('cat-file', 'tag', oid.decode()) == tag
+    assert err == repo.call(repo.git, ['mktag', '--no-strict'], tag)[2]
 
 
 def check_auto_temp(repo, tool):
@@ -2157,6 +2319,49 @@ def check_extra_bitmap(repo, tool):
     git('fsck', '--full')
 
 
+def check_limited_bitmap(repo, tool):
+    git = repo.setup
+    git('config', 'pack.packSizeLimit', '1')
+    args = ['pack-objects', '--all', '--name-hash-version=2', '--write-bitmap-index']
+    for prefix in ('empty', '.git/objects/pack/pack'):
+        if prefix != 'empty':
+            seed(repo)
+        code, out, err = repo.call(tool, [*args, prefix])
+        assert not code and b'requires --name-hash-version=1' in err, err
+        pack = repo.root / (prefix + '-' + out.strip().decode() + '.pack')
+        assert pack.with_suffix('.bitmap').is_file()
+        git('verify-pack', str(pack.with_suffix('.idx')))
+    git('rev-list', '--test-bitmap', 'HEAD')
+    code, out, err = repo.call(tool, [*args, '--stdout'])
+    assert not code and out.startswith(b'PACK') and b'requires --name-hash' not in err, err
+
+
+def check_split_bitmap(repo, tool):
+    git = repo.setup
+    for name in ('left', 'right'):
+        repo.write(name, hashlib.shake_256(name.encode()).digest(1 << 19))
+    git('add', '.')
+    git('commit', '-qm', 'split')
+    expected = set(git('rev-list', '--objects', '--no-object-names', 'HEAD').splitlines())
+    for prefix, flag in [('normal', '--write-bitmap-index'), ('quiet', '--write-bitmap-index-quiet')]:
+        args = ['pack-objects', '--all', '--max-pack-size=1m', flag, prefix]
+        code, out, err = repo.call(tool, args)
+        assert code == 0 and len(out.splitlines()) > 1, (out, err)
+        assert err.count(b'disabling bitmap writing') == (prefix == 'normal'), err
+        assert not list(repo.root.glob(prefix + '-*.bitmap'))
+        seen = set()
+        for digest in out.decode().splitlines():
+            idx = repo.root / f'{prefix}-{digest}.idx'
+            git('verify-pack', idx.name)
+            assert idx.with_suffix('.pack').stat().st_size <= 1 << 20
+            rows = git('show-index', data=idx.read_bytes())
+            for row in rows.splitlines():
+                oid = row.split()[1]
+                assert oid not in seen
+                seen.add(oid)
+        assert seen == expected
+
+
 def check_named_bitmap(repo, tool):
     seed(repo)
     repo.setup('commit', '--allow-empty', '-qm', 'second')
@@ -2532,7 +2737,7 @@ def check_pack_filters(repo, tool):
     pack_members(repo, tool, '--all', '--path-walk', '--use-bitmap-index')
 
 
-def check_pack_lazy_filter(repo, tool):
+def check_pack_lazy(repo, tool, filtered):
     git = repo.setup
     repo.write('small', b'abc')
     repo.write('large', b'z' * 6000)
@@ -2541,10 +2746,13 @@ def check_pack_lazy_filter(repo, tool):
     git('config', 'uploadpack.allowFilter', 'true')
     git('config', 'uploadpack.allowAnySHA1InWant', 'true')
     expected = set(git('rev-parse', 'HEAD', 'HEAD^{tree}', 'HEAD:small').splitlines())
+    if not filtered:
+        expected.add(git('rev-parse', 'HEAD:large').strip())
     for path, setting in [('trusted', None), ('enabled', '0')]:
         git('clone', '-qn', '--filter=blob:none', repo.root.as_uri(), path)
-        args = ['-C', path, 'pack-objects', '--revs', '--stdout', '--thin', '--delta-base-offset',
-                '--quiet', '--filter=blob:limit=5120']
+        args = ['-C', path, 'pack-objects', '--revs', '--stdout', '--thin', '--delta-base-offset', '--quiet']
+        if filtered:
+            args.append('--filter=blob:limit=5120')
         packs = repo.root / path / '.git/objects/pack'
         before = set(packs.iterdir())
         for key, value, warning in [('GIT_NO_LAZY_FETCH', '1', b'lazy fetching disabled'),
@@ -3076,6 +3284,16 @@ def main():
                   'pack-window',
                   'midx-retune',
                   'stale-pack-bitmap',
+                  'geometric-promisor-overlap',
+                  'gc-promisor-members',
+                  'gc-promisor-compact',
+                  'geometric-promisor',
+                  'gc-sequencer-info',
+                  'loose-retry',
+                  'tag-headers',
+                  'limited-bitmap',
+                  'split-bitmap',
+                  'pack-lazy',
                   'pack-lazy-filter',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
                   'layer-bitmap',
@@ -3147,6 +3365,18 @@ def main():
                 check_schedules(repo, args.fori.resolve())
             elif case == 'auto-temp':
                 check_auto_temp(repo, args.fori.resolve())
+            elif case == 'geometric-promisor-overlap':
+                check_promisor_overlap(repo, args.fori.resolve())
+            elif case == 'gc-promisor-members':
+                check_promisor_members(repo, args.fori.resolve())
+            elif case in ('gc-promisor-compact', 'geometric-promisor'):
+                check_promisor_compaction(repo, args.fori.resolve(), case == 'geometric-promisor')
+            elif case == 'gc-sequencer-info':
+                check_gc_sequencer_info(repo, args.fori.resolve())
+            elif case == 'loose-retry':
+                check_loose_retry(repo, args.fori.resolve())
+            elif case == 'tag-headers':
+                check_tag_headers(repo, args.fori.resolve())
             elif case == 'local-tag':
                 check_local_tag(repo, args.fori.resolve())
             elif case == 'filter-options':
@@ -3247,6 +3477,10 @@ def main():
                 check_repack_append(repo, args.fori.resolve())
             elif case == 'incremental-midx':
                 check_incremental_midx(repo, args.fori.resolve())
+            elif case == 'split-bitmap':
+                check_split_bitmap(repo, args.fori.resolve())
+            elif case == 'limited-bitmap':
+                check_limited_bitmap(repo, args.fori.resolve())
             elif case == 'named-bitmap':
                 check_named_bitmap(repo, args.fori.resolve())
             elif case == 'snapshot-bitmap':
@@ -3269,8 +3503,8 @@ def main():
                 check_bitmap_walk(repo, args.fori.resolve())
             elif case == 'pack-sources':
                 check_pack_sources(repo, args.fori.resolve())
-            elif case == 'pack-lazy-filter':
-                check_pack_lazy_filter(repo, args.fori.resolve())
+            elif case in ('pack-lazy', 'pack-lazy-filter'):
+                check_pack_lazy(repo, args.fori.resolve(), case == 'pack-lazy-filter')
             elif case == 'pack-missing':
                 check_pack_missing(repo, args.fori.resolve())
             elif case == 'pack-filters':

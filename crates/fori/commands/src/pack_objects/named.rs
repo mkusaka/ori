@@ -29,7 +29,7 @@ pub(super) fn write<H: HashKind>(
         let mut seen = HashSet::new();
         selection.ids.retain(|id| seen.insert(*id));
     }
-    let maps = if plan.write_bitmap {
+    let mut maps = if plan.write_bitmap {
         // No prior pack hash caches to inherit for a standalone output.
         Some(
             bitmap::Bitmaps::for_midx(ctx, store, &selection.ids, &[], None)?
@@ -80,6 +80,10 @@ pub(super) fn write<H: HashKind>(
             if plan.limit != 0 && count > 1 && size > plan.limit {
                 count /= 2;
                 continue;
+            }
+            // A size limit alone does not invalidate a single-pack bitmap.
+            if !rest.is_empty() && maps.take().is_some() && !plan.quiet_bitmap {
+                eprintln!("warning: disabling bitmap writing, packs are split due to pack.packSizeLimit");
             }
             file.file_mut().rewind().map_err(|e| Error::io("rewind pack", file.path(), e))?;
             let mut name = prefix.to_owned();

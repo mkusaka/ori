@@ -41,6 +41,7 @@ struct Plan {
     bitmaps: bool,
     sparse: bool,
     write_bitmap: bool,
+    quiet_bitmap: bool,
     progress: bool,
     prefix: Option<OsString>,
     limit: u64,
@@ -120,7 +121,10 @@ pub(super) fn run_with_boundary(
             b"--no-sparse" => plan.sparse = false,
             b"--use-bitmap-index" => plan.bitmaps = true,
             b"--no-use-bitmap-index" => plan.bitmaps = false,
-            b"--write-bitmap-index" | b"--write-bitmap-index-quiet" => write_bitmap = true,
+            b"--write-bitmap-index" | b"--write-bitmap-index-quiet" => {
+                write_bitmap = true;
+                plan.quiet_bitmap = arg == "--write-bitmap-index-quiet";
+            }
             b"--no-write-bitmap-index" => write_bitmap = false,
             b"--all" => plan.all = true,
             b"--reflog" => plan.reflog = true,
@@ -313,8 +317,8 @@ pub(super) fn run_with_boundary(
             return Err(Error::unsupported("incremental or tagged cruft selection"));
         }
     }
-    if plan.write_bitmap && (plan.limit != 0 || plan.filter.is_some() || crate::fsck::has_promisor(ctx)?) {
-        return Err(Error::unsupported("split or partial pack bitmap"));
+    if plan.write_bitmap && (plan.filter.is_some() || crate::fsck::has_promisor(ctx)?) {
+        return Err(Error::unsupported("partial pack bitmap"));
     }
     if (1..1_048_576).contains(&plan.limit) {
         eprintln!("warning: minimum pack size limit is 1 MiB");
@@ -773,13 +777,8 @@ fn select<H: HashKind>(
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;
     }
     sources.filter(store, plan, &mut selection.ids)?;
-    // Accepted peers get --missing=allow-promisor. Otherwise a size filter needs the actual blob.
-    if plan.stdout
-        && plan.revs
-        && plan.missing == Missing::Error
-        && !sources.promised.is_empty()
-        && let Some(filter) = plan.filter.as_ref().filter(|f| f.needs_size())
-    {
+    // Accepted peers get --missing=allow-promisor. Otherwise resolve promises before emitting bytes.
+    if plan.stdout && plan.revs && plan.missing == Missing::Error && !sources.promised.is_empty() {
         let candidates = selection.ids.iter().copied().filter(|id| sources.promised.contains(id)).collect();
         let missing = crate::transfer::promisor::missing(store, candidates).inspect_err(|error| {
             if matches!(error.reason(), fori_core::Reason::Missing(_)) {
@@ -789,6 +788,10 @@ fn select<H: HashKind>(
         // upload-pack leaves the variable unset for trusted repositories.
         // missing() already rejects disabled and quarantined fetches.
         if !missing.is_empty() {
+            let Some(filter) = &plan.filter else {
+                crate::transfer::promisor::ensure(ctx, store, missing)?;
+                return Ok(selection);
+            };
             crate::transfer::promisor::ensure(ctx, store, missing.clone())?;
             let mut omit = HashSet::new();
             for id in missing {

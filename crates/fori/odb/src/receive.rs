@@ -86,6 +86,16 @@ pub struct ReceivedPack<H: HashKind> {
     pub kept: bool,
     pub guard: Option<KeepGuard>,
     pub tail: Vec<u8>,
+    promisor: Option<crate::index::PackStamp>,
+}
+impl<H: HashKind> ReceivedPack<H> {
+    /// Retirement requires our original pin and marker, not just their pathnames.
+    pub fn protected_promisor(&self, pack: &std::path::Path) -> bool {
+        self.guard.as_ref().is_some_and(KeepGuard::current)
+            && self.promisor.as_ref().is_some_and(|stamp| {
+                std::fs::symlink_metadata(pack.with_extension("promisor")).is_ok_and(|m| *stamp == m.into())
+            })
+    }
 }
 impl ReceiveOptions {
     pub(crate) fn inline_limit(&self) -> u64 {

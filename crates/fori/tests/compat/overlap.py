@@ -1384,6 +1384,60 @@ def filter_peer(r):
         check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
 
 
+@case('promisor-after-index')
+@case('promisor-after-pack')
+@case('promisor-source-marker')
+@case('promisor-source-keep')
+@case('promisor-output-marker')
+def promisor_retirement(r):
+    r.git('repack -adn')
+    sources = []
+    for data in (b'left', b'right'):
+        oid = r.git('hash-object -w --stdin', data)
+        digest = r.git('pack-objects .git/objects/pack/pack', oid + b'\n').decode()
+        marker = r.packs / f'pack-{digest}.promisor'
+        marker.touch()
+        sources.append(marker)
+    r.git('prune-packed')
+    r.git('config remote.origin.promisor true')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    saved = []
+    output = r.name == 'promisor-output-marker'
+    removed = {'promisor-after-index': '.idx', 'promisor-after-pack': '.pack'}.get(r.name)
+
+    def intervene():
+        if r.exe == GIT:
+            return
+        new, = set(r.packs.glob('*.promisor')) - set(sources)
+        check(new.with_suffix('.idx').exists() and new.with_suffix('.keep').exists(), 'unprotected output')
+        path = new if output else sources[0]
+        if removed:
+            path, = [p for p in sources if not p.with_suffix(removed).exists()]
+        if r.name == 'promisor-source-keep':
+            path = path.with_suffix('.keep')
+            path.write_bytes(b'peer')
+        else:
+            path.rename(r.base / 'previous-marker')
+            path.touch()
+        saved.append((path, path.stat().st_ino, path.read_bytes()))
+
+    point = 'after-rename .idx' if r.exe == GIT else 'after-link .idx'
+    if removed and r.exe != GIT:
+        point = 'after-unlink ' + removed
+    r.overlap('repack --geometric=2 -d', point, 'branch peer', pause_candidate=True,
+              receipt=intervene, success=(r.exe == GIT or not output, True))
+    if r.exe != GIT:
+        (path, inode, data), = saved
+        check(path.stat().st_ino == inode and path.read_bytes() == data, 'lost peer marker')
+        if removed:
+            check(path.with_suffix('.pack').exists() == (removed == '.idx'), 'retired past the changed marker')
+        else:
+            for marker in sources if output else sources[:1]:
+                check(marker.exists() and marker.with_suffix('.pack').exists(), 'lost protected source')
+                r.git('verify-pack ' + str(marker.with_suffix('.idx')))
+    check(r.oid('peer') == r.oid(), 'lost peer ref')
+
+
 @case('repack-pin-edit')
 def repack_pin_edit(r):
     r.git('repack -ad')

@@ -4,6 +4,7 @@ pub(super) mod bitmap;
 pub(super) mod cruft;
 mod filtered;
 mod islands;
+mod promisor;
 mod rollup;
 #[cfg(test)]
 mod tests;
@@ -455,7 +456,7 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bo
     }
     if let Selection::Geometric(factor) = opts.selection {
         // A first layer may cover kept packs without retiring anything.
-        let (ids, old) = geometry::<H>(std::iter::once(root.as_path()), factor, true, &opts.bases, None, false, false)?;
+        let (ids, old, _) = geometry::<H>(std::iter::once(root.as_path()), factor, &opts, None, false, false)?;
         if !ids.is_empty()
             || !old.is_empty()
             || Stamp::get(&chain)?.is_some()
@@ -498,6 +499,9 @@ pub(super) struct Prepared<H: HashKind> {
 }
 impl<H: HashKind> Prepared<H> {
     pub(super) fn check_sources(&self) -> Result<()> {
+        if let Some(batch) = &self.plan.promisor {
+            batch.check()?;
+        }
         if self.plan.old.iter().any(|old| !old.pack.planned_unchanged() || !unmarked(&old.pack.path)) {
             return Err(Error::invalid("source pack changed before repack"));
         }
@@ -685,8 +689,17 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if cfg.get("pack.packsizelimit").is_some() || cfg.get("repack.packkeptobjects").is_some() {
         return Err(Error::unsupported("repack layout settings"));
     }
-    if ctx.repo.layout.precious_objects && opts.delete || (crate::fsck::has_promisor(ctx)? && opts.filter_to.is_none())
-    {
+    let partial = crate::fsck::has_promisor(ctx)?;
+    let marked_geometry = partial
+        && matches!(opts.selection, Selection::Geometric(_))
+        && opts.delete
+        && !opts.midx
+        && !opts.rollup
+        && !opts.pack_kept
+        && matches!(opts.bases, BasePacks::None)
+        && store.dirs().nth(1).is_none()
+        && promisor::standalone(&ctx.repo.layout.objects_dir.join("pack"))?;
+    if ctx.repo.layout.precious_objects && opts.delete || (partial && opts.filter_to.is_none() && !marked_geometry) {
         return Err(Error::unsupported("protected object store"));
     }
     // An overlapping repack can replace the inventory during verification.
@@ -730,6 +743,8 @@ struct Plan<H: HashKind> {
     existing: Option<Existing<H>>,
     bitmap: Option<bitmap::Bitmaps>,
     stale_bitmaps: Vec<(PathBuf, Stamp)>,
+    server_before: Option<[Option<Stamp>; 2]>,
+    promisor: Option<promisor::Batch<H>>,
 }
 
 fn omit_cruft<H: HashKind>(packs: &mut Vec<Pack<H>>) -> Result<()> {
@@ -847,7 +862,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             && !ctx.repo.config.boolean("repack.midxmustcontaincruft", true)?
             && Stamp::get(&dir.join("multi-pack-index"))?.is_none();
         let dirs = store.dirs().take(if opts.local { 1 } else { usize::MAX });
-        let (mut ids, old) = geometry::<H>(dirs, factor, retire, &opts.bases, base, exclude_cruft, opts.pack_kept)?;
+        let (mut ids, old, promisor) =
+            geometry::<H>(dirs, factor, opts, base, exclude_cruft, crate::fsck::has_promisor(ctx)?)?;
         if let Some(tip) = &mut tip {
             tip.plan(ctx, store, &old, &ids, opts.bitmap)?;
         }
@@ -869,7 +885,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         } else {
             None
         };
-        return Ok(Plan { ids, old, midx, midx_ids, tip, existing, ..Plan::default() });
+        return Ok(Plan { ids, old, promisor, midx, midx_ids, tip, existing, ..Plan::default() });
     }
     let mut old = Vec::new();
     let mut skip = HashSet::new();
@@ -1108,6 +1124,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         existing,
         bitmap,
         stale_bitmaps,
+        server_before: None,
+        promisor: None,
         tip: None,
     })
 }
@@ -1135,21 +1153,21 @@ fn split(weights: &[usize], factor: usize) -> Result<usize> {
     Ok(cut)
 }
 
-type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>);
+type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>, Option<promisor::Batch<H>>);
 fn geometry<'a, H: HashKind>(
     mut dirs: impl Iterator<Item = &'a Path>,
     factor: usize,
-    retire: bool,
-    bases: &BasePacks,
+    opts: &Options,
     base: Option<Id<H>>,
     exclude_cruft: bool,
-    include_kept: bool,
+    promises: bool,
 ) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
+    let mut promised = Vec::new();
     let mut retained = HashSet::new();
     let root = dirs.next().ok_or_else(|| Error::invalid("missing object directory"))?;
     let mut inventory = catalogs::<H>(&root.join("pack"))?;
-    let kept = bases.select(&inventory)?;
+    let kept = opts.bases.select(&inventory)?;
     let local = inventory.len();
     for dir in dirs {
         inventory.extend(catalogs::<H>(&dir.join("pack"))?);
@@ -1160,7 +1178,12 @@ fn geometry<'a, H: HashKind>(
             pack.verify()?;
         }
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
-            return Err(Error::unsupported("geometric promisor repack"));
+            if !promises || borrowed {
+                return Err(Error::unsupported("geometric promisor repack"));
+            }
+            // Only ordinary retained packs exclude loose copies from the ordinary rollup.
+            promised.push(pack);
+            continue;
         }
         if let Some(stamp) = Stamp::get(&pack.path.with_extension("mtimes"))? {
             cruft::Ages::check(&pack, stamp)?;
@@ -1173,7 +1196,7 @@ fn geometry<'a, H: HashKind>(
         let marked = Stamp::get(&pack.path.with_extension("keep"))?.is_some();
         if base == Some(pack.catalog.checksum())
             || kept.contains(&pack.path)
-            || (marked && !include_kept)
+            || (marked && !opts.pack_kept)
             || Stamp::get(&pack.path.with_extension("bitmap"))?.is_some()
         {
             pack.mark(&mut retained)?;
@@ -1189,7 +1212,7 @@ fn geometry<'a, H: HashKind>(
     let mut old = Vec::new();
     for (i, (mut pack, marked)) in packs.into_iter().enumerate() {
         pack.mark(if i < cut { &mut selected } else { &mut retained })?;
-        if retire && i < cut && !marked {
+        if opts.delete && i < cut && !marked {
             pack.verify_source()?;
             old.push(Old::for_expiry(pack)?);
         }
@@ -1209,7 +1232,7 @@ fn geometry<'a, H: HashKind>(
     }
     let mut ids = selected.into_iter().collect::<Vec<_>>();
     ids.sort_unstable();
-    Ok((ids, old))
+    Ok((ids, old, promisor::Batch::plan(promised, Some(factor))?))
 }
 
 pub(super) fn install<H: HashKind>(
@@ -1314,14 +1337,15 @@ fn install_loose_batch<H: HashKind>(
         out.flush().map_err(|e| Error::io("flush pack", &dir, e))?;
         sum
     };
-    if let Some(limit) = filter_limit {
-        options.adopt_identical = true;
-        if limit != 0
-            && ids.len() > 1
-            && file.file_mut().stream_position().map_err(|e| Error::io("measure pack", &dir, e))? > limit
-        {
-            return Ok(None);
-        }
+    // A stopped loose-object task can leave its content-addressed pack without an index.
+    // Archives remain exclusive; filtered outputs already permit byte-identical adoption.
+    options.adopt_identical = archive.is_none() || filter_limit.is_some();
+    if let Some(limit) = filter_limit
+        && limit != 0
+        && ids.len() > 1
+        && file.file_mut().stream_position().map_err(|e| Error::io("measure pack", &dir, e))? > limit
+    {
+        return Ok(None);
     }
     file.file_mut().rewind().map_err(|e| Error::io("rewind pack", &dir, e))?;
     options.pack_path = Some(match archive {
@@ -1335,16 +1359,32 @@ fn install_loose_batch<H: HashKind>(
     Ok(Some(result))
 }
 
-// On incomplete histories, only add a pack. Never infer disposable objects
-// from missing parents, promised objects or abbreviated sequencer entries.
+// Never infer disposable objects from incomplete histories. Only a verified
+// physical union can replace marked packs without traversing their links.
 pub(super) fn retain_loose<H: HashKind>(ctx: &Context<'_>) -> Result<Prepared<H>> {
     if ctx.storage()?.shared_repository != 0 || ctx.repo.config.get("pack.packsizelimit").is_some() {
         return Err(Error::unsupported("loose-object layout"));
     }
-    let (_, ids) = loose_batch::<H>(ctx, 50000)?;
-    let plan = Plan { ids, ..Plan::default() };
-    let options = Options { quiet: true, server: false, ..Options::defaults(ctx)? };
-    Ok(Prepared { store: ctx.objects::<H>()?, options, plan })
+    let dir = ctx.repo.layout.objects_dir.join("pack");
+    let packs = catalogs::<H>(&dir)?;
+    let (_, ids) = loose_batch(ctx, 50000, &packs)?;
+    let store = ctx.objects::<H>()?;
+    let mut plan = Plan { ids, ..Plan::default() };
+    let mut options = Options { quiet: true, ..Options::defaults(ctx)? };
+    let partial = crate::fsck::has_promisor(ctx)?;
+    if partial && promisor::standalone(&dir)? {
+        plan.promisor = promisor::Batch::plan(packs, None)?;
+    }
+    // A sequencer prevents retirement, not advertisement. Never hydrate incomplete histories here.
+    options.server = options.server && !partial && Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?.is_none();
+    if options.server {
+        visit_server_refs(ctx, &store, |_, _, _| ())?;
+        plan.server_before = Some([
+            Stamp::get(&ctx.repo.layout.common_dir.join("info/refs"))?,
+            Stamp::get(&ctx.repo.layout.objects_dir.join("info/packs"))?,
+        ]);
+    }
+    Ok(Prepared { store, options, plan })
 }
 
 // Loose-object maintenance first prunes existing duplicates, then writes a
@@ -1371,7 +1411,7 @@ pub(super) fn loose_objects<H: HashKind>(
         return Err(Error::unsupported("loose-object layout"));
     }
     let store = ctx.objects::<H>()?;
-    let (count, ids) = loose_batch::<H>(ctx, batch)?;
+    let (count, ids) = loose_batch::<H>(ctx, batch, &catalogs(&ctx.repo.layout.objects_dir.join("pack"))?)?;
     if count < threshold {
         return Ok(ExitStatus::Success);
     }
@@ -1391,16 +1431,15 @@ pub(super) fn loose_objects<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
-fn loose_batch<H: HashKind>(ctx: &Context<'_>, batch: usize) -> Result<(i64, Vec<Id<H>>)> {
+fn loose_batch<H: HashKind>(ctx: &Context<'_>, batch: usize, packs: &[Pack<H>]) -> Result<(i64, Vec<Id<H>>)> {
     let root = &ctx.repo.layout.objects_dir;
-    let packs = catalogs::<H>(&root.join("pack"))?;
     let mut count = 0i64;
     let mut ids = Vec::new();
     count_objects::loose_files::<H>(root, |_, id| {
         let Some(id) = id else { return Ok(()) };
         count = count.saturating_add(1);
         if ids.len() < batch {
-            for pack in &packs {
+            for pack in packs {
                 if pack.catalog.find(&id)?.is_some() {
                     return Ok(());
                 }
@@ -1584,6 +1623,9 @@ fn apply<H: HashKind>(
     if let Some(stamp) = published {
         crate::multi_pack_index::cleanup_sidecars::<H>(&dir, stamp, plan.stale_bitmaps);
     }
+    if let Some(batch) = plan.promisor {
+        batch.compact(ctx, store, &opts.pack)?;
+    }
     let mut replacements = Vec::new();
     if !plan.old.is_empty() {
         let check = fori_core::trace::region("fori-repack", "replacement-check");
@@ -1655,7 +1697,7 @@ fn apply<H: HashKind>(
         prune_packed::duplicates_with(ctx, false, replacements)?;
     }
     if opts.server {
-        server_info::<H>(ctx).map_err(|err| match err.reason() {
+        server_info::<H>(ctx, plan.server_before).map_err(|err| match err.reason() {
             Reason::Unsupported(_) => Error::invalid("repository changed while updating server information"),
             _ => err,
         })?;
@@ -1675,6 +1717,11 @@ pub(super) enum ReplacementProof<'a, H: HashKind> {
         published: Option<Stamp>,
         chain: Option<&'a rollup::Published>,
     },
+    Promisor {
+        replacement: &'a Pack<H>,
+        receipt: &'a ReceivedPack<H>,
+        source_marker: Stamp,
+    },
     Retained {
         packs: &'a [Pack<H>],
         published: Stamp,
@@ -1685,15 +1732,27 @@ impl<H: HashKind> ReplacementProof<'_, H> {
     fn current(&self, source: &Path) -> Result<bool> {
         let dir = source.parent().ok_or_else(|| Error::invalid("pack directory missing"))?;
         let (packs, published, chain) = match self {
+            Self::Promisor { replacement, receipt, source_marker } => {
+                if !receipt.protected_promisor(&replacement.path)
+                    || !replacement.verified_unchanged()
+                    || Stamp::get(&replacement.path.with_extension("mtimes"))?.is_some()
+                {
+                    return Err(Error::invalid("promisor replacement changed during retirement"));
+                }
+                return Ok(replacement.path != source
+                    && promisor::standalone(dir)?
+                    && Stamp::get(&source.with_extension("keep"))?.is_none()
+                    && source_marker.matches(&source.with_extension("promisor")));
+            }
             Self::Repacked { packs, copies, published, chain } => {
                 if let Some(chain) = chain {
                     chain.check()?;
-                    for pack in *packs {
-                        if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some()
-                            || Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
-                        {
-                            return Err(Error::invalid("MIDX replacement changed during retirement"));
-                        }
+                }
+                for pack in *packs {
+                    if Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
+                        || chain.is_some() && Stamp::get(&pack.path.with_extension("mtimes"))?.is_some()
+                    {
+                        return Err(Error::invalid("replacement changed during retirement"));
                     }
                 }
                 if copies.iter().any(|(path, stamp)| !stamp.matches(path)) {
@@ -1705,7 +1764,7 @@ impl<H: HashKind> ReplacementProof<'_, H> {
         };
         if packs.iter().any(|p| p.path == source || !p.verified_unchanged()) {
             return Err(Error::invalid(match self {
-                Self::Repacked { .. } => "replacement changed during repack",
+                Self::Repacked { .. } | Self::Promisor { .. } => "replacement changed during repack",
                 Self::Retained { .. } => "remaining packs changed during expiry",
             }));
         }
@@ -1782,6 +1841,14 @@ impl<H: HashKind> Old<H> {
                 let _ = fs::remove_file(rev);
             }
             removal.map_err(|e| Error::io("remove old pack", path, e))?;
+            if matches!(proof, ReplacementProof::Promisor { .. })
+                && Stamp::get(path)?.is_none()
+                && Stamp::get(&ages)?.is_none()
+                && unpublished()?
+            {
+                let marker = path.with_extension("promisor");
+                fs::remove_file(&marker).map_err(|e| Error::io("remove old promisor marker", &marker, e))?;
+            }
         }
         Ok(())
     }
@@ -1823,7 +1890,7 @@ pub(super) fn server_refs<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>
     Ok(data)
 }
 
-fn server_info<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
+fn server_info<H: HashKind>(ctx: &Context<'_>, before: Option<[Option<Stamp>; 2]>) -> Result<()> {
     let root = &ctx.repo.layout.objects_dir;
     let path = root.join("info/packs");
     let packs = crate::update_server_info::pack_listing(&path, &catalogs::<H>(&root.join("pack"))?, false)?;
@@ -1831,20 +1898,42 @@ fn server_info<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
     // refer to an object that was not even present when planning began.
     let refs = server_refs(ctx, &ctx.objects::<H>()?)?;
     let shared = ctx.storage()?.shared_repository;
-    write_info(ctx.repo.layout.common_dir.join("info/refs"), &refs, false, shared)?;
+    let info = ctx.repo.layout.common_dir.join("info/refs");
+    if let Some([old_refs, old_packs]) = before {
+        for (dest, data, prior) in [(info, refs, old_refs), (path, packs, old_packs)] {
+            if let Some(tmp) = stage_info(&dest, &data, false, shared)? {
+                if let Some(stamp) = prior {
+                    if !stamp.matches(&dest) {
+                        return Err(Error::invalid("server information changed during repack"));
+                    }
+                    tmp.persist(&dest)?;
+                } else {
+                    tmp.persist_new(&dest)?;
+                }
+            }
+        }
+        return Ok(());
+    }
+    write_info(info, &refs, false, shared)?;
     write_info(path, &packs, false, shared)
 }
 pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool, shared: i32) -> Result<()> {
+    if let Some(tmp) = stage_info(&path, data, force, shared)? {
+        tmp.persist(&path)?;
+    }
+    Ok(())
+}
+fn stage_info(path: &Path, data: &[u8], force: bool, shared: i32) -> Result<Option<TempFile>> {
     if !force
-        && fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
-        && fs::File::open(&path).is_ok_and(|mut file| {
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == data.len() as u64)
+        && fs::File::open(path).is_ok_and(|mut file| {
             use std::io::Read;
             let mut buf = [0u8; 8192];
             data.chunks(8192)
                 .all(|chunk| buf.get_mut(..chunk.len()).is_some_and(|b| file.read_exact(b).is_ok() && b == chunk))
         })
     {
-        return Ok(());
+        return Ok(None);
     }
     let dir = path.parent().ok_or_else(|| Error::invalid("missing info directory"))?;
     if shared == 0 {
@@ -1857,12 +1946,12 @@ pub(super) fn write_info(path: PathBuf, data: &[u8], force: bool, shared: i32) -
         }
     }
     let mut tmp = TempFile::new(dir, FileMode::Normal)?;
-    tmp.write_all(data).map_err(|e| Error::io("write server info", &path, e))?;
+    tmp.write_all(data).map_err(|e| Error::io("write server info", path, e))?;
     if shared != 0 {
-        let perms = tmp.file().metadata().map_err(|e| Error::io("stat", &path, e))?.permissions();
+        let perms = tmp.file().metadata().map_err(|e| Error::io("stat", path, e))?.permissions();
         tmp.file()
             .set_permissions(crate::init::adjusted(perms, shared, false))
-            .map_err(|e| Error::io("chmod", &path, e))?;
+            .map_err(|e| Error::io("chmod", path, e))?;
     }
-    tmp.persist(&path)
+    Ok(Some(tmp))
 }
