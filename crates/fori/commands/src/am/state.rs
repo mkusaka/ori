@@ -3,11 +3,11 @@ use crate::Context;
 use crate::effects::sequence::Apply;
 use crate::mail::QuotedCr;
 use fori_core::{Error, HashKind, Id, Result};
-use std::path::Path;
 use std::{
     ffi::OsString,
     os::unix::ffi::{OsStrExt, OsStringExt},
 };
+use std::{os::unix::fs::MetadataExt, path::Path};
 
 fn flag(value: bool) -> &'static [u8] {
     if value { b"t\n" } else { b"f\n" }
@@ -146,8 +146,17 @@ fn check_interrupted(dir: &Path, next: usize, last: usize) -> Result<()> {
 fn tip<H: HashKind>(id: Option<Id<H>>) -> String {
     id.map_or_else(String::new, |id| format!("{id}\n"))
 }
+fn directory(dir: &Path) -> Result<(u64, u64)> {
+    let meta = dir.symlink_metadata().map_err(|_| bad())?;
+    if !meta.is_dir() {
+        return Err(bad());
+    }
+    Ok((meta.dev(), meta.ino()))
+}
+
 pub(super) struct State {
     journal: Apply,
+    identity: (u64, u64),
     pub next: usize,
     pub last: usize,
     pub quiet: bool,
@@ -168,11 +177,11 @@ impl State {
     pub(super) fn find(ctx: &Context<'_>, opts: &mut Options<'_>, recovery: super::Action) -> Result<Option<Self>> {
         let journal = Apply::at(ctx);
         let dir = journal.path();
-        match dir.symlink_metadata() {
+        let identity = match dir.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Ok(m) if m.is_dir() => (),
+            Ok(m) if m.is_dir() => (m.dev(), m.ino()),
             _ => return Err(bad()),
-        }
+        };
         if !load(dir, "applying")?.is_empty()
             || ["rebasing", "rerere-autoupdate"]
                 .iter()
@@ -222,7 +231,7 @@ impl State {
         }
         opts.apply = decode(&load(dir, "apply-opt")?)?;
         crate::apply::validate_mail_options(ctx, &opts.apply)?;
-        Ok(Some(Self { journal, next, last, quiet: opts.quiet }))
+        Ok(Some(Self { journal, identity, next, last, quiet: opts.quiet }))
     }
     pub(super) fn begin<H: HashKind>(
         ctx: &Context<'_>,
@@ -233,6 +242,7 @@ impl State {
         three: bool,
     ) -> Result<Self> {
         let journal = Apply::create(ctx)?;
+        let identity = directory(journal.path())?;
         for (i, letter) in letters.iter().enumerate() {
             Apply::save(ctx, &format!("{:04}", i + 1), letter)?;
         }
@@ -264,7 +274,7 @@ impl State {
         let last = letters.len();
         Apply::save(ctx, "next", b"1\n")?;
         Apply::save(ctx, "last", format!("{last}\n").as_bytes())?;
-        Ok(Self { journal, next: 1, last, quiet: opts.quiet })
+        Ok(Self { journal, identity, next: 1, last, quiet: opts.quiet })
     }
     pub(super) fn dirty_index(&self) -> Result<bool> {
         let dirty = self.journal.path().join("dirtyindex");
@@ -294,7 +304,49 @@ impl State {
         letter.info.patch = self.patch()?;
         Ok(())
     }
+    pub(super) fn position(&self) -> Result<()> {
+        let dir = self.journal.path();
+        if directory(dir)? != self.identity || counter(dir, "next")? != self.next || counter(dir, "last")? != self.last
+        {
+            return Err(bad());
+        }
+        Ok(())
+    }
+
+    // Check just the active letter, not the whole numbered series on every prompt.
+    pub(super) fn checkpoint(&self, editing: bool) -> Result<impl Eq + use<>> {
+        self.position()?;
+        let dir = self.journal.path();
+        let stamp = |name: &str| {
+            let lock = dir.join(format!("{name}.lock"));
+            if !lock.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) {
+                return Err(fori_core::Reason::Locked(lock).into());
+            }
+            let meta = dir.join(name).symlink_metadata().map_err(|_| bad())?;
+            if !meta.is_file() {
+                return Err(bad());
+            }
+            Ok((meta.dev(), meta.ino(), meta.len(), meta.ctime(), meta.ctime_nsec()))
+        };
+        // An editor or applypatch-msg may replace final-commit by rename.
+        let message = if editing {
+            None
+        } else {
+            let meta = dir.symlink_metadata().map_err(|_| bad())?;
+            Some((stamp("final-commit")?, meta.ctime(), meta.ctime_nsec()))
+        };
+        Ok((
+            stamp("applying")?,
+            stamp("abort-safety")?,
+            stamp(&format!("{:04}", self.next))?,
+            stamp("patch")?,
+            stamp("author-script")?,
+            message,
+        ))
+    }
+
     pub(super) fn prepare(&self, ctx: &Context<'_>, letter: &Letter) -> Result<()> {
+        self.position()?;
         Apply::save(ctx, "info", &letter.info.metadata)?;
         Apply::save(ctx, "msg", &letter.info.message)?;
         Apply::save(ctx, "patch", &letter.info.patch)?;
@@ -306,6 +358,7 @@ impl State {
         Apply::save(ctx, "final-commit", &letter.message)
     }
     pub(super) fn advance<H: HashKind>(&mut self, ctx: &Context<'_>, id: Option<Id<H>>) -> Result<()> {
+        self.position()?;
         self.journal.advance()?;
         Apply::save(ctx, "abort-safety", tip(id).as_bytes())?;
         self.next = self.next.checked_add(1).ok_or_else(bad)?;
@@ -317,18 +370,16 @@ impl State {
     pub(super) fn lock(ctx: &Context<'_>, prior: Option<&Self>) -> Result<fori_core::ClosedLock> {
         let guard = Apply::lock(ctx)?.close()?;
         if let Some(state) = prior {
+            state.position()?;
             state.journal.check()?;
-            let dir = state.journal.path();
-            if counter(dir, "next")? != state.next || counter(dir, "last")? != state.last {
-                return Err(bad());
-            }
             if state.interrupted() {
-                check_interrupted(dir, state.next, state.last)?;
+                check_interrupted(state.journal.path(), state.next, state.last)?;
             }
         }
         Ok(guard)
     }
     pub(super) fn finish(self) -> Result<()> {
+        self.position()?;
         self.journal.finish()
     }
 }
