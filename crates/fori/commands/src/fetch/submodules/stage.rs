@@ -476,9 +476,6 @@ impl<H: HashKind> Pending<H> {
         if let Some(prepared) = prepared {
             prepared.commit(&store)?;
         }
-        if !self.opts.dry_run && !self.opts.no_head {
-            fetch_head(ctx, &rows, &self.url, self.opts.append)?;
-        }
         let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
         let mut deletions = self
             .stale
@@ -493,11 +490,22 @@ impl<H: HashKind> Pending<H> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
+        let write_head = !self.opts.dry_run && !self.opts.no_head;
+        let defer = write_head && updates::prunes_branch(&deletions);
+        if write_head && !defer {
+            fetch_head(ctx, &rows, &self.url, self.opts.append)?;
+        }
+        let prune_receipt = || {
+            if defer {
+                fetch_head(ctx, &rows, &self.url, self.opts.append)?;
+            }
+            Ok(())
+        };
         if !self.opts.atomic && !self.opts.dry_run && !deletions.is_empty() {
-            updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
+            updates::publish_tracking_with(ctx, &*refs, &deletions, &[], prune_receipt)?;
             deletions.clear();
         }
-        updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode)?;
+        updates::publish(ctx, &*refs, &self.action, &rows, &deletions, mode, prune_receipt)?;
         let displayed =
             super::super::report_prune(out, &self.opts, &self.url, &*refs, &self.stale, &self.prune_widths)?;
         if let Some(head) = self.head {

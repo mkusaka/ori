@@ -1032,15 +1032,22 @@ fn fetch<H: HashKind>(
         receive::register(ctx, remote.name, options.filter, opts.auto_filter)?;
     }
     let write_head = !opts.dry_run && !opts.no_head;
+    let defer_clear = write_head && !opts.append && updates::prunes_branch(&deletions);
+    let prune_receipt = || {
+        if defer_clear {
+            fetch_head::<H>(ctx, &[], &remote.url, false)?;
+        }
+        Ok(())
+    };
     // Ordinary pruning has its own transaction, before pack negotiation.
     if !opts.atomic && !opts.dry_run && !deletions.is_empty() {
         if matches!(session, transfer::source::Download::Helper(_)) {
             return Err(Error::unsupported("helper pruning requires atomic fetch"));
         }
-        if write_head && !opts.append {
+        if write_head && !opts.append && !defer_clear {
             fetch_head::<H>(ctx, &[], &remote.url, false)?;
         }
-        updates::publish_tracking(ctx, &*refs, &deletions, &[])?;
+        updates::publish_tracking_with(ctx, &*refs, &deletions, &[], prune_receipt)?;
         displayed = report_prune(out, &opts, &remote.url, &*refs, &stale, &prune_widths)?;
         deletions.clear();
     }
@@ -1145,7 +1152,9 @@ fn fetch<H: HashKind>(
     // install it once. A different value must still fail the original CAS.
     let _publication =
         opts.batch.as_ref().map(|lock| lock.lock()).transpose().map_err(|_| Error::invalid("fetch worker failed"))?;
-    if write_head && !(opts.atomic && opts.append) {
+    // A rejected atomic plan never reaches the locked prune callback.
+    let clear_on_prepare = opts.atomic && defer_clear && !rejected;
+    if write_head && !clear_on_prepare && !(opts.atomic && opts.append) {
         fetch_head(ctx, if opts.atomic { &[] } else { &rows }, &remote.url, opts.append)?;
     }
     if opts.batch.is_some() {
@@ -1171,7 +1180,7 @@ fn fetch<H: HashKind>(
         } else {
             Publication::Each
         };
-        let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode) {
+        let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode, prune_receipt) {
             Ok(paths) => {
                 if !deletions.is_empty() {
                     displayed = report_prune(out, &opts, &remote.url, &*refs, &stale, &prune_widths)?;
@@ -1258,8 +1267,7 @@ fn fetch<H: HashKind>(
                 path.display()
             );
             if opts.atomic {
-                // REF_TRANSACTION_ERROR_CREATE_EXISTS: report planned rows,
-                // even though FETCH_HEAD remains empty.
+                // REF_TRANSACTION_ERROR_CREATE_EXISTS: report planned rows without appending them.
                 report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
                 return Ok(ExitStatus::Code(253));
             }
@@ -1271,7 +1279,7 @@ fn fetch<H: HashKind>(
             rejected = true;
         }
         if write_head && opts.atomic {
-            // The atomic transaction already cleared FETCH_HEAD before prepare.
+            // A non-appending atomic fetch already cleared FETCH_HEAD before commit.
             fetch_head(ctx, &rows, &remote.url, true)?;
         }
     }

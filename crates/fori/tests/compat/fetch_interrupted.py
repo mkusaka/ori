@@ -42,16 +42,27 @@ def protected_prune(base, cli, trace, table):
     r.git('branch copied/stale')
     r.git('branch src/live')
     r.git('branch copied/live')
-    r.git('worktree add -q ../linked copied/stale')
     tip = r.oid('copied/stale')
     receipt = r.dot/'FETCH_HEAD'
     receipt.write_bytes(b'previous\n')
     spec = 'refs/heads/src/*:refs/heads/copied/*'
+    folding = not table and (r.dot/'refs/heads/copied/STALE').exists()
+    if folding:
+        r.git('symbolic-ref HEAD refs/heads/copied/STALE')
+        assert r.oid() == tip
+        p = r.run('fetch --prune . '+spec, exe=cli)
+        assert p.returncode and b'refusing to' in p.stderr, p.stderr
+        assert r.git('symbolic-ref HEAD') == b'refs/heads/copied/STALE'
+        assert r.oid() == r.oid('refs/heads/copied/stale') == tip
+        assert receipt.read_bytes() == b'previous\n'
+        print('main HEAD alias, tip and FETCH_HEAD retained PASS', flush=True)
+        r.git('symbolic-ref HEAD refs/heads/main')
+    r.git('worktree add -q ../linked copied/stale')
     for opts in ('', '--atomic --update-head-ok'):
         p = r.run(f'fetch --prune {opts} . {spec}', exe=cli)
         assert p.returncode and b'refusing to prune branch' in p.stderr, p.stderr
         assert r.oid('copied/stale') == tip and receipt.read_bytes() == b'previous\n'
-    if not table and (r.dot/'refs/heads/copied/STALE').exists():
+    if folding:
         r.git('-C ../linked symbolic-ref HEAD refs/heads/copied/STALE')
         assert r.git('-C ../linked rev-parse HEAD').decode() == tip
         for args in ('--prune . '+spec, '--atomic --prune . '+spec, '. +main:refs/heads/copied/stale'):
@@ -61,7 +72,6 @@ def protected_prune(base, cli, trace, table):
             if '--prune' in args:
                 assert receipt.read_bytes() == b'previous\n'
         # Acquire the alias only after prune planning, inside the prepared hook.
-        r.git('-C ../linked update-ref --no-deref HEAD '+tip)
         hook = r.dot/'hooks/reference-transaction'
         hook.parent.mkdir(exist_ok=True)
         hook.write_text('''#!/bin/sh
@@ -70,13 +80,19 @@ if test "$1" = prepared && grep -q refs/heads/copied/stale; then
 fi
 ''')
         hook.chmod(0o755)
-        p = r.run('fetch --prune . '+spec, exe=cli)
-        assert p.returncode and b'refusing to' in p.stderr, p.stderr
-        assert r.git('-C ../linked symbolic-ref HEAD') == b'refs/heads/copied/STALE'
-        assert r.git('-C ../linked rev-parse HEAD').decode() == tip
-        assert not list(r.dot.rglob('*.lock'))
+        for opts in ('', '--atomic', '--recurse-submodules', '--atomic --recurse-submodules'):
+            if '--recurse-submodules' in opts:
+                (r.dot/'modules').mkdir(exist_ok=True)
+            r.git('-c core.hooksPath=/dev/null -C ../linked update-ref --no-deref HEAD '+tip)
+            receipt.write_bytes(b'previous\n')
+            p = r.run(f'fetch --prune {opts} . {spec}', exe=cli)
+            assert p.returncode and b'refusing to' in p.stderr, p.stderr
+            assert r.git('-C ../linked symbolic-ref HEAD') == b'refs/heads/copied/STALE'
+            assert r.git('-C ../linked rev-parse HEAD').decode() == r.oid('copied/stale') == tip
+            assert receipt.read_bytes() == b'previous\n', (opts, receipt.read_bytes())
+            assert not list(r.dot.rglob('*.lock'))
         hook.unlink()
-        print('loose checked-out alias retained before and after prepare PASS', flush=True)
+        print('ordinary, atomic and staged alias, tip and FETCH_HEAD retained after prepare PASS', flush=True)
         r.git('-C ../linked symbolic-ref HEAD refs/heads/copied/stale')
         receipt.write_bytes(b'previous\n')
     r.git('worktree remove ../linked')
