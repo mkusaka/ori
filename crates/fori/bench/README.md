@@ -168,7 +168,12 @@ Its separate strace pass reports `receiver_pread`: successful `pread64`
 calls and returned bytes by `.pack` and `.idx` under the receiver's object
 directory. `repeated_bytes` is returned bytes minus the union of returned
 ranges per file, including partial overlaps, across all observed processes.
-It counts a byte read three times as two repeated bytes. This is a measure
+It counts a byte read three times as two repeated bytes. The `.pack` field
+`over_4k` repeats the calculation using only calls returning more than
+4,096 bytes. This excludes overlap with smaller calls from that subtotal;
+it is not the difference between all reads and page reads. A clipped scan
+can return less than a page. Missing historical counts appear as dashes
+in the transfer comparison, not zero. This is a measure
 of repeated copy work, not physical I/O or a cache miss count. Paths refer
 to immutable pack names in the disposable receiver. Source reads, alternate
 stores and mappings are excluded; a zero is not evidence of no object access.
@@ -467,6 +472,16 @@ expected headers and bytes for all 4,608 requests. Compare `.pack` and
 `.idx` pread calls, bytes and repeated bytes across revisions; these are
 work counts, not timings or page faults. Git can use mappings instead.
 The `--check` variant uses two short chains and makes no syscall trace.
+
+The same job checks two distant runs of whole objects in one strictly
+indexed pack. `ascending`, `descending`, `interleaved` and `shuffled`
+use the same 1,366 IDs, every third entry in each half of a 4,096-blob
+pack. Only the order changes. Compare `*-batch-check-fori.json` and
+`*-batch-fori.json` separately. A scan that survives a distant probe
+should reduce calls on the alternating runs without increasing calls on
+a single stream. Check bytes too: promoting a sparse header stream can
+copy more even when calls fall. The small check uses 64 IDs.
+
 `shallow-{512,2000}-{count,log,path}-*` records work counts without CPU
 sampling on a 2,500-blob snapshot plus 128 commits in another pack. With
 512 extra blobs the history index fits in 64 KiB; with 2,000 it crosses the

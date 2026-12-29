@@ -1,7 +1,8 @@
-"""Check repeated pack ancestry with independently verified REF and OFS deltas."""
+"""Check repeated pack ancestry and interleaved reads of distant objects."""
 
 import hashlib
 import json
+import random
 import subprocess as sp
 import zlib
 from pathlib import Path
@@ -58,8 +59,41 @@ def fixture(groups, depth, siblings):
     return requests
 
 
+def streams(length):
+    # Fixed-size stored blocks put two independent runs in the same pack.
+    # No dependence on pack-objects heuristics, compression ratio or hash order.
+    bench.git('init', '-q', '-b', 'main', '--object-format=sha1')
+    pack = bytearray(b'PACK\0\0\0\2' + (2 * length).to_bytes(4, 'big'))
+    objects = []
+    for i in range(2 * length):
+        body = i.to_bytes(4, 'big') * 512
+        pack.extend(b'\xb0\x80\x01' + zlib.compress(body, 0))
+        objects.append((hashlib.sha1(b'blob 2048\0' + body).digest(), body))
+    pack.extend(hashlib.sha1(pack).digest())
+    sp.run([bench.A, 'index-pack', '--strict', '--stdin'], input=pack, stdout=sp.DEVNULL, check=True)
+    return objects
+
+
+def check_streams(root, out, binary, check):
+    length = 96 if check else 2048
+    objects = streams(length)
+    # Match the requests exactly, changing only their order.
+    ordered = objects[:length:3] + objects[length::3]
+    middle = len(ordered) // 2
+    interleaved = [entry for pair in zip(ordered[:middle], ordered[middle:], strict=True) for entry in pair]
+    shuffled = ordered.copy()
+    random.Random(28).shuffle(shuffled)
+    for order, requests in [('ascending', ordered), ('descending', ordered[::-1]),
+                            ('interleaved', interleaved), ('shuffled', shuffled)]:
+        batches(root, out, binary, check, order, requests)
+
+
 def check_batches(root, out, binary, check):
     requests = fixture(2, 6, 12) if check else fixture(32, 16, 128)
+    batches(root, out, binary, check, 'delta', requests)
+
+
+def batches(root, out, binary, check, order, requests):
     names = root / 'delta-ids'
     names.write_bytes(b''.join(oid.hex().encode() + b'\n' for oid, _ in requests))
     for mode in ('--batch-check', '--batch'):
@@ -69,7 +103,7 @@ def check_batches(root, out, binary, check):
             cmd = [exe, 'cat-file', mode]
             with names.open('rb') as stream:
                 if sp.check_output(cmd, stdin=stream) != expected:
-                    raise ValueError(f'{label} {mode}: shared delta ancestry differs')
+                    raise ValueError(f'{label} {mode}: {order} batch differs')
             if check:
                 continue
             trace = root / 'delta-trace'
@@ -81,5 +115,5 @@ def check_batches(root, out, binary, check):
             if label == 'fori' and not row['.pack']['bytes']:
                 raise RuntimeError('missing packed read observations')
             row['requests'] = len(requests)
-            (out / f'delta-{mode[2:]}-{label}.json').write_text(json.dumps(row, indent=2))
-        print(mode, len(requests), 'shared delta requests equal')
+            (out / f'{order}-{mode[2:]}-{label}.json').write_text(json.dumps(row, indent=2))
+        print(mode, len(requests), 'shared delta' if order == 'delta' else order, 'requests equal')

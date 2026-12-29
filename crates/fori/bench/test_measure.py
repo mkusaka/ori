@@ -159,6 +159,11 @@ class Measurement(unittest.TestCase):
             reads['.pack']['repeated_bytes'] = 101
             with self.assertRaisesRegex(ValueError, 'repeated bytes'), contextlib.redirect_stdout(io.StringIO()):
                 hour_compare.compare_transfer(old, new)
+            reads['.pack'].update(bytes=10000, over_4k=dict(calls=2, bytes=9000, repeated_bytes=101))
+            self.assertEqual(hour_compare.receiver(new[name]['fori'][1])[-1], '2/9000/101')
+            reads['.pack']['over_4k']['repeated_bytes'] = 102
+            with self.assertRaisesRegex(ValueError, 'invalid large pack reads'):
+                hour_compare.receiver(new[name]['fori'][1])
             data['go'].pop()
             with self.assertRaisesRegex(ValueError, 'missing transfer rows'):
                 hour_compare.load(None, 'transfer')
@@ -600,6 +605,30 @@ class Measurement(unittest.TestCase):
             listing = bench.git('verify-pack', '-v', index).splitlines()
             self.assertEqual(sum(len(row.split()) == 7 and row.split()[5] == b'7' for row in listing), 24)
 
+    def test_pack_stream_controls(self):
+        import delta_headers
+
+        with tempfile.TemporaryDirectory() as tmp, contextlib.chdir(tmp), patch.dict(os.environ), \
+                patch.object(bench, 'A', Path(os.getenv('FORI_GIT', 'git')), create=True):
+            root = Path.cwd()
+            bench.environment(root)
+            with patch.object(delta_headers, 'batches', wraps=delta_headers.batches) as run, \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                delta_headers.check_streams(root, None, bench.A, True)
+            self.assertEqual(out.getvalue().count('requests equal'), 8)
+            ordered, reverse, mixed, shuffled = [call.args[-1] for call in run.call_args_list]
+            self.assertEqual(len(set(ordered)), 64)
+            self.assertEqual(reverse, ordered[::-1])
+            self.assertEqual(mixed[::2] + mixed[1::2], ordered)
+            self.assertCountEqual(shuffled, ordered)
+            self.assertNotEqual(shuffled, mixed)
+            index, = Path('.git/objects/pack').glob('*.idx')
+            listing = bench.git('verify-pack', '-v', index).splitlines()
+            offsets = {bytes.fromhex(row.split()[0].decode()): int(row.split()[4])
+                       for row in listing if b' blob ' in row}
+            for left, right in zip(mixed[::2], mixed[1::2]):
+                self.assertGreater(offsets[right[0]] - offsets[left[0]], 2 * 65536)
+
     def test_fetch_receiver_reads(self):
         import transfer_profile
 
@@ -612,7 +641,8 @@ class Measurement(unittest.TestCase):
             '7 0.000005 read(3</client/.git/objects/pack/a.pack>, "x", 1) = 1',
         ]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
-            '.pack': dict(calls=1, bytes=2, repeated_bytes=0), '.idx': dict(calls=1, bytes=1, repeated_bytes=0),
+            '.pack': dict(calls=1, bytes=2, repeated_bytes=0, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.idx': dict(calls=1, bytes=1, repeated_bytes=0),
         })
 
     def test_fetch_receiver_overlap(self):
@@ -628,10 +658,21 @@ class Measurement(unittest.TestCase):
                  pread('a.pack', 5, 10, ') = 999'), pread('a.pack', 15, 4), pread('a.pack', 19, 0),
                  pread('b.pack', 0, 8), pread('a.idx', 0, 5), pread('a.idx', 4, 3)]
         self.assertEqual(transfer_profile.fetch_reads(lines, Path('/client')), {
-            '.pack': dict(calls=7, bytes=44, repeated_bytes=17), '.idx': dict(calls=2, bytes=8, repeated_bytes=1),
+            '.pack': dict(calls=7, bytes=44, repeated_bytes=17, over_4k=dict(calls=0, bytes=0, repeated_bytes=0)),
+            '.idx': dict(calls=2, bytes=8, repeated_bytes=1),
         })
         with self.assertRaises(ValueError):
             transfer_profile.fetch_reads([pread('a.pack', '?', 1)], Path('/client'))
+
+    def test_large_pack_overlap(self):
+        import transfer_profile
+
+        reads = [('a', 0, 4096), ('a', 1024, 8192), ('a', 4096, 8192), ('b', 0, 4097)]
+        lines = [f'7 0.01 pread64(3</client/.git/objects/pack/{name}.pack>, "...", 65536, {start}) = {size}'
+                 for name, start, size in reads]
+        pack = transfer_profile.fetch_reads(lines, Path('/client'))['.pack']
+        self.assertEqual(pack['repeated_bytes'], 8192)
+        self.assertEqual(pack['over_4k'], dict(calls=3, bytes=20481, repeated_bytes=5120))
 
     def test_fetch_closure_trace(self):
         client = dict(sid='client', event='cmd_name', name='fetch')
