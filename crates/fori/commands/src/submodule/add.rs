@@ -5,15 +5,15 @@ use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
     effects::index::{self, Action, LockedIndex, Updates},
+    effects::submodule::Registration,
     output_error, revision,
     stage::Snapshot,
 };
-use fori_core::{Error, FileMode, Format, HashKind, Lock, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
+use fori_core::{Error, Format, HashKind, ObjectKind, RepoPath, Result, Sha1, Sha256, hash_object};
 use fori_repo::{Hooks, Ignore, Repository};
 use fori_work::{Cleaner, checkout::Worktree};
 use std::{
     ffi::{OsStr, OsString},
-    io::Write,
     os::unix::ffi::OsStrExt,
 };
 
@@ -228,8 +228,8 @@ impl Add<'_> {
             return Err(Error::invalid("invalid submodule registration"));
         }
         let config = ctx.repo.layout.common_dir.join("config");
-        let (saved, mode) = sync::read(&config)?;
-        let mut local = saved.clone();
+        let saved = sync::read(&config)?;
+        let mut local = saved.0.clone();
         pair(&mut local, name, "url", &resolved)?;
         pair(&mut local, name, "active", b"true")?;
         let store = ctx.objects::<H>()?;
@@ -244,25 +244,13 @@ impl Add<'_> {
         edits.push(b".gitmodules", Action::Stage(0, blob, 0o100644, Default::default(), Default::default()));
         edits.push(self.path, Action::Stage(0, head, 0o160000, stat, Default::default()));
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
-        let file = root.join(".gitmodules");
-        let mut config_lock = Lock::take(&config, FileMode::Normal)?;
-        let mut file_lock = Lock::take(&file, FileMode::Normal)?;
-        if mapping::contents(root)? != original
-            || sync::read(&config)? != (saved, mode.clone())
-            || child
+        let registration = Registration::prepare(root, &config, saved, original, &local, &manifest, || {
+            Ok(child
                 .as_ref()
                 .map(|repo| revision::head::<H>(&repo.layout))
                 .transpose()?
-                .is_some_and(|current| current.id != Some(head))
-        {
-            return Err(Error::invalid("submodule changed during registration"));
-        }
-        config_lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &config, e))?;
-        if let Some((_, permissions)) = original {
-            file_lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
-        }
-        config_lock.write_all(&local).map_err(|e| Error::io("write", &config, e))?;
-        file_lock.write_all(&manifest).map_err(|e| Error::io("write", &file, e))?;
+                .is_some_and(|current| current.id != Some(head)))
+        })?;
         checked.publish_paths(ctx, || {
             let mut stats = Vec::with_capacity(2);
             if let Some(plan) = fresh {
@@ -272,8 +260,7 @@ impl Add<'_> {
                 stats.push((self.path.to_vec(), dir.stat));
             }
             store.write(ObjectKind::Blob, &manifest)?;
-            config_lock.commit()?;
-            file_lock.commit()?;
+            registration.publish()?;
             let actual =
                 tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
             stats.push((b".gitmodules".to_vec(), actual.stat));

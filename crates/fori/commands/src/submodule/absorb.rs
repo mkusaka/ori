@@ -4,14 +4,13 @@ use super::{Selection, foreach, mapping, sync};
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
-    output_error, rev_parse, sparse_checkout,
+    effects::absorb::Prepared,
+    rev_parse, sparse_checkout,
 };
-use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256, TempFile};
-use rustix::fs::{CWD, RenameFlags, renameat_with};
+use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use std::{
     ffi::OsString,
-    fs,
-    io::{self, Write},
+    fs, io,
     os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
@@ -64,8 +63,8 @@ pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Plan> {
 impl Plan {
     pub(crate) fn apply(self) -> Result<()> {
         let ready = self.0.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
-        for (migration, gitfile, guard) in ready {
-            migration.apply(gitfile, guard)?;
+        for migration in ready {
+            migration.publish()?;
         }
         Ok(())
     }
@@ -211,50 +210,7 @@ fn visit<H: HashKind>(
 }
 
 impl Migration {
-    fn prepare(self) -> Result<(Self, TempFile, Lock)> {
-        let file = self.source.join("config");
-        let guard = Lock::take(&file, FileMode::Private)?;
-        if sync::read(&file)?.0 != self.config {
-            return Err(Error::invalid("submodule config changed before migration"));
-        }
-        let dir = self.source.parent().ok_or_else(|| Error::invalid("missing submodule parent"))?;
-        let mut gitfile = TempFile::new(dir, FileMode::Normal)?;
-        gitfile
-            .write_all(b"gitdir: ")
-            .and_then(|()| gitfile.write_all(&rev_parse::relative(dir, &self.target)))
-            .and_then(|()| gitfile.write_all(b"\n"))
-            .map_err(|e| Error::io("write", &self.source, e))?;
-        Ok((self, gitfile, guard))
-    }
-
-    fn apply(self, gitfile: TempFile, guard: Lock) -> Result<()> {
-        let parent = self.target.parent().ok_or_else(|| Error::invalid("missing modules parent"))?;
-        fs::create_dir_all(parent).map_err(|e| Error::io("create", parent, e))?;
-        let mut stderr = io::stderr().lock();
-        for part in [
-            b"Migrating git directory of '".as_slice(),
-            &self.display,
-            b"' from\n'",
-            self.source.as_os_str().as_bytes(),
-            b"' to\n'",
-            self.target.as_os_str().as_bytes(),
-            b"'\n",
-        ] {
-            stderr.write_all(part).map_err(output_error)?;
-        }
-        // The source lock owns a path inside the directory being moved.
-        drop(guard);
-        renameat_with(CWD, &self.source, CWD, &self.target, RenameFlags::NOREPLACE)
-            .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
-        gitfile.persist_new(&self.source)?;
-        let file = self.target.join("config");
-        let mut lock = Lock::take(&file, FileMode::Private)?;
-        let (bytes, mode) = sync::read(&file)?;
-        if bytes != self.config {
-            return Err(Error::invalid("submodule config changed during migration"));
-        }
-        lock.write_all(&self.replacement).map_err(|e| Error::io("write", &file, e))?;
-        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &file, e))?;
-        lock.commit()
+    fn prepare(self) -> Result<Prepared> {
+        Prepared::prepare(self.source, self.target, self.config, self.replacement, self.display)
     }
 }

@@ -1,7 +1,7 @@
 //! Recorded resolutions. The per-worktree list owns pending paths; the
 //! common cache is keyed by canonical conflict content, never by path.
-use crate::{Context, ExitStatus, revision, stage};
-use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, RepoPath, Result, Sha1, Sha256, TempFile};
+use crate::{Context, ExitStatus, effects::rerere::Locked, revision, stage};
+use fori_core::{Error, Format, HashKind, Id, RepoPath, Result, Sha1, Sha256};
 use fori_diff::text::{
     merge::{Merger, Settings},
     rerere::Normalizer,
@@ -74,7 +74,7 @@ fn load<H: HashKind>(path: &Path) -> Result<Pending<H>> {
 fn corrupt() -> Error {
     Error::corrupt("corrupt MERGE_RR")
 }
-fn save<H: HashKind>(mut lock: Lock, entries: &Pending<H>) -> Result<()> {
+fn save<H: HashKind>(lock: Locked, entries: &Pending<H>) -> Result<()> {
     let mut out = Vec::new();
     for (name, key) in entries {
         out.extend_from_slice(key.id.hex().as_bytes());
@@ -85,8 +85,7 @@ fn save<H: HashKind>(mut lock: Lock, entries: &Pending<H>) -> Result<()> {
         out.extend_from_slice(name);
         out.push(0);
     }
-    lock.file_mut().write_all(&out).map_err(|e| Error::io("write", lock.path(), e))?;
-    lock.commit()
+    lock.publish(&out)
 }
 
 fn conflicts<H: HashKind>(index: &fori_index::Image<H>) -> Result<BTreeMap<&[u8], u8>> {
@@ -284,7 +283,7 @@ fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
         }
         plans.push((name, selected, current));
     }
-    let lock = timeout(ctx)?.take(&path)?;
+    let lock = Locked::take(&path, timeout(ctx)?)?;
     let mut entries = load::<H>(&path)?;
     for (name, selected, current) in plans {
         let display = String::from_utf8_lossy(name);
@@ -292,21 +291,15 @@ fn forget<H: HashKind>(ctx: &Context<'_>, paths: &[OsString]) -> Result<()> {
             eprintln!("error: no remembered resolution for '{display}'");
             continue;
         };
-        store(&key.file(&cache, "thisimage"), &current)?;
-        remove(&key.file(&cache, "postimage"))?;
-        store(&key.file(&cache, "preimage"), &current)?;
+        lock.store(&key.file(&cache, "thisimage"), &current)?;
+        lock.remove(&key.file(&cache, "postimage"))?;
+        lock.store(&key.file(&cache, "preimage"), &current)?;
         entries.insert(name.to_vec(), key);
         eprintln!("Updated preimage for '{display}'\nForgot resolution for '{display}'");
     }
     save(lock, &entries)
 }
 
-fn remove(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Err(e) if e.kind() != ErrorKind::NotFound => Err(Error::io("remove", path, e)),
-        _ => Ok(()),
-    }
-}
 fn variants(dir: &Path) -> Result<BTreeSet<usize>> {
     let mut found = BTreeSet::new();
     if regular(dir, true)? {
@@ -333,7 +326,7 @@ fn prune<H: HashKind>(
 ) -> Result<()> {
     let cache = ctx.repo.layout.common_dir.join("rr-cache");
     let wait = if skip_locked { LockTimeout::from_millis(0)? } else { timeout(ctx)? };
-    let _lock = match wait.take(path) {
+    let lock = match Locked::take(path, wait) {
         Err(e) if skip_locked && matches!(e.reason(), fori_core::Reason::Locked(_)) => return Ok(()),
         result => result?,
     };
@@ -356,12 +349,12 @@ fn prune<H: HashKind>(
     }
     for key in delete {
         for kind in ["preimage", "postimage", "thisimage"] {
-            remove(&key.file(&cache, kind))?;
+            lock.remove(&key.file(&cache, kind))?;
         }
-        let _ = fs::remove_dir(cache.join(key.id.hex().as_str()));
+        lock.remove_empty(&cache.join(key.id.hex().as_str()));
     }
     if clear {
-        remove(path)?;
+        lock.remove(path)?;
     }
     Ok(())
 }
@@ -421,12 +414,6 @@ fn visit_stale<H: HashKind>(
         }
     }
     Ok(false)
-}
-
-fn store(path: &Path, data: &[u8]) -> Result<()> {
-    let mut tmp = TempFile::new(path.parent().ok_or_else(corrupt)?, FileMode::Normal)?;
-    tmp.file_mut().write_all(data).map_err(|e| Error::io("write", path, e))?;
-    tmp.persist(path)
 }
 
 /// A successful ordinary commit has no unmerged stages. Only paths
@@ -502,12 +489,12 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
         }
         files.push((RepoPath::new(name)?, width, command));
     }
-    let lock = timeout(ctx)?.take(&path)?;
+    let lock = Locked::take(&path, timeout(ctx)?)?;
     if load::<H>(&path)? != before {
         return Err(Error::invalid("MERGE_RR changed"));
     }
     if !regular(&cache, true)? {
-        fs::create_dir(&cache).map_err(|e| Error::io("mkdir", &cache, e))?;
+        lock.create(&cache)?;
     }
     let mut raw = Vec::new();
     let mut canonical = Vec::new();
@@ -530,7 +517,7 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
             // Discard only an unfinished preimage. A completed variant can
             // be shared by another path or linked worktree.
             if !regular(&old.file(&cache, "postimage"), false)? {
-                remove(&old.file(&cache, "preimage"))?;
+                lock.remove(&old.file(&cache, "preimage"))?;
             }
             None
         } else {
@@ -540,13 +527,13 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
         let dir = cache.join(id.hex().as_str());
         let used = variants(&dir)?;
         if !regular(&dir, true)? {
-            fs::create_dir(&dir).map_err(|e| Error::io("mkdir", &dir, e))?;
+            lock.create(&dir)?;
         }
         let display = String::from_utf8_lossy(name);
         if let Some(key) = previous
             && current.is_none()
         {
-            store(&key.file(&cache, "postimage"), &raw)?;
+            lock.store(&key.file(&cache, "postimage"), &raw)?;
             entries.remove(name);
             eprintln!("Recorded resolution for '{display}'.");
             continue;
@@ -559,7 +546,7 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
             if !regular(&pre, false)? || !regular(&post, false)? {
                 continue;
             }
-            store(&key.file(&cache, "thisimage"), &canonical)?;
+            lock.store(&key.file(&cache, "thisimage"), &canonical)?;
             let base = read(&pre)?;
             let resolution = read(&post)?;
             let outcome = if let Some(script) = command {
@@ -584,9 +571,7 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
                 continue;
             }
             crate::effects::sequence::resolution::replace(ctx.root()?, repo_path, &raw, &outcome.data)?;
-            fs::File::open(&post)
-                .and_then(|f| f.set_modified(std::time::SystemTime::now()))
-                .map_err(|e| Error::io("touch", &post, e))?;
+            lock.touch(&post)?;
             entries.remove(name);
             if auto {
                 resolved.push(name.to_vec());
@@ -599,8 +584,8 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
         if !reused {
             let variant = used.iter().copied().enumerate().take_while(|(a, b)| a == b).count();
             let key = previous.unwrap_or(Key { id, variant });
-            store(&key.file(&cache, "preimage"), &canonical)?;
-            remove(&key.file(&cache, "postimage"))?;
+            lock.store(&key.file(&cache, "preimage"), &canonical)?;
+            lock.remove(&key.file(&cache, "postimage"))?;
             entries.insert(name.to_vec(), key);
             eprintln!("Recorded preimage for '{display}'");
         }

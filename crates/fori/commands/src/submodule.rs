@@ -2,7 +2,7 @@
 mod absorb;
 mod add;
 pub(crate) mod children;
-mod deinit;
+pub(crate) mod deinit;
 mod edit;
 mod foreach;
 mod fresh;
@@ -12,7 +12,7 @@ mod remote;
 mod selection;
 mod status;
 mod summary;
-mod sync;
+pub(crate) mod sync;
 mod update;
 use selection::Selection;
 mod url;
@@ -108,9 +108,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Format::Sha1 => plan.visit::<Sha1>(ctx, &paths, None, 0)?,
             Format::Sha256 => plan.visit::<Sha256>(ctx, &paths, None, 0)?,
         }
-        for lock in plan.prepare()? {
-            lock.commit()?;
-        }
+        plan.prepare()?.publish()?;
         ctx.out.write_all(&plan.messages).map_err(output_error)?;
         return Ok(ExitStatus::Success);
     }

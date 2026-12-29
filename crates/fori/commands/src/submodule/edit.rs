@@ -1,12 +1,13 @@
 //! Manifest-only edits never stage the edited file. A URL change also
 //! synchronizes the superproject registration when the module is active.
 use super::mapping;
+use crate::effects::submodule::Manifest;
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
     output_error,
 };
-use fori_core::{Error, FileMode, Lock, Result};
+use fori_core::{Error, Result};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
 pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet: bool) -> Result<ExitStatus> {
@@ -40,7 +41,6 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
     }
     let root = ctx.root()?;
     mapping::directory(root, path)?;
-    let file = root.join(".gitmodules");
     let (bytes, permissions) = mapping::contents(root)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
     let manifest = mapping::parse(&bytes)?;
     let modules = mapping::by_path(&manifest)?;
@@ -66,7 +66,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
             fori_core::Format::Sha256 => plan.add::<fori_core::Sha256>(ctx, path, module.name, raw, None, 0)?,
         }
     }
-    let mut lock = match Lock::take(&file, FileMode::Normal) {
+    let manifest = match Manifest::prepare(root, &bytes, permissions, &updated) {
         Ok(lock) => lock,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
             let _ = writeln!(
@@ -77,16 +77,9 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], url: bool, mut quiet
         }
         Err(e) => return Err(e),
     };
-    if mapping::contents(root)?.is_none_or(|(now, mode)| now != bytes || mode != permissions) {
-        return Err(Error::invalid(".gitmodules changed during edit"));
-    }
-    lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
-    lock.write_all(&updated).map_err(|e| Error::io("write", &file, e))?;
     let configs = plan.prepare()?;
-    lock.commit()?;
-    for config in configs {
-        config.commit()?;
-    }
+    manifest.publish()?;
+    configs.publish()?;
     ctx.out.write_all(&plan.messages).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }

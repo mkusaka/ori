@@ -2,20 +2,16 @@
 //! memory and lock every config before publishing the first one.
 use super::children::{Check, Child};
 use super::{foreach, url};
-use crate::{
-    Context,
-    config::{self, Matcher, Outcome, Request},
-    rev_parse,
-};
-use fori_core::{Error, FileMode, HashKind, Lock, Result};
+use crate::{Context, effects::submodule::Configs, rev_parse};
+use fori_core::{Error, HashKind, Result};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::Read,
     path::{Path, PathBuf},
 };
 
-type Edits = Vec<(Vec<u8>, Vec<u8>)>;
+pub(crate) type Edits = Vec<(Vec<u8>, Vec<u8>)>;
 
 #[derive(Default)]
 pub(super) struct Plan {
@@ -112,29 +108,12 @@ impl Plan {
         selection.finish()
     }
 
-    pub(super) fn prepare(&self) -> Result<Vec<Lock>> {
-        let mut locks = Vec::new();
-        for (file, edits) in &self.edits {
-            let mut lock = Lock::take(file, FileMode::Private)?;
-            let (mut old, mode) = read(file)?;
-            let mut new = Vec::new();
-            for (key, value) in edits {
-                new.clear();
-                let req = Request::Pair { key, value: Some(value), matcher: Matcher::Any, all: false, append: false };
-                if config::edit::rewrite(&old, req, &mut new)? != Outcome::Changed {
-                    return Err(Error::invalid("multiple submodule configuration values"));
-                }
-                std::mem::swap(&mut old, &mut new);
-            }
-            lock.write_all(&old).map_err(|e| Error::io("write", file, e))?;
-            lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", file, e))?;
-            locks.push(lock);
-        }
-        Ok(locks)
+    pub(super) fn prepare(&self) -> Result<Configs> {
+        Configs::sync(&self.edits)
     }
 }
 
-pub(super) fn read(file: &Path) -> Result<(Vec<u8>, fs::Permissions)> {
+pub(crate) fn read(file: &Path) -> Result<(Vec<u8>, fs::Permissions)> {
     use rustix::fs::{Mode, OFlags, open};
     let fd = open(file, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK, Mode::empty())
         .map_err(|e| Error::io("open", file, e.into()))?;

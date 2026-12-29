@@ -4,9 +4,10 @@ use super::{Selection, foreach, mapping, sync};
 use crate::{
     Context, ExitStatus,
     config::{self, Matcher, Outcome, Request},
+    effects::submodule::Deinit,
     output_error, rev_parse, revision, sparse_checkout, stage,
 };
-use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256, hash_object};
+use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_repo::Repository;
 use rustix::fs::{self, AtFlags, Mode, OFlags};
 use std::{
@@ -147,23 +148,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
     if config != original {
         edits.push((config_path, original, config));
     }
-    let mut locks = Vec::new();
-    for (path, before, after) in edits {
-        let mut lock = Lock::take(&path, FileMode::Private)?;
-        let (current, mode) = sync::read(&path)?;
-        if current != before {
-            return Err(Error::invalid("configuration changed during deinit"));
-        }
-        lock.write_all(&after).map_err(|e| Error::io("write", &path, e))?;
-        lock.file().set_permissions(mode).map_err(|e| Error::io("chmod", &path, e))?;
-        locks.push(lock);
-    }
+    let configs = Deinit::prepare(edits)?;
     for action in work {
-        action.apply()?;
+        action.apply(&configs)?;
     }
-    for lock in locks {
-        lock.commit()?;
-    }
+    configs.publish()?;
     std::io::stderr().write_all(&warnings).map_err(output_error)?;
     ctx.out.write_all(&messages).map_err(output_error)?;
     Ok(ExitStatus::Success)
@@ -233,32 +222,15 @@ impl Removal {
         files.push((OsString::from(".git"), dot.ok_or_else(|| Error::invalid("missing submodule gitfile"))?));
         Ok(Self::Files { dir, files })
     }
-    fn apply(self) -> Result<()> {
+    fn apply(self, configs: &Deinit) -> Result<()> {
         match self {
-            Self::Create(path) => std::fs::create_dir(&path).map_err(|e| Error::io("create", path, e)),
+            Self::Create(path) => configs.create(path),
             Self::Empty => Ok(()),
-            Self::Files { dir, files } => {
-                for (name, before) in files {
-                    let now = regular(&dir, name.as_bytes())
-                        .map_err(|_| Error::invalid("submodule changed during deinit"))?
-                        .metadata()
-                        .map_err(|e| Error::io("inspect", &name, e))?;
-                    if before.dev() != now.dev()
-                        || before.ino() != now.ino()
-                        || before.ctime() != now.ctime()
-                        || before.ctime_nsec() != now.ctime_nsec()
-                        || before.len() != now.len()
-                    {
-                        return Err(Error::invalid("submodule changed during deinit"));
-                    }
-                    fs::unlinkat(&dir, &name, AtFlags::empty()).map_err(|e| Error::io("remove", &name, e.into()))?;
-                }
-                Ok(())
-            }
+            Self::Files { dir, files } => configs.clear(dir, files),
         }
     }
 }
-fn regular(dir: &File, name: &[u8]) -> Result<File> {
+pub(crate) fn regular(dir: &File, name: &[u8]) -> Result<File> {
     let info = fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|e| Error::io("inspect", OsStr::from_bytes(name), e.into()))?;
     if fs::FileType::from_raw_mode(info.st_mode) != fs::FileType::RegularFile {

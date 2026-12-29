@@ -14,6 +14,7 @@ commands/src/diff_tree.rs .set_len OFlags::CREATE OFlags::WRONLY
 commands/src/diff_tree/batch/tests.rs fs::create_dir fs::remove_dir_all
 commands/src/diff_tree/drivers.rs TempFile::create tmp.write_all*4
 commands/src/difftool.rs DirBuilder::new TempFile::create fs::remove_dir tmp.write_all
+commands/src/effects/absorb.rs .persist_new .set_permissions Lock::take*2 TempFile::new fs::create_dir_all gitfile.write_all*3 import:renameat_with lock.commit lock.write_all renameat_with
 commands/src/effects/bootstrap.rs .create_new .persist_new*3 .set_permissions .write Lock::take*2 TempFile::new*3 fs::create_dir fs::create_dir_all*2 fs::remove_dir_all fs::remove_file*2 fs::rename*2 fs::set_permissions import:symlink lock.commit lock.write_all symlink temp.write_all*2
 commands/src/effects/claim.rs DirBuilder::new fs::create_dir*2 fs::remove_dir_all fs::rename import:renameat_with renameat_with
 commands/src/effects/clean.rs .unlink*2 fs::unlinkat
@@ -30,6 +31,7 @@ commands/src/effects/migration.rs DirBuilder::new File::create_new file.write_al
 commands/src/effects/notes.rs Lock::take OFlags::CREATE OFlags::WRONLY fs::create_dir fs::unlinkat
 commands/src/effects/registration.rs .persist_new*2 Lock::take*4 TempFile::new*2 file.write_all*2 fs::create_dir*3 fs::create_dir_all fs::remove_dir*2 fs::remove_dir_all*3 fs::remove_file*3 fs::rename lock.commit*2 lock.write_all pointer.write_all tmp.write_all
 commands/src/effects/remove_link.rs .set_permissions Lock::take file.write_all fs::unlinkat lock.commit
+commands/src/effects/rerere.rs .persist .set_modified TempFile::new fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/effects/sequence.rs Lock::take file.write_all fs::create_dir fs::remove_dir
 commands/src/effects/sequence/apply.rs Lock::take*2 file.write_all fs::create_dir fs::remove_dir*2 fs::remove_file*3
 commands/src/effects/sequence/cleanup.rs Lock::take fs::create_dir*2 fs::remove_dir*2 fs::remove_file fs::write
@@ -39,6 +41,7 @@ commands/src/effects/sequence/todo.rs Lock::take lock.commit lock.write_all
 commands/src/effects/shallow.rs Lock::take fs::remove_file fs::write lock.commit writeln!
 commands/src/effects/sparse.rs .set_permissions Lock::take fs::create_dir lock.commit*2 lock.write_all
 commands/src/effects/state.rs fs::remove_file
+commands/src/effects/submodule.rs .set_permissions*5 Lock::take*6 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all fs::create_dir fs::unlinkat fs::write lock.commit*2 lock.write_all*3
 commands/src/fast_export/marks.rs Lock::take lock.commit
 commands/src/fast_import/marks.rs Lock::take fs::create_dir_all lock.commit
 commands/src/fast_import/marks/spill.rs TempFile::new
@@ -68,14 +71,7 @@ commands/src/repack.rs .persist .set_permissions TempFile::new*2 fs::create_dir 
 commands/src/repack/bitmap.rs .persist .persist_new TempFile::new file.write_all
 commands/src/repack/cruft.rs .persist_new TempFile::new temp.write_all
 commands/src/repack/tests.rs fs::copy fs::create_dir*3 fs::remove_dir_all*3 fs::rename fs::write*3
-commands/src/rerere.rs .persist .set_modified TempFile::new fs::create_dir*2 fs::remove_dir fs::remove_file lock.commit lock.file_mut().write_all tmp.file_mut().write_all
 commands/src/signature.rs TempFile::new*2 fs::remove_file temp.write_all
-commands/src/submodule.rs lock.commit
-commands/src/submodule/absorb.rs .persist_new .set_permissions Lock::take*2 TempFile::new fs::create_dir_all gitfile.write_all*3 import:renameat_with lock.commit lock.write_all renameat_with
-commands/src/submodule/add.rs .set_permissions*2 Lock::take*2 config_lock.commit config_lock.write_all file_lock.commit file_lock.write_all
-commands/src/submodule/deinit.rs .set_permissions Lock::take fs::create_dir fs::unlinkat lock.commit lock.write_all
-commands/src/submodule/edit.rs .set_permissions Lock::take lock.commit lock.write_all
-commands/src/submodule/sync.rs .set_permissions Lock::take lock.write_all
 commands/src/trace.rs TempFile::new file.write_all
 commands/src/unpack_file.rs .persist_new TempFile::new
 commands/src/update_server_info.rs fs::remove_file
