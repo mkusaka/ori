@@ -199,22 +199,23 @@ pub(super) fn prepare<H: HashKind>(
     if !cover && comparison.is_none() {
         return Ok(false);
     }
-    if !cover && opts.multipart.is_some() {
-        return Err(Error::unsupported("multipart commentary without cover letter"));
-    }
     if !cover && series.len() > 1 {
         let flag = if spec.interdiff.is_some() { "--interdiff" } else { "--range-diff" };
         return Err(Error::invalid(format!("{flag} requires --cover-letter or single patch")));
     }
     let mut comment = Vec::new();
     let store = ctx.objects::<H>()?;
-    if let Some(prior) = comparison {
-        comment.extend_from_slice(if spec.interdiff.is_some() { b"\nInterdiff" } else { b"\nRange-diff" });
+    for (prior, interdiff) in [(spec.interdiff, true), (spec.previous, false)] {
+        let Some(prior) = prior else { continue };
+        if !cover || comment.is_empty() {
+            comment.push(b'\n');
+        }
+        comment.extend_from_slice(if interdiff { b"Interdiff" } else { b"Range-diff" });
         if let Some(v) = spec.version.and_then(|v| revision::number(v).ok()).and_then(|v| v.checked_sub(1)) {
             write!(comment, " against v{v}").map_err(output_error)?;
         }
         comment.extend_from_slice(b":\n");
-        if spec.interdiff.is_some() {
+        if interdiff {
             let before = crate::ranges::commit(ctx, &store, prior)?;
             let tree = revision::tree(&store, tip, &mut Vec::new())?;
             let mut patch = Vec::new();
@@ -228,11 +229,11 @@ pub(super) fn prepare<H: HashKind>(
                 comment.extend_from_slice(line);
             }
         } else {
-            let base = base.ok_or_else(|| Error::unsupported("root range-diff commentary"))?;
+            // Unlike interdiff, range-diff compares full commits even for path-limited mail.
             comment.extend_from_slice(&crate::range_diff::commentary::<H>(
                 ctx,
                 prior,
-                base.hex().as_bytes(),
+                base,
                 tip.hex().as_bytes(),
                 spec.range_notes.as_ref().unwrap_or(&spec.notes),
                 spec.factor.unwrap_or(999),
@@ -241,12 +242,7 @@ pub(super) fn prepare<H: HashKind>(
     }
     if !cover {
         if let Some((_, _, content)) = series.first_mut() {
-            let end = if opts.signature.is_empty() {
-                content.len()
-            } else {
-                content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
-            };
-            content.splice(end..end, comment);
+            content.append(&mut comment);
         }
         return Ok(false);
     }
@@ -374,14 +370,6 @@ pub(super) fn prepare<H: HashKind>(
         content.pop();
     }
     content.extend_from_slice(&comment);
-    if !opts.signature.is_empty() {
-        content.extend_from_slice(b"-- \n");
-        content.extend_from_slice(opts.signature);
-        if !content.ends_with(b"\n") {
-            content.push(b'\n');
-        }
-        content.push(b'\n');
-    }
     series.push((header, cover_title, content));
     Ok(true)
 }

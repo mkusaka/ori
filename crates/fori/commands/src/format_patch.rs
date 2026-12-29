@@ -87,8 +87,12 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
     let configured_dir = ctx.repo.config.get("format.outputdirectory").map(<[u8]>::to_vec);
     let optional_base =
         ctx.repo.config.get("format.useautobase").is_some_and(|value| value.eq_ignore_ascii_case(b"whenAble"));
-    let mut signature_file = ctx.repo.config.get("format.signaturefile").map(<[u8]>::to_vec);
-    let mut explicit_signature = ctx.repo.config.get("format.signature").is_some();
+    let mut signature_file = if ctx.repo.config.get("format.signature").is_none() {
+        ctx.repo.config.get("format.signaturefile").map(<[u8]>::to_vec)
+    } else {
+        None
+    };
+    let mut explicit_signature = false;
     let encoding = ctx
         .repo
         .config
@@ -348,9 +352,6 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         }
     }
     opts.comparison.cover = opts.comparison.cover.or(configured_cover);
-    if opts.comparison.interdiff.is_some() && opts.comparison.previous.is_some() {
-        return Err(Error::unsupported("interdiff with range commentary"));
-    }
     if opts.comparison.factor.is_some() && opts.comparison.previous.is_none() {
         return Err(Error::invalid("the option '--creation-factor' requires '--range-diff'"));
     }
@@ -407,9 +408,6 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
         opts.signature = &file_bytes;
     }
     if !paths.is_empty() {
-        if opts.comparison.previous.is_some() {
-            return Err(Error::unsupported("range commentary with patch paths"));
-        }
         opts.paths = paths;
         opts.diff.push("--".into());
         opts.diff.extend_from_slice(paths);
@@ -541,6 +539,7 @@ fn series<H: HashKind>(
     // No numbered file can be published until the entire series is supported.
     const SERIES_BYTES: usize = 128 << 20;
     let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
+    let from = opts.comparison.sender.resolve(ctx)?;
     let mut series = Vec::new();
     let mut message_info = Vec::new();
     let mut splits = Vec::new();
@@ -603,14 +602,15 @@ fn series<H: HashKind>(
                 header.extend_from_slice(id.hex().as_bytes());
             }
             header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
-            let override_from = !matches!(opts.comparison.sender, headers::Sender::Author);
             // The shortlog and in-body From need the unencoded identity.
             let start = header.len();
             text::field(&mut header, person.name, false, false, charset)?;
             let author = start..header.len();
             header.extend_from_slice(b" <");
             header.extend_from_slice(person.email);
-            header.extend_from_slice(b">\nDate: ");
+            header.push(b'>');
+            let identity = start..header.len();
+            header.extend_from_slice(b"\nDate: ");
             date_value(person.date, b"rfc", &mut header)?;
             let mut msg = commit.message().trim_ascii_start();
             if let Some(line) = &signoff {
@@ -650,13 +650,23 @@ fn series<H: HashKind>(
             if title.contains(&b'\r') || title.contains(&0) {
                 return Err(Error::unsupported("control in mail subject"));
             }
-            message_info.push((first_line, !msg.is_ascii() || override_from && !person.name.is_ascii(), author));
+            let original = &header[identity];
+            let in_body = from.as_deref().is_some_and(|sender| opts.comparison.force_from || sender != original);
+            message_info.push((first_line, !msg.is_ascii() || in_body && !person.name.is_ascii(), author));
             budget.charge(header.len())?;
             budget.charge(title.len())?;
             budget.charge(body.len())?;
             let mut content = Vec::new();
-            if opts.multipart.is_some() && (!body.is_empty() || !opts.stat) {
+            if opts.multipart.is_some() && (in_body || !body.is_empty() || !opts.stat) {
                 content.push(b'\n');
+            }
+            if in_body {
+                content
+                    .try_reserve(original.len().saturating_add(8))
+                    .map_err(|_| Error::invalid("patch allocation"))?;
+                content.extend_from_slice(b"From: ");
+                content.extend_from_slice(original);
+                content.extend_from_slice(b"\n\n");
             }
             crate::pretty::mail::body(body, opts.comparison.mboxrd, 0, &mut content);
             if !content.is_empty() && !content.ends_with(b"\n") {
@@ -664,7 +674,7 @@ fn series<H: HashKind>(
             }
             if opts.stat && !patch.is_empty() {
                 content.extend_from_slice(b"---\n");
-            } else if !patch.is_empty() && (!body.is_empty() || opts.multipart.is_none()) {
+            } else if !patch.is_empty() && (in_body || !body.is_empty() || opts.multipart.is_none()) {
                 content.push(b'\n');
             }
             let before_notes = content.len();
@@ -691,14 +701,6 @@ fn series<H: HashKind>(
                 splits.push(content.len().saturating_add(offset));
             }
             content.extend_from_slice(&patch);
-            if opts.multipart.is_none() && !opts.signature.is_empty() {
-                content.extend_from_slice(b"-- \n");
-                content.extend_from_slice(opts.signature);
-                if !content.ends_with(b"\n") {
-                    content.push(b'\n');
-                }
-                content.push(b'\n');
-            }
             contiguous &= ids.is_empty() || base == Some(id);
             base = commit.parents().next();
             ids.push(id);
@@ -737,18 +739,19 @@ fn series<H: HashKind>(
             history = ranges::history(ctx, &store)?;
         }
         let info = comparison::base_info(ctx, &store, &mut history, &ids, name, opts.optional_base)?;
-        let end = if opts.signature.is_empty() || opts.multipart.is_some() && !cover {
-            content.len()
-        } else {
-            content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
-        };
-        content.splice(end..end, info);
+        content.extend_from_slice(&info);
     }
     // The cover and commentary can add bytes to an already complete series.
     let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
-    let from = opts.comparison.sender.resolve(ctx)?;
-    if opts.multipart.is_some() && (from.is_some() || opts.comparison.force_from) {
-        return Err(Error::unsupported("multipart From override"));
+    // Finish the mail after commentary and base information. A signature can itself contain "-- ".
+    let mut signature = Vec::new();
+    if !opts.signature.is_empty() && (opts.multipart.is_none() || cover) {
+        signature.extend_from_slice(b"-- \n");
+        signature.extend_from_slice(opts.signature);
+        if !signature.ends_with(b"\n") {
+            signature.push(b'\n');
+        }
+        signature.push(b'\n');
     }
     let threading = opts.comparison.thread;
     let mut refs: Vec<Vec<u8>> = opts.comparison.reply.into_iter().map(<[u8]>::to_vec).collect();
@@ -765,9 +768,7 @@ fn series<H: HashKind>(
     };
     for (index, (header, title, content)) in series.iter_mut().enumerate().rev() {
         if let Some(from) = &from {
-            headers::sender(header, content, from, cover && index == count, opts.comparison.force_from)?;
-        } else if opts.comparison.force_from {
-            return Err(Error::unsupported("forced in-body From without sender"));
+            headers::sender(header, from)?;
         } else if let Some((_, _, span)) = message_info.get(index) {
             let tail = header.split_off(span.end);
             let name = header.split_off(span.start);
@@ -785,6 +786,10 @@ fn series<H: HashKind>(
         final_size.charge(header.len())?;
         final_size.charge(title.len())?;
         final_size.charge(content.len())?;
+        if opts.multipart.is_none() || cover && index == count {
+            final_size.charge(signature.len())?;
+            content.extend_from_slice(&signature);
+        }
     }
     if opts.graph && (count > 1 || cover || !opts.stdout || opts.output.is_some() || base.is_none()) {
         return Err(Error::unsupported("graph for multi-message or root format-patch"));
@@ -855,12 +860,7 @@ fn series<H: HashKind>(
             mail.extend_from_slice(&header);
             mail.extend_from_slice(&content);
         } else if opts.graph {
-            let end = if opts.signature.is_empty() {
-                content.len()
-            } else {
-                content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
-            };
-            let (body, signature) = content.split_at(end);
+            let (body, signature) = content.split_at(content.len() - signature.len());
             ctx.line(b"...")?;
             for (i, line) in
                 header.split_inclusive(|&b| b == b'\n').chain(body.split_inclusive(|&b| b == b'\n')).enumerate()
