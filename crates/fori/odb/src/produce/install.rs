@@ -30,7 +30,7 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         prior: &[&PackIndex<H>],
     ) -> Result<RepackReceipt<H>> {
-        self.install_repack_bounded(ids, pack, options, prior, 0)?.ok_or_else(invalid)
+        self.install_repack_bounded(ids, pack, options, prior, 0, None)?.ok_or_else(invalid)
     }
 
     /// Return None before publication when the encoded pack needs splitting.
@@ -42,6 +42,7 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         prior: &[&PackIndex<H>],
         limit: u64,
+        blobs: Option<&super::RepackBlobs<H>>,
     ) -> Result<Option<RepackReceipt<H>>> {
         if pack.thin
             || options.explicit_keep
@@ -59,7 +60,8 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let mut temp = self.pack_temp()?;
         let sink = BufWriter::with_capacity(65536, &mut temp);
-        let result = self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(super::Input::Indexed(prior)))?;
+        let result =
+            self.pack_ids(ids, &[], &Default::default(), pack, sink, Some(super::Input::Indexed(prior, blobs)))?;
         let rows = result.rows.filter(|rows| rows.len() == ids.len()).ok_or_else(invalid)?;
         let _phase = fori_core::trace::region("fori-repack", "index-install");
         let count = u32::try_from(rows.len()).map_err(|_| invalid())?;

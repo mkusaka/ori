@@ -315,13 +315,23 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     }
     let mut words = value.split(['.', ' ']).filter(|w| !w.is_empty());
     let n = words.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Error::unsupported("expiry date"))?;
-    let scale = words
-        .next()
-        .and_then(|s| fori_repo::unit_seconds(s.strip_suffix('s').unwrap_or(s).as_bytes()))
-        .ok_or_else(|| Error::unsupported("expiry date"))?;
+    let unit = words.next().ok_or_else(|| Error::unsupported("expiry date"))?;
+    let unit = unit.strip_suffix('s').unwrap_or(unit);
     if words.next().is_some_and(|word| word != "ago") || words.next().is_some() {
         return Err(Error::unsupported("expiry date"));
     }
+    if unit == "month" {
+        let invalid = || Error::unsupported("calendar expiry");
+        let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+        let now = jiff::Timestamp::now().to_zoned_datetime(zone);
+        // Normalize overflow days like mktime rather than clamping to month end.
+        let months = jiff::Span::new().try_months(i64::try_from(n).map_err(|_| invalid())?).map_err(|_| invalid())?;
+        let first = now.with().day(1).build().map_err(|_| invalid())?;
+        let day = jiff::Span::new().days(now.day() - 1);
+        let cutoff = first.checked_sub(months).and_then(|t| t.checked_add(day)).map_err(|_| invalid())?;
+        return Ok(cutoff.timestamp().as_second().max(0) as u64);
+    }
+    let scale = fori_repo::unit_seconds(unit.as_bytes()).ok_or_else(|| Error::unsupported("expiry date"))?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("system time"))?;
     Ok(now.as_secs().saturating_sub(n.saturating_mul(scale)))
 }

@@ -784,6 +784,53 @@ def check_operation_ages(repo, tool):
         repo.setup('fsck', '--full')
 
 
+def check_noop_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('hash-object', '-w', '--stdin', data=b'cruft')
+    git('repack', '--cruft', '-d')
+    directory = repo.root / '.git/objects/pack'
+    mtimes, = directory.glob('*.mtimes')
+    for file in directory.glob(mtimes.stem + '.*'):
+        file.rename(file.with_name('pack-A-' + file.name[5:]))
+    mtimes, = directory.glob('pack-A-*.mtimes')
+    args = ['-c', 'repack.midxMustContainCruft=false', 'repack', '--geometric=2', '-mb']
+    candidate(repo, tool, *args)
+    midx = directory / 'multi-pack-index'
+    assert mtimes.with_suffix('.idx').name.encode() in midx.read_bytes()
+    os.utime(midx, (0, 0))
+    before = {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in directory.iterdir()}
+    candidate(repo, tool, *args)
+    assert before == {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in directory.iterdir()}
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+
+
+def check_kept_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-ad')
+    directory = repo.root / '.git/objects/pack'
+    kept, = directory.glob('*.idx')
+    marker = kept.with_suffix('.keep')
+    marker.write_text('keep')
+    inode = kept.stat().st_ino
+    git('commit', '--allow-empty', '-qm', 'next')
+    candidate(repo, tool, 'repack', '-Adbl')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    assert kept.stat().st_ino == inode and marker.read_text() == 'keep'
+    bitmap, = directory.glob('*.bitmap')
+    bitmap.unlink()
+    for mode in ('-a', '-ad'):
+        git('commit', '--allow-empty', '-qm', mode)
+        candidate(repo, tool, 'repack', mode, '--write-midx', '--write-bitmap-index')
+        assert kept.name.encode() in (directory / 'multi-pack-index').read_bytes()
+        assert kept.stat().st_ino == inode and marker.read_text() == 'keep'
+        git('multi-pack-index', 'verify')
+        git('rev-list', '--test-bitmap', 'HEAD')
+        git('fsck', '--full')
+
+
 def check_partial_bitmap(repo, tool):
     seed(repo)
     git = repo.setup
@@ -1138,6 +1185,40 @@ def check_auto_temp(repo, tool):
     assert len(list((repo.root / '.git/objects/pack').glob('*.pack'))) == 1
 
 
+def check_gc_worktrees(repo, tool):
+    seed(repo)
+    git = repo.setup
+    code, _, err = repo.call(tool, ['gc', '--unknown-option'])
+    assert code == 129 and b'usage: git gc' in err
+    admin = repo.root / '.git/worktrees'
+    for name in ('live', 'locked', 'young', 'stale'):
+        git('worktree', 'add', '--detach', '../' + name, 'HEAD')
+    git('worktree', 'lock', '../locked')
+    for name in ('locked', 'young', 'stale'):
+        shutil.rmtree(repo.root.parent / name)
+    live = repo.root.parent / 'live'
+    (live / 'staged').write_bytes(b'only in another index')
+    git('-C', '../live', 'add', 'staged')
+    staged = git('-C', '../live', 'rev-parse', ':staged').strip().decode()
+    entry = repo.root / '.git/rr-cache' / ('1' * len(staged)) / 'preimage'
+    entry.parent.mkdir(parents=True)
+    entry.write_bytes(b'old')
+    for path in (admin / 'stale/index', admin / 'locked/index', entry):
+        os.utime(path, (1000000000, 1000000000))
+    task = ['maintenance', 'is-needed', '--auto', '--task=worktree-prune']
+    candidate(repo, tool, *task)
+    assert repo.call(tool, ['-c', 'maintenance.worktree-prune.auto=2', *task])[0] == 1
+    assert git('-C', '../live', 'reflog', 'show', 'HEAD')
+    candidate(repo, tool, '-c', 'gc.reflogExpire=now', 'gc', '--no-detach', '--prune=now')
+    assert not git('-C', '../live', 'reflog', 'show', 'HEAD')
+    assert not entry.exists() and not (admin / 'stale').exists()
+    assert (admin / 'locked/locked').exists() and (admin / 'young/index').exists()
+    assert git('cat-file', 'blob', staged) == b'only in another index'
+    candidate(repo, tool, '-c', 'gc.worktreePruneExpire=now', 'maintenance', 'run', '--task=worktree-prune')
+    assert not (admin / 'young').exists() and (admin / 'locked/locked').exists()
+    git('fsck', '--full')
+
+
 def check_schedules(repo, tool):
     seed(repo)
     trace = repo.base / 'tasks'
@@ -1331,7 +1412,7 @@ def check_small_repack(repo, tool):
     seed(repo)
     git = repo.setup
     ids = []
-    for size in (0, 8, 127, 128, 129, 1024):
+    for size in (0, 8, 24, 25, 127, 128, 129, 1024):
         ids.append(git('hash-object', '-w', '--stdin', data=b'b' * size).strip().decode())
     path = repo.root / '.git/objects' / ids[1][:2] / ids[1][2:]
     raw = path.read_bytes()
@@ -1339,6 +1420,7 @@ def check_small_repack(repo, tool):
         path.unlink()
         path.write_bytes(damaged)
         assert repo.call(tool, ['repack', '--cruft', '-d'])[0]
+        assert repo.call(tool, ['gc', '--no-detach'])[0]
         assert path.read_bytes() == damaged
     path.write_bytes(raw)
     candidate(repo, tool, 'gc', '--no-detach')
@@ -2382,6 +2464,9 @@ def main():
                   'tree-checkout',
                   'cruft-input',
                   'partial-bitmap',
+                  'kept-bitmap',
+                  'noop-bitmap',
+                  'gc-worktrees',
                   'filter-gc-out',
                   'filter-out',
                   'filter-combine',
@@ -2466,6 +2551,12 @@ def main():
                 check_pack_follow(repo, args.fori.resolve())
             elif case in ('filter-gc-out', 'filter-out', 'filter-combine', 'filter-kept', 'filter-pack-kept'):
                 check_filter_output(repo, args.fori.resolve(), case)
+            elif case == 'noop-bitmap':
+                check_noop_bitmap(repo, args.fori.resolve())
+            elif case == 'kept-bitmap':
+                check_kept_bitmap(repo, args.fori.resolve())
+            elif case == 'gc-worktrees':
+                check_gc_worktrees(repo, args.fori.resolve())
             elif case == 'partial-bitmap':
                 check_partial_bitmap(repo, args.fori.resolve())
             elif case == 'small-repack':

@@ -42,8 +42,48 @@ impl<H: HashKind> PackStats<H> {
 }
 
 enum Input<'a, H: HashKind> {
-    Indexed(&'a [&'a crate::PackIndex<H>]),
+    Indexed(&'a [&'a crate::PackIndex<H>], Option<&'a RepackBlobs<H>>),
     Bitmap(&'a HashMap<Id<H>, Id<H>>),
+}
+
+/// Verified leaves from a recent-object walk. Only the producer can populate them.
+#[derive(Default)]
+pub struct RepackBlobs<H: HashKind>(Vec<(Id<H>, [u8; 24], u8)>);
+
+impl<H: HashKind> RepackBlobs<H> {
+    pub fn ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
+        self.0.iter().map(|row| row.0)
+    }
+
+    fn get(&self, id: &Id<H>) -> Option<&[u8]> {
+        let row = self.0.get(self.0.binary_search_by_key(id, |row| row.0).ok()?)?;
+        row.1.get(..usize::from(row.2))
+    }
+}
+
+impl<H: HashKind> ObjectStore<H> {
+    pub fn repack_blobs(&self, ids: impl Iterator<Item = Id<H>>) -> Result<RepackBlobs<H>> {
+        let mut rows = Vec::new();
+        let mut inflate = None;
+        for id in ids.take(2048) {
+            let path = crate::loose_path(&self.root, &id);
+            let Ok(file) = std::fs::File::open(&path) else { continue };
+            let mut body = [0; 24];
+            let (kind, size) = crate::loose::decode_with(
+                std::io::BufReader::new(file),
+                &mut inflate,
+                &path,
+                &id,
+                Some(&mut body.as_mut_slice()),
+                |_, kind, size| Ok(kind == ObjectKind::Blob && size <= 24),
+            )?;
+            if kind == ObjectKind::Blob && size <= 24 {
+                rows.push((id, body, size as u8));
+            }
+        }
+        rows.sort_unstable_by_key(|row| row.0);
+        Ok(RepackBlobs(rows))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -383,9 +423,9 @@ impl<H: HashKind> ObjectStore<H> {
         out: impl Write,
         input: Option<Input<'_, H>>,
     ) -> Result<Finished<H>> {
-        let prior = match input {
-            Some(Input::Indexed(packs)) => Some(packs),
-            _ => None,
+        let (prior, blobs) = match input {
+            Some(Input::Indexed(packs, blobs)) => (Some(packs), blobs),
+            _ => (None, None),
         };
         let indexed = prior.is_some();
         if !(-1..=9).contains(&options.compression) {
@@ -468,7 +508,8 @@ impl<H: HashKind> ObjectStore<H> {
         let mut reader = None;
         let mut header = |id: &Id<H>| reader.get_or_insert_with(|| self.reader()).header(id);
         // Keep tiny verified bodies from the loose header pass, bounded across the whole repack.
-        let mut arena = vec![0u8; if indexed { wanted.len().saturating_mul(32).min(128 * 1024) } else { 0 }];
+        let remaining = wanted.len().saturating_sub(blobs.map_or(0, |b| b.0.len()));
+        let mut arena = vec![0u8; if indexed { remaining.saturating_mul(32).min(128 * 1024) } else { 0 }];
         let mut space = arena.as_mut_slice();
         let mut inflate = None;
         let mut plan = Vec::new();
@@ -478,8 +519,10 @@ impl<H: HashKind> ObjectStore<H> {
                 break;
             }
             if wanted.remove(&id) {
-                let mut data = None;
-                let (kind, size) = if !space.is_empty()
+                let mut data = blobs.and_then(|b| b.get(&id));
+                let (kind, size) = if let Some(body) = data {
+                    (ObjectKind::Blob, body.len() as u64)
+                } else if !space.is_empty()
                     && let path = crate::loose_path(&self.root, &id)
                     && let Ok(file) = std::fs::File::open(&path)
                 {

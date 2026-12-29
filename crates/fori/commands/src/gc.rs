@@ -85,9 +85,21 @@ fn start(
             }
             b"--prune" => date = cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"),
             b"--no-prune" => date = b"never",
-            raw => {
-                date = raw.strip_prefix(b"--prune=").ok_or_else(|| Error::unsupported("gc option"))?;
+            raw if let Some(value) = raw.strip_prefix(b"--prune=") => date = value,
+            b"--force"
+            | b"--no-force"
+            | b"--skip-foreground-tasks"
+            | b"--no-skip-foreground-tasks"
+            | b"--expire-to"
+            | b"--max-cruft-size" => return Err(Error::unsupported("gc option")),
+            raw if raw.starts_with(b"--") => {
+                eprintln!(
+                    "error: unknown option `{}'\nusage: git gc [<options>]",
+                    arg.to_string_lossy().trim_start_matches('-')
+                );
+                return Ok(ExitStatus::Usage);
             }
+            _ => return Err(Error::unsupported("gc option")),
         }
     }
     opts.expiry = prune::expiry(date)?;
@@ -204,32 +216,52 @@ fn collect<H: HashKind>(
     if active(&path, host.as_bytes(), opts.auto)? {
         return Ok(ExitStatus::Success);
     }
-    check_auxiliary(ctx)?;
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
 }
 
-fn check_auxiliary(ctx: &Context<'_>) -> Result<()> {
-    let dir = ctx.repo.layout.common_dir.join("rr-cache");
-    if dir.try_exists().map_err(|e| Error::io("stat", &dir, e))?
-        && fs::read_dir(&dir).map_err(|e| Error::io("list", &dir, e))?.next().is_some()
+pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString>> {
+    let cfg = &ctx.repo.config;
+    let mut limit = if auto { cfg.integer("maintenance.worktree-prune.auto", 1)? } else { 1 };
+    if limit == 0
+        || (limit > 0
+            && ctx
+                .repo
+                .layout
+                .common_dir
+                .join("worktrees")
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
     {
-        return Err(Error::unsupported("rerere gc"));
+        return Ok(None);
     }
-    check_worktrees(ctx)
-}
-
-pub(super) fn check_worktrees(ctx: &Context<'_>) -> Result<()> {
-    // Healthy or locked registrations do not need worktree pruning. Keep
-    // missing registrations and their indexes until we can expire them.
-    let registrations = crate::worktree::registrations(ctx)?;
-    for dir in crate::fsck::worktrees(&ctx.repo.layout)?.into_iter().skip(1) {
-        if Stamp::get(&dir.join("locked"))?.is_none()
-            && !registrations.iter().any(|wt| wt.dir == dir && wt.root.join(".git").is_file())
+    let raw = cfg.get("gc.worktreepruneexpire").unwrap_or(b"3.months.ago");
+    let expiry = prune::expiry(raw)?;
+    if expiry == 0 {
+        return Ok(None);
+    }
+    // Decide only whether to schedule. The worktree driver repeats ownership,
+    // lock and index age checks at removal, after all object walks.
+    for wt in crate::worktree::registrations(ctx)? {
+        if wt.is_main() || wt.dir == ctx.repo.layout.git_dir || Stamp::get(&wt.dir.join("locked"))?.is_some() {
+            continue;
+        }
+        let file = wt.root.join(".git");
+        if file.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && Stamp::get(&wt.dir.join("index"))?.is_none_or(|s| s.older_than_or_equal(expiry))
         {
-            return Err(Error::unsupported("stale worktree gc"));
+            limit = limit.saturating_sub(1);
+            if limit <= 0 {
+                break;
+            }
         }
     }
-    Ok(())
+    Ok((limit <= 0).then(|| std::ffi::OsStr::from_bytes(raw).to_owned()))
+}
+
+pub(super) fn prune_worktrees(ctx: &mut Context<'_>, date: OsString) -> Result<ExitStatus> {
+    let args = ["prune".into(), "--expire".into(), date];
+    fori_core::trace::builtin("worktree", &args);
+    crate::worktree::run(ctx, &args)
 }
 
 pub(super) struct Temporary {
@@ -346,6 +378,8 @@ fn finish_collection<H: HashKind>(
     };
     let precious = ctx.repo.layout.precious_objects;
     let retain = !precious && prune::retain_all(ctx)?;
+    let worktrees = if retain { None } else { worktrees(ctx, false)? };
+    let rerere = !retain && crate::rerere::enabled(ctx)?;
     if retain {
         prune::check_promisor::<H>(ctx)?;
     }
@@ -474,6 +508,18 @@ fn finish_collection<H: HashKind>(
                 for item in temporary {
                     item.prune(ctx, false, false)?;
                 }
+            }
+        }
+        if let Some(date) = worktrees {
+            let status = prune_worktrees(ctx, date)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+        }
+        if rerere {
+            let status = crate::maintenance::rerere(ctx, opts.auto)?;
+            if status != ExitStatus::Success {
+                return Ok(status);
             }
         }
         if opts.auto && matches!(automatic::<H>(ctx), Ok(Some(false))) {

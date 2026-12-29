@@ -115,7 +115,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             t if t.eq_ignore_ascii_case(b"reflog-expire") => Task::Expire,
             t if t.eq_ignore_ascii_case(b"gc") => Task::Gc,
             t if t.eq_ignore_ascii_case(b"rerere-gc") => Task::Rerere,
-            t if [b"prefetch".as_slice(), b"worktree-prune"].iter().any(|v| t.eq_ignore_ascii_case(v)) => {
+            t if t.eq_ignore_ascii_case(b"worktree-prune") => Task::Worktrees,
+            t if t.eq_ignore_ascii_case(b"prefetch") => {
                 return Err(Error::unsupported("maintenance task or option"));
             }
             _ => {
@@ -179,7 +180,7 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
             },
             Task::Expire => expire_due::<H>(ctx)?,
             Task::Rerere => crate::rerere::gc_needed::<H>(ctx)?,
-            Task::Worktrees => cfg.integer("maintenance.worktree-prune.auto", 1)? < 0,
+            Task::Worktrees => gc::worktrees(ctx, true)?.is_some(),
             Task::Gc => gc::automatic::<H>(ctx)?.is_some(),
             Task::Geometric => crate::repack::geometric_due::<H>(ctx, true)?.is_some(),
             Task::Loose => {
@@ -262,7 +263,7 @@ fn dispatch<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, task
     }
 }
 
-fn rerere(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
+pub(super) fn rerere(ctx: &mut Context<'_>, auto: bool) -> Result<ExitStatus> {
     let _task = fori_core::trace::region("maintenance", "rerere-gc");
     let mut args = vec!["gc".into()];
     if auto {
@@ -311,9 +312,6 @@ fn configured(ctx: &Context<'_>, scheduled: Option<Schedule>) -> Result<Vec<Task
         if selected(name, default)? {
             tasks.push(task);
         }
-    }
-    if tasks.contains(&Task::Worktrees) {
-        gc::check_worktrees(ctx)?;
     }
     Ok(tasks)
 }
@@ -380,7 +378,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     if cleanup {
         crate::rerere::enabled(ctx)?;
     }
-    let worktrees = tasks.contains(&Task::Worktrees) && (!run.auto || needed::<H>(ctx, &[Task::Worktrees])?);
+    let worktrees = if tasks.contains(&Task::Worktrees) { gc::worktrees(ctx, run.auto)? } else { None };
     let expire = tasks.contains(&Task::Expire) && (!run.auto || expire_due::<H>(ctx)?);
     if expire {
         let status = reflog::run(ctx, &["expire".into(), "--all".into(), "--dry-run".into()])?;
@@ -406,7 +404,7 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     // Git evaluates the auto condition before scheduling a foreground
     // task, even when another task already qualified the whole run.
     let pack_refs = tasks.contains(&Task::PackRefs) && (!run.auto || needed::<H>(ctx, &[Task::PackRefs])?);
-    if run.auto && packs.is_none() && !expire && !cleanup && !worktrees {
+    if run.auto && packs.is_none() && !expire && !cleanup && worktrees.is_none() {
         if !pack_refs && graph.is_none() {
             return Ok(ExitStatus::Success);
         }
@@ -446,9 +444,14 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
     }
     for task in tasks {
         match task {
-            Task::Worktrees if worktrees => {
+            Task::Worktrees if !run.auto || worktrees.is_some() => {
                 let _task = fori_core::trace::region("maintenance", "worktree-prune");
-                gc::check_worktrees(ctx).map_err(|_| Error::invalid("worktrees changed during maintenance"))?;
+                if let Some(date) = &worktrees {
+                    let status = gc::prune_worktrees(ctx, date.clone())?;
+                    if status != ExitStatus::Success {
+                        return Ok(status);
+                    }
+                }
             }
             Task::Rerere if cleanup => {
                 let status = rerere(ctx, run.auto)?;

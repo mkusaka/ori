@@ -1169,13 +1169,26 @@ def gc_loose_writer(r):
     check(r.git('cat-file blob ' + oid) == data, 'lost concurrent loose publication')
 
 
+@case('gc-worktree-lock')
+def gc_worktree_lock(r):
+    r.git('worktree add --detach ../linked HEAD')
+    shutil.rmtree(r.base / 'linked')
+    admin = r.dot / 'worktrees/linked'
+    def lock():
+        (admin / 'locked').write_text('peer')
+    r.overlap('-c gc.worktreePruneExpire=now gc --no-detach', 'after-create gc.pid.lock',
+              'rev-parse HEAD', pause_candidate=True, receipt=lock)
+    check((admin / 'locked').read_text() == 'peer', 'removed peer-locked registration')
+
+
+@case('gc-rerere')
 @case('scheduled-rerere')
 def scheduled_rerere(r):
     entry = r.dot / 'rr-cache' / ('1' * len(r.a)) / 'preimage'
     entry.parent.mkdir(parents=True)
     entry.write_bytes(b'unresolved')
     os.utime(entry, (1000000000, 1000000000))
-    cmd = '-c maintenance.strategy=geometric maintenance run --schedule=weekly'
+    cmd = 'gc --no-detach' if r.name == 'gc-rerere' else '-c maintenance.strategy=geometric maintenance run --schedule=weekly'
     r.overlap(cmd, 'after-create MERGE_RR.lock', 'rerere gc --skip-locked', pause_candidate=True,
               held=['MERGE_RR.lock'], receipt=lambda: check(entry.exists(), 'peer ignored lock'))
     check(not entry.exists(), 'scheduled rerere did not run')

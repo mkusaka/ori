@@ -32,6 +32,7 @@ fn seconds(value: i64) -> Result<u32> {
 #[derive(Default)]
 pub(crate) struct Ages<H: HashKind> {
     times: HashMap<Id<H>, u32>,
+    pub(super) blobs: Option<fori_odb::RepackBlobs<H>>,
 }
 impl<H: HashKind> Ages<H> {
     pub(super) fn record(&mut self, id: Id<H>, time: u32) {
@@ -98,6 +99,11 @@ impl<H: HashKind> Ages<H> {
             Ok(())
         })
     }
+    pub(super) fn remember_loose(&mut self, store: &ObjectStore<H>, expiry: u64) -> Result<()> {
+        let recent = self.times.iter().filter_map(|(&id, &age)| (u64::from(age) > expiry).then_some(id));
+        self.blobs = Some(store.repack_blobs(recent)?);
+        Ok(())
+    }
     pub(super) fn collect(
         &mut self,
         store: &ObjectStore<H>,
@@ -132,8 +138,13 @@ impl<H: HashKind> Ages<H> {
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
         if expiry != 0 {
+            // Verified blob leaves have no edges. Do not also queue them for traversal.
+            if let Some(blobs) = &self.blobs {
+                live.extend(blobs.ids());
+            }
             recent.extend(self.times.iter().filter_map(|(&id, &age)| {
-                (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))).then_some(id)
+                (!live.contains(&id) && (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))))
+                    .then_some(id)
             }));
             if standalone.is_some() {
                 let rescued = crate::pack_objects::cruft_closure(store, &recent, live)?;
@@ -141,7 +152,7 @@ impl<H: HashKind> Ages<H> {
                 for id in rescued {
                     self.record(id, u32::try_from(expiry).map_err(|_| invalid())?);
                 }
-            } else {
+            } else if !recent.is_empty() {
                 prune::mark(store, recent, live)?;
             }
         }
