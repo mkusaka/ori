@@ -1,6 +1,8 @@
 //! One client per command. Credentials must never be shared across origins.
 #[path = "http/cookies.rs"]
 mod cookies;
+#[path = "http/tunnel.rs"]
+mod tunnel;
 
 #[derive(Clone, Copy)]
 pub enum Protocol {
@@ -62,6 +64,7 @@ pub struct Client<C> {
     cookies: Option<Mutex<cookies::Jar>>,
     header_limit: Option<Duration>,
     resolved: Option<Uri>,
+    tls: Option<super::http_settings::Tls>,
 }
 
 pub struct Authorization {
@@ -136,7 +139,17 @@ fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
             upper = byte == b'-';
         }
         data.extend_from_slice(b": ");
-        data.extend_from_slice(value.as_bytes());
+        // Never pass credentials to tracing, even when trace redaction is disabled.
+        if value.is_sensitive()
+            || matches!(
+                key.as_str(),
+                "authorization" | "proxy-authorization" | "cookie" | "set-cookie" | "location" | "www-authenticate"
+            )
+        {
+            data.extend_from_slice(b"<redacted>");
+        } else {
+            data.extend_from_slice(value.as_bytes());
+        }
         data.extend_from_slice(b"\r\n");
     }
     fori_core::trace::curl(outgoing, true, &data);
@@ -320,6 +333,7 @@ where
             cookies: None,
             header_limit: None,
             resolved: None,
+            tls: None,
         }
     }
     pub fn authentication(
@@ -357,22 +371,33 @@ where
         self.proxy_login = Some(login);
         self
     }
+    pub fn tls(mut self, policy: Option<super::http_settings::Tls>) -> Self {
+        self.tls = policy;
+        self
+    }
     pub fn configure(mut self, base: &Uri, proxy: &[u8], headers: &[Vec<u8>]) -> io::Result<Self> {
         self.origin = Some(base.clone());
         self.socks = super::http_settings::socks_socket(proxy)?;
         if !proxy.is_empty() && self.socks.is_none() {
             let uri = Uri::try_from(proxy).map_err(|_| invalid("invalid HTTP proxy"))?;
             validate(&uri)?;
+            if uri.scheme_str() != Some("http") {
+                return Err(unsupported("HTTP proxy scheme"));
+            }
             self.proxy = Some(uri);
         }
         for line in headers {
             let mut pair = line.splitn(2, |&c| c == b':');
             let name = hyper::header::HeaderName::from_bytes(pair.next().unwrap_or_default())
                 .map_err(|_| invalid("invalid HTTP header name"))?;
-            let value = hyper::header::HeaderValue::from_bytes(
+            let mut value = hyper::header::HeaderValue::from_bytes(
                 pair.next().ok_or_else(|| invalid("invalid HTTP header"))?.trim_ascii(),
             )
             .map_err(|_| invalid("invalid HTTP header value"))?;
+            if matches!(name.as_str(), "host" | "proxy-authorization" | "content-length" | "transfer-encoding") {
+                return Err(invalid("HTTP routing or framing header"));
+            }
+            value.set_sensitive(true);
             self.headers.append(name, value);
         }
         Ok(self)
@@ -393,6 +418,14 @@ where
                 return Err(unsupported("SOCKS4 is only available for plain HTTP"));
             }
             return http_one(socks_connect(path, resolved.unwrap_or(url)).await?).await;
+        }
+        if self.strict && url.scheme_str() == Some("https") {
+            let policy = self.tls.as_ref().ok_or_else(|| unsupported("HTTPS requires TLS policy"))?;
+            let origin = self.origin.as_ref().ok_or_else(|| invalid("missing HTTP origin"))?;
+            return http_one(
+                tunnel::open(url, origin, policy, resolved, self.proxy.as_ref(), self.proxy_login.as_ref()).await?,
+            )
+            .await;
         }
         let (socket, version) = (self.connect)(self.proxy.as_ref().or(resolved).unwrap_or(url).clone()).await?;
         match version {
@@ -471,9 +504,8 @@ where
             Protocol::V1 => builder.header("git-protocol", "version=1"),
             Protocol::V2 => builder.header("git-protocol", "version=2"),
         };
-        if self.proxy.is_some()
-            && let Some(value) = &self.proxy_login
-        {
+        let forward = self.proxy.is_some() && url.scheme_str() == Some("http");
+        if forward && let Some(value) = &self.proxy_login {
             builder = builder.header("proxy-authorization", value);
         }
         if self.origin.as_ref().is_some_and(|base| same(base, url)) {
@@ -502,7 +534,7 @@ where
             Sender::One(tx) => {
                 let request = builder
                     .header(HOST, url.authority().ok_or_else(|| invalid("missing authority"))?.as_str())
-                    .uri(if self.proxy.is_some() {
+                    .uri(if forward {
                         url.clone()
                     } else {
                         url.path_and_query().map_or("/", |p| p.as_str()).parse().map_err(io::Error::other)?
@@ -675,7 +707,7 @@ where
                         .and_then(|v| v.to_str().ok())
                         .ok_or_else(|| invalid("missing redirect target"))?;
                     let target = redirect(&url, location)?;
-                    if self.strict && target.scheme_str() != Some("http") {
+                    if self.strict && self.tls.is_none() && target.scheme_str() != Some("http") {
                         return Err(unsupported("HTTPS redirect requires TLS"));
                     }
                     if !same(&url, &target) && matches!(op, Operation::Rpc(_)) {

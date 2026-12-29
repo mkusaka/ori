@@ -18,4 +18,4 @@ Rules that do not change:
 - No `unsafe` in any crate (`#![forbid(unsafe_code)]`).
 - Every claim here names the commit and the run it comes from. "Passed" in the official tests counts apart what fori did alone.
 
-Licence: GPL-2.0-only. fori has its own workspace, lock file and workflows (`.github/workflows/fori*.yml`).
+Licence: GPL-2.0-only, except for the independent MIT-licensed `fori-tls` program. HTTPS clone, fetch, ls-remote and push require [both transport helpers](BUILD.md#http-and-tls-siblings). fori has its own workspace, lock file and workflows (`.github/workflows/fori*.yml`).

@@ -19,6 +19,7 @@ pub enum Endpoint {
     External(OsString),
     Git(Git),
     Http,
+    Https,
     Ssh { host: OsString, port: Option<u16>, path: OsString },
 }
 
@@ -121,7 +122,7 @@ impl Endpoint {
             return ssh_target(host.as_bytes(), OsStr::from_bytes(path).to_owned());
         };
         match scheme {
-            b"https" => return Err(Error::unsupported("HTTPS is unavailable: no TLS provider selected")),
+            b"https" => return Ok(Self::Https),
             b"http" => return Ok(Self::Http),
             b"git" | b"file" | b"ssh" | b"git+ssh" | b"ssh+git" => {}
             _ => return Err(Error::unsupported("remote URL scheme")),
@@ -145,6 +146,7 @@ impl Endpoint {
             Self::External(_) => "ext",
             Self::Git(_) => "git",
             Self::Http => "http",
+            Self::Https => "https",
         }
     }
 
@@ -219,7 +221,7 @@ impl Endpoint {
             Self::Ssh { host, port, path } => ssh.service(host, *port, path, service, cwd)?,
             Self::External(command) => Upload::external(cwd, command, service.program())?,
             Self::Git(git) => git.open(cwd, service)?,
-            Self::Http => return Err(crate::unsupported("HTTP transport requires configured session")),
+            Self::Http | Self::Https => return Err(crate::unsupported("HTTP transport requires configured session")),
         };
         Negotiated::start(upload)
     }
@@ -251,7 +253,8 @@ mod tests {
             Endpoint::parse(b"ssh://user@[::1]:22/~me/a%20b")?,
             Endpoint::Ssh { host: "user@::1".into(), port: Some(22), path: "~me/a b".into() }
         );
-        for url in [b"https://host/repo".as_slice(), b"unknown::foo", b"ssh://h:99999/x", b"file:///a%00b"] {
+        assert_eq!(Endpoint::parse(b"https://host/repo")?.protocol(), "https");
+        for url in [b"unknown::foo".as_slice(), b"ssh://h:99999/x", b"file:///a%00b"] {
             assert!(Endpoint::parse(url).is_err());
         }
         Ok(())

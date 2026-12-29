@@ -110,7 +110,7 @@ fn connection(config: &Config, url: &[u8]) -> Result<(Endpoint, Ssh)> {
     if !allowed(config, endpoint.protocol(), true)? {
         return Err(Error::invalid(format!("transport '{}' not allowed", endpoint.protocol())));
     }
-    if endpoint == Endpoint::Http {
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         http::settings(config, url)?;
     }
     if let Endpoint::Git(git) = &mut endpoint {
@@ -145,7 +145,7 @@ pub(crate) fn open_push(
     let (endpoint, ssh) = connection(config, url)?;
     // receive-pack has no v2 service. Only an explicit v1 asks for a greeting.
     let version = if matches!(version(config)?, Version::V1) { Version::V1 } else { Version::V0 };
-    if endpoint == Endpoint::Http {
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         if receive.is_some() {
             return Err(Error::unsupported("custom HTTP receive service"));
         }
@@ -205,7 +205,7 @@ pub(super) fn contact(
         }
     }
     let version = version(config)?;
-    if endpoint == Endpoint::Http {
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         if upload.is_some() || family.is_some() {
             return Err(Error::unsupported("custom HTTP upload service or address family"));
         }

@@ -152,8 +152,8 @@ impl Rpc {
         settings: crate::http_settings::Settings,
     ) -> io::Result<Self> {
         let base: Uri = url.parse().map_err(|_| invalid("invalid HTTP URL"))?;
-        if base.scheme_str() != Some("http") {
-            return Err(unsupported("only plain HTTP is available"));
+        if base.scheme_str() != Some("http") && !(base.scheme_str() == Some("https") && settings.tls.is_some()) {
+            return Err(unsupported("expected HTTP or HTTPS with TLS policy"));
         }
         let connect: Connect = |uri| Box::pin(plain(uri));
         let mut speed = (settings.speed > 0 && settings.seconds > 0).then(|| Speed {
@@ -173,6 +173,7 @@ impl Rpc {
                 settings.proactive.map(|basic| fill(if basic { b"Basic" } else { b"" })).transpose()?,
             )
             .post_buffer(usize::try_from(settings.post_buffer).unwrap_or(usize::MAX))
+            .tls(settings.tls)
             .resolve(&base, settings.resolve)?
             .configure(&base, &settings.proxy, &settings.headers)?;
         let client = if settings.proxy_login.is_empty() {

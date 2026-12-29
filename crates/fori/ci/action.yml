@@ -5,7 +5,7 @@ inputs:
     description: Also build a separate Linux executable for LD_PRELOAD tests
     default: 'false'
   http:
-    description: Install the plain HTTP helper alongside the selected CLI
+    description: Install the HTTP and TLS helpers alongside the selected CLI
     default: 'false'
   mode:
     description: lint, tests, controls or release
@@ -29,7 +29,7 @@ runs:
         path: |
           ~/.cargo/registry
           crates/fori/target
-        key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock', 'crates/fori/.cargo/config.toml') }}
+        key: fori-rust-${{ runner.os }}-${{ runner.arch }}-${{ env.RUSTUP_TOOLCHAIN }}-${{ inputs.mode }}-${{ hashFiles('crates/fori/Cargo.lock', 'crates/fori/net/tls/Cargo.lock', 'crates/fori/.cargo/config.toml') }}
     - if: inputs.mode == 'release'
       shell: bash
       working-directory: crates/fori
@@ -70,5 +70,7 @@ runs:
           export RUSTFLAGS='-C target-feature=-crt-static'
         fi
         cargo build --locked --release --target-dir "$target" -p fori-net --features plain-http --bin fori-http
+        cargo build --locked --release --target-dir "$target" --manifest-path net/tls/Cargo.toml -p fori-tls
         test -x "$target/$host/release/fori-http"
+        test -x "$target/$host/release/fori-tls"
         test "$FORI" -ef "$target/$host/release/fori"

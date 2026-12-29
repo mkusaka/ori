@@ -21,7 +21,7 @@ pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<
 fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus> {
     let [url] = args else { return Err(Error::unsupported("remote-http transport commands")) };
     let url = url.as_bytes();
-    if !url.starts_with(b"http://") || url.iter().any(u8::is_ascii_whitespace) {
+    if !(url.starts_with(b"http://") || url.starts_with(b"https://")) || url.iter().any(u8::is_ascii_whitespace) {
         return Err(Error::unsupported("remote-http URL"));
     }
     transfer::check_url(config, url)?;

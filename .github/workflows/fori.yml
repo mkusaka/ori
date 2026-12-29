@@ -41,6 +41,12 @@ jobs:
           mode: lint
       - working-directory: crates/fori
         run: python3 ci/check.py
+      - name: Check the independent TLS workspace and licence boundary
+        working-directory: crates/fori
+        run: |
+          python3 net/tls/check.py
+          cargo fmt --manifest-path net/tls/Cargo.toml --all --check
+          cargo clippy --locked --manifest-path net/tls/Cargo.toml --target-dir target --all-targets -- -D warnings
       - if: ${{ !cancelled() }}
         working-directory: crates/fori
         run: cargo fmt --all --check
@@ -96,6 +102,28 @@ jobs:
     steps:
       - *checkout
       - uses: ./crates/fori/ci
+        with:
+          http: ${{ matrix.kind == 'sha1-files' }}
+      - name: Test HTTPS with disposable certificates and Git http-backend
+        if: matrix.kind == 'sha1-files'
+        working-directory: crates/fori
+        shell: bash
+        run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            openssl_prefix=$(brew --prefix openssl@3)
+            export PATH="$openssl_prefix/bin:$PATH"
+          fi
+          bin="target/$(rustc -vV | awk '/^host:/ {print $2}')/release"
+          python3 -B tests/compat/https.py "$bin/fori-http" "$FORI"
+      - name: Verify the public repository with the system trust store
+        if: matrix.kind == 'sha1-files' && runner.os == 'Linux'
+        shell: bash
+        run: |
+          [[ "$GITHUB_SERVER_URL" == https://* ]]
+          cd "$RUNNER_TEMP"
+          unset GIT_SSL_NO_VERIFY GIT_SSL_CAINFO GIT_SSL_CAPATH
+          GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            "$FORI" ls-remote --exit-code "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" HEAD
       - env:
           # 500 series of edits of configuration files, once per run.
           FORI_NAMES_STRESS: ${{ matrix.os == 'ubuntu-24.04-arm' && matrix.kind == 'sha1-files' && '1' || '' }}

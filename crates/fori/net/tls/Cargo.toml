@@ -1,0 +1,31 @@
+# Independent release and dependency graph: no provider feature unification
+# with the GPL workspace, even when all of its features are built together.
+[workspace]
+resolver = "3"
+
+[package]
+name = "fori-tls"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+license = "MIT"
+
+[lints.rust]
+unsafe_code = "forbid"
+unreachable_pub = "warn"
+
+[lints.clippy]
+dbg_macro = "warn"
+iter_over_hash_type = "warn"
+todo = "warn"
+undocumented_unsafe_blocks = "deny"
+unwrap_used = "warn"
+
+[dependencies]
+futures-rustls = { version = "=0.26.0", default-features = false }
+httparse = "1.10"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12", "ring"] }
+rustls-platform-verifier = "=0.7.1"
+smol = "2.0.2"
+rustix = { version = "1.1", default-features = false, features = ["std"] }

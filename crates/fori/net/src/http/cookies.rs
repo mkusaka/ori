@@ -34,7 +34,7 @@ impl Cookie {
     fn matches(&self, url: &Uri) -> bool {
         let host = url.host().unwrap_or_default().to_ascii_lowercase();
         let domain = self.domain.trim_start_matches('.').to_ascii_lowercase();
-        !self.secure
+        (!self.secure || url.scheme_str() == Some("https"))
             && (self.expires == 0 || self.expires > now())
             && (host == domain || self.children && host.strip_suffix(&domain).is_some_and(|s| s.ends_with('.')))
             && url
@@ -43,6 +43,17 @@ impl Cookie {
                 .is_some_and(|tail| tail.is_empty() || tail.starts_with('/') || self.path.ends_with('/'))
     }
 }
+#[test]
+fn secure_cookie_requires_https() -> io::Result<()> {
+    let https = Uri::from_static("https://example.org/");
+    let http = Uri::from_static("http://example.org/");
+    let mut jar = Jar::default();
+    jar.set(&https, "id=test; Secure");
+    assert_eq!(jar.header(&https)?, "id=test");
+    assert!(jar.header(&http)?.is_empty());
+    Ok(())
+}
+
 impl Jar {
     pub(super) fn load(url: &Uri, path: &Path, save: bool) -> io::Result<Self> {
         let mut jar = Self { entries: Vec::new(), save: save.then(|| path.to_owned()) };
@@ -105,11 +116,13 @@ impl Jar {
         let mut path = url.path().rsplit_once('/').map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
         let mut expires = 0;
         let mut http_only = false;
+        let mut secure = false;
         for part in parts {
             let (key, val) = part.split_once('=').unwrap_or((part, ""));
             match key.to_ascii_lowercase().as_str() {
                 "path" if val.starts_with('/') => path = val,
                 "domain" if !val.trim_start_matches('.').eq_ignore_ascii_case(host) => return,
+                "secure" if url.scheme_str() == Some("https") => secure = true,
                 "secure" => return,
                 "httponly" => http_only = true,
                 "max-age" => {
@@ -120,7 +133,9 @@ impl Jar {
                 _ => (),
             }
         }
-        self.entries.retain(|e| e.secure || e.name != name || e.path != path || !e.domain.eq_ignore_ascii_case(host));
+        self.entries.retain(|e| {
+            e.secure && !secure || e.name != name || e.path != path || !e.domain.eq_ignore_ascii_case(host)
+        });
         if self.entries.len() >= 1024 || expires != 0 && expires <= now() {
             return;
         }
@@ -128,7 +143,7 @@ impl Jar {
             domain: host.to_owned(),
             children: false,
             path: path.to_owned(),
-            secure: false,
+            secure,
             expires,
             name: name.to_owned(),
             value: value.to_owned(),

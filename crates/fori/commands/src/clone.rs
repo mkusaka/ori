@@ -316,7 +316,7 @@ fn prepare<'a>(
         // not announce a clone that we cannot even start.
         transfer::check_url(config, &url)?;
     }
-    if endpoint == Endpoint::Http && config.raw("fetch.uriprotocols").is_some() {
+    if matches!(endpoint, Endpoint::Http | Endpoint::Https) && config.raw("fetch.uriprotocols").is_some() {
         return Err(Error::unsupported("HTTP packfile URI downloads"));
     }
     if let Endpoint::Local(dir) = endpoint {

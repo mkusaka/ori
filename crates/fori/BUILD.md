@@ -18,6 +18,91 @@ A static executable can still need local configuration files, locale data
 and matching glibc modules for non-default NSS providers. Test the target
 system's account and hostname lookups. SSH runs as a separate program.
 
+## HTTP and TLS siblings
+
+Build and install both executables next to the real `fori` binary:
+
+```sh
+cargo build --locked --release -p fori-net --features plain-http --bin fori-http
+python3 net/tls/check.py
+cargo build --locked --release --manifest-path net/tls/Cargo.toml --target-dir target -p fori-tls
+```
+
+`plain-http` selects the HTTP engine, not a cryptography provider. `fori-http`
+is GPL-2.0-only: it still uses `fori-net` and `fori-core` (including packet,
+trace and file-lock code). It speaks the [pipe protocol](HTTP-PROTOCOL.md)
+to a separate [MIT program](net/tls/LICENSE). Only `fori-tls` links ring.
+It has its own Cargo workspace and lockfile, no shared project source,
+path dependencies or Git protocol parser. Run fmt and clippy separately with
+`--manifest-path net/tls/Cargo.toml` as well as on the main workspace.
+Do not add a provider to the workspace rustls features. The `http` feature
+of `fori-net` additionally builds the provider-neutral trial, not the deployed
+TLS program. Use `cargo tree --locked -e normal --prefix none -p fori` to
+check that neither hyper nor rustls is in the main client.
+
+For local tests build `fori` and both siblings without `--release`, set
+`FORI_GIT` to the reference executable and run:
+
+```sh
+bin="target/$(rustc -vV | awk '/^host:/ {print $2}')/debug"
+python3 -B tests/compat/https.py "$bin/fori-http" "$bin/fori"
+```
+
+The fixture uses OpenSSL with `req -addext`, `pgrep` and `ps`. It creates
+disposable certificates and keys and uses Git's own `http-backend` locally.
+Only CI checks the public repository against the system trust store.
+
+### HTTPS settings
+
+`clone`, `fetch`, `ls-remote`, `push` and `remote-http` downloads verify the
+server name and certificate by default. The TLS helper uses the platform
+verifier or explicit PEM roots (`http.sslCAInfo` file, `http.sslCAPath`
+directory, or both) instead of the system store. Use a dedicated directory:
+all PEM certificates in its regular files are loaded, not just hashed names.
+`http.sslCert` takes a PEM chain and `http.sslKey` an unencrypted PEM key;
+without a separate key path the certificate file must contain the key too.
+Use absolute paths or paths relative to the command directory, not `~`.
+`http.sslVersion` accepts `tlsv1.2` (the default minimum) or `tlsv1.3`.
+
+The original URL selects `http.<url>.*` settings. `GIT_SSL_CAINFO`,
+`GIT_SSL_CAPATH`, `GIT_SSL_CERT`, `GIT_SSL_KEY` and `GIT_SSL_VERSION` take
+precedence. `http.sslVerify=false` or the presence of `GIT_SSL_NO_VERIFY`
+disables server authentication for the original origin, **not** a redirect
+to another origin. Leave verification enabled. Discovery can upgrade HTTP
+to HTTPS but never downgrade. Client identity, authorization, cookies and
+extra headers stay on the original origin. Use a plain HTTP proxy with
+CONNECT (`http.proxy`, `https_proxy` or `HTTPS_PROXY`). See [refusals](REFUSALS.md)
+for unsupported settings.
+
+### Licence inventory of the two helper builds
+
+Declared licences of normal Cargo dependencies, union of macOS arm64 and
+GNU/Linux arm64 and x86-64 for this lockfile. Alternatives are choices, not
+additional requirements. This is not legal clearance or a substitute for
+licence texts. Check `cargo metadata --locked --format-version 1` against
+`cargo tree --locked -e normal --target <triple>` for each build above.
+
+Both helpers:
+
+- MIT: slab.
+- MIT OR Apache-2.0: async-channel, async-executor, async-fs, async-io, async-lock, async-net, async-process, async-signal, async-task, atomic-waker, bitflags, blocking, cfg-if, concurrent-queue, crossbeam-utils, errno, event-listener, event-listener-strategy, fastrand, futures-core, futures-io, futures-lite, httparse, libc, parking, pin-project-lite, piper, polling, signal-hook-registry, smol.
+- Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT: linux-raw-sys, rustix.
+
+TLS only:
+
+- Apache-2.0 AND ISC: ring 0.17.14. Preserve its LICENSE, LICENSE-other-bits, LICENSE-BoringSSL and file notices.
+- Apache-2.0 OR ISC OR MIT: rustls 0.23.49, rustls-native-certs 0.8.5.
+- ISC: rustls-webpki, untrusted.
+- BSD-3-Clause: subtle.
+- MIT OR Apache-2.0: core-foundation, core-foundation-sys, futures-rustls, getrandom, log, once_cell, openssl-probe, rustls-pki-types, rustls-platform-verifier 0.7.1, security-framework, security-framework-sys, zeroize.
+
+HTTP only:
+
+- GPL-2.0-only: fori-core, fori-net.
+- MIT: bytes, h2, http-body, http-body-util, hyper 1.13.1, memoffset, nix, tokio, tokio-util, tracing, tracing-core, try-lock, want.
+- MIT OR Apache-2.0: block-buffer, cpufeatures, crypto-common, digest, equivalent, fnv, futures-channel, futures-sink, hashbrown, http, hybrid-array, indexmap, itoa, sha1, sha1dc, sha2, signal-hook, smallvec, typenum.
+- Unlicense OR MIT: memchr. Zlib: zlib-rs.
+
 ## Distribution
 
 The GNU build links the system glibc archive (LGPL-2.1-or-later) and may

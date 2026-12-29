@@ -25,7 +25,15 @@ pub trait Credentials: Send + Sync {
     }
 }
 
+#[path = "policy.rs"]
+mod policy;
+pub use policy::Tls;
+#[path = "target.rs"]
+mod target;
+pub use target::Target;
+
 pub struct Settings {
+    pub tls: Option<Tls>,
     pub credentials: Option<Box<dyn Credentials>>,
     pub follow: u8,
     pub post_buffer: u64,
@@ -44,6 +52,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             credentials: None,
+            tls: None,
             follow: 1,
             post_buffer: 16 * 65520,
             report_post: false,
@@ -77,7 +86,7 @@ impl Settings {
     pub(crate) fn send(&self, out: &mut impl Write) -> io::Result<()> {
         // Old helpers reject an unknown redirect mode instead of mistaking
         // the optional address for a URL or an extra header.
-        out.write_all(&[self.follow | (u8::from(self.resolve.is_some()) << 7)])?;
+        out.write_all(&[self.follow | (u8::from(self.resolve.is_some()) << 7) | (u8::from(self.tls.is_some()) << 6)])?;
         out.write_all(&self.post_buffer.to_be_bytes())?;
         out.write_all(&self.speed.to_be_bytes())?;
         out.write_all(&self.seconds.to_be_bytes())?;
@@ -99,6 +108,12 @@ impl Settings {
         field(out, b"")?;
         if let Some(ip) = self.resolve {
             field(out, ip.to_string().as_bytes())?;
+        }
+        if let Some(tls) = &self.tls {
+            out.write_all(&[u8::from(tls.verify), tls.minimum])?;
+            for path in &tls.paths {
+                field(out, path)?;
+            }
         }
         Ok(())
     }
@@ -140,10 +155,25 @@ impl Settings {
                     .ok_or_else(|| invalid("invalid HTTP address"))?,
             )
         };
+        let tls = if follow & 64 == 0 {
+            None
+        } else {
+            let mut flags = [0; 2];
+            input.read_exact(&mut flags)?;
+            if flags[0] > 1 || !matches!(flags[1], 12 | 13) {
+                return Err(invalid("invalid TLS policy"));
+            }
+            Some(Tls {
+                verify: flags[0] == 1,
+                minimum: flags[1],
+                paths: [read(input)?, read(input)?, read(input)?, read(input)?],
+            })
+        };
         Ok(Self {
             credentials: None,
+            tls,
             resolve,
-            follow: follow & 127,
+            follow: follow & 63,
             post_buffer: u64::from_be_bytes(size),
             report_post: report_post == 1,
             headers,
@@ -205,6 +235,24 @@ mod tests {
             assert_eq!(parsed.follow, 1);
             assert_eq!(input, b"url");
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tls_block_precedes_url() -> io::Result<()> {
+        let mut tls = Tls::default();
+        tls.set(b"sslversion", Some(b"tlsv1.3")).map_err(io::Error::other)?;
+        tls.set(b"sslcainfo", Some(b"roots.pem")).map_err(io::Error::other)?;
+        assert!(tls.set(b"sslbackend", None).is_err());
+        let mut buf = Vec::new();
+        Settings { tls: Some(tls.clone()), resolve: Some(std::net::Ipv4Addr::LOCALHOST.into()), ..Settings::default() }
+            .send(&mut buf)?;
+        buf.extend_from_slice(b"url");
+        let mut input = buf.as_slice();
+        assert_eq!(Settings::receive(&mut input)?.tls, Some(tls));
+        assert_eq!(input, b"url");
+        buf[28..].fill(255);
+        assert!(Settings::receive(&mut buf.as_slice()).is_err());
         Ok(())
     }
 

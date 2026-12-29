@@ -24,7 +24,7 @@ fori-repo = { path = "repo" }
 fori-work = { path = "work" }
 crc32fast = "1.5.6"
 http-body-util = "0.1"
-hyper = { version = "1.13", default-features = false, features = ["client", "http1", "http2"] }
+hyper = { version = "=1.13.1", default-features = false, features = ["client", "http1", "http2"] }
 inotify = { version = "0.11.5", default-features = false }
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 memchr = "2.8.4"
@@ -32,8 +32,8 @@ nix = { version = "0.32", default-features = false }
 notify = "9.0.1"
 pcre2 = "0.2"
 regex = { version = "1", default-features = false, features = ["std", "perf"] }
-rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
-rustls-platform-verifier = "0.7"
+rustls = { version = "=0.23.49", default-features = false, features = ["std", "tls12"] }
+rustls-platform-verifier = "=0.7.1"
 rustix = { version = "1.1.7", features = ["fs", "process"] }
 sha1 = { version = "0.11.0", default-features = false }
 sha1dc = "0.1.5"
