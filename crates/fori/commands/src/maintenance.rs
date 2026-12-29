@@ -473,7 +473,10 @@ fn expire_due<H: fori_core::HashKind>(ctx: &Context<'_>) -> Result<bool> {
 }
 
 fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: &[Task]) -> Result<ExitStatus> {
-    preflight_refs::<H>(ctx)?;
+    let worktrees_only = run.auto && tasks == [Task::Worktrees];
+    if !worktrees_only {
+        preflight_refs::<H>(ctx)?;
+    }
     let cleanup = tasks.contains(&Task::Rerere) && (!run.auto || crate::rerere::gc_needed::<H>(ctx)?);
     if cleanup {
         crate::rerere::enabled(ctx)?;
@@ -625,8 +628,14 @@ fn group<H: fori_core::HashKind>(ctx: &mut Context<'_>, run: Invocation, tasks: 
             }
             Task::Worktrees if !run.auto || worktrees.is_some() => {
                 let _task = fori_core::trace::region("maintenance", "worktree-prune");
-                if let Some(date) = &worktrees {
-                    let status = gc::prune_worktrees(ctx, date.clone())?;
+                // Debris can trigger the hook without having a ref store. Recheck
+                // for real work under the lock and validate stores before removal.
+                let date = if run.auto { gc::worktrees(ctx, false)? } else { worktrees.clone() };
+                if let Some(date) = date {
+                    if worktrees_only {
+                        preflight_refs::<H>(ctx)?;
+                    }
+                    let status = gc::prune_worktrees(ctx, date)?;
                     if status != ExitStatus::Success {
                         return Ok(status);
                     }

@@ -280,40 +280,78 @@ fn write_graph(ctx: &Context<'_>, threshold: usize, run: Option<crate::maintenan
 pub(super) fn worktrees(ctx: &Context<'_>, auto: bool) -> Result<Option<OsString>> {
     let cfg = &ctx.repo.config;
     let mut limit = if auto { cfg.integer("maintenance.worktree-prune.auto", 1)? } else { 1 };
-    if limit == 0
-        || (limit > 0
-            && ctx
-                .repo
-                .layout
-                .common_dir
-                .join("worktrees")
-                .symlink_metadata()
-                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound))
-    {
+    if limit == 0 {
         return Ok(None);
+    }
+    let directory = ctx.repo.layout.common_dir.join("worktrees");
+    match directory.symlink_metadata() {
+        Ok(meta) if meta.is_dir() => (),
+        Ok(_) => return Err(Error::invalid("unsafe worktrees directory")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && limit < 0 => (),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(Error::io("inspect worktrees", &directory, e)),
     }
     let raw = cfg.get("gc.worktreepruneexpire").unwrap_or(b"3.months.ago");
     let expiry = prune::expiry(raw)?;
-    if expiry == 0 {
+    let date = || std::ffi::OsStr::from_bytes(raw).to_owned();
+    if limit < 0 {
+        return Ok(Some(date()));
+    }
+    if !auto && expiry == 0 {
         return Ok(None);
     }
-    // Decide only whether to schedule. The worktree driver repeats ownership,
-    // lock and index age checks at removal, after all object walks.
-    for wt in crate::worktree::registrations(ctx)? {
-        if wt.is_main() || wt.dir == ctx.repo.layout.git_dir || Stamp::get(&wt.dir.join("locked"))?.is_some() {
+    // Count candidates, not just valid registrations. This never authorizes
+    // deletion: the worktree driver rechecks ownership, age and locks.
+    let inspect = |e| Error::io("list worktrees", &directory, e);
+    let entries = match fs::read_dir(&directory) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(inspect(e)),
+    };
+    for entry in entries {
+        let entry = entry.map_err(inspect)?;
+        let dir = entry.path();
+        if dir == ctx.repo.layout.git_dir {
             continue;
         }
-        let file = wt.root.join(".git");
-        if file.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-            && Stamp::get(&wt.dir.join("index"))?.is_none_or(|s| s.older_than_or_equal(expiry))
-        {
-            limit = limit.saturating_sub(1);
-            if limit <= 0 {
-                break;
+        let kind = entry.file_type().map_err(inspect)?;
+        let due = if kind.is_dir() { worktree_due(&dir, expiry, auto)? } else { auto && kind.is_file() };
+        if due {
+            limit -= 1;
+            if limit == 0 {
+                return Ok(Some(date()));
             }
         }
     }
-    Ok((limit <= 0).then(|| std::ffi::OsStr::from_bytes(raw).to_owned()))
+    Ok(None)
+}
+
+fn worktree_due(dir: &Path, expiry: u64, auto: bool) -> Result<bool> {
+    let lock = dir.join("locked");
+    match lock.symlink_metadata() {
+        Ok(_) => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+        Err(e) => return Err(Error::io("inspect worktree lock", lock, e)),
+    }
+    let path = dir.join("gitdir");
+    let Some(stamp) = Stamp::get(&path)? else { return Ok(auto) };
+    if stamp.len >= 1024 * 1024 {
+        return Err(Error::corrupt("invalid worktree metadata"));
+    }
+    let mut bytes = Vec::new();
+    open_state(&path, stamp)?.take(stamp.len).read_to_end(&mut bytes).map_err(|e| Error::io("read", &path, e))?;
+    if bytes.contains(&0) || !stamp.matches(&path) {
+        return Err(Error::invalid("invalid or changed worktree metadata"));
+    }
+    let link = bytes.trim_ascii_end();
+    if link.is_empty() {
+        return Ok(auto);
+    }
+    let file = dir.join(std::ffi::OsStr::from_bytes(link));
+    Ok(file
+        .symlink_metadata()
+        .is_err_and(|e| matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory))
+        && Stamp::get(&dir.join("index"))?.is_none_or(|s| s.older_than_or_equal(expiry)))
 }
 
 pub(super) fn prune_worktrees(ctx: &mut Context<'_>, date: OsString) -> Result<ExitStatus> {

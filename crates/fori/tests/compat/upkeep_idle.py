@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 
 from overlap import Repo, argv, check
@@ -50,7 +51,12 @@ def measure(base, git, tools):
             processes = []
             for enabled in ('false', 'true'):
                 cmd = argv(exe, f'-C {r.root} -c maintenance.auto={enabled} ' + command)
-                calls = count.darwin(cmd, Path(os.devnull), reset, base, calls_only=True)['syscalls']
+                print(name, command, 'maintenance.auto=' + enabled, file=sys.stderr, flush=True)
+                try:
+                    calls = count.darwin(cmd, Path(os.devnull), reset, base, calls_only=True)['syscalls']
+                except subprocess.CalledProcessError as error:
+                    print('counter command failed:', error.returncode, (error.stderr or b'')[:1024], file=sys.stderr)
+                    raise
                 processes.append(len((base / 'calls').read_text().splitlines()))
                 check(calls['unix'] and not (r.dot / 'started').exists(), (command, 'not idle'))
                 check(not list(r.dot.rglob('*.lock')), (command, 'left lock'))
