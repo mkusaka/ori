@@ -240,31 +240,11 @@ fn collect<H: HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
-    if active(&path, host.as_bytes(), opts.auto)? {
-        // A competing collector excludes packing, not the independent graph task.
-        if let Some(task) = invocation {
-            let status = task.check_graph(ctx)?;
-            if status != ExitStatus::Success {
-                return Ok(status);
-            }
-            let Some(_lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
-            if task.child {
-                background::release(None)?;
-            }
-            if let Some(GcGraph { threshold, after: false }) = task.graph {
-                let status = write_graph(ctx, threshold, None)?;
-                if status != ExitStatus::Success {
-                    return Ok(status);
-                }
-            }
-            if automatic::<H>(ctx)?.is_some() {
-                ctx.hook(Hook::PreAutoGc)?;
-            }
-            if let Some(GcGraph { threshold, after: true }) = task.graph {
-                return write_graph(ctx, threshold, None);
-            }
-        }
-        return Ok(ExitStatus::Success);
+    // Validate PID metadata now, but maintenance only needs the PID for background GC.
+    if let Some(busy) = active(&path, host.as_bytes())?
+        && invocation.is_none()
+    {
+        return if opts.auto { Ok(ExitStatus::Success) } else { Err(busy) };
     }
     finish_collection::<H>(ctx, opts, invocation, full, host, log, old_log)
 }
@@ -552,11 +532,14 @@ fn finish_collection<H: HashKind>(
     };
     let auto_task = opts.auto && invocation.is_some();
     let pid_path = ctx.repo.layout.common_dir.join("gc.pid");
-    let foreground_pid = if auto_task {
-        None
+    let direct_pid = if invocation.is_none() {
+        match Guard::take(&pid_path, host.as_bytes())? {
+            Collector::Owned(guard) => Some(guard),
+            Collector::Busy(_) if opts.auto => return Ok(ExitStatus::Success),
+            Collector::Busy(err) => return Err(err),
+        }
     } else {
-        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), opts.auto)? else { return Ok(ExitStatus::Success) };
-        Some(pid)
+        None
     };
     if let Some((prepared, ..)) = &objects {
         prepared.check_sources()?;
@@ -621,7 +604,7 @@ fn finish_collection<H: HashKind>(
         return after_gc(ctx);
     }
     let background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
-    let background_pid = if auto_task {
+    if auto_task {
         if ctx.hook(Hook::PreAutoGc)? == Outcome::Veto {
             drop(background);
             return after_gc(ctx);
@@ -629,13 +612,22 @@ fn finish_collection<H: HashKind>(
         if !opts.quiet {
             announce(false);
         }
-        let Some(pid) = Guard::take(&pid_path, host.as_bytes(), true)? else {
-            drop(background);
-            return after_gc(ctx);
-        };
-        Some(pid)
+    }
+    let pid = if let Some(guard) = direct_pid {
+        guard
     } else {
-        None
+        match Guard::take(&pid_path, host.as_bytes())? {
+            Collector::Owned(guard) => guard,
+            Collector::Busy(err) => {
+                drop(background);
+                if opts.auto {
+                    return after_gc(ctx);
+                }
+                eprintln!("error: task 'gc' failed: {err}");
+                after_gc(ctx)?;
+                return Ok(ExitStatus::Failure);
+            }
+        }
     };
     let result = (|| {
         if let Some((prepared, mut horizon, temporary)) = objects {
@@ -685,8 +677,7 @@ fn finish_collection<H: HashKind>(
     if status != ExitStatus::Success {
         return Ok(status);
     }
-    drop(background_pid);
-    drop(foreground_pid);
+    drop(pid);
     drop(background);
     after_gc(ctx)
 }
@@ -705,11 +696,11 @@ fn open_state(path: &Path, stamp: Stamp) -> Result<fs::File> {
     Ok(file)
 }
 
-fn active(path: &Path, host: &[u8], auto: bool) -> Result<bool> {
-    let Some(stamp) = Stamp::get(path)? else { return Ok(false) };
+fn active(path: &Path, host: &[u8]) -> Result<Option<Error>> {
+    let Some(stamp) = Stamp::get(path)? else { return Ok(None) };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_err(|_| Error::invalid("clock"))?;
     if stamp.seconds() < (now.as_secs() as i64).saturating_sub(12 * 3600) {
-        return Ok(false);
+        return Ok(None);
     }
     if stamp.len > 4096 {
         return Err(Error::invalid("oversized gc.pid"));
@@ -727,20 +718,22 @@ fn active(path: &Path, host: &[u8], auto: bool) -> Result<bool> {
         .filter(|n| *n > 0)
         .and_then(Pid::from_raw)
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    let Some(name) = fields.next() else { return Ok(false) };
+    let Some(name) = fields.next() else { return Ok(None) };
     if name == host && test_kill_process(pid) == Err(rustix::io::Errno::SRCH) {
-        return Ok(false);
+        return Ok(None);
     }
-    if auto {
-        return Ok(true);
-    }
-    Err(Error::invalid(format!(
+    Ok(Some(Error::invalid(format!(
         "gc is already running on machine '{}' pid {} (use --force if not)",
         String::from_utf8_lossy(name),
         pid.as_raw_pid()
-    )))
+    ))))
+}
+
+enum Collector {
+    Owned(Guard),
+    Busy(Error),
 }
 
 struct Guard {
@@ -748,11 +741,11 @@ struct Guard {
     stamp: Stamp,
 }
 impl Guard {
-    fn take(path: &Path, host: &[u8], auto: bool) -> Result<Option<Self>> {
+    fn take(path: &Path, host: &[u8]) -> Result<Collector> {
         let mut lock = Lock::take(path, FileMode::Normal)?;
         let previous = Stamp::get(path)?;
-        if active(path, host, auto)? {
-            return Ok(None);
+        if let Some(err) = active(path, host)? {
+            return Ok(Collector::Busy(err));
         }
         write!(lock, "{} ", std::process::id())
             .and_then(|()| lock.write_all(host))
@@ -765,7 +758,7 @@ impl Guard {
         lock.commit()?;
         let stamp =
             Stamp::get(path)?.filter(|s| s.published_from(&meta)).ok_or_else(|| Error::invalid("gc.pid changed"))?;
-        Ok(Some(Self { path: path.to_owned(), stamp }))
+        Ok(Collector::Owned(Self { path: path.to_owned(), stamp }))
     }
 }
 impl Drop for Guard {
