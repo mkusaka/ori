@@ -64,7 +64,7 @@ def pattern(name):
     return re.sub(r'(tmp_(?:idx|pack|rev|graph)_|info/(?:refs|packs)_|\.temp\.)[a-zA-Z0-9]{6}', r'\1??????', name)
 
 
-def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, control=False):
+def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, control=False, lock_change=None):
     log, hit = repo.base / 'io.log', repo.base / 'hit'
     log.write_bytes(b'')
     env = dict(repo.env, **trace, OV_IO_LOG=str(log), OV_IO_UNLINK='1', OV_IO_CREATE='1')
@@ -77,27 +77,39 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
             env['OV_IO_ERR'] = str(getattr(errno, error))
     if peer:
         stopped, go = repo.base / 'stopped', repo.base / 'go'
-        env.update(OV_OP='failed-unlink', OV_PATH=peer.name, OV_HIT=str(stopped), OV_GO=str(go))
+        env.update(OV_OP='unlink' if lock_change else 'failed-unlink', OV_PATH=peer.name,
+                   OV_HIT=str(stopped), OV_GO=str(go))
     with subprocess.Popen(argv(tool, command), env=env, cwd=repo.root, start_new_session=True,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
         if peer:
             deadline = time.monotonic() + 10
             try:
                 while not stopped.exists():
-                    check(p.poll() is None and time.monotonic() < deadline, 'missed failed unlink')
+                    check(p.poll() is None and time.monotonic() < deadline, 'missed unlink gate')
                     time.sleep(.005)
-                victim = peer if peer.suffix == '.ref' else peer.with_suffix('.rev')
-                replacement = repo.base / 'replacement'
-                shutil.copyfile(victim, replacement)
-                stamp = replacement.stat().st_ino
-                replacement.replace(victim)
+                if lock_change:
+                    victim = repo.dot / 'objects/maintenance.lock'
+                else:
+                    victim = peer if peer.suffix == '.ref' else peer.with_suffix('.rev')
+                if lock_change == 'edit':
+                    victim.write_bytes(b'peer')
+                else:
+                    replacement = repo.base / 'replacement'
+                    shutil.copyfile(victim, replacement)
+                    stamp = replacement.stat().st_ino
+                    replacement.replace(victim)
+                    check(victim.stat().st_ino == stamp, 'missed peer substitution')
+                stamp = private_stamp(victim)
             finally:
                 go.touch()
         _, err = p.communicate(timeout=20)
     if peer:
-        check(bool(p.returncode) == (peer.suffix == '.pack') and victim.stat().st_ino == stamp,
-              ('changed peer file after failed unlink', victim.name, p.returncode))
-        print('PASS replacement after failed unlink', victim.suffix, flush=True)
+        stopped.rmdir()
+        go.unlink()
+        check(private_stamp(victim) == stamp, ('changed peer file', victim.name, p.returncode))
+        if not lock_change:
+            check(bool(p.returncode) == (peer.suffix == '.pack'), ('unexpected peer status', p.returncode))
+            print('PASS replacement after failed unlink', victim.suffix, flush=True)
     # A Git helper may be the injected process. Never clean up a live group.
     try:
         os.killpg(p.pid, 0)
@@ -115,6 +127,11 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
                 r'\.git/objects/[0-9a-f]{2}(/[0-9a-f]+)?', path):
             check(p.returncode == 128 and b'prune-packed failed: signal: 9' in err and not locks(repo),
                   ('child death not supervised', p.returncode, err))
+        elif killed and tool == FORI and tool != GIT and command == COMMANDS['maintenance']:
+            check(p.returncode == 128 and b'maintenance worker failed: signal: 9' in err,
+                  ('pack worker death not supervised', target, p.returncode, err))
+            lock = repo.dot / 'objects/maintenance.lock'
+            check(os.path.lexists(lock) == bool(lock_change), ('wrong maintenance lock ownership', target))
         elif tool == FORI and not killed and op == 'fsync' and path == '.git/objects/info/commit-graph.lock':
             check(p.returncode == 128 and b'sync graph' in err and not (repo.root / path).exists(),
                   ('failed mandatory graph sync', p.returncode, err))
@@ -139,6 +156,33 @@ def execute(repo, trace, tool, command, target=None, error=None, peer=None, *, c
         counts[op, leaf] += 1
         targets.append((op, counts[op, leaf], path, leaf))
     return targets
+
+
+def check_supervisor_death(repo, trace, loose, command):
+    # Killing the observer must not open a window for a competing collector.
+    stopped, go = repo.base / 'paused', repo.base / 'resume'
+    env = dict(repo.env, **trace, OV_OP='unlink', OV_PATH=loose.name, OV_HIT=str(stopped), OV_GO=str(go))
+    lock = repo.dot / 'objects/maintenance.lock'
+    with subprocess.Popen(argv(FORI, command), env=env, cwd=repo.root, start_new_session=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
+        deadline = time.monotonic() + 10
+        try:
+            while not stopped.exists():
+                check(p.poll() is None and time.monotonic() < deadline, 'missed live worker')
+                time.sleep(.005)
+            stamp = private_stamp(lock)
+            p.kill()
+            check(p.wait(timeout=5) == -signal.SIGKILL, 'observer survived')
+            other = repo.run(command + ' --no-quiet', exe=GIT)
+            check(not other.returncode and b'skipping maintenance' in other.stderr and loose.exists()
+                  and private_stamp(lock) == stamp, 'lost live worker exclusion')
+        finally:
+            go.touch()
+        # The worker inherits stderr, so wait for EOF before inspecting completion.
+        out, err = p.communicate(timeout=20)
+    check(not out and not err and not locks(repo) and not loose.exists(), ('worker failed', out, err))
+    repo.git('multi-pack-index verify')
+    repo.git('fsck --full --strict --no-dangling')
 
 
 def check_auto(repo, trace):
@@ -289,6 +333,19 @@ def replay(base, trace, args):
         if args.command == 'prune':
             check(not loose.exists(), 'no duplicate pruned')
         print('baseline', tool.name, args.kind, command, sorted(ops), flush=True)
+        if tool == FORI and tool != GIT and not args.list and args.command == 'maintenance':
+            reset()
+            check_supervisor_death(r, trace, loose, command)
+            verify(r, names, expected)
+            check(result(r) in done, 'worker did not finish after supervisor death')
+            print('PASS worker retained exclusion and finished after supervisor death', flush=True)
+            # Substitute the lock at a real duplicate-removal stop, then kill the pack writer.
+            publish = next(t for t in targets if t[0] == 'link' and t[2].endswith('.pack'))
+            for change in ('replace', 'edit'):
+                reset()
+                execute(r, trace, tool, command, publish, 'SIGKILL', peer=loose, lock_change=change)
+                verify(r, names, expected)
+                print('PASS supervised worker retained peer maintenance.lock', change, flush=True)
         if tool == FORI and not args.list and (args.command == 'repack' or
                                               (args.command == 'pack-refs' and refs == 'reftable')):
             reset()

@@ -1,24 +1,35 @@
-//! A re-exec owns the locks from the outset. The caller waits through
-//! preflight and foreground work; only the acknowledgement releases it.
-use crate::{Context, ExitStatus};
+//! A re-exec owns its locks. Detached tasks acknowledge foreground work;
+//! supervised pack tasks confirm lock identity and run to completion.
+use crate::{Context, ExitStatus, prune_packed::Stamp};
 use fori_core::{Error, FileMode, Lock, Result};
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 
 const PREFIX: &[u8] = b"--fori-upkeep-child=";
 
 pub(crate) fn enter(args: &[OsString]) -> Result<(bool, &[OsString])> {
+    let (child, rest) = parent_arg(args, PREFIX)?;
+    if child {
+        rustix::process::setsid().map_err(|e| Error::io("start session", "maintenance", e.into()))?;
+    }
+    Ok((child, rest))
+}
+
+pub(super) fn watched(args: &[OsString]) -> Result<(bool, &[OsString])> {
+    parent_arg(args, b"--fori-upkeep-watch=")
+}
+
+fn parent_arg<'a>(args: &'a [OsString], prefix: &[u8]) -> Result<(bool, &'a [OsString])> {
     let Some((arg, rest)) = args.split_first() else { return Ok((false, args)) };
-    let Some(parent) = arg.as_bytes().strip_prefix(PREFIX) else { return Ok((false, args)) };
+    let Some(parent) = arg.as_bytes().strip_prefix(prefix) else { return Ok((false, args)) };
     let pid = rustix::process::getppid().ok_or_else(|| Error::invalid("missing maintenance parent"))?;
     if parent != pid.as_raw_pid().to_string().as_bytes() {
         return Err(Error::invalid("maintenance parent changed"));
     }
-    rustix::process::setsid().map_err(|e| Error::io("start session", "maintenance", e.into()))?;
     Ok((true, rest))
 }
 
@@ -34,6 +45,90 @@ fn worker(ctx: &Context<'_>, command: &str) -> Result<Command> {
     }
     cmd.arg(command).stdin(Stdio::null());
     Ok(cmd)
+}
+
+// Explicit pack tasks have no stdout. The worker takes the ordinary exclusive
+// lock, then checks the supervisor's descriptor against its own before writing.
+pub(super) fn confirm(lock: &Lock) -> Result<()> {
+    let mut out = io::stdout().lock();
+    let mut exchange = || -> io::Result<()> {
+        out.write_all(b"L")?;
+        out.flush()?;
+        let mut identity = [0; 16];
+        io::stdin().read_exact(&mut identity)?;
+        let stamp = Stamp::from_metadata(&lock.file().metadata()?);
+        if identity[..8] != stamp.device.to_ne_bytes()
+            || identity[8..] != stamp.inode.to_ne_bytes()
+            || stamp.len != 0
+            || !stamp.matches(lock.path())
+        {
+            return Err(io::Error::other("maintenance lock changed"));
+        }
+        out.write_all(b"Y")?;
+        out.flush()
+    };
+    exchange().map_err(|e| Error::io("confirm maintenance lock", lock.path(), e))
+}
+
+fn observe(child: &mut Child, path: &Path) -> io::Result<Option<(File, Stamp)>> {
+    use rustix::fs::{Mode, OFlags, open};
+    let mut pipe = child.stdout.take().ok_or_else(|| io::Error::other("missing worker output"))?;
+    let mut ack = child.stdin.take().ok_or_else(|| io::Error::other("missing worker input"))?;
+    let mut start = [0];
+    if pipe.read(&mut start)? == 0 {
+        return Ok(None); // contention or failure before acquisition
+    }
+    if start != *b"L" {
+        return Err(io::Error::other("unexpected maintenance output"));
+    }
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
+    let pin = match open(path, flags, Mode::empty()) {
+        Ok(fd) => Some(File::from(fd)),
+        // A restrictive umask can prevent a read. Never infer ownership in that case.
+        Err(rustix::io::Errno::ACCESS) => None,
+        Err(e) => return Err(e.into()),
+    };
+    let meta = match &pin {
+        Some(file) => file.metadata()?,
+        None => path.symlink_metadata()?,
+    };
+    let stamp = Stamp::from_metadata(&meta);
+    ack.write_all(&stamp.device.to_ne_bytes())?;
+    ack.write_all(&stamp.inode.to_ne_bytes())?;
+    drop(ack);
+    // EOF also waits for an inherited writer in the prune-packed subprocess.
+    let mut receipt = Vec::new();
+    pipe.take(2).read_to_end(&mut receipt)?;
+    if receipt != b"Y" {
+        return Err(io::Error::other("unconfirmed maintenance lock"));
+    }
+    Ok(pin.map(|file| (file, stamp)))
+}
+
+pub(super) fn supervise(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let path = ctx.repo.layout.objects_dir.join("maintenance.lock");
+    let mut child = worker(ctx, "maintenance")?
+        .arg("run")
+        .arg(format!("--fori-upkeep-watch={}", std::process::id()))
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .map_err(|e| Error::io("start maintenance worker", &path, e))?;
+    let observed = observe(&mut child, &path);
+    let status = fori_core::child::wait(&mut child).map_err(|e| Error::io("wait for maintenance worker", &path, e))?;
+    let observed = observed.map_err(|e| Error::io("observe maintenance worker", &path, e))?;
+    if let Some(code) = status.code() {
+        return Ok(if code == 0 { ExitStatus::Success } else { ExitStatus::Code(u8::try_from(code).unwrap_or(1)) });
+    }
+    // The child is reaped. Keep the inode pinned through the final name check;
+    // neither a dead PID nor an empty file by itself permits removal.
+    if let Some((_pin, stamp)) = observed
+        && stamp.matches(&path)
+    {
+        std::fs::remove_file(&path).map_err(|e| Error::io("unlock maintenance", &path, e))?;
+    }
+    Err(Error::invalid(format!("maintenance worker failed: {status}")))
 }
 
 // Keep the maintenance lock in the parent if the duplicate remover dies.
