@@ -2333,7 +2333,7 @@ fn install_checked<H: HashKind>(
         checkout_index::preflight_index(ctx, objects, base, &plan)?;
     }
     let preimages = overlay.as_ref().map(|_| checkout_index::merge_preimages(&work, base, &plan)).transpose()?;
-    let cleanup = prepared.cleanup_for_switch(base, &plan, retain_restored, preimages.clone());
+    let cleanup = prepared.cleanup_for_switch(base, &plan, retain_restored, preimages.as_deref());
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2465,7 +2465,7 @@ fn install_checked<H: HashKind>(
         })()
         .inspect_err(|_| cleanup(ctx, &work, &stats))
     });
-    let released = work.release_merge_inputs();
+    let released = work.release_merge_inputs(result.is_ok());
     if result.is_err()
         && let Err(e) = &released
     {
