@@ -186,6 +186,9 @@ fn dispatch(location: Location<'_, '_>, args: &[OsString], shallow: Option<&std:
                 let n = crate::revision::number(&bytes[10..])?;
                 opts.workers = (n != 0).then_some(n);
             }
+            b"--git-completion-helper" | b"--git-completion-helper-all" => {
+                return crate::help::usage_error(b"index-pack");
+            }
             _ if bytes.starts_with(b"-") => return Err(Error::unsupported("index-pack option")),
             _ if opts.pack_path.is_none() => opts.pack_path = Some(cwd.join(OsStr::from_bytes(bytes))),
             _ => return Ok(ExitStatus::Usage),

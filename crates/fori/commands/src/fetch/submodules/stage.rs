@@ -73,8 +73,8 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
             _ => (),
         }
     }
-    // A dangling lock symlink is still an occupied lock name. Check
-    // the active backend's transaction locks before installing any packs.
+    // A dangling lock symlink is still an occupied lock name. Check the
+    // active backend's locks before installing any repository's packs.
     let unlocked = |path: &std::path::Path| -> Result<()> {
         match path.symlink_metadata() {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -83,7 +83,6 @@ fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<
         }
     };
     if layout.ref_storage == fori_repo::RefStorage::Reftable {
-        // refs/heads is a sentinel file, not a directory for loose locks.
         if rows.iter().any(|row| row.action != Action::Same && row.dest.is_some()) {
             unlocked(&layout.common_dir.join("reftable/tables.list.lock"))?;
         }
@@ -107,21 +106,10 @@ pub(super) fn prepare<H: HashKind>(
     ctx: &Context<'_>,
     request: Request<'_>,
     peer: transfer::source::Peer,
-    required: Vec<Id<H>>,
-    fallback: Option<&[u8]>,
-    depth: usize,
-) -> Result<Pending<H>> {
-    try_prepare(ctx, request, peer, required, fallback, depth)?.map_err(receive::unadvertised)
-}
-
-pub(super) fn try_prepare<H: HashKind>(
-    ctx: &Context<'_>,
-    request: Request<'_>,
-    peer: transfer::source::Peer,
     mut required: Vec<Id<H>>,
     fallback: Option<&[u8]>,
     depth: usize,
-) -> Result<Result<Pending<H>, Id<H>>> {
+) -> Result<Option<Pending<H>>> {
     let Request { action, opts, remote, specs, configured } = request;
     let layout = &ctx.repo.layout;
     if opts.depth.is_some()
@@ -157,15 +145,20 @@ pub(super) fn try_prepare<H: HashKind>(
     let empty = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
     let mut tips = rows.iter().filter(|r| !r.virtual_tree(empty)).map(|r| r.new).collect::<Vec<_>>();
     if matches!(&session, transfer::source::Download::Wire(s) if !s.allows_unadvertised()) {
+        let mut refused = false;
         for r in &rows {
             if Id::<H>::from_hex(r.source) == Some(r.new)
                 && !r.virtual_tree(empty)
                 && !list.advertised().any(|(_, id)| id == r.new)
                 && !store.contains(&r.new)?
             {
-                session.finish().map_err(transfer::transport_error)?;
-                return Ok(Err(r.new));
+                eprintln!("error: {}", receive::unadvertised(r.new));
+                refused = true;
             }
+        }
+        if refused {
+            session.finish().map_err(transfer::transport_error)?;
+            return Ok(None);
         }
     }
     packs.extend(receive::fetch(&options, session, None, &*refs, &store, tips.iter().copied())?);
@@ -240,7 +233,20 @@ pub(super) fn try_prepare<H: HashKind>(
         inherit_action(&mut children, action);
     }
     use crate::fetch::Integration;
-    if matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
+    if opts.integrate == Integration::ApplyForward {
+        // A fast-forward bypasses rebase. Never publish a fetch and only then
+        // discover that replay needs an unsupported mail or conflict shape.
+        let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
+        let before = revision::head::<H>(layout)?.id.ok_or_else(|| Error::invalid("pull HEAD changed"))?;
+        let next = candidates.next().ok_or_else(|| Error::unsupported("apply pull without a merge candidate"))?.new;
+        if candidates.next().is_some() || !crate::ranges::history(ctx, &store)?.is_ancestor(before, next)? {
+            return Err(Error::unsupported("apply pull requiring replay"));
+        }
+        let mut buf = Vec::new();
+        let from = revision::tree(&store, before, &mut buf)?;
+        let to = revision::tree(&store, next, &mut buf)?;
+        crate::merge::preflight::incoming(ctx, &store, from, to, None)?;
+    } else if matches!(opts.integrate, Integration::ProtectGitlinks | Integration::MergeGitlinks) {
         // Ordinary pull does not update children. Only let a known
         // obstruction through when merge will diagnose it after fetch.
         if let Some(before) = revision::head::<H>(layout)?.id {
@@ -300,7 +306,7 @@ pub(super) fn try_prepare<H: HashKind>(
             &downloads,
         )?;
     }
-    Ok(Ok(Pending {
+    Ok(Some(Pending {
         opts,
         scratch,
         packs,

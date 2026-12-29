@@ -64,7 +64,7 @@ fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     Ok(hooks.configured(name)?.next().is_some() || hooks.find(name).is_some())
 }
-fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Option<Request<'a>>> {
+fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: bool) -> Result<Option<Request<'a>>> {
     let mut autostash = ctx.repo.config.boolean("rebase.autostash", false)?;
     let mut update_refs = ctx.repo.config.boolean("rebase.updaterefs", false)?;
     let mut autosquash = None;
@@ -78,7 +78,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
         || ctx.repo.config.get("rebase.rebasemerges") == Some(b"no-rebase-cousins")
         || ctx.repo.config.boolean("rebase.rebasemerges", false)?;
     if ctx.repo.config.get("i18n.commitencoding").is_some()
-        || ctx.repo.config.get("rebase.backend").is_some_and(|s| s != b"merge")
+        || !apply && ctx.repo.config.get("rebase.backend").is_some_and(|s| s != b"merge")
     {
         return Err(Error::unsupported("rebase configuration"));
     }
@@ -95,7 +95,6 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool) -> Result<Opti
     let mut discard_empty = false;
     let mut force = false;
     let mut root = false;
-    let mut apply = false;
     let mut rerere_auto = None;
     let mut keep_base = false;
     let mut fork_point = None;
@@ -593,10 +592,9 @@ fn prepare<H: HashKind>(
     Ok(Chain { pending, picks, start, end: Ready { tip, tree } })
 }
 
-pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()> {
-    if parse(ctx, args, false)?.ok_or_else(|| Error::invalid("missing exec command"))?.apply {
-        return Err(Error::unsupported("apply backend rebase"));
-    }
+pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<bool> {
+    let apply = ctx.repo.config.get("rebase.backend") == Some(b"apply");
+    let request = parse(ctx, args, false, apply)?.ok_or_else(|| Error::invalid("missing exec command"))?;
     check_operation(ctx, false)?;
     check_observers(ctx)?;
     crate::rerere::enabled(ctx)?;
@@ -608,7 +606,8 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
         Format::Sha256 => {
             merge::preflight::index(ctx, &stage::Snapshot::<Sha256>::read(&ctx.repo.layout.index_file)?.index)
         }
-    }
+    }?;
+    Ok(request.apply)
 }
 fn check_operation(ctx: &Context<'_>, pull: bool) -> Result<()> {
     let git = &ctx.repo.layout.git_dir;
@@ -752,7 +751,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
         });
         return control::run::<H>(ctx, arg.as_bytes());
     }
-    let Some(mut request) = parse(ctx, args, true)? else { return Ok(ExitStatus::Usage) };
+    let Some(mut request) = parse(ctx, args, true, false)? else { return Ok(ExitStatus::Usage) };
     fori_core::trace::mode(if request.interactive {
         "interactive"
     } else if !request.exec.is_empty() {

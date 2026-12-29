@@ -45,10 +45,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
                 opts.depth = Some(Depth::Absolute(shallow::number(value)?))
             }
+            b"--git-completion-helper" | b"--git-completion-helper-all" => {
+                return crate::help::usage_error(b"fetch-pack");
+            }
             _ => return Err(Error::unsupported("fetch-pack option")),
         }
     }
-    let Some(url) = args.next() else { return Ok(ExitStatus::Usage) };
+    let Some(url) = args.next() else { return crate::help::usage_error(b"fetch-pack") };
     if diagnostic {
         return diagnose(ctx, url);
     }

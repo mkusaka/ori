@@ -67,6 +67,11 @@ pub(super) fn repository_diff_usage() -> ExitStatus {
     ExitStatus::Usage
 }
 
+pub(super) fn usage_error(name: &[u8]) -> Result<ExitStatus> {
+    usage(&mut std::io::stderr().lock(), name)?;
+    Ok(ExitStatus::Usage)
+}
+
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
     if let Some(text) = reserved_usage(name) {
         writeln!(out, "{text}").map_err(output_error)?;

@@ -26,6 +26,7 @@ pub(crate) enum Integration {
     None,
     ProtectGitlinks,
     MergeGitlinks,
+    ApplyForward,
     Merge,
     Rebase,
 }

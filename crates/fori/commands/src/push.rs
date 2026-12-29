@@ -94,7 +94,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             _ if let Some(value) = arg.strip_prefix(b"--receive-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
                 opts.receive = Some(OsStr::from_bytes(value));
             }
-            b"--atomic" => opts.atomic = true,
+            b"--atomic" | b"--no-atomic" => opts.atomic = arg == b"--atomic",
             b"--signed" => signed = true,
             b"--no-signed" => signed = false,
             _ if let Some(value) = arg.strip_prefix(b"--signed=") => signed = signing(Some(value))?,
@@ -126,7 +126,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
                 opts.quiet = true;
                 opts.verbosity = 0;
             }
-            b"--verbose" | b"-v" | b"-vv" if !plumbing => {
+            b"--verbose" | b"-v" | b"-vv" => {
                 opts.quiet = false;
                 opts.verbosity = opts.verbosity.saturating_add(if arg == b"-vv" { 2 } else { 1 });
             }
@@ -157,7 +157,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let mut specs = rest.collect::<Vec<_>>();
     let mut lines = Vec::new();
     if plumbing && requested.is_none() {
-        return Ok(ExitStatus::Usage);
+        return crate::help::usage_error(b"send-pack");
     }
     if stdin {
         use std::io::Read;
@@ -169,9 +169,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         }
         specs.extend(lines.split(|&b| b == b'\n').filter(|s| !s.is_empty()));
     }
-    if plumbing && opts.mirror && (opts.all || !specs.is_empty()) {
-        crate::help::usage(&mut io::stderr().lock(), b"send-pack")?;
-        return Ok(ExitStatus::Usage);
+    if plumbing && (opts.mirror && opts.all || (opts.all || opts.mirror) && !specs.is_empty()) {
+        return crate::help::usage_error(b"send-pack");
     }
     if plumbing && specs.is_empty() && !opts.all && !opts.mirror {
         specs.push(b":");
@@ -199,8 +198,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     if opts.mirror && (opts.all || opts.delete || opts.tags || !specs.is_empty() || opts.recursion != Recursion::No) {
         return Err(Error::unsupported("mirror push with other selections or recursion"));
     }
-    if plumbing && (opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty())) {
-        return Ok(ExitStatus::Usage);
+    if plumbing && (opts.delete && (opts.tags || specs.is_empty()) || opts.all && opts.tags) {
+        return crate::help::usage_error(b"send-pack");
     }
     let mut output = Vec::new();
     let status = match ctx.repo.layout.format {
@@ -484,8 +483,13 @@ fn push_url<H: HashKind>(
         opts.mirror = true;
     }
     let follow_tags = !opts.plumbing && opts.follow_tags.unwrap_or(config.boolean("push.followtags", false)?);
-    if !remote.field(config, b".receivepack")?.is_empty() {
-        return Err(Error::unsupported("push configuration"));
+    let receive = if opts.plumbing || opts.receive.is_some() {
+        opts.receive
+    } else {
+        remote.field(config, b".receivepack")?.last().copied().map(OsStr::from_bytes)
+    };
+    if receive.is_some() && opts.preview {
+        return Err(Error::unsupported("custom receiver during push preflight"));
     }
     let mut configured_options = Vec::new();
     if opts.push_options.is_none() && !opts.plumbing {
@@ -533,7 +537,31 @@ fn push_url<H: HashKind>(
     if opts.verbosity > 0 && !opts.preview {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
-    let peer = transfer::open_push(config, &ctx.cwd, url, opts.receive, opts.verbosity)?;
+    // A custom receiver may have effects even before it advertises refs.
+    if receive.is_some() && !opts.delete && !opts.plumbing {
+        let mut sources = specs.iter().copied();
+        while let Some(spec) = sources.next() {
+            let tag;
+            let src = if explicit && spec == b"tag" {
+                let name = sources.next().ok_or_else(|| Error::invalid("tag shorthand without <tag>"))?;
+                tag = [b"refs/tags/".as_slice(), name].concat();
+                tag.as_slice()
+            } else {
+                spec.strip_prefix(b"+").unwrap_or(spec).split(|&b| b == b':').next().unwrap_or_default()
+            };
+            if !src.is_empty() && !src.contains(&b'*') {
+                plan.source(ctx, &*refs, src)?;
+            }
+        }
+        if !plan.errors.is_empty() {
+            for message in &plan.errors {
+                eprintln!("error: {message}");
+            }
+            eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(&transfer::anonymize(url)));
+            return Ok(ExitStatus::Failure);
+        }
+    }
+    let peer = transfer::open_push(config, &ctx.cwd, url, receive, opts.verbosity)?;
     let mut bases = Vec::new();
     let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
     let session = session.wire()?;

@@ -152,6 +152,34 @@ impl<H: HashKind> Plan<H> {
         Ok(())
     }
 
+    pub(crate) fn source(
+        &mut self,
+        ctx: &Context<'_>,
+        refs: &dyn RefStore<H>,
+        src: &[u8],
+    ) -> Result<Option<revision::Revision<H>>> {
+        if !src.starts_with(b"refs/") && RefName::qualified(&[b"refs/heads/", src].concat()).is_ok() {
+            let mut found = false;
+            for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/"] {
+                if refs.read(RefName::qualified(&[prefix, src].concat())?)?.is_some() {
+                    if found {
+                        self.errors.push(format!("src refspec {} matches more than one", String::from_utf8_lossy(src)));
+                        return Ok(None);
+                    }
+                    found = true;
+                }
+            }
+        }
+        match revision::resolve::<H>(ctx, src) {
+            Ok(revision) => Ok(Some(revision)),
+            Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
+                self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
+                Ok(None)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
     pub(crate) fn expand(
         &mut self,
         ctx: &Context<'_>,
@@ -207,14 +235,7 @@ impl<H: HashKind> Plan<H> {
         let (id, full) = if src.is_empty() {
             (Id::null(), None)
         } else {
-            let resolved = match revision::resolve::<H>(ctx, src) {
-                Ok(revision) => revision,
-                Err(err) if matches!(err.reason(), fori_core::Reason::Invalid(_)) => {
-                    self.errors.push(format!("src refspec {} does not match any", String::from_utf8_lossy(src)));
-                    return Ok(());
-                }
-                Err(err) => return Err(err),
-            };
+            let Some(resolved) = self.source(ctx, refs, src)? else { return Ok(()) };
             (resolved.id, resolved.name)
         };
         let base = full.as_deref().unwrap_or(src);

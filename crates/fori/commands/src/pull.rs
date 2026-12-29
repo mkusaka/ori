@@ -308,6 +308,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         return Err(Error::unsupported("recursive pull with autostash or forced merge"));
     }
     let mut fork = None;
+    let mut apply = false;
     if opts.rebase == Some(true) {
         if !opts.dry
             && let Some(tip) = head.id
@@ -315,7 +316,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             fork = fork::preflight(ctx, tip, head.name.strip_prefix(b"refs/heads/"), &opts.fetch)?;
         }
         opts.rebase_args.extend(["--onto".into(), "FETCH_HEAD".into(), "FETCH_HEAD".into()]);
-        rebase::preflight_pull(ctx, &opts.rebase_args)?;
+        apply = rebase::preflight_pull(ctx, &opts.rebase_args)?;
         if !clean_for_rebase(ctx, head.id, opts.autostash == Some(true))? {
             return Ok(ExitStatus::Fatal);
         }
@@ -341,6 +342,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             return Err(Error::unsupported("sparse pull requires ordinary fast-forward"));
         }
         fetch::Integration::MergeGitlinks
+    } else if apply {
+        if update_current || opts.recurse || head.id.is_none() || opts.autostash == Some(true) {
+            return Err(Error::unsupported("combined apply-backend pull"));
+        }
+        fetch::Integration::ApplyForward
     } else if !opts.recurse {
         let index = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let mut mode = fetch::Integration::None;
@@ -440,6 +446,9 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     let mut graph = ranges::history(ctx, &objects)?;
     let forward = graph.is_ancestor(before, next)?;
+    if apply && !forward {
+        return Err(Error::invalid("apply pull target changed after preflight"));
+    }
     if !forward && !graph.is_ancestor(next, before)? {
         if opts.ff == Some(Ff::Only) {
             // Git advice.c:die_ff_impossible.

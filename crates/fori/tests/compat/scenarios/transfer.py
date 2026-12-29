@@ -537,6 +537,31 @@ def update_shallow(r, ssh=False):
     r.setup('fsck', '--full', '--strict')
 
 
+def legacy_depth(r):
+    r.env['GIT_TEST_PROTOCOL_VERSION'] = '0'
+    yield from depth(r)
+
+
+def staged_branch(r):
+    seed(r)
+    (r.root/'.git/modules').mkdir()
+    yield step('fetch', '--recurse-submodules', '.', 'main:refs/heads/copy')
+    assert r.setup('rev-parse', 'copy') == r.setup('rev-parse', 'main')
+
+
+def unadvertised(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../peer')
+    r.setup('-C', '../peer', 'commit', '-qm', 'hidden', '--allow-empty')
+    oid = r.setup('-C', '../peer', 'rev-parse', 'HEAD').strip().decode()
+    r.setup('-C', '../peer', 'commit', '-qm', 'tip', '--allow-empty')
+    r.setup('-C', '../peer', 'tag', '-am', 'tag', 'tag', 'HEAD^')
+    (r.root/'.git/modules').mkdir()
+    r.write('.git/FETCH_HEAD', b'old\n')
+    yield step('-c', 'protocol.version=0', 'fetch', '../peer', oid)
+    assert not (r.root/'.git/FETCH_HEAD').read_bytes()
+
+
 def depth(r, ssh=False):
     seed(r)
     for i in range(3):
@@ -1867,6 +1892,17 @@ def pull_pending_after_fetch(r):
     assert not (r.root/'.git/ORIG_HEAD').exists()
 
 
+def pull_apply_forward(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-local', '.', '../source')
+    r.write('../source/new', b'incoming\n')
+    r.setup('-C', '../source', 'add', 'new')
+    r.setup('-C', '../source', 'commit', '-qm', 'incoming')
+    yield step('-c', 'rebase.backend=apply', 'pull', '--rebase', '../source', 'main')
+    assert r.setup('rev-parse', 'HEAD') == r.setup('-C', '../source', 'rev-parse', 'HEAD')
+    assert b'Fast-forward' in r.setup('reflog', '-1')
+
+
 def pull_options(r):
     seed(r)
     r.setup('checkout', '-qb', 'side')
@@ -2091,6 +2127,36 @@ def push_shallow(r):
     yield step('push', '--porcelain', '../short', 'HEAD:refs/heads/next')
     for peer in ('../short', '../sink'):
         r.setup('-C', peer, 'fsck', '--full', '--strict')
+
+
+def push_receiver(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    r.setup('remote', 'add', 'peer', '../peer')
+    r.setup('config', 'remote.peer.receivepack', 'echo invoked >>receiver.log; git-receive-pack')
+    r.setup('branch', 'both')
+    r.setup('tag', 'both')
+    for src in ('missing', 'main~2:main', 'both'):
+        yield step('push', 'peer', src)
+        assert not (r.root/'receiver.log').exists()
+    yield step('push', '--atomic', '--no-atomic', 'peer', 'main')
+    assert (r.root/'receiver.log').read_bytes() == b'invoked\n'
+    yield step('push', '--receive-pack=git-receive-pack', 'peer', 'main')
+    assert (r.root/'receiver.log').read_bytes() == b'invoked\n'
+
+
+def transfer_usage(r):
+    for name in ('fetch-pack', 'index-pack'):
+        yield step(name, '--git-completion-helper')
+    yield step('remote-http')
+    yield step('send-pack')
+
+
+def send_options(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../peer')
+    yield step('send-pack', '--exec=git-receive-pack', '--verbose', '--atomic', '--no-atomic', '../peer', 'main')
+    yield step('send-pack', '--all', '../peer', 'main')
 
 
 def push_config_mirror(r):
@@ -2675,6 +2741,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'remote.legacy-migrate': legacy_migrate,
          'push.target-hint': push_target_hint,
          'push.config-mirror': push_config_mirror,
+         'push.receiver': push_receiver,
+         'push.send-options': send_options,
+         'transfer.usage': transfer_usage,
+         'pull.apply-forward': pull_apply_forward,
+         'fetch.staged-branch': staged_branch,
+         'fetch.legacy-depth': legacy_depth,
+         'fetch.unadvertised': unadvertised,
          'fetch.detached-upstream': fetch_detached,
          'bundle.revisions': bundle_revisions,
          'bundle.limits': bundle_limits,

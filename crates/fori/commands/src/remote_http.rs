@@ -28,6 +28,10 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
             (url, true)
         }
+        [] => {
+            eprintln!("error: remote-curl: usage: git remote-curl <remote> [<url>]");
+            return Ok(ExitStatus::Failure);
+        }
         _ => return Err(Error::unsupported("remote-http transport commands")),
     };
     let url = url.as_bytes();

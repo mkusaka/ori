@@ -200,7 +200,8 @@ impl<H: HashKind> Task<H> {
         let configured = remote.field(config, b".fetch")?.into_iter().map(super::Spec::fetch).collect::<Result<_>>()?;
         let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
         let request = Request { action: &action, opts, remote: &remote, specs: Vec::new(), configured };
-        let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?;
+        let pending = stage::prepare(&ctx, request, peer, self.wants, self.remote.as_deref(), depth)?
+            .ok_or_else(|| Error::invalid("submodule fetch rejected"))?;
         Ok(Child { repo: ctx.repo, overrides: std::mem::take(&mut ctx.overrides), label: self.label, pending })
     }
 }
@@ -387,7 +388,10 @@ pub(super) fn multiple<H: HashKind>(
             configured,
         };
         let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
-        plans.push(stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)?);
+        let Some(plan) = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? else {
+            return Ok(ExitStatus::Failure);
+        };
+        plans.push(plan);
     }
     let mut out = Vec::new();
     for (plan, name) in plans.into_iter().zip(names) {
@@ -406,16 +410,13 @@ pub(super) fn fetch<H: HashKind>(
     peer: transfer::source::Peer,
     out: &mut Vec<u8>,
 ) -> Result<ExitStatus> {
-    let clear_head = !request.opts.no_head && !request.opts.dry_run && !request.opts.append;
-    let pending = match stage::try_prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? {
-        Ok(pending) => pending,
-        Err(id) => {
-            eprintln!("error: {}", receive::unadvertised(id));
-            if clear_head {
-                fetch_head::<H>(ctx, &[], b"", false)?;
-            }
-            return Ok(ExitStatus::Failure);
+    let clear = !request.opts.dry_run && !request.opts.no_head && !request.opts.append;
+    let url = &request.remote.url;
+    let Some(pending) = stage::prepare::<H>(ctx, request, peer, Vec::new(), None, 0)? else {
+        if clear {
+            super::fetch_head::<H>(ctx, &[], url, false)?;
         }
+        return Ok(ExitStatus::Failure);
     };
     pending.publish(ctx, out)?;
     Ok(ExitStatus::Success)
