@@ -7,13 +7,109 @@ use fori_history::History;
 use fori_odb::ObjectStore;
 use fori_refs::{RefName, RefStore};
 pub(crate) use objects::{Objects, Walk, objects};
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+};
 
 pub(crate) struct Candidate<H: HashKind> {
     pub source: Range<usize>,
     pub dest: Range<usize>,
     pub id: Id<H>,
     pub force: bool,
+}
+
+/// Explicit updates reserve their destinations before patterns are matched.
+/// Matching `:` is the fallback in both directions, regardless of argument order.
+#[derive(Default)]
+pub(crate) struct Patterns<'a> {
+    maps: Vec<Spec<'a>>,
+    matching: Option<Mode>,
+    excluded_names: HashSet<&'a [u8]>,
+    excluded_patterns: Vec<Spec<'a>>,
+}
+
+impl<'a> Patterns<'a> {
+    pub(crate) fn parse<H: HashKind>(&mut self, raw: &'a [u8], delete: bool) -> Result<bool> {
+        let invalid = || Error::invalid(format!("invalid refspec '{}'", String::from_utf8_lossy(raw)));
+        if let Some(source) = raw.strip_prefix(b"^") {
+            if delete {
+                return Err(Error::invalid(format!("invalid refspec ':{}'", String::from_utf8_lossy(raw))));
+            }
+            if source.is_empty() || Id::<H>::from_hex(source).is_some() {
+                return Err(invalid());
+            }
+            let source = if source == b"@" { b"HEAD" } else { source };
+            RefName::check_onelevel_pattern(source).map_err(|_| invalid())?;
+            if source.contains(&b'*') {
+                self.excluded_patterns.push(Spec { source, destination: None, mode: Mode::Exclude });
+            } else {
+                self.excluded_names.insert(source);
+            }
+            return Ok(true);
+        }
+        let value = raw.strip_prefix(b"+").unwrap_or(raw);
+        let mode = if value == raw { Mode::Normal } else { Mode::Force };
+        if value.starts_with(b"^") && !value.contains(&b':') {
+            return Err(invalid());
+        }
+        if value != b":" && !value.contains(&b'*') {
+            return Ok(false);
+        }
+        if delete {
+            return Err(invalid());
+        }
+        if value == b":" {
+            if self.matching.is_none() || mode == Mode::Force {
+                self.matching = Some(mode);
+            }
+        } else if value.contains(&b':') {
+            self.maps.push(Spec::fetch(raw).map_err(|_| invalid())?);
+        } else {
+            RefName::check_onelevel_pattern(value).map_err(|_| invalid())?;
+            self.maps.push(Spec { source: value, destination: Some(value), mode });
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn check_prune(&self) -> Result<()> {
+        if self.maps.iter().any(|spec| {
+            spec.destination != Some(spec.source)
+                && (!spec.source.starts_with(b"refs/") || !spec.destination.is_some_and(|d| d.starts_with(b"refs/")))
+        }) {
+            return Err(Error::unsupported("unqualified prune pattern"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn excluded(&self, name: &[u8]) -> bool {
+        self.excluded_names.contains(name) || self.excluded_patterns.iter().any(|p| p.matches(name))
+    }
+
+    fn mapping(&self, name: &[u8], reverse: bool, out: &mut Vec<u8>) -> Result<Option<(Mode, bool)>> {
+        for &spec in &self.maps {
+            let dst = spec.destination.ok_or_else(|| Error::invalid("missing push destination"))?;
+            let map =
+                if reverse { Spec { source: dst, destination: Some(spec.source), mode: spec.mode } } else { spec };
+            if map.matches(name) {
+                if spec.source == dst {
+                    out.clear();
+                    out.extend_from_slice(name);
+                } else {
+                    map.expand(name, out)?;
+                }
+                return Ok(Some((spec.mode, false)));
+            }
+        }
+        if let Some(mode) = self.matching
+            && name.starts_with(b"refs/heads/")
+        {
+            out.clear();
+            out.extend_from_slice(name);
+            return Ok(Some((mode, true)));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
@@ -180,6 +276,55 @@ impl<H: HashKind> Plan<H> {
         }
     }
 
+    pub(crate) fn patterns(
+        &mut self,
+        refs: &dyn RefStore<H>,
+        remote: &HashMap<&[u8], Id<H>>,
+        patterns: &Patterns<'_>,
+        prune: bool,
+    ) -> Result<()> {
+        // Explicit conflicts are errors even when a later exclusion hides the destination.
+        let mut claimed = HashSet::new();
+        for row in &self.rows {
+            let name = self.name(&row.dest)?;
+            if !claimed.insert(name.to_vec()) {
+                self.errors.push(format!("dst ref {} receives from more than one src", String::from_utf8_lossy(name)));
+            }
+        }
+        if patterns.maps.is_empty() && patterns.matching.is_none() {
+            return Ok(());
+        }
+        let mut mapped = Vec::new();
+        crate::ranges::ref_pages(refs, b"refs/", |page| {
+            for row in page.rows() {
+                if let Some((mode, matching)) = patterns.mapping(row.name, false, &mut mapped)?
+                    && (!matching || remote.contains_key(mapped.as_slice()))
+                    && claimed.insert(mapped.clone())
+                {
+                    self.add(row.name, &mapped, row.id, mode == Mode::Force)?;
+                }
+            }
+            Ok(())
+        })?;
+        if prune {
+            let mut remaining: Vec<_> =
+                remote.keys().copied().filter(|&name| name.starts_with(b"refs/") && !claimed.contains(name)).collect();
+            remaining.sort_unstable();
+            for name in remaining {
+                if patterns.mapping(name, true, &mut mapped)?.is_some()
+                    && refs.read(RefName::qualified(&mapped)?)?.is_none()
+                {
+                    self.add(b"", name, Id::null(), false)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn exclude(&mut self, patterns: &Patterns<'_>) {
+        self.rows.retain(|row| !patterns.excluded(&self.names[row.dest.clone()]));
+    }
+
     pub(crate) fn expand(
         &mut self,
         ctx: &Context<'_>,
@@ -187,47 +332,11 @@ impl<H: HashKind> Plan<H> {
         remote: &HashMap<&[u8], Id<H>>,
         raw: &[u8],
         delete: bool,
-        prune: bool,
     ) -> Result<()> {
         let force = raw.starts_with(b"+");
         let value = raw.strip_prefix(b"+").unwrap_or(raw);
         if delete && (force || value.contains(&b':')) {
             return Err(Error::invalid("invalid deletion refspec"));
-        }
-        if value.contains(&b'*') || value == b":" {
-            if delete {
-                return Err(Error::invalid("wildcard deletion"));
-            }
-            let spec = Spec::fetch(if value == b":" { b"refs/heads/*:refs/heads/*" } else { value })?;
-            if spec.mode == Mode::Exclude {
-                return Err(Error::unsupported("negative push refspec"));
-            }
-            if prune {
-                let Some(source) = spec.destination else { return Err(Error::invalid("missing prune destination")) };
-                if !source.starts_with(b"refs/") || !spec.source.starts_with(b"refs/") {
-                    return Err(Error::unsupported("unqualified prune pattern"));
-                }
-                let reverse = Spec { source, destination: Some(spec.source), mode: Mode::Normal };
-                let mut destinations: Vec<_> = remote.keys().copied().filter(|name| reverse.matches(name)).collect();
-                destinations.sort_unstable();
-                let mut local = Vec::new();
-                for name in destinations {
-                    reverse.expand(name, &mut local)?;
-                    if refs.read(RefName::qualified(&local)?)?.is_none() {
-                        self.add(b"", name, Id::null(), false)?;
-                    }
-                }
-            }
-            let mut dst = Vec::new();
-            return crate::ranges::ref_pages(refs, b"refs/", |page| {
-                for row in page.rows().filter(|r| spec.matches(r.name)) {
-                    spec.expand(row.name, &mut dst)?;
-                    if value != b":" || remote.contains_key(dst.as_slice()) {
-                        self.add(row.name, &dst, row.id, force)?;
-                    }
-                }
-                Ok(())
-            });
         }
         // The source revision may itself contain a colon (HEAD:path).
         let (src, dst) = if delete {

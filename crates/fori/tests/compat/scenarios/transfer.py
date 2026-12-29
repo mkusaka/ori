@@ -2862,6 +2862,156 @@ def push_negotiate(r, wildcard=False):
     yield step('push', '--porcelain', 'up', ':main')
 
 
+def push_count(r, count, *args):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    with TemporaryDirectory() as directory:
+        trace = Path(directory)/'event'
+        r.env['GIT_TRACE2_EVENT'] = str(trace)
+        try:
+            yield step(*args)
+        finally:
+            del r.env['GIT_TRACE2_EVENT']
+        events = map(json.loads, trace.read_bytes().splitlines())
+        written = [int(e['value']) for e in events if e.get('key') == 'write_pack_file/wrote']
+        assert written == [count], written
+
+
+def push_reuse(r):
+    seed(r)
+    r.write('z', b'last\n')
+    r.write('old/file', b'child\n')
+    r.write('old/sub/deep', b'deep\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'boundary')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    r.setup('repack', '-adb')
+    # Look both ways in tree order. The renamed directory is already complete.
+    r.write('b', b'last\n').chmod(0o755)
+    r.write('z', b'first\n')
+    (r.root/'old').rename(r.root/'moved')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'move')
+    yield from push_count(r, 2, 'push', '--porcelain', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    # A blob that is only needed by the intermediate snapshot must still arrive.
+    r.write('temp', b'intermediate\n')
+    r.setup('add', 'temp')
+    r.setup('commit', '-qm', 'middle')
+    r.setup('rm', '-q', 'temp')
+    r.write('extra', b'last\n')
+    r.setup('add', 'extra')
+    r.setup('commit', '-qm', 'final')
+    yield from push_count(r, 5, 'send-pack', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'show', 'main^:temp') == b'intermediate\n'
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_sparse_boundary(r):
+    r.write('first/file', b'first\n')
+    r.write('last/sub/data', b'last\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    # New paths can precede the changed directory that proves peer ownership.
+    r.write('a', b'first\n')
+    r.write('first/new', b'changed\n')
+    r.write('last/new', b'changed\n')
+    r.write('copy/data', b'last\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'reuse across directories')
+    yield from push_count(r, 5, 'push', '--no-thin', '--porcelain', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_late_boundary(r):
+    r.write('a/deep/sub/data', b'old payload\n')
+    r.write('z/sub/data', b'other payload\n')
+    r.write('z/anchor', b'keep\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    # z/sub replaces a different tree before the walk reaches a/deep.
+    # Excluding just the tree ID would still send its children.
+    r.setup('rm', '-qr', 'z/sub')
+    (r.root/'a/deep/sub').rename(r.root/'z/sub')
+    r.write('a/deep/new', b'new payload\n')
+    r.setup('add', '-A')
+    r.setup('commit', '-qm', 'replace')
+    yield from push_count(r, 6, 'push', '--porcelain', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_gitlink_boundary(r):
+    seed(r)
+    data = b'not held by the peer\n'
+    oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+    r.setup('update-index', '--add', '--cacheinfo', '160000', oid, 'nested')
+    r.setup('commit', '-qm', 'gitlink')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    assert r.call(r.git, ['-C', '../sink', 'cat-file', '-e', oid])[0] != 0
+    r.write('regular', data)
+    r.setup('add', 'regular')
+    r.setup('commit', '-qm', 'real blob')
+    yield from push_count(r, 3, 'push', '--porcelain', '../sink', 'main')
+    assert r.setup('-C', '../sink', 'show', 'main:regular') == data
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_offline_reuse(r):
+    seed(r)
+    r.write('dir/name', b'payload\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    r.setup('clone', '-q', '--no-local', '--no-checkout', '--filter=tree:1', '.', '../lazy')
+    r.setup('-C', '../lazy', 'remote', 'set-url', 'origin', '../absent')
+    entries = r.setup('ls-tree', 'HEAD').replace(b'\ta\n', b'\tb\n').replace(b'\tdir\n', b'\tmoved\n')
+    tree = r.setup('-C', '../lazy', 'mktree', '--missing', data=entries).strip().decode()
+    tip = r.setup('-C', '../lazy', 'commit-tree', tree, '-p', 'HEAD', '-m', 'move').strip().decode()
+    r.setup('-C', '../lazy', 'update-ref', 'HEAD', tip)
+    def missing():
+        ids = r.setup('-C', '../lazy', '--no-lazy-fetch', 'rev-list', '--objects', '--missing=print', 'HEAD')
+        return {line[1:] for line in ids.splitlines() if line.startswith(b'?')}
+    expected = set(r.setup('rev-parse', 'HEAD:a', 'HEAD:dir').splitlines())
+    assert missing() == expected
+    yield from push_count(r, 2, '-C', '../lazy', 'push', '--porcelain', '../sink', 'main')
+    assert missing() == expected
+    assert r.setup('-C', '../sink', 'rev-parse', 'main').strip().decode() == tip
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_optional_base(r, tree):
+    r.write('dir/file', b'old data\n'*100)
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('push', '-q', '../sink', 'main')
+    old = r.setup('rev-parse', 'HEAD:dir' if tree else 'HEAD:dir/file').strip().decode()
+    r.write('dir/file', b'old data\n'*99+b'new data\n')
+    r.setup('commit', '-qam', 'change')
+    # Only the receiver still has this old object. Never offer it as a local delta base.
+    path = r.root/'.git/objects'/old[:2]/old[2:]
+    data = path.read_bytes()
+    path.unlink()
+    try:
+        yield step('push', '--porcelain', '../sink', 'main')
+        assert not path.exists()
+    finally:
+        path.write_bytes(data)
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
 def push_bitmaps(r):
     import json
     from pathlib import Path
@@ -2903,6 +3053,84 @@ def push_prune(r):
     yield step('push', '--porcelain', '--prune', 'up', 'refs/heads/*:refs/tmp/*')
     assert r.setup('-C', '../sink', 'for-each-ref', '--format=%(refname)', 'refs/tmp', 'refs/other').splitlines() == [
         b'refs/other/keep', b'refs/tmp/main', b'refs/tmp/topic']
+
+
+def push_exclude(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    for name in ('one', 'two', 'nested/keep', 'drop'):
+        r.setup('branch', 'ours/'+name)
+    source = 'refs/heads/ours/*'
+    mapped = source+':refs/heads/theirs/*'
+    yield step('push', '--porcelain', 'up', source)
+    yield step('push', '--porcelain', 'up', mapped)
+    r.setup('branch', '-d', 'ours/drop', 'ours/nested/keep')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.setup('branch', '-f', 'ours/one')
+    r.setup('branch', '-f', 'ours/two')
+    hook = r.write('.git/hooks/pre-push', b'#!/bin/sh\ncat >updates\n')
+    hook.chmod(0o755)
+    yield step('push', '--atomic', '--porcelain', '--prune', 'up', '^refs/heads/theirs/*/keep', mapped,
+               '^refs/heads/theirs/two', '^refs/heads/ours/one')
+    assert {line.split()[2] for line in (r.root/'updates').read_bytes().splitlines()} == {
+        b'refs/heads/theirs/drop', b'refs/heads/theirs/one'}
+    for name, rev in [('one', 'HEAD'), ('two', 'HEAD^'), ('nested/keep', 'HEAD^')]:
+        tip = r.setup('rev-parse', rev)
+        assert r.setup('-C', '../sink', 'rev-parse', 'theirs/'+name) == tip
+        assert r.setup('rev-parse', 'up/theirs/'+name) == tip
+    assert not r.setup('-C', '../sink', 'for-each-ref', 'refs/heads/theirs/drop')
+    yield step('push', '--porcelain', '--prune', 'up', source, '^refs/heads/ours/nested/keep')
+    assert r.setup('-C', '../sink', 'rev-parse', 'ours/nested/keep') == r.setup('rev-parse', 'HEAD^')
+    assert not r.setup('-C', '../sink', 'for-each-ref', 'refs/heads/ours/drop')
+
+
+def push_matching_exclusions(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    r.setup('push', '-q', 'up', 'main')
+    r.setup('commit', '--allow-empty', '-qm', 'advance')
+    r.setup('config', 'remote.up.receivepack', 'echo ran >>receiver.log; git-receive-pack')
+    for bad in ('^', '^refs/heads/*/*', '^refs/heads/main:dst', '^'+r.setup('rev-parse', 'HEAD').strip().decode()):
+        yield step('push', 'up', 'main', bad)
+        assert not (r.root/'receiver.log').exists()
+    for matching in (':', '+:'):
+        r.setup('config', '--replace-all', 'remote.up.push', matching)
+        r.setup('config', '--add', 'remote.up.push', '^refs/heads/main')
+        yield step('push', '--porcelain', 'up')
+        assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD^')
+    assert (r.root/'receiver.log').read_bytes() == b'ran\nran\n'
+    yield step('send-pack', '--helper-status', '../sink', ':', '^refs/heads/*')
+    r.setup('tag', '-am', 'release', 'release')
+    yield step('push', '--porcelain', '--follow-tags', 'up', 'main', '^refs/tags/*')
+    assert not r.setup('-C', '../sink', 'tag')
+    yield step('push', '--porcelain', 'up', ':main', '^refs/heads/main')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+
+
+def push_pattern_priority(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '-b', 'src/a', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    r.setup('branch', 'src/a')
+    r.setup('branch', 'src/b')
+    r.setup('push', '-q', 'up', 'src/a', 'main:dst/stale')
+    r.setup('commit', '--allow-empty', '-qm', 'explicit')
+    first = 'refs/heads/src/*:refs/heads/dst/*'
+    second = 'refs/heads/src/*:refs/heads/other/*'
+    yield step('push', '--porcelain', '--prune', 'up', ':', first, second, 'main:dst/a', 'main:dst/stale')
+    assert not r.setup('-C', '../sink', 'for-each-ref', 'refs/heads/other')
+    assert r.setup('-C', '../sink', 'rev-parse', 'dst/a', 'dst/b', 'dst/stale') == r.setup(
+        'rev-parse', 'HEAD', 'HEAD^', 'HEAD')
+    yield step('push', '--porcelain', 'up', 'main:x', 'main:x', '^refs/heads/x')
+    r.setup('config', '--add', 'remote.up.push', first)
+    r.setup('config', '--add', 'remote.up.push', '^refs/heads/dst/a')
+    yield step('remote', 'show', 'up')
+    yield step('remote', 'show', '-n', 'up')
+    yield step('send-pack', '--helper-status', '--stdin', '../sink',
+               data=b'refs/heads/src/*:refs/heads/new/*\n^refs/heads/new/a\n^refs/heads/dst/*\n')
+    assert r.setup('-C', '../sink', 'for-each-ref', '--format=%(refname)', 'refs/heads/new') == b'refs/heads/new/b\n'
 
 
 def push_follow(r):
@@ -3301,8 +3529,18 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
          'push.bitmaps': push_bitmaps,
+         'push.reuse': push_reuse,
+         'push.sparse-boundary': push_sparse_boundary,
+         'push.late-boundary': push_late_boundary,
+         'push.gitlink-boundary': push_gitlink_boundary,
+         'push.offline-reuse': push_offline_reuse,
+         'push.optional-tree': lambda r: push_optional_base(r, True),
+         'push.optional-blob': lambda r: push_optional_base(r, False),
          'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
          'push.prune': push_prune,
+         'push.exclude': push_exclude,
+         'push.matching-exclusions': push_matching_exclusions,
+         'push.pattern-priority': push_pattern_priority,
          'push.follow-tags': push_follow,
          'push.progress': push_progress,
          'push.negotiate-glob': lambda r: push_negotiate(r, True), 'push.invalid-family': push_invalid_family,

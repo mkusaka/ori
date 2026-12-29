@@ -224,13 +224,16 @@ fn pushes<H: HashKind>(
     let store = refs::store::<H>(ctx)?;
     let advertised = list.into_iter().flat_map(Listing::advertised).collect();
     let mut plan = transfer::send::Plan::<H>::default();
+    let mut patterns = transfer::send::Patterns::default();
     let objects = ctx.objects::<H>()?;
     let mut graph = ranges::history(ctx, &objects)?;
     for raw in specs {
         let force = raw.starts_with(b"+");
-        let spec = raw.strip_prefix(b"+").unwrap_or(raw);
+        let spec = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"^")).unwrap_or(raw);
         if list.is_some() {
-            plan.expand(ctx, &*store, &advertised, raw, false, false)?;
+            if !patterns.parse::<H>(raw, false)? {
+                plan.expand(ctx, &*store, &advertised, raw, false)?;
+            }
         } else if spec == b":" {
             rows.push((b"(matching)".as_slice(), b"(matching)".as_slice(), force, None));
         } else {
@@ -239,6 +242,8 @@ fn pushes<H: HashKind>(
             rows.push((if src.is_empty() { b"(delete)" } else { src }, parts.next().unwrap_or(src), force, None));
         }
     }
+    plan.patterns(&*store, &advertised, &patterns, false)?;
+    plan.exclude(&patterns);
     for row in &plan.rows {
         let src = plan.name(&row.source)?;
         let dst = plan.name(&row.dest)?;
