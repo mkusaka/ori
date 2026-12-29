@@ -5,6 +5,7 @@ pub(super) mod cruft;
 mod filtered;
 mod islands;
 mod promisor;
+mod retirement;
 mod rollup;
 #[cfg(test)]
 mod tests;
@@ -1173,7 +1174,7 @@ fn geometry<'a, H: HashKind>(
         inventory.extend(catalogs::<H>(&dir.join("pack"))?);
     }
     for (slot, mut pack) in inventory.into_iter().enumerate() {
-        let borrowed = slot >= local;
+        let borrowed = retirement::borrowed(slot, local);
         if borrowed {
             pack.verify()?;
         }
@@ -1202,7 +1203,7 @@ fn geometry<'a, H: HashKind>(
             pack.mark(&mut retained)?;
         } else {
             // Borrowed and kept inputs contribute weight, never retirement authority.
-            packs.push((pack, marked || borrowed));
+            packs.push((pack, retirement::protected(marked, borrowed)));
         }
     }
     packs.sort_by_key(|(pack, _)| pack.catalog.count());
@@ -1210,9 +1211,10 @@ fn geometry<'a, H: HashKind>(
     let cut = split(&weights, factor)?;
     let mut selected = HashSet::new();
     let mut old = Vec::new();
-    for (i, (mut pack, marked)) in packs.into_iter().enumerate() {
-        pack.mark(if i < cut { &mut selected } else { &mut retained })?;
-        if opts.delete && i < cut && !marked {
+    for (i, (mut pack, protected)) in packs.into_iter().enumerate() {
+        let (copy, remove) = retirement::geometric(i, cut, opts.delete, protected);
+        pack.mark(if copy { &mut selected } else { &mut retained })?;
+        if remove {
             pack.verify_source()?;
             old.push(Old::for_expiry(pack)?);
         }
@@ -1762,7 +1764,7 @@ impl<H: HashKind> ReplacementProof<'_, H> {
             }
             Self::Retained { packs, published } => (*packs, Some(*published), None),
         };
-        if packs.iter().any(|p| p.path == source || !p.verified_unchanged()) {
+        if !packs.iter().all(|p| retirement::replacement(p.path == source, || p.verified_unchanged())) {
             return Err(Error::invalid(match self {
                 Self::Repacked { .. } | Self::Promisor { .. } => "replacement changed during repack",
                 Self::Retained { .. } => "remaining packs changed during expiry",
@@ -1811,7 +1813,11 @@ impl<H: HashKind> Old<H> {
         // Each unlink has a separate check, not a transaction. Once the
         // index is gone, require its continued absence instead of its stamp.
         let unpublished = || -> Result<bool> {
-            Ok(proof.current(path)? && Stamp::get(&idx)?.is_none() && Stamp::get(&bitmap)?.is_none())
+            retirement::unpublished(
+                proof.current(path)?,
+                || Ok(Stamp::get(&idx)?.is_none()),
+                || Ok(Stamp::get(&bitmap)?.is_none()),
+            )
         };
         if unpublished()?
             && Stamp::get(&ages)? == self.ages

@@ -127,8 +127,8 @@ These are assumed by every proof and are not repeated in the tables.
 These checks are separate from the fixed `gitcore` list below. The result that counts
 is the Linux run of `compat/verify/run.py` with the indicated ID and its controls.
 The full Linux Proofs run `52602841709` at `579a13c9` passed all 328 proofs and 413
-controls (aggregate job `162796281542`). That revision predates both fori checks;
-it confirms the upgraded toolchain on the previous suite, not F01 or F02.
+controls (aggregate job `162796281542`). That revision predates the fori checks;
+it confirms the upgraded toolchain on the previous suite only.
 
 ### F01 — cruft traversal roots
 
@@ -171,6 +171,37 @@ permission. These callers are inspected, not verified. The proof assumes correct
 marks, timestamps, verification states and callback answers. It does not establish
 object membership, receipt validity, other file guards or atomicity between the last
 check and unlink. Linux confirmation is pending.
+
+### F03 — geometric selection and retirement checks
+
+`compat/verify/fori_retirement.rs` imports the functions in
+`crates/fori/commands/src/repack/retirement.rs`. Verus checks three decisions used
+by `commands/src/repack.rs`:
+
+* `geometry` classifies a pack by inventory slot before sorting. `borrowed` starts
+  at the local count; `protected` covers borrowed and marked packs. After sorting,
+  `geometric` selects ranks strictly below the cut for copying. Only selected local,
+  unmarked packs with retirement enabled qualify for removal. The harness composes
+  these functions for arbitrary inventory positions, ranks and cutoffs.
+* For `Repacked` and `Retained`, `ReplacementProof::current` uses `replacement` for
+  each pack. A matching source path always fails. A different path requires a
+  successful verification callback.
+* After index removal, `Old::retire` calls `unpublished` before removing the pack
+  and again for each applicable sidecar. It requires a current replacement and
+  successful absence checks for the index and bitmap, in that order. A refusal
+  stops the checks; a queried error propagates rather than becoming a refusal.
+
+The callback contracts assume calls are valid when reached. The harness supplies
+arbitrary fixed answers, including errors with copyable payloads; the production
+function is generic over the error type. Controls change the ownership and prefix
+boundaries, drop individual guards, allow self-replacement or swallow an error.
+Rust tests also check that skipped callbacks are not invoked.
+
+The callers and filesystem are not verified. The proof assumes correct inventory,
+marker and verification results, and that sorting preserves each protection flag.
+It does not prove the cut calculation, replacement coverage, path identity beyond
+the supplied comparison, or exclusion of a concurrent writer between a check and
+unlink. Linux confirmation is pending.
 
 ## Properties
 
