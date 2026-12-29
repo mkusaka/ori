@@ -54,6 +54,8 @@ pub struct StoreOptions {
     /// Positive modes add permissions, negative modes replace them.
     pub shared_repository: i32,
     pub delta_cache_bytes: Option<usize>,
+    /// Derive object positions from .idx without consulting .rev. Verification remains strict.
+    pub in_memory_reverse_index: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]

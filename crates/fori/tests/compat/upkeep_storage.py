@@ -1622,7 +1622,7 @@ def check_borrowed_geometry(repo, tool):
     git('verify-pack', str(index))
 
 
-def check_kept_geometry(repo, tool):
+def check_kept_geometry(repo, tool, bitmap=True):
     seed(repo)
     repo.setup('repack', '-ad')
     directory = repo.root / '.git/objects/pack'
@@ -1633,12 +1633,14 @@ def check_kept_geometry(repo, tool):
     repo.setup('add', 'next')
     repo.setup('commit', '-qm', 'next')
     repo.setup('repack', '-d')
-    candidate(repo, tool, 'repack', '-d', '--geometric=2', '--write-midx', '--write-bitmap-index', '--pack-kept-objects')
+    flags = ['--write-midx', '--write-bitmap-index'] if bitmap else []
+    candidate(repo, tool, 'repack', '-d', '--geometric=2', *flags, '--pack-kept-objects')
     assert old == {p: (p.stat().st_ino, p.read_bytes()) for p in old}
     new, = [p for p in directory.glob('*.idx') if p != kept]
     assert len(repo.setup('show-index', data=new.read_bytes()).splitlines()) == len(objects(repo))
-    repo.setup('multi-pack-index', 'verify')
-    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+    if bitmap:
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('rev-list', '--test-bitmap', 'HEAD')
     repo.setup('fsck', '--full')
 
 
@@ -2223,6 +2225,98 @@ def check_loosen(repo, tool):
     assert zlib.decompress(paths[1].read_bytes()) == b'blob 3\0old'
 
 
+def check_pack_loose(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-ad')
+    pack, = (repo.root/'.git/objects/pack').glob('*.pack')
+    marker = pack.with_suffix('.promisor')
+    marker.touch()
+    git('config', 'remote.origin.promisor', 'true')
+    oid = git('hash-object', '-w', '--stdin', data=b'loose').strip()
+    assert pack_members(repo, tool, '--pack-loose-unreachable') == [oid]
+    candidate(repo, tool, 'pack-objects', '--pack-loose-unreachable', 'loose')
+    index, = repo.root.glob('loose-*.idx')
+    assert git('show-index', data=index.read_bytes()).split()[1] == oid
+    assert marker.exists() and pack.exists()
+    git('verify-pack', index.name)
+
+
+def check_repack_walk(repo, tool):
+    seed(repo)
+    git = repo.setup
+    old = git('hash-object', '-w', '--stdin', data=b'old').strip()
+    tree = git('mktree', data=b'100644 blob ' + old + b'\ta\n').strip().decode()
+    git('tag', '-a', '-m', 'tree', 'tree', tree)
+    git('config', 'pack.usePathWalk', 'true')
+    pack_members(repo, tool, '--all')
+    expected = objects(repo)
+    candidate(repo, tool, 'repack', '-adf', '--no-path-walk')
+    candidate(repo, tool, 'repack', '-adfb', '--path-walk')
+    assert objects(repo) == expected and git('cat-file', 'blob', old.decode()) == b'old'
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full')
+
+
+def check_pack_window(repo, tool):
+    seed(repo)
+    data = b''.join(hashlib.sha256(bytes([i])).digest() for i in range(64))
+    for n in range(3):
+        repo.write('a', data + bytes([n]))
+        repo.setup('commit', '-qam', str(n))
+
+    def pack(config, *args):
+        code, out, err = repo.call(tool, ['-c', config, 'pack-objects', '--revs', '--stdout', *args], b'HEAD\n')
+        assert code == 0, err
+        return out
+
+    assert pack('pack.windowMemory=1') == pack('pack.windowMemory=1m', '--window-memory=1')
+    assert len(pack('pack.window=0')) > len(pack('pack.windowMemory=1'))
+    assert pack('pack.compression=0') == pack('pack.compression=9', '--compression=0')
+    code, out, _ = repo.call(tool, ['-c', 'pack.windowMemory=bad', 'pack-objects', '--all', '--stdout'])
+    assert code == 128 and not out
+
+
+def check_cruft_tuning(repo, tool):
+    seed(repo)
+    git = repo.setup
+    oid = git('hash-object', '-w', '--stdin', data=b'unreachable').strip().decode()
+    code, _, err = repo.call(tool, ['-c', 'repack.cruftWindow=bogus', 'repack', '-ad', '--cruft'])
+    assert code and not list((repo.root/'.git/objects/pack').glob('*.pack')), (code, err)
+    candidate(repo, tool, '-c', 'repack.cruftWindow=2', '-c', 'repack.cruftDepth=1',
+              '-c', 'repack.cruftThreads=1', '-c', 'repack.cruftWindowMemory=8k', 'repack', '-d', '--cruft', '--window=3')
+    ages, = (repo.root/'.git/objects/pack').glob('*.mtimes')
+    assert oid.encode() in git('show-index', data=ages.with_suffix('.idx').read_bytes())
+    git('fsck', '--full')
+
+
+def check_stale_pack_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-Ab')
+    directory = repo.root/'.git/objects/pack'
+    bitmap, = directory.glob('pack-*.bitmap')
+    git('commit', '--allow-empty', '-qm', 'next')
+    candidate(repo, tool, 'repack', '-bm')
+    assert not bitmap.exists() and bitmap.with_suffix('.pack').exists()
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full')
+
+
+def check_midx_retune(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adm', '-b')
+    directory = repo.root/'.git/objects/pack'
+    bitmap, = directory.glob('multi-pack-index-*.bitmap')
+    git('commit', '--allow-empty', '-qm', 'next')
+    candidate(repo, tool, 'repack', '-Ad', '--write-midx')
+    assert not bitmap.exists() and (directory/'multi-pack-index').exists()
+    git('multi-pack-index', 'verify')
+    git('fsck', '--full')
+
+
 def check_bitmap_walk(repo, tool):
     seed(repo)
     repo.write('more', b'new')
@@ -2462,6 +2556,33 @@ def check_pack_missing(repo, tool):
     repo.write(f'.git/objects/{name[:2]}/{name[2:]}', b'corrupt')
     status, _, err = repo.call(tool, ['pack-objects', '--revs', '--stdout', '--missing=allow-promisor'], tree)
     assert status == 128 and b'not supported by fori' not in err, err
+
+
+def check_read_reverse(repo, tool):
+    seed(repo)
+    git = repo.setup
+    for i in range(2):
+        repo.write('a', b'delta\n' * 900 + bytes([i]))
+        git('commit', '-qam', str(i))
+    git('-c', 'pack.writeReverseIndex=true', 'repack', '-ad')
+    rev, = (repo.root/'.git/objects/pack').glob('*.rev')
+    ids = git('rev-list', '--objects', '--no-object-names', '--all')
+    commands = [(['cat-file', '--batch-check=%(objectsize:disk) %(deltabase)'], ids),
+                (['for-each-ref', '--format=%(objectsize:disk)'], b''),
+                (['rev-list', '--disk-usage', '--objects', '--all'], b'')]
+    expected = [git(*args, data=data) for args, data in commands]
+    damaged = b'BAD!' + rev.read_bytes()[4:]
+    rev.chmod(0o600)
+    rev.write_bytes(damaged)
+    disabled = ['-c', 'pack.readReverseIndex=false']
+    for (args, data), want in zip(commands, expected):
+        assert repo.call(tool, disabled + args, data) == (0, want, b''), args
+        code, out, err = repo.call(tool, args, data)
+        assert code == 0 and out == want and b'unknown signature' in err, (args, code, out, err)
+    code, _, err = repo.call(tool, disabled + ['fsck', '--full'])
+    assert code == 1 and b'unknown signature' in err and rev.read_bytes() == damaged
+    code, out, _ = repo.call(tool, ['-c', 'pack.readReverseIndex=bad', 'cat-file', '-p', 'HEAD'])
+    assert code == 128 and not out
 
 
 def check_optional_reverse(repo, tool):
@@ -2891,6 +3012,12 @@ def main():
                   'snapshot-bitmap',
                   'loosen',
                   'bitmap-walk',
+                  'repack-walk',
+                  'pack-loose',
+                  'cruft-tuning',
+                  'pack-window',
+                  'midx-retune',
+                  'stale-pack-bitmap',
                   'pack-sources', 'pack-missing', 'pack-filters', 'pack-follow', 'incremental-midx', 'named-bitmap', 'wire-filters',
                   'layer-bitmap',
                   'tree-checkout',
@@ -2910,6 +3037,7 @@ def main():
                   'tiny-gc',
                   'resurrected',
                   'kept-geometry',
+                  'kept-geometry-plain',
                   'pack-tasks',
                   'import-rollup',
                   'import-sources',
@@ -2922,6 +3050,7 @@ def main():
                   'pack-v3',
                   'pack-damage',
                   'fsck-type',
+                  'read-reverse',
                   'optional-reverse',
                   'fsck-reverse',
                   'damage-status',
@@ -2972,6 +3101,8 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'read-reverse':
+                check_read_reverse(repo, args.fori.resolve())
             elif case == 'optional-reverse':
                 check_optional_reverse(repo, args.fori.resolve())
             elif case == 'fsck-reverse':
@@ -3032,6 +3163,8 @@ def main():
                 check_tiny_gc(repo, args.fori.resolve())
             elif case == 'resurrected':
                 check_resurrected(repo, args.fori.resolve())
+            elif case == 'kept-geometry-plain':
+                check_kept_geometry(repo, args.fori.resolve(), bitmap=False)
             elif case == 'kept-geometry':
                 check_kept_geometry(repo, args.fori.resolve())
             elif case == 'pack-tasks':
@@ -3058,6 +3191,18 @@ def main():
                 check_snapshot_bitmap(repo, args.fori.resolve())
             elif case == 'loosen':
                 check_loosen(repo, args.fori.resolve())
+            elif case == 'pack-loose':
+                check_pack_loose(repo, args.fori.resolve())
+            elif case == 'repack-walk':
+                check_repack_walk(repo, args.fori.resolve())
+            elif case == 'pack-window':
+                check_pack_window(repo, args.fori.resolve())
+            elif case == 'cruft-tuning':
+                check_cruft_tuning(repo, args.fori.resolve())
+            elif case == 'stale-pack-bitmap':
+                check_stale_pack_bitmap(repo, args.fori.resolve())
+            elif case == 'midx-retune':
+                check_midx_retune(repo, args.fori.resolve())
             elif case == 'bitmap-walk':
                 check_bitmap_walk(repo, args.fori.resolve())
             elif case == 'pack-sources':

@@ -69,12 +69,14 @@ fn lookup<H: HashKind>(v2: bool) -> Test {
     let damaged = dir.join("display.pack");
     fs::write(damaged.with_extension("rev"), b"RIDX")?;
     let display = Index::<H>::open(damaged, &path)?.ok_or("missing index")?;
-    assert_eq!(display.storage_position(pos, Some(|_| ()))?, (row as usize, Some(pos + 32)));
-    assert_eq!(display.storage_position(pos + 32, Some(|_| ()))?.0, row as usize - 1);
-    assert!(display.storage_position(pos, None).is_err());
+    assert_eq!(display.storage_position(pos, false, Some(|_| ()))?, (row as usize, Some(pos + 32)));
+    assert_eq!(display.storage_position(pos + 32, false, Some(|_| ()))?.0, row as usize - 1);
+    assert!(display.storage_position(pos, false, None).is_err());
     assert!(display.reverse().is_err());
     let eager = Index::<H>::parse(pack, raw.clone())?;
     eager.verify_names()?;
+    assert_eq!(eager.storage_position(pos, true, None)?, (row as usize, Some(pos + 32)));
+    assert!(eager.rev.get().is_none());
     for damage in 0..3 {
         let mut broken = raw.clone();
         broken.truncate(broken.len() - 2 * H::LEN);

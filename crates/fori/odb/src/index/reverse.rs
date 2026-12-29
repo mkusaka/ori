@@ -82,7 +82,15 @@ impl<H: HashKind> Index<H> {
     }
     /// Display lookups can derive physical order after a damaged sidecar.
     /// Keep this separate from strict lookups, as for fsck diagnostics.
-    pub(crate) fn storage_position(&self, pos: u64, report: Option<fn(&str)>) -> Result<(usize, Option<u64>)> {
+    pub(crate) fn storage_position(
+        &self,
+        pos: u64,
+        in_memory: bool,
+        report: Option<fn(&str)>,
+    ) -> Result<(usize, Option<u64>)> {
+        if in_memory {
+            return Self::position(self.order(true)?, pos);
+        }
         if report.is_some()
             && let Some(order) = self.display_order.get()
         {

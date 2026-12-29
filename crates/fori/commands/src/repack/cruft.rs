@@ -221,8 +221,11 @@ impl<H: HashKind> Cruft<H> {
         Ok(Self { ids: Vec::new(), data })
     }
 
-    pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
-        let dir = path.parent().ok_or_else(invalid)?;
+    pub(super) fn rows(&self) -> Vec<u8> {
+        self.data.clone()
+    }
+
+    pub(super) fn existing(&mut self, path: &Path, id: Id<H>) -> Result<Option<Stamp>> {
         self.data.extend_from_slice(id.as_bytes());
         self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());
         if let Some(stamp) = Stamp::get(path)? {
@@ -230,10 +233,18 @@ impl<H: HashKind> Cruft<H> {
                 && fs::read(path).map_err(|e| Error::io("read", path, e))? == self.data
                 && stamp.matches(path)
             {
-                return Ok(stamp);
+                return Ok(Some(stamp));
             }
             // A peer can advance ages between any stamp check and rename.
             return Err(Error::invalid("existing cruft ages differ"));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn publish(&mut self, path: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
+        let dir = path.parent().ok_or_else(invalid)?;
+        if let Some(stamp) = self.existing(path, id)? {
+            return Ok(stamp);
         }
         let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
         temp.write_all(&self.data).map_err(|e| Error::io("write", path, e))?;

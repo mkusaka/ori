@@ -89,6 +89,8 @@ impl<H: HashKind> ObjectStore<H> {
 #[derive(Clone, Debug)]
 pub struct PackOptions {
     pub window: usize,
+    /// Per-worker retained delta bases, additionally capped by the producer.
+    pub window_memory: usize,
     pub depth: usize,
     pub threads: usize,
     pub compression: i32,
@@ -107,6 +109,7 @@ impl Default for PackOptions {
     fn default() -> Self {
         Self {
             window: 10,
+            window_memory: 0,
             depth: 50,
             threads: 0,
             compression: -1,
@@ -356,7 +359,11 @@ impl<H: HashKind> Window<H> {
         } else if reader.is_some() && data.capacity() <= 65536 {
             self.spare = data;
         }
-        while self.bases.len() > options.window || self.bytes > 64 << 20 {
+        // Git keeps one candidate even above windowMemory; the hard cap still applies.
+        while self.bases.len() > options.window
+            || self.bytes > 64 << 20
+            || (options.window_memory != 0 && self.bases.len() > 1 && self.bytes > options.window_memory)
+        {
             let old = self.bases.pop_front().ok_or_else(invalid)?;
             self.bytes -= old.bytes();
             if reader.is_some() && old.data.capacity() <= 65536 {

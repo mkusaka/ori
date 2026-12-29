@@ -30,7 +30,7 @@ impl<H: HashKind> ObjectStore<H> {
         options: &ReceiveOptions,
         prior: &[&PackIndex<H>],
     ) -> Result<RepackReceipt<H>> {
-        self.install_repack_bounded(ids, pack, options, prior, 0, None)?.ok_or_else(invalid)
+        self.install_repack_bounded(ids, pack, options, (prior, None), 0, |_| Ok(None))?.ok_or_else(invalid)
     }
 
     /// Return None before publication when the encoded pack needs splitting.
@@ -40,9 +40,9 @@ impl<H: HashKind> ObjectStore<H> {
         ids: &[Id<H>],
         pack: &PackOptions,
         options: &ReceiveOptions,
-        prior: &[&PackIndex<H>],
+        sources: (&[&PackIndex<H>], Option<&super::RepackBlobs<H>>),
         limit: u64,
-        blobs: Option<&super::RepackBlobs<H>>,
+        ages: impl FnOnce(Id<H>) -> Result<Option<Vec<u8>>>,
     ) -> Result<Option<RepackReceipt<H>>> {
         if pack.thin
             || options.explicit_keep
@@ -58,6 +58,7 @@ impl<H: HashKind> ObjectStore<H> {
         {
             return Err(Error::invalid("invalid repack installation options"));
         }
+        let (prior, blobs) = sources;
         let mut temp = self.pack_temp()?;
         let sink = BufWriter::with_capacity(65536, &mut temp);
         let result =
@@ -74,10 +75,11 @@ impl<H: HashKind> ObjectStore<H> {
         // Hold the producer inode through link and temporary-name removal. A
         // canonical file adopted instead cannot share this live inode number.
         let pinned = File::open(temp.path()).map_err(stat)?;
+        let ages = ages(result.checksum)?;
         let build = || {
             let _build = fori_core::trace::region("fori-repack", "index-build");
             let fingerprint = RepackReceipt::fingerprint(&rows);
-            Ok((fingerprint, build_sidecars(rows, result.checksum, temp.path(), options)?))
+            Ok((fingerprint, build_sidecars(rows, result.checksum, temp.path(), options, ages)?))
         };
         let mut publication = options.clone();
         let (fingerprint, files) =

@@ -445,7 +445,7 @@ fn sidecars(dir: &Path) -> Result<Vec<(std::path::PathBuf, Stamp)>> {
 
 // Snapshot before writing, then reacquire after publication. A new sidecar,
 // a changed MIDX or an incremental writer ends permission to clean up.
-fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files: Vec<(std::path::PathBuf, Stamp)>) {
+pub(super) fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files: Vec<(std::path::PathBuf, Stamp)>) {
     use std::io::{Seek, SeekFrom};
     if files.is_empty() {
         return;
@@ -469,6 +469,11 @@ fn cleanup_sidecars<H: HashKind>(dir: &Path, installed: Stamp, files: Vec<(std::
             || !matches!(Stamp::get(&chain.with_extension("lock")), Ok(None))
         {
             return;
+        }
+        if old.file_name().is_some_and(|name| name.as_bytes().starts_with(b"pack-"))
+            && ["keep", "promisor"].iter().any(|ext| !matches!(Stamp::get(&old.with_extension(ext)), Ok(None)))
+        {
+            continue;
         }
         if stamp.matches(&old) {
             let _ = fs::remove_file(old);
@@ -850,6 +855,8 @@ fn repack_options(ctx: &Context<'_>) -> Result<PackOptions> {
         threads: storage.pack_threads.unwrap_or(0),
         delta_base_offset: cfg.boolean("repack.usedeltabaseoffset", true)?,
         window: usize::try_from(cfg.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?,
+        window_memory: usize::try_from(cfg.integer("pack.windowmemory", 0)?)
+            .map_err(|_| Error::invalid("pack.windowMemory"))?,
         depth: usize::try_from(cfg.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?,
         ..Default::default()
     })

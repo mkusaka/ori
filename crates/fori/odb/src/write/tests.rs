@@ -37,6 +37,19 @@ fn blob_pages_keep_order_and_publish_only_on_commit() -> std::result::Result<(),
 }
 
 #[test]
+fn private_directory_cleanup_warns_only_for_a_leftover() -> Result<()> {
+    let file = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
+    let path = file.path().to_owned();
+    let mut warnings = Vec::new();
+    remove_private_dir(&path, &mut warnings);
+    assert!(warnings.starts_with(b"warning: unable to remove '"));
+    drop(file);
+    remove_private_dir(&path, &mut warnings);
+    assert_eq!(String::from_utf8_lossy(&warnings).lines().count(), 1);
+    Ok(())
+}
+
+#[test]
 fn pruned_fanout() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let guard = TempFile::new(&std::env::temp_dir(), FileMode::Private)?;
     let mut root = guard.path().as_os_str().to_owned();
