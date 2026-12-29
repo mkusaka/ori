@@ -104,17 +104,17 @@ pub(super) fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match ctx.repo.layout.format {
+        Format::Sha1 => parse::<Sha1>(ctx, args),
+        Format::Sha256 => parse::<Sha256>(ctx, args),
+    }
+}
+
+fn parse<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     // The single object-name query needs neither a pending argument nor
     // output buffering. Unborn HEAD still needs DWIM and path diagnostics.
     if matches!(args,[name] if name == "HEAD") || matches!(args,[verify,name] if verify=="--verify" && name=="HEAD") {
-        let head = match ctx.repo.layout.format {
-            Format::Sha1 => {
-                revision::initial_head(ctx, &*revision::refs::<Sha1>(&ctx.repo.layout)?)?.id.map(|id| id.hex())
-            }
-            Format::Sha256 => {
-                revision::initial_head(ctx, &*revision::refs::<Sha256>(&ctx.repo.layout)?)?.id.map(|id| id.hex())
-            }
-        };
+        let head = revision::initial_head(ctx, &*revision::refs::<H>(&ctx.repo.layout)?)?.id.map(|id| id.hex());
         if let Some(hex) = head {
             ctx.line(hex.as_bytes())?;
             return Ok(ExitStatus::Success);
@@ -131,7 +131,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut short = None;
     let mut pending = None;
     let mut fallback: Option<&[u8]> = None;
-    let (mut sha1_index, mut sha256_index) = (Lookup::default(), Lookup::default());
+    let mut lookup = Lookup::<H>::default();
+    let mut multiple = false;
+    let mut symbolic = false;
     let separator = args.iter().any(|arg| arg == "--");
     let mut paths = false;
     let mut output_prefix = None;
@@ -165,8 +167,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 }
             }
             b"--" | b"--end-of-options" => {
-                if let Some(spec) = fallback.take() {
-                    emit_default(ctx, spec, short, names, &mut |v| select.revision(&mut output, v, negate))?;
+                if (!select.no_revs || !select.no_flags || (arg == "--" && args.len() != 0))
+                    && let Some(spec) = fallback.take()
+                {
+                    emit_default::<H>(ctx, spec, short, names, &mut |v| select.revision(&mut output, v, negate))?;
                 }
                 if select.separator() {
                     select.show(&mut output, arg.as_bytes());
@@ -219,13 +223,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     return Ok(ExitStatus::Negative);
                 }
                 let mut emit = |value: &[u8], negative| {
+                    if select.no_revs {
+                        return;
+                    }
                     fallback = None;
                     select.revision(&mut output, value, negative != negate);
                 };
-                match layout.format {
-                    Format::Sha1 => group_refs::<Sha1>(ctx, group, names, &exclusions, &mut emit)?,
-                    Format::Sha256 => group_refs::<Sha256>(ctx, group, names, &exclusions, &mut emit)?,
-                }
+                let (mode, width) = if select.no_revs { (Names::Id, None) } else { (names, short) };
+                group_refs::<H>(ctx, group, mode, width, &exclusions, &mut emit)?;
                 exclusions = crate::ranges::groups::Exclusions::default();
             }
             b"--prefix" => {
@@ -246,8 +251,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     String::from_utf8_lossy(mode)
                 )));
             }
-            b"--symbolic" => names = Names::Symbolic,
-            b"--symbolic-full-name" => names = Names::Full,
+            b"--symbolic" | b"--symbolic-full-name" => {
+                symbolic = true;
+                if !matches!(names, Names::Loose | Names::Abbrev) {
+                    names = if arg == "--symbolic" { Names::Symbolic } else { Names::Full };
+                }
+            }
             b"--abbrev-ref" if !ctx.repo.config.boolean("core.warnambiguousrefs", true)? => names = Names::Loose,
             b"--abbrev-ref" | b"--abbrev-ref=strict" => names = Names::Abbrev,
             b"--abbrev-ref=loose" => names = Names::Loose,
@@ -279,10 +288,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         .shared_base()
                         .map(|base| ctx.repo.layout.git_dir.join(format!("sharedindex.{}", base.checksum()))))
                 }
-                let path = match layout.format {
-                    Format::Sha1 => shared::<Sha1>(ctx)?,
-                    Format::Sha256 => shared::<Sha256>(ctx)?,
-                };
+                let path = shared::<H>(ctx)?;
                 if let Some(path) = path {
                     if absolute == Some(true) {
                         line(path.as_os_str().as_bytes());
@@ -298,7 +304,18 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
                 select.verify();
                 verify = true;
-                short = Some(bytes.strip_prefix(b"--short=").map(revision::number).transpose()?);
+                short = Some(bytes.strip_prefix(b"--short=").map(|raw| {
+                    // Git assigns the decimal strtoul prefix to a signed int before clamping.
+                    let raw = raw.trim_ascii_start();
+                    let digits = raw.strip_prefix(b"+").or_else(|| raw.strip_prefix(b"-")).unwrap_or(raw);
+                    let width = digits
+                        .iter()
+                        .take_while(|c| c.is_ascii_digit())
+                        .try_fold(0u64, |n, c| n.checked_mul(10)?.checked_add(u64::from(c - b'0')))
+                        .map(|n| if raw.starts_with(b"-") { n.wrapping_neg() } else { n })
+                        .unwrap_or(u64::MAX) as i32;
+                    (width.max(4) as usize).min(2 * H::LEN)
+                }));
             }
             b"--git-dir" => {
                 let path = if let Some(dir) = &ctx.git_dir {
@@ -431,13 +448,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             bytes if bytes.starts_with(b"--disambiguate=") => {
                 let prefix = bytes.strip_prefix(b"--disambiguate=").unwrap_or_default();
-                let mut emit = |value: &[u8]| {
-                    fallback = None;
-                    select.revision(&mut output, value, negate);
-                };
-                match layout.format {
-                    Format::Sha1 => matching::<Sha1>(ctx, prefix, &mut emit)?,
-                    Format::Sha256 => matching::<Sha256>(ctx, prefix, &mut emit)?,
+                let store = ctx.objects::<H>()?;
+                for id in revision::ambiguity::candidates(&store, prefix)? {
+                    if !select.no_revs {
+                        fallback = None;
+                        select.revision(&mut output, &object_name(ctx, &store, id, short)?, negate);
+                    }
                 }
             }
             bytes if let Some(mode) = bytes.strip_prefix(b"--abbrev-ref=") => {
@@ -453,83 +469,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             _ => {
                 let spec = arg.as_bytes();
-                if !verify
-                    && !spec.contains(&b':')
-                    && spec != b".."
-                    && let Some(i) = spec.windows(2).position(|w| w == b"..")
-                {
-                    let (left, tail) = spec.split_at(i);
-                    fallback = None;
-                    let right = tail.strip_prefix(b"..").unwrap_or_default();
-                    let symmetric = right.starts_with(b".");
-                    let right = right.strip_prefix(b".").unwrap_or(right);
-                    let left = if left.is_empty() { b"HEAD" } else { left };
-                    let right = if right.is_empty() { b"HEAD" } else { right };
-                    for (name, exclude) in [(right, negate), (left, negate == symmetric)] {
-                        let value = resolve(ctx, name, short, names, Hint::Committish, !quiet)?;
-                        select.revision(&mut output, &value, exclude);
-                    }
-                    if symmetric {
-                        let mut emit = |value: &[u8]| select.revision(&mut output, value, !negate);
-                        match layout.format {
-                            Format::Sha1 => bases::<Sha1>(ctx, left, right, &mut emit)?,
-                            Format::Sha256 => bases::<Sha256>(ctx, left, right, &mut emit)?,
-                        }
-                    }
-                    continue;
-                }
-                if !verify && !spec.contains(&b':') && !spec.starts_with(b"^") {
-                    let selected = crate::ranges::parent_range(spec)?;
-                    if let Some(name) = selected
-                        .map(|(name, _)| name)
-                        .or_else(|| spec.strip_suffix(b"^!"))
-                        .or_else(|| spec.strip_suffix(b"^@"))
-                    {
-                        let count = match layout.format {
-                            Format::Sha1 => parent_count::<Sha1>(ctx, name)?,
-                            Format::Sha256 => parent_count::<Sha256>(ctx, name)?,
-                        };
-                        if selected.is_some_and(|(_, i)| i >= count) {
-                            return Err(Error::invalid("invalid parent number"));
-                        }
-                        let exclude = !spec.ends_with(b"^@");
-                        let mut emit = |name: &[u8], negative: bool, mode| -> Result<()> {
-                            fallback = None;
-                            let value = resolve(ctx, name, short, mode, Hint::Committish, !quiet)?;
-                            select.revision(&mut output, &value, negative != negate);
-                            Ok(())
-                        };
-                        if exclude {
-                            emit(name, false, names)?;
-                        }
-                        // Generated parents have no ref name unless symbolic spelling was requested.
-                        let parent_mode = match names {
-                            Names::Abbrev | Names::Loose => Names::Id,
-                            other => other,
-                        };
-                        for i in 0..count {
-                            if selected.is_none_or(|(_, index)| index == i) {
-                                emit(&[name, format!("^{}", i + 1).as_bytes()].concat(), exclude, parent_mode)?;
-                            }
-                        }
-                        continue;
-                    }
-                }
                 let arg_spec = spec.strip_prefix(b"^").unwrap_or(spec);
-                let resolved = match ctx.repo.layout.format {
-                    Format::Sha1 => render::<Sha1>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha1_index),
-                    Format::Sha256 => {
-                        render::<Sha256>(ctx, arg_spec, short, names, Hint::Any, !quiet, &mut sha256_index)
+                let expanded = expand::<H>(ctx, spec, names, symbolic, short, !quiet, |value, negative| {
+                    if !select.no_revs {
+                        fallback = None;
+                        select.revision(&mut output, value, negative != negate);
                     }
+                });
+                let resolved = match expanded {
+                    Ok(true) => continue,
+                    Ok(false) => lookup.resolve(ctx, arg_spec, Hint::Any, !quiet),
+                    Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
+                        Err(Error::invalid("Needed a single revision"))
+                    }
+                    Err(e) => return Err(e),
                 };
                 let value = match resolved.or_else(|err| {
                     if short.is_some() || names != Names::Id || !matches!(err.reason(), fori_core::Reason::Missing(_)) {
                         return Err(err);
                     }
-                    match ctx.repo.layout.format {
-                        Format::Sha1 => cached_ancestor::<Sha1>(ctx, spec, err, verify),
-                        Format::Sha256 => cached_ancestor::<Sha256>(ctx, spec, err, verify),
-                    }
+                    cached_ancestor::<H>(ctx, spec, err, verify).map(|rev| (rev, false))
                 }) {
                     Ok(value) => value,
                     Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
@@ -557,7 +516,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                             return Err(Error::invalid(format!("bad revision '{}'", arg.to_string_lossy())));
                         }
                         if let Some(default) = fallback.take() {
-                            emit_default(ctx, default, short, names, &mut |v| select.revision(&mut output, v, negate))?;
+                            emit_default::<H>(ctx, default, short, names, &mut |v| {
+                                select.revision(&mut output, v, negate)
+                            })?;
                         }
                         paths = true;
                         if !select.files() {
@@ -580,10 +541,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                         }
                         let mut parts = spec.splitn(2, |&b| b == b':');
                         if let (Some(name), Some(path)) = (parts.next(), parts.next()) {
-                            let diagnosis = match ctx.repo.layout.format {
-                                Format::Sha1 => diagnose::<Sha1>(ctx, name, path, sha1_index.index.as_ref()),
-                                Format::Sha256 => diagnose::<Sha256>(ctx, name, path, sha256_index.index.as_ref()),
-                            };
+                            let diagnosis = diagnose::<H>(ctx, name, path, lookup.index.as_ref());
                             if diagnosis
                                 .as_ref()
                                 .is_err_and(|err| matches!(err.reason(), fori_core::Reason::Invalid(_)))
@@ -596,57 +554,51 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     Err(e) => return Err(e),
                 };
-                fallback = None;
                 let negative = spec.starts_with(b"^");
                 if verify {
-                    if pending.replace((value, negative, arg_spec)).is_some() {
-                        ctx.out.write_all(&output).map_err(crate::output_error)?;
-                        if quiet {
-                            return Ok(ExitStatus::Failure);
-                        }
-                        return Err(Error::invalid("Needed a single revision"));
-                    }
-                } else {
-                    select.revision(&mut output, &value, negative != negate);
+                    // Options after the argument still affect rendering and failure status.
+                    multiple |= pending.replace((value, negative, arg_spec)).is_some();
+                } else if !select.no_revs {
+                    fallback = None;
+                    let rendered = render(ctx, arg_spec, value, short, names)?;
+                    select.revision(&mut output, &rendered, negative != negate);
                 }
             }
         }
     }
-    if pending.is_none()
-        && let Some(spec) = fallback
-    {
-        emit_default(ctx, spec, short, names, &mut |value| {
-            if verify {
-                pending = Some((value.to_vec(), false, spec));
-            } else {
-                select.revision(&mut output, value, negate);
-            }
+    let mut valid = false;
+    if let Some((value, negative, original)) = pending {
+        valid = !multiple;
+        if valid && !select.no_revs {
+            let rendered = render(ctx, original, value, short, names)?;
+            select.revision(&mut output, &rendered, negative != negate);
+        }
+    } else if let Some(spec) = fallback {
+        emit_default::<H>(ctx, spec, short, names, &mut |value| {
+            valid = true;
+            select.revision(&mut output, value, negate);
         })?;
     }
-    if verify {
-        let Some((value, negative, original)) = pending else {
-            ctx.out.write_all(&output).map_err(crate::output_error)?;
-            if quiet {
-                return Ok(ExitStatus::Failure);
-            }
-            return Err(Error::invalid("Needed a single revision"));
-        };
-        let value = if names == Names::Symbolic { original } else { &value };
-        select.revision(&mut output, value, negative != negate);
+    if verify && !valid {
+        ctx.out.write_all(&output).map_err(crate::output_error)?;
+        if quiet {
+            return Ok(ExitStatus::Failure);
+        }
+        return Err(Error::invalid("Needed a single revision"));
     }
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(ExitStatus::Success)
 }
 
-fn emit_default(
+fn emit_default<H: HashKind>(
     ctx: &Context<'_>,
     spec: &[u8],
     short: Option<Option<usize>>,
     names: Names,
     line: &mut impl FnMut(&[u8]),
 ) -> Result<()> {
-    match resolve(ctx, spec, short, names, Hint::Any, false) {
-        Ok(value) => line(&value),
+    match Lookup::<H>::default().resolve(ctx, spec, Hint::Any, false) {
+        Ok(rev) => line(&render(ctx, spec, rev, short, names)?),
         Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(_)) => (),
         Err(e) => return Err(e),
     }
@@ -657,10 +609,12 @@ fn group_refs<H: HashKind>(
     ctx: &Context<'_>,
     group: &[u8],
     names: Names,
+    short: Option<Option<usize>>,
     exclusions: &crate::ranges::groups::Exclusions,
     line: &mut impl FnMut(&[u8], bool),
 ) -> Result<()> {
     let store = revision::refs::<H>(&ctx.repo.layout)?;
+    let objects = if names == Names::Id && short.is_some() { Some(ctx.objects::<H>()?) } else { None };
     let mut parts = group.splitn(2, |&b| b == b'=');
     let group = parts.next().unwrap_or_default();
     let glob = parts.next();
@@ -677,6 +631,7 @@ fn group_refs<H: HashKind>(
                     continue;
                 }
                 let value = match names {
+                    Names::Id if let Some(store) = &objects => object_name(ctx, store, row.id, short)?,
                     Names::Id => row.id.hex().as_bytes().to_vec(),
                     Names::Symbolic => name.to_vec(),
                     _ => output::group_name(
@@ -799,26 +754,87 @@ fn is_path(ctx: &Context<'_>, arg: &[u8], prefixed: bool) -> bool {
     std::fs::symlink_metadata(base.join(std::ffi::OsStr::from_bytes(arg))).is_ok()
 }
 
-fn bases<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], line: &mut impl FnMut(&[u8])) -> Result<()> {
+// Range expansions are immediate output, not candidates for --verify. Resolve
+// each endpoint once so the printed tips and their ancestry cannot disagree.
+fn expand<H: HashKind>(
+    ctx: &Context<'_>,
+    spec: &[u8],
+    names: Names,
+    symbolic: bool,
+    short: Option<Option<usize>>,
+    report: bool,
+    mut emit: impl FnMut(&[u8], bool),
+) -> Result<bool> {
+    if spec.contains(&b':') || spec == b".." || spec.starts_with(b"^") {
+        return Ok(false);
+    }
+    let mut lookup = Lookup::<H>::default();
+    if let Some(i) = spec.windows(2).position(|w| w == b"..") {
+        let (left, tail) = spec.split_at(i);
+        let right = &tail[2..];
+        let symmetric = right.starts_with(b".");
+        let right = right.strip_prefix(b".").unwrap_or(right);
+        let left = if left.is_empty() { b"HEAD" } else { left };
+        let right = if right.is_empty() { b"HEAD" } else { right };
+        let a = lookup.resolve(ctx, left, Hint::Committish, report)?;
+        let b = lookup.resolve(ctx, right, Hint::Committish, report)?;
+        let (first, second) = (a.0.id, b.0.id);
+        emit(&render(ctx, right, b, short, names)?, false);
+        emit(&render(ctx, left, a, short, names)?, !symmetric);
+        if symmetric {
+            let store = ctx.objects::<H>()?;
+            let mut history = crate::ranges::history(ctx, &store)?;
+            let peel =
+                |id| crate::ranges::peel(&store, id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"));
+            for id in history.merge_bases(peel(first)?, &[peel(second)?])? {
+                emit(&object_name(ctx, &store, id, short)?, true);
+            }
+        }
+        return Ok(true);
+    }
+    let selected = crate::ranges::parent_range(spec)?;
+    let Some(name) =
+        selected.map(|(name, _)| name).or_else(|| spec.strip_suffix(b"^!")).or_else(|| spec.strip_suffix(b"^@"))
+    else {
+        return Ok(false);
+    };
+    let rev = lookup.resolve(ctx, name, Hint::Committish, report)?;
     let store = ctx.objects::<H>()?;
+    let tip =
+        crate::ranges::peel(&store, rev.0.id, &mut Vec::new())?.ok_or_else(|| Error::invalid("expected commit"))?;
     let mut history = crate::ranges::history(ctx, &store)?;
-    let left = crate::ranges::commit(ctx, &store, a)?;
-    let right = crate::ranges::commit(ctx, &store, b)?;
-    for id in history.merge_bases(left, &[right])? {
-        line(id.hex().as_bytes());
+    let pos = history.position(tip)?;
+    let parents = history.get(pos)?.parents.to_vec();
+    if selected.is_some_and(|(_, i)| i >= parents.len()) {
+        return Err(Error::invalid("invalid parent number"));
     }
-    Ok(())
-}
-
-fn matching<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], line: &mut impl FnMut(&[u8])) -> Result<()> {
-    for id in revision::ambiguity::candidates(&ctx.objects::<H>()?, prefix)? {
-        line(id.hex().as_bytes());
+    let exclude = !spec.ends_with(b"^@");
+    if exclude {
+        emit(&render(ctx, name, rev, short, names)?, false);
     }
-    Ok(())
+    for (i, parent) in parents.into_iter().enumerate() {
+        if selected.is_some_and(|(_, index)| index != i) {
+            continue;
+        }
+        if names == Names::Symbolic {
+            emit(&[name, format!("^{}", i + 1).as_bytes()].concat(), exclude);
+        } else if symbolic {
+            // A generated parent has no full ref name but still consumes the default.
+            emit(b"", exclude);
+        } else {
+            emit(&object_name(ctx, &store, history.id(parent)?, short)?, exclude);
+        }
+    }
+    Ok(true)
 }
 // Only rev-parse's display path may recover a missing intermediate commit
 // from a stale graph. Keep the shared resolver strict for mutating callers.
-fn cached_ancestor<H: HashKind>(ctx: &Context<'_>, spec: &[u8], err: Error, verify: bool) -> Result<Vec<u8>> {
+fn cached_ancestor<H: HashKind>(
+    ctx: &Context<'_>,
+    spec: &[u8],
+    err: Error,
+    verify: bool,
+) -> Result<revision::Revision<H>> {
     let fori_core::Reason::Missing(missing) = err.reason() else { return Err(err) };
     let Some(at) = spec.iter().position(|b| matches!(b, b'~' | b'^')) else { return Err(err) };
     let (base, suffix) = spec.split_at(at);
@@ -865,29 +881,7 @@ fn cached_ancestor<H: HashKind>(ctx: &Context<'_>, spec: &[u8], err: Error, veri
     if !recovered {
         return Err(err);
     }
-    Ok(history.id(pos)?.hex().as_bytes().to_vec())
-}
-
-fn parent_count<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<usize> {
-    let store = ctx.objects::<H>()?;
-    let tip = crate::ranges::commit(ctx, &store, name)?;
-    let mut history = crate::ranges::history(ctx, &store)?;
-    let pos = history.position(tip)?;
-    Ok(history.get(pos)?.parents.len())
-}
-
-fn resolve(
-    ctx: &Context<'_>,
-    spec: &[u8],
-    short: Option<Option<usize>>,
-    names: Names,
-    hint: Hint,
-    report: bool,
-) -> Result<Vec<u8>> {
-    match ctx.repo.layout.format {
-        Format::Sha1 => render::<Sha1>(ctx, spec, short, names, hint, report, &mut Lookup::default()),
-        Format::Sha256 => render::<Sha256>(ctx, spec, short, names, hint, report, &mut Lookup::default()),
-    }
+    Ok(revision::Revision { id: history.id(pos)?, name: None, mode: None })
 }
 
 #[derive(Default)]
@@ -896,54 +890,58 @@ struct Lookup<H: HashKind> {
     graph_loaded: bool,
 }
 
+impl<H: HashKind> Lookup<H> {
+    fn resolve(
+        &mut self,
+        ctx: &Context<'_>,
+        spec: &[u8],
+        hint: Hint,
+        report: bool,
+    ) -> Result<(revision::Revision<H>, bool)> {
+        let (rev, ambiguous) = match spec.strip_prefix(b":") {
+            Some(path) => (revision::index_path(ctx, path, &mut self.index)?, false),
+            None => revision::parse_named::<H>(ctx, spec, hint, report, &mut self.graph_loaded)?,
+        };
+        if report
+            && !ambiguous
+            && spec.len() >= 4
+            && spec.iter().all(u8::is_ascii_hexdigit)
+            && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
+        {
+            let ambiguous = if spec.len() == 2 * H::LEN {
+                let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                let mut found = false;
+                for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/", b"refs/"] {
+                    if refs.read(fori_refs::RefName::new(&[prefix, spec].concat())?)?.is_some() {
+                        found = true;
+                        break;
+                    }
+                }
+                found
+            } else {
+                rev.name.is_some() && !matches!(ctx.objects::<H>()?.find_prefix(spec)?, fori_odb::Prefix::None)
+            };
+            if ambiguous {
+                eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
+            }
+        }
+        Ok((rev, ambiguous))
+    }
+}
+
 fn render<H: HashKind>(
     ctx: &Context<'_>,
     spec: &[u8],
+    (rev, ambiguous): (revision::Revision<H>, bool),
     short: Option<Option<usize>>,
     names: Names,
-    hint: Hint,
-    report: bool,
-    lookup: &mut Lookup<H>,
 ) -> Result<Vec<u8>> {
-    let rev = match spec.strip_prefix(b":") {
-        Some(path) => revision::index_path(ctx, path, &mut lookup.index)?,
-        None => revision::parse_arg::<H>(ctx, spec, hint, report, &mut lookup.graph_loaded)?,
-    };
-    if report
-        && spec.len() >= 4
-        && spec.iter().all(u8::is_ascii_hexdigit)
-        && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
-    {
-        let ambiguous = if spec.len() == 2 * H::LEN {
-            let refs = revision::refs::<H>(&ctx.repo.layout)?;
-            let mut found = false;
-            for prefix in [b"refs/heads/".as_slice(), b"refs/tags/", b"refs/remotes/", b"refs/"] {
-                if refs.read(fori_refs::RefName::new(&[prefix, spec].concat())?)?.is_some() {
-                    found = true;
-                    break;
-                }
-            }
-            found
-        } else {
-            rev.name.is_some() && !matches!(ctx.objects::<H>()?.find_prefix(spec)?, fori_odb::Prefix::None)
-        };
-        if ambiguous {
-            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
-        }
-    }
-    if (spec.starts_with(b"main-worktree/") || spec.starts_with(b"worktrees/"))
-        && let Ok(reference) = fori_refs::RefName::new(spec)
-        && matches!(reference.split_scope().0, fori_refs::Scope::Main | fori_refs::Scope::Linked(_))
-        && ctx.repo.config.boolean("core.warnambiguousrefs", true)?
-    {
-        let store = revision::refs::<H>(&ctx.repo.layout)?;
-        let branch = [b"refs/heads/".as_slice(), spec].concat();
-        if store.resolve(reference)?.id.is_some() && store.resolve(fori_refs::RefName::new(&branch)?)?.id.is_some() {
-            eprintln!("warning: refname '{}' is ambiguous.", String::from_utf8_lossy(spec));
-        }
-    }
     if names == Names::Symbolic {
         return Ok(spec.to_vec());
+    }
+    if names != Names::Id && ambiguous && rev.name.is_some() {
+        eprintln!("error: refname '{}' is ambiguous", String::from_utf8_lossy(spec));
+        return Ok(Vec::new());
     }
     if names == Names::Full {
         return Ok(rev.name.unwrap_or_default());
@@ -953,15 +951,26 @@ fn render<H: HashKind>(
         let store = revision::refs::<H>(&ctx.repo.layout)?;
         return output::shorten(store.as_ref(), &name, names);
     }
-    let hex = rev.id.hex();
+    if short.is_none() {
+        return Ok(rev.id.hex().as_bytes().to_owned());
+    }
+    object_name(ctx, &ctx.objects::<H>()?, rev.id, short)
+}
+
+fn object_name<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &fori_odb::ObjectStore<H>,
+    id: fori_core::Id<H>,
+    short: Option<Option<usize>>,
+) -> Result<Vec<u8>> {
+    let hex = id.hex();
     let bytes = hex.as_bytes();
     if let Some(n) = short {
-        let objects = ctx.objects::<H>()?;
         let minimum = match n {
             Some(n) => n,
-            None => revision::minimum(&ctx.repo.config, &objects)?,
+            None => revision::minimum(&ctx.repo.config, objects)?,
         };
-        return Ok(revision::abbreviated(&objects, rev.id, &hex, minimum)?.to_owned());
+        return Ok(revision::abbreviated(objects, id, &hex, minimum)?.to_owned());
     }
     Ok(bytes.to_owned())
 }

@@ -71,6 +71,61 @@ def parse_ref_names(r):
     yield step('rev-parse', '--abbrev-ref=unknown', 'HEAD')
 
 
+def verify_late(r):
+    seed(r)
+    for name in ('HEAD', '^main', 'HEAD:a', ':a', 'HEAD^{tree}'):
+        yield step('rev-parse', '--verify', name, '--symbolic-full-name')
+        yield step('rev-parse', '--verify', name, '--short', '--not', '--sq')
+        yield step('rev-parse', '--verify', name, '--abbrev-ref', '--symbolic')
+    yield step('rev-parse', '--verify', 'HEAD', '--short=6', '--short=9')
+    yield step('rev-parse', '--verify', 'HEAD', 'main', '--git-dir', '-q')
+    yield step('rev-parse', '--verify', '--default', 'main', 'HEAD', '--')
+    yield step('rev-parse', '--verify', 'HEAD', '--default', 'main')
+
+
+def verify_expansions(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('rev-parse', '--verify', 'base..main')
+    yield step('rev-parse', '--verify', 'base...HEAD', 'main', '--symbolic')
+    yield step('rev-parse', '--verify', 'HEAD^@', 'HEAD')
+    yield step('rev-parse', '--verify', '--symbolic', 'HEAD^!', '--git-dir')
+    yield step('rev-parse', '--verify', '--abbrev-ref', 'HEAD^-')
+    yield step('rev-parse', '--verify', '--quiet', 'HEAD^-2')
+    yield step('rev-parse', '--verify', '--quiet', 'missing..main')
+    yield step('rev-parse', '--verify', '--no-revs', '--default', 'base', 'HEAD^@')
+    yield step('rev-parse', '--verify', '--symbolic-full-name', '--default', 'base', 'HEAD^@')
+    prefix = r.setup('rev-parse', 'HEAD').strip().decode()[:12]
+    for arg in ('--branches', '--disambiguate=' + prefix, '--'):
+        yield step('rev-parse', '--verify', '--no-revs', '--default', 'base', arg)
+
+
+def verify_short(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    prefix = r.setup('rev-parse', 'HEAD').strip().decode()[:12]
+    for width in ('', 'bad', '9more', ' +8', '-1', '100', '99999999999999999999999'):
+        yield step('rev-parse', '--short=' + width, 'HEAD')
+    yield step('rev-parse', '--short=8', '--branches')
+    yield step('rev-parse', '--short=8', '--disambiguate=' + prefix)
+    yield step('rev-parse', '--short=8', 'base...main', 'HEAD^!', 'HEAD')
+
+
+def verify_ambiguous(r):
+    seed(r)
+    r.setup('tag', 'shared')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'shared')
+    yield step('rev-parse', 'shared', 'refs/heads/shared')
+    yield step('rev-parse', '--verify', 'shared', '--symbolic-full-name')
+    yield step('rev-parse', '--verify', '-q', 'shared')
+    yield step('rev-parse', '--verify', '--abbrev-ref', '^shared')
+    yield step('rev-parse', '--verify', 'refs/tags/shared', '--abbrev-ref=loose')
+    yield step('-c', 'core.warnAmbiguousRefs=false', 'rev-parse', '--verify', 'shared', '--abbrev-ref')
+
+
 def verify_options(r):
     seed(r)
     r.setup('update-ref', 'refs/heads/-tricky', 'HEAD')
@@ -1263,6 +1318,10 @@ cases = {
     'revision.gitlink-heading': gitlink_heading,
     'rev-parse.prefix': parse_prefix,
     'rev-parse.verify-options': verify_options,
+    'rev-parse.verify-late': verify_late,
+    'rev-parse.verify-expansions': verify_expansions,
+    'rev-parse.verify-short': verify_short,
+    'rev-parse.verify-ambiguous': verify_ambiguous,
     'rev-parse.filters': parse_filters,
     'rev-parse.quoted': parse_quoted,
     'rev-parse.selection': parse_selection,
