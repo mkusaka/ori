@@ -68,6 +68,7 @@ INDEX_REFS = CE_POOL | {'clone'}
 FILES_ORDER = SRC + "refs/files_backend/order.rs"
 PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
 DECISION = SRC + "prune_packed/decision.rs"
+CRUFT_SELECTION = "crates/fori/commands/src/repack/cruft/selection.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -159,6 +160,11 @@ PROOFS = [
         ("finish", PACKED_PUBLISH, "let result = tx.replace();", "let result = Ok(());", "postcondition not satisfied"),
         ("finish", PACKED_PUBLISH, "tx.cleanup();", "", "postcondition not satisfied"),
         ("finish", FILES_ORDER, "tx.packed()?;", "let _ = tx.packed();", "invariant not satisfied before loop"),
+    ]),
+    ("F01", "verus", "compat/verify/fori_cruft.rs", set(), [
+        ("root", CRUFT_SELECTION, "u64::from(age) > expiry", "u64::from(age) >= expiry", "postcondition not satisfied"),
+        ("root", CRUFT_SELECTION, " || tip()", "", "postcondition not satisfied"),
+        ("root", CRUFT_SELECTION, "!live && (u64", "live || (u64", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
