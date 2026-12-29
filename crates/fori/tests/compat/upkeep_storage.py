@@ -842,6 +842,20 @@ def check_empty_midx(repo, tool):
             candidate(repo, binary, '-C', '../empty.git', 'multi-pack-index', 'write', *extra)
             assert set(directory.iterdir()) == before
 
+    seed(repo)
+    repo.setup('repack', '-adn')
+    directory = repo.root / '.git/objects/pack'
+    repo.env['GIT_TEST_MIDX_WRITE_REV'] = '1'
+    reverse = []
+    for binary in (repo.git, tool):
+        candidate(repo, binary, 'multi-pack-index', 'write', '--bitmap')
+        repo.setup('multi-pack-index', 'verify')
+        rev, = directory.glob('multi-pack-index-*.rev')
+        reverse.append((rev.name, rev.read_bytes()))
+        for path in directory.glob('multi-pack-index*'):
+            path.unlink()
+    assert reverse[0] == reverse[1]
+
 
 def check_kept_overlap(repo, tool):
     seed(repo)

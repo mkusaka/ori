@@ -544,8 +544,26 @@ impl Writer {
                 .and_then(fori_core::Id::<H>::from_bytes)
                 .ok_or_else(|| Error::invalid("missing MIDX checksum"))?;
             let file = path.with_file_name(format!("multi-pack-index-{checksum}.bitmap"));
+            let reverse = if let Some(value) = std::env::var_os("GIT_TEST_MIDX_WRITE_REV")
+                && fori_repo::config_boolean(Some(value.as_bytes()))?
+            {
+                // The standalone reverse index carries the same permutation as RIDX.
+                let mut rev = b"RIDX\0\0\0\x01".to_vec();
+                rev.extend_from_slice(&(if H::LEN == 20 { 1u32 } else { 2 }).to_be_bytes());
+                for &row in &order {
+                    let n = u32::try_from(row).map_err(|_| Error::invalid("MIDX row overflow"))?;
+                    rev.extend_from_slice(&n.to_be_bytes());
+                }
+                rev.extend_from_slice(checksum.as_bytes());
+                let mut digest = H::File::default();
+                digest.update(&rev);
+                rev.extend_from_slice(digest.finish().as_bytes());
+                Some(rev)
+            } else {
+                None
+            };
             let data = bitmaps.encode(checksum, order.into_iter())?;
-            (bytes, Some((file, data)))
+            (bytes, Some((file, data, reverse)))
         } else if let Some(batch) = batch {
             (PackIndex::encode_updated_multi_pack_index(indexes, version, preferred, |id| batch.contains(&id))?, None)
         } else {
@@ -568,7 +586,15 @@ impl Writer {
         if Stamp::get(&path)? != prior || Stamp::get(&chain)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
         }
-        if let Some((file, data)) = sidecar {
+        if let Some((file, data, reverse)) = sidecar {
+            if let Some(reverse) = reverse {
+                let rev = file.with_extension("rev");
+                if let Some(stamp) = Stamp::get(&rev)? {
+                    bitmap::replace(&rev, &reverse, sync, stamp)?;
+                } else {
+                    bitmap::install(&rev, &reverse, sync)?;
+                }
+            }
             if old_bitmap.as_ref().is_some_and(|(old, _)| *old == file) {
                 let (_, stamp) = old_bitmap.take().ok_or_else(|| Error::invalid("missing bitmap"))?;
                 bitmap::replace(&file, &data, sync, stamp)?;

@@ -337,6 +337,9 @@ def manual_wants(r):
     for index, target in enumerate(('HEAD', 'HEAD^{tree}', 'HEAD:a')):
         tag = f'negative-{index}'
         r.setup('tag', '-am', 'negative', tag, target)
+        # --thin implies revision input, even without --revs.
+        yield step('pack-objects', '--thin', '--stdout', '--compression=0',
+                   data=r.setup('rev-parse', tag)+b'--not\n'+r.setup('rev-parse', target))
         for negative in (target, tag):
             yield step('pack-objects', '--revs', '--stdout', '--delta-base-offset',
                        data=blob+b'--not\n'+r.setup('rev-parse', negative)+b'\n')
@@ -1527,6 +1530,8 @@ def plumbing(r, ssh=False):
     yield step('send-pack', '--helper-status', '--atomic', url, ':refs/heads/topic')
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
     r.setup('-C', '../peer', 'branch', 'side')
+    for address in ('ssh://user@[::1]:22/~repo', 'host:repo', './host:repo', 'file://host/~repo', 'git://host/~repo'):
+        yield step('fetch-pack', '--diag-url', address)
     yield step('fetch-pack', '--no-progress', url, 'refs/heads/main')
     yield step('fetch-pack', '--no-progress', '--stdin', url, data=b'refs/heads/side\nHEAD\n')
     yield step('fetch-pack', '--no-progress', '--all', url)

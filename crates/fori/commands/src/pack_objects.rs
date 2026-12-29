@@ -84,7 +84,10 @@ pub(super) fn run_with_boundary(
                 plan.revs = true;
             }
             b"--incremental" => plan.incremental = true,
-            b"--thin" => opts.thin = true,
+            b"--thin" => {
+                opts.thin = true;
+                plan.revs = true;
+            }
             b"--delta-base-offset" => opts.delta_base_offset = true,
             b"--no-delta-base-offset" => opts.delta_base_offset = false,
             b"--no-reuse-delta" => opts.reuse_deltas = false,
