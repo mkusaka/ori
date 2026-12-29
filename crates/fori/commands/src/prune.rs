@@ -131,6 +131,27 @@ pub(super) fn mark_for_pack<H: HashKind>(
     Ok(ids)
 }
 
+pub(super) fn mark_shallow<H: HashKind>(
+    store: &ObjectStore<H>,
+    ctx: &Context<'_>,
+    seen: &mut HashSet<Id<H>>,
+    stamp: Stamp,
+) -> Result<Vec<Id<H>>> {
+    let path = ctx.repo.layout.common_dir.join("shallow");
+    let mut boundaries = Boundaries::default();
+    boundaries.shallow.extend(crate::transfer::shallow::read::<H>(&path)?);
+    if !stamp.matches(&path) {
+        return Err(Error::invalid("shallow boundary changed"));
+    }
+    let mut operations = Vec::new();
+    let roots = plan_roots(ctx, store, false, &mut operations)?;
+    let ids = expand(store, roots, seen, None, None, Some(&boundaries))?;
+    for id in expand(store, operations, seen, None, None, Some(&boundaries))? {
+        seen.remove(&id);
+    }
+    Ok(ids)
+}
+
 fn repack_graph<H: HashKind>(ctx: &Context<'_>) -> Option<Graph<H>> {
     let layout = &ctx.repo.layout;
     if !ctx.repo.config.boolean("core.commitgraph", true).ok()?
@@ -481,13 +502,14 @@ pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> 
 // copies GC itself had to materialize. In particular, --prune=now must not
 // sweep new loose objects written during an expensive pack construction.
 pub(super) struct Horizon<H: HashKind> {
+    pub(super) shallow: Option<Stamp>,
     files: HashMap<Id<H>, Stamp>,
     recent: Vec<Id<H>>,
     archive: Option<PathBuf>,
 }
 impl<H: HashKind> Horizon<H> {
     pub(super) fn empty() -> Self {
-        Self { files: HashMap::new(), recent: Vec::new(), archive: None }
+        Self { files: HashMap::new(), recent: Vec::new(), archive: None, shallow: None }
     }
     pub(super) fn capture(ctx: &Context<'_>, expiry: u64, archive: Option<PathBuf>) -> Result<Self> {
         let mut result = Self { archive, ..Self::empty() };
@@ -533,6 +555,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let mut pending = roots(ctx, &store)?;
     let shallow = ctx.repo.layout.common_dir.join("shallow");
     let prior = Stamp::get(&shallow)?;
+    if horizon.as_ref().is_some_and(|h| h.shallow != prior) {
+        return Err(Error::invalid("shallow boundary changed"));
+    }
     let partial = check_promisor::<H>(ctx)?;
     let mut boundaries = Boundaries::<H>::default();
     if prior.is_some() {
@@ -634,9 +659,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     }
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.
-    if horizon.is_some() { check_layout(ctx, true) } else { standalone_layout(ctx) }
+    if horizon.is_some() && prior.is_none() { check_layout(ctx, true) } else { standalone_layout(ctx) }
         .map_err(|_| Error::invalid("reachability changed during prune"))?;
-    let _guard = if prior.is_some() && !opts.dry { Some(Lock::take(&shallow, FileMode::Normal)?) } else { None };
+    let guard = if prior.is_some() && !opts.dry { Some(Lock::take(&shallow, FileMode::Normal)?) } else { None };
     if Stamp::get(&shallow)? != prior {
         return Err(Error::invalid("shallow boundary changed"));
     }
@@ -687,19 +712,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         touched.unlink(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
     }
     touched.finish();
-    // Only drop the file when every boundary was actually removed by this prune.
-    if !opts.dry
-        && !boundaries.shallow.is_empty()
-        && victims.iter().filter(|v| boundaries.shallow.contains(&v.0)).count() == boundaries.shallow.len()
-    {
+    // Only retire boundaries actually unlinked here and still absent under lock.
+    if let Some(mut lock) = guard {
         let fresh = ctx.objects::<H>()?;
-        for id in &boundaries.shallow {
-            if fresh.contains(id)? {
-                return Ok(ExitStatus::Success);
+        let mut remaining = boundaries.shallow;
+        let original = remaining.len();
+        for (id, _, _) in &victims {
+            if remaining.contains(id) && !fresh.contains(id)? {
+                remaining.remove(id);
             }
         }
-        if Stamp::get(&shallow)? == prior {
-            fs::remove_file(&shallow).map_err(|e| Error::io("prune shallow", &shallow, e))?;
+        if remaining.len() != original && Stamp::get(&shallow)? == prior {
+            if remaining.is_empty() {
+                fs::remove_file(&shallow).map_err(|e| Error::io("prune shallow", &shallow, e))?;
+            } else if horizon.is_some() {
+                for id in remaining {
+                    writeln!(lock, "{id}").map_err(|e| Error::io("write shallow file", lock.path(), e))?;
+                }
+                lock.commit()?;
+            }
         }
     }
     prune_packed::duplicates::<H>(ctx, opts.dry)

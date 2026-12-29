@@ -1396,6 +1396,37 @@ def prune_boundary(r):
         check(not shallow.exists(), 'stale shallow file')
 
 
+@case('receipt-prune')
+@case('receipt-loosen')
+@case('receipt-cruft')
+def acknowledged(r):
+    data = b'acknowledged'
+    oid = r.git('hash-object --stdin', data).decode()
+    if r.name == 'receipt-prune':
+        r.git('hash-object -w --stdin', data)
+        path = 'objects/' + oid[:2] + '/' + oid[2:]
+        os.utime(r.dot / path, (1000000000, 1000000000))
+        cmd, point = 'prune --expire=now', 'after-unlink ' + path
+    else:
+        old = r.git('hash-object -w --stdin', b'old garbage').decode()
+        os.utime(r.dot / 'objects' / old[:2] / old[2:], (1000000000, 1000000000))
+        r.git('repack --cruft -d')
+        check(list(r.packs.glob('*.mtimes')), 'missing cruft fixture')
+        r.commit('later')
+        cmd = 'repack -Ad' if r.name == 'receipt-loosen' else 'repack -d --cruft --cruft-expiration=now'
+        point = 'after-rename .idx'
+
+    def publish():
+        r.run('update-ref refs/tags/receipt ' + oid, exe=r.exe).check_returncode()
+        check(r.git('cat-file blob refs/tags/receipt') == data, 'missing receipt at gate')
+
+    r.overlap(cmd, point, 'hash-object -w --stdin', other_input=data, receipt=publish)
+    check(r.oid('refs/tags/receipt') == oid, 'receipt changed')
+    check(r.git('cat-file blob refs/tags/receipt') == data, 'lost receipt')
+    if r.name == 'receipt-cruft':
+        check(r.run('cat-file -e ' + old).returncode != 0, 'old cruft was not expired')
+
+
 @case('gc-roots')
 def gc_roots(r):
     oid = r.git('hash-object -w --stdin', b'late-root').decode()

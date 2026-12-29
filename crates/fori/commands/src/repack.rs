@@ -3,6 +3,7 @@
 pub(super) mod bitmap;
 pub(super) mod cruft;
 mod filtered;
+mod islands;
 mod rollup;
 #[cfg(test)]
 mod tests;
@@ -95,6 +96,8 @@ struct Options {
     expire_logs: bool,
     incremental_gc: bool,
     recent_hook: bool,
+    shallow: Option<Stamp>,
+    islands: bool,
 }
 
 impl Options {
@@ -111,6 +114,8 @@ impl Options {
             expire_logs: false,
             incremental_gc: false,
             recent_hook: false,
+            shallow: None,
+            islands: false,
             selection: Selection::Incremental,
             bases: BasePacks::None,
             delete: false,
@@ -263,8 +268,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.filter_to = Some(filtered::destination(ctx, raw)?);
     }
-    if islands && cfg.get("pack.island").is_some() {
-        return Err(Error::unsupported("delta islands"));
+    opts.islands = islands && cfg.get("pack.island").is_some();
+    if opts.islands && (incremental || !filters.is_empty() || dropping) {
+        return Err(Error::unsupported("filtered or incremental delta islands"));
     }
     if dropping {
         let [raw] = filters.as_slice() else {
@@ -373,6 +379,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     Format::Sha256 => filtered::marked::<Sha256>(ctx),
                 };
             }
+        } else if !opts.midx
+            && filters.is_empty()
+            && !incremental
+            && cfg.raw("gc.recentobjectshook").is_none()
+            && !crate::fsck::has_promisor(ctx)?
+            && let Some(stamp) = Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))?
+        {
+            prune::standalone_layout(ctx)?;
+            opts.shallow = Some(stamp);
         } else {
             prune::check_layout(ctx, false)?;
         }
@@ -493,6 +508,7 @@ impl<H: HashKind> Prepared<H> {
         let expiry = self.options.expiry;
         if horizon.is_none() && expiry != 0 && !self.plan.loose.is_empty() {
             let mut created = prune::Horizon::empty();
+            created.shallow = self.options.shallow;
             let status = apply(ctx, &self.store, self.options, self.plan, Some(&mut created))?;
             if status != ExitStatus::Success {
                 return Ok(status);
@@ -619,8 +635,18 @@ pub(super) fn geometric_due<H: HashKind>(ctx: &Context<'_>, auto: bool) -> Resul
 fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared<H>> {
     let cfg = &ctx.repo.config;
     let storage = ctx.storage()?;
-    if cfg.boolean("repack.usedeltaislands", false)? && cfg.get("pack.island").is_some() {
-        return Err(Error::unsupported("delta islands"));
+    let mut store = ctx.objects::<H>()?;
+    if opts.islands || cfg.boolean("repack.usedeltaislands", false)? && cfg.get("pack.island").is_some() {
+        if opts.selection != Selection::All || opts.shallow.is_some() || opts.filter.is_some() {
+            return Err(Error::unsupported("delta island repack layout"));
+        }
+        islands::configure(ctx, &store, &mut opts.pack)?;
+    }
+    // A local pack cannot promise full closure through an alternate.
+    if opts.bitmap && opts.local && !opts.rollup && store.dirs().nth(1).is_some() {
+        eprintln!("warning: disabling bitmap writing, as some objects are not being packed");
+        opts.bitmap = false;
+        opts.pack_kept = false;
     }
     if opts.bitmap
         && !opts.rollup
@@ -643,12 +669,6 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, mut opts: Options) -> Result<Prepared
     if ctx.repo.layout.precious_objects && opts.delete || (crate::fsck::has_promisor(ctx)? && opts.filter_to.is_none())
     {
         return Err(Error::unsupported("protected object store"));
-    }
-    let mut store = ctx.objects::<H>()?;
-    if opts.bitmap && opts.local && !opts.rollup && store.dirs().nth(1).is_some() {
-        eprintln!("warning: disabling bitmap writing, as some objects are not being packed");
-        opts.bitmap = false;
-        opts.pack_kept = false;
     }
     // An overlapping repack can replace the inventory during verification.
     // Retry once, only while planning is read-only, with no stale handles.
@@ -754,7 +774,7 @@ fn partial_bitmap<H: HashKind>(
 fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) -> Result<Plan<H>> {
     let root = &ctx.repo.layout.objects_dir;
     let dir = root.join("pack");
-    if ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat shallow file", root, e))? {
+    if Stamp::get(&ctx.repo.layout.common_dir.join("shallow"))? != opts.shallow {
         return Err(Error::unsupported("shallow repack"));
     }
     if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
@@ -840,7 +860,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     } else {
         None
     };
-    let mut ids = if let Some(pack) = candidate {
+    let mut ids = if let Some(stamp) = opts.shallow {
+        prune::mark_shallow(store, ctx, &mut seen, stamp)?
+    } else if let Some(pack) = candidate {
         if single && opts.selection == Selection::All && !opts.bitmap && opts.filter.is_none() {
             pack.prepare_source()?;
         } else {
@@ -867,20 +889,22 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         {
             // The incremental writer leaves an existing cruft pack intact.
             // Don't discard a newer loose age on the strength of that pack.
-            cruft::Ages::check(&pack, stamp)?;
-            pack.verify_source()?;
-            // Auto GC and complete MIDX bitmaps retain the marked pack and
-            // its loose copies; neither uses cruft as duplicate coverage.
             if opts.delete && !opts.incremental_gc && !(opts.bitmap && opts.midx) {
-                count_objects::loose_files::<H>(root, |_, id| {
-                    if let Some(id) = id
-                        && pack.catalog.find(&id)?.is_some()
+                let mut prior = cruft::Ages::default();
+                prior.packed(&pack, Some(stamp), &HashSet::new())?;
+                count_objects::loose_files::<H>(root, |path, id| {
+                    if let Some(age) = id.and_then(|id| prior.age(&id))
+                        && let Some(copy) = Stamp::get(path)?
+                        && copy.seconds() > i64::from(age)
                     {
                         return Err(Error::unsupported("loose copy of cruft object"));
                     }
                     Ok(())
                 })?;
+            } else {
+                cruft::Ages::check(&pack, stamp)?;
             }
+            pack.verify_source()?;
         }
         if opts.selection == Selection::Incremental || bases.contains(&pack.path) || !unmarked(&pack.path) {
             // A marker or --keep-pack protects the pair, but cannot make a
@@ -1001,9 +1025,6 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     }
     let partial = opts.bitmap && opts.midx && (!retire || !skip.is_empty());
     let write_bitmap = opts.bitmap && (opts.midx || opts.pack_kept || skip.is_empty());
-    if write_bitmap && !partial && store.dirs().nth(1).is_some() {
-        return Err(Error::unsupported("bitmap with excluded packs"));
-    }
     // The bitmap builder has its own OID lookup and edge storage. Release
     // the marking sets before allocating either of them.
     drop(seen);
@@ -1299,6 +1320,11 @@ fn apply<H: HashKind>(
     mut horizon: Option<&mut prune::Horizon<H>>,
 ) -> Result<ExitStatus> {
     let dir = ctx.repo.layout.objects_dir.join("pack");
+    if let Some(stamp) = opts.shallow
+        && !stamp.matches(&ctx.repo.layout.common_dir.join("shallow"))
+    {
+        return Err(Error::invalid("shallow boundary changed"));
+    }
     let sources = plan.old.iter().map(|old| &old.pack.catalog).collect::<Vec<_>>();
     let options = receive_options(ctx)?;
     let installed = if plan.ids.is_empty() {

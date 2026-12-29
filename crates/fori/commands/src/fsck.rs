@@ -523,13 +523,7 @@ impl<H: HashKind> Inventory<H> {
         if let Some(actual) = node.kind
             && actual != expected
         {
-            if actual == ObjectKind::Blob {
-                // Git records the incoming type before parsing the blob.
-                eprintln!("error: object {child} is a {}, not a blob", expected.name());
-                eprintln!("error: {child}: object corrupt or missing");
-            } else {
-                eprintln!("error: object {child} is a {}, not a {}", actual.name(), expected.name());
-            }
+            eprintln!("error: object {child} is a {}, not a {}", actual.name(), expected.name());
             self.errors |= 1;
         }
         node.kind.get_or_insert(expected);

@@ -194,6 +194,7 @@ pub(crate) struct Bitmaps {
     traversal: Vec<u32>,
     commits: Vec<u32>,
     anchor: Option<Anchor>,
+    group_anchor: Option<Anchor>,
     lookup: bool,
     groups: Vec<Vec<u32>>,
     hashes: Option<Vec<u32>>,
@@ -332,7 +333,23 @@ impl Bitmaps {
         // Selection scans from newest to oldest, but the bitmap stream
         // starts at the oldest selected commit for backward XOR references.
         commits.reverse();
-        let groups = pseudo::select(ctx, store, &positions, &candidates, &commits)?;
+        let mut groups = pseudo::select(ctx, store, &positions, &candidates, &commits)?;
+        for group in &mut groups {
+            group.sort_unstable();
+            group.dedup();
+        }
+        // Bound extra scratch to one byte per object regardless of group count.
+        let mut group_anchor = match source {
+            Source::Repack(Some(pack)) if !groups.is_empty() => fori_history::Bitmap::group_candidate(
+                &pack.path.with_extension("bitmap"),
+                &pack.catalog,
+                |id| positions.get(&id).copied(),
+                ids.len(),
+                &groups,
+            )
+            .map(|(root, members)| Anchor { root, members }),
+            _ => None,
+        };
         drop(positions);
         drop(sorted);
         drop(candidates);
@@ -345,6 +362,9 @@ impl Bitmaps {
             let children = edges.get(start..end).ok_or_else(invalid)?;
             if anchor.as_mut().is_some_and(|hint| !hint.check(pos, children)) {
                 anchor = None;
+            }
+            if group_anchor.as_mut().is_some_and(|hint| !hint.check(pos, children)) {
+                group_anchor = None;
             }
             for &child in children {
                 let child = child as usize;
@@ -384,7 +404,7 @@ impl Bitmaps {
             fori_core::trace::number("pack-bitmap-write", "num_maximal_commits", maximal);
         }
         let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, lookup, groups, hashes }))
+        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, group_anchor, lookup, groups, hashes }))
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
@@ -408,7 +428,9 @@ impl Bitmaps {
             .iter()
             .map(|group| group.iter().map(|&row| offsets.get(row as usize).copied().ok_or_else(invalid)).collect())
             .collect::<Result<Vec<_>>>()?;
-        encode_grouped_bitmap(
+        let mut first_group = 0;
+        let mut reused = 0;
+        let bytes = encode_grouped_bitmap(
             sum,
             &groups,
             &kinds,
@@ -419,11 +441,27 @@ impl Bitmaps {
                 for (bit, &row) in batch.iter().enumerate() {
                     *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
                 }
+                let mut reuse = None;
+                if batch.is_empty() {
+                    if let Some(hint) = &self.group_anchor
+                        && let Some(bit) = hint.root.checked_sub(first_group).filter(|&bit| bit < 64)
+                    {
+                        reuse = Some((hint, 1u64 << bit));
+                        reused += 1;
+                    }
+                    first_group += 64;
+                }
                 let mut inherited = 0;
                 for &row in &self.traversal {
                     let pos = row as usize;
                     let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
                     let mut mask = *slot;
+                    if let Some((hint, bit)) = reuse {
+                        mask &= !bit;
+                        if hint.members.get(pos) == Some(&3) {
+                            *slot |= bit;
+                        }
+                    }
                     if let Some(anchor) = &self.anchor {
                         if pos == anchor.root {
                             inherited = mask;
@@ -448,7 +486,11 @@ impl Bitmaps {
                 }
                 Ok(())
             },
-        )
+        )?;
+        if !groups.is_empty() {
+            fori_core::trace::number("pack-bitmap-write", "building_bitmaps_pseudo_merge_reused", reused);
+        }
+        Ok(bytes)
     }
 
     pub(super) fn publish<H: HashKind>(
@@ -491,6 +533,7 @@ mod tests {
             anchor: Some(anchor),
             lookup: true,
             groups: Vec::new(),
+            group_anchor: None,
             hashes: None,
         };
         let encode = |bitmap: &Bitmaps| bitmap.encode(Id::<Sha1>::null(), [4, 1, 3, 0, 2].into_iter());

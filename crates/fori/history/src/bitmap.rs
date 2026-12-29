@@ -189,6 +189,61 @@ pub struct Bitmap<H: HashKind> {
 }
 
 impl<H: HashKind> Bitmap<H> {
+    /// Match a stored group in the caller's ID space, never by pack position.
+    /// The caller must still prove the translated closure against its graph.
+    pub fn group_candidate(
+        path: &Path,
+        index: &PackIndex<H>,
+        mut position: impl FnMut(Id<H>) -> Option<usize>,
+        size: usize,
+        wanted: &[Vec<u32>],
+    ) -> Option<(usize, Vec<u8>)> {
+        let data = checked::<H>(path).ok()?;
+        let (entries, checksum) = header::<H>(&mut data.as_slice()).ok()?;
+        if checksum != index.checksum() {
+            return None;
+        }
+        let rows = groups(&data, u16::from(*data.get(7)?), index.count(), entries).ok()?;
+        let order = index.reverse().ok()?;
+        let mut words = vec![0u64; order.len().div_ceil(64)];
+        let mut translate = |bytes: &[u8], visit: &mut dyn FnMut(usize) -> Option<()>| {
+            words.fill(0);
+            xor(bytes, &mut words).ok()?;
+            for (i, &word) in words.iter().enumerate() {
+                let mut bits = word;
+                while bits != 0 {
+                    let row = order.get(i * 64 + bits.trailing_zeros() as usize)?.1;
+                    visit(position(index.id(row).ok()?)?)?;
+                    bits &= bits - 1;
+                }
+            }
+            Some(())
+        };
+        for (members, closure) in rows {
+            let mut ids = Vec::new();
+            if translate(&members, &mut |pos| {
+                ids.push(u32::try_from(pos).ok()?);
+                Some(())
+            })
+            .is_none()
+            {
+                continue;
+            }
+            ids.sort_unstable();
+            let Some(group) = wanted.iter().position(|g| g == &ids) else { continue };
+            let mut mask = vec![0u8; size];
+            translate(&closure, &mut |pos| {
+                *mask.get_mut(pos)? = 1;
+                Some(())
+            })?;
+            for pos in ids {
+                *mask.get_mut(pos as usize)? |= 2;
+            }
+            return Some((group, mask));
+        }
+        None
+    }
+
     pub fn open(
         store: &ObjectStore<H>,
         test: Option<Id<H>>,
@@ -268,7 +323,8 @@ impl<H: HashKind> Bitmap<H> {
                 }
             }
             candidates.sort();
-            for (single, path) in candidates {
+            let mut candidates = candidates.into_iter();
+            while let Some((single, path)) = candidates.next() {
                 let data = checked::<H>(&path)?;
                 let mut input = data.as_slice();
                 let (entries, checksum) = header::<H>(&mut input)?;
@@ -297,6 +353,12 @@ impl<H: HashKind> Bitmap<H> {
                 let flags = u16::from_be_bytes(take(&mut data.get(6..).ok_or_else(invalid)?)?);
                 bitmap.groups = groups(&data, flags, names.len(), entries)?;
                 bitmap.decode(input, entries, &names, |pos| names.get(*order.get(pos)?).copied(), test, frontier)?;
+                if single {
+                    fori_core::trace::data("bitmap", "opened bitmap file", &path.to_string_lossy());
+                    for (_, extra) in candidates {
+                        fori_core::trace::data("bitmap", "ignoring extra bitmap file", &extra.to_string_lossy());
+                    }
+                }
                 return Ok(Some(bitmap));
             }
         }

@@ -673,6 +673,48 @@ def check_gc_archive_refusal(repo, tool):
     git('fsck', '--full')
 
 
+def check_delta_islands(repo, tool):
+    git = repo.setup
+    common = hashlib.shake_256(b'common').digest(10240)
+    def tip(name, suffix, parent=None):
+        blob = git('hash-object', '-w', '--stdin', data=common + suffix).strip()
+        tree = git('mktree', data=b'100644 blob ' + blob + b'\tfile\n').strip().decode()
+        args = ['-p', parent] if parent else []
+        commit = git('commit-tree', tree, *args, '-m', name).strip().decode()
+        git('update-ref', 'refs/heads/' + name, commit)
+        return blob, commit
+    one, _ = tip('one', b'1')
+    two, _ = tip('two', b'12')
+    def bases(pattern, *ids):
+        candidate(repo, tool, '-c', 'pack.island=' + pattern, 'repack', '-adi')
+        git('fsck', '--full')
+        return git('cat-file', '--batch-check=%(deltabase)', data=b'\n'.join(ids) + b'\n').splitlines()
+    assert bases('refs/heads', one) == [two]
+    assert bases('refs/heads/(.*)', one, two) == [b'0' * len(one)] * 2
+    root, parent = tip('root', b'root')
+    one, _ = tip('one', b'1', parent)
+    two, _ = tip('two', b'12-long', parent)
+    assert bases('refs/heads/(.*)', one, two) == [root, root]
+
+
+def check_shallow_repack(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('commit', '--allow-empty', '-qm', 'live')
+    live = git('rev-parse', 'HEAD')
+    old = git('commit-tree', 'HEAD^{tree}', '-p', 'HEAD^', '-m', 'old')
+    git('branch', 'old', old.strip().decode())
+    git('clone', '-q', '--depth=1', '--no-single-branch', repo.root.as_uri(), '../copy')
+    prefix = ['-C', '../copy']
+    marker = repo.base/'copy/.git/shallow'
+    assert sorted(marker.read_bytes().splitlines()) == sorted([live.strip(), old.strip()])
+    git(*prefix, 'update-ref', '-d', 'refs/remotes/origin/old')
+    candidate(repo, tool, *prefix, 'repack', '-adfl')
+    assert marker.read_bytes() == live
+    assert repo.call(repo.git, [*prefix, 'cat-file', '-e', old.strip().decode()])[0] != 0
+    git(*prefix, 'fsck', '--full')
+
+
 def check_boundary(repo, tool, case):
     seed(repo)
     git = repo.setup
@@ -906,6 +948,21 @@ def check_local_cruft(repo, tool):
     rows = git('show-index', data=sidecar.with_suffix('.idx').read_bytes()).splitlines()
     assert [line.split()[1] for line in rows] == [unique]
     git('fsck', '--full')
+    copy = repo.root/'.git/objects'/unique[:2].decode()/unique[2:].decode()
+    receipt = copy.stat().st_ino, copy.stat().st_mtime_ns, sidecar.read_bytes()
+    git('commit', '--allow-empty', '-qm', 'incremental')
+    candidate(repo, tool, 'repack', '-d')
+    assert receipt == (copy.stat().st_ino, copy.stat().st_mtime_ns, sidecar.read_bytes())
+    git('clone', '--bare', '--shared', '.', '../borrower')
+    for args in (['-adl'], ['-adflb'], ['--cruft', '-dl']):
+        code, _, err = repo.call(tool, ['--git-dir=../borrower', 'repack', *args])
+        assert not code and b'disabling bitmap writing' in err, (code, err)
+        assert not list((repo.base/'borrower/objects/pack').glob('*.bitmap'))
+        git('--git-dir=../borrower', 'fsck', '--full')
+    candidate(repo, tool, '--git-dir=../borrower', 'repack', '-adb')
+    (repo.base/'borrower/objects/info/alternates').unlink()
+    git('--git-dir=../borrower', 'rev-list', '--test-bitmap', 'HEAD')
+    git('--git-dir=../borrower', 'fsck', '--full')
 
 
 def check_precious(repo, tool):
@@ -1110,7 +1167,7 @@ def check_gc_trace(repo, tool):
     for existing in (False, True):
         if existing:
             path.write_bytes(b'prior\n')
-        code, _, err = repo.call(tool, ['gc', '--unsupported-option'])
+        code, _, err = repo.call(tool, ['gc', '--force'])
         assert code != 0 and b'not supported' in err
         assert path.read_bytes() == b'prior\n' if existing else not path.exists()
     for disable in (True, False):
@@ -1873,8 +1930,52 @@ def check_group_bitmap(repo, tool):
         del repo.env['GIT_TRACE2_EVENT']
         assert not code and out == expected, (code, out, expected, err)
         events = map(json.loads, trace.read_text().splitlines())
-        counters = {e['key']: int(e['value']) for e in events if e.get('category') == 'bitmap' and 'key' in e}
+        counters = {e['key']: int(e['value']) for e in events if e.get('category') == 'bitmap'
+                    and e.get('key', '').startswith('pseudo_merges_')}
         assert counters['pseudo_merges_satisfied'] == 2 and counters['pseudo_merges_cascades'] == 1, counters
+    def rewrite():
+        trace.unlink()
+        repo.env['GIT_TRACE2_EVENT'] = str(trace)
+        candidate(repo, tool, '-c', 'bitmapPseudoMerge.tags.pattern=refs/tags/', 'repack', '-adbn')
+        del repo.env['GIT_TRACE2_EVENT']
+        events = map(json.loads, trace.read_text().splitlines())
+        return next(int(e['value']) for e in events if e.get('key') == 'building_bitmaps_pseudo_merge_reused')
+    assert rewrite() == 1
+    # The same group size can still name different members.
+    repo.setup('tag', '-f', 'v1', 'HEAD')
+    assert rewrite() == 0
+    assert rewrite() == 1
+    bitmap, = (repo.root/'.git/objects/pack').glob('*.bitmap')
+    data = bytearray(bitmap.read_bytes()[:-hashlib.new(repo.algo).digest_size])
+    data[12] ^= 1
+    bitmap.chmod(0o600)
+    bitmap.write_bytes(data + hashlib.new(repo.algo, data).digest())
+    assert rewrite() == 0
+    repo.setup('rev-list', '--test-bitmap', 'HEAD')
+
+
+def check_extra_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-adb')
+    directory = repo.root/'.git/objects/pack'
+    old, = directory.glob('pack-*.bitmap')
+    contents = old.read_bytes()
+    old.unlink()
+    old.with_suffix('.keep').touch()
+    git('commit', '--allow-empty', '-qm', 'another')
+    candidate(repo, tool, 'repack', '-adb')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    assert old.with_suffix('.pack').exists()
+    assert len(list(directory.glob('pack-*.bitmap'))) == 1
+    old.write_bytes(contents)
+    trace = repo.base/'multiple.trace'
+    repo.env['GIT_TRACE2_EVENT'] = str(trace)
+    candidate(repo, tool, 'rev-list', '--use-bitmap-index', 'HEAD')
+    del repo.env['GIT_TRACE2_EVENT']
+    keys = [json.loads(line).get('key') for line in trace.read_text().splitlines()]
+    assert keys.count('opened bitmap file') == keys.count('ignoring extra bitmap file') == 1, keys
+    git('fsck', '--full')
 
 
 def check_named_bitmap(repo, tool):
@@ -2101,6 +2202,18 @@ def check_pack_missing(repo, tool):
     repo.write(f'.git/objects/{name[:2]}/{name[2:]}', b'corrupt')
     status, _, err = repo.call(tool, ['pack-objects', '--revs', '--stdout', '--missing=allow-promisor'], tree)
     assert status == 128 and b'not supported by fori' not in err, err
+
+
+def check_fsck_type(repo, tool):
+    git = repo.setup
+    blob = bytes.fromhex(git('hash-object', '-w', '--stdin', data=b'blob\n').decode())
+    tree = git('hash-object', '-t', 'tree', '-w', '--literally', '--stdin',
+               data=b'40000 dir\0' + blob + b'100644 file\0' + blob)
+    commit = git('commit-tree', tree.strip().decode(), data=b'mismatch\n')
+    git('update-ref', 'refs/heads/main', commit.strip().decode())
+    for binary in (repo.git, tool):
+        code, out, err = repo.call(binary, ['fsck'])
+        assert code == 3 and b'is a blob, not a tree' in err and b'dangling blob' not in out, (code, out, err)
 
 
 def check_verify_objects(repo, tool):
@@ -2483,6 +2596,10 @@ def main():
                   'standalone-index',
                   'pack-v3',
                   'pack-damage',
+                  'fsck-type',
+                  'extra-bitmap',
+                  'delta-islands',
+                  'shallow-repack',
                   'verify-objects',
                   'loose-encoding',
                   'stale-bitmap',
@@ -2525,6 +2642,14 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'fsck-type':
+                check_fsck_type(repo, args.fori.resolve())
+            elif case == 'kept-bitmap':
+                check_kept_bitmap(repo, args.fori.resolve())
+            elif case == 'delta-islands':
+                check_delta_islands(repo, args.fori.resolve())
+            elif case == 'shallow-repack':
+                check_shallow_repack(repo, args.fori.resolve())
             elif case == 'verify-objects':
                 check_verify_objects(repo, args.fori.resolve())
             elif case == 'loose-encoding':
@@ -2553,8 +2678,8 @@ def main():
                 check_filter_output(repo, args.fori.resolve(), case)
             elif case == 'noop-bitmap':
                 check_noop_bitmap(repo, args.fori.resolve())
-            elif case == 'kept-bitmap':
-                check_kept_bitmap(repo, args.fori.resolve())
+            elif case == 'extra-bitmap':
+                check_extra_bitmap(repo, args.fori.resolve())
             elif case == 'gc-worktrees':
                 check_gc_worktrees(repo, args.fori.resolve())
             elif case == 'partial-bitmap':

@@ -97,6 +97,8 @@ pub struct PackOptions {
     pub reuse_objects: bool,
     /// Keep the caller's enumeration order, even for already packed objects.
     pub preserve_order: bool,
+    /// Reachability mask per raw object ID. Bit zero denotes the core island.
+    pub islands: Option<std::sync::Arc<HashMap<Vec<u8>, u64>>>,
     /// Use the equivalent v3 header to give unchanged objects a distinct pack name.
     pub version_three: bool,
     pub thin: bool,
@@ -112,6 +114,7 @@ impl Default for PackOptions {
             reuse_deltas: true,
             reuse_objects: true,
             preserve_order: false,
+            islands: None,
             version_three: false,
             thin: false,
         }
@@ -235,6 +238,7 @@ impl<H: HashKind> Window<H> {
             // failed. OpenPack can also supply already compressed bytes.
             let mut best = if whole.is_empty() { usize::MAX } else { whole.len() };
             if options.reuse_deltas
+                && options.islands.is_none()
                 && let Some(old) = reuse
                 && let Some(id) = old.base
                 && let Some(&loc) = self.written.get(&id)
@@ -264,6 +268,13 @@ impl<H: HashKind> Window<H> {
                     let loc = other.location;
                     if other.kind != req.kind || loc.depth >= options.depth || data.len() < other.size / 32 {
                         continue;
+                    }
+                    if let Some(islands) = &options.islands {
+                        let target = islands.get(req.id.as_bytes()).copied().unwrap_or_default();
+                        let base = islands.get(other.id.as_bytes()).copied().unwrap_or_default();
+                        if target & !base != 0 {
+                            continue;
+                        }
                     }
                     // Git's try_delta penalizes long chains. Widen the
                     // product because the configured depth can be huge.
@@ -433,7 +444,8 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let select = indexed.then(|| fori_core::trace::region("fori-repack", "select"));
         let catalog = self.indexes(false)?;
-        let reuse = !options.preserve_order && options.reuse_objects && options.reuse_deltas;
+        let reuse =
+            options.islands.is_none() && !options.preserve_order && options.reuse_objects && options.reuse_deltas;
         if reuse
             && input.is_none()
             && let Some(index) = catalog.iter().next()
@@ -675,7 +687,12 @@ impl<H: HashKind> ObjectStore<H> {
                 ObjectKind::Tree => 2,
                 ObjectKind::Blob => 3,
             };
-            if names.is_empty() {
+            if let Some(islands) = &options.islands {
+                plan.sort_by_cached_key(|r| {
+                    let mask = islands.get(r.id.as_bytes()).copied().unwrap_or_default();
+                    (Reverse(mask & 1), layer(r.kind), Reverse(mask.count_ones()), Reverse(r.size))
+                });
+            } else if names.is_empty() {
                 plan.sort_by_key(|r| (layer(r.kind), !r.external, Reverse(r.size)));
             } else {
                 plan.sort_by_cached_key(|r| {
