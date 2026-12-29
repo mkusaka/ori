@@ -133,7 +133,7 @@ fn archive_checks_later_conversions_before_running_a_filter() -> io::Result<()> 
     fs::create_dir(&dir)?;
     let run = |args: &[&str]| client().current_dir(&dir).args(args).output();
     assert!(run(&["init", "-q", "--template="])?.status.success());
-    fs::write(dir.join(".gitattributes"), b"a filter=first\nz ident\n")?;
+    fs::write(dir.join(".gitattributes"), b"a filter=first\nz filter=first export-subst\n")?;
     fs::write(dir.join("a"), b"first\n")?;
     fs::write(dir.join("z"), b"last\n")?;
     assert!(run(&["add", "."])?.status.success());

@@ -1,3 +1,5 @@
+import os
+
 from . import step
 
 
@@ -59,7 +61,7 @@ def retained(r):
 def external_gitdir(r):
     (r.base / 'external').mkdir()
     r.setup('init', '-q', '--object-format=' + r.algo, '--separate-git-dir=../external/.git', 'sub')
-    r.write('sub/f', b'one\n')
+    os.utime(r.write('sub/f', b'one\n'), (1577880000,) * 2)  # Never racily clean.
     r.setup('-C', 'sub', 'add', 'f')
     r.setup('-C', 'sub', 'commit', '-qm', 'child')
     r.setup('add', 'sub')
