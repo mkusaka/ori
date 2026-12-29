@@ -25,6 +25,23 @@ below 1.2 or a row median below 0.95 fails a complete panel. Incomplete
 intervals use available valid rows only; a passing panel cannot compensate
 for missing panels. A missing server observation invalidates a network row.
 
+### Reading cached jobs
+
+`python3 join.py raw-ubuntu-*.zip` reads one root `samples.json` per archive
+(up to 16 MiB) without extracting files or contacting the network. Plain JSON
+inputs still work. Use one revision and platform per invocation; local files
+do not prove provenance. Supply each job once, not both its ZIP and its JSON.
+Repeated files, duplicate operation names within a job and inconsistent group,
+reference or cold flags for the same name are errors. Job numbers in the
+additional tables start at one in argument order. These are diagnostics, not
+`--design` verdicts. Both joins exclude untracked-cache rows without evidence
+of fewer directory opens on reuse, including older samples without a probe.
+
+The diagnostic intervals use 2,000 seeded resamples of pairs **within one
+job**. Their units are milliseconds, not ratios. Positive gaps mean more wall
+time for fori. They do not estimate variation across machines. Keep the
+original ratio and its job-level bootstrap for performance decisions.
+
 ### One-hour diagnostic
 
 Dispatch `fori-bench.yml` with `operations: hour`, or use a branch such as
@@ -78,6 +95,16 @@ plain fori, not to a separately primed candidate.
 Network pairs include upstream service wall time. The summary shows the sum
 of service lifetimes separately; raw pairs also retain invocation counts and
 maximum service RSS. A complete local clone can copy directly without a service.
+
+With exactly one nested service on each side, `join.py` shows the paired wall
+gap outside the service. Subtract the service lifetime from each command first,
+then compare fori to Git within the pair. Separate medians need not add up.
+Both launchers use the same monotonic clock. `before_server_ns` ends just before
+spawning the service; `after_server_ns` starts when its wait returns. The two
+plus `server_ns` must equal `wall_ns`. These spans include wrapper work and
+scheduling, not just negotiation or verification. Old jobs lack the split;
+zero or multiple calls have no single interval to subtract.
+
 The paced panel repeats the SSH loopback operations with 20 ms setup delay per
 connection and a 16 MiB/s cap in the pack direction. This includes relay startup,
 not a model of per-packet latency. Service time includes backpressure and can
@@ -102,6 +129,13 @@ pairs include per-start `wait4` means: minor and major faults, system CPU second
 Input blocks are filesystem accounting units, not read calls or distinct pages.
 Switch counts do not measure time blocked. Compare like jobs and reference modes;
 these diagnostics do not enter the speed ratio.
+
+For matching warm and cold rows in one job, `Extra ms` is the cold median of
+paired (fori − Git) wall times minus the corresponding warm median. Resample
+the two modes separately: pair numbers across modes are unrelated. Other
+columns show cold minus warm medians for each client. Missing counters in
+older jobs are dashes, never zero. Mismatched pair counts, inconsistent cache
+probes and partial resource records do not produce a comparison.
 
 All three scripts accept `--ops` followed by operation names, e.g.
 `--ops diff log-20 fetch-ssh-little`. See `python3 shards.py bench` for the
@@ -168,13 +202,23 @@ and comparing object IDs, not by requiring identical compression.
 `run.c` times spawn through wait4 from a small parent. Each pair randomizes
 which arm starts first, reversing the order in the next pair. Setup, restoration,
 output checks and the launcher build are outside the samples. Stock and
-untracked-cache Git are compared to plain fori. Ratios are medians of paired
+untracked-cache Git are compared to plain fori. The launcher environment uses
+normal optional locking for both clients. Before sampling a cache control,
+Git primes the index after the directory timestamp second, then runs status
+on a restored snapshot. `cache_probe` records both untimed Trace2 directory
+counts; missing `UNTR`, changed output or no reduction in `opendir` fails
+setup. This checks the starting index, not cache use by every command.
+Ratios are medians of paired
 Git/fori wall ratios; group means weight each measured row equally. The interval
 resamples jobs, then pairs within each job. Groups with exclusions are partial,
 not passes. Do not interpret old pre-launcher RSS or a one-job interval as
 release evidence. JSON retains diagnostics for invalid operations.
 
-`count.py` creates local small and middle repositories. In both, `add-thousand`
+`count.py` creates local small and middle repositories. Before measuring, it
+checks each repository's `.git/info/exclude` against Git 2.98.0's template.
+A missing template removes file reads from every linked status and add. If the
+check fails, repair the Git installation and rerun both revisions with matching
+templates; do not adjust the growth limits. In both repositories, `add-thousand`
 adds paths whose blobs are already packed, while `add-thousand-new` writes new
 blobs. Timing compares this pair on the synthetic small fixture; the downloaded
 repositories have no guaranteed packed counterpart. Use `--ops head staged`

@@ -40,13 +40,13 @@ int main(int argc, char **argv) {
         const char *path = getenv("FORI_SERVER_LOG");
         if (!path) return 2;
         FILE *log = fopen(path, "a");
-        if (!log || fprintf(log, "%lld %ld\n", elapsed, rss) < 0 || fclose(log)) return 2;
+        if (!log || fprintf(log, "%lld %ld %lld\n", elapsed, rss, start) < 0 || fclose(log)) return 2;
         return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
     }
-    printf("%d %lld %.6f %ld %ld %ld %.6f %ld %ld %ld\n",
+    printf("%d %lld %.6f %ld %ld %ld %.6f %ld %ld %ld %lld\n",
            WIFEXITED(status) ? WEXITSTATUS(status) : -WTERMSIG(status),
            elapsed, u.ru_utime.tv_sec + u.ru_stime.tv_sec +
            (u.ru_utime.tv_usec + u.ru_stime.tv_usec) / 1e6, rss, u.ru_minflt, u.ru_majflt,
-           u.ru_stime.tv_sec + u.ru_stime.tv_usec / 1e6, u.ru_inblock, u.ru_nvcsw, u.ru_nivcsw);
+           u.ru_stime.tv_sec + u.ru_stime.tv_usec / 1e6, u.ru_inblock, u.ru_nvcsw, u.ru_nivcsw, start);
     return 0;
 }
