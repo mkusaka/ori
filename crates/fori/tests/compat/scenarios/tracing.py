@@ -423,6 +423,7 @@ def bloom(r):
 
 
 def ignored_link(r):
+    import os
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
     r.setup('clone', '-q', '--ref-format='+refs, '.', 'sub')
@@ -434,6 +435,15 @@ def ignored_link(r):
     r.setup('-C', 'sub', 'commit', '--allow-empty', '-qm', 'next')
     r.env['GIT_TRACE'] = '/dev/null'
     try:
+        # A racy regular file invalidates TREE even when its blob is unchanged.
+        # Exercise both sides of that boundary with the same ignored gitlink.
+        index = r.root / '.git/index'
+        before = index.read_bytes()
+        latest = max((r.root / name).stat().st_mtime_ns for name in ('a', '.gitmodules'))
+        os.utime(index, ns=(latest + 10**9,) * 2)
+        yield step('add', '--force', '.')
+        assert index.read_bytes() == before
+        os.utime(index, ns=(latest - 10**9,) * 2)
         yield step('add', '--force', '.')
         yield step('add', 'sub')
         yield step('add', '--force', './sub/')
