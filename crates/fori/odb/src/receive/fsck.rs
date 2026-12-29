@@ -405,10 +405,10 @@ fn tree<H: HashKind>(
 }
 
 impl<H: HashKind> Resolver<'_, H> {
-    pub(super) fn strict(
+    pub(super) fn strict<C: Connectivity<H>>(
         &self,
         items: &[Item<H>],
-        links: &mut impl Connectivity<H>,
+        links: &mut C,
         options: &ReceiveOptions,
         store: &crate::ObjectStore<H>,
         fetch: bool,
@@ -416,7 +416,7 @@ impl<H: HashKind> Resolver<'_, H> {
         let fsck = options.strict || options.fsck_objects;
         let mut special = BTreeSet::new();
         let suppressed = Fsck { suppress: true, ..Default::default() };
-        let mut check = |source: Option<&Id<H>>, id, expected| {
+        let check = |links: &mut C, source: Option<&Id<H>>, id, expected| {
             if !options.strict && !fetch {
                 return Ok(());
             }
@@ -446,11 +446,13 @@ impl<H: HashKind> Resolver<'_, H> {
             let (id, kind) = item.resolved.ok_or_else(invalid)?;
             let policy = if !fsck || options.fsck.skipped(&id) { &suppressed } else { &options.fsck };
             if kind == ObjectKind::Blob {
+                links.received(id, kind, None);
                 continue;
             }
             let data = self.reconstruct(items, key)?;
+            links.received(id, kind, Some(&data));
             let source = (kind == ObjectKind::Commit).then_some(&id);
-            let mut link = |target, expected| check(source, target, expected);
+            let mut link = |target, expected| check(links, source, target, expected);
             let policy = &Report { policy, object: None };
             match kind {
                 ObjectKind::Tree => tree(&data, policy, &mut special, &mut link)?,

@@ -5,7 +5,7 @@ use fori_history::History;
 use fori_net::protocol::Depth;
 use fori_odb::{Connectivity, ObjectStore};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashSet},
     fs,
     io::{self, Write},
     num::NonZeroU32,
@@ -121,8 +121,15 @@ impl<H: HashKind> Boundary<H> {
     // A dangling commit or subtree is not evidence that its descendants arrived.
     // Only existing tips stop the walk; shallow commits still require their trees.
     pub(super) fn verify_objects(&self, store: &ObjectStore<H>, tips: &[Id<H>], haves: &[Id<H>]) -> Result<()> {
-        let mut pending: Vec<_> = tips.iter().map(|&id| (id, None)).collect();
-        let mut seen = std::collections::HashSet::new();
+        self.walk_objects(store, tips.iter().map(|&id| (id, None)).collect(), haves)
+    }
+    fn walk_objects(
+        &self,
+        store: &ObjectStore<H>,
+        mut pending: Vec<(Id<H>, Option<ObjectKind>)>,
+        haves: &[Id<H>],
+    ) -> Result<()> {
+        let mut seen = HashSet::new();
         let mut reader = store.reader();
         let mut data = Vec::new();
         while let Some((id, expected)) = pending.pop() {
@@ -168,8 +175,24 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(Publication::PreparedBoundary { lock, boundary: self })
     }
-    pub(crate) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> impl Connectivity<H> + 'a {
-        Links { history: History::new(store, Default::default()), boundary: &self.current }
+    pub(crate) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> Links<'a, H> {
+        Links { history: History::new(store, Default::default()), boundary: &self.current, frontier: None }
+    }
+    pub(super) fn verify_frontier(
+        &self,
+        store: &ObjectStore<H>,
+        links: Links<'_, H>,
+        tips: &[Id<H>],
+        haves: &[Id<H>],
+    ) -> Result<()> {
+        // An unrelated pack member may lead to an incomplete local subtree.
+        // On failure walk only the requested tips, as before.
+        if let Some(roots) = links.frontier
+            && self.walk_objects(store, roots.into_iter().collect(), haves).is_ok()
+        {
+            return Ok(());
+        }
+        self.verify_objects(store, tips, haves)
     }
     fn publish(&self, lock: Lock, store: &ObjectStore<H>) -> Result<()> {
         let mut history = History::new(store, Default::default());
@@ -240,13 +263,34 @@ fn reachable<H: HashKind>(
     Ok(true)
 }
 
-struct Links<'a, H: HashKind> {
+pub(crate) struct Links<'a, H: HashKind> {
     history: History<'a, H>,
     boundary: &'a BTreeSet<Id<H>>,
+    frontier: Option<HashSet<(Id<H>, Option<ObjectKind>)>>,
+}
+impl<H: HashKind> Links<'_, H> {
+    pub(super) fn track(&mut self, tips: &[Id<H>]) {
+        self.frontier = Some(tips.iter().map(|&id| (id, None)).collect());
+    }
 }
 impl<H: HashKind> Connectivity<H> for Links<'_, H> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()> {
-        self.history.check(id, expected)
+        self.history.check(id, expected)?;
+        if let Some(roots) = &mut self.frontier {
+            roots.insert((*id, Some(expected)));
+        }
+        Ok(())
+    }
+    fn received(&mut self, id: Id<H>, kind: ObjectKind, body: Option<&[u8]>) {
+        let Some(roots) = &mut self.frontier else { return };
+        roots.remove(&(id, None));
+        // The receiver can suppress fsck diagnostics (e.g. unsorted trees).
+        // Keep the closure walk's structural parser, using the bytes already in hand.
+        if let Some(data) = body
+            && crate::fsck::links::<H>(kind, data, self.boundary.contains(&id), |_, _| {}).is_err()
+        {
+            self.frontier = None;
+        }
     }
     fn check_parent(&mut self, commit: &Id<H>, parent: &Id<H>) -> Result<()> {
         if self.boundary.contains(commit) {

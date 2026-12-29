@@ -953,6 +953,16 @@ def pick_in_exec(r):
     yield step('rebase', '--abort')
 
 
+def packed_replay(r):
+    divergence(r, False)
+    r.setup('repack', '-adq')
+    tree = r.setup('rev-parse', 'HEAD:')
+    yield step('cherry-pick', 'main..topic')
+    assert (r.root / 'topic').read_bytes() == b'topic\n'
+    yield step('revert', '--no-edit', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD:') == tree
+
+
 def pick_options(r):
     divergence(r, False)
     for args in [('-m',), ('-m', 'foo', 'topic'), ('-m0', 'topic'), ('--mainline=-1', 'topic'),
@@ -2495,6 +2505,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          **{'sequence.sign-' + cmd + '-' + str(on): replay_sign(cmd, on)
             for cmd in ('cherry-pick', 'revert') for on in (True, False)},
          'sequence.pick-options': pick_options, 'sequence.pick-in-exec': pick_in_exec,
+         'sequence.packed-replay': packed_replay,
          **{'sequence.pick-forward-' + k: pick_forward(k) for k in ('unborn', 'merge', 'direct', 'diverged')},
          **{'sequence.advice-' + c + '-' + m: replay_advice(c, m)
             for c in ('cherry-pick', 'revert') for m in ('help', 'config', 'cli')},

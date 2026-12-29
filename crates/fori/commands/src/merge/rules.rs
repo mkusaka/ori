@@ -32,6 +32,7 @@ impl<H: HashKind> Rules<H> {
         mut read: impl FnMut(&[u8], &mut Vec<u8>) -> Result<bool>,
     ) -> Result<Attributes<'static>> {
         let store = Source {
+            trees: crate::stage::Store(objects),
             driver_root: None,
             objects,
             pending: Some(pending),

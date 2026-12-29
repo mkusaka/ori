@@ -84,24 +84,27 @@ fn valueless_rename_settings_override_defaults() -> Result<()> {
     Ok(())
 }
 
-struct Source<'a, 'out, H: HashKind, F> {
+struct Source<'a, 'out, H: HashKind, F, T> {
     objects: &'a ObjectStore<H>,
+    trees: T,
     driver_root: Option<&'a std::path::Path>,
     pending: Option<&'a merge::Plan<H>>,
     children: Option<children::Children<'a, 'out, H>>,
     attrs: RefCell<F>,
 }
-impl<H: HashKind, F> ReadTrees<H> for Source<'_, '_, H, F> {
+impl<H: HashKind, F, T: ReadTrees<H>> ReadTrees<H> for Source<'_, '_, H, F, T> {
     fn read_tree(&self, id: Id<H>, out: &mut Vec<u8>) -> Result<()> {
         if let Some(data) = self.pending.and_then(|p| p.trees.get(&id)) {
             out.clear();
             out.extend_from_slice(data);
             return Ok(());
         }
-        stage::Store(self.objects).read_tree(id, out)
+        self.trees.read_tree(id, out)
     }
 }
-impl<'a, H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'a>>> merge::Objects<H> for Source<'a, '_, H, F> {
+impl<'a, H: HashKind, F: FnMut(&[u8]) -> Result<Attributes<'a>>, T: ReadTrees<H>> merge::Objects<H>
+    for Source<'a, '_, H, F, T>
+{
     fn custom(&self, command: &[u8], input: merge::DriverInput<'_>) -> Result<fori_diff::text::merge::Outcome> {
         let root = self.driver_root.ok_or_else(|| Error::unsupported("custom merge driver"))?;
         crate::effects::driver::run(root, command, input)
@@ -246,6 +249,7 @@ pub(super) fn integrate<H: HashKind>(
     };
     let source = Source {
         objects,
+        trees: stage::Store(objects),
         driver_root,
         pending: None,
         children: Some(children::Children::new(ctx)),
@@ -325,6 +329,8 @@ pub(crate) fn replay_trees<'a, H: HashKind>(
         let mut rules = rules::Rules::new(disk, trees[1]);
         let source = Source {
             objects,
+            // One verified pack reader for all three trees, scoped to this driver-free step.
+            trees: crate::show::Trees::new(objects),
             driver_root: None,
             pending: Some(pending),
             children: None,

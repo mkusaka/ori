@@ -722,6 +722,29 @@ def incomplete_tip(r):
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
 
 
+def external_tree(r):
+    seed(r)
+    r.setup('clone', '-q', '--no-hardlinks', '.', '../client')
+    r.write('dir/new', b'new blob\n')
+    r.setup('add', 'dir/new')
+    r.setup('commit', '-qm', 'new tree')
+    # The pack links to a stored tree, but the tree's blob was never stored.
+    oid = r.setup('rev-parse', 'HEAD:dir').decode().strip()
+    path = f'.git/objects/{oid[:2]}/{oid[2:]}'
+    r.write('../client/'+path, (r.cwd/path).read_bytes())
+    ids = r.setup('rev-parse', 'HEAD', 'HEAD:')
+    r.write('.git/partial.pack', r.setup('pack-objects', '--stdout', data=ids))
+    r.write('.git/send-pack', b'#!/bin/sh\ncat >/dev/null\ncat partial.pack\n').chmod(0o755)
+    before = r.setup('-C', '../client', 'rev-parse', 'origin/main')
+    packs = r.base/'client/.git/objects/pack'
+    existing = set(packs.glob('*.idx'))
+    upload = 'git -c uploadpack.packObjectsHook=./send-pack upload-pack'
+    yield step('-C', '../client', '-c', 'fetch.unpackLimit=1', 'fetch', '--upload-pack='+upload, 'origin')
+    assert set(packs.glob('*.idx')) - existing
+    assert (r.base/'client/.git/FETCH_HEAD').read_bytes() == b''
+    assert r.setup('-C', '../client', 'rev-parse', 'origin/main') == before
+
+
 def negotiation_config(r):
     r.write('.git/FETCH_HEAD', b'old\n')
     yield step('-c', 'fetch.negotiationAlgorithm', 'fetch')
@@ -2025,7 +2048,8 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
          'fetch.set-upstream': fetch_set_upstream,
-         'fetch.incomplete-tip': incomplete_tip, 'fetch.negotiation-config': negotiation_config,
+         'fetch.incomplete-tip': incomplete_tip, 'fetch.external-tree': external_tree,
+         'fetch.negotiation-config': negotiation_config,
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
          'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,

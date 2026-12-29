@@ -885,11 +885,11 @@ fn fetch<H: HashKind>(
         Err(error) if !bundle && wire_failure(&error) => return failed_transfer::<H>(ctx, &opts, error),
         Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
         failure => {
-            if let Err(error) = failure {
+            if let Err(error) | Ok(receive::Receipt::Incomplete(error)) = failure {
                 eprintln!("error: {error}");
             }
             // builtin/fetch.c:do_fetch finishes a non-atomic transaction even
-            // when unbundle failed before it could enqueue the first update.
+            // when unbundle or connectivity failed before the first update.
             if write_head && !opts.append {
                 fetch_head::<H>(ctx, &[], &remote.url, false)?;
             }

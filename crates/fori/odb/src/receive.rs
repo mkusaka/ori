@@ -31,6 +31,9 @@ mod wave;
 pub trait Connectivity<H: HashKind> {
     fn check(&mut self, id: &Id<H>, expected: ObjectKind) -> Result<()>;
 
+    /// Observe a resolved pack member during link verification. Blobs have no edges.
+    fn received(&mut self, _id: Id<H>, _kind: ObjectKind, _body: Option<&[u8]>) {}
+
     /// A shallow boundary may omit parents, never the tree or a tag target.
     fn check_parent(&mut self, _commit: &Id<H>, parent: &Id<H>) -> Result<()> {
         self.check(parent, ObjectKind::Commit)

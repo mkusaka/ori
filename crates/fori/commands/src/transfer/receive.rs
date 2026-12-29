@@ -221,6 +221,7 @@ pub(crate) fn fetch_seeded<H: HashKind>(
         Receipt::Success(receipt) => Ok(receipt.into_pack()),
         Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
         Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
+        Receipt::Incomplete(error) => Err(error),
     }
 }
 
@@ -245,6 +246,7 @@ pub(crate) enum Receipt<H: HashKind> {
     Success(Installation<H>),
     Shallow(Installation<H>, Vec<Id<H>>),
     MissingPrerequisites,
+    Incomplete(Error),
 }
 
 pub(crate) fn try_fetch<H: HashKind>(
@@ -424,14 +426,29 @@ fn receive<H: HashKind>(
     }
     if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
         let prepared = boundary.prepare()?;
-        let installed = install(options, store, &boundary, stream, keep, &wants)?;
+        let installed = install(options, store, &boundary, stream, keep, &wants, None)?;
         prepared.commit(store)?;
         return Ok(Receipt::Success(installed));
     }
-    let installed = install(options, store, &boundary, stream, keep, &wants)?;
-    if check_objects {
-        boundary.verify_objects(store, &wants, &haves)?;
-    }
+    let installed = if check_objects {
+        let mut links = boundary.links(store);
+        let installed = install(options, store, &boundary, stream, keep, &wants, Some(&mut links))?;
+        // Only our own keep protects the verified pack from concurrent retirement.
+        let result = if matches!(&installed, Installation::InstalledPack(pack) if pack.kept) {
+            boundary.verify_frontier(store, links, &wants, &haves)
+        } else {
+            boundary.verify_objects(store, &wants, &haves)
+        };
+        if let Err(error) = result {
+            if matches!(error.reason(), fori_core::Reason::Missing(_)) {
+                return Ok(Receipt::Incomplete(error));
+            }
+            return Err(error);
+        }
+        installed
+    } else {
+        install(options, store, &boundary, stream, keep, &wants, None)?
+    };
     if ordinary && boundary.changed() {
         let mut rejected = Vec::new();
         for id in wants {
@@ -456,6 +473,7 @@ fn install<H: HashKind>(
     mut stream: fori_net::session::Pack,
     keep: Keep,
     wants: &[Id<H>],
+    tracking: Option<&mut super::shallow::Links<'_, H>>,
 ) -> Result<Installation<H>> {
     // Choose the installation mode from the transmitted count, before
     // resolving thin bases. The receiver still checks the entire header.
@@ -477,6 +495,11 @@ fn install<H: HashKind>(
     stream.finish().map_err(transport_error)?;
     let verified = if options.existing_promises {
         incoming.verify_tips(&mut promises::Promises::new(store, boundary.links(store)), wants)?
+    } else if let Some(links) = tracking {
+        if keep {
+            links.track(wants);
+        }
+        incoming.verify_tips(links, wants)?
     } else {
         incoming.verify_tips(&mut boundary.links(store), wants)?
     };
