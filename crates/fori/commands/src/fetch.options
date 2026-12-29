@@ -32,4 +32,5 @@
 --dry-run|preview updates
 --porcelain|print machine-readable results
 -q --quiet -v --verbose|adjust output detail
+--progress --no-progress|request progress from a batch helper
 --end-of-options|treat remaining arguments as operands

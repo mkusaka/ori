@@ -445,7 +445,7 @@ fn install<'a, H: HashKind>(
         args.push(format!("--filter={filter}").into());
     }
     args.extend(["--".into(), OsStr::from_bytes(url).to_owned(), dest.clone().into()]);
-    if super::run_at(&mut standalone, &args, public)? != ExitStatus::Success {
+    if super::run_at(&mut standalone, &args, public, true)? != ExitStatus::Success {
         return Err(Error::invalid("submodule clone failed"));
     }
     let dot = dest.join(".git");

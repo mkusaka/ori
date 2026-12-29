@@ -1,6 +1,7 @@
 pub(crate) mod config;
 pub(crate) mod diagnostics;
 mod helper;
+pub(crate) use helper::Controls;
 pub(crate) mod http;
 pub(crate) mod local;
 pub(crate) mod map;
@@ -148,33 +149,32 @@ fn version(config: &Config) -> Result<Version> {
 pub(crate) fn open_push(
     config: &Config,
     cwd: &Path,
-    url: &[u8],
+    (alias, url): (&[u8], &[u8]),
     receive: Option<&OsStr>,
-    verbosity: u8,
-) -> Result<Negotiated> {
-    let (endpoint, ssh) = connection(config, url)?;
+    controls: Controls<'_>,
+    objects: &Path,
+) -> Result<Peer> {
+    let vcs = config::vcs_url(config, alias, url)?;
+    let (endpoint, ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
     // receive-pack has no v2 service. Only an explicit v1 asks for a greeting.
     let version = if matches!(version(config)?, Version::V1) { Version::V1 } else { Version::V0 };
     if matches!(endpoint, Endpoint::Http | Endpoint::Https) {
         if receive.is_some() {
             return Err(Error::unsupported("custom HTTP receive service"));
         }
-        return http::open(config, cwd, url, version, Some(verbosity));
+        return http::open(config, cwd, url, version, Some(controls.verbose)).map(Peer::Wire);
     }
     if let Endpoint::Helper { name, address } = endpoint {
         if receive.is_some() {
             return Err(Error::unsupported("custom service with remote helper"));
         }
-        let mut aliases = config::names(config)
-            .into_iter()
-            .filter(|n| config::urls(config, n, true, false).is_ok_and(|urls| urls.iter().any(|u| u == url)));
-        let alias = aliases.next().unwrap_or(url);
-        if aliases.next().is_some() {
-            return Err(Error::unsupported("ambiguous remote helper push alias"));
+        let helper = helper::start(cwd, &name, &address, alias, Some(objects))?;
+        if helper.batch(true) {
+            return helper.list(true, controls).map(Peer::Helper);
         }
-        return helper::start(config, cwd, &name, &address, alias)?.connect(true);
+        return helper.connect(true).map(Peer::Wire);
     }
-    endpoint.open_push_version(cwd, &ssh, version, receive).map_err(|error| {
+    endpoint.open_push_version(cwd, &ssh, version, receive).map(Peer::Wire).map_err(|error| {
         if error.kind() == io::ErrorKind::UnexpectedEof {
             Error::invalid(INITIAL_CONTACT)
         } else {
@@ -189,7 +189,7 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
 
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
     let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
-    contact(config, cwd, (remote.name, &remote.url), upload, None, None, false)?
+    contact(config, cwd, (remote.name, &remote.url), upload, None, None, Controls::default())?
         .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
@@ -213,7 +213,8 @@ fn open_at_depth(
     family: Option<Family>,
     depth: Option<u8>,
 ) -> Result<Peer> {
-    contact(config, cwd, (url, url), upload, family, depth, false)?.ok_or_else(|| Error::invalid(INITIAL_CONTACT))
+    contact(config, cwd, (url, url), upload, family, depth, Controls::default())?
+        .ok_or_else(|| Error::invalid(INITIAL_CONTACT))
 }
 
 // None means a child that closed before advertising anything. Unlike a
@@ -225,11 +226,15 @@ pub(super) fn contact(
     upload: Option<&OsStr>,
     family: Option<Family>,
     depth: Option<u8>,
-    verbose: bool,
+    controls: Controls<'_>,
 ) -> Result<Option<Peer>> {
-    let (mut endpoint, mut ssh) = connection(config, url)?;
+    let vcs = config::vcs_url(config, alias, url)?;
+    let (mut endpoint, mut ssh) = connection(config, vcs.as_deref().unwrap_or(url))?;
+    if controls.progress.is_some() && !matches!(endpoint, Endpoint::Helper { .. }) {
+        return Err(Error::unsupported("explicit progress without batch helper"));
+    }
     if let Endpoint::Git(git) = &mut endpoint {
-        git.verbose = verbose;
+        git.verbose = controls.verbose != 0;
     }
     ssh.family = family;
     if let Endpoint::Local(path) = &endpoint {
@@ -254,7 +259,13 @@ pub(super) fn contact(
         if upload.is_some() || depth.is_some() || family.is_some() {
             return Err(Error::unsupported("custom service, lazy fetch or address family with remote helper"));
         }
-        let helper = helper::start(config, cwd, &name, &address, alias)?;
+        let helper = helper::start(cwd, &name, &address, alias, None)?;
+        if helper.batch(false) {
+            return helper.list(false, controls).map(Peer::Helper).map(Some);
+        }
+        if controls.progress.is_some() || controls.verbose != 0 {
+            return Err(Error::unsupported("helper progress or verbosity without fetch capability"));
+        }
         if helper.import_only() {
             return helper.import().map(Peer::Bundle).map(Some);
         }

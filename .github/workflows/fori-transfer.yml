@@ -1,0 +1,42 @@
+name: fori transfer counts
+on:
+  push:
+    branches: ['fori-ci/transfer-**']
+permissions:
+  contents: read
+env:
+  RUSTUP_TOOLCHAIN: 1.100.1
+  ORI_WORK: /tmp/fori-transfer
+  ORI_GIT_SRC: /tmp/git-src
+jobs:
+  counts:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libcurl4-openssl-dev libexpat1-dev libpcre2-dev libssl-dev gettext
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          . compat/upstream/BASE
+          git clone -q --depth=1 --branch "$tag" https://github.com/git/git "$ORI_GIT_SRC"
+          bash compat/upstream/build.sh
+          cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori
+          cargo build --manifest-path crates/fori/Cargo.toml --locked --release -p fori-net --features plain-http --bin fori-http
+          cargo build --manifest-path crates/fori/net/tls/Cargo.toml --target-dir crates/fori/target --locked --release -p fori-tls
+      - name: Count client memory, temporary bytes, requests and objects
+        working-directory: crates/fori
+        run: |
+          export GIT_EXEC_PATH="$ORI_WORK/upstream" GIT_TEMPLATE_DIR="$ORI_WORK/upstream/templates/blt"
+          export FORI_GIT="$ORI_WORK/upstream/git"
+          python3 -B net/tls/counts.py target/release/fori --large | tee counts.jsonl
+        shell: bash
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: transfer-counts
+          path: crates/fori/counts.jsonl
+          if-no-files-found: error
+          retention-days: 3

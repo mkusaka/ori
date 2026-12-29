@@ -66,6 +66,7 @@ struct Options {
     porcelain: bool,
     quiet: bool,
     verbose: bool,
+    progress: Option<bool>,
     no_head: bool,
     append: bool,
     no_recurse: bool,
@@ -301,6 +302,7 @@ fn execute_for<H: HashKind>(
             _ if let Some(value) = opt.strip_prefix(b"--jobs=").or_else(|| opt.strip_prefix(b"-j")) => {
                 opts.jobs = Some(crate::revision::number(value)?)
             }
+            b"--progress" | b"--no-progress" => opts.progress = Some(opt == b"--progress"),
             b"--quiet" | b"-q" => {
                 opts.quiet = true;
                 opts.verbose = false;
@@ -530,7 +532,21 @@ fn execute_for<H: HashKind>(
     };
     let server = transfer::server::Options::select(config, remote.name, &opts.server)?;
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
-    let Some(peer) = transfer::contact(config, &ctx.cwd, (remote.name, &remote.url), upload, None, None, opts.verbose)?
+    let Some(peer) = transfer::contact(
+        config,
+        &ctx.cwd,
+        (remote.name, &remote.url),
+        upload,
+        None,
+        None,
+        transfer::Controls {
+            verbose: opts.verbose.into(),
+            quiet: opts.quiet,
+            progress: opts.progress,
+            depth: opts.depth.as_ref(),
+            atomic: false,
+        },
+    )?
     else {
         let error = Error::invalid(transfer::INITIAL_CONTACT);
         return failed_transfer::<H>(ctx, &opts, error);
@@ -896,6 +912,11 @@ fn fetch<H: HashKind>(
     };
     let shallow =
         ctx.repo.layout.common_dir.join("shallow").try_exists().map_err(|e| Error::io("stat", "shallow", e))?;
+    if matches!(session, transfer::source::Download::Helper(_))
+        && (shallow || opts.filter.is_some() || opts.existing_promises)
+    {
+        return Err(Error::unsupported("helper fetch into shallow or filtered repository"));
+    }
     if (opts.depth.is_some() || shallow) && !session.supports_depth() {
         return Err(Error::unsupported("server lacks v2 shallow support"));
     }
@@ -997,6 +1018,9 @@ fn fetch<H: HashKind>(
     let write_head = !opts.dry_run && !opts.no_head;
     // Ordinary pruning has its own transaction, before pack negotiation.
     if !opts.atomic && !opts.dry_run && !deletions.is_empty() {
+        if matches!(session, transfer::source::Download::Helper(_)) {
+            return Err(Error::unsupported("helper pruning requires atomic fetch"));
+        }
         if write_head && !opts.append {
             fetch_head::<H>(ctx, &[], &remote.url, false)?;
         }

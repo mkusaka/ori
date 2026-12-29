@@ -140,6 +140,21 @@ impl<'r> Remote<'r> {
     }
 }
 
+pub(crate) fn vcs_url(config: &Config, name: &[u8], url: &[u8]) -> Result<Option<Vec<u8>>> {
+    let key = [b"remote.".as_slice(), name, b".vcs"].concat();
+    let Some((source, _, value)) = config.entries().rev().find(|(_, k, _)| *k == key) else { return Ok(None) };
+    let vcs = value.ok_or_else(|| Error::invalid("missing helper name"))?;
+    if !matches!(source.scope, fori_repo::Scope::System | fori_repo::Scope::Global | fori_repo::Scope::Command) {
+        return Err(Error::unsupported("remote.*.vcs requires protected configuration"));
+    }
+    let address = [vcs, b"::", url].concat();
+    use fori_net::endpoint::Endpoint;
+    if !matches!(Endpoint::parse_user(&address)?, Endpoint::Helper { name, .. } if name.as_bytes() == vcs) {
+        return Err(Error::invalid("invalid helper name"));
+    }
+    Ok(Some(address))
+}
+
 pub(crate) fn fetch_url(config: &Config, layout: Option<&Layout>, requested: Option<&[u8]>) -> Result<Vec<u8>> {
     Ok(fetch_remote(config, layout, requested)?.url)
 }
@@ -199,9 +214,6 @@ pub(crate) fn remote_for_head<'a>(
     });
     for (_, key, value) in config.entries() {
         let Some(suffix) = key.strip_prefix(b"remote.").and_then(|k| k.strip_prefix(remote)) else { continue };
-        if suffix == b".vcs" {
-            return Err(Error::unsupported("remote helper configured via remote.*.vcs"));
-        }
         let Some(raw) = value else { continue };
         let result = match suffix {
             b".push" => super::refspec::check_push(raw),
@@ -218,6 +230,7 @@ pub(crate) fn remote_for_head<'a>(
         let url = rewrite(config, raw, b".insteadof")?.unwrap_or_else(|| raw.clone());
         return Ok(Some(Remote { name: remote, url, merge, has_merge, legacy: Some(legacy) }));
     }
-    let url = urls(config, remote, false, name.is_some())?.into_iter().next();
+    let vcs = vcs_url(config, remote, remote)?.is_some();
+    let url = urls(config, remote, false, name.is_some() || vcs)?.into_iter().next();
     Ok(url.map(|url| Remote { name: remote, url, merge, has_merge, legacy: None }))
 }

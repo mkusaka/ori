@@ -266,11 +266,12 @@ fn execute(
     }
     opts.patterns = args.map(|arg| Pattern::new(&[b"*/", arg].concat(), false, false)).collect();
     let server = transfer::server::Options::select(config, remote.name, &server)?;
-    let peer = server.apply(if upload.is_some() {
-        transfer::open_upload(config, cwd, &remote.url, upload, None)?
-    } else {
-        transfer::open_remote(config, cwd, &remote)?
-    })?;
+    let configured = remote.field(config, b".uploadpack")?;
+    let upload = upload.or_else(|| configured.last().copied().map(OsStr::from_bytes));
+    let peer =
+        transfer::contact(config, cwd, (remote.name, &remote.url), upload, None, None, transfer::Controls::default())?
+            .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
+    let peer = server.apply(peer)?;
     if requested.is_none() && !opts.quiet {
         let _ = writeln!(io::stderr().lock(), "From {}", String::from_utf8_lossy(&remote.url));
     }

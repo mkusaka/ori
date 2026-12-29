@@ -109,6 +109,9 @@ impl<'a> Options<'a> {
     }
 
     pub(crate) fn apply(&self, mut peer: Peer) -> Result<Peer> {
+        if !self.empty() && matches!(peer, Peer::Helper(_)) {
+            return Err(Error::unsupported("server options with batch helper"));
+        }
         if !self.empty()
             && let Peer::Wire(wire) = &mut peer
         {

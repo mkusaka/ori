@@ -47,6 +47,7 @@ struct Options<'a> {
     no_tags: bool,
     local: Option<bool>,
     verbose: bool,
+    progress: Option<bool>,
     copy: bool,
     shared: bool,
     bundle_uri: Option<&'a [u8]>,
@@ -118,11 +119,16 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    run_at(ctx, args, None)
+    run_at(ctx, args, None, false)
 }
 
-fn run_at(ctx: &mut crate::Standalone<'_>, args: &[OsString], public: Option<&Path>) -> Result<ExitStatus> {
-    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args, public)? else {
+fn run_at(
+    ctx: &mut crate::Standalone<'_>,
+    args: &[OsString],
+    public: Option<&Path>,
+    child: bool,
+) -> Result<ExitStatus> {
+    let Some((format, request, peer)) = prepare(&ctx.cwd, &mut ctx.config, &ctx.overrides, args, public, child)? else {
         return Ok(ExitStatus::Usage);
     };
     match format {
@@ -137,6 +143,7 @@ fn prepare<'a>(
     overrides: &'a [OsString],
     args: &'a [OsString],
     public: Option<&Path>,
+    child: bool,
 ) -> Result<Option<(Format, Request<'a>, Source)>> {
     if config.boolean("init.defaultsubmodulepathconfig", false)? {
         return Err(Error::unsupported("submodule path configuration extension"));
@@ -242,6 +249,7 @@ fn prepare<'a>(
                 opts.init.bare = true;
                 opts.no_tags = true;
             }
+            b"--progress" | b"--no-progress" => opts.progress = Some(key == b"--progress"),
             b"-q" | b"--quiet" => {
                 opts.init.quiet = true;
                 opts.verbose = false;
@@ -401,10 +409,7 @@ fn prepare<'a>(
     let custom_storage = Repository::object_payload(storage.unwrap_or(b"files"))?.is_some();
     let mut fallback = false;
     let name = opts.origin.or_else(|| config.get("clone.defaultremotename")).unwrap_or(b"origin");
-    let vcs = [b"remote.".as_slice(), name, b".vcs"].concat();
-    if config.entries().any(|(_, key, _)| key == vcs) {
-        return Err(Error::unsupported("remote helper configured via remote.*.vcs"));
-    }
+
     crate::remote::validate(name)?;
     // An existing repository named `foo:bar` is local, not scp syntax.
     let candidate = cwd.join(path(raw));
@@ -421,9 +426,17 @@ fn prepare<'a>(
     let mut ignored_depth = false;
     let server = transfer::server::Options::select(config, name, &opts.server)?;
     let mut direct = None;
-    let endpoint = Endpoint::parse_user(&url)?;
-    if matches!(endpoint, Endpoint::Helper { .. }) {
-        transfer::check_url(config, &url)?;
+    let vcs = transfer::config::vcs_url(config, name, &url)?;
+    let transport = vcs.as_deref().unwrap_or(&url);
+    let endpoint = Endpoint::parse_user(transport)?;
+    let helper = matches!(endpoint, Endpoint::Helper { .. });
+    if child && matches!(endpoint, Endpoint::Helper { .. } | Endpoint::External { .. }) {
+        return Err(Error::invalid("submodule cannot start remote helper"));
+    }
+    if helper {
+        transfer::check_url(config, transport)?;
+    } else if opts.progress.is_some() {
+        return Err(Error::unsupported("explicit clone progress"));
     }
     let daemon = matches!(endpoint, Endpoint::Git(_));
     if daemon {
@@ -533,7 +546,7 @@ fn prepare<'a>(
     }
     // Local object copying reports the same start/done messages at normal
     // and verbose levels. Wire verbosity also changes transport progress.
-    if opts.verbose && local.is_none() && !daemon {
+    if opts.verbose && local.is_none() && !daemon && !helper {
         return Err(Error::unsupported("verbose non-local clone"));
     }
     let seed =
@@ -560,14 +573,30 @@ fn prepare<'a>(
     let (format, peer) = if let Some(layout) = direct {
         (layout.format, Source::Local(Box::new(layout)))
     } else {
-        let mut peer =
-            transfer::contact(config, cwd, (name, &remote.url), opts.upload, opts.family, None, opts.verbose)?
-                .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
+        let mut peer = transfer::contact(
+            config,
+            cwd,
+            (name, &remote.url),
+            opts.upload,
+            opts.family,
+            None,
+            transfer::Controls {
+                verbose: opts.verbose.into(),
+                quiet: opts.init.quiet,
+                progress: opts.progress,
+                depth: opts.depth.as_ref(),
+                atomic: false,
+            },
+        )?
+        .ok_or_else(|| Error::invalid(transfer::INITIAL_CONTACT))?;
         if let Peer::Wire(wire) = &mut peer {
             let offered = transfer::promisor::negotiate(config, wire, Some((name, &mut opts.advertised)))?;
             if opts.auto_filter {
                 opts.filter = Some(transfer::promisor::automatic(offered)?);
             }
+        }
+        if matches!(peer, Peer::Helper(_)) && opts.filter.is_some() {
+            return Err(Error::unsupported("filtered batch helper clone"));
         }
         let peer = server.apply(peer)?;
         (peer.format(), Source::Remote(Box::new(peer)))

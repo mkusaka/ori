@@ -417,6 +417,27 @@ fn receive<H: HashKind>(
     }
     let mut session = match session {
         Download::Wire(session) => session,
+        Download::Helper(batch) => {
+            if !boundary.original.is_empty() || !check_objects {
+                return Err(Error::unsupported("helper fetch into shallow or filtered repository"));
+            }
+            let (pack, roots) = batch.fetch(&wants)?;
+            if !roots.is_empty() && depth.is_none() {
+                return Err(Error::invalid("unexpected helper shallow roots"));
+            }
+            for root in roots {
+                boundary.change(root, true).map_err(transport_error)?;
+            }
+            let prepared = depth.is_some().then(|| crate::effects::shallow::prepare(&boundary)).transpose()?;
+            let incoming = store.receive(pack, &options.receive)?;
+            let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
+            let installed = verified.install()?;
+            boundary.verify_objects(store, &wants, &[], &mut promised)?;
+            if let Some(prepared) = prepared {
+                prepared.commit(store)?;
+            }
+            return Ok(Receipt::Success(Installation::InstalledPack(installed)));
+        }
         Download::Bundle(source) => {
             // transport.c:fetch_refs_from_bundle always runs index-pack,
             // including for small packs and thin incremental bundles.

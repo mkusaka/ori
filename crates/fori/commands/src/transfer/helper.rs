@@ -1,6 +1,8 @@
 //! Explicit third-party helpers. Keep the control reader attached when switching to pack bytes.
 use super::transport_error;
 use crate::{bundle, effects::claim::Claimed};
+mod batch;
+pub(crate) use batch::{Batch, Controls};
 use fori_core::{Error, Result};
 use fori_net::{process::Upload, session::Negotiated};
 use fori_repo::{Config, Scope};
@@ -17,6 +19,11 @@ pub(super) fn authorize(config: &Config, name: &str) -> Result<()> {
     let grant = config.entries().rev().find(|(source, k, _)| {
         *k == key.as_bytes() && matches!(source.scope, Scope::System | Scope::Global | Scope::Command)
     });
+    if std::env::var_os("GIT_PROTOCOL_FROM_USER")
+        .is_some_and(|v| !matches!(v.as_bytes(), b"1" | b"yes" | b"true" | b"on"))
+    {
+        return Err(Error::invalid("remote helper requires a user transport"));
+    }
     if std::env::var_os("GIT_ALLOW_PROTOCOL").is_none() && !matches!(grant, Some((_, _, Some(b"always" | b"user")))) {
         return Err(Error::unsupported("remote helper requires explicit protocol permission"));
     }
@@ -28,6 +35,21 @@ pub(super) struct Helper {
     connect: bool,
     import: bool,
     export: bool,
+    fetch: bool,
+    push: bool,
+    option: bool,
+    dir: Claimed,
+}
+
+// Connect and export can still use GIT_DIR after negotiation returns.
+struct ScopedOutput {
+    output: Box<dyn Read + Send>,
+    _dir: Claimed,
+}
+impl Read for ScopedOutput {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        self.output.read(out)
+    }
 }
 
 fn line(input: &mut impl BufRead) -> Result<Vec<u8>> {
@@ -39,25 +61,61 @@ fn line(input: &mut impl BufRead) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-pub(super) fn start(config: &Config, cwd: &Path, name: &str, address: &OsStr, alias: &[u8]) -> Result<Helper> {
+pub(super) fn start(cwd: &Path, name: &str, address: &OsStr, alias: &[u8], objects: Option<&Path>) -> Result<Helper> {
     if alias.starts_with(b"-") || alias.iter().any(u8::is_ascii_control) {
         return Err(Error::invalid("invalid remote helper alias"));
     }
     let mut cmd = Command::new(format!("git-remote-{name}"));
     cmd.current_dir(cwd).arg(OsStr::from_bytes(alias)).arg(address);
-    let mut upload =
-        Upload::spawn_inherited(cmd, crate::remote_ext::parameters(config).as_deref()).map_err(transport_error)?;
+    let dir = Claimed::scratch(None)?;
+    native(&dir, &["init", "--bare", "-q", "."], Stdio::null(), |_| Ok(())).map_err(transport_error)?;
+    for key in [
+        "GIT_COMMON_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_SHALLOW_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG",
+        "GIT_GRAFT_FILE",
+        "GIT_QUARANTINE_PATH",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+    ] {
+        cmd.env_remove(key);
+    }
+    cmd.env("GIT_DIR", dir.path());
+    if let Some(objects) = objects {
+        if objects.as_os_str().as_bytes().contains(&b':') {
+            return Err(Error::unsupported("ambiguous object directory"));
+        }
+        cmd.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", objects);
+    }
+    let mut upload = Upload::spawn_inherited(cmd, None).map_err(transport_error)?;
     upload.input.write_all(b"capabilities\n").map_err(transport_error)?;
     let mut input = BufReader::new(upload.output);
     let (mut connect, mut import, mut mapped) = (false, false, false);
     let (mut export, mut no_update, mut heads) = (false, false, false);
+    let (mut fetch, mut push, mut option) = (false, false, false);
     for _ in 0..128 {
         let cap = line(&mut input)?;
         match cap.as_slice() {
             b"" => {
                 upload.output = Box::new(input);
-                return Ok(Helper { upload, connect, import: import && !mapped, export: export && no_update && heads });
+                return Ok(Helper {
+                    upload,
+                    dir,
+                    connect,
+                    fetch,
+                    push: push && (!mapped || no_update),
+                    option,
+                    import: import && !mapped,
+                    export: export && no_update && heads,
+                });
             }
+            b"fetch" | b"*fetch" => fetch = true,
+            b"push" | b"*push" => push = true,
+            b"option" | b"*option" => option = true,
             b"connect" | b"*connect" => connect = true,
             b"import" | b"*import" => import = true,
             b"export" => export = true,
@@ -80,6 +138,7 @@ impl Helper {
     }
 
     pub(super) fn connect(mut self, push: bool) -> Result<Negotiated> {
+        self.upload.output = Box::new(ScopedOutput { output: self.upload.output, _dir: self.dir });
         if push && !self.connect && self.export {
             self.upload.input.write_all(b"list for-push\n").map_err(transport_error)?;
             let mut input = BufReader::new(self.upload.output);
@@ -126,9 +185,9 @@ impl Helper {
         let short = std::str::from_utf8(&name[11..]).map_err(|_| Error::unsupported("non-UTF8 import branch"))?;
         self.upload.input.write_all(&[b"import ".as_slice(), &name, b"\n\n\n"].concat()).map_err(transport_error)?;
         self.upload.output = Box::new(input);
-        let scratch = Claimed::scratch(None)?;
+        let scratch = self.dir;
         let run = |args: &[&str]| native(&scratch, args, Stdio::null(), |_| Ok(())).map_err(transport_error);
-        run(&["init", "--bare", "-q", &format!("--initial-branch={short}"), "."])?;
+        run(&["symbolic-ref", "HEAD", &format!("refs/heads/{short}")])?;
         native(&scratch, &["fast-import", "--quiet", "--done"], Stdio::null(), |pipe| {
             io::copy(&mut self.upload.output, pipe).map(|_| ())
         })

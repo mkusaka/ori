@@ -29,3 +29,4 @@
 --server-option=<value>|pass a protocol option
 -4 --ipv4 -6 --ipv6|select an address family
 -q --quiet -v --verbose|adjust output detail
+--progress --no-progress|request progress from a batch helper

@@ -623,11 +623,21 @@ fn push_url<H: HashKind>(
     } else {
         transfer::updates::tracking(&*refs, &[], tracking)?
     };
-    let peer = transfer::open_push(config, &ctx.cwd, url, receive, opts.verbosity)?;
+    let controls = transfer::Controls {
+        verbose: opts.verbosity,
+        quiet: opts.quiet,
+        progress: opts.progress,
+        atomic: opts.atomic,
+        depth: None,
+    };
+    let peer = transfer::open_push(config, &ctx.cwd, (remote.name, url), receive, controls, &layout.objects_dir)?;
     let mut bases = Vec::new();
-    let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
-    let session = session.wire()?;
-    if !push_options.is_empty() && !session.supports_push_options() {
+    use transfer::source::Download;
+    let (listing, mut session) = Listing::<H>::read_with_haves(peer, Some(&mut bases))?;
+    if matches!(&session, Download::Helper(_)) && !shallow.is_empty() {
+        return Err(Error::unsupported("shallow helper push"));
+    }
+    if !push_options.is_empty() && !matches!(&session,Download::Wire(wire) if wire.supports_push_options()) {
         session.finish().map_err(transfer::transport_error)?;
         return Err(Error::invalid("the receiving end does not support push options"));
     }
@@ -743,6 +753,11 @@ fn push_url<H: HashKind>(
                 expected,
             )?
         };
+        if decision.send()
+            && let Download::Helper(batch) = &mut session
+        {
+            batch.prepare(&change, opts.force || candidate.force, expected)?;
+        }
         rows.push(Row { source: plan.name(&candidate.source)?, change, decision, refusal: None });
     }
     // Git remote.c:match_push_refs updates advertised refs in place and
@@ -762,9 +777,10 @@ fn push_url<H: HashKind>(
     } else {
         revision::minimum(&ctx.repo.config, &store)?
     };
-    if rows.iter().any(|r| r.decision.send()) {
-        session
-            .check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
+    if rows.iter().any(|r| r.decision.send())
+        && let Download::Wire(wire) = &session
+    {
+        wire.check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
     if !required.is_empty() {
@@ -774,7 +790,7 @@ fn push_url<H: HashKind>(
     if check_partial || (child_specs.is_some() && (opts.preview || opts.dry || opts.recursion == Recursion::Only)) {
         let tips: Vec<_> =
             rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-        let mut objects = send::objects(&store, &shallow, &tips, &bases, &session.shallow, false, by_path)?;
+        let mut objects = send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), false, by_path)?;
         if check_partial {
             // A child cannot install a promisor pack while siblings are still being checked.
             objects.ids.extend(objects.bases);
@@ -876,13 +892,14 @@ fn push_url<H: HashKind>(
                 Err(e) => eprintln!("warning: {e}\nwarning: push negotiation failed; proceeding anyway with push"),
             }
         }
-        let mut objects = match send::objects(&store, &shallow, &tips, &bases, &session.shallow, negotiated, by_path) {
-            Ok(objects) => objects,
-            Err(error) => {
-                session.finish().map_err(transfer::transport_error)?;
-                return selection_failure(error, partial);
-            }
-        };
+        let mut objects =
+            match send::objects(&store, &shallow, &tips, &bases, session.remote_shallow(), negotiated, by_path) {
+                Ok(objects) => objects,
+                Err(error) => {
+                    session.finish().map_err(transfer::transport_error)?;
+                    return selection_failure(error, partial);
+                }
+            };
         if partial {
             crate::pack_objects::available_bases(&store, &mut objects.bases)?;
             if opts.depth == 0 {
@@ -931,48 +948,51 @@ fn push_url<H: HashKind>(
             ..Default::default()
         };
         let exit;
-        (reports, exit) = session
-            .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
-                let progress =
-                    opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
-                if progress {
-                    let count = ids.len() + if opts.thin { bases.len() } else { 0 };
-                    eprintln!("Enumerating objects: {count}, done.");
-                    crate::pack_objects::progress("Counting", count);
-                }
-                let mut writer = crate::pack_objects::PackOutput { sink: io::BufWriter::new(stdin), bytes: 0 };
-                let (_, stats) =
-                    store.write_named_pack_stats(&ids, &bases, &names, &options, &mut writer).map_err(|error| {
-                        match error.reason() {
+        (reports, exit) = match session {
+            Download::Helper(batch) => batch.push(&changes, opts.atomic)?,
+            Download::Bundle(_) => return Err(Error::unsupported("push to bundle")),
+            Download::Wire(session) => session
+                .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
+                    let progress =
+                        opts.progress.unwrap_or_else(|| !opts.quiet && io::IsTerminal::is_terminal(&io::stderr()));
+                    if progress {
+                        let count = ids.len() + if opts.thin { bases.len() } else { 0 };
+                        eprintln!("Enumerating objects: {count}, done.");
+                        crate::pack_objects::progress("Counting", count);
+                    }
+                    let mut writer = crate::pack_objects::PackOutput { sink: io::BufWriter::new(stdin), bytes: 0 };
+                    let (_, stats) = store
+                        .write_named_pack_stats(&ids, &bases, &names, &options, &mut writer)
+                        .map_err(|error| match error.reason() {
                             fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
                             _ => io::Error::other(error),
+                        })?;
+                    writer.flush()?;
+                    let count = stats.objects;
+                    if progress && count != 0 {
+                        if by_path {
+                            eprintln!("Compressing objects by path: {count}, done.");
+                        } else if stats.candidates > 1 {
+                            crate::pack_objects::progress("Compressing", stats.candidates);
                         }
-                    })?;
-                writer.flush()?;
-                let count = stats.objects;
-                if progress && count != 0 {
-                    if by_path {
-                        eprintln!("Compressing objects by path: {count}, done.");
-                    } else if stats.candidates > 1 {
-                        crate::pack_objects::progress("Compressing", stats.candidates);
+                        let bytes = writer.bytes;
+                        let size = if bytes > 1024 {
+                            format!("{:.2} KiB", bytes as f64 / 1024.0)
+                        } else {
+                            format!("{bytes} bytes")
+                        };
+                        eprintln!("Writing objects: 100% ({count}/{count}), {size}, done.");
+                        eprintln!(
+                            "Total {count} (delta {}), reused {} (delta {})",
+                            stats.deltas, stats.reused, stats.reused_deltas
+                        );
                     }
-                    let bytes = writer.bytes;
-                    let size = if bytes > 1024 {
-                        format!("{:.2} KiB", bytes as f64 / 1024.0)
-                    } else {
-                        format!("{bytes} bytes")
-                    };
-                    eprintln!("Writing objects: 100% ({count}/{count}), {size}, done.");
-                    eprintln!(
-                        "Total {count} (delta {}), reused {} (delta {})",
-                        stats.deltas, stats.reused, stats.reused_deltas
-                    );
-                }
-                fori_core::trace::number("pack-objects", "write_pack_file/wrote_bytes", writer.bytes);
-                fori_core::trace::number("pack-objects", "write_pack_file/wrote", count);
-                Ok(())
-            })
-            .map_err(transfer::transport_error)?;
+                    fori_core::trace::number("pack-objects", "write_pack_file/wrote_bytes", writer.bytes);
+                    fori_core::trace::number("pack-objects", "write_pack_file/wrote", count);
+                    Ok(())
+                })
+                .map_err(transfer::transport_error)?,
+        };
         // A failing wrapper can still have forwarded the full receive-pack
         // report. Keep those decisions for tracking, never retry the push.
         exit_failed = exit.is_err() || reports.unpack_failed;

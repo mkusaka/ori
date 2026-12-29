@@ -29,12 +29,21 @@ fn receive(input: impl Read) -> io::Result<(Operation, u64)> {
     if length <= PREFIX {
         return Ok((Operation::Rpc(bytes.into()), length));
     }
+    let result = spool(&bytes, &mut body);
+    if result.is_err() {
+        // The parent still writes framed pack bytes. Closing stdin early can kill it with SIGPIPE.
+        let _ = io::copy(&mut body, &mut io::sink());
+    }
+    result
+}
+
+fn spool(bytes: &[u8], body: &mut impl Read) -> io::Result<(Operation, u64)> {
     let tmp =
         fori_core::TempFile::new(&std::env::temp_dir(), fori_core::FileMode::Private).map_err(io::Error::other)?;
     let mut file = tmp.file().try_clone()?;
     tmp.discard().map_err(io::Error::other)?;
-    file.write_all(&bytes)?;
-    let size = length + io::copy(&mut body, &mut file)?;
+    file.write_all(bytes)?;
+    let size = bytes.len() as u64 + io::copy(body, &mut file)?;
     Ok((Operation::Pack(file.into(), size), size))
 }
 
