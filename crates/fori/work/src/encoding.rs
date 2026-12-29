@@ -94,8 +94,6 @@ fn shift_jis(data: &[u8], path: &[u8], label: &[u8], check: bool) -> Result<Stri
             '￠' => '¢',
             '￡' => '£',
             '￢' => '¬',
-            #[cfg(target_os = "macos")]
-            '―' => '—',
             other => other,
         })
         .collect())

@@ -99,7 +99,6 @@ pub struct BatchWriter<'a, H: HashKind> {
     files: &'a WriteSet<'a, H>,
     stats: &'a mut [StatData],
     workers: usize,
-    parallel: bool,
     failures: Vec<Error>,
 }
 
@@ -151,25 +150,34 @@ fn pages_and_workers_prefer_sibling_runs() -> Result<()> {
     let parallel = Worktree::open(Path::new("."), &config)?;
     assert_eq!(parallel.writers(11), 1);
     let threads = std::sync::Mutex::new(std::collections::HashSet::new());
-    parallel.execute_pages(&plan, |_, writer| {
-        let Written(errors) = writer.populate(&|files, _| {
-            threads.lock().map_err(|_| Error::invalid("worker lock"))?.insert(std::thread::current().id());
-            Ok(Written(
-                files.iter().map(|(path, _)| Error::invalid(String::from_utf8_lossy(path.as_bytes()))).collect(),
-            ))
-        })?;
-        assert_eq!(errors.len(), names.len());
-        for (error, name) in errors.iter().zip(names) {
-            assert!(error.to_string().contains(name));
-        }
-        Ok(Written(Vec::new()))
-    })?;
+    parallel.execute_pages(
+        &plan,
+        |_| {},
+        |_, writer| {
+            let Written(errors) = writer.populate(&|files, _| {
+                threads.lock().map_err(|_| Error::invalid("worker lock"))?.insert(std::thread::current().id());
+                Ok(Written(
+                    files.iter().map(|(path, _)| Error::invalid(String::from_utf8_lossy(path.as_bytes()))).collect(),
+                ))
+            })?;
+            assert_eq!(errors.len(), names.len());
+            for (error, name) in errors.iter().zip(names) {
+                assert!(error.to_string().contains(name));
+            }
+            Ok(Written(Vec::new()))
+        },
+    )?;
     assert_eq!(threads.into_inner().map_err(|_| Error::invalid("worker lock"))?.len(), 2);
     let mut pages = Vec::new();
-    tree.execute_sized(&plan, 8, |files, _| {
-        pages.push(files.len());
-        Ok(Written(Vec::new()))
-    })?;
+    tree.execute_sized(
+        &plan,
+        8,
+        |_| {},
+        |files, _| {
+            pages.push(files.len());
+            Ok(Written(Vec::new()))
+        },
+    )?;
     assert_eq!(pages, [7, 5]);
     Ok(())
 }
@@ -202,7 +210,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
         let bad = || Error::invalid("checkout batch length");
         let (files, rest) = self.files.split_at_checked(bodies.len()).ok_or_else(bad)?;
         let (stats, remaining) = self.stats.split_at_mut_checked(bodies.len()).ok_or_else(bad)?;
-        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.parallel, self.directories)?;
+        let error = self.tree.write_batch(files, bodies, stats, self.workers, self.directories)?;
         self.failures.extend(error);
         self.files = rest;
         self.stats = remaining;
@@ -226,7 +234,7 @@ impl<H: HashKind> BatchWriter<'_, H> {
             let files = self.files.get(range.clone()).ok_or_else(bad)?;
             let data = bodies.get(range.clone()).ok_or_else(bad)?;
             let stats = self.stats.get_mut(range).ok_or_else(bad)?;
-            let error = self.tree.write_batch(files, data, stats, self.workers, self.parallel, self.directories)?;
+            let error = self.tree.write_batch(files, data, stats, self.workers, self.directories)?;
             failures.extend(error);
             start = end.saturating_add(1);
         }
@@ -596,10 +604,10 @@ impl Worktree {
         if !matches!(mode, 0o100644 | 0o100755) {
             return Err(Error::invalid("delayed checkout mode"));
         }
-        self.write(path.as_bytes(), mode, data, false)
+        self.write(path.as_bytes(), mode, data)
     }
 
-    fn write(&self, name: &[u8], mode: u32, data: &[u8], parallel: bool) -> Result<StatData> {
+    fn write(&self, name: &[u8], mode: u32, data: &[u8]) -> Result<StatData> {
         if mode == 0o160000 {
             // Without recursion an existing submodule directory is opaque.
             // Only refresh the stat of directories we created ourselves.
@@ -637,7 +645,7 @@ impl Worktree {
                 })
                 .map_err(|e| Error::io("create symbolic link", path(name), e.into()));
         }
-        self.regular(name, mode, data, parallel, &mut None)
+        self.regular(name, mode, data, &mut None)
     }
 
     fn open_parent(&self, prefix: &[u8]) -> rustix::io::Result<OwnedFd> {
@@ -680,7 +688,6 @@ impl Worktree {
         name: &'a [u8],
         mode: u32,
         data: &[u8],
-        parallel: bool,
         parent: &mut Option<(&'a [u8], OwnedFd)>,
     ) -> Result<StatData> {
         let perms = Mode::from_raw_mode(if mode == 0o100755 { 0o777 } else { 0o666 });
@@ -688,22 +695,30 @@ impl Worktree {
         let (dir, leaf) = self.sibling(name, parent).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let fd = fs::openat(dir, leaf, create, perms).map_err(|e| Error::io("create file", path(name), e.into()))?;
         let mut file = File::from(fd);
+        let discard = |stat, bytes: &[u8]| {
+            if !RepoPath::new(name).is_ok_and(|path| self.discard_written(path, stat, bytes)) {
+                eprintln!(
+                    "error: checkout left '{}' in the worktree; inspect it before retrying",
+                    String::from_utf8_lossy(name)
+                );
+            }
+        };
         if let Err(error) = file.write_all(data) {
-            // parallel-checkout.c unlinks a worker's partial output; entry.c
-            // leaves serial partials. Don't unlink a replacement inode.
-            if parallel && let Ok(open) = fs::fstat(&file) {
-                let _ = self.at(name, |dir, leaf| {
-                    let current = fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
-                    if (open.st_dev, open.st_ino) == (current.st_dev, current.st_ino) {
-                        fs::unlinkat(dir, leaf, AtFlags::empty())?;
-                    }
-                    Ok(())
-                });
+            // The descriptor offset, unlike file size, excludes a peer's writes.
+            use std::io::Seek;
+            if let Ok(offset) = file.stream_position()
+                && let Ok(metadata) = file.metadata()
+                && let Some(bytes) = data.get(..offset as usize)
+            {
+                discard(StatData::from(&metadata), bytes);
             }
             return Err(Error::io("write file", path(name), error));
         }
         let metadata = file.metadata().map_err(|e| Error::io("stat file", path(name), e))?;
-        fori_core::close(file).map_err(|e| Error::io("close file", path(name), e))?;
+        fori_core::close(file).map_err(|e| {
+            discard(StatData::from(&metadata), data);
+            Error::io("close file", path(name), e)
+        })?;
         if metadata.nlink() == 0 || metadata.len() != data.len() as u64 {
             return Err(Error::invalid(format!("path '{}' changed during checkout", String::from_utf8_lossy(name))));
         }
@@ -716,7 +731,6 @@ impl Worktree {
         bodies: &[impl AsRef<[u8]> + Sync],
         stats: &mut [StatData],
         workers: usize,
-        parallel: bool,
         directories: &std::collections::HashSet<Vec<u8>>,
     ) -> Result<Vec<Error>> {
         let workers = workers.min(files.len());
@@ -726,8 +740,8 @@ impl Worktree {
             let (left, right) = bodies.split_at(mid);
             let (x, y) = stats.split_at_mut(mid);
             let (mut first, second) = crate::tracked::split(
-                || self.write_batch(a, left, x, workers / 2, parallel, directories),
-                || self.write_batch(b, right, y, workers.div_ceil(2), parallel, directories),
+                || self.write_batch(a, left, x, workers / 2, directories),
+                || self.write_batch(b, right, y, workers.div_ceil(2), directories),
             )?;
             first.extend(second);
             return Ok(first);
@@ -744,9 +758,9 @@ impl Worktree {
                 continue;
             }
             let result = if matches!(item.mode, 0o100644 | 0o100755) {
-                self.regular(name.as_bytes(), item.mode, body.as_ref(), parallel, &mut parent)
+                self.regular(name.as_bytes(), item.mode, body.as_ref(), &mut parent)
             } else {
-                self.write(name.as_bytes(), item.mode, body.as_ref(), parallel)
+                self.write(name.as_bytes(), item.mode, body.as_ref())
             };
             match result {
                 Ok(written) => *stat = written,
@@ -858,7 +872,7 @@ impl Worktree {
         plan: &Plan<'_, H>,
         mut load: impl FnMut(&WriteSet<'_, H>) -> Result<Vec<Vec<u8>>>,
     ) -> Result<Vec<StatData>> {
-        self.execute_pages(plan, |files, writer| writer.write(&load(files)?))
+        self.execute_pages(plan, |_| {}, |files, writer| writer.write(&load(files)?))
     }
 
     /// For a fresh, case-sensitive population the loader can read and
@@ -866,6 +880,7 @@ impl Worktree {
     pub fn populate_plain<H: HashKind>(
         &self,
         plan: &Plan<'_, H>,
+        failed: impl FnOnce(&[StatData]),
         load: impl Fn(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written> + Sync,
     ) -> Option<Result<Vec<StatData>>> {
         if !self.bulk
@@ -876,7 +891,7 @@ impl Worktree {
             return None;
         }
         // Larger pools use paged writes rather than allocating a reader per worker.
-        Some(self.execute_sized(plan, usize::MAX, |_, writer| writer.populate(&load)))
+        Some(self.execute_sized(plan, usize::MAX, failed, |_, writer| writer.populate(&load)))
     }
 
     fn writers(&self, files: usize) -> usize {
@@ -886,15 +901,17 @@ impl Worktree {
     pub fn execute_pages<H: HashKind>(
         &self,
         plan: &Plan<'_, H>,
+        failed: impl FnOnce(&[StatData]),
         load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
     ) -> Result<Vec<StatData>> {
-        self.execute_sized(plan, if self.bulk { 1024 } else { 128 }, load)
+        self.execute_sized(plan, if self.bulk { 1024 } else { 128 }, failed, load)
     }
 
     fn execute_sized<H: HashKind>(
         &self,
         plan: &Plan<'_, H>,
         page_size: usize,
+        failed: impl FnOnce(&[StatData]),
         mut load: impl FnMut(&WriteSet<'_, H>, BatchWriter<'_, H>) -> Result<Written>,
     ) -> Result<Vec<StatData>> {
         if plan.files.iter().any(|(_, item)| !matches!(item.mode, 0o100644 | 0o100755 | 0o120000 | 0o160000)) {
@@ -925,19 +942,20 @@ impl Worktree {
         // Keep depth order, opening and pruning each sibling run just once.
         for siblings in plan.removals.chunk_by(|a, b| directory(a.as_bytes()) == directory(b.as_bytes())) {
             let mut parent = None;
-            let mut prune = None;
+            let mut last_removed = None;
             for name in siblings {
                 let observed = expected.next().flatten();
                 if self.remove_cached(name.as_bytes(), &mut parent)? {
-                    let deleted = plan.files.binary_search_by_key(name, |(path, _)| *path).is_err();
-                    prune = deleted.then_some(name.as_bytes());
+                    last_removed = Some(name);
                 } else if observed.is_some() {
                     return Err(changed(*name));
                 }
             }
             drop(parent);
-            if let Some(name) = prune {
-                self.prune_parents(name);
+            if let Some(name) = last_removed
+                && plan.files.binary_search_by_key(name, |(path, _)| *path).is_err()
+            {
+                self.prune_parents(name.as_bytes());
             }
         }
         let mut parent = None;
@@ -946,7 +964,6 @@ impl Worktree {
         }
         drop(parent);
         let workers = self.writers(plan.files.len());
-        let parallel = workers > 1;
         let mut failures = Vec::new();
         let mut collisions = Vec::new();
         let mut folded = std::collections::HashMap::new();
@@ -970,15 +987,7 @@ impl Worktree {
                 let out = stats.get_mut(begin..i).ok_or_else(|| Error::invalid("checkout stats"))?;
                 let Written(error) = load(
                     files,
-                    BatchWriter {
-                        tree: self,
-                        directories: &directories,
-                        files,
-                        stats: out,
-                        workers,
-                        parallel,
-                        failures,
-                    },
+                    BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failures },
                 )?;
                 failures = error;
                 begin = i;
@@ -1030,7 +1039,7 @@ impl Worktree {
             let out = stats.get_mut(begin..).ok_or_else(|| Error::invalid("checkout stats"))?;
             let Written(error) = load(
                 files,
-                BatchWriter { tree: self, directories: &directories, files, stats: out, workers, parallel, failures },
+                BatchWriter { tree: self, directories: &directories, files, stats: out, workers, failures },
             )?;
             failures = error;
         }
@@ -1047,6 +1056,12 @@ impl Worktree {
                 let _ = stderr.write_all(name.as_bytes());
                 let _ = stderr.write_all(b"'\n");
             }
+        }
+        if failures
+            .iter()
+            .any(|error| matches!(error.reason(), fori_core::Reason::Io { action: "write file" | "close file", .. }))
+        {
+            failed(&stats);
         }
         let mut failures = failures.into_iter();
         let first = failures.next();

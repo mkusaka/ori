@@ -231,7 +231,15 @@ pub(super) fn prepare_blobs<H: HashKind>(
     objects: &ObjectStore<H>,
     pairs: impl IntoIterator<Item = (Option<Id<H>>, Id<H>)>,
 ) -> Result<Option<ObjectStore<H>>> {
-    crate::checkout_index::promised(ctx, objects, || {
+    if !crate::submodule::children::partial(&ctx.repo) {
+        return Ok(None);
+    }
+    let pairs: Vec<_> = pairs.into_iter().collect();
+    let roots = crate::checkout_index::promised(ctx, objects, || {
+        Ok(pairs.iter().flat_map(|&(from, to)| from.into_iter().chain([to])).collect())
+    })?;
+    let objects = roots.as_ref().unwrap_or(objects);
+    let blobs = crate::checkout_index::promised(ctx, objects, || {
         let mut ids = Vec::new();
         for (from, to) in pairs {
             fori_diff::tree_to_tree(&stage::Store(objects), from, Some(to), |change| {
@@ -244,7 +252,8 @@ pub(super) fn prepare_blobs<H: HashKind>(
             })?;
         }
         Ok(ids)
-    })
+    })?;
+    Ok(blobs.or(roots))
 }
 
 pub(super) fn integrate<H: HashKind>(

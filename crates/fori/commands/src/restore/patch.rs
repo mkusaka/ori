@@ -102,12 +102,25 @@ fn install<H: HashKind>(
         }
         let Some(work) = work else { return Ok(Vec::new()) };
         let mut remaining = bodies.as_slice();
-        let stats = work.execute_pages(&plan, |files, writer| {
-            let (batch, rest) =
-                remaining.split_at_checked(files.len()).ok_or_else(|| Error::invalid("patch body count"))?;
-            remaining = rest;
-            writer.write(batch)
-        })?;
+        let stats = work.execute_pages(
+            &plan,
+            |stats| {
+                for (((path, _), body), &stat) in plan.files.iter().zip(&bodies).zip(stats) {
+                    if stat != fori_index::StatData::default() && !work.discard_written(*path, stat, body) {
+                        eprintln!(
+                            "error: checkout left '{}' in the worktree; inspect it before retrying",
+                            String::from_utf8_lossy(path.as_bytes())
+                        );
+                    }
+                }
+            },
+            |files, writer| {
+                let (batch, rest) =
+                    remaining.split_at_checked(files.len()).ok_or_else(|| Error::invalid("patch body count"))?;
+                remaining = rest;
+                writer.write(batch)
+            },
+        )?;
         // A hunk applied to a different index image cannot borrow the worktree stat.
         Ok(plan
             .files
@@ -502,6 +515,8 @@ fn collect<H: HashKind>(
     tree: Option<Id<H>>,
 ) -> Result<Vec<File<H>>> {
     working::check_write_config(ctx)?;
+    let roots = crate::checkout_index::promised(ctx, objects, || Ok(tree.into_iter().collect()))?;
+    let objects = roots.as_ref().unwrap_or(objects);
     let leaves = if snapshot.index.extension(b"sdir").is_some() {
         Leaves::explicit(&Store(objects), tree, &snapshot.index)?
     } else {

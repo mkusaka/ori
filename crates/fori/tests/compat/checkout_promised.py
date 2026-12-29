@@ -35,12 +35,17 @@ def exercise(base, algorithm, table):
         ('merge', 'merge --ff-only origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
         ('stash', 'stash apply', {'one': 'savedone', 'two': 'savedtwo', 'extra': 'extra'}),
         ('pick', 'cherry-pick origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
+        ('tree-path', 'checkout HEAD^ -- one two', {'one': 'one\n', 'two': 'two\n'}),
+        ('tree-switch', 'switch topic', {'one': 'topicone', 'two': 'topictwo'}),
+        ('tree-merge', 'merge --ff-only origin/topic', {'one': 'topicone', 'two': 'topictwo'}),
         ('expand', 'sparse-checkout add out', {'one': 'mainone', 'two': 'maintwo',
                                              'out/one': 'hiddenone', 'out/two': 'hiddentwo'}),
     ]:
         dest = base/label
         refs = 'reftable' if table else 'files'
-        r.git(f'clone --no-local --filter=blob:none --ref-format={refs} . ../{label}')
+        treeless = label.startswith('tree-')
+        spec = 'tree:0' if treeless else 'blob:none'
+        r.git(f'clone --no-local --filter={spec} --ref-format={refs} . ../{label}')
         if label == 'stash':
             r.git('update-ref --create-reflog refs/stash refs/remotes/origin/saved', cwd=dest)
         if label == 'expand':
@@ -63,8 +68,9 @@ def exercise(base, algorithm, table):
         del r.env['GIT_TRACE_PACKET']
         check(not p.returncode and files() == expected, (cmd, p.stderr, files()))
         packets = [line for line in trace.read_text().splitlines() if 'upload-pack<' in line]
-        check(sum('command=fetch' in line for line in packets) == 1, (cmd, 'expected one fetch'))
-        wanted = 2 if label == 'expand' else len(expected)
+        # A missing root takes a separate request before we can name the blobs.
+        check(sum('command=fetch' in line for line in packets) == 1 + treeless, (cmd, 'unexpected batches'))
+        wanted = 2 if label == 'expand' else len(expected) + treeless
         check(sum('want ' in line for line in packets) == wanted, (cmd, 'wrong blob set'))
         r.git('--no-lazy-fetch fsck --strict', cwd=dest)
 
@@ -74,4 +80,4 @@ if __name__ == '__main__':
         for algo in ('sha1', 'sha256'):
             for backend in (False, True):
                 exercise(Path(tmp)/f'{algo}-{backend}', algo, backend)
-                print(algo, 'reftable' if backend else 'files', 'offline unchanged; online one batch')
+                print(algo, 'reftable' if backend else 'files', 'offline unchanged; one blob batch plus missing root if treeless')

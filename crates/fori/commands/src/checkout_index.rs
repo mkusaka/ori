@@ -355,6 +355,8 @@ pub(super) fn preflight_tree<H: HashKind>(
 ) -> Result<()> {
     crate::effects::index::check_write_config(ctx)?;
     let (hfs, ntfs) = protection(ctx)?;
+    let refreshed = promised(ctx, objects, || Ok(vec![tree]))?;
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let mut reader = objects.reader();
     let trees = crate::stage::Store(objects).materialize(ctx)?;
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, tree, |id, buf| reader.read(&trees.resolve(*id)?, buf))?;
@@ -406,38 +408,48 @@ impl<H: HashKind> Prepared<H> {
             let lock = LockedIndex::<H>::take(ctx).ok();
             let unchanged = lock.as_ref().is_some_and(|l| l.base().metadata.as_ref().map(StatData::from) == original);
             let store = ctx.objects::<H>().ok();
-            let mut data = Vec::new();
-            let mut scratch = Vec::new();
             let mut start = 0;
             for ((end, item, recipe, external), &stat) in files.into_iter().zip(stats) {
                 let path = &names[start..end];
                 start = end;
-                if item.mode == 0o160000 || stat == StatData::default() {
-                    continue;
-                }
-                let mut discard = || -> Result<bool> {
-                    let Some(objects) = &store else { return Ok(false) };
-                    if !unchanged || external || objects.read(&item.id, &mut data)? != ObjectKind::Blob {
-                        return Ok(false);
-                    }
-                    if let Some((recipe, eol)) = recipe {
-                        let crlf = eol.convert(&data);
-                        recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
-                    }
-                    Ok(work.discard_written(RepoPath::new(path)?, stat, &data))
-                };
-                if !discard().unwrap_or(false) {
-                    eprintln!(
-                        "error: checkout left '{}' in the worktree; inspect it before retrying",
-                        String::from_utf8_lossy(path)
-                    );
-                }
+                discard(work, store.as_ref().filter(|_| unchanged && !external), path, item, recipe, stat);
             }
         }
     }
 
     pub(super) fn has_filters(&self) -> bool {
         self.recipes.iter().any(|(_, driver)| driver.is_some())
+    }
+}
+
+fn discard<H: HashKind>(
+    work: &Worktree,
+    objects: Option<&ObjectStore<H>>,
+    path: &[u8],
+    item: Item<H>,
+    recipe: Option<(Smudge, fori_work::CheckoutEol)>,
+    stat: StatData,
+) {
+    if item.mode == 0o160000 || stat == StatData::default() {
+        return;
+    }
+    let remove = || -> Result<bool> {
+        let Some(objects) = objects else { return Ok(false) };
+        let mut data = Vec::new();
+        if objects.read(&item.id, &mut data)? != ObjectKind::Blob {
+            return Ok(false);
+        }
+        if let Some((recipe, eol)) = recipe {
+            let crlf = eol.convert(&data);
+            recipe.apply(item.id, &mut data, &mut Vec::new(), crlf)?;
+        }
+        Ok(work.discard_written(RepoPath::new(path)?, stat, &data))
+    };
+    if !remove().unwrap_or(false) {
+        eprintln!(
+            "error: checkout left '{}' in the worktree; inspect it before retrying",
+            String::from_utf8_lossy(path)
+        );
     }
 }
 
@@ -608,11 +620,18 @@ pub(super) fn materialize_paths<H: HashKind>(
     let mut failed = 0usize;
     let Prepared { source, recipes, reference, delay, refreshed } = prepared;
     let store = refreshed.as_ref().unwrap_or(store);
+    // The writer has not returned to its caller to publish an index yet.
+    let failed_write = |stats: &[StatData]| {
+        for (((path, item), (recipe, driver)), &stat) in plan.files.iter().zip(&recipes).zip(stats) {
+            discard(tree, driver.is_none().then_some(store), path.as_bytes(), *item, *recipe, stat);
+        }
+    };
     if session.is_none()
         && plan.files.len() >= 512
         && recipes.iter().all(|(recipe, driver)| recipe.is_none() && driver.is_none())
         && plan.files.iter().all(|(_, item)| matches!(item.mode, 0o100644 | 0o100755))
-        && let Some(result) = tree.populate_plain(plan, |files, writer| populate_range(store, files, writer))
+        && let Some(result) =
+            tree.populate_plain(plan, failed_write, |files, writer| populate_range(store, files, writer))
     {
         return result.map(|stats| (stats, ExitStatus::Success));
     }
@@ -625,7 +644,7 @@ pub(super) fn materialize_paths<H: HashKind>(
     let mut page = Batch::new(8 * 1024 * 1024);
     let mut ids = Vec::new();
     let mut scratch = Vec::new();
-    let mut stats = tree.execute_pages(plan, |files, mut writer| {
+    let mut stats = tree.execute_pages(plan, failed_write, |files, mut writer| {
         let mut retained = 0usize;
         let mut delayed = Vec::new();
         ids.clear();
