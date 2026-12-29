@@ -7,7 +7,7 @@ import subprocess
 import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from time import monotonic, sleep
+from time import monotonic, sleep, time
 
 from run import Repo
 from scenarios import seed
@@ -206,13 +206,18 @@ def check_bitmap(repo, tool, case):
 
 def check_strategy(repo, tool):
     seed(repo)
-    before = objects(repo)
     root = repo.root / '.git/objects'
+    oid = repo.setup('hash-object', '-w', '--stdin', data=b'old loose object').strip().decode()
+    loose = root / oid[:2] / oid[2:]
+    os.utime(loose, (1000000000, 1000000000))
+    before = objects(repo)
     candidate(repo, tool, 'maintenance', 'run', '--auto', '--no-detach')
     assert not list((root / 'pack').glob('*.pack'))
     for args in [(), ('--task=geometric-repack',)]:
         candidate(repo, tool, 'maintenance', 'run', '--no-detach', *args)
         assert (root / 'pack/multi-pack-index').is_file()
+        # Only a full rollup applies gc.pruneExpire; the next geometric one packs loose objects.
+        assert loose.exists() == (not args)
         assert (root / 'info/commit-graphs/commit-graph-chain').is_file()
         assert not (root / 'maintenance.lock').exists()
         repo.setup('multi-pack-index', 'verify')
@@ -291,7 +296,14 @@ def check_cruft(repo, tool):
         os.utime(repo.root / '.git/objects' / oid[:2] / oid[2:], (age, age))
         ages[oid] = age
     before = objects(repo)
-    for _ in range(2):
+    for attempt in range(3):
+        if attempt == 2:
+            # Same pack contents, but a loose copy advances one age.
+            oid = next(iter(ages))
+            blob = repo.setup('cat-file', 'blob', oid)
+            copy = repo.write(f'.git/objects/{oid[:2]}/{oid[2:]}', zlib.compress(f'blob {len(blob)}\0'.encode() + blob))
+            ages[oid] += 10000
+            os.utime(copy, (ages[oid], ages[oid]))
         candidate(repo, tool, 'repack', '--cruft', '-dn')
         repo.setup('fsck', '--full')
         assert objects(repo) == before
@@ -321,6 +333,16 @@ def check_cruft(repo, tool):
     code, out, err = repo.call(tool, ['repack', '-dn'])
     assert code and not out and b'loose copy of cruft object' in err, (code, out, err)
     assert (copy.stat().st_ino, copy.stat().st_mtime_ns) == receipt
+    # A caller-selected pack prefix must not bypass the same preflight.
+    renamed = [(p, p.with_name('pack-A-' + p.name[5:])) for p in sidecar.parent.glob(sidecar.stem + '.*')]
+    for src, dst in renamed:
+        src.rename(dst)
+    snapshot = {p: p.read_bytes() for p in sidecar.parent.iterdir()}
+    code, out, err = repo.call(tool, ['repack', '-dn'])
+    assert code and not out and b'loose copy of cruft object' in err, (code, out, err)
+    assert snapshot == {p: p.read_bytes() for p in sidecar.parent.iterdir()}
+    for src, dst in renamed:
+        dst.rename(src)
     copy.unlink()
     kept = {p: (p.stat().st_ino, p.read_bytes()) for p in sidecar.parent.glob(sidecar.stem + '.*')}
     candidate(repo, tool, 'repack', '-dn')
@@ -519,6 +541,63 @@ def check_operation_ages(repo, tool):
         repo.setup('fsck', '--full')
 
 
+def check_cruft_geometry(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('repack', '-Ad')
+    git('switch', '--orphan', 'other')
+    repo.write('b', b'other\n')
+    git('add', 'b')
+    git('commit', '-qm', 'other')
+    other = git('rev-parse', 'HEAD').strip().decode()
+    git('switch', 'main')
+    git('branch', '-D', 'other')
+    git('reflog', 'expire', '--all', '--expire=all')
+    git('repack', '--cruft')
+    git('branch', 'other', other)
+    repo.write('a', b'second\n')
+    git('commit', '-qam', 'second')
+    directory = repo.root / '.git/objects/pack'
+    before = set(directory.glob('*.idx'))
+    expected = set(git('rev-list', '--objects', '--no-object-names', 'other', 'HEAD', '^HEAD~').splitlines())
+    candidate(repo, tool, 'repack', '--geometric=2', '-d')
+    index, = set(directory.glob('*.idx')) - before
+    assert len(expected) == 6 and {line.split()[1] for line in git('show-index', data=index.read_bytes()).splitlines()} == expected
+    git('fsck', '--full')
+
+
+def check_local_cruft(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('init', '-q', '--object-format=' + repo.algo, '../alternate')
+    borrowed = git('hash-object', '-w', '--stdin', data=b'borrowed').strip()
+    unique = git('hash-object', '-w', '--stdin', data=b'unique').strip()
+    git('-C', '../alternate', 'hash-object', '-w', '--stdin', data=b'borrowed')
+    git('-C', '../alternate', 'pack-objects', '.git/objects/pack/pack', data=borrowed + b'\n')
+    git('-C', '../alternate', 'prune-packed')
+    for prefix in [(), ('-C', '../alternate')]:
+        git(*prefix, 'hash-object', '-w', '--stdin', data=b'loose in both')
+    repo.write('.git/objects/info/alternates', os.fsencode(repo.base / 'alternate/.git/objects') + b'\n')
+    candidate(repo, tool, 'repack', '--cruft', '--local', '-d')
+    sidecar, = (repo.root / '.git/objects/pack').glob('*.mtimes')
+    rows = git('show-index', data=sidecar.with_suffix('.idx').read_bytes()).splitlines()
+    assert [line.split()[1] for line in rows] == [unique]
+    git('fsck', '--full')
+
+
+def check_precious(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('config', 'core.repositoryFormatVersion', '1')
+    git('config', 'extensions.preciousObjects', 'true')
+    git('hash-object', '-w', '--stdin', data=b'unreachable')
+    before = objects(repo)
+    candidate(repo, tool, 'gc', '--prune=now', '--no-detach')
+    assert objects(repo) == before and not list((repo.root / '.git/objects/pack').glob('*.pack'))
+    assert repo.call(tool, ['prune'])[0] == 128
+    git('fsck', '--full')
+
+
 def check_cruft_expiry(repo, tool):
     seed(repo)
     old = 1000000000
@@ -535,6 +614,15 @@ def check_cruft_expiry(repo, tool):
     candidate(repo, tool, 'repack', '--cruft', '--cruft-expiration=2.weeks.ago', '-dn')
     assert objects(repo) == before - {expired}
     assert (repo.root / '.git/objects' / loose[:2].decode() / loose[2:].decode()).exists()
+    future = orphan(b'newer than the expiry cutoff')
+    stamp = int(time()) + 3600
+    os.utime(repo.root / '.git/objects' / future[:2].decode() / future[2:].decode(), (stamp, stamp))
+    repo.setup('repack', '--cruft', '-dn')
+    candidate(repo, tool, 'repack', '--cruft', '--cruft-expiration=now', '-dn')
+    sidecar, = (repo.root / '.git/objects/pack').glob('*.mtimes')
+    rows = repo.setup('show-index', data=sidecar.with_suffix('.idx').read_bytes()).splitlines()
+    assert [line.split()[1] for line in rows] == [future]
+    assert loose not in objects(repo)
     repo.setup('fsck', '--full')
 
 
@@ -1004,13 +1092,20 @@ def main():
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
     cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables', 'crc-retirement', 'graph-links', 'server-order']
+    cases.extend(['cruft-geometry', 'local-cruft', 'precious'])
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'server-order':
+            if case == 'cruft-geometry':
+                check_cruft_geometry(repo, args.fori.resolve())
+            elif case == 'local-cruft':
+                check_local_cruft(repo, args.fori.resolve())
+            elif case == 'precious':
+                check_precious(repo, args.fori.resolve())
+            elif case == 'server-order':
                 check_server_order(repo, args.fori.resolve())
             elif case == 'graph-links':
                 check_graph_links(repo, args.fori.resolve())

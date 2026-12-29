@@ -191,6 +191,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             return Err(Error::unsupported("cruft expiration without --cruft"));
         }
         prune::check_layout(ctx)?;
+        // Cruft uses a timestamp cutoff, not prune's unconditional expiry sentinel.
+        if opts.expiry == u64::MAX {
+            opts.expiry = std::time::UNIX_EPOCH.elapsed().map_err(|_| Error::invalid("system time"))?.as_secs();
+        }
     }
     if cruft {
         if opts.selection == Selection::Loosen {
@@ -308,6 +312,9 @@ pub(super) fn geometric_task<H: HashKind>(
     expire_logs: bool,
 ) -> Result<Option<Prepared<H>>> {
     let cfg = &ctx.repo.config;
+    if ctx.repo.layout.precious_objects {
+        return Ok(None);
+    }
     let Some((factor, full)) = geometric_due::<H>(ctx, auto)? else { return Ok(None) };
     let mut opts = Options::defaults(ctx)?;
     opts.local = true;
@@ -319,10 +326,18 @@ pub(super) fn geometric_task<H: HashKind>(
     // as GC, but leave loose expiration to GC's own prune pass.
     opts.selection = if !full {
         Selection::Geometric(factor)
-    } else if cfg.boolean("gc.cruftpacks", true)? {
-        Selection::Cruft
     } else {
-        Selection::Loosen
+        opts.expiry = prune::expiry(cfg.get("gc.pruneexpire").unwrap_or(b"2.weeks.ago"))?;
+        if opts.expiry != 0 {
+            prune::check_layout(ctx)?;
+        }
+        if opts.expiry == u64::MAX {
+            Selection::All
+        } else if cfg.boolean("gc.cruftpacks", true)? {
+            Selection::Cruft
+        } else {
+            Selection::Loosen
+        }
     };
     if cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?
         || cfg.get("gc.maxcruftsize").is_some()
@@ -451,6 +466,9 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     let mut ages = cruft::Ages::<H>::default();
     let mut packs = if retire && opts.selection == Selection::All {
         prune_packed::repack_catalogs::<H>(&dir)?
+    } else if opts.selection == Selection::Incremental {
+        // Caller-named packs also exclude objects and may carry cruft ages.
+        prune_packed::midx_catalogs::<H>(&dir)?
     } else {
         catalogs::<H>(&dir)?
     };
@@ -532,12 +550,17 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
             }
         }
     }
+    if opts.selection == Selection::Cruft {
+        ages.loose(root, &seen, &skip)?;
+    }
     // Traversal must continue through borrowed commits even for --local:
     // some of their dependencies may only exist here.
     for alternate in store.dirs().skip(1) {
         if opts.local {
             count_objects::loose_files::<H>(alternate, |_, id| {
-                if let Some(id) = id.filter(|id| seen.contains(id)) {
+                if let Some(id) = id
+                    && (seen.contains(&id) || opts.selection == Selection::Cruft && ages.age(&id).is_some())
+                {
                     skip.insert(id);
                 }
                 Ok(())
@@ -545,7 +568,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         }
         if opts.local || opts.selection == Selection::Incremental {
             for pack in catalogs::<H>(&alternate.join("pack"))? {
-                for id in &ids {
+                for id in ids.iter().chain(ages.ids().filter(|_| opts.selection == Selection::Cruft)) {
                     if pack.catalog.find(id)?.is_some() {
                         skip.insert(*id);
                     }
@@ -576,7 +599,7 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         return Err(Error::unsupported("too many objects for one pack"));
     }
     let cruft = if opts.selection == Selection::Cruft {
-        Some(ages.collect(store, root, &mut seen, &skip, opts.expiry)?)
+        Some(ages.collect(store, &mut seen, &skip, opts.expiry)?)
     } else {
         None
     };
@@ -645,7 +668,12 @@ fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool) -> Result<Rol
         if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
             return Err(Error::unsupported("geometric promisor repack"));
         }
-        if !plain(&pack.path) || Stamp::get(&pack.path.with_extension("mtimes"))?.is_some() {
+        // A cruft copy must not hide a loose object from the ordinary rollup.
+        if let Some(stamp) = Stamp::get(&pack.path.with_extension("mtimes"))? {
+            cruft::Ages::check(&pack, stamp)?;
+            continue;
+        }
+        if !plain(&pack.path) {
             for i in 0..pack.catalog.count() {
                 retained.insert(pack.catalog.id(i)?);
             }
@@ -837,8 +865,10 @@ fn apply<H: HashKind>(
         let result = store.install_repack_from(&cruft.ids, &opts.pack, &options, &sources)?;
         let storage = ctx.storage()?;
         let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
-        let stamp = cruft.publish(&dir, result.checksum, sync)?;
-        copies.push((dir.join(format!("pack-{}.mtimes", result.checksum)), stamp));
+        let path = dir.join(format!("pack-{}.mtimes", result.checksum));
+        let prior = plan.old.iter().find(|old| old.ages.is_some() && old.pack.path.with_extension("mtimes") == path);
+        let stamp = cruft.publish(&path, result.checksum, sync, prior.and_then(|old| old.ages))?;
+        copies.push((path, stamp));
         Some(result)
     } else {
         None

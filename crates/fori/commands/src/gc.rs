@@ -220,9 +220,11 @@ fn finish_collection<H: HashKind>(
     if graph {
         commit_graph::check_layout(ctx, &ctx.repo.layout.objects_dir)?;
     }
-    prune::check_layout(ctx)?;
+    let precious = ctx.repo.layout.precious_objects;
+    if !precious {
+        prune::check_layout(ctx)?;
+    }
     crate::maintenance::preflight_refs::<H>(ctx)?;
-    let mut horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
     let bytes =
         u64::try_from(cfg.integer("gc.bigpackthreshold", 0)?).map_err(|_| Error::invalid("gc.bigPackThreshold"))?;
     let bases = match (opts.auto, opts.keep_largest) {
@@ -234,7 +236,14 @@ fn finish_collection<H: HashKind>(
             auto_limit: if opts.auto { usize::try_from(cfg.integer("gc.autopacklimit", 50)?).ok() } else { None },
         },
     };
-    let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs, bases)?;
+    // Precious repositories still maintain refs, reflogs and the commit graph.
+    let objects = if precious {
+        None
+    } else {
+        let horizon = prune::Horizon::<H>::capture(ctx, opts.expiry)?;
+        let prepared = repack::gc::<H>(ctx, full, opts.cruft, opts.aggressive, opts.expiry, expire_logs, bases)?;
+        Some((prepared, horizon))
+    };
     let _maintenance = if let Some(task) = invocation {
         let Some(lock) = task.acquire(ctx)? else { return Ok(ExitStatus::Success) };
         Some(lock)
@@ -247,7 +256,9 @@ fn finish_collection<H: HashKind>(
     let Some(_pid) = Guard::take(&ctx.repo.layout.common_dir.join("gc.pid"), host.as_bytes(), opts.auto)? else {
         return Ok(ExitStatus::Success);
     };
-    prepared.check_sources()?;
+    if let Some((prepared, _)) = &objects {
+        prepared.check_sources()?;
+    }
     if opts.auto && !opts.quiet {
         let where_ = if opts.detach.unwrap_or(cfg.boolean("gc.autodetach", true)?) { " in background" } else { "" };
         eprintln!(
@@ -285,12 +296,14 @@ fn finish_collection<H: HashKind>(
     let _background = invocation.map(|_| fori_core::trace::region("maintenance", "gc"));
     let start = std::time::Instant::now();
     let result = (|| {
-        let status = prepared.run(ctx, Some(&mut horizon))?;
-        if status != ExitStatus::Success {
-            return Ok(status);
-        }
-        if opts.expiry != 0 {
-            horizon.prune(ctx, opts.expiry)?;
+        if let Some((prepared, mut horizon)) = objects {
+            let status = prepared.run(ctx, Some(&mut horizon))?;
+            if status != ExitStatus::Success {
+                return Ok(status);
+            }
+            if opts.expiry != 0 {
+                horizon.prune(ctx, opts.expiry)?;
+            }
         }
         let progress = !opts.quiet && log_lock.is_none() && crate::maintenance::show_progress(start);
         if graph && let Err(e) = commit_graph::gc(ctx, progress) {

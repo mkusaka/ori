@@ -80,14 +80,10 @@ impl<H: HashKind> Ages<H> {
         }
         Ok(())
     }
-    pub(super) fn collect(
-        &mut self,
-        store: &ObjectStore<H>,
-        root: &Path,
-        live: &mut HashSet<Id<H>>,
-        skipped: &HashSet<Id<H>>,
-        expiry: u64,
-    ) -> Result<Cruft<H>> {
+    pub(super) fn ids(&self) -> impl Iterator<Item = &Id<H>> {
+        self.0.keys()
+    }
+    pub(super) fn loose(&mut self, root: &Path, live: &HashSet<Id<H>>, skipped: &HashSet<Id<H>>) -> Result<()> {
         count_objects::loose_files::<H>(root, |path, id| {
             if let Some(id) = id
                 && !live.contains(&id)
@@ -97,7 +93,15 @@ impl<H: HashKind> Ages<H> {
                 self.record(id, seconds(stamp.seconds())?);
             }
             Ok(())
-        })?;
+        })
+    }
+    pub(super) fn collect(
+        &mut self,
+        store: &ObjectStore<H>,
+        live: &mut HashSet<Id<H>>,
+        skipped: &HashSet<Id<H>>,
+        expiry: u64,
+    ) -> Result<Cruft<H>> {
         self.0.retain(|id, _| !live.contains(id) && !skipped.contains(id));
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
@@ -126,25 +130,43 @@ pub(super) struct Cruft<H: HashKind> {
     data: Vec<u8>,
 }
 impl<H: HashKind> Cruft<H> {
-    pub(super) fn publish(&mut self, dir: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
-        let path = dir.join(format!("pack-{id}.mtimes"));
+    pub(super) fn publish(
+        &mut self,
+        path: &Path,
+        id: Id<H>,
+        sync: Option<fori_core::FsyncMethod>,
+        prior: Option<Stamp>,
+    ) -> Result<Stamp> {
+        let dir = path.parent().ok_or_else(invalid)?;
         self.data.extend_from_slice(id.as_bytes());
         self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());
-        if let Some(stamp) = Stamp::get(&path)? {
-            if stamp.len != self.data.len() as u64
-                || fs::read(&path).map_err(|e| Error::io("read", &path, e))? != self.data
-                || !stamp.matches(&path)
+        if let Some(stamp) = Stamp::get(path)? {
+            if stamp.len == self.data.len() as u64
+                && fs::read(path).map_err(|e| Error::io("read", path, e))? == self.data
+                && stamp.matches(path)
             {
+                return Ok(stamp);
+            }
+            // An identical pack can have newer ages from fresh loose copies.
+            // Replace only the validated input whose ages contributed to the maxima.
+            if prior != Some(stamp) {
                 return Err(Error::invalid("existing cruft ages differ"));
             }
-            return Ok(stamp);
         }
         let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
-        temp.write_all(&self.data).map_err(|e| Error::io("write", &path, e))?;
+        temp.write_all(&self.data).map_err(|e| Error::io("write", path, e))?;
         if let Some(method) = sync {
-            fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync", &path, e))?;
+            fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync", path, e))?;
         }
-        temp.persist_new(&path)?;
-        Stamp::get(&path)?.ok_or_else(invalid)
+        let staged = temp.file().metadata().map_err(|e| Error::io("stat", temp.path(), e))?;
+        if let Some(stamp) = prior {
+            if !stamp.matches(path) {
+                return Err(Error::invalid("cruft ages changed"));
+            }
+            temp.persist(path)?;
+        } else {
+            temp.persist_new(path)?;
+        }
+        Stamp::get(path)?.filter(|stamp| stamp.published_from(&staged)).ok_or_else(invalid)
     }
 }
