@@ -292,6 +292,37 @@ the caller still owns any path, or whether cleanup succeeds. Callback effects,
 lock lifetime, crash recovery and ordering across stacks are not verified. Linux
 confirmation is pending.
 
+### F07 — index commit and shared-base retirement
+
+`compat/verify/fori_index.rs` imports the production `finish` from
+`crates/fori/commands/src/effects/index/publication.rs`. `CheckedIndex::finish`
+uses it after writing, closing and checking a replacement index. `Held::publish`
+uses the same transition with a successful edit, mandatory commit and no-op
+notification: the hook already ran at close.
+
+| Input | Action | Result if notification succeeds |
+| --- | --- | --- |
+| Edit failed | Stop without commit, retirement or notification | Edit error |
+| Commit failed | Keep the old base; notify | Commit error, or success for an optional refresh |
+| Commit succeeded | Pass any retirement candidate to `after_commit`, then notify | Success |
+
+The contract makes retirement permission depend on the actual commit result,
+not the result reported to the caller. Notification requires the commit outcome
+and, when applicable, the retirement callback's postcondition. A notification
+error takes precedence even for an optional refresh. The current hook wrapper
+reports hook errors separately and returns success.
+
+Verus checks the generic callback obligations and result for arbitrary fixed
+answers with copyable errors and a numeric base identity in the harness. Twelve
+controls break edit handling, commit, retirement eligibility or ordering,
+notification, or error propagation. Rust tests trace calls and check that an
+unused commit closure releases its captured lock on edit failure.
+
+This does not prove closure effects or destruction, index encoding, shared-base
+installation, or the filesystem checks in `Retired::after_commit`. That callback
+still reacquires the index lock and compares the published bytes before attempting
+removal. No claim is made about successful removal or crash recovery.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.
