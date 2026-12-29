@@ -191,6 +191,24 @@ def module_worktree(r):
     r.setup('commit', '-qm', 'parent')
 
 
+def move_modules(r):
+    module_worktree(r)
+    r.setup('init', '-q', '--object-format=' + r.algo, 'dir/other')
+    r.write('dir/other/file', b'other\n')
+    r.setup('-C', 'dir/other', 'add', 'file')
+    r.setup('-C', 'dir/other', 'commit', '-qm', 'other')
+    r.setup('submodule', 'add', './dir/other', 'dir/other')
+    r.setup('commit', '-qm', 'second')
+    r.setup('submodule', 'absorbgitdirs')
+    r.write('dir/sub/d/file', b'edited\n')
+    yield step('status', '--short', '-z')
+    (r.cwd / 'new').mkdir()
+    yield step('mv', 'dir', 'new')
+    yield step('ls-files', '--stage')
+    for name in ('sub', 'other'):
+        yield step('-C', 'new/dir/' + name, 'status', '--porcelain')
+
+
 def move_parent(r):
     module_worktree(r)
     r.setup('submodule', 'absorbgitdirs', 'dir/sub')
@@ -545,6 +563,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.stash-gitlink': stash_gitlink,
          'nested.move-gitlink': move_gitlink,
          'nested.move-parent': move_parent,
+         'nested.move-modules': move_modules,
          'nested.remove-populated': remove_populated,
          'nested.move-remove': nested_move_remove,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,

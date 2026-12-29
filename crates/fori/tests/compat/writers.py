@@ -129,6 +129,11 @@ LOCAL_WRITERS = {
 
 IO_COMMANDS = {
     **LOCAL_WRITERS,
+    'mv-batch': 'mv -f two three out',
+    'module-move': 'mv sub out',
+    'module-move-dir': 'mv group out',
+    'module-rm-populated': 'rm sub',
+    'module-rm-embedded': 'rm sub',
     'fetch-shallow': 'fetch --depth=1 origin',
     'repack-cruft': 'repack --cruft -dn',
     'repack-rollup': '-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental',
@@ -150,7 +155,7 @@ IO_COMMANDS = {
 IO_WRITERS = WRITERS + tuple(IO_COMMANDS)
 
 # Include unlink sites for destructive operations, including sparse eviction.
-UNLINK_ONLY = {'apply-delete', 'sparse-mv', 'clean', 'clean-dir', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
+UNLINK_ONLY = {'module-rm-populated', 'module-rm-embedded', 'apply-delete', 'sparse-mv', 'clean', 'clean-dir', 'prune-loose', 'prune-duplicate', 'linked-remove', 'expire-midx'}
 
 # Only the client's own file effects are in scope, not output to a pipe,
 # cache-daemon IPC or arbitrary commands invoked by hooks and helpers.
@@ -359,6 +364,9 @@ def check_advice(r, writer, location, result, phase, diagnostics):
         elif oid:
             name = b'CHECKOUT_AUTOSTASH_HEAD' if writer == 'checkout-merge' else b'MERGE_AUTOSTASH'
             required = [name, oid, b'git stash apply ' + oid]
+    if phase == 'before' and writer in ('mv-batch', 'module-move', 'module-move-dir'):
+        names = r.edits if writer == 'mv-batch' else r.modules
+        required = [('out/' + name).encode() for name in names if not (r.root/name).exists()]
     if location and not required:
         required = [location.encode()]
     missing = [token for token in required if token not in result.stderr + result.stdout]
@@ -416,7 +424,23 @@ def check_local(r, writer):
     elif writer == 'apply-rename':
         if not any(p.is_file() and p.read_bytes() == b'local edit\n' for p in (r.root/'two', r.root/'moved')):
             raise RuntimeError('lost patch rename source')
-    elif writer == 'module-rm':
+    elif writer == 'mv-batch':
+        for name in ('two', 'three'):
+            if not any(p.is_file() and p.read_bytes() == r.edits[name] for p in (r.root/name, r.root/'out'/name)):
+                raise RuntimeError('lost unstaged batch source ' + name)
+    elif writer in ('module-move', 'module-move-dir'):
+        for name in r.modules:
+            admin = '--git-dir=.git/modules/' + name + ' --work-tree=. '
+            if r.git(admin + 'rev-parse HEAD') != r.private_tip:
+                raise RuntimeError('lost module tip ' + name)
+            r.git(admin + 'fsck --full --strict')
+            if not any(p.is_file() and p.read_bytes() == b'child edit\n' for p in (r.root/name/'two', r.root/'out'/name/'two')):
+                raise RuntimeError('lost child edit ' + name)
+    elif writer == 'module-rm-embedded' and (r.root/'sub/.git').is_dir():
+        if r.git('-C sub rev-parse HEAD') != r.private_tip:
+            raise RuntimeError('lost embedded commit')
+        r.git('-C sub fsck --full --strict')
+    elif writer in ('module-rm', 'module-rm-populated', 'module-rm-embedded'):
         check_child(r)
     elif writer == 'apply-work' and (r.root/'two').read_bytes() not in (b'two\nlocal edit\n', b'patched\nlocal edit\n'):
         raise RuntimeError('lost unstaged patch context')
@@ -497,7 +521,19 @@ def check_publication(r, writer):
         if r.git('rev-parse HEAD', cwd=dest).decode() != r.b or r.git('status --porcelain', cwd=dest):
             raise RuntimeError('incomplete checkout')
         r.git('fsck --full --strict', cwd=dest)
-    elif writer == 'module-rm':
+    elif writer == 'mv-batch':
+        for name in r.edits:
+            if (r.root/name).exists() or r.git('ls-files -- ' + name) or r.oid(':out/'+name) != r.oid('HEAD:'+name):
+                raise RuntimeError('incomplete batch move ' + name)
+    elif writer in ('module-move', 'module-move-dir'):
+        for name in r.modules:
+            dest = 'out/' + name
+            if ((r.root/name).exists() or r.git('ls-files -- ' + name) or r.git('rev-parse :'+dest) != r.private_tip
+                    or r.git('-C ' + dest + ' rev-parse HEAD') != r.private_tip
+                    or r.git('config -f .gitmodules submodule.'+name+'.path') != dest.encode()):
+                raise RuntimeError('incomplete module move ' + name)
+        r.git('diff --exit-code -- .gitmodules')
+    elif writer in ('module-rm', 'module-rm-populated', 'module-rm-embedded'):
         if (r.root/'sub').exists() or r.git('ls-files -- sub') or (r.root/'.gitmodules').read_bytes().strip():
             raise RuntimeError('incomplete submodule removal')
     elif writer == 'difftool-writeback' and (r.root/'two').read_bytes() != b'tool edit\n':
@@ -620,7 +656,15 @@ def prepare(r, name):
     data = b''
     if name in TRANSFER_WRITERS or name == 'fetch':
         return transfer(r, name)
-    if name in IO_COMMANDS:
+    if name == 'mv-batch':
+        r.commit('three')
+        (r.root/'out').mkdir()
+        (r.root/'out/two').write_bytes(b'replace\n')
+        r.edits = {'two': b'local two\n', 'three': b'local three\n'}
+        for path, content in r.edits.items():
+            (r.root/path).write_bytes(content)
+        return IO_COMMANDS[name], data
+    if name in IO_COMMANDS and not name.startswith('module-'):
         if name in LOCAL_WRITERS:
             if name in STASH_PUSH + STASH_POP:
                 (r.root/'two').write_bytes(b'saved\n')
@@ -902,6 +946,21 @@ def prepare(r, name):
         add = ['-c', 'protocol.file.allow=always', 'submodule', 'add', '../source', 'sub']
         if name == 'module-add':
             return add, data
+        if name in ('module-rm-embedded', 'module-rm-populated', 'module-move', 'module-move-dir'):
+            r.modules = ['group/a', 'group/b'] if name == 'module-move-dir' else ['sub']
+            for path in r.modules:
+                if name == 'module-rm-embedded':
+                    r.git('clone -q ../source sub')
+                r.git([*add[:-1], path])
+                r.git('-C ' + path + ' commit --allow-empty -qm private')
+                r.private_tip = r.git('-C ' + path + ' rev-parse HEAD')
+                r.git('add ' + path)
+                if name.startswith('module-move'):
+                    (r.root/path/'two').write_bytes(b'child edit\n')
+            r.git('commit -qm modules')
+            if name.startswith('module-move'):
+                (r.root/'out').mkdir()
+            return IO_COMMANDS[name], data
         if name == 'module-absorb':
             r.git('clone -q ../source sub')
             r.git('-C sub commit --allow-empty -qm private')

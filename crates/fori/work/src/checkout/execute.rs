@@ -378,7 +378,9 @@ impl Worktree {
             if !last {
                 parent = crate::scan::child(fd, part)?;
                 if parent.is_none() {
-                    return Ok(false);
+                    // Absent sparse ancestors have no worktree rules to load, but
+                    // inherited rules still match the remaining index path.
+                    return Ok(rules.check(bytes, directory).is_some_and(|hit| hit.ignored));
                 }
             }
         }

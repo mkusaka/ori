@@ -68,16 +68,6 @@ impl Drop for Recovery {
 }
 
 const STASH: &[u8] = b"refs/stash";
-pub(super) fn needs_merge<H: HashKind>(ctx: &mut Context<'_>, index: &fori_index::Image<H>) -> Result<()> {
-    let mut previous = None;
-    for slot in index.conflicts() {
-        let path = index.path(slot)?;
-        if previous.replace(path) != Some(path) {
-            ctx.line(&[path, b": needs merge"].concat())?;
-        }
-    }
-    Ok(())
-}
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
@@ -600,10 +590,11 @@ fn create_inner<H: HashKind>(
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let index = &snapshot.index;
     if index.conflicts().len() != 0 {
-        needs_merge(ctx, index)?;
+        crate::stage::needs_merge(ctx.out, index)?;
         if crate::write_tree::verify(index).is_err() && !quiet {
             eprintln!("Cannot save the current index state");
         }
+        crate::status::refresh_unmerged(ctx, snapshot)?;
         return Ok(ExitStatus::Fatal);
     }
     let effective = trees.resolve(base.tree)?;

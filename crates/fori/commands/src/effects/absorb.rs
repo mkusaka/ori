@@ -18,6 +18,15 @@ pub(crate) struct Prepared {
     guard: Lock,
 }
 
+// A dropped lock silently ignores an unlink failure. Never move that stale
+// lock into the retained repository or report success with it still held.
+pub(super) fn release(lock: Lock) -> Result<()> {
+    let lock = lock.close()?;
+    fs::remove_file(lock.path()).map_err(|e| Error::io("release lock", lock.path(), e))?;
+    lock.parent_removed();
+    Ok(())
+}
+
 impl Prepared {
     pub(crate) fn prepare(
         source: PathBuf,
@@ -58,7 +67,7 @@ impl Prepared {
             stderr.write_all(part).map_err(output_error)?;
         }
         // The source lock owns a path inside the directory being moved.
-        drop(guard.close()?);
+        release(guard)?;
         super::claim::move_new(&self.source, &self.target)
             .map_err(|e| Error::io("relocate", &self.source, e.into()))?;
         gitfile.persist_new(&self.source)?;

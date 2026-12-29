@@ -153,7 +153,7 @@ pub(super) fn run<H: HashKind>(
         let staged = revision::tree(&objects, saved, &mut scratch)?;
         let mut local = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         if local.index.conflicts().len() > 0 {
-            super::needs_merge(ctx, &local.index)?;
+            crate::stage::needs_merge(ctx.out, &local.index)?;
             if branch.is_some() {
                 eprintln!("error: you need to resolve your current index first");
                 return Ok(ExitStatus::Failure);

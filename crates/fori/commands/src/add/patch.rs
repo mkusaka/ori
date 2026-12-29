@@ -105,6 +105,9 @@ pub(super) fn select<H: HashKind>(
     specs: &[Vec<u8>],
     mode: Mode,
 ) -> Result<ExitStatus> {
+    if matches!(mode, Mode::Configured(settings) if !settings.manual) {
+        crate::stage::needs_merge(ctx.out, &base.index)?;
+    }
     match plan(ctx, base, specs, mode) {
         Ok(Some(checked)) => checked.publish(ctx)?,
         Ok(None) => (),
@@ -341,6 +344,9 @@ pub(crate) fn plan<H: HashKind>(
             chosen = pieces.assemble()?;
             if pieces.mode_selected() || e.flags.intent_to_add && !chosen.is_empty() {
                 new_mode = work_mode;
+            }
+            if (!chosen.is_empty() || new_mode != e.mode) && matches!(mode, Mode::Configured(_)) {
+                crate::stage::needs_merge(ctx.out, &base.index)?;
             }
             ctx.out.write_all(b"\n").map_err(output_error)?;
         }

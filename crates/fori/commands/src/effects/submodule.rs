@@ -161,7 +161,7 @@ fn busy_child_config_aborts_manifest_and_parent() -> std::result::Result<(), Box
     Ok(())
 }
 
-pub(crate) struct Manifest(Lock);
+pub(crate) struct Manifest(fori_core::ClosedLock);
 
 impl Manifest {
     pub(crate) fn prepare(root: &Path, bytes: &[u8], permissions: Permissions, updated: &[u8]) -> Result<Self> {
@@ -172,7 +172,7 @@ impl Manifest {
         }
         lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod", &file, e))?;
         lock.write_all(updated).map_err(|e| Error::io("write", &file, e))?;
-        Ok(Self(lock))
+        Ok(Self(lock.close()?))
     }
 
     pub(crate) fn publish(self) -> Result<()> {

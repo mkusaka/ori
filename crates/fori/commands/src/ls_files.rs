@@ -175,6 +175,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 struct Output<'a, H: HashKind, F> {
     attributes: Option<fori_work::Cleaner<'a, H, F>>,
+    index: &'a fori_index::Image<H>,
     opts: &'a Options,
     store: &'a ObjectStore<H>,
     prefix: &'a [u8],
@@ -296,7 +297,17 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
                 self.bytes.extend_from_slice(&[b' ', b'0'.saturating_add(entry.stage), b'\t']);
             }
             if self.opts.eol {
-                self.endings(entry.path, (entry.mode & 0o170000 == 0o100000).then_some(&entry.id))?;
+                // Git reports one index EOL classification per path, preferring ours.
+                let source = if entry.stage == 0 {
+                    *entry
+                } else {
+                    self.index
+                        .cursor()
+                        .get(entry.path, 2)?
+                        .or(self.index.cursor().get(entry.path, 1)?)
+                        .unwrap_or(*entry)
+                };
+                self.endings(entry.path, (source.mode & 0o170000 == 0o100000).then_some(&source.id))?;
             }
             self.bytes.extend_from_slice(&self.name);
         }
@@ -475,6 +486,9 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
             }
         }
     }
+    if collapsed && opts.ignored && opts.cached && !opts.sparse {
+        materialized = true;
+    }
     if materialized {
         base = crate::sparse_checkout::read_expanded(ctx)?.0;
     }
@@ -510,13 +524,6 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let gitlinks = gitlink_paths(prefix, &base, path_args)?;
     let path_args = gitlinks.as_ref();
     let paths = ctx.repo.config.pathspec(prefix, path_args)?;
-    if opts.eol {
-        for slot in base.index.slots() {
-            if base.index.entry(slot)?.stage != 0 {
-                return Err(Error::unsupported("ls-files --eol on unmerged index"));
-            }
-        }
-    }
     let attributes = if opts.eol || paths.needs_attributes() {
         if opts.recurse {
             return Err(Error::unsupported("recursive ls-files attribute pathspec"));
@@ -530,6 +537,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     };
     let required = if opts.error_unmatch { vec![false; path_args.len()] } else { Vec::new() };
     let mut output = Output {
+        index: &base.index,
         attributes,
         opts: &opts,
         store: &store,
@@ -581,13 +589,11 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         for slot in base.index.slots() {
             let entry = base.index.entry(slot)?;
             if opts.ignored && opts.cached {
-                let directory = entry.mode == 0o160000;
-                if entry.mode == 0o040000 {
-                    return Err(Error::unsupported("ignored sparse index"));
-                }
+                let directory = matches!(entry.mode, 0o160000 | 0o040000);
+                let path = entry.path.strip_suffix(b"/").unwrap_or(entry.path);
                 let matched = match &ignored {
-                    Some(tree) => tree.ignored(&rules, fori_core::RepoPath::new(entry.path)?, directory)?,
-                    None => rules.check(entry.path, directory).is_some_and(|hit| hit.ignored),
+                    Some(tree) => tree.ignored(&rules, fori_core::RepoPath::new(path)?, directory)?,
+                    None => rules.check(path, directory).is_some_and(|hit| hit.ignored),
                 };
                 if !matched {
                     continue;

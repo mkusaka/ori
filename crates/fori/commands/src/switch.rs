@@ -755,7 +755,7 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     };
     if do_merge && !install(ctx, &objects, from, to, operation, true, extra)? {
         if let Some(index) = unresolved {
-            crate::stash::needs_merge(ctx, &index)?;
+            crate::stage::needs_merge(ctx.out, &index)?;
             eprintln!("error: you need to resolve your current index first");
             return Ok(ExitStatus::Failure);
         }

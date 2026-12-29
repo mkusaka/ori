@@ -110,9 +110,15 @@ static void gate(const char *kind, const char *path) {
     }
     errno = saved;
 }
+static void deletion(const char *, const char *, const char *);
+static void boundary(const char *op, const char *phase, const char *path) {
+    const char *dir = getenv("OV_MOVE_DIR");
+    if (dir && !strcmp(op,"rename")) deletion(dir,phase,path);
+}
 #define TWO(f) WRAP(f)(const char *a, const char *b) { \
     if (event(#f,b)) return -1; \
-    gate(#f,b); int r = REAL(f)(a,b); if (!r) gate("after-" #f,b); return r; } RECORD(f)
+    boundary(#f,"rename-before",b); gate(#f,b); int r = REAL(f)(a,b); \
+    if (!r) { gate("after-" #f,b); boundary(#f,"rename-after",b); } return r; } RECORD(f)
 TWO(rename)
 TWO(link)
 WRAP(linkat)(int x, const char *a, int y, const char *b, int flags) {
@@ -147,6 +153,8 @@ WRAP(unlink)(const char *p) {
     return r;
 }
 RECORD(unlink)
+#ifndef IO_ERRORS
+// The errno tracer supplies its own descriptor-relative wrappers.
 WRAP(unlinkat)(int fd, const char *p, int flags) {
     const char *dir = getenv("OV_DELETE_DIR");
     int saved = errno;
@@ -159,6 +167,31 @@ WRAP(unlinkat)(int fd, const char *p, int flags) {
     return r;
 }
 RECORD(unlinkat)
+WRAP(rmdir)(const char *p) {
+    const char *dir = getenv("OV_MOVE_DIR");
+    if (dir) deletion(dir,"rmdir-before",p);
+    int r = REAL(rmdir)(p);
+    if (dir && !r) deletion(dir,"rmdir-after",p);
+    return r;
+}
+RECORD(rmdir)
+WRAP(renameat)(int x,const char *a,int y,const char *b) {
+    boundary("rename","rename-before",b);
+    int r = REAL(renameat)(x,a,y,b);
+    if (!r) boundary("rename","rename-after",b);
+    return r;
+}
+RECORD(renameat)
+#ifdef __APPLE__
+#define EXCLUSIVE renameatx_np
+#else
+#define EXCLUSIVE renameat2
+#endif
+#define MOVE(f) WRAP(f)(int x,const char *a,int y,const char *b,unsigned int flags) { \
+    boundary("rename","rename-before",b); int r = REAL(f)(x,a,y,b,flags); \
+    if (!r) boundary("rename","rename-after",b); return r; } RECORD(f)
+MOVE(EXCLUSIVE)
+#endif
 #define FOPEN(f) STREAM(f)(const char *p, const char *mode) { \
     FILE *file = REAL(f)(p,mode); if (file && *mode == 'a') gate("append",p); return file; } RECORD(f)
 FOPEN(fopen)

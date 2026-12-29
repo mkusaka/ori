@@ -259,7 +259,7 @@ fn report(
         None => porcelain || opts.nul || ctx.repo.config.boolean("status.aheadbehind", true)?,
     };
     opts.long = !short && !porcelain && !opts.nul;
-    opts.short_submodules = short && !porcelain && !opts.nul;
+    opts.short_submodules = short && !porcelain;
     if opts.long {
         opts.hints = hints && ctx.repo.config.boolean("advice.statushints", true)?;
         opts.progress = progress::Progress::detect(ctx)?;
@@ -735,6 +735,22 @@ fn collect<H: HashKind>(
     ctx.out.write_all(&header).map_err(output_error)?;
     display(ctx, opts, &listing, records, &names)?;
     Ok(result)
+}
+
+/// Refresh clean stage-zero entries even when another path needs merging.
+pub(super) fn refresh_unmerged<H: HashKind>(ctx: &Context<'_>, base: Snapshot<H>) -> Result<()> {
+    if !ctx.optional_locks || base.index.has_sparse_directories() {
+        return Ok(());
+    }
+    let scan = fori_work::scan(&ctx.repo, &base.index, Untracked::No)?;
+    let (_, updates) =
+        refresh_after(ctx, &base, &ctx.objects()?, &scan, Some(Refresh::Commit), |_, _, _, _| {}, || Ok(()))?;
+    if !updates.is_empty()
+        && let Some(held) = working::LockedIndex::optional(ctx, base)
+    {
+        held.check(ctx, updates)?.refresh(ctx)?;
+    }
+    Ok(())
 }
 
 pub(super) fn refresh<H: HashKind>(

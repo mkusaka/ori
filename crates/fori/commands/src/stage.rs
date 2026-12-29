@@ -17,6 +17,17 @@ pub(super) struct Snapshot<H: HashKind> {
     identity: std::rc::Rc<()>,
 }
 
+pub(super) fn needs_merge<H: HashKind>(out: &mut dyn std::io::Write, index: &Image<H>) -> Result<()> {
+    let mut previous = None;
+    for slot in index.conflicts() {
+        let path = index.path(slot)?;
+        if previous.replace(path) != Some(path) {
+            out.write_all(path).and_then(|()| out.write_all(b": needs merge\n")).map_err(crate::output_error)?;
+        }
+    }
+    Ok(())
+}
+
 fn read_shared<H: HashKind>(index: &Path, id: Id<H>) -> Result<Vec<u8>> {
     let path = index.with_file_name(format!("sharedindex.{id}"));
     std::fs::read(&path).map_err(|e| Error::io("read shared index", path, e))

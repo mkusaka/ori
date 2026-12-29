@@ -33,6 +33,8 @@ struct Populated {
     absorb: Option<children::Absorb>,
     admin: std::path::PathBuf,
     nested: Vec<(Vec<u8>, Populated)>,
+    guard: Option<Lock>,
+    relocated_index: Option<Vec<u8>>,
 }
 
 impl Populated {
@@ -40,6 +42,22 @@ impl Populated {
         if let Some(plan) = self.absorb {
             plan.apply()?;
         }
+        // An embedded index.lock cannot move with the repository: its cleanup
+        // path would be stale. Lock and revalidate it immediately after absorption.
+        let guard = if let Some(before) = self.relocated_index {
+            let path = self.admin.join("index");
+            let lock = Lock::take(&path, FileMode::Private)?;
+            if std::fs::read(&path).map_err(|e| Error::io("read", &path, e))? != before {
+                return Err(Error::invalid(format!(
+                    "submodule index changed; worktree retained at {}, repository at {}",
+                    dir.display(),
+                    self.admin.display()
+                )));
+            }
+            Some(lock)
+        } else {
+            self.guard
+        };
         let gitfile = || {
             fs::statat(&self.fd, ".git", AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|e| Error::io("inspect gitfile", dir, e.into()))
@@ -66,7 +84,11 @@ impl Populated {
         if FileStat::from(gitfile()?) != FileStat::from(pointer) {
             return Err(Error::invalid("gitfile changed during removal"));
         }
-        fs::unlinkat(&self.fd, ".git", AtFlags::empty()).map_err(|e| Error::io("remove gitfile", dir, e.into()))
+        fs::unlinkat(&self.fd, ".git", AtFlags::empty()).map_err(|e| Error::io("remove gitfile", dir, e.into()))?;
+        if let Some(lock) = guard {
+            super::absorb::release(lock)?;
+        }
+        Ok(())
     }
 }
 
@@ -136,7 +158,17 @@ fn directory<H: HashKind>(
         } else {
             (None, repo.layout.git_dir.clone())
         };
-        let image = Snapshot::<H>::read(&repo.layout.index_file)?;
+        let index_path = &repo.layout.index_file;
+        let guard = if absorb.is_none() {
+            Some(Lock::take(index_path, FileMode::Private)?)
+        } else {
+            if index_path.with_file_name("index.lock").try_exists().map_err(|e| Error::io("inspect", index_path, e))? {
+                return Err(Error::invalid(format!("submodule index locked: {}", index_path.display())));
+            }
+            None
+        };
+        let image = Snapshot::<H>::read(index_path)?;
+        let relocated_index = absorb.as_ref().map(|_| image.index.original_bytes().to_vec());
         let mut sink = std::io::sink();
         let child = children::context(repo, dir, &[], &mut sink);
         let mut nested = Vec::new();
@@ -203,7 +235,7 @@ fn directory<H: HashKind>(
         }
         return Ok(Some(Directory {
             stat: Some(stat),
-            populated: Some(Populated { fd, contents, absorb, admin, nested }),
+            populated: Some(Populated { fd, contents, absorb, admin, nested, guard, relocated_index }),
         }));
     }
     Ok(Some(Directory { stat: Some(stat), populated: None }))
@@ -283,7 +315,15 @@ impl Removal {
                 return Err(Error::invalid("submodule changed during removal"));
             }
             if let Some(child) = self.directory.populated {
-                child.clear(&root.join(OsStr::from_bytes(&self.name)))?;
+                let dir = root.join(OsStr::from_bytes(&self.name));
+                let admin = child.admin.clone();
+                child.clear(&dir).map_err(|err| {
+                    Error::invalid(format!(
+                        "{err}; inspect worktree {} and repository {}",
+                        dir.display(),
+                        admin.display()
+                    ))
+                })?;
                 if self.original.is_some() && self.replacement.is_none() {
                     eprintln!(
                         "warning: Could not find section in .gitmodules where path={}",

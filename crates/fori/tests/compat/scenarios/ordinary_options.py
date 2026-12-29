@@ -67,6 +67,54 @@ def ignored_listing(r):
     yield step('ls-files', '-io', '--exclude=d', '--directory', '--no-empty-directory')
 
 
+def conflict_tools(r):
+    r.write('file', b'initial\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'initial')
+    r.write('file', b'edited\n')
+    rows = []
+    for stage, data in enumerate((b'base', b'ours\r\n', b'theirs\n'), 1):
+        oid = r.setup('hash-object', '-w', '--stdin', data=data).strip().decode()
+        rows.append(f'100644 {oid} {stage}\tconflict\n')
+    r.setup('update-index', '--index-info', data=''.join(rows).encode())
+    r.write('conflict', b'unresolved\n')
+    yield step('ls-files', '--eol', '-s')
+    yield step('add', '-p', 'file', data=b'y\n')
+    yield step('ls-files', '--stage')
+    r.write('file', b'edited\n')
+    yield step('stash', 'create')
+    r.write('file', b'edited\n')
+    r.setup('config', 'merge.tool', 'probe')
+    r.setup('config', 'mergetool.probe.cmd', 'false')
+    r.setup('config', 'mergetool.probe.trustExitCode', 'true')
+    yield step('mergetool', '--no-prompt', '--', 'file')
+
+
+def sparse_ignored(r):
+    for name in ('in/keep', 'out/hidden.tmp', 'out/other'):
+        r.write(name, b'tracked\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'in')
+    r.write('.gitignore', b'*.tmp\n')
+    yield step('ls-files', '-ic', '--exclude-standard')
+    yield step('ls-files', '--sparse', '-ic', '--exclude=out/')
+    yield step('ls-files', '-io', '--exclude-standard')
+    yield step('ls-files', '--sparse')
+
+
+def batch_options(r):
+    for name in ('a', 'b', 'out/a'):
+        r.write(name, name.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.write('b', b'local edit\n')
+    yield step('mv', '-nf', 'a', 'b', 'out')
+    yield step('mv', '-vf', 'a', 'b', 'out')
+    yield step('ls-files', '--stage')
+    yield step('diff', '--name-only')
+
+
 def batch_move(r):
     for name in ('a', 'b'):
         r.write(name, b'staged\n')
@@ -611,6 +659,9 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.absolute-move': absolute_move,
          'ordinary.batch-move': batch_move,
+         'ordinary.batch-options': batch_options,
+         'ordinary.sparse-ignored': sparse_ignored,
+         'ordinary.conflict-tools': conflict_tools,
          'ordinary.global-paths': global_paths,
          'ordinary.ignored-listing': ignored_listing,
          'ordinary.filter-all': filter_all,

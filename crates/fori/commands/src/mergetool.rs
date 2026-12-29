@@ -225,6 +225,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[OsString]) -
         selected = remaining;
     }
     if selected.is_empty() {
+        crate::status::refresh_unmerged(ctx, base)?;
         ctx.line(b"No files need merging")?;
         return Ok(ExitStatus::Success);
     }

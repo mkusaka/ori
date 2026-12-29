@@ -204,6 +204,10 @@ def purposes(events, writer=None):
             counts['pre', op] += 1
             yield op, path, ('pre', counts['pre', op])
             continue
+        if (writer in ('module-rm-populated', 'module-rm-embedded') and op == 'unlink'
+                and re.fullmatch(r'\.git/objects/(?:tmp_objdir|[0-9a-f]{2})/tmp', path)):
+            # Both remove the private copy after linking the sole new blob (.gitmodules).
+            path = '.git/objects/tmp_objdir/tmp'
         if writer == 'linked-add' and path.startswith('../.fori-stage-#/.fori-stage-#/'):
             path = '../linked/' + path.rsplit('/', 1)[-1]
         if writer == 'linked-remove' and op == 'unlink' and path in ('one', 'two', '.git'):
@@ -321,6 +325,12 @@ def effects(opts, trial):
                             if not code:
                                 raise RuntimeError('ignored chain publication failure')
                             retries['rollup refused' if retry_error else 'rollup completed'] += 1
+                        elif writer in ('module-move', 'module-move-dir') and (op, path) == ('rename', '.gitmodules'):
+                            # Publication follows the worktree rename. Require a native failure,
+                            # a named recovery path for every module and a non-destructive retry.
+                            if code != 128 or not retry_error or retry_error[1] != 128:
+                                raise RuntimeError(('expected failed publication and refused retry', code, retry_error))
+                            retries['manifest refusal'] += 1
                         elif writer == 'merge-images':
                             # check_images verifies an I/O fatal followed by a complete stage-two refusal.
                             retries['inspection files verified'] += 1
