@@ -1484,6 +1484,26 @@ def rebase_autostash(conflict):
     return run
 
 
+def rebase_return_observer(apply):
+    def run(r):
+        divergence(r, True)
+        r.write('tail', b'clean\n')
+        r.setup('add', 'tail')
+        r.setup('commit', '-qm', 'tail')
+        r.write('tail', b'saved\n')
+        interrupted(r, 'rebase', '--apply' if apply else '--merge', '--autostash', 'topic')
+        r.write('.git/hooks/post-rewrite', b'''#!/bin/sh
+{ git symbolic-ref -q HEAD || echo detached; cat tail; } >.git/observed
+cat >.git/mapping
+''').chmod(0o755)
+        yield step('rebase', '--skip')
+        expected = b'detached' if apply else b'refs/heads/main'
+        assert (r.root/'.git/observed').read_bytes() == expected + b'\nclean\n'
+        assert r.setup('symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert (r.root/'tail').read_bytes() == b'saved\n'
+    return run
+
+
 def rebase_custom_reflog(backend, control):
     def run(r):
         divergence(r, True)
@@ -3835,6 +3855,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
          'sequence.rebase-updates': rebase_updates(False), 'sequence.rebase-updates-stop': rebase_updates(True),
          'sequence.rebase-autostash': rebase_autostash(False),
+         'sequence.rebase-return-merge': rebase_return_observer(False),
+         'sequence.rebase-return-apply': rebase_return_observer(True),
          **{'sequence.rebase-autostash-other-' + k: rebase_other_stash(k)
             for k in ('noop', 'checkout', 'ff', 'exec', 'normal', 'abort')},
          'sequence.rebase-autostash-abort': rebase_autostash(True),

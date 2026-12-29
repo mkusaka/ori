@@ -118,8 +118,23 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
-    if matches!(command, b"--abort" | b"--skip") {
-        crate::sequence::check_reset_locks(ctx, branch)?;
+    let reset = crate::sequence::check_reset_locks(ctx, branch);
+    if command != b"--continue"
+        && let Err(error) = reset
+    {
+        return Err(error);
+    }
+    let locks = reset
+        .and_then(|()| crate::sequence::check_replay_locks(ctx))
+        .and_then(|()| crate::sequence::check_locks([ctx.repo.layout.git_dir.join("REBASE_HEAD.lock")]));
+    if let Err(error) = locks {
+        if command == b"--abort" || !matches!(error.reason(), fori_core::Reason::Locked(_)) {
+            return Err(error);
+        }
+        eprintln!("error: {error}");
+        let action = if command == b"--skip" { "--skip" } else { "--continue" };
+        crate::sequence::recovery(&error, "rebase", &[action.into()]);
+        return Ok(ExitStatus::Failure);
     }
     // A user can check out a temporary branch while stopped (for
     // example, during bisect). Abort reattaches the original branch;
@@ -168,13 +183,19 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         None
     };
-    if (attached && initial.is_none())
-        || (if let Some(target) = target { refs.resolve(target)?.id != Some(original) } else { false })
-    {
+    let destination = target.map(|name| refs.resolve(name)).transpose()?;
+    let moved = destination.as_ref().is_some_and(|dest| dest.id != Some(original));
+    if (attached && initial.is_none()) || moved {
         eprintln!("error: branch changed during rebase");
-        eprintln!(
-            "hint: Save local edits and check 'git status'. If detach failed, run 'git rebase --abort' and retry. Use 'git rebase --quit' to keep the current checkout instead."
-        );
+        if moved && head.id.is_some() && destination.is_some_and(|dest| dest.id == head.id) {
+            eprintln!(
+                "hint: The branch already points at HEAD. Verify the result before using 'git rebase --quit' to keep this checkout. Do not replay the commits."
+            );
+        } else {
+            eprintln!(
+                "hint: Save local edits and check 'git status'. If detach failed, run 'git rebase --abort' and retry. Use 'git rebase --quit' to keep the current checkout instead."
+            );
+        }
         return Ok(ExitStatus::Failure);
     }
     let tip = head.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
@@ -200,16 +221,21 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         let hex = original.hex();
         let dest = if target.is_some() { branch } else { hex.as_bytes() };
         let log = [action.as_ref(), b" (abort): returning to ", dest].concat();
+        super::check_checkout(&*refs, &head.name, tip)?;
         if let Some(target) = target {
             update(ctx, &*refs, branch, Expected::Id(original), Change::Set(original), &log)?;
-            update(ctx, &*refs, b"HEAD", Expected::Any, Change::Symbolic(target), &log)?;
+            super::check_checkout(&*refs, &head.name, tip)?;
+            let expected = if reattach { Expected::Symbolic(RefName::new(&head.name)?) } else { Expected::Id(tip) };
+            update(ctx, &*refs, b"HEAD", expected, Change::Symbolic(target), &log)?;
         } else {
             update(ctx, &*refs, b"HEAD", Expected::Id(tip), Change::Set(original), &log)?;
         }
+        super::check_checkout(&*refs, branch, original)?;
         clear_pick(ctx, &*refs)?;
         state::operation_head(ctx, &*refs, b"REBASE_HEAD", None)?;
         state::finish_merge(ctx, &*refs)?;
         if let Some(restore) = restore {
+            super::check_restore(ctx, &*refs, branch, original)?;
             restore.apply(ctx, &objects, &*refs)?;
         }
         labels.finish(ctx, &*refs)?;
@@ -460,17 +486,6 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         pick.mode = super::fold::Mode::CombinedSquash;
     }
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
-    // Preserve the stopped index and todo if another writer already owns the next message.
-    if chain.picks.iter().any(|pick| !matches!(pick.commit, super::Outcome::FastForward))
-        && let Err(error) = crate::sequence::check_locks([ctx.repo.layout.git_dir.join("MERGE_MSG.lock")])
-    {
-        if !matches!(error.reason(), fori_core::Reason::Locked(_)) {
-            return Err(error);
-        }
-        eprintln!("error: {error}");
-        crate::sequence::recovery(&error, "rebase", &[if skip { "--skip" } else { "--continue" }.into()]);
-        return Ok(ExitStatus::Failure);
-    }
     let prior = fixups.as_deref().and_then(|rows| rows.iter().rposition(|&b| b == b'\n').and_then(|n| rows.get(..n)));
     let dropped_fold = tree == base && amend == Some(tip) && resolved.is_some() && prior.is_some();
     let finish_fold = dropped_fold && !super::starts_fold(&journal, completed)?;

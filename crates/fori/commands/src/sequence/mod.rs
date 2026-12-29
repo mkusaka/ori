@@ -109,6 +109,15 @@ pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> 
     check_locks(paths)
 }
 
+// A stopped replay clears the previous merge state even if the next pick is clean.
+// A lock discovered after reset or commit is too late to preserve the resolution.
+fn check_replay_locks(ctx: &Context<'_>) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let files = ["MERGE_MSG.lock", "MERGE_LABELS.lock", "MERGE_HEAD.lock", "MERGE_MODE.lock"];
+    let auto = (layout.ref_storage == fori_repo::RefStorage::Files).then_some("AUTO_MERGE.lock");
+    check_locks(files.into_iter().chain(auto).map(|name| layout.git_dir.join(name)))
+}
+
 pub(crate) fn check_locks(paths: impl IntoIterator<Item = std::path::PathBuf>) -> Result<()> {
     for path in paths {
         match path.symlink_metadata() {
