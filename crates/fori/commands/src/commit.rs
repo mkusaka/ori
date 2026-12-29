@@ -75,11 +75,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 if !msg.try_exists().map_err(|e| Error::io("stat", &msg, e))? {
                     continue;
                 }
-                // A manual resolution with its own message is an ordinary
-                // commit. Only rebase --continue consumes the stopped pick.
-                if opts.all
-                    && opts.supplied
-                    && !opts.edit
+                // A plain manual resolution edits MERGE_MSG. Only rebase
+                // --continue consumes the stopped pick.
+                if (args.is_empty() || (opts.all && opts.supplied && !opts.edit))
                     && !opts.amend
                     && opts.reuse.is_none()
                     && opts.autosquash.is_none()

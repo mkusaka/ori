@@ -72,6 +72,7 @@ fn options(ctx: &Context<'_>, dir: &Path) -> Result<Options> {
         match key {
             b"edit" => opts.edit = Some(value),
             b"signoff" => opts.signoff = value,
+            b"allow-rerere-auto" => opts.rerere_auto = Some(value),
             b"record-origin" => opts.origin = value,
             b"no-commit" => opts.no_commit = value,
             b"allow-empty" => opts.allow_empty = value,
@@ -173,6 +174,9 @@ pub(super) fn run<H: HashKind>(
         state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
     }
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
+    if opts.rerere_auto == Some(true) {
+        crate::working::check_write_config(ctx)?;
+    }
     if control == Control::Continue && stopped.operation.is_some() && opts.signing.is_some() {
         return Err(Error::unsupported("signed replay conflict resolution"));
     }

@@ -174,7 +174,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if fixups.is_some() && (folding.is_empty() || read(&dir, "message-squash")?.is_none()) {
         return Err(Error::unsupported("incomplete fixup metadata"));
     }
-    for name in ["gpg_sign_opt", "ignore_date", "allow_rerere_autoupdate"] {
+    let rerere_auto = match read(&dir, "allow_rerere_autoupdate")?.as_deref().map(<[u8]>::trim_ascii) {
+        Some(b"--rerere-autoupdate") => {
+            crate::working::check_write_config(ctx)?;
+            Some(true)
+        }
+        Some(b"--no-rerere-autoupdate") => Some(false),
+        None | Some(b"") => None,
+        _ => return Err(Error::invalid("invalid saved rerere option")),
+    };
+    for name in ["gpg_sign_opt", "ignore_date"] {
         if read(&dir, name)?.is_some() {
             return Err(Error::unsupported("saved rebase option"));
         }
@@ -247,7 +256,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         objects: &objects,
         refs: &*refs,
         action: Action::Pick,
-        opts: Options { signoff, author_date, ..Default::default() },
+        opts: Options { signoff, author_date, rerere_auto, ..Default::default() },
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
         strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,

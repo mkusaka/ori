@@ -81,13 +81,14 @@ pub(super) fn retire(dir: &Path, allowed: Option<&[&str]>) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let private =
         dir.with_file_name(format!(".fori-retired-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-    retire_to(dir, allowed, &private, |_| Ok(()))
+    retire_to(dir, allowed, &private, fori_core::close, |_| Ok(()))
 }
 
 fn retire_to(
     dir: &Path,
     allowed: Option<&[&str]>,
     private: &Path,
+    mut close: impl FnMut(File) -> std::io::Result<()>,
     mut before_remove: impl FnMut(&Path) -> Result<()>,
 ) -> Result<()> {
     let io = |e| Error::io("inspect journal", dir, e);
@@ -116,7 +117,10 @@ fn retire_to(
         let flags = OFlags::CREATE | OFlags::EXCL | OFlags::WRONLY | OFlags::CLOEXEC;
         let fd = openat(&pin, &lock, flags, Mode::RUSR | Mode::WUSR)
             .map_err(|e| Error::io("lock", dir.join(&lock), e.into()))?;
-        locks.names.push((lock, File::from(fd).metadata().map_err(io)?.ino()));
+        let file = File::from(fd);
+        let path = dir.join(&lock);
+        locks.names.push((lock, file.metadata().map_err(io)?.ino()));
+        close(file).map_err(|e| Error::io("close journal lock", path, e))?;
     }
     let same = |path: &Path| -> Result<()> {
         let found = path.symlink_metadata().map_err(io)?;
@@ -179,7 +183,7 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
                 fs::write(dir.join(name), b"saved")?;
             }
             fs::create_dir(&private)?;
-            assert!(retire_to(&dir, None, &private, |_| Ok(())).is_err());
+            assert!(retire_to(&dir, None, &private, fori_core::close, |_| Ok(())).is_err());
             for name in names {
                 assert_eq!(fs::read(dir.join(name))?, b"saved");
             }
@@ -188,8 +192,26 @@ fn journal_retirement_boundaries() -> std::result::Result<(), Box<dyn std::error
             assert!(retire_rebase(&dir).is_err());
             assert!(foreign.path().exists());
             drop(foreign);
+            if fail < names.len() {
+                let mut closed = 0;
+                let close = |file| {
+                    fori_core::close(file)?;
+                    closed += 1;
+                    if closed == fail + 1 {
+                        return Err(std::io::ErrorKind::Other.into());
+                    }
+                    Ok(())
+                };
+                assert!(retire_to(&dir, None, &private, close, |_| Ok(())).is_err());
+                assert_eq!(closed, fail + 1);
+                assert!(!private.exists());
+                assert_eq!(fs::read_dir(&dir)?.count(), names.len());
+                for name in names {
+                    assert_eq!(fs::read(dir.join(name))?, b"saved");
+                }
+            }
             let mut step = 0;
-            let result = retire_to(&dir, None, &private, |_| {
+            let result = retire_to(&dir, None, &private, fori_core::close, |_| {
                 assert!(!dir.exists());
                 if step == fail {
                     return Err(Error::invalid("injected removal failure"));

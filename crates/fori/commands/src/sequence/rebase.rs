@@ -66,7 +66,7 @@ fn has_hook(ctx: &Context<'_>, name: &str) -> Result<bool> {
 }
 fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: bool) -> Result<Option<Request<'a>>> {
     let mut autostash = ctx.repo.config.boolean("rebase.autostash", false)?;
-    let mut update_refs = ctx.repo.config.boolean("rebase.updaterefs", false)?;
+    let mut update_refs = None;
     let mut autosquash = None;
     let mut stat = ctx.repo.config.boolean("rebase.stat", false)?;
     let mut verbose = false;
@@ -74,9 +74,10 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
         return Err(Error::unsupported("rebase configuration"));
     }
     let mut cousins = ctx.repo.config.get("rebase.rebasemerges") == Some(b"rebase-cousins");
-    let mut merges = cousins
+    let configured_merges = cousins
         || ctx.repo.config.get("rebase.rebasemerges") == Some(b"no-rebase-cousins")
         || ctx.repo.config.boolean("rebase.rebasemerges", false)?;
+    let mut merges = None;
     if ctx.repo.config.get("i18n.commitencoding").is_some()
         || !apply && ctx.repo.config.get("rebase.backend").is_some_and(|s| s != b"merge")
     {
@@ -95,6 +96,10 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     let mut discard_empty = false;
     let mut force = false;
     let mut root = false;
+    let mut patch_option = None;
+    let mut merge_only = false;
+    let mut strategy_name = None;
+    let mut ignore_whitespace = false;
     let mut rerere_auto = None;
     let mut keep_base = false;
     let mut fork_point = None;
@@ -128,12 +133,14 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             }
             b"--signoff" => signoff = true,
             b"--no-signoff" => signoff = false,
-            b"--ignore-whitespace" => strategy.push(b"ignore-space-change")?,
+            b"--ignore-whitespace" => ignore_whitespace = true,
             b"--committer-date-is-author-date" => author_date = true,
             b"--reapply-cherry-picks" => reapply = Some(true),
             b"--no-reapply-cherry-picks" => reapply = Some(false),
-            b"--keep-empty" => discard_empty = false,
-            b"--no-keep-empty" => discard_empty = true,
+            b"--keep-empty" | b"--no-keep-empty" => {
+                merge_only = true;
+                discard_empty = arg == b"--no-keep-empty";
+            }
             _ if arg == b"--empty" || arg.starts_with(b"--empty=") => {
                 let value = arg
                     .strip_prefix(b"--empty=")
@@ -170,14 +177,14 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             }
             b"--stat" => stat = true,
             b"-n" | b"--no-stat" => stat = false,
-            b"--merge" | b"-m" => {}
+            b"--merge" | b"-m" => merge_only = true,
             b"--apply" => apply = true,
             _ if let Some(value) = arg.strip_prefix(b"-C") => {
                 let value = if value.is_empty() { args.next().unwrap_or_default() } else { value };
                 if !value.iter().all(u8::is_ascii_digit) {
                     return Err(Error::invalid("switch `C' expects a numerical value"));
                 }
-                return Err(Error::unsupported("rebase patch context"));
+                patch_option = Some("rebase patch context");
             }
             _ if arg == b"--whitespace" || arg.starts_with(b"--whitespace=") => {
                 let value = arg.strip_prefix(b"--whitespace=").or_else(|| args.next()).unwrap_or_default();
@@ -187,12 +194,12 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
                         String::from_utf8_lossy(value)
                     )));
                 }
-                return Err(Error::unsupported("rebase patch whitespace"));
+                patch_option = Some("rebase patch whitespace");
             }
             b"--interactive" | b"-i" => interactive = true,
             b"-ir" | b"-ri" => {
                 interactive = true;
-                merges = true;
+                merges = Some(true);
                 cousins = false;
             }
             b"-x" | b"-ix" | b"--exec" => {
@@ -218,12 +225,12 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             b"--no-fork-point" => fork_point = Some(false),
             b"--no-autostash" => autostash = false,
             b"--autostash" => autostash = true,
-            b"--update-refs" => update_refs = true,
+            b"--update-refs" => update_refs = Some(true),
             b"-r" | b"--rebase-merges" | b"--rebase-merges=no-rebase-cousins" | b"--no-rebase-merges" => {
-                merges = arg != b"--no-rebase-merges";
+                merges = Some(arg != b"--no-rebase-merges");
                 cousins = false;
             }
-            b"--no-update-refs" => update_refs = false,
+            b"--no-update-refs" => update_refs = Some(false),
             b"--autosquash" => autosquash = Some(true),
             b"--no-autosquash" => autosquash = Some(false),
             b"--rerere-autoupdate" => rerere_auto = Some(true),
@@ -231,7 +238,10 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             b"--no-verify" => no_verify = true,
             b"--verify" => no_verify = false,
             _ if arg.starts_with(b"--onto=") => onto = arg.strip_prefix(b"--onto="),
-            b"-s" => strategy.select(args.next().ok_or_else(|| Error::invalid("missing strategy"))?)?,
+            b"-s" | b"--strategy" => {
+                strategy_name = Some(args.next().ok_or_else(|| Error::invalid("missing strategy"))?)
+            }
+            _ if arg.starts_with(b"--strategy=") => strategy_name = arg.strip_prefix(b"--strategy="),
             // Standalone control actions were dispatched before parsing.
             b"--continue" | b"--skip" | b"--abort" | b"--quit" | b"--edit-todo" | b"--show-current-patch" => {
                 return Ok(usage::invalid(warn));
@@ -243,6 +253,42 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             _ => upstream = Some(arg),
         }
     }
+    // Validate backend combinations before handing off unsupported patch policies.
+    let configured_updates = ctx.repo.config.boolean("rebase.updaterefs", false)?;
+    if apply || patch_option.is_some() {
+        if merge_only
+            || interactive
+            || !exec.is_empty()
+            || empty.is_some()
+            || (reapply.is_some() && !keep_base)
+            || strategy_name.is_some()
+            || strategy.specified()
+            || (root && onto.is_none())
+            || merges == Some(true)
+            || update_refs == Some(true)
+            || autosquash == Some(true)
+        {
+            return Err(Error::invalid("apply options and merge options cannot be used together"));
+        }
+        if merges.is_none() && configured_merges {
+            return Err(Error::invalid(
+                "apply options are incompatible with rebase.rebaseMerges.  Consider adding --no-rebase-merges",
+            ));
+        }
+        if update_refs.is_none() && configured_updates {
+            return Err(Error::invalid(
+                "apply options are incompatible with rebase.updateRefs.  Consider adding --no-update-refs",
+            ));
+        }
+        if let Some(reason) = patch_option {
+            return Err(Error::unsupported(reason));
+        }
+    }
+    let merges = merges.unwrap_or(configured_merges);
+    let update_refs = update_refs.unwrap_or(configured_updates);
+    if let Some(name) = strategy_name {
+        strategy.select(name)?;
+    }
     if !trailers.is_empty() {
         if apply {
             return Err(Error::invalid("--trailer requires the merge backend"));
@@ -252,8 +298,8 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     if cousins {
         return Err(Error::unsupported("rebase cousins"));
     }
-    if !apply && rerere_auto.is_some() {
-        return Err(Error::unsupported("merge rebase rerere override"));
+    if ignore_whitespace && !apply {
+        strategy.push(b"ignore-space-change")?;
     }
     if rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
@@ -264,18 +310,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     if root && stat {
         return Err(Error::unsupported("root rebase diffstat"));
     }
-    if apply
-        && (root
-            || interactive
-            || merges
-            || update_refs
-            || !exec.is_empty()
-            || reapply == Some(true)
-            || empty.is_some()
-            || discard_empty
-            || strategy.specified()
-            || autosquash == Some(true))
-    {
+    if apply && (root || reapply == Some(true) || ignore_whitespace) {
         return Err(Error::unsupported("apply backend rebase"));
     }
     if root {
@@ -972,13 +1007,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
             Some(base) if base == onto => graph.is_ancestor(onto, before)?,
             Some(base) => graph.merge_bases(before, &[base])?.as_slice() == [onto],
         };
-    if request.other.is_some()
-        || request.autostash
-        || request.apply
-        || request.interactive
-        || request.merges
-        || !request.exec.is_empty()
-    {
+    if request.other.is_some() || request.apply || request.interactive || request.merges || !request.exec.is_empty() {
         check_observers(ctx)?;
     }
     if !request.force && up_to_date {
@@ -1088,9 +1117,6 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: &[u8])
     };
     let mut chain = prepare(ctx, &machine, &request, start, pending, (&steps, &journal), old)?;
     let transaction = has_hook(ctx, "reference-transaction")?;
-    if transaction && request.commit_hook {
-        return Err(Error::unsupported("combined commit and transaction hooks"));
-    }
     if (transaction || has_hook(ctx, "post-index-change")?)
         && chain.picks.iter().any(|p| p.mode != fold::Mode::Pick || !matches!(p.commit, Outcome::Commit(..)))
     {
@@ -1323,6 +1349,24 @@ fn finish_branch<H: HashKind>(
     Ok(())
 }
 
+fn detach_advice<H: HashKind>(head: &fori_refs::Resolved<H>, initial: Id<H>, todo: bool) -> Option<&'static str> {
+    (todo && head.name == b"HEAD" && head.id == Some(initial))
+        .then_some("hint: HEAD is detached. Run 'git rebase --continue' to resume or 'git rebase --abort' to cancel.")
+}
+
+#[test]
+fn failed_detach_advises_only_for_recoverable_head() -> Result<()> {
+    let initial = hash_object::<Sha1>(ObjectKind::Commit, b"onto")?;
+    let mut head = fori_refs::Resolved { name: b"HEAD".to_vec(), id: Some(initial), peel: fori_refs::Peel::Unknown };
+    let hint = detach_advice(&head, initial, true).ok_or_else(|| Error::invalid("missing detach guidance"))?;
+    assert!(hint.contains("git rebase --continue") && hint.contains("git rebase --abort"));
+    assert!(detach_advice(&head, initial, false).is_none());
+    assert!(detach_advice(&head, Id::null(), true).is_none());
+    head.name = b"refs/heads/main".to_vec();
+    assert!(detach_advice(&head, initial, true).is_none());
+    Ok(())
+}
+
 fn detach<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
@@ -1344,7 +1388,15 @@ fn detach<H: HashKind>(
     let hex = onto.hex();
     let target = if request.onto.is_empty() { hex.as_bytes() } else { request.onto };
     let start = [request.action, b" (start): checkout ", target].concat();
-    update(ctx, refs, b"HEAD", Expected::Id(checkout), Change::Set(initial), &start)?;
+    update(ctx, refs, b"HEAD", Expected::Id(checkout), Change::Set(initial), &start).inspect_err(|_| {
+        // A reftable compaction can fail after publishing the detach.
+        if let Ok(head) = refs::store::<H>(ctx).and_then(|store| store.resolve(RefName::new(b"HEAD")?))
+            && let Some(hint) =
+                detach_advice(&head, initial, ctx.repo.layout.git_dir.join("rebase-merge/git-rebase-todo").is_file())
+        {
+            eprintln!("{hint}");
+        }
+    })?;
     if request.checkout_hook {
         let _ = ctx.hook(Hook::PostCheckout(checkout.hex().as_str(), initial.hex().as_str(), true))?;
     }
@@ -1456,7 +1508,7 @@ impl<H: HashKind> Chain<H> {
         });
         let index_hook = resume.is_none() && has_hook(ctx, "post-index-change")?;
         let transaction = resume.is_none() && has_hook(ctx, "reference-transaction")?;
-        let early = !request.interactive && !request.autostash && (index_hook || transaction);
+        let early = !request.interactive && (index_hook || transaction);
         let observed = resume.is_some()
             || early
             || filtered
@@ -1502,8 +1554,10 @@ impl<H: HashKind> Chain<H> {
             switch::Operation::Switch
         };
         if early {
-            state::RebaseDir::create(ctx)?;
-            journal.open(ctx, branch, original, self.start.tip, request)?;
+            if !request.autostash {
+                state::RebaseDir::create(ctx)?;
+                journal.open(ctx, branch, original, self.start.tip, request)?;
+            }
             if let state::Publication::Stopped = journal.advance(ctx, 0)? {
                 return Ok(ExitStatus::Failure);
             }
@@ -1721,6 +1775,7 @@ impl<H: HashKind> Chain<H> {
             let mut pick = picks.next().ok_or_else(|| Error::corrupt("missing rebase pick"))?;
             let next_folds = starts_fold(&journal, number)?;
             let mut planned = None;
+            let mut prepared = transaction;
             if observed {
                 if !matches!(pick.commit, Outcome::FastForward) {
                     pick.plan.install(objects, &self.pending)?;
@@ -1792,6 +1847,7 @@ impl<H: HashKind> Chain<H> {
                 }
                 if transaction {
                     state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
+                    state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
                 }
                 if request.commit_hook
                     && !pick.mode.edits_fold()
@@ -1799,8 +1855,17 @@ impl<H: HashKind> Chain<H> {
                 {
                     let mut raw = Vec::new();
                     objects.read(&pick.source, &mut raw)?;
-                    state::state(ctx, "rebase-merge/author-script", &Pause::author(&raw))?;
-                    state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
+                    if !early {
+                        state::state(ctx, "rebase-merge/author-script", &Pause::author(&raw))?;
+                    }
+                    if !transaction {
+                        state::auto_merge(ctx, objects, tree, None)?;
+                        state::state(ctx, "MERGE_MSG", &pick.plan.text)?;
+                        if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
+                            state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                        }
+                    }
+                    prepared = true;
                     if has_hook(ctx, "prepare-commit-msg")? {
                         let draft = crate::effects::message::Message::replay(ctx, &pick.plan.text)?;
                         let commit = Commit::<H>::parse(body)?;
@@ -1813,8 +1878,9 @@ impl<H: HashKind> Chain<H> {
                         ctx.author_env = None;
                         if outcome == HookOutcome::Veto {
                             eprintln!("error: 'prepare-commit-msg' hook failed");
-                            state::auto_merge(ctx, objects, tree, None)?;
-                            state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                            if !matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
+                                state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
+                            }
                             let original = Commit::<H>::parse(&raw)?;
                             Pause::prepare(ctx, objects, &raw, pick.plan.base, original.tree, machine.minimum)?.save(
                                 ctx,
@@ -1977,7 +2043,7 @@ impl<H: HashKind> Chain<H> {
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 if machine.rerere {
-                    crate::rerere::record::<H>(ctx)?;
+                    crate::rerere::record_with::<H>(ctx, machine.opts.rerere_auto)?;
                 }
                 pause.save(ctx, pick.source, text)?;
                 state::operation_head(ctx, refs, b"REBASE_HEAD", Some(pick.source))?;
@@ -1996,7 +2062,7 @@ impl<H: HashKind> Chain<H> {
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
                 state::operation_head(ctx, refs, b"ORIG_HEAD", Some(head))?;
             }
-            if !transaction {
+            if !prepared {
                 state::auto_merge(ctx, objects, pick.plan.merged.root, None)?;
             }
             if pick.mode.edits_fold() && !matches!(pick.commit, Outcome::Drop) {
@@ -2008,7 +2074,7 @@ impl<H: HashKind> Chain<H> {
                 mapped(ctx, &mut rewritten, head)?;
                 continue;
             }
-            if matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
+            if !prepared && matches!(pick.mode, fold::Mode::Pick | fold::Mode::Reword) {
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", Some(pick.source))?;
             }
             let title = message::subject(&pick.plan.text);
@@ -2048,9 +2114,6 @@ impl<H: HashKind> Chain<H> {
                 continue;
             }
             if let Outcome::Commit(id, _) = pick.commit {
-                if request.strategy.specified() && pick.mode == fold::Mode::Pick {
-                    state::state(ctx, "COMMIT_EDITMSG", &pick.plan.text)?;
-                }
                 let verb: &[u8] = if editing {
                     b" (edit): "
                 } else if reword {
@@ -2068,7 +2131,6 @@ impl<H: HashKind> Chain<H> {
                 head = id;
                 if request.commit_hook {
                     ctx.hook(Hook::PostCommit)?;
-                    state::discard(ctx, "MERGE_MSG")?;
                     let actual = refs
                         .resolve(RefName::new(b"HEAD")?)?
                         .id
@@ -2079,7 +2141,7 @@ impl<H: HashKind> Chain<H> {
                     notes.amended(ctx, refs, objects, format!("{previous} {id}\n").as_bytes());
                 }
                 state::operation_head(ctx, refs, b"CHERRY_PICK_HEAD", None)?;
-                if transaction {
+                if transaction || request.commit_hook {
                     state::discard(ctx, "MERGE_MSG")?;
                 }
                 if reword {

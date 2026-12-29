@@ -2030,6 +2030,7 @@ def replay_strategy(command):
             assert (r.root / '.git/rebase-merge/strategy_opts').read_bytes() == b'"theirs"\n'
             yield step('rebase', '--continue')
             assert (r.root / 'file').read_bytes() == b'main\n'
+            assert (r.root / '.git/COMMIT_EDITMSG').read_bytes() == b'extra\n'
         elif command == 'range':
             r.setup('switch', '-q', 'topic')
             r.write('new', b'new\n')
@@ -2458,12 +2459,91 @@ def rebase_fork_ambiguous(r):
     assert r.setup('rev-parse', 'HEAD') == before
 
 
+def rebase_observed_commit(veto):
+    def run(r):
+        divergence(r, False)
+        rebase_index_time(r, False)
+        r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if test "$1" = prepared; then cut -d' ' -f3 >>events; fi
+''').chmod(0o755)
+        r.write('.git/hooks/post-index-change', b'#!/bin/sh\necho "index $*" >>events\n').chmod(0o755)
+        hook = r.write('.git/hooks/prepare-commit-msg', b'''#!/bin/sh
+echo prepare >>events
+test -f .git/MERGE_MSG && test -f .git/rebase-merge/author-script || exit 1
+echo edited >"$1"
+''' + (b'exit 1\n' if veto else b''))
+        hook.chmod(0o755)
+        r.write('.git/hooks/post-commit', b'#!/bin/sh\necho post >>events\n').chmod(0o755)
+        yield step('rebase', 'topic')
+        events = (r.root / 'events').read_bytes()
+        if veto:
+            assert events.endswith(b'CHERRY_PICK_HEAD\nprepare\nREBASE_HEAD\n')
+            hook.unlink()
+            yield step('rebase', '--abort')
+        else:
+            assert b'CHERRY_PICK_HEAD\nprepare\nHEAD\npost\nCHERRY_PICK_HEAD\n' in events
+            assert r.setup('log', '-1', '--format=%s') == b'edited\n'
+    return run
+
+
+def rebase_observed_stash(r):
+    divergence(r, False)
+    r.write('file', b'dirty\n')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if test "$1" = prepared; then
+    test -f .git/rebase-merge/autostash || exit 1
+    cut -d' ' -f3 >>events
+    cat file >>events
+fi
+''').chmod(0o755)
+    yield step('rebase', '--autostash', 'topic')
+    assert (r.root / 'events').read_bytes().endswith(b'AUTO_MERGE\ndirty\n')
+    assert (r.root / 'file').read_bytes() == b'dirty\n'
+
+
+def rebase_backend_options(r):
+    divergence(r, False)
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('rebase', '--apply', '--keep-empty', 'topic')
+    yield step('rebase', '-C4', '--exec', 'true', 'topic')
+    yield step('-c', 'rebase.updateRefs=true', 'rebase', '--whitespace=fix', 'topic')
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def rebase_manual_commit(r):
+    divergence(r, True)
+    yield step('rebase', '-i', 'topic')
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.write('.git/hooks/prepare-commit-msg', b'#!/bin/sh\necho "$2" >"$1"\n').chmod(0o755)
+    yield step('commit')
+    assert r.setup('log', '-1', '--format=%s') == b'merge\n'
+    yield step('rebase', '--continue')
+
+
+def replay_previous(r):
+    divergence(r, False)
+    yield step('cherry-pick', '-')
+    assert r.setup('log', '-1', '--format=%s') == b'topic\n'
+
+
+def replay_rerere_override(r):
+    divergence(r, True)
+    r.setup('config', 'rerere.enabled', 'true')
+    yield step('cherry-pick', '--no-rerere-autoupdate', 'topic', 'topic^')
+    assert b'allow-rerere-auto = false' in (r.root / '.git/sequencer/opts').read_bytes()
+    yield step('cherry-pick', '--abort')
+
+
 def rebase_rerere_override(r):
     divergence(r, True)
     r.setup('config', 'rerere.enabled', 'true')
     yield step('rebase', '--apply', '--rerere-autoupdate', 'topic')
     assert (r.root / '.git/rebase-apply/rerere-autoupdate').read_bytes() == b't\n'
     yield step('rebase', '--abort')
+    yield step('rebase', '--merge', '--no-rerere-autoupdate', 'topic')
+    assert (r.root / '.git/rebase-merge/allow_rerere_autoupdate').read_bytes() == b'--no-rerere-autoupdate\n'
+    yield step('rebase', '--skip')
 
 
 def rebase_cousin(r, shared=False):
@@ -2499,6 +2579,17 @@ def merge_sparse_template(r):
     yield step('merge', '--continue')
     draft = (r.root / '.git/COMMIT_EDITMSG').read_bytes()
     assert b'# You are in a sparse checkout with 50% of tracked files present.\n#\n# Changes to be committed:' in draft
+
+
+def merge_reduced_heads(r):
+    divergence(r, False)
+    yield step('merge', '--no-edit', 'main', 'topic')
+    assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 3
+    yield step('merge', 'main', 'topic')
+    r.setup('branch', 'left', 'HEAD^')
+    r.setup('reset', '--hard', 'topic^')
+    yield step('merge', '--no-edit', 'left', 'topic')
+    assert r.setup('log', '-1', '--format=%P') == r.setup('rev-parse', 'left', 'topic').replace(b'\n', b' ', 1)
 
 
 def merge_octopus_progress(r):
@@ -3190,11 +3281,19 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-observed-steps': rebase_observed_steps(False),
          'sequence.rebase-observed-forward': rebase_observed_steps(True),
          'sequence.rebase-transaction-pick': rebase_transaction_pick,
+         'sequence.rebase-observed-commit': rebase_observed_commit(False),
+         'sequence.rebase-observed-veto': rebase_observed_commit(True),
+         'sequence.rebase-observed-stash': rebase_observed_stash,
+         'sequence.rebase-backend-options': rebase_backend_options,
+         'sequence.rebase-manual-commit': rebase_manual_commit,
+         'sequence.replay-previous': replay_previous,
+         'sequence.replay-rerere-override': replay_rerere_override,
          'sequence.rebase-fork-ambiguous': rebase_fork_ambiguous,
          'sequence.rebase-rerere-override': rebase_rerere_override,
          'sequence.rebase-cousin': rebase_cousin,
          'sequence.rebase-shared-fork': lambda r: rebase_cousin(r, True),
          'sequence.merge-octopus-progress': merge_octopus_progress,
+         'sequence.merge-reduced-heads': merge_reduced_heads,
          'sequence.merge-sparse-template': merge_sparse_template,
          'sequence.rebase-saved-veto': rebase_saved_veto,
          'sequence.replay-unborn': replay_unborn,

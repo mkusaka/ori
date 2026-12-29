@@ -272,6 +272,13 @@ impl Journal {
             write(ctx, "verbose", b"")?;
         }
         request.strategy.save(ctx)?;
+        if let Some(auto) = request.rerere_auto {
+            write(
+                ctx,
+                "allow_rerere_autoupdate",
+                if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
+            )?;
+        }
         if request.author_date {
             write(ctx, "cdate_is_adate", b"")?;
         }

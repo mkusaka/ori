@@ -157,6 +157,8 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             b"--reference" | b"--no-reference" if action == Action::Revert => opts.reference = arg == b"--reference",
             b"-s" | b"--signoff" => opts.signoff = true,
             b"--no-signoff" => opts.signoff = false,
+            b"--rerere-autoupdate" => opts.rerere_auto = Some(true),
+            b"--no-rerere-autoupdate" => opts.rerere_auto = Some(false),
             b"--no-gpg-sign" => opts.signing = None,
             b"--gpg-sign" => opts.signing = Some(Vec::new()),
             _ if let Some(key) = arg.strip_prefix(b"-S").or_else(|| arg.strip_prefix(b"--gpg-sign=")) => {
@@ -195,6 +197,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
                 opts.mainline = Some(n);
             }
             _ if opts.strategy.parse(arg, &mut args)? => {}
+            b"-" if names.is_empty() => names.push(b"@{-1}"),
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
@@ -214,6 +217,9 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             return Err(Error::unsupported("replay editor configuration"));
         }
         config.boolean("commit.status", true)?;
+    }
+    if opts.rerere_auto == Some(true) {
+        crate::working::check_write_config(ctx)?;
     }
     opts.allow_empty |= opts.redundant == Redundant::Keep;
     if forward {
@@ -275,7 +281,7 @@ impl<H: HashKind> Ready<H> {
             let short = revision::abbreviated(objects, id, &hex, machine.minimum)?;
             message::advice(ctx, machine, short, &title)?;
             if machine.rerere {
-                crate::rerere::record::<H>(ctx)?;
+                crate::rerere::record_with::<H>(ctx, machine.opts.rerere_auto)?;
             }
             return Ok(Progress::Stopped);
         }

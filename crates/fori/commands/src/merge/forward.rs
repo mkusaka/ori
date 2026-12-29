@@ -311,6 +311,7 @@ fn execute<H: HashKind>(
     }
     let hex;
     let action_text;
+    let mut reduced = None;
     let group = if tips.len() > 1 || !opts.other.is_empty() {
         if recursive || (!tips.is_empty() && !opts.other.is_empty()) {
             return Err(Error::unsupported("recursive or mixed FETCH_HEAD octopus"));
@@ -318,16 +319,19 @@ fn execute<H: HashKind>(
         let before = resolved.id.ok_or_else(|| Error::invalid("Cannot merge multiple branches into empty head."))?;
         let group = octopus::group(ctx, &objects, before, &resolved.name, &opts, tips)?;
         if opts.action.is_none() {
-            action_text = [b"merge".as_slice(), opts.name]
-                .into_iter()
-                .chain(opts.other.iter().copied())
-                .collect::<Vec<_>>()
-                .join(&b' ');
+            let names = if group.names.is_empty() { std::slice::from_ref(&opts.name) } else { &group.names };
+            action_text = [b"merge ".as_slice(), &names.join(&b' ')].concat();
             opts.action = Some(&action_text);
         }
-        hex = group.heads.first().ok_or_else(|| Error::invalid("empty merge"))?.hex();
-        opts.name = hex.as_bytes();
-        Some(group)
+        if let [name] = group.names.as_slice() {
+            opts.name = name;
+            reduced = group.heads.first().copied();
+            None
+        } else {
+            hex = group.heads.first().unwrap_or(&before).hex();
+            opts.name = hex.as_bytes();
+            (!group.heads.is_empty()).then_some(group)
+        }
     } else {
         if let Some((id, description)) = tips.pop() {
             hex = id.hex();
@@ -358,6 +362,9 @@ fn execute<H: HashKind>(
         }
         result => result?,
     };
+    if reduced.is_some_and(|id| id != source.id) {
+        return Err(Error::invalid("merge source changed during reduction"));
+    }
     let (next, kind) = fori_history::peel(&objects, source.id, fori_history::Peel::Tags, &mut Vec::new())?;
     if kind != fori_core::ObjectKind::Commit {
         return Err(Error::invalid("expected commit"));
@@ -480,6 +487,7 @@ fn execute<H: HashKind>(
         let (mut source, mut message) =
             super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next, source)?;
         let mut output = Vec::new();
+        let keep_head = group.as_ref().is_none_or(|g| g.keep_head);
         if let Some(group) = group {
             output = group.progress;
             for &tip in group.heads.iter().skip(1) {
@@ -667,7 +675,15 @@ fn execute<H: HashKind>(
         }
         ctx.out.write_all(&output).map_err(crate::output_error)?;
         if clean && opts.commit {
-            let Some(id) = super::commit::record(ctx, &objects, &opts, (before, source), merged.root, &message)? else {
+            let Some(id) = super::commit::record(
+                ctx,
+                &objects,
+                &opts,
+                (keep_head.then_some(before), source),
+                merged.root,
+                &message,
+            )?
+            else {
                 return Ok(ExitStatus::Failure);
             };
             let report = if octopus {

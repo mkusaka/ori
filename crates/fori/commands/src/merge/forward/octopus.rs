@@ -6,20 +6,22 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::merge::Merged;
 use fori_odb::ObjectStore;
 
-pub(super) struct Group<H: HashKind> {
+pub(super) struct Group<'a, H: HashKind> {
     pub heads: Vec<Id<H>>,
     pub title: Vec<u8>,
     pub progress: Vec<u8>,
+    pub names: Vec<&'a [u8]>,
+    pub keep_head: bool,
 }
 
-pub(super) fn group<H: HashKind>(
+pub(super) fn group<'a, H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     before: Id<H>,
     branch: &[u8],
-    opts: &Options<'_>,
+    opts: &Options<'a>,
     mut tips: Vec<(Id<H>, Vec<u8>)>,
-) -> Result<Group<H>> {
+) -> Result<Group<'a, H>> {
     if opts.log != 0 || opts.ours || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
         return Err(Error::unsupported("octopus strategy or log options"));
     }
@@ -30,7 +32,11 @@ pub(super) fn group<H: HashKind>(
             let label = match source.name.as_deref() {
                 Some(s) if s.starts_with(b"refs/tags/") => b"tag '".as_slice(),
                 Some(s) if s.starts_with(b"refs/heads/") => b"branch '",
-                _ if opts.message.is_some() || name.ends_with(b"^0") || name == source.id.hex().as_bytes() => {
+                _ if name == b"HEAD"
+                    || opts.message.is_some()
+                    || name.ends_with(b"^0")
+                    || name == source.id.hex().as_bytes() =>
+                {
                     b"commit '"
                 }
                 _ => return Err(Error::unsupported("octopus source description")),
@@ -45,9 +51,11 @@ pub(super) fn group<H: HashKind>(
     let mut heads = Vec::new();
     let mut labels = Vec::new();
     let mut progress = Vec::new();
-    let mut names = std::iter::once(&opts.name).chain(&opts.other);
+    let mut requested = std::iter::once(opts.name).chain(opts.other.iter().copied());
+    let mut keep_head = true;
+    let mut names = Vec::new();
     for (id, label) in &tips {
-        let name = names.next();
+        let name = requested.next();
         if objects.header(id)?.0 != ObjectKind::Commit {
             return Err(Error::unsupported("octopus annotated tag"));
         }
@@ -63,10 +71,18 @@ pub(super) fn group<H: HashKind>(
         }
         if !redundant {
             if history.is_ancestor(before, *id)? && opts.ff != super::FastForward::Never {
-                return Err(Error::unsupported("octopus with redundant HEAD"));
+                if !heads.is_empty() && keep_head {
+                    return Err(Error::unsupported("octopus with later redundant HEAD"));
+                }
+                keep_head = false;
             }
-            progress.extend_from_slice(b"Trying simple merge with ");
+            if heads.is_empty() && !keep_head {
+                progress.extend_from_slice(b"Fast-forwarding to: ");
+            } else {
+                progress.extend_from_slice(b"Trying simple merge with ");
+            }
             if explicit && let Some(name) = name {
+                names.push(name);
                 progress.extend_from_slice(name);
             } else {
                 progress.extend_from_slice(id.hex().as_bytes());
@@ -77,7 +93,10 @@ pub(super) fn group<H: HashKind>(
         }
     }
     if heads.len() < 2 {
-        return Err(Error::unsupported("octopus reduced to one or zero heads"));
+        if !explicit {
+            return Err(Error::unsupported("reduced FETCH_HEAD octopus"));
+        }
+        return Ok(Group { heads, title: Vec::new(), progress, names, keep_head });
     }
     let title = if let Some(message) = &opts.message {
         message.clone()
@@ -105,7 +124,7 @@ pub(super) fn group<H: HashKind>(
         );
         title
     };
-    Ok(Group { heads, title, progress })
+    Ok(Group { heads, title, progress, names, keep_head })
 }
 
 pub(super) fn fold<H: HashKind>(

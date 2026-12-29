@@ -120,6 +120,9 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
         body.extend_from_slice(key);
         body.push(b'\n');
     }
+    if let Some(auto) = opts.rerere_auto {
+        writeln!(body, "\tallow-rerere-auto = {auto}").map_err(crate::output_error)?;
+    }
     if opts.scissors {
         body.extend_from_slice(b"\tdefault-msg-cleanup = scissors\n");
     }
