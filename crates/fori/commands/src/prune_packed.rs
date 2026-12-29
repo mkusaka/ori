@@ -70,7 +70,7 @@ impl Stamp {
         self.modified.0
     }
     pub(super) fn older_than_or_equal(self, expiry: u64) -> bool {
-        self.modified.0 <= 0 || self.modified.0 as u64 <= expiry
+        decision::old(self.seconds(), expiry)
     }
     pub(super) fn expired(self) -> bool {
         std::time::SystemTime::now()
@@ -79,20 +79,11 @@ impl Stamp {
     }
 }
 
+mod decision;
+use decision::Verification;
+
 // Never add a .keep to an advertised pack. Git repack may already have
 // selected it for deletion but its pack-objects would then skip its IDs.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Verification {
-    Unchecked,
-    // Placement hints only. A joined copy must still prove all source bytes.
-    Prepared,
-    // A source CRC/header scan alone never authorizes removing a duplicate.
-    RepackSource,
-    // The installed pack and index matched a receipt from this producer.
-    RepackOutput,
-    Full,
-}
-
 pub(super) struct Pack<H: HashKind> {
     pub(super) path: PathBuf,
     pack: Stamp,
@@ -121,12 +112,10 @@ impl<H: HashKind> Pack<H> {
         self.same_pack() && self.index.matches(&self.index_path)
     }
     pub(super) fn verified_unchanged(&self) -> bool {
-        matches!(self.verification, Verification::Full | Verification::RepackOutput) && self.unchanged()
+        self.verification.verified(|| self.unchanged())
     }
     pub(super) fn source_unchanged(&self) -> bool {
-        (matches!(self.verification, Verification::Full | Verification::RepackSource)
-            || self.prepared() && self.catalog.repack_source_checked())
-            && self.unchanged()
+        self.verification.source(|| self.catalog.repack_source_checked()) && self.unchanged()
     }
     pub(super) fn prepare_source(&mut self) -> Result<()> {
         let result = self.catalog.prepare_repack_source();
@@ -351,7 +340,7 @@ pub(super) fn duplicates_with<H: HashKind>(
             // An incomplete walk cannot prove any young copy redundant.
             live.clear();
         }
-        candidates.retain(|(id, stamp, _)| stamp.older_than_or_equal(expiry) || live.contains(id));
+        candidates.retain(|(id, stamp, _)| decision::candidate(stamp.seconds(), expiry, || live.contains(id)));
     }
     let base = ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.repo.layout.git_dir);
     let mut path = PathBuf::new();

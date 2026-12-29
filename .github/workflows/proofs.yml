@@ -18,6 +18,7 @@ on:
     branches: [main]
     paths:
       - 'crates/fori/commands/src/repack/cruft/selection.rs'
+      - 'crates/fori/commands/src/prune_packed/decision.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'

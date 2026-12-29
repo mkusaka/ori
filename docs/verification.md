@@ -126,6 +126,9 @@ These are assumed by every proof and are not repeated in the tables.
 
 These checks are separate from the fixed `gitcore` list below. The result that counts
 is the Linux run of `compat/verify/run.py` with the indicated ID and its controls.
+The full Linux Proofs run `52602841709` at `579a13c9` passed all 328 proofs and 413
+controls (aggregate job `162796281542`). That revision predates both fori checks;
+it confirms the upgraded toolchain on the previous suite, not F01 or F02.
 
 ### F01 — cruft traversal roots
 
@@ -142,6 +145,32 @@ ignore tips or queue live IDs.
 uses the live set and, for standalone packing, the tip set. These callers are inspected,
 not verified. The proof does not cover the zero-cutoff bypass, recorded times, traversal
 of older dependencies, pack installation or deletion. Linux confirmation is pending.
+
+### F02 — loose duplicate and pack eligibility
+
+`compat/verify/fori_prune.rs` imports the production functions and `Verification` enum
+from `crates/fori/commands/src/prune_packed/decision.rs`. Verus checks these decisions:
+
+* `old` compares signed modification seconds with an unsigned cutoff as mathematical
+  integers, including pre-epoch times and equality. `candidate` accepts an old copy or
+  the live callback's answer for a younger copy.
+* `Verification::verified` accepts only `Full` or `RepackOutput`, and only if the
+  unchanged callback agrees. In particular a source scan cannot certify a replacement.
+* `Verification::source` accepts `Full` or `RepackSource`. It also accepts `Prepared`
+  if the catalog check succeeds. This is a source permission, not a replacement check.
+
+Callbacks must be callable on the indicated branches. The harness supplies arbitrary
+fixed answers and proves the combined candidate and replacement condition, and the
+separate source table. Eight controls change signedness handling, cutoff equality,
+mark handling, source versus replacement permissions, or required rechecks.
+
+In `prune_packed.rs`, `duplicates_with` skips marking when all candidates are old and
+clears the live set on walk failure. `Pack::verified_unchanged` supplies the pack and
+index identity check; `Pack::source_unchanged` still requires identity after source
+permission. These callers are inspected, not verified. The proof assumes correct
+marks, timestamps, verification states and callback answers. It does not establish
+object membership, receipt validity, other file guards or atomicity between the last
+check and unlink. Linux confirmation is pending.
 
 ## Properties
 

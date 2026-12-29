@@ -69,6 +69,7 @@ FILES_ORDER = SRC + "refs/files_backend/order.rs"
 PACKED_PUBLISH = SRC + "refs/packed_backend/publish.rs"
 DECISION = SRC + "prune_packed/decision.rs"
 CRUFT_SELECTION = "crates/fori/commands/src/repack/cruft/selection.rs"
+PRUNE_DECISION = "crates/fori/commands/src/prune_packed/decision.rs"
 REPACK_ORDER = SRC + "builtin/repack/order.rs"
 ROOT_CALLS = SRC + "reachable/roots.rs"
 STACK = SRC + "reftable/stack.rs"
@@ -165,6 +166,18 @@ PROOFS = [
         ("root", CRUFT_SELECTION, "u64::from(age) > expiry", "u64::from(age) >= expiry", "postcondition not satisfied"),
         ("root", CRUFT_SELECTION, " || tip()", "", "postcondition not satisfied"),
         ("root", CRUFT_SELECTION, "!live && (u64", "live || (u64", "postcondition not satisfied"),
+    ]),
+    ("F02", "verus", "compat/verify/fori_prune.rs", set(), [
+        ("old", PRUNE_DECISION, "seconds <= 0 || ", "", "postcondition not satisfied"),
+        ("old", PRUNE_DECISION, "seconds as u64 <= expiry", "(seconds as u64) < expiry", "postcondition not satisfied"),
+        ("candidate", PRUNE_DECISION, " || live()", " || true", "postcondition not satisfied"),
+        ("candidate", PRUNE_DECISION, " || live()", "", "postcondition not satisfied"),
+        ("verified", PRUNE_DECISION, "Self::RepackOutput) && unchanged()",
+         "Self::RepackOutput | Self::RepackSource) && unchanged()", "postcondition not satisfied"),
+        ("verified", PRUNE_DECISION, " && unchanged()", "", "postcondition not satisfied"),
+        ("source", PRUNE_DECISION, " && checked()", "", "postcondition not satisfied"),
+        ("source", PRUNE_DECISION, "Self::RepackSource) || matches!", "Self::RepackOutput) || matches!",
+         "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
