@@ -510,6 +510,90 @@ def prune_index(base, trace):
     print('PASS prune preserved concurrent index updates and reserved retirement', flush=True)
 
 
+def retire_refs(base, trace, table):
+    prune = 'worktree prune --expire 2.days.ago'
+    private = 'update-ref refs/worktree/peer HEAD^'
+    head = 'update-ref HEAD HEAD^'
+    early = 'after-create worktrees/linked/gitdir.lock'
+    late = 'rename retired'
+    cases = [
+        (prune, early, 'commit --allow-empty -qm peer'),
+        (prune, early, private),
+        ('worktree remove ../linked', early, head),
+        ('worktree add --force --detach ../linked HEAD', early, head),
+        ('worktree move --force ../source ../linked', early, head),
+        ('worktree remove --force ../linked', early, private),
+        (prune, late, head),
+        (prune, late, private),
+    ]
+    for i, (command, point, edit) in enumerate(cases):
+        r = Repo(base/str(i), FORI, trace, table)
+        r.git('worktree add -q --detach ../linked HEAD')
+        if command.startswith('worktree move'):
+            r.git('worktree add -q --detach ../source HEAD')
+        live = command == 'worktree remove --force ../linked'
+        if not live:
+            (r.base/'linked').rename(r.base/'moved')
+        root = r.base/('linked' if live else 'moved')
+        admin = r.dot/'worktrees/linked'
+        os.utime(admin/'index', (1000000000,) * 2)
+        held = ['gitdir.lock']
+        if point == late:
+            held += ['index.lock', 'reftable/tables.list.lock' if table else 'HEAD.lock']
+
+        def image(directory):
+            return {str(p.relative_to(directory)): p.read_bytes() for p in directory.rglob('*')
+                    if p.is_file() and str(p.relative_to(directory)) not in held}
+
+        saved = []
+        # A loose private ref does not take HEAD.lock. At the last boundary
+        # require its complete registration to survive at the recovery path.
+        retained = point == late and not table and edit == private
+        blocked = point == late and not retained
+        status = r.overlap(command, point, '-C ../' + root.name + ' ' + edit,
+                           pause_candidate=True, held=['worktrees/linked/' + p for p in held],
+                           receipt=lambda: saved.append(image(admin)), success=(blocked, not blocked))
+        check(not r.errors, (command, point, edit, status, r.errors))
+        if blocked:
+            check(not admin.exists(), 'reserved retirement did not complete')
+        else:
+            check(status == (128, 0), (command, point, edit, status))
+            if retained:
+                retired, = r.dot.glob('.fori-stage-*/retired')
+                check(not admin.exists(), 'unexpected public registration')
+                check(saved == [image(retired)], 'lost retired ref or log')
+                # Recover in the disposable fixture to check the acknowledged ref.
+                retired.rename(admin)
+            else:
+                check(not list(admin.rglob('*.lock')), 'worktree lock leaked')
+                check(saved == [image(admin)], 'changed peer ref, log or registration')
+            if edit.startswith('commit'):
+                check(r.git('log -1 --format=%s', cwd=root) == b'peer', 'lost detached commit')
+                check(r.git('rev-parse HEAD^', cwd=root).decode() == r.b, 'wrong detached parent')
+            else:
+                ref = 'refs/worktree/peer' if edit == private else 'HEAD'
+                check(r.git('rev-parse --verify ' + ref, cwd=root).decode() == r.a, 'lost private ref')
+            check((root/'two').read_bytes() == b'two\n', 'removed a changed checkout')
+        r.git('fsck --full --strict')
+    # A clean status refresh can run a writer before gitdir.lock is taken.
+    r = Repo(base/'refresh', FORI, trace, table)
+    r.git('worktree add -q --detach ../linked HEAD')
+    root = r.base/'linked'
+    os.utime(root/'one', (1000000000,) * 2)
+    hook = r.dot/'hooks/post-index-change'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('#!/bin/sh\n"$PEER_GIT" update-ref refs/worktree/peer HEAD^\n')
+    hook.chmod(0o755)
+    r.env['PEER_GIT'] = str(GIT)
+    result = r.run('worktree remove ../linked', exe=FORI)
+    check(result.returncode == 128 and b'registration changed' in result.stderr, result.stderr)
+    check(r.git('rev-parse refs/worktree/peer', cwd=root).decode() == r.a, 'lost hook ref')
+    check((root/'two').read_bytes() == b'two\n', 'removed refreshed worktree')
+    check(not list((r.dot/'worktrees/linked').rglob('*.lock')), 'leaked refresh lock')
+    r.git('fsck --full --strict')
+    print('PASS worktree retirement preserved private refs and logs', 'reftable' if table else 'files', flush=True)
+
+
 def main():
     with TemporaryDirectory() as td:
         base = Path(td).resolve()
@@ -527,6 +611,8 @@ def main():
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)
             prune_index(base/'prune', trace)
+            for backend in ('files', 'reftable'):
+                retire_refs(base/('retire-' + backend), trace, backend == 'reftable')
         seed = Repo(base/'seed', GIT, {}, False)
         for left in (FORI, GIT):
             require_dynamic(left, trace, base)
