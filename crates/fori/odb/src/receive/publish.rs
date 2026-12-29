@@ -1,9 +1,9 @@
 use super::{Batch, ReceiveOptions, ReceivedPack, invalid, io_error};
-use crate::write::shared;
+use crate::{index::PackStamp, write::shared};
 use fori_core::{Error, FileDigest, FileMode, HashKind, Id, Result, TempFile};
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 pub(crate) struct Row<H: HashKind> {
@@ -110,20 +110,34 @@ fn compare(file: &fs::File, path: &Path) -> Result<()> {
 pub struct KeepGuard {
     path: Option<PathBuf>,
     file: fs::File,
+    expected: Vec<u8>,
 }
 impl KeepGuard {
     pub(crate) fn pin(pack: &Path) -> Result<Option<Self>> {
         let path = pack.with_extension("keep");
         match fs::File::create_new(&path) {
-            Ok(file) => Ok(Some(Self { path: Some(path), file })),
+            Ok(file) => Ok(Some(Self { path: Some(path), file, expected: Vec::new() })),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
             Err(e) => Err(Error::io("pin pack", path, e)),
         }
     }
     pub(crate) fn current(&self) -> bool {
-        self.path.as_ref().is_some_and(|path| {
-            matches!((self.file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
-        })
+        let Some(path) = &self.path else { return false };
+        // A peer can adopt a pin by rewriting it without replacing the inode.
+        let Ok(before) = self.file.metadata() else { return false };
+        if before.len() != self.expected.len() as u64 {
+            return false;
+        }
+        let mut bytes = [0; 1024];
+        let mut offset = 0;
+        for chunk in self.expected.chunks(bytes.len()) {
+            let Some(buf) = bytes.get_mut(..chunk.len()) else { return false };
+            if self.file.read_exact_at(buf, offset).is_err() || buf != chunk {
+                return false;
+            }
+            offset += chunk.len() as u64;
+        }
+        fs::symlink_metadata(path).is_ok_and(|after| PackStamp::from(before) == PackStamp::from(after))
     }
     pub fn persist(mut self) {
         self.path.take();
@@ -295,7 +309,7 @@ pub(crate) fn install_index_files<H: HashKind>(
         {
             return Err(Error::invalid("invalid keep marker"));
         }
-        Some((keep, path))
+        Some((keep, path, message))
     } else {
         None
     };
@@ -330,7 +344,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     }
     // A user's explicit index-pack --keep is a persistent request, not
     // a temporary guard for a transport or maintenance operation.
-    if let Some((keep, path)) = pending_keep
+    if let Some((keep, path, message)) = pending_keep
         && (opts.explicit_keep
             || published
                 && !idx.try_exists().map_err(io_error)?
@@ -338,7 +352,11 @@ pub(crate) fn install_index_files<H: HashKind>(
     {
         let file = keep.file().try_clone().map_err(io_error)?;
         if link(keep, &path, true)? {
-            guard = Some(KeepGuard { path: Some(path), file });
+            let mut expected = message.clone();
+            if !expected.is_empty() {
+                expected.push(b'\n');
+            }
+            guard = Some(KeepGuard { path: Some(path), file, expected });
         }
     }
     drop(publishing);

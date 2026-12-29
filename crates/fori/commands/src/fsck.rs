@@ -494,17 +494,19 @@ impl<H: HashKind> Inventory<H> {
                         }
                         continue;
                     }
-                    match verify_pack::check(store, &pack, &mut None, false) {
-                        Ok(rows) => {
-                            for row in rows {
-                                self.found(row.id, Some(row.kind));
-                                if promisor {
-                                    let node = lookup(&mut self.nodes, row.id);
-                                    node.promisor_pack = true;
-                                    node.promised = true;
-                                }
+                    let checked = verify_pack::index(&pack).and_then(|index| {
+                        verify_pack::scan(store, &pack)?.fsck_index(&index, |id, kind| {
+                            self.found(id, Some(kind));
+                            if promisor {
+                                let node = lookup(&mut self.nodes, id);
+                                node.promisor_pack = true;
+                                node.promised = true;
                             }
-                        }
+                        })
+                    });
+                    match checked {
+                        Ok(None) => (),
+                        Ok(Some(err)) => self.corrupt(err),
                         Err(err) => {
                             self.corrupt(err);
                             // An unreadable index can also prevent further diagnostics.

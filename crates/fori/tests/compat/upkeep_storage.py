@@ -2464,6 +2464,38 @@ def check_pack_missing(repo, tool):
     assert status == 128 and b'not supported by fori' not in err, err
 
 
+def check_optional_reverse(repo, tool):
+    seed(repo)
+    repo.setup('-c', 'pack.writeReverseIndex=false', 'repack', '-ad')
+    pack, = (repo.root/'.git/objects/pack').glob('*.pack')
+    rev = pack.with_suffix('.rev')
+    assert not rev.exists()
+    args = ['index-pack', '--verify', '--rev-index', str(pack)]
+    candidate(repo, tool, *args)
+    assert not rev.exists()
+    rev.write_bytes(b'bad')
+    code, _, err = repo.call(tool, args)
+    assert code == 128 and rev.read_bytes() == b'bad', (code, err)
+
+
+def check_fsck_reverse(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('-c', 'pack.writeReverseIndex=true', 'repack', '-ad')
+    rev, = (repo.root/'.git/objects/pack').glob('*.rev')
+    original = rev.read_bytes()
+    rev.chmod(0o600)
+    for damaged, message in [(b'BAD!' + original[4:], b'unknown signature'),
+                             (original[:-1] + bytes([original[-1] ^ 1]), b'invalid checksum')]:
+        rev.write_bytes(damaged)
+        code, out, err = repo.call(tool, ['fsck', '--full'])
+        assert code == 1 and message in err, (code, out, err)
+        assert not out and b'invalid sha1 pointer' not in err and b'missing' not in err, (out, err)
+        assert rev.read_bytes() == damaged
+    rev.write_bytes(original)
+    candidate(repo, tool, 'fsck', '--full')
+
+
 def check_damage_status(repo, tool):
     seed(repo)
     git = repo.setup
@@ -2890,6 +2922,8 @@ def main():
                   'pack-v3',
                   'pack-damage',
                   'fsck-type',
+                  'optional-reverse',
+                  'fsck-reverse',
                   'damage-status',
                   'borrowed-geometry',
                   'lazy-catalog',
@@ -2938,6 +2972,10 @@ def main():
                 check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
+            elif case == 'optional-reverse':
+                check_optional_reverse(repo, args.fori.resolve())
+            elif case == 'fsck-reverse':
+                check_fsck_reverse(repo, args.fori.resolve())
             elif case == 'damage-status':
                 check_damage_status(repo, args.fori.resolve())
             elif case == 'lazy-catalog':

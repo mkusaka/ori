@@ -145,16 +145,19 @@ pub(super) fn index<H: HashKind>(pack: &Path) -> Result<PackIndex<H>> {
     PackIndex::parse(pack.to_owned(), bytes)
 }
 
-pub(super) fn check<H: HashKind>(
+pub(super) fn scan<'a, H: HashKind>(store: &'a ObjectStore<H>, pack: &Path) -> Result<fori_odb::Verified<'a, H>> {
+    let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
+    store.receive_file(&options)?.verify(&mut &*store)
+}
+
+fn check<H: HashKind>(
     store: &ObjectStore<H>,
     pack: &Path,
     diagnostic: &mut Option<Vec<PackStat<H>>>,
     show_stats: bool,
 ) -> Result<Vec<PackStat<H>>> {
     let index = index(pack)?;
-    let options = ReceiveOptions { pack_path: Some(pack.to_owned()), ..Default::default() };
-    let mut links = store;
-    let verified = store.receive_file(&options)?.verify(&mut links)?;
+    let verified = scan(store, pack)?;
     let result = verified.verify_index(&index);
     if show_stats && result.is_err() {
         *diagnostic = verified.stats().ok();
