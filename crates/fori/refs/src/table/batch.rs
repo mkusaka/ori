@@ -43,7 +43,11 @@ impl<H: HashKind> Reftable<H> {
         Ok(tables)
     }
 
-    fn lookup<'a>(&'a self, tables: &'a [Member]) -> impl FnMut(RefName<'_>) -> Result<Option<crate::Target<H>>> + 'a {
+    fn lookup<'a>(
+        &'a self,
+        tables: &'a [Member],
+        display_exact: bool,
+    ) -> impl FnMut(RefName<'_>) -> Result<Option<crate::Target<H>>> + 'a {
         let mut scratch = Cursor::<H>::default();
         move |name: RefName<'_>| {
             let (scope, bare) = name.split_scope();
@@ -54,7 +58,7 @@ impl<H: HashKind> Reftable<H> {
                 if member.local.is_some_and(|here| here != (scope == Scope::Current)) {
                     continue;
                 }
-                if scratch.seek(&member.table, bare.as_bytes())? && scratch.key == bare.as_bytes() {
+                if scratch.seek(&member.table, bare.as_bytes(), display_exact)? && scratch.key == bare.as_bytes() {
                     return Ok(crate::store::observed(name, scratch.target.take(), false));
                 }
             }
@@ -64,7 +68,7 @@ impl<H: HashKind> Reftable<H> {
 
     pub(super) fn display(&self, name: RefName<'_>) -> Result<crate::Resolved<H>> {
         let tables = self.pinned()?;
-        let mut lookup = self.lookup(&tables);
+        let mut lookup = self.lookup(&tables, true);
         crate::Resolved::follow(name, lookup(name)?, lookup)
     }
 
@@ -74,7 +78,7 @@ impl<H: HashKind> Reftable<H> {
     }
 
     fn batch_from(&self, tables: &[Member], query: Query<'_>, page: &mut RefPage<H>) -> Result<Next> {
-        let mut lookup = self.lookup(tables);
+        let mut lookup = self.lookup(tables, false);
         let (prefix, after) = match query {
             Query::Candidates(names) => return page.candidates(names, lookup),
             Query::Prefix { prefix, after } => (prefix, after),
@@ -83,7 +87,7 @@ impl<H: HashKind> Reftable<H> {
         let mut active = Vec::new();
         for member in tables {
             let mut row = Cursor::<H>::default();
-            if row.seek(&member.table, start)? {
+            if row.seek(&member.table, start, false)? {
                 active.push((member, row));
             }
         }
@@ -145,7 +149,7 @@ impl<H: HashKind> RefStore<H> for Display<H> {
     }
 
     fn read(&self, name: RefName<'_>) -> Result<Option<crate::Target<H>>> {
-        self.backend.lookup(self.tables.as_deref().unwrap_or_default())(name)
+        self.backend.lookup(self.tables.as_deref().unwrap_or_default(), true)(name)
     }
 
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
