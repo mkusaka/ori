@@ -1034,7 +1034,7 @@ fn download<'a, H: HashKind>(
         crate::effects::download::Download::prepare_bundles(&ctx.repo.layout.objects_dir)?;
     }
     let seeds = match seed {
-        Some(source) => bundles::install(&ctx, *source, &*refs, &store)?,
+        Some(source) => bundles::install(&ctx, *source, &*refs, &store, config, cwd)?,
         None => Vec::new(),
     };
     let accepted = match &session {
@@ -1113,7 +1113,8 @@ fn download<'a, H: HashKind>(
         {
             wire.request_tags();
         }
-        let mut haves = seeds.iter().map(|(_, id)| *id).collect();
+        let seeded: std::collections::BTreeMap<_, _> = seeds.iter().flatten().map(|(name, id)| (name, *id)).collect();
+        let mut haves = seeded.into_values().collect();
         if !opts.alternates.is_empty() {
             crate::rev_list::alternate_refs(&ctx, &store, &mut haves)?;
         }
@@ -1263,16 +1264,16 @@ fn download<'a, H: HashKind>(
         // Reftable records the bundle transaction before the advertised
         // refs. Files must still be empty for initialize_packed.
         let seed_first = ctx.repo.layout.ref_storage == fori_repo::RefStorage::Reftable;
-        if seed_first && !seeds.is_empty() {
-            refs::publish(&ctx, &*refs, &bundles::edits(&seeds)?, false)?;
+        if seed_first {
+            bundles::publish(&ctx, &*refs, &seeds, Default::default())?;
         }
         if !initial.is_empty() {
             // Git's initial transaction packs only the advertised direct refs;
             // the tracking symref and the local branch are created afterwards.
             refs::initialize_refs(&ctx, &*refs, initial, &store)?;
         }
-        if !seed_first && !seeds.is_empty() {
-            refs::publish(&ctx, &*refs, &bundles::edits(&seeds)?, false)?;
+        if !seed_first {
+            bundles::publish(&ctx, &*refs, &seeds, Default::default())?;
         }
         let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
         for edit in followed {
