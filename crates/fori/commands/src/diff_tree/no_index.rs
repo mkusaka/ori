@@ -291,16 +291,11 @@ impl<H: HashKind> Comparison<H> {
             start..self.queue.paths.len()
         };
         let from = (from != path).then(|| save(from));
-        self.queue.pairs.push(Pair {
-            path: save(path),
-            from,
-            old,
-            new,
-            status,
-            score: 0,
-            unknown: false,
-            dirty: *b"..",
-        });
+        let mut pair = Pair { path: save(path), from, old, new, status, score: 0, unknown: false, dirty: *b".." };
+        if self.opts.break_rewrites && pair.rewrite_candidate() {
+            pair.score = super::rewrite::score(&self.old, &self.new, self.opts.break_scores).unwrap_or_default();
+        }
+        self.queue.pairs.push(pair);
     }
     fn emit(&mut self, directories: bool) -> Result<()> {
         let q = &mut self.queue;
@@ -336,12 +331,6 @@ impl<H: HashKind> Comparison<H> {
         }
         if let Some(quote) = self.opts.merge_summary {
             q.pairs.retain(|p| !self.render.omitted.contains(&p.path.start));
-            // Different root labels alone do not make a modification a rename.
-            for pair in &mut q.pairs {
-                if pair.status == b'M' {
-                    pair.from = None;
-                }
-            }
             crate::merge::stat::summary(q, &mut self.summary, quote)?;
         }
         Ok(())
@@ -358,9 +347,6 @@ fn run<H: HashKind>(
     if opts.merge_base {
         eprintln!("error: unknown option `merge-base'");
         return Ok(usage());
-    }
-    if opts.break_rewrites && opts.statuses.active() {
-        return Err(Error::unsupported("no-index rewrite filter"));
     }
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };

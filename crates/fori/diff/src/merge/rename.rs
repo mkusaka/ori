@@ -44,6 +44,7 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>, wanted: &dir
     if !relevant.contains(&true) {
         return Ok(());
     }
+    let mut deferred = None;
     loop {
         let dirs: Vec<_> = scan
             .pending
@@ -60,6 +61,7 @@ fn expand<H: HashKind>(scan: &mut Scan<H>, store: &impl Objects<H>, wanted: &dir
         if dirs.is_empty() {
             break;
         }
+        deferred.get_or_insert_with(|| fori_core::trace::region("merge", "collect_merge_info"));
         for (mut path, stages) in dirs {
             if stages[1] != stages[2] {
                 scan.deferred.insert(path.clone());
@@ -142,7 +144,10 @@ fn detect<H: HashKind>(
             }
             false
         });
-        let found = scores.choose(store, &sources, &targets, config, workers)?;
+        let found = {
+            let _rename = fori_core::trace::region("diff", "diffcore_rename");
+            scores.choose(store, &sources, &targets, config, workers)?
+        };
         plan.needed_rename_limit = plan.needed_rename_limit.max(found.needed_limit);
         for pair in found.pairs {
             let from = sources.get(pair.source).ok_or_else(crate::bad)?;
@@ -194,7 +199,7 @@ pub(super) fn apply<H: HashKind>(
     }
     let mut pairs = detect(scan, store, config, options.workers, plan, &wanted, reuse.as_deref_mut())?;
     if directories && config.directories != DirectoryRenames::Disabled {
-        directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan)?;
+        directory::apply(scan, &mut pairs, &wanted, config.directories, &mut moves, plan, reuse.as_deref_mut())?;
     }
     if let Some(cache) = reuse {
         for (source, targets) in &pairs {

@@ -1,5 +1,45 @@
 use super::*;
-use fori_diff::merge::{RenameCache, trees, trees_with_cache};
+use fori_diff::merge::{DirectoryRenames, RenameCache, Renames, trees, trees_with_cache};
+
+fn directory_chain<H: HashKind>(reverse: bool) -> Result<()> {
+    let mut db = Memory::<H>::default();
+    let anchor = db.add(0o100644, b"anchor\n".to_vec())?;
+    let added = db.add(0o100644, b"added\n".to_vec())?;
+    let edited = db.add(0o100644, b"edited\n".to_vec())?;
+    let mut tree = |dir: &[u8], file| {
+        let id = match file {
+            None => db.tree(&[(b"a", anchor)])?,
+            Some(item) => db.tree(&[(b"a", anchor), (b"b", item)])?,
+        };
+        db.tree(&[(dir, Item { mode: DIRECTORY, id })])
+    };
+    let base = tree(b"old", None)?;
+    let upstream = tree(b"new", None)?;
+    let pick = tree(b"old", Some(added))?;
+    let expected = tree(b"new", Some(added))?;
+    let next = tree(b"old", Some(edited))?;
+    let final_tree = tree(b"new", Some(edited))?;
+    let order = |base, a, b| if reverse { [base, b, a] } else { [base, a, b] };
+    let mut cache = RenameCache::default();
+    let options = Options {
+        renames: Some(Renames { directories: DirectoryRenames::Apply, ..Renames::default() }),
+        ..Options::default()
+    };
+    let first = trees_with_cache(&db, order(base, upstream, pick), &options, &mut cache)?;
+    assert!(first.plan.clean());
+    assert_eq!(first.root, expected);
+    let second = trees_with_cache(&db, order(pick, first.root, next), &options, &mut cache)?;
+    assert!(second.plan.clean());
+    assert_eq!(second.root, final_tree);
+    assert_eq!(cache.reused(), 1);
+    Ok(())
+}
+
+#[test]
+fn remember_directory_additions() -> Result<()> {
+    directory_chain::<Sha1>(false)?;
+    directory_chain::<Sha256>(true)
+}
 
 fn chain<H: HashKind>(reverse: bool) -> Result<()> {
     let mut db = Memory::<H>::default();
