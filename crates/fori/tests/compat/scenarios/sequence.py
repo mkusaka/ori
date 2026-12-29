@@ -947,7 +947,7 @@ def pick_in_exec(r):
     done = r.root / '.git/rebase-merge/done'
     parent = done.read_bytes()
     yield step('cherry-pick', 'topic')
-    assert (r.root / '.git/CHERRY_PICK_HEAD').exists()
+    r.setup('rev-parse', '--verify', 'CHERRY_PICK_HEAD')
     yield step('cherry-pick', '--abort')
     assert done.read_bytes() == parent
     yield step('rebase', '--abort')
