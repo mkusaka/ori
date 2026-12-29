@@ -169,8 +169,12 @@ pub(super) fn apply<H: HashKind>(
     index::preflight_racy(&base, &mut cleaner)?;
     drop(cleaner);
     let mut paths = Vec::with_capacity(changes.len());
+    let mut observed = Vec::new();
     for (range, item, disk) in &changes {
         let path = RepoPath::new(names.get(range.clone()).ok_or_else(|| Error::corrupt("sparse checkout path"))?)?;
+        if let Some(file) = disk {
+            observed.push((path, *file));
+        }
         paths.push(PathState {
             path,
             trees: Trees::One,
@@ -182,7 +186,7 @@ pub(super) fn apply<H: HashKind>(
     let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("sparse checkout refused"));
     };
-    plan.displace(&cleanup.names)?;
+    cleanup.include(&mut plan, observed)?;
     let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;

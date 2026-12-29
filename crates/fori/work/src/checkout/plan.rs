@@ -17,9 +17,28 @@ pub struct Plan<'a, H: HashKind> {
 }
 
 impl<'a, H: HashKind> Plan<'a, H> {
+    /// Align index and directory observations with removals sorted deepest first.
+    pub fn expect_removals(&mut self, mut observed: Vec<(RepoPath<'_>, crate::FileStat)>) -> Result<()> {
+        if self.removals.iter().eq(observed.iter().map(|(path, _)| path)) {
+            self.expected = observed.into_iter().map(|(_, stat)| Some(stat)).collect();
+        } else if !observed.is_empty() {
+            observed.sort_unstable_by_key(|(path, _)| *path);
+            if observed.windows(2).any(|pair| pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1) {
+                return Err(Error::invalid("worktree changed during checkout planning"));
+            }
+            self.expected = self
+                .removals
+                .iter()
+                .map(|name| observed.binary_search_by_key(name, |(path, _)| *path).ok().map(|i| observed[i].1))
+                .collect();
+        }
+        Ok(())
+    }
+
     /// Include preflighted obstructions outside the tree/index union.
-    pub fn displace(&mut self, names: &'a [Vec<u8>]) -> Result<()> {
-        if names.is_empty() {
+    pub fn displace(&mut self, names: impl IntoIterator<Item = &'a Vec<u8>>) -> Result<()> {
+        let mut names = names.into_iter().peekable();
+        if names.peek().is_none() {
             return Ok(());
         }
         for name in names {

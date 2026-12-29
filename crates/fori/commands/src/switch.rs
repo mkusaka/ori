@@ -1462,6 +1462,7 @@ fn install_checked<H: HashKind>(
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
     let mut observed_files = Vec::new();
+    let mut missing = Vec::new();
     let mut probe =
         work.candidates(nested.is_none() && !ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     let mut expanded_on_disk = false;
@@ -1472,6 +1473,7 @@ fn install_checked<H: HashKind>(
     let mut retained_gitlinks = Vec::new();
     let mut manual_skip = Vec::new();
     let mut displaced = Vec::new();
+    let mut obstructions = Vec::new();
     let mut blocked = Vec::new();
     let mut untracked_removals = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -1846,6 +1848,10 @@ fn install_checked<H: HashKind>(
             Some(file)
         } else {
             match probe(state.path) {
+                Ok(None) if next.is_some_and(|item| item.mode != 0o160000) => {
+                    missing.push(state.path);
+                    None
+                }
                 Ok(actual) => actual,
                 Err(error) => {
                     let Some(parent) = work.blocker(state.path)? else { return Err(error) };
@@ -1860,7 +1866,8 @@ fn install_checked<H: HashKind>(
                             work.ignored(global, parent, false)?
                         };
                         if force || ignored {
-                            displaced.push(parent.as_bytes().to_vec());
+                            let Some(file) = work.stat(parent)? else { return Err(error) };
+                            obstructions.push((parent.as_bytes().to_vec(), file));
                         } else {
                             // The blocking file may be tracked under a spelling
                             // that sorts after its prospective children.
@@ -1935,7 +1942,8 @@ fn install_checked<H: HashKind>(
                     return Err(Error::unsupported("checkout over populated submodule"));
                 }
             } else if force && next.is_some() && file.mode & 0o170000 == 0o040000 {
-                work.displace(state.path, &mut displaced)?;
+                observed_files.push((state.path, file));
+                work.displace(state.path, &mut obstructions)?;
                 Disk::VacatedDirectory
             } else if entry.is_none() && next.is_some() && file.mode & 0o170000 == 0o040000 {
                 let mut cursor = base.index.cursor();
@@ -2174,18 +2182,11 @@ fn install_checked<H: HashKind>(
     };
     updates.check_paths(ctx)?;
     crate::effects::index::check_checkout(ctx, &plan)?;
-    plan.displace(&displaced)?;
-    // Removal order is by depth, not the index order used during inspection.
-    if plan.removals.iter().eq(observed_files.iter().map(|(path, _)| path)) {
-        plan.expected = observed_files.into_iter().map(|(_, stat)| Some(stat)).collect();
-    } else if !observed_files.is_empty() {
-        plan.expected = plan
-            .removals
-            .iter()
-            .map(|name| observed_files.binary_search_by_key(name, |(path, _)| *path).ok().map(|i| observed_files[i].1))
-            .collect();
-        drop(observed_files);
+    for (name, stat) in &obstructions {
+        observed_files.push((RepoPath::new(name)?, *stat));
     }
+    plan.displace(displaced.iter().chain(obstructions.iter().map(|(p, _)| p)))?;
+    plan.expect_removals(observed_files)?;
     // Unlike reset/read-tree, unpack-trees repairs TREE from the resulting entries.
     let repair = !incremental
         && !physical
@@ -2311,7 +2312,7 @@ fn install_checked<H: HashKind>(
         updates.updated_skipworktree = true;
         updates.discard_undo = !preserve_undo && base.index.extension(b"REUC").is_some();
         let mut names = Vec::new();
-        let retained = sparse::retain(&plan, &mut names)?;
+        let (retained, absent) = sparse::retain(&plan, &missing, &mut names)?;
         let advise = expanded_on_disk && crate::sparse_checkout::advise_expansion(ctx)?;
         let mut written = Vec::new();
         updates
@@ -2326,6 +2327,9 @@ fn install_checked<H: HashKind>(
                 },
                 || {
                     before_checkout()?;
+                    if !retained.removals.is_empty() {
+                        work.verify_absent(&absent)?;
+                    }
                     if advise {
                         crate::sparse_checkout::expansion_advice(ctx);
                     }
@@ -2346,6 +2350,9 @@ fn install_checked<H: HashKind>(
     }
     let lock = LockedIndex::reserve(ctx, base)?;
     before_checkout()?;
+    if !plan.removals.is_empty() {
+        work.verify_absent(&missing)?;
+    }
     if let Some(batch) = &mut nested {
         batch.apply(ctx, false)?;
     }

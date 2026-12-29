@@ -39,7 +39,7 @@ fn collision_keys_share_lowercase_paths() -> Result<()> {
 fn inspect(
     fd: OwnedFd,
     name: &mut Vec<u8>,
-    removing: &mut impl FnMut(&[u8], bool) -> bool,
+    removing: &mut impl FnMut(&[u8], crate::FileStat) -> bool,
     disconnect: Option<fs::FileType>,
     depth: u8,
     precompose: fori_repo::Precompose,
@@ -81,10 +81,8 @@ fn inspect(
                 return Ok(false);
             }
             name.truncate(size);
-            if !removing(name, true) {
-                return Ok(false);
-            }
-        } else if !removing(name, false) {
+        }
+        if !removing(name, st.into()) {
             return Ok(false);
         }
     }
@@ -319,6 +317,20 @@ impl Worktree {
         self.candidates(false)(name)
     }
 
+    /// Check for late additions before removing any siblings. Creation is still exclusive.
+    pub fn verify_absent(&self, names: &[RepoPath<'_>]) -> Result<()> {
+        let mut probe = self.candidates(true);
+        for &name in names {
+            if probe(name)?.is_some() {
+                return Err(Error::invalid(format!(
+                    "path '{}' appeared during checkout",
+                    String::from_utf8_lossy(name.as_bytes())
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Share a no-follow parent only within a read-only planning pass.
     /// Disable reuse if a filter or recursive checkout can change the tree.
     pub fn candidates<'a>(&self, reuse: bool) -> impl FnMut(RepoPath<'a>) -> Result<Option<crate::FileStat>> {
@@ -408,7 +420,14 @@ impl Worktree {
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut removing, None, 0, self.precompose)
+        inspect(
+            fd,
+            &mut bytes.to_vec(),
+            &mut |p, stat| removing(p, stat.mode & 0o170000 == 0o040000),
+            None,
+            0,
+            self.precompose,
+        )
     }
 
     /// Only the planned absorption or gitfile disconnect accounts for the
@@ -424,21 +443,28 @@ impl Worktree {
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect submodule", path(bytes), e.into()))?;
         let expected = if absorb { fs::FileType::Directory } else { fs::FileType::RegularFile };
-        inspect(fd, &mut bytes.to_vec(), &mut removing, Some(expected), 0, self.precompose)
+        inspect(
+            fd,
+            &mut bytes.to_vec(),
+            &mut |p, stat| removing(p, stat.mode & 0o170000 == 0o040000),
+            Some(expected),
+            0,
+            self.precompose,
+        )
     }
 
     /// Enumerate forced D/F replacements before taking the index lock. A
     /// newly appeared file at execution time must not be deleted recursively.
-    pub fn displace(&self, name: RepoPath<'_>, out: &mut Vec<Vec<u8>>) -> Result<()> {
+    pub fn displace(&self, name: RepoPath<'_>, out: &mut Vec<(Vec<u8>, crate::FileStat)>) -> Result<()> {
         let bytes = name.as_bytes();
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        let mut collect = |child: &[u8], _: bool| {
+        let mut collect = |child: &[u8], stat| {
             if RepoPath::new(child).is_err() {
                 return false;
             }
-            out.push(child.to_vec());
+            out.push((child.to_vec(), stat));
             true
         };
         if !inspect(fd, &mut bytes.to_vec(), &mut collect, None, 0, self.precompose)? {
@@ -542,30 +568,62 @@ impl Worktree {
     }
 
     fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
-        if self.remove_cached(name, &mut None)? && prune {
+        if self.remove_cached(name, &mut None, None, 0)? && prune {
             self.prune_parents(name);
         }
         Ok(())
     }
 
-    fn remove_cached<'a>(&self, name: &'a [u8], parent: &mut Option<(&'a [u8], OwnedFd)>) -> Result<bool> {
-        let result =
-            self.sibling(name, parent).and_then(|(dir, leaf)| match fs::unlinkat(dir, leaf, AtFlags::empty()) {
-                Err(Errno::ISDIR | Errno::PERM) => self.rmdir(dir, leaf),
+    fn remove_cached<'a>(
+        &self,
+        name: &'a [u8],
+        parent: &mut Option<(&'a [u8], OwnedFd)>,
+        expected: Option<crate::FileStat>,
+        removed_links: u64,
+    ) -> Result<bool> {
+        let result = self.sibling(name, parent).and_then(|(dir, leaf)| {
+            if let Some(mut before) = expected {
+                let current = crate::FileStat::from(fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?);
+                // Earlier removals change the containing directory and other links to the same file.
+                if before.mode & 0o170000 == 0o040000 {
+                    if (before.mode, before.stat.dev, before.stat.ino)
+                        != (current.mode, current.stat.dev, current.stat.ino)
+                    {
+                        return Ok(false);
+                    }
+                    return self.rmdir(dir, leaf).map(|()| true);
+                } else {
+                    if removed_links != 0 {
+                        before.nlink = before.nlink.saturating_sub(removed_links);
+                        before.stat.ctime = current.stat.ctime;
+                    }
+                    if current != before {
+                        return Ok(false);
+                    }
+                }
+            }
+            match fs::unlinkat(dir, leaf, AtFlags::empty()) {
+                Err(Errno::ISDIR | Errno::PERM) if expected.is_none() => self.rmdir(dir, leaf),
                 other => other,
-            });
+            }?;
+            Ok(true)
+        });
         match result {
-            Ok(()) => Ok(true),
+            Ok(removed) => Ok(removed),
             Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => Ok(false),
             Err(e) => Err(Error::io("remove", path(name), e.into())),
         }
     }
 
     fn prune_parents(&self, name: &[u8]) {
+        self.prune_until(name, |_| false);
+    }
+
+    fn prune_until(&self, name: &[u8], planned: impl Fn(&[u8]) -> bool) {
         let mut parent = name;
         while let Some(i) = parent.iter().rposition(|&b| b == b'/') {
             let Some(prefix) = parent.get(..i) else { break };
-            if self.at(prefix, |dir, leaf| self.rmdir(dir, leaf)).is_err() {
+            if planned(prefix) || self.at(prefix, |dir, leaf| self.rmdir(dir, leaf)).is_err() {
                 break;
             }
             parent = prefix;
@@ -927,16 +985,22 @@ impl Worktree {
             Error::invalid(format!("path '{}' changed during checkout", String::from_utf8_lossy(name.as_bytes())))
         };
         let mut probe = self.candidates(true);
+        let mut directories = std::collections::HashSet::new();
         for (&name, &expected) in plan.removals.iter().zip(&plan.expected) {
+            if expected.is_some_and(|f| f.mode & 0o170000 == 0o040000) {
+                directories.insert(name.as_bytes());
+            }
             if expected.is_some() && probe(name)? != expected {
                 return Err(changed(name));
             }
         }
         drop(probe);
         let mut expected = plan.expected.iter().copied();
-        // An empty parent may itself obstruct a directory-to-file change.
+        let mut removed_links = std::collections::HashMap::new();
+        // An explicitly planned directory must reach its own identity check.
+        let planned = |parent: &[u8]| directories.contains(parent);
         for name in plan.prune_only.iter().rev() {
-            self.prune_parents(name.as_bytes());
+            self.prune_until(name.as_bytes(), planned);
         }
         // A nonempty parent cannot be pruned until its last child is gone.
         // Keep depth order, opening and pruning each sibling run just once.
@@ -945,7 +1009,13 @@ impl Worktree {
             let mut last_removed = None;
             for name in siblings {
                 let observed = expected.next().flatten();
-                if self.remove_cached(name.as_bytes(), &mut parent)? {
+                let links = observed
+                    .filter(|f| f.nlink > 1 && f.mode & 0o170000 != 0o040000)
+                    .map(|f| removed_links.entry((f.stat.dev, f.stat.ino)).or_insert(0u64));
+                if self.remove_cached(name.as_bytes(), &mut parent, observed, links.as_deref().copied().unwrap_or(0))? {
+                    if let Some(n) = links {
+                        *n += 1;
+                    }
                     last_removed = Some(name);
                 } else if observed.is_some() {
                     return Err(changed(*name));
@@ -955,7 +1025,7 @@ impl Worktree {
             if let Some(name) = last_removed
                 && plan.files.binary_search_by_key(name, |(path, _)| *path).is_err()
             {
-                self.prune_parents(name.as_bytes());
+                self.prune_until(name.as_bytes(), planned);
             }
         }
         let mut parent = None;

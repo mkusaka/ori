@@ -56,9 +56,17 @@ pub(crate) fn target<H: HashKind>(
     Ok((count == 0 && !outside).then_some((leaves, updates)))
 }
 
-pub(super) fn retain<'a, H: HashKind>(plan: &Plan<'_, H>, bytes: &'a mut Vec<u8>) -> Result<Plan<'a, H>> {
-    for path in
-        plan.removals.iter().chain(&plan.prune_only).chain(&plan.directories).chain(plan.files.iter().map(|(p, _)| p))
+pub(super) fn retain<'a, H: HashKind>(
+    plan: &Plan<'_, H>,
+    missing: &[RepoPath<'_>],
+    bytes: &'a mut Vec<u8>,
+) -> Result<(Plan<'a, H>, Vec<RepoPath<'a>>)> {
+    for path in missing
+        .iter()
+        .chain(&plan.removals)
+        .chain(&plan.prune_only)
+        .chain(&plan.directories)
+        .chain(plan.files.iter().map(|(p, _)| p))
     {
         bytes.extend_from_slice(path.as_bytes());
     }
@@ -69,7 +77,8 @@ pub(super) fn retain<'a, H: HashKind>(plan: &Plan<'_, H>, bytes: &'a mut Vec<u8>
         rest = suffix;
         RepoPath::new(name)
     };
-    Ok(Plan {
+    let missing = missing.iter().map(&mut copy).collect::<Result<_>>()?;
+    let retained = Plan {
         removals: plan.removals.iter().map(&mut copy).collect::<Result<_>>()?,
         expected: plan.expected.clone(),
         prune_only: plan.prune_only.iter().map(&mut copy).collect::<Result<_>>()?,
@@ -77,5 +86,6 @@ pub(super) fn retain<'a, H: HashKind>(plan: &Plan<'_, H>, bytes: &'a mut Vec<u8>
         files: plan.files.iter().map(|(path, item)| Ok((copy(path)?, *item))).collect::<Result<_>>()?,
         // Index edits have already been transferred to Updates.
         edits: Vec::new(),
-    })
+    };
+    Ok((retained, missing))
 }

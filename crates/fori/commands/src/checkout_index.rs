@@ -236,8 +236,10 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let empty = fori_core::hash_object::<H>(ObjectKind::Blob, b"")?;
     let mut data = Vec::new();
     let mut paths = Vec::<PathState<'_, H>>::new();
-    let mut blockers = std::collections::BTreeSet::new();
+    let mut blockers = std::collections::BTreeMap::new();
     let mut displaced = Vec::new();
+    let mut observed = Vec::new();
+    let mut missing = Vec::new();
     let mut probe = tree.candidates(!ctx.repo.config.entries().any(|(_, k, _)| k.starts_with(b"filter.")));
     for entry in entries {
         let path = RepoPath::new(entry.path)?;
@@ -255,9 +257,14 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
         let actual = match probe(path) {
             Err(error) if opts.force => {
                 let Some(parent) = tree.blocker(path)? else { return Err(error) };
-                if !opts.existing {
-                    blockers.insert(parent);
+                if !opts.existing && !blockers.contains_key(&parent) {
+                    let Some(file) = tree.stat(parent)? else { return Err(error) };
+                    blockers.insert(parent, file);
                 }
+                None
+            }
+            Ok(None) if !opts.existing && entry.mode != 0o160000 => {
+                missing.push(path);
                 None
             }
             result => result?,
@@ -291,6 +298,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
                     }
                     tree.displace(path, &mut displaced)?;
                 }
+                observed.push((path, actual));
                 Disk::Modified
             }
         };
@@ -301,14 +309,21 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let Decision::Ready(mut plan) = plan(paths, Mode::Discard)? else {
         return Err(Error::invalid("checkout-index refused"));
     };
-    displaced.extend(blockers.into_iter().map(|p| p.as_bytes().to_vec()));
-    plan.displace(&displaced)?;
+    displaced.extend(blockers.into_iter().map(|(p, stat)| (p.as_bytes().to_vec(), stat)));
+    for (name, stat) in &displaced {
+        observed.push((RepoPath::new(name)?, *stat));
+    }
+    plan.displace(displaced.iter().map(|(p, _)| p))?;
+    plan.expect_removals(observed)?;
     let mut prepared = prepare(ctx, &store, base, None, &plan)?;
     prepared.delay = false;
     if opts.update {
         crate::effects::index::preflight_racy(base, &mut cleaner)?;
     }
     let lock = opts.update.then(|| LockedIndex::reserve(ctx, base)).transpose()?;
+    if !plan.removals.is_empty() {
+        tree.verify_absent(&missing)?;
+    }
     let cleanup = opts.update.then(|| prepared.cleanup(base, &plan));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
         Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => {

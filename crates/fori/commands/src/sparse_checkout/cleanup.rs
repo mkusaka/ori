@@ -63,11 +63,8 @@ impl Cleanup {
             let start = result.names.len();
             let mut tracked = false;
             let mut untracked = false;
-            for child in children.drain(..) {
+            for (child, actual) in children.drain(..) {
                 let name = RepoPath::new(&child)?;
-                let Some(actual) = tree.stat(name)? else {
-                    return Err(Error::invalid("worktree changed during sparse checkout"));
-                };
                 if cursor.get(&child, 0)?.is_some() {
                     tracked = true;
                     continue;
@@ -101,6 +98,18 @@ impl Cleanup {
             }
         }
         Ok(result)
+    }
+
+    pub(super) fn include<'a, H: HashKind>(
+        &'a self,
+        plan: &mut fori_work::checkout::Plan<'a, H>,
+        mut observed: Vec<(RepoPath<'a>, FileStat)>,
+    ) -> Result<()> {
+        for (name, before) in self.names.iter().zip(&self.before) {
+            observed.push((RepoPath::new(name)?, *before));
+        }
+        plan.displace(&self.names)?;
+        plan.expect_removals(observed)
     }
 
     pub(super) fn verify(&self, tree: &Worktree) -> Result<()> {

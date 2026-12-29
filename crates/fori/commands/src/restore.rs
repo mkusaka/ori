@@ -546,6 +546,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     };
     let mut updates = Updates::for_image(base);
     let mut filters = fori_work::SmudgeFilters::default();
+    let mut observed_files = Vec::new();
+    let mut missing = Vec::new();
     if let Some(tree) = &tree {
         let mut cursor = base.index.cursor();
         let mut cleaner = None;
@@ -609,14 +611,19 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                     };
                     let state = disk(Some(entry), file)?;
                     if state != Disk::Clean {
+                        let path = RepoPath::new(entry.path)?;
+                        if let Some(file) = file {
+                            if file.mode & 0o170000 == 0o040000 && !tree.vacant_after(path, |_| false)? {
+                                return Err(Error::unsupported(
+                                    "restore over a populated directory replacing a tracked file",
+                                ));
+                            }
+                            observed_files.push((path, file));
+                        } else if entry.mode != 0o160000 {
+                            missing.push(path);
+                        }
                         let item = Some(value(entry));
-                        paths.push(PathState {
-                            path: RepoPath::new(entry.path)?,
-                            trees: Trees::One,
-                            index: item,
-                            target: item,
-                            disk: state,
-                        });
+                        paths.push(PathState { path, trees: Trees::One, index: item, target: item, disk: state });
                     }
                 }
                 Ok(())
@@ -629,7 +636,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 let file = if crate::switch::below_removal(state.path.as_bytes(), earlier) {
                     None
                 } else {
-                    tree.stat(state.path)?
+                    let actual = tree.stat(state.path)?;
+                    if let Some(file) = actual {
+                        observed_files.push((state.path, file));
+                    } else if state.target.is_some_and(|item| item.mode != 0o160000) {
+                        missing.push(state.path);
+                    }
+                    actual
                 };
                 if opts.ignore_skip && file.is_some() && entry.is_none_or(|e| e.flags.skip_worktree) {
                     return Err(Error::unsupported("obstructed skip-worktree restore"));
@@ -688,6 +701,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     }
     let mode = if opts.work { Mode::Discard } else { Mode::IndexOnly };
     let Decision::Ready(mut plan) = plan(paths, mode)? else { return Err(Error::invalid("restore refused")) };
+    plan.expect_removals(observed_files)?;
     if opts.staged || opts.stage != 0 {
         crate::effects::index::check_checkout(ctx, &plan)?;
     }
@@ -730,6 +744,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             checkout_index::preflight_index(ctx, &objects, base, &plan)?;
         }
         let lock = LockedIndex::reserve(ctx, base)?;
+        if !plan.removals.is_empty() {
+            tree.verify_absent(&missing)?;
+        }
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }

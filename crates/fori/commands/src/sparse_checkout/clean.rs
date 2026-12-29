@@ -100,7 +100,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
         }
         children.clear();
         tree.displace(root, &mut children)?;
-        for child in &children {
+        for (child, _) in &children {
             if cursor.get(child, 0)?.is_some() {
                 continue 'dirs;
             }
@@ -108,10 +108,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
         if !verbose {
             report(dir);
         }
-        for child in children.drain(..) {
-            let actual = tree
-                .stat(RepoPath::new(&child)?)?
-                .ok_or_else(|| Error::invalid("directory changed during sparse clean"))?;
+        for (child, actual) in children.drain(..) {
             if actual.mode & 0o170000 == 0o040000 {
                 if tree.is_cwd(RepoPath::new(&child)?)? {
                     return Err(Error::unsupported("sparse clean current directory"));
@@ -130,9 +127,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, cone: &super::Cone, dry: bool, ve
         let Decision::Ready(mut removals) = plan::<H>(std::iter::empty(), Mode::Discard)? else {
             return Err(Error::invalid("invalid sparse cleanup plan"));
         };
-        removals.displace(&cleanup.names)?;
+        cleanup.include(&mut removals, Vec::new())?;
         let _held = LockedIndex::reserve(ctx, &base)?;
-        cleanup.verify(&tree)?;
         tree.execute(&removals, |_| Err(Error::invalid("unexpected writes during sparse clean")))?;
     }
     if advice {
