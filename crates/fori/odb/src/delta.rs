@@ -1,3 +1,4 @@
+mod segment;
 use fori_core::{Error, Result};
 
 fn invalid() -> Error {
@@ -50,20 +51,19 @@ pub(super) fn apply(base: &[u8], mut input: &[u8], out: &mut Vec<u8>) -> Result<
     while !input.is_empty() {
         let op = byte(&mut input)?;
         let data = match op {
-            0 => return Err(invalid()),
-            1..=127 => {
-                let (literal, rest) = input.split_at_checked(usize::from(op)).ok_or_else(invalid)?;
+            0..=127 => {
+                let (literal, rest) = segment::literal(input, op).ok_or_else(invalid)?;
                 input = rest;
                 literal
             }
             _ => {
-                let offset = field(&mut input, op & 15)?;
-                let count = field(&mut input, (op >> 4) & 7)?;
-                let count = if count == 0 { 65536 } else { count };
-                base.get(offset..).and_then(|tail| tail.get(..count)).ok_or_else(invalid)?
+                let (offset_mask, count_mask) = segment::masks(op);
+                let offset = field(&mut input, offset_mask)?;
+                let count = field(&mut input, count_mask)?;
+                segment::copy(base, offset, count).ok_or_else(invalid)?
             }
         };
-        if out.len().checked_add(data.len()).is_none_or(|n| n > target) {
+        if !segment::fits(out.len(), data.len(), target) {
             return Err(invalid());
         }
         // Grow only for bytes actually produced, not for an untrusted size declaration.
@@ -90,6 +90,47 @@ mod tests {
             assert!(apply(b"hello", &delta[..n], &mut out).is_err());
         }
         Ok(())
+    }
+
+    #[test]
+    fn omitted_copy_size_means_exactly_64k() -> Result<()> {
+        let mut base = vec![0; 65537];
+        base[1] = 1;
+        base[65536] = 2;
+        // Source 65537, target 65536, offset 1. Both omitted and explicit zero count mean 64 KiB.
+        let mut delta = vec![0x81, 0x80, 4, 0x80, 0x80, 4, 0x81, 1];
+        let mut out = Vec::new();
+        apply(&base, &delta, &mut out)?;
+        assert_eq!(out, &base[1..]);
+        delta[6] = 0xf1;
+        delta.extend_from_slice(&[0, 0, 0]);
+        apply(&base, &delta, &mut out)?;
+        assert_eq!(out, &base[1..]);
+        // Only the third count byte follows the offset. It selects 0x010000, not one byte.
+        delta[6] = 0xc1;
+        delta.truncate(9);
+        delta[8] = 1;
+        apply(&base, &delta, &mut out)?;
+        assert_eq!(out, &base[1..]);
+        delta[8] = 2;
+        assert!(apply(&base, &delta, &mut out).is_err());
+        delta[8] = 1;
+        delta[7] = 2;
+        assert!(apply(&base, &delta, &mut out).is_err());
+        assert!(out.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn reject_overrun_before_appending_the_offending_bytes() {
+        let mut out = Vec::new();
+        for delta in [&[3, 3, 1, b'!', 0x90, 3][..], &[3, 3, 1, b'!', 3, b'a', b'b', b'c']] {
+            assert!(apply(b"abc", delta, &mut out).is_err());
+            assert_eq!(out, b"!");
+        }
+        assert!(!segment::fits(usize::MAX, 1, usize::MAX));
+        assert!(segment::fits(usize::MAX - 1, 1, usize::MAX));
+        assert_eq!(segment::copy(b"abc", usize::MAX, 1), None);
     }
 
     #[test]

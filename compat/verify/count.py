@@ -24,7 +24,10 @@ def main():
     match sys.argv[1:]:
         case ["--total", want, *files]:
             want = Path(want).read_text().splitlines()
-            found = [row for file in files for row in rows(file)]
+            try:
+                found = [row for file in files for row in rows(file)]
+            except FileNotFoundError as error:
+                sys.exit(f"Missing proof results: {error.filename}. Check share uploads; the total is incomplete.")
             names = [name for name, _ in found]
             bad = [f"{name}: {rest[0]} {rest[1]}" for name, rest in found if not rest[0].startswith("ok ")]
             bad += [f"{name}: {names.count(name)} results" for name in want if names.count(name) != 1]

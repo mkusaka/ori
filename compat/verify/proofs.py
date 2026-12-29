@@ -75,6 +75,7 @@ OWNERSHIP = "crates/fori/commands/src/effects/registration/ownership.rs"
 LOCK_OWNERSHIP = "crates/fori/core/src/files/ownership.rs"
 TABLE_PUBLICATION = "crates/fori/refs/src/table/write/publication.rs"
 PACK_ORDER = "crates/fori/odb/src/receive/publish/order.rs"
+DELTA_SEGMENT = "crates/fori/odb/src/delta/segment.rs"
 INDEX_PUBLICATION = "crates/fori/commands/src/effects/index/publication.rs"
 INDEX_RETIRE = """    match old_base {
         Some(old) if result.is_ok() => retire(old),
@@ -300,6 +301,25 @@ PROOFS = [
          r"Call to non-static function fails to satisfy `callee\.requires\(args\)`"),
         ("keep", PACK_ORDER, "!output()? && !canonical()?", "!output()?", "postcondition not satisfied"),
         ("keep", PACK_ORDER, "!output()? && !canonical()?", "!output()? && canonical()?", "postcondition not satisfied"),
+    ]),
+    ("F09", "verus", "compat/verify/fori_delta.rs", set(), [
+        ("literal", DELTA_SEGMENT, "if op == 0 || op >= 128", "if op >= 128", "postcondition not satisfied"),
+        ("literal", DELTA_SEGMENT, "if op == 0 || op >= 128", "if op == 0 || op >= 127", "postcondition not satisfied"),
+        ("literal", DELTA_SEGMENT, "input.split_at_checked(usize::from(op))", "input.split_at_checked(1)",
+         "postcondition not satisfied"),
+        ("literal", DELTA_SEGMENT, "input.split_at_checked(usize::from(op))",
+         "let (data, rest) = input.split_at_checked(usize::from(op))?; Some((data, input))", "postcondition not satisfied"),
+        ("masks", DELTA_SEGMENT, "(op & 15, (op >> 4) & 7)", "(op & 7, (op >> 4) & 7)", "postcondition not satisfied"),
+        ("masks", DELTA_SEGMENT, "(op & 15, (op >> 4) & 7)", "(op & 15, op >> 4)", "postcondition not satisfied"),
+        ("masks", DELTA_SEGMENT, "(op & 15, (op >> 4) & 7)", "(op & 15, (op >> 3) & 7)", "postcondition not satisfied"),
+        ("copy", DELTA_SEGMENT, "if count == 0 { 65536 } else { count }", "count", "postcondition not satisfied"),
+        ("copy", DELTA_SEGMENT, "base.split_at_checked(offset)?", "base.split_at_checked(0)?", "postcondition not satisfied"),
+        ("copy", DELTA_SEGMENT, "tail.split_at_checked(count)?", "base.split_at_checked(count)?", "postcondition not satisfied"),
+        ("copy", DELTA_SEGMENT, "let (data, _) = tail", "let (_, data) = tail", "postcondition not satisfied"),
+        ("fits", DELTA_SEGMENT, "Some(end) if end <= target", "Some(end) if end < target", "postcondition not satisfied"),
+        ("fits", DELTA_SEGMENT, "Some(end) if end <= target", "Some(_) if length <= target", "postcondition not satisfied"),
+        ("fits", DELTA_SEGMENT, "matches!(written.checked_add(length), Some(end) if end <= target)",
+         "written.wrapping_add(length) <= target", "postcondition not satisfied"),
     ]),
     ("R06", "verus", "compat/verify/prune.rs", set(), [
         ("prune", DECISION, "reachable || mtime > expire", "mtime > expire", "postcondition not satisfied"),
