@@ -31,7 +31,7 @@ else
   prefix=$(printf '%s' "$HOME" | git hash-object --stdin)
   [[ $(<"$stage/git-prefix") == "$prefix" ]] || local_git=true
 fi
-[[ -f $stage/$client && ! -L $stage/$client && -x $stage/$client ]]
+[[ -f $stage/$client && ! -L $stage/$client && -x $stage/$client ]] || exit 1
 test ! -L "$work/upstream-install"
 if $local_git || [[ -e $work/upstream-install ]]; then
   echo 'local_git=true' >> "$GITHUB_OUTPUT"

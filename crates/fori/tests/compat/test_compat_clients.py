@@ -109,6 +109,29 @@ fi
             self.assertFalse(self.work.exists())
         self.assertFalse(self.calls.exists())
 
+    def test_foreign_prefix_must_not_leave_a_git_install_before_setup(self):
+        self.transfer('pack', 'clients.tar', 'fori')
+        home = self.root / 'consumer'
+        home.mkdir()
+        work = home / 'fori-work'
+        # Simulate a tar that returns success but leaves a dangling install link.
+        tar = self.root / 'tar'
+        tar.write_text('''#!/bin/sh
+set -eu
+"$REAL_TAR" "$@"
+if [ "$1" = --exclude=upstream-install ]; then
+  ln -s absent "$HOME/fori-work/upstream-install"
+fi
+''')
+        tar.chmod(0o755)
+        env = dict(os.environ, HOME=str(home), REAL_TAR=shutil.which('tar'),
+                   PATH=str(self.root) + os.pathsep + os.environ['PATH'])
+        result = subprocess.run(['/bin/bash', SCRIPT.with_name('transfer.sh'), 'restore', 'clients.tar'],
+                                cwd=self.root, env=env, capture_output=True)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertTrue((work / 'upstream-install').is_symlink())
+        self.assertFalse(self.calls.exists())
+
     def test_matching_origin_with_missing_git_fails_instead_of_rebuilding(self):
         self.transfer('pack', 'writers.tar', 'fori')
         self.work.rename(self.root / 'old')
@@ -238,6 +261,25 @@ echo BIND_NOW
         self.transfer('restore', host='another-target', success=False)
         self.assertFalse(self.cli.exists())
 
+    def test_missing_host_and_wrong_platform_stop_before_creating_targets(self):
+        self.transfer('pack')
+        dynamic = self.target.with_name('target-dynamic')
+        folder = dynamic / 'native/release'
+        shutil.copytree(self.folder, folder)
+        self.transfer('pack-dynamic', system='Linux', cli=folder / 'fori')
+        shutil.rmtree(dynamic)
+        shutil.rmtree(self.target)
+        for mode, host in [('restore', ''), ('restore-dynamic', 'native')]:
+            with self.subTest(mode=mode):
+                env = dict(os.environ, PATH=str(self.root) + os.pathsep + os.environ['PATH'],
+                           HOST_TRIPLE=host, RUNNER_OS='macOS', FORI=str(self.cli),
+                           GITHUB_ENV=str(self.root / 'exports'))
+                result = subprocess.run(['/bin/bash', SCRIPT, mode], cwd=self.root, env=env, capture_output=True)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertFalse(self.target.exists())
+                self.assertFalse(dynamic.exists())
+                self.assertFalse((self.root / 'exports').exists())
+
     def test_dynamic_clients_never_replace_the_measured_release(self):
         dynamic = self.target.with_name('target-dynamic')
         folder = dynamic / 'native/release'
@@ -289,8 +331,8 @@ echo BIND_NOW
         cargo = self.root / 'cargo'
         cargo.write_text('''#!/bin/bash
 set -eu
-[[ $RUSTFLAGS == '-C target-feature=-crt-static --cfg rustix_use_libc' ]]
-[[ $* == 'build --locked --release --target-dir target-dynamic '* ]]
+[[ $RUSTFLAGS == '-C target-feature=-crt-static --cfg rustix_use_libc' ]] || exit 1
+[[ $* == 'build --locked --release --target-dir target-dynamic '* ]] || exit 1
 case "$*" in
   *'--features plain-http --bin fori-http') bin=fori-http ;;
   *'--manifest-path net/tls/Cargo.toml -p fori-tls') bin=fori-tls ;;
