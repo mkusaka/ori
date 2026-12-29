@@ -1,7 +1,5 @@
 # The fast version: what we want
 
-> Historical draft. See [fori’s current design](../crates/fori/DESIGN.md) for implementation decisions and [the experiments](../proto/fast/README.md) for prototype code.
-
 Draft, Dec 28 2026. It says what stage 5 of [PLAN.md](PLAN.md) is for and what is known so far. Nothing
 of it is part of ori. The numbers come from prototypes on a loaded M1 Max with macOS 27; they give
 directions, not limits. **Decided** are the goal, the scope and the conditions. All else is a proposal.

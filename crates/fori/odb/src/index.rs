@@ -30,7 +30,6 @@ pub(super) struct RepackSource {
     pub stamp: PackStamp,
     pub kinds: Vec<ObjectKind>,
     pub max_depth: u8,
-    pub has_ref: bool,
     pub deltas: usize,
 }
 /// Identity of the pack whose contents were checked against this index.
