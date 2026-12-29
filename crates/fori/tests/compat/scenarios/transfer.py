@@ -1791,6 +1791,83 @@ def push_late_exit(r):
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
+def push_physical(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('commit', '--allow-empty', '-qm', 'ancestor')
+    r.setup('commit', '--allow-empty', '-qm', 'physical parent')
+    parent = r.setup('rev-parse', 'HEAD').strip().decode()
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    replacement = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'HEAD~3', '-m', 'other').strip().decode()
+    r.setup('replace', 'HEAD', replacement)
+    yield step('push', '--porcelain', '../sink', 'HEAD^:refs/heads/logical', 'HEAD:refs/heads/actual')
+    assert r.setup('-C', '../sink', 'rev-parse', 'logical') == r.setup('rev-parse', 'HEAD^')
+    assert r.setup('-C', '../sink', 'rev-parse', 'actual^').strip().decode() == parent
+    r.setup('-C', '../sink', 'fsck', '--strict')
+
+
+def push_urls(r):
+    seed(r)
+    for name in ('first', 'last'):
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../'+name)
+        r.setup('config', '--add', 'remote.pair.pushurl', '../'+name)
+    r.setup('config', 'remote.pair.push', 'refs/heads/main:refs/heads/topic')
+    yield step('push', '--porcelain', 'pair')
+    r.write('../first/hooks/pre-receive', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('push', '--porcelain', 'pair')
+    for name, expected in [('first', 'HEAD^'), ('last', 'HEAD')]:
+        assert r.setup('-C', '../'+name, 'rev-parse', 'topic') == r.setup('rev-parse', expected)
+
+
+def push_negotiate(r):
+    import json
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    r.setup('push', '-q', 'up', 'main:refs/heads/hidden')
+    r.setup('-C', '../sink', 'config', 'receive.hideRefs', 'refs/heads/hidden')
+    r.setup('config', 'push.negotiate', 'true')
+    # A second path reuses the blob already present in the hidden base.
+    r.write('b', b'first\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'duplicate blob')
+    with TemporaryDirectory() as directory:
+        trace = Path(directory)/'event'
+        r.env['GIT_TRACE2_EVENT'] = str(trace)
+        yield step('-c', 'protocol.version=2', 'push', '--porcelain', 'up', 'main')
+        del r.env['GIT_TRACE2_EVENT']
+        values = {e['key']: e['value'] for e in map(json.loads, trace.read_bytes().splitlines()) if 'key' in e}
+        assert int(values['total_rounds']) == 1 and int(values['write_pack_file/wrote']) == 2, values
+    r.setup('commit', '--allow-empty', '-qm', 'fallback')
+    yield step('-c', 'protocol.version=0', 'push', '--porcelain', 'up', 'main')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    yield step('push', '--porcelain', 'up', ':main')
+
+
+def push_wrong_name(r):
+    r.write('a', b'original\n')
+    r.setup('add', 'a')
+    r.setup('commit', '-qm', 'good')
+    r.setup('branch', 'good')
+    seed(r)
+    blob = r.setup('rev-parse', 'HEAD:a').strip().decode()
+    other = r.setup('rev-parse', 'good:a').strip().decode()
+    objects = r.root/'.git/objects'
+    target = objects/blob[:2]/blob[2:]
+    target.unlink()
+    target.write_bytes((objects/other[:2]/other[2:]).read_bytes())
+    for strict in ('true', 'false'):
+        dest = '../sink-'+strict
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, dest)
+        r.setup('-C', dest, 'config', 'receive.fsckObjects', strict)
+        yield step('push', '--porcelain', dest, 'main:refs/heads/test', 'good')
+        refs = r.setup('-C', dest, 'for-each-ref', '--format=%(refname)')
+        assert refs == (b'' if strict == 'true' else b'refs/heads/good\n')
+
+
 def push_group(r):
     seed(r)
     for name in ('first', 'last'):
@@ -1809,17 +1886,42 @@ def push_group(r):
         assert r.setup('rev-parse', name+'/main') == r.setup('rev-parse', expected)
 
 
-def push_partial(r):
+def push_partial(r, recursive=False):
     seed(r)
     r.setup('config', 'uploadpack.allowFilter', 'true')
     r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
     r.setup('clone', '-q', '--no-local', '--template=', '--filter=blob:none', '--no-checkout', '.', '../lazy')
     r.setup('-C', '../lazy', 'remote', 'set-url', 'origin', '../repo')
     r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
-    yield step('-C', '../lazy', 'push', '--porcelain', '../sink', 'main')
+    flags = ['--recurse-submodules=check'] if recursive else []
+    yield step('-C', '../lazy', 'push', *flags, '--porcelain', '../sink', 'main')
     r.setup('-C', '../lazy', '--no-lazy-fetch', 'cat-file', '-e', 'HEAD:a')
     assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
     r.setup('-C', '../sink', 'fsck', '--full', '--strict')
+
+
+def push_only_rejection(r):
+    seed(r)
+    r.setup('branch', 'back')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    r.setup('remote', 'add', 'up', '../sink')
+    r.setup('push', '-q', 'up', 'main')
+    yield step('push', '--porcelain', '--recurse-submodules=only', 'up', 'back:main', 'main:fresh')
+    assert not r.setup('for-each-ref', 'refs/remotes/up/fresh')
+    assert not r.setup('-C', '../sink', 'for-each-ref', 'refs/heads/fresh')
+
+
+def push_nested(r):
+    seed(r)
+    for name in ('first', 'second', 'last'):
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../'+name)
+        r.setup('remote', 'add', name, '../'+name)
+    r.setup('config', 'remotes.inner', 'first second')
+    r.setup('config', 'remotes.outer', 'inner last')
+    yield step('push', '--porcelain', 'outer', 'main')
+    for name in ('first', 'second', 'last'):
+        assert r.setup('-C', '../'+name, 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
 
 
 def push_selection(r):
@@ -2069,6 +2171,9 @@ if test -f veto; then exit 1; fi
 cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
          'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
+         'push.physical': push_physical, 'push.urls': push_urls, 'push.negotiate': push_negotiate,
+         'push.wrong-name': push_wrong_name, 'push.nested': push_nested, 'push.only-rejection': push_only_rejection,
+         'push.recursive-partial': lambda r: push_partial(r, True),
          'fetch.legacy-unadvertised': legacy_unadvertised,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,

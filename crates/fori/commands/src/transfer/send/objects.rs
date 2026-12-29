@@ -10,17 +10,28 @@ pub(crate) struct Objects<H: HashKind> {
     pub bases: Vec<Id<H>>,
 }
 
-pub(crate) fn objects<'a, H: HashKind>(
-    store: &'a ObjectStore<H>,
-    history: &mut History<'a, H>,
+pub(crate) fn objects<H: HashKind>(
+    store: &ObjectStore<H>,
+    shallow: &[Id<H>],
     tips: &[Id<H>],
     bases: &[Id<H>],
     remote_shallow: &[Id<H>],
+    negotiated: bool,
 ) -> Result<Objects<H>> {
     if tips.is_empty() {
         return Ok(Objects { ids: Vec::new(), bases: Vec::new() });
     }
-    if let ([tip], [base]) = (tips, bases)
+    // Refspecs resolve through replacements, but a pack must contain the
+    // parents and trees named by the actual commits, up to the announced roots.
+    let mut overrides = fori_history::Overrides::default();
+    for &id in shallow {
+        overrides.shallow(id);
+    }
+    let history = &mut History::new(store, overrides);
+    // A negotiated common commit excludes its whole closure, including
+    // identical content at a different path that the linear diff would send.
+    if !negotiated
+        && let ([tip], [base]) = (tips, bases)
         && store.header(tip)?.0 == ObjectKind::Commit
         && store.header(base)?.0 == ObjectKind::Commit
         && let Some(plan) = linear(store, history, *tip, *base)?

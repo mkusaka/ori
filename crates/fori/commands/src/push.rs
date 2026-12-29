@@ -67,6 +67,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
     opts.transport = ctx.colour("transport")?;
     opts.errors = ctx.colour("push")?;
+    let mut signed = !plumbing && ctx.repo.config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or(false);
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -88,6 +89,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
                 opts.receive = Some(OsStr::from_bytes(value));
             }
             b"--atomic" => opts.atomic = true,
+            b"--signed" => signed = true,
+            b"--no-signed" => signed = false,
+            _ if let Some(value) = arg.strip_prefix(b"--signed=") => signed = signing(Some(value))?,
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
             b"--helper-status" if plumbing => opts.helper_status = true,
@@ -130,6 +134,9 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             _ if let Some(lease) = arg.strip_prefix(b"--force-with-lease=") => opts.leases.push(lease),
             _ => return Err(Error::unsupported("push option")),
         }
+    }
+    if signed {
+        return Err(Error::unsupported("signed push certificates"));
     }
     opts.recursion = recurse;
     let mut rest = positional.into_iter();
@@ -180,19 +187,37 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     let mut output = Vec::new();
     let status = match ctx.repo.layout.format {
-        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut output),
-        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut output),
+        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
+        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut output, &mut Vec::new()),
     }?;
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(status)
 }
 
-fn push_targets<H: HashKind>(
-    ctx: &Context<'_>,
+fn signing(value: Option<&[u8]>) -> Result<bool> {
+    if value.is_some_and(|v| v.eq_ignore_ascii_case(b"if-asked")) {
+        return Ok(true);
+    }
+    fori_repo::config_boolean(value)
+}
+
+#[test]
+fn signing_policy_never_downgrades_a_certificate_request() -> Result<()> {
+    assert!(signing(None)?);
+    assert!(signing(Some(b"1"))?);
+    assert!(signing(Some(b"if-asked"))?);
+    assert!(!signing(Some(b"false"))?);
+    assert!(signing(Some(b"sometimes")).is_err());
+    Ok(())
+}
+
+fn push_targets<'a, H: HashKind>(
+    ctx: &'a Context<'_>,
     opts: Options<'_>,
-    requested: Option<&[u8]>,
+    requested: Option<&'a [u8]>,
     specs: Vec<&[u8]>,
     out: &mut Vec<u8>,
+    groups: &mut Vec<&'a [u8]>,
 ) -> Result<ExitStatus> {
     let mut targets = Vec::new();
     if !opts.plumbing
@@ -211,19 +236,33 @@ fn push_targets<H: HashKind>(
     if opts.atomic {
         return Err(Error::invalid("--atomic can only be used when pushing to one remote"));
     }
-    if opts.receive.is_some()
-        || targets
-            .iter()
-            .any(|name| ctx.repo.config.entries().any(|(_, key, _)| key.strip_prefix(b"remotes.") == Some(*name)))
-    {
-        return Err(Error::unsupported("nested push group or custom group receiver"));
+    if opts.receive.is_some() {
+        return Err(Error::unsupported("custom group receiver"));
     }
-    // Preflight every member before publishing any. A disconnected or rejecting
-    // peer fails the group, but does not prevent the other pushes.
-    let mut ready = Vec::with_capacity(targets.len());
+    let group = requested.ok_or_else(|| Error::invalid("missing group name"))?;
+    if groups.len() >= 32 || groups.contains(&group) {
+        return Err(Error::unsupported("cyclic or excessively nested push group"));
+    }
+    groups.push(group);
+    let status = push_many(opts, targets, out, true, |name, opts, out| {
+        push_targets::<H>(ctx, opts, Some(name), specs.clone(), out, groups)
+    });
+    groups.pop();
+    status
+}
+
+// Preflight every destination before publishing any. A disconnected or
+// rejecting peer fails the operation, but does not prevent the other pushes.
+fn push_many<'a, 'b>(
+    opts: Options<'a>,
+    targets: impl IntoIterator<Item = &'b [u8]>,
+    out: &mut Vec<u8>,
+    group: bool,
+    mut send: impl FnMut(&'b [u8], Options<'a>, &mut Vec<u8>) -> Result<ExitStatus>,
+) -> Result<ExitStatus> {
+    let mut ready = Vec::new();
     for name in targets {
-        let options = Options { preview: true, ..opts.clone() };
-        let check = push::<H>(ctx, options, Some(name), specs.clone(), out, &[]);
+        let check = send(name, Options { preview: true, ..opts.clone() }, out);
         if let Err(e) = &check
             && matches!(e.reason(), fori_core::Reason::Unsupported(_))
         {
@@ -231,15 +270,18 @@ fn push_targets<H: HashKind>(
         }
         ready.push((name, check));
     }
+    if opts.preview {
+        return Ok(ExitStatus::Success);
+    }
     let mut result = ExitStatus::Success;
     for (name, check) in ready {
-        if !opts.quiet {
+        if group && !opts.quiet {
             out.extend_from_slice(b"Pushing to ");
             out.extend_from_slice(&transfer::anonymize(name));
             out.push(b'\n');
         }
         let status = match check {
-            Ok(ExitStatus::Success) => push::<H>(ctx, opts.clone(), Some(name), specs.clone(), out, &[]),
+            Ok(ExitStatus::Success) => send(name, opts.clone(), out),
             other => other,
         };
         match status {
@@ -329,22 +371,15 @@ fn push<'a, H: HashKind>(
     ctx: &'a Context<'_>,
     opts: Options<'_>,
     requested: Option<&'a [u8]>,
-    mut specs: Vec<&'a [u8]>,
+    specs: Vec<&'a [u8]>,
     out: &mut Vec<u8>,
     required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
-    let partial = crate::fsck::has_promisor(ctx)?;
-    if partial && (opts.recursion != Recursion::No || opts.preview || opts.depth != 0) {
-        return Err(Error::unsupported("recursive or grouped partial push"));
-    }
-    let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let config = &ctx.repo.config;
     if let Some((_, key, _)) = config.entries().find(|(_, key, _)| key.starts_with(b"branch..")) {
         return Err(Error::invalid(format!("bad config variable '{}'", String::from_utf8_lossy(key))));
     }
-    let store = ctx.objects::<H>()?;
-    let refs = refs::store::<H>(ctx)?;
     let head = revision::head::<H>(layout)?;
     let branch = head.name.strip_prefix(b"refs/heads/");
     let push_key = [b"branch.", branch.unwrap_or_default(), b".pushremote"].concat();
@@ -356,9 +391,41 @@ fn push<'a, H: HashKind>(
         .or_else(|| config.get("remote.pushdefault"));
     let remote = config::fetch_remote(config, Some(layout), requested.or(override_name))?;
     let urls = remote.push_urls(config)?;
-    let [url] = urls.as_slice() else {
-        return Err(Error::unsupported("multiple push URLs"));
-    };
+    if let [url] = urls.as_slice() {
+        return push_url(ctx, opts, &remote, url, specs, out, required);
+    }
+    if urls.is_empty() || opts.plumbing || opts.receive.is_some() {
+        return Err(Error::unsupported("multiple push URLs with plumbing or custom receiver"));
+    }
+    // Keep the named remote's refspecs and tracking rules for every URL.
+    push_many(opts, urls.iter().map(Vec::as_slice), out, false, |url, opts, out| {
+        push_url(ctx, opts, &remote, url, specs.clone(), out, required)
+    })
+}
+
+fn push_url<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: Options<'_>,
+    remote: &config::Remote<'_>,
+    url: &[u8],
+    mut specs: Vec<&[u8]>,
+    out: &mut Vec<u8>,
+    required: &[Id<H>],
+) -> Result<ExitStatus> {
+    let layout = &ctx.repo.layout;
+    let config = &ctx.repo.config;
+    let partial = crate::fsck::has_promisor(ctx)?;
+    if opts.depth != 0 && config.raw("push.gpgsign").map(signing).transpose()?.unwrap_or(false) {
+        return Err(Error::unsupported("signed push certificates"));
+    }
+    if partial && (opts.preview || opts.depth != 0) {
+        return Err(Error::unsupported("partial push in a group or submodule"));
+    }
+    let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
+    let store = ctx.objects::<H>()?;
+    let refs = refs::store::<H>(ctx)?;
+    let head = revision::head::<H>(layout)?;
+    let branch = head.name.strip_prefix(b"refs/heads/");
     let mirror = remote.field(config, b".mirror")?;
     if !opts.plumbing
         && !specs.is_empty()
@@ -369,8 +436,6 @@ fn push<'a, H: HashKind>(
     }
     if !remote.field(config, b".receivepack")?.is_empty()
         || !mirror.is_empty()
-        || config.get("push.gpgsign").is_some()
-        || config.boolean("push.negotiate", false)?
         || config.boolean("push.followtags", false)?
     {
         return Err(Error::unsupported("push configuration"));
@@ -411,6 +476,7 @@ fn push<'a, H: HashKind>(
             return Ok(ExitStatus::Code(129));
         }
     }
+    let negotiate = config.boolean("push.negotiate", false)?;
     let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
@@ -570,11 +636,12 @@ fn push<'a, H: HashKind>(
     if !required.is_empty() {
         children::verify(ctx, required, &rows, &bases)?;
     }
-    let mut selected = None;
     let child_plan = if let Some(specs) = child_specs {
-        let tips: Vec<_> =
-            rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
-        selected = Some(send::objects(&store, &mut history, &tips, &bases, &session.shallow)?);
+        if opts.preview || opts.dry || opts.recursion == Recursion::Only {
+            let tips: Vec<_> =
+                rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
+            send::objects(&store, &shallow, &tips, &bases, &session.shallow, false)?;
+        }
         // A previous nonrecursive push may already have sent the parent
         // commit but not its child. Include up-to-date tips in the check.
         let inspect: Vec<_> = rows
@@ -644,6 +711,44 @@ fn push<'a, H: HashKind>(
         .filter(|r| r.decision.send())
         .map(|r| Update { old: r.change.old, new: r.change.new, name: r.change.name })
         .collect();
+    // A promisor may refuse. Resolve the parent's required blobs before
+    // publishing any child, never during the read-only preview.
+    let mut refreshed = None;
+    let selected = if !opts.dry && opts.recursion != Recursion::Only && !changes.is_empty() {
+        let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
+        let mut negotiated = false;
+        if negotiate && !tips.is_empty() {
+            match negotiate_push(ctx, remote, url, &tips) {
+                Ok(common) => {
+                    negotiated = !common.is_empty();
+                    bases.extend(common);
+                    bases.sort_unstable();
+                    bases.dedup();
+                }
+                Err(e) => eprintln!("warning: {e}\nwarning: push negotiation failed; proceeding anyway with push"),
+            }
+        }
+        let mut objects = match send::objects(&store, &shallow, &tips, &bases, &session.shallow, negotiated) {
+            Ok(objects) => objects,
+            Err(error) => {
+                session.finish().map_err(transfer::transport_error)?;
+                return selection_failure(error, partial);
+            }
+        };
+        if partial {
+            let mut present = Vec::new();
+            store.probe(&objects.bases, &mut present)?;
+            let mut present = present.into_iter();
+            objects.bases.retain(|_| present.next() == Some(true));
+            if transfer::promisor::ensure(ctx, &store, objects.ids.clone())? {
+                refreshed = Some(ctx.objects::<H>()?);
+            }
+        }
+        verify_loose(refreshed.as_ref().unwrap_or(&store), &mut objects.ids)?;
+        Some(objects)
+    } else {
+        None
+    };
     if let Some(plan) = child_plan
         && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
     {
@@ -653,34 +758,14 @@ fn push<'a, H: HashKind>(
             return Ok(ExitStatus::Success);
         }
     }
+    // With --only, a local rejection can prevent child publication. Do not
+    // report or track other parent updates that were never submitted.
+    if opts.recursion == Recursion::Only {
+        rows.retain(|row| matches!(row.decision, Decision::Reject(_)));
+    }
     let reports;
     let mut exit_failed = false;
-    if opts.dry || changes.is_empty() {
-        session.finish().map_err(transfer::transport_error)?;
-    } else {
-        let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
-        let send::Objects { ids, mut bases } = match selected {
-            Some(objects) => objects,
-            None => match send::objects(&store, &mut history, &tips, &bases, &session.shallow) {
-                Ok(objects) => objects,
-                Err(error) => {
-                    session.finish().map_err(transfer::transport_error)?;
-                    return selection_failure(error, partial);
-                }
-            },
-        };
-        // Tree walks select blob IDs without opening them. Fetch the missing
-        // payloads together, but never fetch an optional thin-pack base.
-        let mut refreshed = None;
-        if partial {
-            let mut present = Vec::new();
-            store.probe(&bases, &mut present)?;
-            let mut present = present.into_iter();
-            bases.retain(|_| present.next() == Some(true));
-            if transfer::promisor::ensure(ctx, &store, ids.clone())? {
-                refreshed = Some(ctx.objects::<H>()?);
-            }
-        }
+    if let Some(send::Objects { ids, bases }) = selected {
         let store = refreshed.as_ref().unwrap_or(&store);
         let options = PackOptions {
             thin: opts.thin,
@@ -692,11 +777,15 @@ fn push<'a, H: HashKind>(
         (reports, exit) = session
             .push_outcome(diagnostics, &changes, opts.atomic, push_options, &shallow, |stdin| {
                 let mut writer = io::BufWriter::new(stdin);
-                store.write_pack(&ids, &bases, &options, &mut writer).map_err(|error| match error.reason() {
-                    fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
-                    _ => io::Error::other(error),
+                let (_, stats) = store.write_pack_stats(&ids, &bases, &options, &mut writer).map_err(|error| {
+                    match error.reason() {
+                        fori_core::Reason::Io { source, .. } => io::Error::new(source.kind(), error),
+                        _ => io::Error::other(error),
+                    }
                 })?;
-                writer.flush()
+                writer.flush()?;
+                fori_core::trace::number("pack-objects", "write_pack_file/wrote", stats.objects);
+                Ok(())
             })
             .map_err(transfer::transport_error)?;
         // A failing wrapper can still have forwarded the full receive-pack
@@ -710,6 +799,8 @@ fn push<'a, H: HashKind>(
             };
         }
         rows = rewritten(rows, &reports.rewrites)?;
+    } else {
+        session.finish().map_err(transfer::transport_error)?;
     }
     if !opts.dry && !opts.plumbing {
         // --atomic applies to receive-pack. Each local tracking update has
@@ -773,6 +864,44 @@ fn push<'a, H: HashKind>(
         }
     }
     Ok(result)
+}
+
+// Never send loose contents under a mismatched name. Leave the missing link
+// for receive-pack to assess per ref, including its own strict fsck policy.
+fn verify_loose<H: HashKind>(store: &ObjectStore<H>, ids: &mut Vec<Id<H>>) -> Result<()> {
+    let packed = store.pack_membership()?;
+    let mut reader = store.reader();
+    let mut missing = std::collections::HashSet::new();
+    for id in ids.iter() {
+        if !packed(id)?
+            && let Err(error) = reader.stream(id, &mut io::sink())
+        {
+            if !matches!(error.reason(), fori_core::Reason::Corrupt(reason) if reason.ends_with(": hash-path mismatch"))
+            {
+                return Err(error);
+            }
+            eprintln!("error: {id}: {error}");
+            missing.insert(*id);
+        }
+    }
+    if !missing.is_empty() {
+        ids.retain(|id| !missing.contains(id));
+    }
+    Ok(())
+}
+
+fn negotiate_push<H: HashKind>(
+    ctx: &Context<'_>,
+    remote: &config::Remote<'_>,
+    url: &[u8],
+    outgoing: &[Id<H>],
+) -> Result<std::collections::BTreeSet<Id<H>>> {
+    let config = &ctx.repo.config;
+    let mut tips = remote.field(config, b".negotiationrestrict")?;
+    let outgoing = if tips.is_empty() { outgoing } else { &[] };
+    tips.extend(remote.field(config, b".negotiationinclude")?);
+    // Probe the actual push endpoint, not the fetch URL of a split remote.
+    transfer::negotiate::probe(ctx, &config::Remote::new(url, url.to_vec()), &tips, outgoing)
 }
 
 fn selection_failure(error: Error, partial: bool) -> Result<ExitStatus> {
