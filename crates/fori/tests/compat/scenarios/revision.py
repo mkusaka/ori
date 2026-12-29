@@ -348,6 +348,7 @@ def explicit_child(r):
     r.cwd = r.root / path
     r.env.update(GIT_DIR=str(r.cwd / '.git'), GIT_WORK_TREE=str(r.cwd), GIT_INDEX_FILE=str(r.cwd / '.git/index'))
     yield step('rev-parse', '--show-superproject-working-tree')
+    yield step('rev-parse', '--path-format=relative', '--show-superproject-working-tree')
     for key in ('GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE'):
         del r.env[key]
     r.cwd = r.root
@@ -521,6 +522,28 @@ def separate_common(r):
     r.setup('init', '-q', '--separate-git-dir=../admin')
     yield step('rev-parse', '--git-common-dir')
     yield step('rev-parse', '--path-format=relative', '--git-common-dir')
+    yield step('rev-parse', '--git-path', 'index', '--git-path', 'objects/pack')
+
+
+def git_path_formats(r):
+    r.write('sub/file', b'work\n')
+    (r.root / 'link').symlink_to('sub')
+    (r.root / 'dangling').symlink_to('missing/dir')
+    yield step('rev-parse', '--git-path', '/index', '--git-path', 'objects//pack/')
+    yield step('--git-dir=' + str(r.root / '.git'), 'rev-parse', '--git-path', 'HEAD')
+    for mode in ('absolute', 'relative'):
+        fmt = '--path-format=' + mode
+        yield step('-C', 'sub', 'rev-parse', fmt, '--git-path', 'objects/missing/../pack//', '--git-path', './config')
+        for hooks in ('link', 'dangling'):
+            yield step('-c', 'core.hooksPath=' + hooks, 'rev-parse', fmt, '--git-path', 'hooks/pre-commit')
+    r.env['GIT_INDEX_FILE'] = str(r.root / 'custom-index')
+    r.env['GIT_OBJECT_DIRECTORY'] = str(r.root / '.git/objects')
+    yield step('rev-parse', '--git-path', 'index', '--git-path', 'objects/info')
+    del r.env['GIT_INDEX_FILE'], r.env['GIT_OBJECT_DIRECTORY']
+    yield step('rev-parse', '--git-path', 'index', '--path-format=unknown')
+    yield step('rev-parse', '--git-path', 'index', '--git-path')
+    (r.root / 'sub/.git').symlink_to('../.git')
+    yield step('-C', 'sub', 'rev-parse', '--git-common-dir', '--git-path', 'index')
 
 
 def pseudo_count(r):
@@ -844,6 +867,7 @@ cases = {
     'revision.bitmap-damage': bitmap_damage,
     'revision.pseudo-count': pseudo_count,
     'revision.separate-common': separate_common,
+    'revision.git-path-formats': git_path_formats,
     'revision.partial-walk': partial_walk,
     'revision.filters': filters,
     'revision.search': search,

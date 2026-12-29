@@ -1,5 +1,6 @@
 //! Layout queries do not open the object store. Verification delays output until the last argument.
 pub(super) mod parseopt;
+mod paths;
 use crate::{
     Context, ExitStatus,
     revision::{self, ambiguity::Hint},
@@ -207,27 +208,40 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 ctx.repo.layout.prefix = prefix.to_vec();
                 output_prefix = Some(prefix);
             }
-            b"--path-format" => return Err(Error::invalid("--path-format requires an argument")),
+            b"--path-format" => {
+                ctx.out.write_all(&output).map_err(crate::output_error)?;
+                return Err(Error::invalid("--path-format requires an argument"));
+            }
             b"--path-format=absolute" => absolute = Some(true),
             b"--path-format=relative" => absolute = Some(false),
+            value if let Some(mode) = value.strip_prefix(b"--path-format=") => {
+                ctx.out.write_all(&output).map_err(crate::output_error)?;
+                return Err(Error::invalid(format!(
+                    "unknown argument to --path-format: {}",
+                    String::from_utf8_lossy(mode)
+                )));
+            }
             b"--symbolic" => names = Names::Symbolic,
             b"--symbolic-full-name" => names = Names::Full,
             b"--abbrev-ref" | b"--abbrev-ref=strict" => names = Names::Abbrev,
-            b"--git-common-dir" => {
-                // commondir is resolved against the gitfile's target, not cwd.
-                let common = ctx.repo.local_env("GIT_COMMON_DIR");
-                let resolved = common.as_deref().map_or_else(
-                    || {
-                        layout.git_dir != layout.common_dir
-                            || layout.worktree.as_ref().is_some_and(|root| root.join(".git").is_file())
-                            || ctx.git_dir.as_deref().is_some_and(|p| Path::new(p).is_absolute())
-                    },
-                    |p| Path::new(p).is_absolute(),
-                );
-                if absolute.unwrap_or(resolved) {
-                    line(layout.common_dir.as_os_str().as_bytes());
+            b"--git-common-dir" | b"--git-path" => {
+                let path = if arg == "--git-path" {
+                    let Some(name) = args.next() else {
+                        ctx.out.write_all(&output).map_err(crate::output_error)?;
+                        return Err(Error::invalid("--git-path requires an argument"));
+                    };
+                    Some(name.as_bytes())
                 } else {
-                    line(&relative(&ctx.cwd, &layout.common_dir));
+                    None
+                };
+                match paths::display(ctx, path, absolute) {
+                    Ok(value) => line(&value),
+                    Err(error) => {
+                        if matches!(error.reason(), fori_core::Reason::Invalid(_) | fori_core::Reason::Io { .. }) {
+                            ctx.out.write_all(&output).map_err(crate::output_error)?;
+                        }
+                        return Err(error);
+                    }
                 }
             }
             b"--shared-index-path" => {
@@ -254,75 +268,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--git-dir" if absolute == Some(false) => line(&relative(&ctx.cwd, &layout.git_dir)),
             b"--local-env-vars" if !end => line(LOCAL_ENV.trim_ascii_end()),
             b"--resolve-git-dir" if !end => line(git_dir(&ctx.cwd, args.next())?.as_os_str().as_bytes()),
-            b"--git-path" => {
-                let path = args.next().ok_or_else(|| Error::invalid("--git-path requires an argument"))?;
-                if let Some(rest) = path.as_bytes().strip_prefix(b"hooks")
-                    && (rest.is_empty() || rest.starts_with(b"/"))
-                    && let Some(hooks) = ctx.repo.config.path("core.hookspath")?
-                {
-                    // Git substitutes the configured prefix verbatim before path formatting.
-                    let mut raw = hooks.into_os_string();
-                    raw.push(std::ffi::OsStr::from_bytes(rest));
-                    let base = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
-                    let target = base.join(&raw);
-                    if absolute == Some(true) {
-                        let clean: std::path::PathBuf = target.components().collect();
-                        line(clean.as_os_str().as_bytes());
-                    } else if absolute.is_none() && Path::new(&raw).is_absolute() {
-                        line(raw.as_bytes());
-                    } else {
-                        line(&relative(&ctx.cwd, &target));
-                    }
-                    continue;
-                }
-                let common = std::env::var_os("GIT_COMMON_DIR");
-                if Path::new(path) == Path::new("info/grafts")
-                    && let Some(grafts) = std::env::var_os("GIT_GRAFT_FILE")
-                {
-                    let base = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
-                    let target = base.join(&grafts);
-                    if absolute.unwrap_or(Path::new(&grafts).is_absolute()) {
-                        line(target.as_os_str().as_bytes());
-                    } else {
-                        line(&relative(&ctx.cwd, &target));
-                    }
-                    continue;
-                }
-                let target = match path.as_bytes() {
-                    b"index" => layout.index_file.clone(),
-                    b"objects" => layout.objects_dir.clone(),
-                    p if p.starts_with(b"objects/") => layout
-                        .objects_dir
-                        .join(std::ffi::OsStr::from_bytes(p.strip_prefix(b"objects/").unwrap_or_default())),
-                    _ if shared_path(path.as_bytes()) => layout.common_dir.join(path),
-                    _ => layout.git_dir.join(path),
-                };
-                // Linked worktrees resolve the gitfile before constructing
-                // paths. Only an explicit relative format rebases them.
-                let linked = layout.git_dir != layout.common_dir && common.is_none();
-                let absolute_common =
-                    common.as_ref().is_some_and(|dir| Path::new(dir).is_absolute()) && shared_path(path.as_bytes());
-                let resolved = if path == "index" {
-                    ctx.repo.local_env("GIT_INDEX_FILE").map_or_else(
-                        || {
-                            layout.worktree.as_ref().is_some_and(|root| root.join(".git").is_file())
-                                || ctx.git_dir.as_ref().is_some_and(|dir| Path::new(dir).is_absolute())
-                        },
-                        |index| Path::new(&index).is_absolute(),
-                    )
-                } else {
-                    linked || absolute_common
-                };
-                if absolute.unwrap_or(resolved) {
-                    line(target.as_os_str().as_bytes());
-                } else {
-                    let mut result = relative(&ctx.cwd, &target);
-                    if path.as_bytes().ends_with(b"/") && !result.ends_with(b"/") {
-                        result.push(b'/');
-                    }
-                    line(&result);
-                }
-            }
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
                 verify = true;
                 short = Some(bytes.strip_prefix(b"--short=").map(revision::number).transpose()?);
@@ -375,7 +320,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
             b"--show-superproject-working-tree" => {
                 if let Some(root) = superproject(ctx)? {
-                    line(root.as_os_str().as_bytes());
+                    if absolute == Some(false) {
+                        line(&relative(&ctx.cwd, &root));
+                    } else {
+                        line(root.as_os_str().as_bytes());
+                    }
                 }
             }
             b"--is-bare-repository" => {
