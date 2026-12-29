@@ -170,6 +170,10 @@ pub(super) fn alias<'a>(name: &OsStr, args: impl Iterator<Item = &'a OsStr>, she
     });
 }
 
+pub(super) fn alias_query() {
+    with(|s| s.name("_run_git_alias_"));
+}
+
 pub(super) fn legacy(message: std::fmt::Arguments<'_>) {
     with(|s| {
         if s.legacy.on() {
@@ -628,7 +632,7 @@ impl Session {
                     _ => self.argv(prepared()),
                 };
                 if self.legacy.on() {
-                    if class == "dashed" {
+                    if matches!(class, "dashed" | "git_alias") {
                         self.legacy.lines.push(format!("{}trace: exec: {words}\n", legacy_prefix(self.legacy.brief)));
                     }
                     self.legacy
@@ -651,6 +655,26 @@ impl Session {
                 let _ = write!(perf, " argv:[{words}]");
                 let _ = write!(fields, ",\"use_shell\":{shell},\"argv\":{argv}");
                 self.record("child_start", &format!("child_start[{id}] {words}"), &perf, &fields, self.timed());
+                if matches!(class, "git_alias" | "shell_alias") {
+                    // Shared append destinations must see the resolver before the
+                    // child. Directory targets get one complete file per session.
+                    for (key, stream) in [
+                        ("GIT_TRACE2", &mut self.normal),
+                        ("GIT_TRACE2_PERF", &mut self.perf),
+                        ("GIT_TRACE2_EVENT", &mut self.event),
+                        ("GIT_TRACE", &mut self.legacy),
+                    ] {
+                        let path = &stream.target;
+                        if !stream.on() || Path::new(path).is_dir() || target::socket_path(path).is_some() {
+                            continue;
+                        }
+                        if let Err(e) = target::publish_with_discard(path, "", 0, &stream.lines, || None) {
+                            destination_error(key, path, e, key != "GIT_TRACE", self.debug);
+                            stream.target.clear();
+                        }
+                        stream.lines.clear();
+                    }
+                }
             }
             Event::ChildExit { id, pid, code, start } => {
                 let t = start.elapsed().as_secs_f64();

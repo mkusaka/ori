@@ -12,9 +12,9 @@ fn main() -> ExitCode {
         for (word, arg) in words.iter_mut().zip(args) {
             *word = arg;
         }
-        fori_commands::run(words)
+        fori_commands::run_cli(words)
     } else {
-        fori_commands::run(&args.collect::<Vec<_>>())
+        fori_commands::run_cli(&args.collect::<Vec<_>>())
     };
     ExitCode::from(status.code())
 }

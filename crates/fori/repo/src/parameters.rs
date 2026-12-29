@@ -41,12 +41,16 @@ fn pair(c: &mut Config, id: usize, key: &[u8], value: Option<&[u8]>) -> Result<(
     c.push(id, &key, value);
     Ok(())
 }
-fn assignment(c: &mut Config, id: usize, arg: &[u8]) -> Result<()> {
+pub(crate) fn split_assignment(arg: &[u8]) -> (&[u8], Option<&[u8]>) {
     // --config-env can carry '=' in both halves. Its in-memory separator
     // cannot occur in an argv element or environment value.
     let separator = if arg.contains(&0) { 0 } else { b'=' };
     let mut parts = arg.splitn(2, |b| *b == separator);
-    pair(c, id, parts.next().ok_or_else(invalid)?, parts.next())
+    (parts.next().unwrap_or_default(), parts.next())
+}
+fn assignment(c: &mut Config, id: usize, arg: &[u8]) -> Result<()> {
+    let (key, value) = split_assignment(arg);
+    pair(c, id, key, value)
 }
 fn parameters(c: &mut Config, id: usize, mut input: &[u8]) -> Result<()> {
     while !input.is_empty() {
@@ -70,7 +74,7 @@ fn command_error(message: &str) -> Error {
     Error::invalid("unable to parse command-line config")
 }
 
-pub(crate) fn command(args: &[OsString]) -> Result<Config> {
+pub fn command(args: &[OsString]) -> Result<Config> {
     let mut c = Config::default();
     let count = env::var_os("GIT_CONFIG_COUNT").filter(|v| !v.is_empty());
     let values = env::var_os("GIT_CONFIG_PARAMETERS");

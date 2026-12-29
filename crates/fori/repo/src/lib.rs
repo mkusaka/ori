@@ -2,6 +2,7 @@
 #![forbid(unsafe_code)]
 mod attributes;
 mod child;
+pub use child::parameters as child_parameters;
 mod config;
 mod date;
 pub use date::{parse as parse_date, unit_seconds};
@@ -24,6 +25,7 @@ pub use wildmatch::Pattern;
 mod discover;
 mod parameters;
 pub use discover::{DiscoverOptions, Layout, RefStorage, Repository};
+pub use parameters::command as command_config;
 mod parse;
 mod pathspec;
 mod precompose;

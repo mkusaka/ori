@@ -19,7 +19,7 @@ fn quote(out: &mut Vec<u8>, value: &[u8]) {
     }
     out.push(b'\'')
 }
-pub(crate) fn parameters(args: &[OsString]) -> Option<OsString> {
+pub fn parameters(args: &[OsString]) -> Option<OsString> {
     if args.is_empty() {
         return None;
     }
@@ -28,10 +28,10 @@ pub(crate) fn parameters(args: &[OsString]) -> Option<OsString> {
         if !out.is_empty() {
             out.push(b' ')
         }
-        let mut pair = arg.as_bytes().splitn(2, |c| *c == b'=');
-        quote(&mut out, pair.next().unwrap_or_default());
+        let (key, value) = crate::parameters::split_assignment(arg.as_bytes());
+        quote(&mut out, key);
         out.push(b'=');
-        if let Some(v) = pair.next() {
+        if let Some(v) = value {
             quote(&mut out, v)
         }
     }

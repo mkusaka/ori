@@ -94,10 +94,12 @@ refusals, not instructions to invoke another Git client.
   `GIT_TRACE2`, `GIT_TRACE2_PERF` and `GIT_TRACE2_EVENT` are diagnostic
   streams. Trace2 destinations and selectors use system/global `trace2.*`
   settings or the corresponding environment variables. The command buffers
-  records until it rules out refusal. External helpers write independently;
-  cross-process order can differ. Timing, Rust source locations, internal
-  dispatch, region coverage and child counts differ. In-process aliases and
-  threaded checkout do not start Git children. Ancestors are reported only
+  records until it rules out refusal. The standalone client runs simple
+  `version` and single-name `check-ref-format` aliases in a child of its own.
+  Other built-in aliases and embedded drivers run in process. Shell and query
+  aliases flush shared trace files before spawning; ordering can differ on
+  sockets and with external helpers. Timing, Rust source locations, internal
+  dispatch, region coverage and child counts differ. Ancestors are reported only
   with readable Linux procfs. Signals, comprehensive ref iteration and some
   operation-specific metrics are not traced.
   `GIT_TRACE_WORKING_TREE_ENCODING` dumps clean conversion bytes, including
