@@ -26,7 +26,7 @@ use std::{
 mod children;
 use children::{Recursion, parse as push_recursion};
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Options<'a> {
     recursion: Recursion,
     preview: bool,
@@ -152,19 +152,104 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     if plumbing && specs.is_empty() && !opts.all {
         specs.push(b":");
     }
+    if !plumbing {
+        if requested == Some(b"") {
+            return Err(Error::invalid("bad repository ''"));
+        }
+        if opts.delete && opts.tags {
+            return Err(Error::invalid("options '--delete' and '--tags' cannot be used together"));
+        }
+        if opts.all && opts.tags {
+            return Err(Error::invalid("options '--tags' and '--all/--branches' cannot be used together"));
+        }
+        if opts.all && opts.delete {
+            return Err(Error::invalid("options '--delete' and '--all/--branches' cannot be used together"));
+        }
+        if opts.delete && specs.is_empty() {
+            return Err(Error::invalid("--delete doesn't make sense without any refs"));
+        }
+        if opts.all && !specs.is_empty() {
+            return Err(Error::invalid("--all can't be combined with refspecs"));
+        }
+    }
     if opts.mirror && (opts.all || opts.delete || opts.tags || !specs.is_empty() || opts.recursion != Recursion::No) {
         return Err(Error::unsupported("mirror push with other selections or recursion"));
     }
-    if opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty()) {
+    if plumbing && (opts.delete && (opts.tags || specs.is_empty()) || opts.all && (opts.tags || !specs.is_empty())) {
         return Ok(ExitStatus::Usage);
     }
     let mut output = Vec::new();
     let status = match ctx.repo.layout.format {
-        Format::Sha1 => push::<Sha1>(ctx, opts, requested, specs, &mut output, &[]),
-        Format::Sha256 => push::<Sha256>(ctx, opts, requested, specs, &mut output, &[]),
+        Format::Sha1 => push_targets::<Sha1>(ctx, opts, requested, specs, &mut output),
+        Format::Sha256 => push_targets::<Sha256>(ctx, opts, requested, specs, &mut output),
     }?;
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(status)
+}
+
+fn push_targets<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: Options<'_>,
+    requested: Option<&[u8]>,
+    specs: Vec<&[u8]>,
+    out: &mut Vec<u8>,
+) -> Result<ExitStatus> {
+    let mut targets = Vec::new();
+    if !opts.plumbing
+        && let Some(name) = requested
+    {
+        for (_, key, value) in ctx.repo.config.entries() {
+            if key.strip_prefix(b"remotes.") == Some(name) {
+                let list = value.ok_or_else(|| Error::invalid("remote group requires a value"))?;
+                targets.extend(list.split(|b| matches!(b, b' ' | b'\t' | b'\n')).filter(|s| !s.is_empty()));
+            }
+        }
+    }
+    if targets.len() <= 1 {
+        return push::<H>(ctx, opts, targets.first().copied().or(requested), specs, out, &[]);
+    }
+    if opts.atomic {
+        return Err(Error::invalid("--atomic can only be used when pushing to one remote"));
+    }
+    if opts.receive.is_some()
+        || targets
+            .iter()
+            .any(|name| ctx.repo.config.entries().any(|(_, key, _)| key.strip_prefix(b"remotes.") == Some(*name)))
+    {
+        return Err(Error::unsupported("nested push group or custom group receiver"));
+    }
+    // Preflight every member before publishing any. A disconnected or rejecting
+    // peer fails the group, but does not prevent the other pushes.
+    let mut ready = Vec::with_capacity(targets.len());
+    for name in targets {
+        let options = Options { preview: true, ..opts.clone() };
+        let check = push::<H>(ctx, options, Some(name), specs.clone(), out, &[]);
+        if let Err(e) = &check
+            && matches!(e.reason(), fori_core::Reason::Unsupported(_))
+        {
+            return check;
+        }
+        ready.push((name, check));
+    }
+    let mut result = ExitStatus::Success;
+    for (name, check) in ready {
+        if !opts.quiet {
+            out.extend_from_slice(b"Pushing to ");
+            out.extend_from_slice(&transfer::anonymize(name));
+            out.push(b'\n');
+        }
+        let status = match check {
+            Ok(ExitStatus::Success) => push::<H>(ctx, opts.clone(), Some(name), specs.clone(), out, &[]),
+            other => other,
+        };
+        match status {
+            Ok(ExitStatus::Success) => continue,
+            Err(e) => eprintln!("error: {e}"),
+            Ok(_) => (),
+        }
+        result = ExitStatus::Failure;
+    }
+    Ok(result)
 }
 
 struct Row<'a, H: HashKind> {
@@ -249,8 +334,9 @@ fn push<'a, H: HashKind>(
     required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
-    if layout.partial_clone.is_some() {
-        return Err(Error::unsupported("partial push"));
+    let partial = crate::fsck::has_promisor(ctx)?;
+    if partial && (opts.recursion != Recursion::No || opts.preview || opts.depth != 0) {
+        return Err(Error::unsupported("recursive or grouped partial push"));
     }
     let shallow = transfer::shallow::read::<H>(&layout.common_dir.join("shallow"))?;
     let config = &ctx.repo.config;
@@ -273,8 +359,16 @@ fn push<'a, H: HashKind>(
     let [url] = urls.as_slice() else {
         return Err(Error::unsupported("multiple push URLs"));
     };
+    let mirror = remote.field(config, b".mirror")?;
+    if !opts.plumbing
+        && !specs.is_empty()
+        && let Some(value) = mirror.last()
+        && fori_repo::config_boolean(Some(value))?
+    {
+        return Err(Error::invalid("--mirror can't be combined with refspecs"));
+    }
     if !remote.field(config, b".receivepack")?.is_empty()
-        || !remote.field(config, b".mirror")?.is_empty()
+        || !mirror.is_empty()
         || config.get("push.gpgsign").is_some()
         || config.boolean("push.negotiate", false)?
         || config.boolean("push.followtags", false)?
@@ -321,7 +415,7 @@ fn push<'a, H: HashKind>(
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
     let advice = ctx.colour("advice")?;
-    if opts.verbosity > 0 {
+    if opts.verbosity > 0 && !opts.preview {
         eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
     }
     let peer = transfer::open_push(config, &ctx.cwd, url, opts.receive, opts.verbosity)?;
@@ -519,6 +613,11 @@ fn push<'a, H: HashKind>(
             return Ok(ExitStatus::Failure);
         }
     }
+    if rows.is_empty() && advertised.is_empty() {
+        session.finish().map_err(transfer::transport_error)?;
+        eprintln!("No refs in common and none specified; doing nothing.\nPerhaps you should specify a branch.");
+        return Ok(if opts.plumbing { ExitStatus::Fatal } else { ExitStatus::Failure });
+    }
     if opts.atomic
         && let Some(rejection) = rows.iter().find(|r| matches!(r.decision, Decision::Reject(_)))
     {
@@ -555,16 +654,28 @@ fn push<'a, H: HashKind>(
         }
     }
     let reports;
-    let mut unpack_failed = false;
     let mut exit_failed = false;
     if opts.dry || changes.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
     } else {
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
-        let send::Objects { ids, bases } = match selected {
+        let send::Objects { ids, mut bases } = match selected {
             Some(objects) => objects,
             None => send::objects(&store, &mut history, &tips, &bases, &session.shallow)?,
         };
+        // Tree walks select blob IDs without opening them. Fetch the missing
+        // payloads together, but never fetch an optional thin-pack base.
+        let mut refreshed = None;
+        if partial {
+            let mut present = Vec::new();
+            store.probe(&bases, &mut present)?;
+            let mut present = present.into_iter();
+            bases.retain(|_| present.next() == Some(true));
+            if transfer::promisor::ensure(ctx, &store, ids.clone())? {
+                refreshed = Some(ctx.objects::<H>()?);
+            }
+        }
+        let store = refreshed.as_ref().unwrap_or(&store);
         let options = PackOptions {
             thin: opts.thin,
             compression: storage.pack_compression,
@@ -584,16 +695,12 @@ fn push<'a, H: HashKind>(
             .map_err(transfer::transport_error)?;
         // A failing wrapper can still have forwarded the full receive-pack
         // report. Keep those decisions for tracking, never retry the push.
-        exit_failed = exit.is_err();
+        exit_failed = exit.is_err() || reports.unpack_failed;
         for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
             row.refusal = match status {
                 Status::Accepted => None,
                 Status::Missing => Some(Refusal::Missing),
-                Status::Rejected(reason) => Some(Refusal::Rejected(reason)),
-                Status::UnpackFailed(reason) => {
-                    unpack_failed = true;
-                    Some(Refusal::Rejected(reason))
-                }
+                Status::Rejected(reason) | Status::UnpackFailed(reason) => Some(Refusal::Rejected(reason)),
             };
         }
         rows = rewritten(rows, &reports.rewrites)?;
@@ -626,7 +733,7 @@ fn push<'a, H: HashKind>(
     let result = report(minimum, &store, &transfer::anonymize(url), &rows, &opts, out, exit_failed)?;
     // Git transport.c: a per-ref hook rejection completes the protocol;
     // an unpack failure does not get the final porcelain marker.
-    if opts.porcelain && !unpack_failed && !exit_failed {
+    if opts.porcelain && !exit_failed {
         out.extend_from_slice(b"Done\n");
     }
     if opts.plumbing {

@@ -1595,6 +1595,49 @@ def push_late_exit(r):
     r.setup('-C', '../peer', 'fsck', '--full', '--strict')
 
 
+def push_group(r):
+    seed(r)
+    for name in ('first', 'last'):
+        r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../'+name)
+        r.setup('remote', 'add', name, '../'+name)
+    r.setup('remote', 'add', 'missing', '../missing')
+    r.setup('config', 'remotes.pair', 'first last')
+    yield step('push', '--atomic', 'pair', 'main')
+    yield step('push', '--porcelain', 'pair', 'main')
+    r.setup('commit', '-qm', 'next', '--allow-empty')
+    r.write('../first/hooks/pre-receive', b'#!/bin/sh\nexit 1\n').chmod(0o755)
+    r.setup('config', 'remotes.all', 'first missing last')
+    yield step('push', '--porcelain', 'all', 'main')
+    for name, expected in [('first', 'HEAD^'), ('last', 'HEAD')]:
+        assert r.setup('-C', '../'+name, 'rev-parse', 'main') == r.setup('rev-parse', expected)
+        assert r.setup('rev-parse', name+'/main') == r.setup('rev-parse', expected)
+
+
+def push_partial(r):
+    seed(r)
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    r.setup('clone', '-q', '--no-local', '--template=', '--filter=blob:none', '--no-checkout', '.', '../lazy')
+    r.setup('-C', '../lazy', 'remote', 'set-url', 'origin', '../repo')
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    yield step('-C', '../lazy', 'push', '--porcelain', '../sink', 'main')
+    r.setup('-C', '../lazy', '--no-lazy-fetch', 'cat-file', '-e', 'HEAD:a')
+    assert r.setup('-C', '../sink', 'rev-parse', 'main') == r.setup('rev-parse', 'HEAD')
+    r.setup('-C', '../sink', 'fsck', '--full', '--strict')
+
+
+def push_selection(r):
+    seed(r)
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, '../sink')
+    yield step('push', '--porcelain', '../sink', ':')
+    yield step('send-pack', '--helper-status', '../sink', ':')
+    for args in [('main',), ('--tags',), ('--delete', 'main')]:
+        yield step('push', '../sink', '--all', *args)
+    yield step('push', '', 'main')
+    yield step('push', '../sink', 'main:other')
+    yield step('push', '--porcelain', '../sink', ':')
+
+
 def push_defaults(r):
     seed(r)
     r.setup('init', '-q', '--bare', '--template=', '--object-format='+r.algo, '../new-peer')
@@ -1829,6 +1872,7 @@ if test -f veto; then exit 1; fi
 
 cases = {'init.storage': object_storage, 'init.environment': init_environment, 'init.formats': init_repo, 'init.templates': init_templates, 'clone.local': clone_repo, 'clone.phases': clone_phases, 'clone.bundle': clone_bundle, 'fetch.bundle': fetch_bundle, 'fetch.linked-bundle': linked_bundle, 'clone.worktree': clone_worktree, 'clone.ssh-arguments': clone_ssh_arguments, 'clone.ssh': lambda r: clone_repo(r, ssh=True),
          'push.refmaps': push_refmaps, 'push.tracking-lease': push_tracking_lease,
+         'push.group': push_group, 'push.partial': push_partial, 'push.selection': push_selection,
          'fetch.legacy-unadvertised': legacy_unadvertised,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
          'push.mirror': push_mirror, 'push.late-exit': push_late_exit, 'transfer.disconnect': transfer_disconnect, 'push.shallow': push_shallow,

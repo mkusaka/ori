@@ -61,6 +61,7 @@ impl<H: HashKind> Rewrite<H> {
 }
 
 pub struct Reports<H: HashKind> {
+    pub unpack_failed: bool,
     pub statuses: Vec<Status>,
     pub rewrites: HashMap<usize, Vec<Rewrite<H>>>,
 }
@@ -95,21 +96,25 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
             continue;
         }
         let (name, status) = if let Some(name) = reply.strip_prefix(b"ok ") {
-            if failed {
-                return Err(invalid("remote accepted update after failed unpack"));
-            }
+            // receive-report can change the unpack result independently of each ref.
             (name, Status::Accepted)
         } else if let Some(reason) = reply.strip_prefix(b"ng ") {
             let mut fields = reason.splitn(2, |&b| b == b' ');
             let name = fields.next().ok_or_else(|| invalid("missing rejected reference"))?;
-            let text = fields.next().ok_or_else(|| invalid("missing refusal reason"))?;
+            let text = fields.next().unwrap_or(b"failed");
             (name, if failed { Status::UnpackFailed(text.to_vec()) } else { Status::Rejected(text.to_vec()) })
         } else {
             return Err(invalid("invalid push status"));
         };
         let index = *positions.get(name).ok_or_else(|| invalid("unexpected push status"))?;
         let slot = results.get_mut(index).ok_or_else(|| invalid("unexpected push status"))?;
-        if slot.is_some() && !(v2 && *slot == Some(Status::Accepted) && status == Status::Accepted) {
+        if let Some(previous) = slot.as_ref()
+            && !matches!(
+                (previous, &status),
+                (Status::Rejected(_), Status::Rejected(_)) | (Status::UnpackFailed(_), Status::UnpackFailed(_))
+            )
+            && !(v2 && *previous == Status::Accepted && status == Status::Accepted)
+        {
             return Err(invalid("conflicting push status"));
         }
         current = (status == Status::Accepted).then_some(index);
@@ -117,7 +122,7 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
         *slot = Some(status);
     }
     let statuses = results.into_iter().map(|s| s.unwrap_or(Status::Missing)).collect();
-    Ok(Reports { statuses, rewrites })
+    Ok(Reports { unpack_failed: failed, statuses, rewrites })
 }
 
 impl<H: HashKind> Session<H> {
@@ -157,7 +162,11 @@ impl<H: HashKind> Session<H> {
         atomic: bool,
         write_pack: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> io::Result<Vec<Status>> {
-        Ok(self.push_reports(diagnostics, changes, atomic, write_pack)?.statuses)
+        let reports = self.push_reports(diagnostics, changes, atomic, write_pack)?;
+        if reports.unpack_failed && reports.statuses.iter().all(|s| *s == Status::Accepted) {
+            return Err(io::Error::other("remote unpack failed"));
+        }
+        Ok(reports.statuses)
     }
 
     pub fn push_reports(
@@ -202,7 +211,10 @@ impl<H: HashKind> Session<H> {
             return Err(invalid("the receiving end does not support push options"));
         }
         if changes.is_empty() {
-            return Ok((Reports { statuses: Vec::new(), rewrites: HashMap::new() }, self.finish()));
+            return Ok((
+                Reports { unpack_failed: false, statuses: Vec::new(), rewrites: HashMap::new() },
+                self.finish(),
+            ));
         }
         self.check_push(atomic, changes.iter().any(|c| c.new.is_null()))?;
         let mut commands = Vec::new();
@@ -296,7 +308,7 @@ impl<H: HashKind> Session<H> {
             report(input, changes, self.caps.report_v2)?
         };
         if let Some(error) = interrupted
-            && !statuses.statuses.iter().any(|status| matches!(status, Status::UnpackFailed(_)))
+            && !statuses.unpack_failed
         {
             return Err(io::Error::other(error));
         }
@@ -331,6 +343,26 @@ mod tests {
         };
         assert!(first.forced && first.name.as_deref() == Some(b"refs/heads/first"));
         assert!(second.name.is_none() && second.new.is_some() && !second.forced);
+        Ok(())
+    }
+
+    #[test]
+    fn receive_report_rejections_and_unpack_result() -> io::Result<()> {
+        let changes = [Update { old: Id::<Sha1>::null(), new: Id::null(), name: b"refs/heads/a" }];
+        for (lines, status, failed) in [
+            ("unpack ok\nng refs/heads/a\n", Status::Rejected(b"failed".to_vec()), false),
+            ("unpack ok\nng refs/heads/a first\nng refs/heads/a second\n", Status::Rejected(b"second".to_vec()), false),
+            ("unpack error\nok refs/heads/a\n", Status::Accepted, true),
+        ] {
+            let mut wire = Vec::new();
+            for line in lines.split_inclusive('\n') {
+                Packet::Data(line.as_bytes()).encode(&mut wire)?;
+            }
+            Packet::Flush.encode(&mut wire)?;
+            let result = report(wire.as_slice(), &changes, true)?;
+            assert_eq!(result.statuses, [status]);
+            assert_eq!(result.unpack_failed, failed);
+        }
         Ok(())
     }
 
