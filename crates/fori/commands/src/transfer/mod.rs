@@ -187,6 +187,12 @@ pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
     open_upload(config, cwd, url, None, None)
 }
 
+// RUN_SETUP changes directory only inside the discovered worktree. Keep the
+// original cwd for bare repositories and explicit out-of-tree invocations.
+pub(crate) fn setup_dir<'a>(layout: &'a fori_repo::Layout, cwd: &'a Path) -> &'a Path {
+    layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(cwd)
+}
+
 pub(crate) fn open_remote(config: &Config, cwd: &Path, remote: &config::Remote<'_>) -> Result<Peer> {
     let upload = remote.field(config, b".uploadpack")?.last().copied().map(OsStr::from_bytes);
     contact(config, cwd, (remote.name, &remote.url), upload, None, None, Controls::default())?

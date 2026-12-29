@@ -110,6 +110,36 @@ def remote_names(r):
     yield step('remote', 'add', 'outer', '.')
 
 
+def discover_remote_head(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../up')
+    up = ['-C', '../up']
+    r.setup(*up, 'config', 'remote.origin.url', '../repo')
+    r.setup('remote', 'add', 'up', '../up')
+    r.setup('fetch', '-q', 'up')
+    # A stale tracking ref is not evidence for the unborn upstream branch.
+    r.setup('update-ref', 'refs/remotes/up/ghost', 'HEAD')
+    r.setup(*up, 'symbolic-ref', 'HEAD', 'refs/heads/ghost')
+    yield step('remote', 'show', 'up')
+    yield step('remote', 'set-head', 'up', '--auto')
+    yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', '-q', 'up')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/main\n'
+    r.setup(*up, 'update-ref', '--no-deref', 'HEAD', 'main')
+    r.setup('symbolic-ref', 'refs/remotes/up/HEAD', 'refs/remotes/up/ghost')
+    yield step('remote', 'show', 'up')
+    yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', '-q', 'up')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/main\n'
+    r.setup(*up, 'branch', 'second', 'main')
+    yield step('remote', 'show', 'up')
+    yield step('remote', 'set-head', 'up', '--auto')
+    yield step('-c', 'remote.up.followRemoteHEAD=always', 'fetch', '-q', 'up')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/main\n'
+    r.setup(*up, 'symbolic-ref', 'HEAD', 'refs/heads/second')
+    yield step('remote', 'show', 'up')
+    yield step('remote', 'set-head', 'up', '--auto')
+    assert r.setup('symbolic-ref', 'refs/remotes/up/HEAD') == b'refs/remotes/up/second\n'
+
+
 def set_remote_head(r):
     seed(r)
     r.setup('branch', 'side')
@@ -330,6 +360,128 @@ def filtered(r, ssh=False):
     r.setup('-C', '../client', 'remote', 'add', 'origin', 'fixture:../repo' if ssh else '../repo')
     yield step('-C', '../client', 'fetch', '--porcelain', '--filter=blob:none', 'origin')
     r.setup('-C', '../client', 'fsck', '--full', '--strict')
+
+
+def promisor_without_default(r):
+    seed(r)
+    r.write('second', b'another blob\n')
+    r.setup('add', 'second')
+    r.setup('commit', '-qm', 'two blobs')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    client = ('-C', '../client')
+    r.setup('init', '-q', '-b', 'main', '--ref-format='+refs, '--object-format='+r.algo, '../client')
+    r.setup(*client, 'remote', 'add', 'origin', '../repo')
+    r.setup(*client, 'config', 'remote.origin.promisor', 'yes')
+    r.setup(*client, 'fetch', '-q', '--filter=blob:none', 'origin')
+    r.setup(*client, 'config', '--unset', 'remote.origin.partialclonefilter')
+    ids = r.setup('rev-parse', 'HEAD:a', 'HEAD:second').decode().splitlines()
+    for oid in ids:
+        assert r.setup(*client, '--no-lazy-fetch', 'cat-file', '--batch-check', data=(oid+'\n').encode()).endswith(b' missing\n')
+    return client, ids, r.base/'client/.git'
+
+
+def lazy_default(r):
+    client, ids, dot = promisor_without_default(r)
+    key = 'remote.origin.partialclonefilter'
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    before = (dot/'config').read_bytes()
+    yield step(*client, 'cat-file', '-p', 'origin/main')
+    r.env['GIT_NO_LAZY_FETCH'] = '1'
+    yield step(*client, 'cat-file', '-e', ids[0])
+    del r.env['GIT_NO_LAZY_FETCH']
+    assert (dot/'config').read_bytes() == before
+    yield step(*client, 'cat-file', '-p', ids[0])
+    assert r.setup(*client, 'config', '--get-all', key) == b'blob:none\n'
+    r.setup(*client, 'config', '--unset', key)
+    assert (dot/'config').read_bytes() == before
+    yield step(*client, '-c', key+'=blob:limit=42', 'cat-file', '-p', ids[1])
+    assert (dot/'config').read_bytes() == before
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def lazy_pack_default(r):
+    client, ids, dot = promisor_without_default(r)
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    # As in t5710, the server lacks one object larger than the outgoing
+    # limit. It must hydrate it to check its size, with its own blob:none default.
+    assert r.setup(*client, 'hash-object', '-w', '--stdin', data=b'another blob\n').strip().decode() == ids[1]
+    yield step(*client, 'pack-objects', '--stdout', '--revs', '--compression=0',
+               '--filter=blob:limit=1', data=b'origin/main\n')
+    assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    for oid in ids:
+        r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', oid)
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
+
+
+def lazy_filter_lock(r):
+    client, ids, dot = promisor_without_default(r)
+    before = (dot/'config').read_bytes()
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    lock = dot/'config.lock'
+    lock.write_bytes(b'peer\n')
+    yield step(*client, '-c', 'core.configLockTimeout=0', 'cat-file', '-p', ids[0])
+    assert lock.read_bytes() == b'peer\n' and (dot/'config').read_bytes() == before
+    assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0]])[0] != 0
+    lock.unlink()
+    yield step(*client, 'cat-file', '-p', ids[0])
+    assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    assert not lock.exists() and (dot/'FETCH_HEAD').read_bytes() == receipt
+
+
+def lazy_filter_race(r):
+    client, ids, dot = promisor_without_default(r)
+    helper = r.base/'upload'
+    helper.write_text('''#!/bin/sh
+set -e
+git config remote.origin.partialclonefilter blob:limit=77
+exec git upload-pack "$@"
+''')
+    helper.chmod(0o755)
+    r.setup(*client, 'config', 'remote.origin.uploadpack', '../upload')
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    yield step(*client, 'cat-file', '-p', ids[0])
+    assert r.setup(*client, 'config', '--get-all', 'remote.origin.partialclonefilter') == b'blob:limit=77\n'
+    r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0])
+    assert not (dot/'config.lock').exists() and (dot/'FETCH_HEAD').read_bytes() == receipt
+
+
+def existing_promisor(r):
+    client, _, dot = promisor_without_default(r)
+    key = 'remote.origin.partialclonefilter'
+    before = (dot/'config').read_bytes()
+    yield step(*client, 'fetch', '-q', '--no-filter', 'origin')
+    assert (dot/'config').read_bytes() == before
+    yield step(*client, 'fetch', '-q', '--filter=blob:limit=1k', 'origin')
+    assert r.setup(*client, 'config', '--get-all', key) == b'blob:limit=1024\n'
+    yield step(*client, 'fetch', '-q', '--no-filter', '--filter=blob:none', 'origin')
+    assert r.setup(*client, 'config', '--get-all', key) == b'blob:limit=1024\n'
+    r.setup(*client, 'config', '--unset', key)
+    assert (dot/'config').read_bytes() == before
+
+
+def backfill_promisors(r):
+    client, ids, dot = promisor_without_default(r)
+    receipt = (dot/'FETCH_HEAD').read_bytes()
+    r.setup(*client, 'config', 'extensions.partialclone', 'origin')
+    r.setup(*client, 'config', '--unset', 'remote.origin.promisor')
+    r.setup(*client, 'remote', 'add', 'second', '../repo')
+    r.setup(*client, 'config', 'remote.second.promisor', 'true')
+    # The primary is tried last even though it was configured first.
+    yield step(*client, 'backfill', 'origin/main', '--', 'a')
+    assert r.setup(*client, 'config', 'remote.second.partialclonefilter') == b'blob:none\n'
+    assert r.call(r.git, [*client, 'config', 'remote.origin.partialclonefilter'])[0] == 1
+    r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', ids[0])
+    assert r.call(r.git, [*client, '--no-lazy-fetch', 'cat-file', '-e', ids[1]])[0] != 0
+    r.setup(*client, 'config', '--remove-section', 'remote.second')
+    yield step(*client, 'backfill', 'origin/main')
+    assert r.setup(*client, 'config', 'remote.origin.partialclonefilter') == b'blob:none\n'
+    r.setup(*client, '--no-lazy-fetch', 'cat-file', '-e', ids[1])
+    assert (dot/'FETCH_HEAD').read_bytes() == receipt
+    r.setup(*client, '--no-lazy-fetch', 'fsck', '--full', '--strict')
 
 
 def filter_promisor(r):
@@ -938,6 +1090,50 @@ def fetch_refmap(r):
     yield step('fetch', '--refmap=', 'source')
 
 
+def relative_fetch(r):
+    seed(r)
+    r.setup('clone', '-q', '--bare', '.', '../peer')
+    r.setup('-C', '../peer', 'config', 'remote.origin.url', '../repo')
+    r.setup('remote', 'add', 'up', '../peer')
+    (r.root/'nested').mkdir()
+    # Resolving from the subdirectory instead would contact an empty repository.
+    r.setup('init', '-q', '--bare', '--object-format='+r.algo, 'peer')
+    sub = ('-C', 'nested')
+    yield step(*sub, 'fetch', 'up')
+    assert r.setup('rev-parse', 'up/main') == r.setup('rev-parse', 'main')
+    yield step(*sub, 'fetch', '../peer', 'main')
+    yield step(*sub, 'remote', 'show', 'up')
+    yield step(*sub, 'remote', 'set-head', 'up', '-a')
+    yield step(*sub, 'fetch', '--negotiate-only', '--negotiation-tip=HEAD', 'up')
+    yield step(*sub, 'ls-remote', 'up')
+    yield step(*sub, 'fetch-pack', '--no-progress', '../peer', 'refs/heads/main')
+
+
+def branch_prune(r):
+    seed(r)
+    r.setup('clone', '-q', '.', '../two')
+    for name in ('a', 'b', 'c'):
+        r.setup('-C', '../two', 'branch', 'fetch/'+name)
+    spec = 'refs/heads/fetch/*:refs/heads/copied/*'
+    r.setup('fetch', '../two/.git', spec)
+    r.setup('-C', '../two', 'branch', '-d', 'fetch/a', 'fetch/b')
+    args = ('../two/.git', '--prune', spec, '^refs/heads/fetch/b')
+
+    def copied():
+        return r.setup('for-each-ref', '--format=%(refname:lstrip=3)', 'refs/heads/copied/').splitlines()
+
+    yield step('fetch', '--dry-run', *args)
+    assert copied() == [b'a', b'b', b'c']
+    yield step('fetch', '-v', *args)
+    assert copied() == [b'b', b'c']
+    r.setup('branch', 'copied/nested/old')
+    r.setup('branch', 'unrelated')
+    yield step('fetch', '--atomic', '--porcelain', *args)
+    assert copied() == [b'b', b'c']
+    assert r.setup('rev-parse', 'unrelated') == r.setup('rev-parse', 'HEAD')
+    r.setup('fsck', '--strict', '--full')
+
+
 def custom_prune(r):
     seed(r)
     r.setup('remote', 'add', 'source', '.')
@@ -1112,6 +1308,34 @@ def fetch_packets(r, *args):
             return path.read_bytes()
         finally:
             del r.env['GIT_TRACE_PACKET']
+
+
+def negotiation_tagged_ancestors(r):
+    seed(r)
+    r.setup('tag', 'root')
+    r.setup('commit', '-qm', 'middle', '--allow-empty')
+    r.setup('tag', 'middle')
+    # Put the common tip first, then fill the initial stateful window with
+    # unrelated roots. Both older commits are independent negotiation tips.
+    stream = b''.join((f'commit refs/heads/side-{i}\ncommitter A <a@example.com> 19000000{i:02d} +0000\n'
+                       f'data 2\n{i:02d}\n\n').encode() for i in range(32))
+    stream += b'commit refs/heads/main\ncommitter A <a@example.com> 2000000000 +0000\ndata 3\ntip\nfrom refs/tags/middle\n\n'
+    r.setup('fast-import', '--quiet', data=stream)
+    peer = ('-C', '../peer')
+    r.setup('init', '-q', '-b', 'main', '--object-format='+r.algo, '../peer')
+    r.setup(*peer, 'commit', '-qm', 'wanted', '--allow-empty')
+    r.setup(*peer, 'fetch', '-q', '--no-tags', '../repo', 'main:common')
+    r.setup(*peer, 'checkout', '-q', 'common')
+    r.setup(*peer, 'commit', '-qm', 'hide common tip', '--allow-empty')
+    tip, middle, root, other = r.setup('rev-parse', 'main', 'middle', 'root', 'side-0').splitlines()
+    packets = yield from fetch_packets(r, '-c', 'protocol.version=0', '-c', 'fetch.negotiationAlgorithm=skipping',
+                                       'fetch', '--no-tags', '../peer', 'main:incoming')
+    assert b'fetch< ACK '+tip+b' common' in packets
+    haves = {line.split(b'fetch> have ')[1] for line in packets.splitlines() if b'fetch> have ' in line}
+    assert tip in haves and other in haves
+    assert not haves.intersection((middle, root)), haves.intersection((middle, root))
+    assert r.setup('rev-parse', 'incoming') == r.setup(*peer, 'rev-parse', 'main')
+    r.setup('fsck', '--full', '--strict')
 
 
 def negotiation_objects(r):
@@ -3659,8 +3883,11 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.orphan-index': pull_orphan_index,
          'fetch.parallel-receipts': parallel_receipts,
          'fetch.custom-prune': custom_prune,
+         'fetch.branch-prune': branch_prune,
+         'fetch.relative': relative_fetch,
          'fetch.negotiation-include': negotiation_include,
          'fetch.negotiation-objects': negotiation_objects,
+         'fetch.negotiation-tagged-ancestors': negotiation_tagged_ancestors,
          'fetch.negotiation-alternate': negotiation_alternate,
          'ls-remote.legacy': legacy_listing,
          'push.snapshots': push_snapshots, 'push.snapshots-ssh': lambda r: push_snapshots(r, ssh=True),
@@ -3674,6 +3901,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'clone.corrupt-ref': clone_corrupt_ref, 'clone.implicit-suffix': clone_implicit_suffix,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filter-promisor': filter_promisor,
+         'fetch.lazy-default': lazy_default,
+         'fetch.lazy-filter-race': lazy_filter_race,
+         'fetch.lazy-filter-lock': lazy_filter_lock,
+         'fetch.lazy-pack-default': lazy_pack_default,
+         'fetch.existing-promisor': existing_promisor,
+         'fetch.backfill-promisors': backfill_promisors,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
@@ -3707,6 +3940,7 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'fetch.refmap': fetch_refmap,
          'remote.set-branches': set_branches,
          'remote.query': remote_query,
+         'remote.discover-head': discover_remote_head,
          'remote.remove-mirror': remote_remove_mirror,
          'remote.prune-mirror': remote_prune_mirror,
          'remote.push-rows': remote_push_rows,

@@ -42,21 +42,22 @@ pub(super) fn run<'a>(ctx: &mut Context<'_>, args: impl Iterator<Item = &'a [u8]
 
 fn advertised<H: HashKind>(ctx: &Context<'_>, name: &[u8]) -> Result<Option<Vec<u8>>> {
     let remote = transfer::config::fetch_remote(&ctx.repo.config, Some(&ctx.repo.layout), Some(name))?;
-    let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, &remote)?;
+    let peer = transfer::open_remote(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), &remote)?;
     let (list, session) = Listing::<H>::read(peer)?;
     session.finish().map_err(transfer::transport_error)?;
-    if let Some(head) = &list.head {
-        return Ok(head.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec));
-    }
-    let head = list.advertised().find(|(name, _)| *name == b"HEAD").map(|(_, id)| id);
-    let mut branches =
-        list.advertised().filter_map(|(name, id)| name.strip_prefix(b"refs/heads/").filter(|_| Some(id) == head));
-    let first = branches.next();
-    if branches.next().is_some() {
-        eprintln!("error: Multiple remote HEAD branches. Please choose one explicitly");
+    let mut branches = list.head_branches().filter_map(|branch| branch.strip_prefix(b"refs/heads/"));
+    let Some(first) = branches.next() else {
+        eprintln!("error: Cannot determine remote HEAD");
+        return Ok(None);
+    };
+    if let Some(second) = branches.next() {
+        eprintln!("error: Multiple remote HEAD branches. Please choose one explicitly with:");
+        for branch in [first, second].into_iter().chain(branches) {
+            eprintln!("  git remote set-head {} {}", String::from_utf8_lossy(name), String::from_utf8_lossy(branch));
+        }
         return Ok(None);
     }
-    Ok(first.map(<[u8]>::to_vec))
+    Ok(Some(first.to_vec()))
 }
 
 fn update<H: HashKind>(ctx: &mut Context<'_>, remote: &[u8], mode: Selection<'_>) -> Result<ExitStatus> {
@@ -68,10 +69,7 @@ fn update<H: HashKind>(ctx: &mut Context<'_>, remote: &[u8], mode: Selection<'_>
         Selection::Delete => None,
         Selection::Branch(branch) => Some(branch),
         Selection::Auto => {
-            let Some(found) = advertised::<H>(ctx, remote)? else {
-                eprintln!("error: Cannot determine remote HEAD");
-                return Ok(ExitStatus::Failure);
-            };
+            let Some(found) = advertised::<H>(ctx, remote)? else { return Ok(ExitStatus::Failure) };
             auto = found;
             Some(auto.as_slice())
         }

@@ -119,12 +119,14 @@ pub(crate) fn blob_filter(value: &[u8]) -> Result<BlobFilter> {
 
 pub(crate) fn register(ctx: &Context<'_>, name: &[u8], filter: BlobFilter, auto: bool) -> Result<()> {
     use crate::config::set_local;
-    if ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0 {
-        set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
+    if !super::promisor::registered(ctx, name)? {
+        if ctx.repo.config.integer("core.repositoryformatversion", 0)? == 0 {
+            set_local(ctx, b"core.repositoryformatversion", Some(b"1"))?;
+        }
+        set_local(ctx, &[b"remote.", name, b".promisor"].concat(), Some(b"true"))?;
     }
-    set_local(ctx, &[b"remote.", name, b".promisor"].concat(), Some(b"true"))?;
     let value = if auto { "auto".to_owned() } else { filter.to_string() };
-    set_local(ctx, &[b"remote.", name, b".partialclonefilter"].concat(), Some(value.as_bytes()))
+    super::promisor::remember_filter(ctx, name, value.as_bytes())
 }
 
 pub(crate) fn options<'a, 'out, H: HashKind>(ctx: &'a Context<'out>, keep: bool) -> Result<Options<'a, 'out>> {

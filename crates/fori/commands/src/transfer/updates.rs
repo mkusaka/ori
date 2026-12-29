@@ -161,6 +161,9 @@ pub(crate) fn prepare<'a, H: HashKind>(
             action: Mapping { force: force || row.force, wildcard: row.wildcard },
         });
     }
+    if !update_head {
+        check_head_aliases(ctx, refs, targets.iter().map(|name| name.as_bytes()))?;
+    }
     let mut page = RefPage::default();
     let next = refs.read_batch(Query::Candidates(&targets), &mut page)?;
     let old: HashMap<_, _> =
@@ -275,6 +278,71 @@ pub(crate) enum Publication {
     DryRun,
 }
 
+// A loose ref may be reachable through a differently spelled worktree HEAD.
+// shortcut: fold into branch::change::in_use_batch when it handles physical aliases.
+fn check_head_aliases<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    names: impl Iterator<Item = &'a [u8]>,
+) -> Result<()> {
+    use std::os::unix::{ffi::OsStrExt, fs::MetadataExt};
+    let layout = &ctx.repo.layout;
+    let mut branches = names.filter(|name| name.starts_with(b"refs/heads/")).peekable();
+    if layout.ref_storage != fori_repo::RefStorage::Files || branches.peek().is_none() {
+        return Ok(());
+    }
+    let identity = |name: &[u8]| {
+        let path = layout.common_dir.join(std::ffi::OsStr::from_bytes(name));
+        match path.symlink_metadata() {
+            Ok(meta) => Ok(meta.is_file().then(|| (meta.dev(), meta.ino()))),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+            Err(e) => Err(Error::io("inspect branch", path, e)),
+        }
+    };
+    let mut heads = HashMap::new();
+    for wt in crate::worktree::registrations(ctx)?.into_iter().filter(|wt| !wt.bare) {
+        let head = refs.resolve(RefName::new(&wt.head)?)?.name;
+        if head.starts_with(b"refs/heads/")
+            && let Some(id) = identity(&head)?
+        {
+            heads.insert(id, wt.root);
+        }
+    }
+    if !heads.is_empty() {
+        for name in branches {
+            if let Some(id) = identity(name)?
+                && let Some(root) = heads.get(&id)
+            {
+                return Err(Error::invalid(format!(
+                    "refusing to change branch '{}' checked out at '{}'",
+                    String::from_utf8_lossy(name),
+                    root.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn check_prune<'a, H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    names: impl Iterator<Item = &'a [u8]> + Clone,
+) -> Result<()> {
+    for name in names.clone() {
+        if name.starts_with(b"refs/heads/")
+            && let Some((root, _)) = crate::branch::change::in_use(ctx, refs, name)?
+        {
+            return Err(Error::invalid(format!(
+                "refusing to prune branch '{}' used by worktree at '{}'",
+                String::from_utf8_lossy(name),
+                root.display()
+            )));
+        }
+    }
+    check_head_aliases(ctx, refs, names)
+}
+
 // Push and prune report a null old ID to reference-transaction. Keep the
 // observation separate from that hook input and check it under the same locks.
 pub(crate) fn publish_tracking<H: HashKind>(
@@ -289,6 +357,11 @@ pub(crate) fn publish_tracking<H: HashKind>(
     let mut edits: Vec<_> = tracking.iter().map(|edit| Edit { expected: Expected::Any, ..*edit }).collect();
     edits.extend_from_slice(updates);
     effects::refs::publish_with(ctx, refs, &edits, false, || {
+        check_prune(
+            ctx,
+            refs,
+            tracking.iter().filter(|e| matches!(e.change, Change::Delete)).map(|e| e.name.as_bytes()),
+        )?;
         for edit in tracking {
             let current = match refs.read(edit.name)? {
                 Some(fori_refs::Target::Direct(id, _)) => Expected::Id(id),

@@ -1,5 +1,5 @@
-//! On-demand object retrieval for explicit readers and checkout. Do not
-//! update refs, FETCH_HEAD, or the configured filter for a lazy request.
+//! On-demand object retrieval for explicit readers and checkout. A lazy fetch
+//! can initialize an absent filter but never replaces one or updates refs or FETCH_HEAD.
 use super::{config, open_at_depth, receive, transport_error};
 use crate::{Context, effects::refs};
 use fori_core::{Error, HashKind, Id, Reason, Result};
@@ -17,6 +17,23 @@ pub(crate) fn configured(config: &fori_repo::Config, name: &str) -> Result<bool>
         Some(Some(_)) => Ok(true),
         None => Ok(enabled),
     }
+}
+
+pub(crate) fn registered(ctx: &Context<'_>, name: &[u8]) -> Result<bool> {
+    if ctx.repo.layout.partial_clone.as_deref() == Some(name) {
+        return Ok(true);
+    }
+    std::str::from_utf8(name).map_or(Ok(false), |s| configured(&ctx.repo.config, s))
+}
+
+// Git list-objects-filter-options.c:partial_clone_register. Respect inherited
+// values first, then recheck the direct local key under config.lock.
+pub(super) fn remember_filter(ctx: &Context<'_>, name: &[u8], value: &[u8]) -> Result<()> {
+    let key = [b"remote.", name, b".partialclonefilter"].concat();
+    if !ctx.repo.config.entries().any(|(_, k, _)| k == key) {
+        crate::config::set_local_with(ctx, &key, Some(value), true)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn literal_url(url: &[u8]) -> bool {
@@ -281,27 +298,31 @@ pub(crate) fn download_from<H: HashKind>(
     let mut opts = receive::options::<H>(ctx, false)?;
     opts.missing_blobs();
     let depth = next_depth(first)?;
+    // Private grep and recursive-fetch stores must not edit the live repository.
+    let public = accepted.is_empty() && store.dirs().next() == Some(layout.objects_dir.as_path());
     let mut last = None;
     for name in remotes {
         if name.is_empty() || name.starts_with(b"-") {
             return Err(Error::invalid("invalid promisor remote name"));
         }
         let remote = config::fetch_remote(config, Some(layout), Some(name))?;
-        let attempt = || {
+        let connect = || {
             let upload = remote.field(config, b".uploadpack")?.last().copied().map(std::ffi::OsStr::from_bytes);
-            let peer = open_at_depth(
-                config,
-                layout.worktree.as_deref().unwrap_or(&ctx.cwd),
-                &remote.url,
-                upload,
-                None,
-                Some(depth),
-            )?;
-            let session = peer.list::<H>(|_| Ok(())).map_err(transport_error)?;
+            let peer =
+                open_at_depth(config, super::setup_dir(layout, &ctx.cwd), &remote.url, upload, None, Some(depth))?;
+            peer.list::<H>(|_| Ok(())).map_err(transport_error)
+        };
+        let session = fori_core::trace::with_packet_identity("fetch", connect);
+        // A primary named by extensions.partialClone can itself be a URL.
+        if public && session.is_ok() && safe_name(name) {
+            // A config write failure is local, not a reason to contact another peer.
+            remember_filter(ctx, name, b"blob:none")?;
+        }
+        match fori_core::trace::with_packet_identity("fetch", || {
+            let session = session?;
             fori_core::trace::number("promisor", "fetch_count", ids.len());
             receive::fetch(&opts, session, None, &*refs, store, ids.iter().copied())
-        };
-        match fori_core::trace::with_packet_identity("fetch", attempt) {
+        }) {
             Ok(pack) => return Ok(pack),
             Err(error) if matches!(error.reason(), Reason::Unsupported(_)) => return Err(error),
             Err(error) => last = Some(error),

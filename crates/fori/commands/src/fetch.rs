@@ -546,7 +546,7 @@ fn execute_for<H: HashKind>(
     let observed = updates::tracking(&*effects::refs::store::<H>(ctx)?, &specs, &configured)?;
     let Some(peer) = transfer::contact(
         config,
-        &ctx.cwd,
+        transfer::setup_dir(&ctx.repo.layout, &ctx.cwd),
         (remote.name, &remote.url),
         upload,
         None,
@@ -603,9 +603,8 @@ fn forced_updates(config: &fori_repo::Config, opts: &mut Options, show_forced: O
 fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> Result<()> {
     let config = &ctx.repo.config;
     let name = std::str::from_utf8(remote.name).ok();
-    let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied().filter(|_| !opts.no_filter);
-    let promisor = ctx.repo.layout.partial_clone.as_deref() == Some(remote.name)
-        || name.map(|name| transfer::promisor::configured(config, name)).transpose()?.unwrap_or(false);
+    let configured_filter = remote.field(config, b".partialclonefilter")?.last().copied();
+    let promisor = transfer::promisor::registered(ctx, remote.name)?;
     // Git uses the literal URL as the promisor subsection. Never persist userinfo or query credentials.
     if (opts.filter.is_some() || opts.auto_filter)
         && !config::names(config).contains(remote.name)
@@ -618,6 +617,7 @@ fn remote_policy(ctx: &Context<'_>, remote: &Remote<'_>, opts: &mut Options) -> 
         receive::check_upgrade(config)?;
     }
     if promisor
+        && !opts.no_filter
         && opts.filter.is_none()
         && !opts.auto_filter
         && let Some(raw) = configured_filter
@@ -988,16 +988,7 @@ fn fetch<H: HashKind>(
     // Git odb/source-inmemory.c: an empty tree is already available to
     // FETCH_HEAD. Do not materialize it just because it was named by ID.
     let empty_tree = fori_core::hash_object::<H>(fori_core::ObjectKind::Tree, b"")?;
-    let stale = if opts.prune == Some(true) {
-        list.stale(
-            &*refs,
-            if specs.is_empty() { &configured } else { &specs },
-            false,
-            opts.refmap && configured.is_empty(),
-        )?
-    } else {
-        Vec::new()
-    };
+    let stale = stale_refs(ctx, &*refs, &list, &opts, &specs, &configured)?;
     let prune_widths = prune_widths(ctx, &store, &opts, &stale, &rows)?;
     let mut deletions = Vec::with_capacity(stale.len());
     let mut displayed = false;
@@ -1123,11 +1114,10 @@ fn fetch<H: HashKind>(
             // Git keeps the deepen quick-fetch bypass for the tag exchange, not its depth.
             options.deepen_backfill = opts.depth.is_some();
             if options.deepen_backfill || present.contains(&false) {
+                let cwd = transfer::setup_dir(&ctx.repo.layout, &ctx.cwd);
                 let peer = match opts.upload.as_deref() {
-                    Some(program) => {
-                        transfer::open_upload(&ctx.repo.config, &ctx.cwd, &remote.url, Some(program), None)?
-                    }
-                    None => transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?,
+                    Some(program) => transfer::open_upload(&ctx.repo.config, cwd, &remote.url, Some(program), None)?,
+                    None => transfer::open_remote(&ctx.repo.config, cwd, remote)?,
                 };
                 let server = transfer::server::Options::select(&ctx.repo.config, remote.name, &opts.server)?;
                 let session = server.apply(peer)?.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
@@ -1287,7 +1277,7 @@ fn fetch<H: HashKind>(
     }
     if !(opts.atomic && rejected)
         && follow != FollowHead::Never
-        && let Some(head) = list.head.as_deref()
+        && let Some(head) = list.unique_head()
     {
         updates::remote_head(ctx, &*refs, remote.name, head, follow, out)?;
     }
@@ -1406,6 +1396,26 @@ fn display_url(mut url: &[u8]) -> &[u8] {
 struct PruneWidths {
     summary: usize,
     source: usize,
+}
+
+fn stale_refs<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn fori_refs::RefStore<H>,
+    list: &Listing<H>,
+    opts: &Options,
+    specs: &[Spec<'_>],
+    configured: &[Spec<'_>],
+) -> Result<Vec<(Vec<u8>, Id<H>)>> {
+    if opts.prune != Some(true) {
+        return Ok(Vec::new());
+    }
+    let scope = transfer::map::Prune::Fetch {
+        explicit: !specs.is_empty() && configured.is_empty(),
+        empty_refmap: opts.refmap && configured.is_empty(),
+    };
+    let stale = list.stale(refs, if specs.is_empty() { configured } else { specs }, scope)?;
+    updates::check_prune(ctx, refs, stale.iter().map(|(name, _)| name.as_slice()))?;
+    Ok(stale)
 }
 
 fn prune_widths<H: HashKind>(

@@ -96,6 +96,17 @@ struct Tip<N, H: HashKind> {
     peeled: Option<Id<H>>,
 }
 
+pub(crate) enum Prune {
+    Remote { bare_mirror: bool },
+    Fetch { explicit: bool, empty_refmap: bool },
+}
+
+// Only an explicit branch subtree may authorize local branch deletion. Never
+// extend this to the whole heads namespace or to a configured fetch mapping.
+fn branch_subtree(pattern: &[u8]) -> bool {
+    pattern.strip_prefix(b"refs/heads/").and_then(|s| s.strip_suffix(b"/*")).is_some_and(|p| !p.is_empty())
+}
+
 impl<H: HashKind> Listing<H> {
     /// A checked local clone copies the object database directly. It needs
     /// only the ref names and IDs, not a pack negotiation or peeled tags.
@@ -191,20 +202,22 @@ impl<H: HashKind> Listing<H> {
         &self,
         refs: &dyn fori_refs::RefStore<H>,
         specs: &[Spec<'_>],
-        bare_mirror: bool,
-        empty_refmap: bool,
+        scope: Prune,
     ) -> Result<Vec<(Vec<u8>, Id<H>)>> {
         let advertised: HashSet<_> = self.tips().map(|tip| tip.name).collect();
         let mut inverse = Vec::new();
         for spec in specs {
             let Some(dst) = spec.destination else { continue };
-            if bare_mirror && spec.source == b"refs/*" && dst == spec.source {
+            if matches!(scope, Prune::Remote { bare_mirror: true }) && spec.source == b"refs/*" && dst == spec.source {
                 inverse.push(*spec);
                 continue;
             }
             if !spec.source.starts_with(b"refs/")
                 || !([b"refs/remotes/".as_slice(), b"refs/tags/", b"refs/prefetch/"].iter().any(|p| dst.starts_with(p))
-                    || empty_refmap && custom_namespace(dst))
+                    || matches!(scope, Prune::Fetch { empty_refmap: true, .. }) && custom_namespace(dst)
+                    || matches!(scope, Prune::Fetch { explicit: true, .. })
+                        && branch_subtree(spec.source)
+                        && branch_subtree(dst))
             {
                 // An explicit branch mapping whose source was advertised
                 // cannot cause a deletion. Keep it in the inverse mapping
@@ -237,6 +250,23 @@ impl<H: HashKind> Listing<H> {
             Ok(())
         })?;
         Ok(stale)
+    }
+
+    // remote.c:guess_remote_head(REMOTE_GUESS_HEAD_ALL). An unborn symref
+    // still matters to clone, but cannot select an existing tracking branch.
+    pub(crate) fn head_branches(&self) -> impl Iterator<Item = &[u8]> {
+        let head = self.advertised().find(|(name, _)| *name == b"HEAD").map(|(_, id)| id);
+        self.advertised().filter_map(move |(name, id)| {
+            let oid = head?;
+            let matches = self.head.as_deref().map_or(id == oid, |target| target == name);
+            (matches && name.starts_with(b"refs/heads/")).then_some(name)
+        })
+    }
+
+    pub(crate) fn unique_head(&self) -> Option<&[u8]> {
+        let mut branches = self.head_branches();
+        let first = branches.next()?;
+        branches.next().is_none().then_some(first)
     }
 
     pub(crate) fn advertised(&self) -> impl Iterator<Item = (&[u8], Id<H>)> {
