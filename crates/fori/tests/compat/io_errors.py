@@ -137,6 +137,11 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
     p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
+    if not site and not p.returncode and 'DYLD_INSERT_LIBRARIES' in trace:
+        if writer == 'push' and not any(op == 'link' and '../source/.git/objects/' in path for op, _, path in events):
+            raise RuntimeError('missing receiver object link')
+        if writer == 'external-diff' and not any(op == 'write' and 'git-blob-' in path for op, _, path in events):
+            raise RuntimeError('missing external diff input write')
     if not site and not p.returncode and writer == 'clone-claimed' and not any(
             op == 'link' and path.endswith('.pack') for op, _, path in events):
         raise RuntimeError('missing clone pack link')

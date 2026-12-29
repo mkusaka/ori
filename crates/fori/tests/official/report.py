@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 
 import plan
-from run import compare, table
+from run import recount, table
 
 PRIORITY = ('wrong state', 'crash', 'review', 'wrong result', 'missing feature not refused',
             'time limit', 'wording')
@@ -54,16 +54,15 @@ def main():
         if key in seen:
             raise ValueError(f'duplicate result: {key}')
         seen.add(key)
-        if 'passed_by_fori_alone' not in row or 'reasons' not in row:
+        if not {'passed_by_fori_alone', 'passed_with_fallback', 'reasons'} <= row.keys():
             # Older shares contain the same trace but predate the coverage fields.
             trace = path.with_suffix('.calls')
             if not trace.is_file():
                 parser.error(f'cannot reconstruct client coverage without {trace}')
-            stats = compare(script, row['baseline'], row['candidate'], trace, {})
-            if stats['commands'] != row['commands']:
-                parser.error(f'trace does not match call counts: {trace}')
-            row.update({k: stats[k] for k in ('passed_by_fori_alone', 'reasons')})
-        commands.append({k: row[k] for k in ('commands', 'passed', 'failed', 'passed_by_fori_alone', 'reasons')})
+            stats = recount(row, trace)
+            row.update({k: stats[k] for k in ('passed_by_fori_alone', 'passed_with_fallback', 'reasons')})
+        commands.append({k: row[k] for k in ('commands', 'passed', 'failed', 'passed_by_fori_alone',
+                                             'passed_with_fallback', 'reasons')})
         for side in ('baseline', 'candidate'):
             run = row[side]
             if run['timeout'] or run['plan'] != len(run['cases']):

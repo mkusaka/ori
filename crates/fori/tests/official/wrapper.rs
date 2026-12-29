@@ -2,7 +2,7 @@
 #![forbid(unsafe_code)]
 use rustix::process::{Pid, Signal, kill_process};
 use signal_hook::{
-    consts::signal::{SIGCHLD, SIGTERM},
+    consts::signal::{SIGCHLD, SIGPIPE, SIGTERM},
     iterator::Signals,
 };
 use std::collections::BTreeMap;
@@ -277,9 +277,9 @@ fn main() -> io::Result<()> {
     if terminated && status.signal() == Some(SIGTERM) {
         signal_hook::low_level::emulate_default_handler(SIGTERM)?;
     }
-    // A small reply may fit in the inner pipe before the outer reader disappears.
+    // Git.pm ignores a real SIGPIPE after closing its reader, but throws on exit 141.
     if broken_pipe {
-        std::process::exit(141);
+        signal_hook::low_level::emulate_default_handler(SIGPIPE)?;
     }
     std::process::exit(status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or_default()))
 }

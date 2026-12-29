@@ -114,8 +114,8 @@ exit 128
         os.close(reader)
         with os.fdopen(writer, 'wb') as pipe:
             p = subprocess.run(['git', 'version'], cwd=fixture, env=dict(env, MODE='reply'), stdout=pipe)
-        assert p.returncode == 141, p
-        print('closed outer pipe returns SIGPIPE status even for a small reply')
+        assert p.returncode == -signal.SIGPIPE, p
+        print('closed outer pipe delivers SIGPIPE, not exit 141, even for a small reply')
 
         clone = ['git', 'submodule--helper', 'clone']
         for writer, peer in [
@@ -219,14 +219,16 @@ test_done
 
 def run_table_control():
     script = 't0000-probe.sh'
-    old = run_table.previous(f'|{script}|sha1-files|1|1|1|1 / 2 / 3|1|')
+    old = run_table.previous(f'|{script}|sha1-files|1|3|1|1 / 2 / 3|1,3,4|')
     row = dict(script=script, kind='sha1-files', passed=1, failed=2, passed_by_fori_alone=1,
-               baseline=dict(cases=parse('ok 1 - old\nok 2 - new\nok 3 - pass')),
-               candidate=dict(cases=parse('not ok 1 - old\nnot ok 2 - new\nok 3 - pass')))
+               baseline=dict(cases=parse('ok 1 - old\nok 2 - new\nok 3 - pass'), timeout=False, plan=3),
+               candidate=dict(cases=parse('not ok 1 - old\nnot ok 2 - new\nok 3 - pass'), timeout=False, plan=4),
+               findings=[dict(case='1'), dict(case='2')], alerts={'2': [['add', 'changed', 'private detail']]},
+               commands={'status': {'fori': 1, 'passed': 1}, 'add': {'changed': 1, 'failed': 1}})
     data = BytesIO()
     with zipfile.ZipFile(data, 'w') as z:
         z.writestr(script+'.json', json.dumps(row))
-        z.writestr(script+'.calls', '3\tfori\t"status"\t"git"\n')
+        z.writestr(script+'.calls', '2\tchanged\t"add"\tprivate detail\n3\tfori\t"status"\t"git"\n')
     job = dict(id=4, head_sha='abc', name='compare (sha1-files, 1, 2)', conclusion='failure')
     pending = dict(job, id=5, name='compare (sha1-files, 2, 2)', conclusion=None)
     part = dict(name='official-sha1-files-1', id=6, workflow_run=dict(id=3, head_sha='abc'))
@@ -234,14 +236,45 @@ def run_table_control():
         text = run_table.evaluate(3, [job, pending], [part], old, lambda _: data.getvalue())
     assert run_table.previous(text) == {(script, 'sha1-files'): {'1', '2'}}
     assert '2: new' in output.getvalue() and '1: old' not in output.getvalue()
-    part['workflow_run']['head_sha'] = 'def'
-    try:
-        run_table.evaluate(3, [job], [part], old, lambda _: data.getvalue())
-    except ValueError as exc:
-        assert 'unexpected source' in str(exc)
-    else:
-        raise AssertionError('accepted a different revision')
-    print('run table: only new failures printed, pending part omitted, wrong revision rejected')
+    assert 'candidate: incomplete TAP' in text and '2: changed' in text and 'private detail' not in text
+    assert '1 now pass on both clients, 1 no longer compared' in text
+    assert '4: previous failure not compared' in text
+    with tempfile.TemporaryDirectory() as tmp, redirect_stdout(StringIO()):
+        cache = Path(tmp)
+        (cache/'jobs.json').write_text(json.dumps(dict(total_count=2, jobs=[job])))
+        try:
+            run_table.listing(3, 'jobs', cache)
+        except ValueError as exc:
+            assert 'incomplete cached jobs' in str(exc)
+        else:
+            raise AssertionError('accepted a truncated job list')
+        archive = cache / (part['name']+'.zip')
+        archive.write_bytes(data.getvalue())
+        assert run_table.evaluate(3, [job], [part], old, None, cache=cache) == text
+        for invalid, message in [(dict(part, digest='sha256:'+'0'*64), 'digest mismatch'),
+                                 (dict(part, workflow_run=dict(id=3, head_sha='def')), 'unexpected source')]:
+            try:
+                run_table.evaluate(3, [job], [invalid], old, None, cache=cache)
+            except ValueError as exc:
+                assert message in str(exc)
+            else:
+                raise AssertionError('accepted a different archive or revision')
+        # Missing or misplaced calls and stale case numbers can leave the totals unchanged.
+        for case, stored, message in [
+                ('', row, 'count mismatch'), ('1', row, 'alert mismatch'),
+                ('2', dict(row, passed_with_fallback=1), 'count mismatch'),
+                ('2', dict(row, findings=[dict(case='1'), dict(case='3')]), 'failed case mismatch')]:
+            with zipfile.ZipFile(archive, 'w') as z:
+                z.writestr(script+'.json', json.dumps(stored))
+                blocked = f'{case}\tchanged\t"add"\tprivate detail\n' if case else ''
+                z.writestr(script+'.calls', blocked+'3\tfori\t"status"\t"git"\n')
+            try:
+                run_table.evaluate(3, [job], [part], old, None, cache=cache)
+            except ValueError as exc:
+                assert message in str(exc)
+            else:
+                raise AssertionError(f'accepted {message}')
+    print('run table: pending part omitted, alerts shown, wrong revision, archive and incomplete trace rejected')
 
 
 def metrics():
@@ -262,7 +295,11 @@ def metrics():
         assert summary['excluded_helpers'] == 1055 and raw['web--browse']['unsupported'] == 10
         assert 'Calls: 1 by fori, 3 passed on (25.00%' in output.getvalue()
         assert '1 passed by fori alone' in output.getvalue()
-        print('three recursive helpers excluded from coverage; raw counts retained')
+        assert summary['passed_with_fallback'] == 1
+        trace.write_text('1\tunsupported\t"add"\targs\n' * 2 + '2\tunsupported\t"add"\targs\n')
+        failed = dict(tap, cases=parse('ok 1\nnot ok 2'))
+        assert compare('probe', tap, failed, trace, {})['passed_with_fallback'] == 1
+        print('one fallback per passing case; three recursive helpers excluded from coverage; raw counts retained')
         with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
             assert exit_status([row]) == 0
             row['commands']['add']['unsupported'] = 4
