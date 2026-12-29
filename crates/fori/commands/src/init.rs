@@ -542,6 +542,7 @@ impl Options<'_> {
             return Err(Error::unsupported("external object directory with empty path, sharing or storage payload"));
         }
         let mut pending = Vec::new();
+        let mut existing_store = false;
         let alternate = if let Some(value) = uri {
             if shared != 0
                 || self.separate.is_some()
@@ -597,9 +598,9 @@ impl Options<'_> {
                 {
                     return Err(Error::unsupported("overlapping reference storage initialization"));
                 }
-                if location.try_exists().map_err(|e| Error::io("stat", &location, e))?
-                    && (self.origin.is_some()
-                        || fs::read_dir(&location).map_err(|e| Error::io("inspect", &location, e))?.next().is_some())
+                existing_store = location.try_exists().map_err(|e| Error::io("stat", &location, e))?;
+                if existing_store
+                    && fs::read_dir(&location).map_err(|e| Error::io("inspect", &location, e))?.next().is_some()
                 {
                     return Err(Error::invalid("reference storage directory already exists or is not empty"));
                 }
@@ -669,7 +670,16 @@ impl Options<'_> {
         let ref_dir = alternate.as_deref().unwrap_or(&git);
         if alternate.is_some() && !existing {
             if self.origin.is_some() {
-                pending.push(PendingClone::create(ref_dir)?);
+                // Never give recursive rollback ownership of a caller's empty directory.
+                if existing_store {
+                    if ref_dir.is_symlink()
+                        || fs::read_dir(ref_dir).map_err(|e| Error::io("inspect", ref_dir, e))?.next().is_some()
+                    {
+                        return Err(Error::invalid("clone reference directory no longer empty"));
+                    }
+                } else {
+                    pending.push(PendingClone::create(ref_dir)?);
+                }
             } else {
                 directory(ref_dir)?;
             }

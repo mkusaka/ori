@@ -232,6 +232,25 @@ def pack_missing_tip(r):
     assert b' refs/heads/valid\n' in packed
 
 
+def delete_lock(r):
+    seed(r)
+    r.setup('branch', 'old')
+    r.setup('config', 'branch.old.description', 'retain')
+    r.setup('tag', 'stale')
+    r.setup('pack-refs', '--all')
+    r.setup('config', 'core.packedRefsTimeout', '0')
+    r.setup('config', 'reftable.lockTimeout', '0')
+    path = 'reftable/tables.list.lock' if (r.cwd / '.git/reftable').is_dir() else 'packed-refs.lock'
+    lock = r.write('.git/' + path, b'held')
+    identity = lock.stat()
+    for cmd in [('branch', '-D', 'old'), ('tag', '-d', 'stale')]:
+        yield step(*cmd)
+        assert lock.read_bytes() == b'held' and os.path.samestat(identity, lock.stat())
+    lock.unlink()
+    yield step('branch', '-D', 'old')
+    yield step('tag', '-d', 'stale')
+
+
 def expire_lock(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -1013,7 +1032,9 @@ def symref_conflicts(r):
     r.setup('branch', 'target')
     for name, dest in (('self', 'self'), ('dangling', 'absent'), ('alias', 'target')):
         r.setup('symbolic-ref', 'refs/heads/' + name, 'refs/heads/' + dest)
+    yield step('symbolic-ref', 'refs/heads/self', 'refs/heads/self')
     yield step('update-ref', '--no-deref', '-d', 'refs/heads/self')
+    yield step('update-ref', '--stdin', data=b'create refs/5/c HEAD\ncreate refs/5/c/x HEAD\n')
     yield step('update-ref', '--no-deref', '--stdin', data=b'create refs/heads/dangling HEAD\n')
     yield step('update-ref', '--stdin', data=b'update refs/heads/target HEAD~\nupdate refs/heads/alias HEAD\n')
     yield step('update-ref', '--stdin', data=b'update refs/heads/main HEAD~\noption no-deref\nupdate HEAD HEAD\n')
@@ -1074,6 +1095,44 @@ def ref_uri_clone(r):
     yield step('clone', '-q', '--template=', '.', '../copy')
     del r.env['GIT_REF_STORAGE_FORMAT']
     yield step('-C', '../copy', 'rev-parse', 'HEAD')
+    yield step('-C', '../copy', 'refs', 'list')
+
+
+def ref_uri_empty_clone(r):
+    seed(r)
+    target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
+    # Use the metadata namespace so the snapshot decodes the external tables and logs.
+    store = r.base / 'store/.git'
+    store.mkdir(parents=True)
+    identity = store.stat()
+    r.env['GIT_REF_STORAGE_FORMAT'] = target + '://' + str(store)
+    yield step('clone', '-q', '--template=', '.', '../copy')
+    assert os.path.samestat(identity, store.stat())
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    yield step('-C', '../copy', 'refs', 'list')
+
+
+def ref_uri_stage(r):
+    seed(r)
+    target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
+    store = r.base / 'store/.git'
+    store.mkdir(parents=True)
+    r.setup('init', '-q', '--object-format=' + r.algo, '--ref-storage-format=' + target + '://' + str(store), '../copy')
+    for command in ('add', 'stage'):
+        (r.base / 'copy/file').write_bytes(command.encode())
+        yield step('-C', '../copy', command, '--', 'file')
+
+
+def ref_uri_record(r):
+    seed(r)
+    target = 'reftable' if (r.root / '.git/reftable').is_dir() else 'files'
+    r.env['GIT_REF_STORAGE_FORMAT'] = target + '://alternate'
+    yield step('clone', '-q', '--template=', '.', '../copy')
+    del r.env['GIT_REF_STORAGE_FORMAT']
+    (r.base / 'copy/new').write_bytes(b'recorded\n')
+    yield step('-C', '../copy', 'add', 'new')
+    yield step('-C', '../copy', '-c', 'maintenance.auto=false', 'commit', '-qm', 'record')
+    yield step('-C', '../copy', 'tag', 'saved')
     yield step('-C', '../copy', 'refs', 'list')
 
 
@@ -1380,6 +1439,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-verify': ref_uri_verify,
          'names.pack-missing-tip': pack_missing_tip,
          'names.expire-lock': expire_lock,
+         'names.delete-lock': delete_lock,
          'names.maintenance-lock': maintenance_lock,
          'names.worktree-config-lock': worktree_config_lock,
          'names.ref-uri-add': ref_uri_add,
@@ -1389,6 +1449,9 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.config-diagnostics': config_diagnostics,
          'names.ref-uri-init': ref_uri_init,
          'names.ref-uri-clone': ref_uri_clone,
+         'names.ref-uri-empty-clone': ref_uri_empty_clone,
+         'names.ref-uri-record': ref_uri_record,
+         'names.ref-uri-stage': ref_uri_stage,
          'names.ref-uri-linked': ref_uri_linked,
          'names.broken-tag-links': broken_tag_links,
          'names.symref-conflicts': symref_conflicts,

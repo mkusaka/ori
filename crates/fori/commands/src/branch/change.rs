@@ -442,7 +442,7 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
         observed.push(target);
     }
     // Keep the hook's null old ID, but recheck the tips and checkouts under the branch locks.
-    refs::delete_names(ctx, store, &names, || {
+    if !refs::delete_names(ctx, store, &names, || {
         for (refs::UnconditionalDelete(name), target) in names.iter().zip(&observed) {
             if store.read(RefName::for_deletion(name)?)?.as_ref() != Some(target) || in_use(ctx, store, name)?.is_some()
             {
@@ -450,7 +450,9 @@ fn delete<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>, opts: &Op
             }
         }
         Ok(())
-    })?;
+    })? {
+        return Ok(ExitStatus::Failure);
+    }
     for section in sections {
         config::remove_local(ctx, &section)?;
     }

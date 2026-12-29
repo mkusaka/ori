@@ -192,6 +192,166 @@ PAIRS = (
     ('fetch', 'push'),
     ('fetch', 'rebase'),
     ('fetch', 'revert'),
+    ('fetch', 'stash'),
+    ('gc', 'pull'),
+    ('gc', 'reset'),
+    ('gc', 'switch'),
+    ('maintenance', 'pull'),
+    ('maintenance', 'reset'),
+    ('maintenance', 'switch'),
+    ('pull', 'push'),
+    ('pull', 'remote'),
+    ('pull', 'tag'),
+    ('push', 'reset'),
+    ('push', 'switch'),
+    ('remote', 'reset'),
+    ('remote', 'switch'),
+    ('reset', 'tag'),
+    ('switch', 'tag'),
+    ('add', 'tag'),
+    ('apply', 'fetch'),
+    ('checkout', 'config'),
+    ('config', 'pull'),
+    ('config', 'switch'),
+    ('fetch', 'mv'),
+    ('fetch', 'rm'),
+    ('gc', 'stage'),
+    ('gc', 'update-index'),
+    ('maintenance', 'stage'),
+    ('maintenance', 'update-index'),
+    ('stage', 'tag'),
+    ('tag', 'update-index'),
+    ('add', 'clone'),
+    ('apply', 'apply'),
+    ('apply', 'cherry-pick'),
+    ('apply', 'merge'),
+    ('apply', 'rebase'),
+    ('apply', 'revert'),
+    ('apply', 'stash'),
+    ('apply', 'worktree'),
+    ('checkout', 'checkout-index'),
+    ('checkout', 'clone'),
+    ('checkout', 'read-tree'),
+    ('checkout', 'sparse-checkout'),
+    ('checkout', 'submodule'),
+    ('checkout', 'write-tree'),
+    ('checkout-index', 'commit'),
+    ('checkout-index', 'diff'),
+    ('checkout-index', 'pull'),
+    ('checkout-index', 'reset'),
+    ('checkout-index', 'restore'),
+    ('checkout-index', 'stage'),
+    ('checkout-index', 'status'),
+    ('checkout-index', 'switch'),
+    ('checkout-index', 'update-index'),
+    ('cherry-pick', 'cherry-pick'),
+    ('cherry-pick', 'merge'),
+    ('cherry-pick', 'mv'),
+    ('cherry-pick', 'rebase'),
+    ('cherry-pick', 'revert'),
+    ('cherry-pick', 'rm'),
+    ('cherry-pick', 'stash'),
+    ('cherry-pick', 'worktree'),
+    ('clone', 'commit'),
+    ('clone', 'diff'),
+    ('clone', 'pull'),
+    ('clone', 'reset'),
+    ('clone', 'restore'),
+    ('clone', 'stage'),
+    ('clone', 'status'),
+    ('clone', 'switch'),
+    ('clone', 'update-index'),
+    ('commit', 'read-tree'),
+    ('commit', 'sparse-checkout'),
+    ('commit', 'submodule'),
+    ('commit', 'write-tree'),
+    ('diff', 'read-tree'),
+    ('diff', 'sparse-checkout'),
+    ('diff', 'submodule'),
+    ('diff', 'write-tree'),
+    ('merge', 'merge'),
+    ('merge', 'mv'),
+    ('merge', 'rebase'),
+    ('merge', 'revert'),
+    ('merge', 'rm'),
+    ('merge', 'stash'),
+    ('merge', 'worktree'),
+    ('mv', 'mv'),
+    ('mv', 'rebase'),
+    ('mv', 'revert'),
+    ('mv', 'stash'),
+    ('mv', 'worktree'),
+    ('pull', 'read-tree'),
+    ('pull', 'sparse-checkout'),
+    ('pull', 'submodule'),
+    ('pull', 'write-tree'),
+    ('read-tree', 'reset'),
+    ('read-tree', 'restore'),
+    ('read-tree', 'stage'),
+    ('read-tree', 'status'),
+    ('read-tree', 'switch'),
+    ('read-tree', 'update-index'),
+    ('rebase', 'revert'),
+    ('rebase', 'rm'),
+    ('rebase', 'stash'),
+    ('rebase', 'worktree'),
+    ('reset', 'sparse-checkout'),
+    ('reset', 'submodule'),
+    ('reset', 'write-tree'),
+    ('restore', 'sparse-checkout'),
+    ('restore', 'submodule'),
+    ('restore', 'write-tree'),
+    ('revert', 'revert'),
+    ('revert', 'rm'),
+    ('revert', 'stash'),
+    ('revert', 'worktree'),
+    ('rm', 'rm'),
+    ('rm', 'stash'),
+    ('rm', 'worktree'),
+    ('sparse-checkout', 'stage'),
+    ('sparse-checkout', 'status'),
+    ('sparse-checkout', 'switch'),
+    ('sparse-checkout', 'update-index'),
+    ('stage', 'submodule'),
+    ('stage', 'write-tree'),
+    ('stash', 'worktree'),
+    ('status', 'submodule'),
+    ('status', 'write-tree'),
+    ('submodule', 'switch'),
+    ('submodule', 'update-index'),
+    ('switch', 'write-tree'),
+    ('update-index', 'write-tree'),
+    ('branch', 'cherry-pick'),
+    ('branch', 'maintenance'),
+    ('branch', 'merge'),
+    ('branch', 'revert'),
+    ('branch', 'stash'),
+    ('branch', 'worktree'),
+    ('checkout', 'notes'),
+    ('checkout', 'pack-refs'),
+    ('checkout', 'reflog'),
+    ('checkout', 'symbolic-ref'),
+    ('checkout', 'update-ref'),
+    ('cherry-pick', 'gc'),
+    ('cherry-pick', 'maintenance'),
+    ('cherry-pick', 'push'),
+    ('cherry-pick', 'remote'),
+    ('cherry-pick', 'tag'),
+    ('clone', 'fetch'),
+    ('commit', 'notes'),
+    ('commit', 'pack-refs'),
+    ('fetch', 'pack-refs'),
+    ('fetch', 'submodule'),
+    ('gc', 'maintenance'),
+    ('gc', 'merge'),
+    ('gc', 'push'),
+    ('gc', 'revert'),
+    ('maintenance', 'push'),
+    ('maintenance', 'remote'),
+    ('maintenance', 'revert'),
+    ('maintenance', 'tag'),
+    ('maintenance', 'worktree'),
+    ('merge', 'push'),
 )
 
 
@@ -224,6 +384,27 @@ def prepare(r, name, other):
         return name + (' --porcelain' if name == 'status' else ' -- refresh')
     if name == 'fetch':
         return 'fetch -q origin'
+    if name == 'clone':
+        return 'clone -q --branch topic . ../copy'
+    if name == 'checkout-index':
+        (r.root / 'two').unlink()
+        return 'checkout-index -u -- two'
+    if name == 'read-tree':
+        r.git('update-index --force-remove two')
+        return 'read-tree HEAD'
+    if name == 'write-tree':
+        r.git('update-index --force-remove two')
+        return 'write-tree'
+    if name == 'submodule':
+        (r.root / '.gitmodules').write_text('[submodule "child"]\n path = child\n url = ../before\n')
+        return 'submodule set-url child ../after'
+    if name == 'sparse-checkout':
+        return 'sparse-checkout set --cone inside'
+    if name == 'pack-refs':
+        return 'pack-refs --all'
+    if name == 'stash' and other == 'rebase':
+        (r.root / 'extra').write_bytes(b'stashed\n')
+        return 'stash push -q -u'
     if name == 'stash':
         (r.root / 'one').write_bytes(b'stashed\n')
         return 'stash push -q -- one'
@@ -264,16 +445,16 @@ def prepare(r, name, other):
         if name == 'commit':
             return 'commit -qm saved --only -- commit'
         return name + ' -- ' + path
-    return {'mv': 'mv mv moved', 'rm': 'rm -q rm', 'notes': 'notes add -m saved HEAD',
+    return {'mv': 'mv mv moved', 'rm': 'rm -q rm', 'notes': 'notes add -m saved topic',
             'config': 'config set demo.key saved', 'branch': 'branch --set-upstream-to=legacy/main main',
-            'remote': 'remote rename legacy renamed', 'tag': 'tag mark', 'update-ref': 'update-ref refs/heads/new HEAD',
+            'remote': 'remote rename legacy renamed', 'tag': 'tag mark topic', 'update-ref': 'update-ref refs/heads/new HEAD',
             'symbolic-ref': 'symbolic-ref refs/heads/alias refs/heads/main', 'reflog': 'reflog delete log@{1}'}[name]
 
 
 def verify(r, name, other, incoming):
     if name in ('add', 'stage', 'apply', 'update-index'):
         path = 'add' if name == 'stage' else name
-        check(r.git('show :' + ('extra' if other == 'rebase' else path)) == b'new', name)
+        check(r.git('show :' + ('extra' if other == 'rebase' and name != 'apply' else path)) == b'new', name)
     elif name == 'commit':
         check(r.git('log -1 --format=%s') == b'saved' and r.oid('HEAD~') == r.b, name)
         if other != 'rebase':
@@ -286,13 +467,27 @@ def verify(r, name, other, incoming):
         check(r.oid('HEAD~') == r.b and r.git('show HEAD:picked') == b'picked' and r.git('show :picked') == b'picked', name)
     elif name == 'revert':
         check(not r.git('ls-files -- two') and not r.git('ls-tree HEAD -- two') and r.oid('HEAD~') == r.b, name)
+    elif name == 'stash' and other == 'rebase':
+        check(r.git('show refs/stash^3:extra') == b'stashed' and not (r.root / 'extra').exists(), name)
     elif name == 'stash':
         check(r.git('show refs/stash:one') == b'stashed' and (r.root / 'one').read_bytes() == b'one\n', name)
     elif name == 'worktree':
         check(r.git('-C ../linked rev-parse HEAD').decode() == r.b, name)
     elif name == 'push':
         check(r.oid('pushed') == r.b and r.oid('refs/remotes/local/pushed') == r.b, name)
-    elif name in ('gc', 'maintenance'):
+    elif name == 'clone':
+        check(r.git('-C ../copy rev-parse HEAD').decode() == r.b and (r.base / 'copy/one').read_bytes() == b'one\n', name)
+    elif name == 'checkout-index':
+        check((r.root / 'two').read_bytes() == b'two\n', name)
+    elif name == 'read-tree':
+        check(r.git('show :two') == b'two', name)
+    elif name == 'write-tree':
+        r.git(['cat-file', '-e', r.expected_tree])
+    elif name == 'submodule':
+        check(r.git('config -f .gitmodules submodule.child.url') == b'../after', name)
+    elif name == 'sparse-checkout':
+        check(r.git('sparse-checkout list') == b'inside', name)
+    elif name in ('gc', 'maintenance', 'pack-refs'):
         check((r.dot / 'packed-refs').exists() and not (r.dot / 'gc.pid').exists(), name)
         r.git('fsck --connectivity-only --no-dangling')
     elif name == 'branch' and other != 'config':
@@ -309,7 +504,7 @@ def verify(r, name, other, incoming):
             check(r.git('show :moved') == b'old', name)
     elif name not in ('status', 'diff'):
         cmd, expected = {'config': ('config get demo.key', 'saved'), 'branch': ('config get branch.main.remote', 'legacy'),
-                         'remote': ('remote get-url renamed', '../unused'), 'notes': ('notes show HEAD', 'saved'),
+                         'remote': ('remote get-url renamed', '../unused'), 'notes': ('notes show topic', 'saved'),
                          'tag': ('rev-parse mark', r.b), 'update-ref': ('rev-parse new', r.b),
                          'symbolic-ref': ('symbolic-ref refs/heads/alias', 'refs/heads/main'),
                          'reflog': ('reflog show --format=%H log', r.b)}[name]
@@ -318,14 +513,29 @@ def verify(r, name, other, incoming):
 
 def run(base, trace, number, pair, first_candidate, reverse, original, incoming):
     r = Repo(base, FORI, trace, (original.dot / 'reftable').exists(), seed=original)
+    if 'sparse-checkout' in pair:
+        # A concurrent reader needs a published pattern file before the rule change.
+        r.git('sparse-checkout set --cone outside')
     first, second = reversed(pair) if reverse else pair
     commands = [prepare(r, first, second), prepare(r, second, first)]
+    if first == 'submodule' and not first_candidate:
+        # The system shell strips the tracer before Git's script execs this helper.
+        commands[0] = commands[0].replace('submodule ', 'submodule--helper ')
+    if 'write-tree' in pair:
+        # Hash the flat fixture index without storing the expected tree.
+        tree = bytearray()
+        for row in r.git('ls-files --stage').splitlines():
+            mode, oid, _, path = row.split()
+            tree.extend(mode + b' ' + path + b'\0' + bytes.fromhex(oid.decode()))
+        r.expected_tree = r.git('hash-object -t tree --stdin', tree).decode()
     # Exercise both the optimistic check before locking and a held foreign lock.
     if number <= 60:
         held = not first_candidate and first in INDEX + ['add', 'stage'] and 'fetch' not in pair
     else:
-        held = (first in INDEX + 'add stage pull merge rebase cherry-pick revert stash'.split()
-                and not commands[0].startswith('reset -q --soft'))
+        writers = INDEX + 'add stage pull merge rebase cherry-pick revert stash checkout-index read-tree write-tree'.split()
+        held = first in writers and not commands[0].startswith('reset -q --soft')
+        if first == 'sparse-checkout':
+            held = not first_candidate
     gate = 'after-create index.lock' if held else 'create lock'
     if first == 'worktree':
         gate = 'create worktrees/linked/locked' if not first_candidate else 'link worktrees/linked/locked'
@@ -350,7 +560,14 @@ def run(base, trace, number, pair, first_candidate, reverse, original, incoming)
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('cases', nargs='*', type=int)
-    selected = parser.parse_args().cases
+    parser.add_argument('--shard', type=int, choices=range(1, 5), help='one of four 40-pair shards for 181–340')
+    args = parser.parse_args()
+    selected = args.cases
+    if args.shard:
+        if selected:
+            parser.error('choose case numbers or a shard')
+        start = 181 + (args.shard - 1) * 40
+        selected = range(start, start + 40)
     if any(n < 1 or n > len(PAIRS) for n in selected):
         parser.error(f'case numbers must be in 1..{len(PAIRS)}')
     with TemporaryDirectory() as tmp:
@@ -362,7 +579,7 @@ if __name__ == '__main__':
         for number, pair in enumerate(PAIRS, 1):
             if selected and number not in selected:
                 continue
-            original = seeds['fetch' in pair or 'tag' in pair]
+            original = seeds[('fetch' in pair or 'tag' in pair) and not {'maintenance', 'pack-refs'} & set(pair)]
             incoming = original.git('-C ../source rev-parse HEAD').decode()
             results = []
             for candidate, reverse in product((False, True), repeat=2):
