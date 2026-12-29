@@ -143,7 +143,8 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
         }
     };
     let submodules = Marks::submodules(&opts)?;
-    let pack = store.open_pack(&opts.pack, opts.threshold)?;
+    let mut pack = store.open_pack(&opts.pack, opts.threshold)?;
+    pack.reuse_import_sources(None);
     let stats = Statistics {
         attempts: 0,
         total: 0,
@@ -342,7 +343,9 @@ impl<H: HashKind> Import<'_, H> {
         Err(Error::invalid("tag chain too deep"))
     }
     fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
-        let next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
+        let mut next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
+        next.reuse_import_sources(Some(&mut self.objects.pack));
+        next.check_import_sources()?;
         let pack = std::mem::replace(&mut self.objects.pack, next);
         let mut branches: Vec<_> = self.branches.iter().collect();
         branches.sort_unstable_by_key(|(_, branch)| branch.order);
@@ -413,6 +416,7 @@ impl<H: HashKind> Import<'_, H> {
             }
             let change = tip.map_or(Change::Delete, |tip| Change::Set(tip.id));
             let edit = Edit { name, expected, change, follow: Follow::Dereference, message: b"fast-import" };
+            self.objects.pack.check_import_sources()?;
             if let Err(e) = refs::publish_named(ctx, &*refs, edit, false) {
                 eprintln!("error: {e}");
                 self.failed = true;
@@ -431,11 +435,13 @@ impl<H: HashKind> Import<'_, H> {
                     message: b"fast-import",
                 });
             }
+            self.objects.pack.check_import_sources()?;
             if let Err(e) = refs::publish(ctx, &*refs, &edits, false) {
                 eprintln!("error: {e}");
                 self.failed = true;
             }
         }
+        self.objects.pack.check_import_sources()?;
         if let Some(path) = &self.opts.export {
             self.marks.save(path)?;
         }

@@ -98,7 +98,7 @@ pub(super) fn decode<H: HashKind>(
     id: &Id<H>,
     output: Option<&mut impl Write>,
 ) -> Result<(ObjectKind, u64)> {
-    decode_with(input, &mut None, path, id, output, |_, _, _| Ok(()))
+    decode_with(input, &mut None, path, id, output, |_, _, _| Ok(true))
 }
 
 pub(super) fn decode_with<H: HashKind, W: Write>(
@@ -107,7 +107,7 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
     path: &Path,
     id: &Id<H>,
     output: Option<&mut W>,
-    prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<()>,
+    prefix: impl FnOnce(&mut W, ObjectKind, u64) -> Result<bool>,
 ) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
     let mut decoder = match state.take() {
@@ -129,11 +129,16 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
         }
     };
     let (kind, size) = parse(buf.get(..end).ok_or_else(invalid)?)?;
+    let mut output = output;
+    if let Some(out) = output.as_deref_mut()
+        && !prefix(out, kind, size)?
+    {
+        output = None;
+    }
     let Some(output) = output else {
         *state = Some(decoder.state());
         return Ok((kind, size));
     };
-    prefix(output, kind, size)?;
     let mut hash = ObjectHasher::<H>::new(kind, size);
     let mut remaining = size;
     let mut chunk = buf.get(end + 1..used).ok_or_else(invalid)?;
@@ -173,7 +178,7 @@ fn reset_inflater_after_partial_header_and_full_read() -> Result<()> {
         super::write::compress(&mut z, &[], &mut encoded)?;
         let mut out = Vec::new();
         for dest in [None, Some(&mut out)] {
-            let header = decode_with(encoded.as_slice(), &mut state, Path::new("blob"), &id, dest, |_, _, _| Ok(()))?;
+            let header = decode_with(encoded.as_slice(), &mut state, Path::new("blob"), &id, dest, |_, _, _| Ok(true))?;
             assert_eq!(header, (ObjectKind::Blob, data.len() as u64));
             assert!(state.is_some());
         }

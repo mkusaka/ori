@@ -1037,6 +1037,75 @@ def gc_archive(r):
         check(r.run('cat-file -e ' + oid).returncode, 'expired object still present')
 
 
+@case('partial-bitmap-peer')
+def partial_bitmap_peer(r):
+    r.git('repack -ad')
+    for name in ('three', 'four'):
+        r.commit(name)
+        r.git('repack -d')
+    old = set(r.packs.glob('*.idx'))
+    check(len(old) == 3, 'expected a rollup')
+    conflict = r.exe != GIT
+    def peer():
+        oid = r.git('hash-object -w --stdin', b'late object')
+        r.git('pack-objects .git/objects/pack/pack', oid + b'\n')
+        if conflict:
+            r.refusal = r.snapshot()
+    cmd = 'repack -d --geometric=2 --write-midx --write-bitmap-index'
+    point = 'after-link .idx' if conflict else 'after-rename multi-pack-index'
+    r.overlap(cmd, point, 'branch peer', pause_candidate=True, receipt=peer, success=(not conflict, True))
+    if conflict:
+        check(all(p.exists() for p in old) and not (r.packs / 'multi-pack-index').exists(),
+              'retired or published against changed MIDX membership')
+
+
+@case('filter-peer')
+def filter_peer(r):
+    r.git('read-tree --empty')
+    r.git('repack -ad')
+    original, = r.packs.glob('*.idx')
+    dest = r.base / 'other/pack'
+    dest.mkdir(parents=True)
+    cmd = ['repack', '-ad', '--filter=blob:none', '--filter-to=' + str(dest / 'pack')]
+    if r.exe == GIT:
+        r.overlap(cmd, 'unlink .idx', 'branch peer', pause_candidate=True)
+        (r.dot / 'objects/info/alternates').write_bytes(os.fsencode(dest.parent) + b'\n')
+    else:
+        def move():
+            idx, = dest.glob('*.idx')
+            idx.rename(dest / 'peer')
+            r.refusal = r.snapshot()
+        r.overlap(cmd, 'after-link .idx', 'branch peer', pause_candidate=True,
+                  next_gate=('.idx', move), success=(False, True))
+        check(original.exists() and (dest / 'peer').exists(), 'retired after loss of external index')
+
+
+@case('import-pin')
+@case('import-pin-peer')
+def import_pin(r):
+    r.git('repack -ad')
+    source, = r.packs.glob('*.idx')
+    pin = source.with_suffix('.keep')
+    conflict = r.name == 'import-pin-peer' and r.exe != GIT
+    data = (b'commit refs/heads/imported\ncommitter A <a@b> 1750000000 +0000\ndata 1\nx\n'
+            b'M 644 inline duplicate\ndata 4\ntwo\n\n\n')
+    def inspect():
+        if r.exe != GIT:
+            check(pin.exists(), 'reuse without source pin')
+            if conflict:
+                pin.rename(r.base / 'old-keep')
+                pin.write_bytes(b'peer')
+                r.refusal = r.snapshot()
+    point = 'rename refs/heads/imported' if r.exe == GIT else 'after-link .idx'
+    r.overlap('-c fastimport.unpacklimit=0 fast-import', point, 'branch peer', pause_candidate=True,
+              stdin=data, receipt=inspect, success=(not conflict, True))
+    if conflict:
+        check(pin.read_bytes() == b'peer' and r.run('rev-parse --verify refs/heads/imported').returncode,
+              'lost peer marker or published without pin')
+    else:
+        check(not pin.exists() and r.git('show imported:duplicate') == b'two', 'pin leak or missing blob')
+
+
 @case('prune-temp')
 @case('gc-temp')
 def gc_temp(r):

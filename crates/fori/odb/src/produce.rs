@@ -467,6 +467,10 @@ impl<H: HashKind> ObjectStore<H> {
         // window nor another lookup of each ID in the wanted set.
         let mut reader = None;
         let mut header = |id: &Id<H>| reader.get_or_insert_with(|| self.reader()).header(id);
+        // Keep tiny verified bodies from the loose header pass, bounded across the whole repack.
+        let mut arena = vec![0u8; if indexed { wanted.len().saturating_mul(32).min(128 * 1024) } else { 0 }];
+        let mut space = arena.as_mut_slice();
+        let mut inflate = None;
         let mut plan = Vec::new();
         let mut tips = Vec::new();
         for &id in ids {
@@ -474,8 +478,30 @@ impl<H: HashKind> ObjectStore<H> {
                 break;
             }
             if wanted.remove(&id) {
-                let (kind, size) = header(&id)?;
-                let req = Request { id, kind, size, external: false, data: None };
+                let mut data = None;
+                let (kind, size) = if !space.is_empty()
+                    && let path = crate::loose_path(&self.root, &id)
+                    && let Ok(file) = std::fs::File::open(&path)
+                {
+                    let limit = space.len().min(128) as u64;
+                    let info = crate::loose::decode_with(
+                        std::io::BufReader::new(file),
+                        &mut inflate,
+                        &path,
+                        &id,
+                        Some(&mut &mut *space),
+                        |_, _, size| Ok(size <= limit),
+                    )?;
+                    if info.1 <= limit {
+                        let (body, rest) = space.split_at_mut(info.1 as usize);
+                        data = Some(&*body);
+                        space = rest;
+                    }
+                    info
+                } else {
+                    header(&id)?
+                };
+                let req = Request { id, kind, size, external: false, data };
                 if !sources.is_empty() && matches!(kind, ObjectKind::Commit | ObjectKind::Tag) {
                     tips.push(req);
                 } else {

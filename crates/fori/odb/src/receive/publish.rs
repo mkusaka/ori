@@ -112,6 +112,19 @@ pub struct KeepGuard {
     file: fs::File,
 }
 impl KeepGuard {
+    pub(crate) fn pin(pack: &Path) -> Result<Option<Self>> {
+        let path = pack.with_extension("keep");
+        match fs::File::create_new(&path) {
+            Ok(file) => Ok(Some(Self { path: Some(path), file })),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(e) => Err(Error::io("pin pack", path, e)),
+        }
+    }
+    pub(crate) fn current(&self) -> bool {
+        self.path.as_ref().is_some_and(|path| {
+            matches!((self.file.metadata(), fs::symlink_metadata(path)), (Ok(a), Ok(b)) if (a.dev(), a.ino()) == (b.dev(), b.ino()))
+        })
+    }
     pub fn persist(mut self) {
         self.path.take();
     }
@@ -119,8 +132,7 @@ impl KeepGuard {
 impl Drop for KeepGuard {
     fn drop(&mut self) {
         if let Some(path) = &self.path
-            && let (Ok(ours), Ok(current)) = (self.file.metadata(), fs::symlink_metadata(path))
-            && (ours.dev(), ours.ino()) == (current.dev(), current.ino())
+            && self.current()
         {
             let _ = fs::remove_file(path);
         }

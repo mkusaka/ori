@@ -301,6 +301,18 @@ pub(super) fn expiry(value: &[u8]) -> Result<u64> {
     if let Some(epoch) = value.strip_prefix('@') {
         return epoch.parse().map_err(|_| Error::invalid("invalid expiry date"));
     }
+    if value.contains('-') {
+        let invalid = || Error::unsupported("expiry date");
+        let date = jiff::civil::Date::strptime("%m-%d-%Y", value).map_err(|_| invalid())?;
+        // Date-only expiry keeps the current local clock, not midnight.
+        let zone = jiff::tz::TimeZone::try_system().map_err(|_| invalid())?;
+        let now = jiff::Timestamp::now().to_zoned_datetime(zone);
+        if date.year() < 1970 || date > now.date() || date.strftime("%m-%d-%Y").to_string() != value {
+            return Err(invalid());
+        }
+        let cutoff = now.with().date(date).build().map_err(|_| invalid())?;
+        return u64::try_from(cutoff.timestamp().as_second()).map_err(|_| invalid());
+    }
     let mut words = value.split(['.', ' ']).filter(|w| !w.is_empty());
     let n = words.next().and_then(|s| s.parse::<u64>().ok()).ok_or_else(|| Error::unsupported("expiry date"))?;
     let scale = words
@@ -405,7 +417,7 @@ pub(super) fn check_promisor<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
     Err(Error::unsupported("promisor configuration without a marked pack"))
 }
 
-fn standalone_layout(ctx: &Context<'_>) -> Result<()> {
+pub(super) fn standalone_layout(ctx: &Context<'_>) -> Result<()> {
     if ctx.repo.layout.precious_objects || sequencing(ctx)? {
         return Err(Error::unsupported("prune with protected objects"));
     }

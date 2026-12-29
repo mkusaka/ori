@@ -1,7 +1,8 @@
 //! A pack with no known object count yet. Only its owner can read it.
 use super::{Output, PackOptions, Prepared, Request, Window, compress, invalid};
 use crate::{
-    ObjectStore, ReceiveOptions, ReceivedPack, delta,
+    KeepGuard, ObjectStore, PackIndex, ReceiveOptions, ReceivedPack, delta,
+    index::PackStamp,
     loose::Decoder,
     pack::{self, Entry, Region},
     receive::seal,
@@ -10,7 +11,24 @@ use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Result,
 mod catalog;
 use catalog::Catalog;
 use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use zlib_rs::{Deflate, DeflateConfig, DeflateFlush, Status};
+
+struct Pin<H: HashKind> {
+    guard: KeepGuard,
+    path: PathBuf,
+    pack: PackStamp,
+    index: PackStamp,
+    catalog: PackIndex<H>,
+}
+
+fn stamp(path: &Path) -> Result<PackStamp> {
+    let meta = path.symlink_metadata().map_err(|e| Error::io("stat import source", path, e))?;
+    if !meta.is_file() {
+        return Err(invalid());
+    }
+    Ok(meta.into())
+}
 
 // Entries below the producer's delta cutoff cannot be bases either.
 const TINY: usize = 49;
@@ -48,6 +66,7 @@ pub struct OpenPack<'a, H: HashKind> {
     z: Deflate,
     tiny: Deflate,
     permissions: std::fs::Permissions,
+    pins: Option<Vec<Pin<H>>>,
     failed: bool,
 }
 
@@ -88,12 +107,66 @@ impl<H: HashKind> ObjectStore<H> {
             }),
             options,
             permissions,
+            pins: None,
             failed: false,
         })
     }
 }
 
 impl<H: HashKind> OpenPack<'_, H> {
+    // Only fast-import keeps the pins alive through reference publication.
+    pub fn reuse_import_sources(&mut self, prior: Option<&mut Self>) {
+        self.pins = Some(prior.and_then(|p| p.pins.take()).unwrap_or_default());
+    }
+
+    pub fn check_import_sources(&self) -> Result<()> {
+        for pin in self.pins.iter().flatten() {
+            if !pin.guard.current()
+                || stamp(&pin.path)? != pin.pack
+                || stamp(&pin.path.with_extension("idx"))? != pin.index
+            {
+                return Err(Error::invalid("fast-import source changed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn duplicate(&mut self, id: &Id<H>) -> Result<bool> {
+        if self.contains(id)? {
+            return Ok(true);
+        }
+        let Some(pins) = &mut self.pins else { return Ok(false) };
+        for pin in pins.iter() {
+            if pin.catalog.find(id)?.is_some() {
+                return Ok(true);
+            }
+        }
+        let dir = self.store.root.join("pack");
+        for source in self.store.indexes(false)?.iter() {
+            let path = &source.path;
+            if path.parent() != Some(&dir)
+                || crate::temporary_pack(path)
+                || source.find(id)?.is_none()
+                || ["mtimes", "promisor"].iter().any(|ext| path.with_extension(ext).try_exists().unwrap_or(true))
+            {
+                continue;
+            }
+            let Some(guard) = KeepGuard::pin(path)? else { continue };
+            let idx = path.with_extension("idx");
+            let pack = stamp(path)?;
+            let index = stamp(&idx)?;
+            let catalog = PackIndex::<H>::open(path.clone(), &idx)?.ok_or_else(invalid)?;
+            catalog.verify_checksum()?;
+            catalog.verify_contents()?;
+            if catalog.find(id)?.is_none() {
+                return Err(invalid());
+            }
+            pins.push(Pin { guard, path: path.clone(), pack, index, catalog });
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn contains(&self, id: &Id<H>) -> Result<bool> {
         Ok(self.entries.get(id)?.is_some())
     }
@@ -135,7 +208,7 @@ impl<H: HashKind> OpenPack<'_, H> {
     // many short blobs and single-entry trees of a stream.
     fn tiny(&mut self, kind: ObjectKind, data: &[u8]) -> Result<Id<H>> {
         let id = hash_object(kind, data)?;
-        if self.contains(&id)? {
+        if self.duplicate(&id)? {
             return Ok(id);
         }
         let mut compressed = [0; 128];
@@ -153,7 +226,7 @@ impl<H: HashKind> OpenPack<'_, H> {
 
     fn small(&mut self, kind: ObjectKind, data: Vec<u8>) -> Result<Id<H>> {
         let id = hash_object(kind, &data)?;
-        if self.contains(&id)? {
+        if self.duplicate(&id)? {
             return Ok(id);
         }
         // Let the shared window pick a delta before compressing the full object.
@@ -214,7 +287,7 @@ impl<H: HashKind> OpenPack<'_, H> {
         }
         compress(&mut self.z, &[], &mut self.out.sink)?;
         let id = hash.finish()?;
-        if self.contains(&id)? {
+        if self.duplicate(&id)? {
             let writer = &mut self.out.sink.file;
             writer.flush().map_err(failure)?;
             writer.get_mut().file_mut().seek(SeekFrom::Start(offset)).map_err(failure)?;

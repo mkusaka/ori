@@ -235,7 +235,7 @@ impl<H: HashKind> Reader<'_, H> {
                     output.as_deref_mut(),
                     |out, kind, size| {
                         started = true;
-                        prefix(out, kind, size)
+                        prefix(out, kind, size).map(|()| true)
                     },
                 );
                 let err = match result {

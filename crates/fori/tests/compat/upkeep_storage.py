@@ -784,6 +784,39 @@ def check_operation_ages(repo, tool):
         repo.setup('fsck', '--full')
 
 
+def check_partial_bitmap(repo, tool):
+    seed(repo)
+    git = repo.setup
+    blob = git('hash-object', '-w', '--stdin', data=b'needed').strip()
+    extra = git('hash-object', '-w', '--stdin', data=b'unused').strip()
+    git('repack', '--cruft', '-d')
+    directory = repo.root / '.git/objects/pack'
+    mtimes, = directory.glob('*.mtimes')
+    git('mktree', data=b'100644 blob ' + blob + b'\tfile\n')
+    args = ['repack', '-d', '--write-midx', '--write-bitmap-index']
+    git('config', 'repack.midxMustContainCruft', 'false')
+    candidate(repo, tool, *args, '--geometric=2')
+    midx = directory / 'multi-pack-index'
+    assert mtimes.with_suffix('.idx').name.encode() not in midx.read_bytes()
+    ordinary = {row.split()[1] for idx in directory.glob('*.idx') if idx.stem != mtimes.stem
+                for row in git('show-index', data=idx.read_bytes()).splitlines()}
+    assert blob in ordinary and extra not in ordinary
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    repo.write('a', b'new')
+    git('commit', '-qam', 'new')
+    pending = directory.parent / extra[:2].decode() / extra[2:].decode()
+    pending.parent.mkdir(exist_ok=True)
+    pending.write_bytes(zlib.compress(b'blob 6\0unused'))
+    inode = pending.stat().st_ino
+    candidate(repo, tool, *args)
+    assert pending.stat().st_ino == inode
+    assert mtimes.with_suffix('.idx').name.encode() in midx.read_bytes()
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    git('fsck', '--full')
+
+
 def check_cruft_geometry(repo, tool):
     seed(repo)
     git = repo.setup
@@ -849,6 +882,10 @@ def check_cruft_expiry(repo, tool):
         os.utime(repo.root / '.git/objects' / value[:2].decode() / value[2:].decode(), (old, old))
         return value
     expired = orphan(b'packed and expired')
+    for date in ('01-01-1980', '02-29-2000'):
+        code, out, err = repo.call(tool, ['prune', '--dry-run', '--expire=' + date])
+        assert not code and not out, (code, out, err)
+    assert repo.call(tool, ['prune', '--dry-run', '--expire=02-29-2001'])[0]
     required = orphan(b'packed but still needed')
     repo.setup('repack', '--cruft', '-dn')
     loose = orphan(b'not part of repack')
@@ -1166,6 +1203,148 @@ def check_filter_options(repo, tool):
     git('update-index', '--add', '--cacheinfo', '100644,' + ids[1].decode() + ',large')
     code, out, err = repo.call(tool, args)
     assert code and not out and b'referenced by the current index' in err, err
+
+
+def check_filter_output(repo, tool, case):
+    seed(repo)
+    git = repo.setup
+    repo.write('sub/b', b'x' * 10240)
+    git('add', 'sub/b')
+    git('commit', '-qm', 'second')
+    git('clone', '--bare', '--no-local', '.', '../bare')
+    git('init', '--bare', '--object-format=' + repo.algo, '../other')
+    base = ['-C', '../bare']
+    directory = repo.base / 'bare/objects/pack'
+    other = repo.base / 'other/objects/pack'
+    big = git('rev-parse', 'HEAD:sub/b').strip()
+    small = git('rev-parse', 'HEAD:a').strip()
+    root = git('rev-parse', 'HEAD^{tree}').strip()
+    sub = git('rev-parse', 'HEAD:sub').strip()
+    args = [*base, '-c', 'repack.writebitmaps=false']
+    prefix = '../other/objects/pack/pack'
+    if case == 'filter-gc-out':
+        candidate(repo, tool, *args, '-c', 'gc.cruftPacks=false', '-c', 'gc.repackFilter=blob:none',
+                  '-c', 'gc.repackFilterTo=' + prefix, 'gc')
+    elif case == 'filter-out':
+        candidate(repo, tool, *args, 'repack', '-a', '-d', '--filter=blob:limit=5k', '--filter-to=' + prefix)
+    elif case == 'filter-combine':
+        candidate(repo, tool, *args, 'repack', '-ad', '--filter=blob:none', '--filter=tree:1')
+    else:
+        original, = directory.glob('*.pack')
+        ids = git(*base, 'rev-list', '--objects', '--all', '--no-object-names').splitlines()
+        git(*base, 'pack-objects', 'objects/pack/pack', data=b''.join(i+b'\n' for i in ids if i != big))
+        keep = git(*base, 'pack-objects', 'objects/pack/pack', data=big+b'\n').strip().decode()
+        for file in directory.glob(original.stem + '.*'):
+            file.unlink()
+        marker = directory / f'pack-{keep}.keep'
+        marker.write_bytes(b'peer')
+        flags = ['--pack-kept-objects'] if case == 'filter-pack-kept' else []
+        candidate(repo, tool, *args, 'repack', '-ad', '--filter=blob:none', *flags)
+        assert marker.read_bytes() == b'peer'
+    def members(idx):
+        git('verify-pack', str(idx))
+        return {line.split()[1] for line in git('show-index', data=idx.read_bytes()).splitlines()}
+    packs = [members(p) for p in directory.glob('*.idx')]
+    if case in ('filter-gc-out', 'filter-out'):
+        assert len(packs) == 1 and big not in packs[0]
+        idx, = other.glob('*.idx')
+        assert members(idx) == ({big, small} if case == 'filter-gc-out' else {big})
+        if case == 'filter-out':
+            # A hydrated promisor server can split into the same destination again.
+            git(*base, 'config', 'remote.lop.promisor', 'true')
+            original, = directory.glob('*.pack')
+            original.with_suffix('.promisor').touch()
+            assert repo.call(tool, [*args, 'repack', '-ad'])[0]
+            for path in other.glob('*.pack'):
+                for ext in ('.pack', '.idx'):
+                    shutil.copyfile(path.with_suffix(ext), directory / path.with_suffix(ext).name)
+                (directory / path.name).with_suffix('.promisor').touch()
+            candidate(repo, tool, *args, 'repack', '-ad')
+            for path in directory.glob('*.promisor'):
+                path.unlink()
+            inode = idx.stat().st_ino
+            candidate(repo, tool, *args, 'repack', '-ad', '--filter=blob:limit=5k', '--filter-to=' + prefix)
+            assert idx.stat().st_ino == inode and members(idx) == {big}
+            assert len(list(directory.glob('*.idx'))) == 1
+            git(*base, 'config', '--unset', 'remote.lop.promisor')
+        (directory.parent / 'info/alternates').write_bytes(os.fsencode(other.parent) + b'\n')
+    elif case == 'filter-combine':
+        assert len(packs) == 2 and {small, big, sub} in packs and all(root not in p for p in packs if sub in p)
+    else:
+        assert len(packs) == 3 and {big} in packs
+        assert ({big, small} if flags else {small}) in packs
+    git(*base, 'fsck', '--full')
+
+
+def check_import_rollup(repo, tool):
+    git = repo.setup
+    for batch, (start, count) in enumerate([(1, 1), (2, 1), (2, 3), (6, 9)]):
+        data = ''
+        for i in range(start, start + count):
+            data += f'commit HEAD\ncommitter A <a@b> {1500000000 + batch * 100 + i} +0000\ndata <<EOF\ncommit {i}\nEOF\n'
+            if batch and i == start:
+                data += 'from HEAD^0\n'
+            data += f'M 644 inline {i}.t\ndata <<EOF\ncontent {i}\nEOF\n\n'
+        code, _, err = repo.call(tool, ['-c', 'fastimport.unpacklimit=0', 'fast-import'], data.encode())
+        assert not code, err
+        candidate(repo, tool, 'checkout', '-f', 'HEAD')
+    directory = repo.root / '.git/objects/pack'
+    def sizes():
+        return {p: len(git('show-index', data=p.read_bytes()).splitlines()) for p in directory.glob('*.idx')}
+    before = sizes()
+    assert sorted(before.values()) == [3, 3, 7, 27] and not list(directory.glob('*.keep')), before
+    candidate(repo, tool, 'repack', '--geometric', '2', '-d')
+    after = sizes()
+    assert sorted(after.values()) == [13, 27] and len(before.keys() & after.keys()) == 1, after
+    git('fsck', '--full')
+
+
+def check_import_sources(repo, tool):
+    seed(repo)
+    git = repo.setup
+    blobs = [b'tiny', b'x' * 200, b'y' * 8192]
+    for i, data in enumerate(blobs):
+        repo.write(str(i), data)
+    git('add', '.')
+    git('commit', '-qm', 'objects')
+    git('repack', '-ad')
+    directory = repo.root / '.git/objects/pack'
+    source, = directory.glob('*.idx')
+    stream = b''
+    expected = b''
+    for n, data in enumerate(blobs, 1):
+        oid = git('hash-object', '--stdin', data=data).strip()
+        stream += f'blob\nmark :{n}\ndata {len(data)}\n'.encode() + data + f'\ncat-blob :{n}\ncheckpoint\n'.encode()
+        expected += oid + f' blob {len(data)}\n'.encode() + data + b'\n'
+    args = ['-c', 'fastimport.unpacklimit=0', '-c', 'core.bigFileThreshold=1k', 'fast-import']
+    code, out, err = repo.call(tool, args, stream)
+    assert not code and out == expected and list(directory.glob('*.idx')) == [source], (code, err)
+    marker = source.with_suffix('.keep')
+    marker.write_bytes(b'peer')
+    code, out, err = repo.call(tool, args, stream)
+    assert not code and out == expected and marker.read_bytes() == b'peer', (code, err)
+    assert len(list(directory.glob('*.idx'))) == 4
+    git('fsck', '--full')
+
+
+def check_small_repack(repo, tool):
+    seed(repo)
+    git = repo.setup
+    ids = []
+    for size in (0, 8, 127, 128, 129, 1024):
+        ids.append(git('hash-object', '-w', '--stdin', data=b'b' * size).strip().decode())
+    path = repo.root / '.git/objects' / ids[1][:2] / ids[1][2:]
+    raw = path.read_bytes()
+    for damaged in (raw[:-1], raw + b'junk', zlib.compress(b'blob 8\0aaaaaaaa')):
+        path.unlink()
+        path.write_bytes(damaged)
+        assert repo.call(tool, ['repack', '--cruft', '-d'])[0]
+        assert path.read_bytes() == damaged
+    path.write_bytes(raw)
+    candidate(repo, tool, 'gc', '--no-detach')
+    for oid in ids:
+        git('cat-file', '-e', oid)
+    git('fsck', '--full')
 
 
 def check_gc_filter(repo, tool):
@@ -2121,6 +2300,15 @@ def main():
                   'layer-bitmap',
                   'tree-checkout',
                   'cruft-input',
+                  'partial-bitmap',
+                  'filter-gc-out',
+                  'filter-out',
+                  'filter-combine',
+                  'filter-kept',
+                  'filter-pack-kept',
+                  'small-repack',
+                  'import-rollup',
+                  'import-sources',
                   'gc-filter',
                   'kept-layer',
                   'cruft-layer',
@@ -2186,6 +2374,16 @@ def main():
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':
                 check_pack_follow(repo, args.fori.resolve())
+            elif case in ('filter-gc-out', 'filter-out', 'filter-combine', 'filter-kept', 'filter-pack-kept'):
+                check_filter_output(repo, args.fori.resolve(), case)
+            elif case == 'partial-bitmap':
+                check_partial_bitmap(repo, args.fori.resolve())
+            elif case == 'small-repack':
+                check_small_repack(repo, args.fori.resolve())
+            elif case == 'import-sources':
+                check_import_sources(repo, args.fori.resolve())
+            elif case == 'import-rollup':
+                check_import_rollup(repo, args.fori.resolve())
             elif case == 'gc-filter':
                 check_gc_filter(repo, args.fori.resolve())
             elif case in ('kept-layer', 'cruft-layer'):

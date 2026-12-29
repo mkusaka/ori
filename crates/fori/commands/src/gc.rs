@@ -331,9 +331,10 @@ fn finish_collection<H: HashKind>(
     old_log: Option<Stamp>,
 ) -> Result<ExitStatus> {
     let cfg = &ctx.repo.config;
-    // Filtering can put the only copy of an object in a different store.
-    // Refuse before acquiring locks or expiring any reflog.
-    if cfg.get("gc.repackfilterto").is_some() {
+    // After an external split the caller must connect the other store before a local walk.
+    let external = cfg.get("gc.repackfilterto").is_some();
+    if external && (ctx.repo.layout.worktree.is_some() || cfg.get("gc.repackfilter").is_none() || invocation.is_some())
+    {
         return Err(Error::unsupported("filtered gc repack"));
     }
     if cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
@@ -366,7 +367,7 @@ fn finish_collection<H: HashKind>(
         && !["gc.reflogexpire", "gc.reflogexpireunreachable"]
             .iter()
             .all(|key| matches!(cfg.get(key), Some(b"never" | b"false" | b"0")));
-    let graph = cfg.boolean("gc.writecommitgraph", true)? && !retain;
+    let graph = cfg.boolean("gc.writecommitgraph", true)? && !retain && !external;
     let graph_before_gc = invocation.is_some_and(|run| run.graph_before_gc);
     if retain && (graph_before_gc || cfg.raw("gc.recentobjectshook").is_some()) {
         return Err(Error::unsupported("additional tasks with incomplete gc roots"));
@@ -465,7 +466,7 @@ fn finish_collection<H: HashKind>(
             if status != ExitStatus::Success {
                 return Ok(status);
             }
-            if !retain && opts.expiry != 0 {
+            if !retain && !external && opts.expiry != 0 {
                 let status = horizon.prune(ctx, opts.expiry)?;
                 if status != ExitStatus::Success {
                     return Ok(status);
