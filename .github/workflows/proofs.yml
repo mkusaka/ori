@@ -32,6 +32,7 @@ on:
       - 'crates/fori/diff/src/text/merge/region.rs'
       - 'crates/fori/odb/src/delta/operand.rs'
       - 'crates/fori/odb/src/delta/header.rs'
+      - 'crates/fori/index/src/layout/name.rs'
       - 'crates/gitcore/**'
       - 'crates/githttp/**'
       - 'Cargo.*'
