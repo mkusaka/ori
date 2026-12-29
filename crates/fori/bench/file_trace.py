@@ -87,7 +87,7 @@ def report(path, arms):
     path.write_text("\n".join(rows) + "\n")
 
 
-def profile(prefix, cmd, starts):
+def profile(prefix, cmd, starts, *, stdin=sp.DEVNULL):
     # Only a silent launcher and repeated invocations run under perf. The
     # comm filter removes the launcher; no Git setup can pollute Git samples.
     data = str(prefix) + ".data"
@@ -111,7 +111,7 @@ def profile(prefix, cmd, starts):
             str(starts),
             *cmd,
         ],
-        stdin=sp.DEVNULL,
+        stdin=stdin,
         stdout=sp.DEVNULL,
         check=True,
     )

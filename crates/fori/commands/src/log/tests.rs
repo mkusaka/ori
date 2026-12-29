@@ -90,5 +90,15 @@ fn ten_of_twenty_thousand() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(graph.first, run(&["log", "--graph", "-1"], b"")?.len());
     println!("log --graph -35 / 20,000: {} history reads, first flush {} bytes", READS.get(), graph.first);
     assert!((35..=37).contains(&READS.get()));
+    run(&["commit-graph", "write", "--reachable"], b"")?;
+    for format in ["--format=%H", "--pretty=format:%H"] {
+        let mut out = Output::default();
+        let args = ["log", "-35", "-z", format];
+        let mut cmd = vec!["-C".into(), root.0.clone().into_os_string()];
+        cmd.extend(args.map(std::ffi::OsString::from));
+        assert!(matches!(crate::options::dispatch(&cmd, &mut out)?, crate::ExitStatus::Success));
+        assert_eq!(out.bytes, run(&args, b"")?);
+        assert_eq!(READS.get(), 0, "graph-covered IDs need no bodies");
+    }
     Ok(())
 }

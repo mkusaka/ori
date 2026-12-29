@@ -58,6 +58,33 @@ def probe(prefix, cmd, inflate, root, length, path, side):
     prefix.with_suffix(".data").unlink()
 
 
+def display(root, out, binary, counter, check):
+    data = root / "ids"
+    data.write_bytes(bench.git("rev-list", "-1001", "--objects", "--no-object-names", "HEAD"))
+    launcher = None if check else bench.launcher(root)
+    for name, args in [("patch", ["log", "-1001", "-p"]), ("batch", ["cat-file", "--batch"]),
+                       ("headers", ["cat-file", "--batch-check"])]:
+        source = Path(os.devnull) if name == "patch" else data
+        for side, exe in [("git", bench.A), ("fori", binary)]:
+            cmd = [exe, *args]
+            with source.open("rb") as stream:
+                result = sp.check_output(cmd, stdin=stream)
+            if side == "git":
+                expected = result
+            elif expected != result:
+                raise RuntimeError(f"{name} output differs")
+            if check:
+                continue
+            prefix = out / f"display-{name}-{side}"
+            row = count.inflated([exe if side == "git" else counter, *args], source, lambda: None, root, side)
+            row["samples"] = [bench.measure(launcher, cmd, source, 1, False) for _ in range(5)]
+            prefix.with_suffix(".json").write_text(json.dumps(row, indent=2))
+            with source.open("rb") as stream:
+                file_trace.profile(prefix, cmd, 1, stdin=stream)
+            prefix.with_suffix(".data").unlink()
+        print(name, len(expected), "bytes equal")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check", action="store_true")
@@ -77,6 +104,7 @@ def main():
         root = Path.cwd()
         bench.environment(root)
         fixture(length)
+        display(root, out, binary, counter, args.check)
         for graph in ("none", "graph", "bloom"):
             if graph != "none":
                 bench.git("commit-graph", "write", "--reachable",

@@ -1326,6 +1326,22 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         && !opts.graph.boundary;
     let rewrite = list.walk.simplify_merges || list.walk.rewrite_parents;
     let mut rewritten = Vec::new();
+    // An ID-only walk can answer from the graph. Keep all body consumers on the normal path.
+    let ids_only = history.as_ref().is_some_and(|h| h.graph().is_some())
+        && opts.fmt.custom() == Some(b"%H")
+        && !opts.show
+        && !opts.verify
+        && !opts.follow
+        && !opts.pickaxe
+        && opts.diff.is_none()
+        && opts.filter.is_none()
+        && lines.is_none()
+        && notes.is_empty()
+        && graph.is_none()
+        && !opts.graph.boundary
+        && opts.graph.linear.is_none()
+        && opts.graph.prefix.is_empty();
+    let need = if ids_only { Need::Ids } else { Need::Bodies };
     let mut walk = if let Some(history) = &mut history {
         if list.sides && !range.left.is_empty() {
             for id in history.excluding(
@@ -1399,7 +1415,7 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if !ahead.ids().is_empty() {
             page = std::mem::take(&mut ahead);
         } else if let Some(walk) = &mut walk
-            && (boundary || !walk.read_page(Need::Bodies, limit, &mut page)?)
+            && (boundary || !walk.read_page(need, limit, &mut page)?)
         {
             if !boundary && opts.graph.boundary {
                 boundary_ids = boundaries::sort(&store, &mut edges, &emitted, first_parent)?;
@@ -1418,7 +1434,18 @@ fn print<H: HashKind>(ctx: &mut Context<'_>, mut list: Listing<'_>, mut opts: Op
         if !defer {
             out.clear();
         }
-        if abbreviate {
+        if ids_only {
+            for id in page.ids() {
+                if opts.fmt.separator && !first {
+                    out.push(opts.term);
+                }
+                out.extend_from_slice(id.hex().as_bytes());
+                if !opts.fmt.separator {
+                    out.push(opts.term);
+                }
+                first = false;
+            }
+        } else if abbreviate {
             widths.resize(page.ids().len(), 0);
             abbreviations.widths(page.ids(), minimum, &mut widths)?;
         }

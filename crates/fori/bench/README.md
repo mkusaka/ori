@@ -204,6 +204,10 @@ The root changes every commit: `dense` changes every time and `rare` every
 hundredth time. Comparisons are inferred from definite negatives, including
 the root versus the empty tree. Compare plain log to decoration, raw date
 and ID-only controls; do not treat these single profiles as paired timings.
+Before graph creation, `display-*` records five separate warm starts, inflation
+and a CPU profile for `log -1001 -p`, `cat-file --batch` and its header-only
+control over objects from the same range. These are diagnostics, not a hash-only
+A/B: the header control also omits decoding and output of the body.
 `python3 bench/log_walk.py --check --fori "$FORI"` only compares output
 with pinned Git on 101 commits; it does not profile.
 
@@ -211,6 +215,14 @@ with pinned Git on 101 commits; it does not profile.
 small fixture and `--size linux` (artifacts in `startup/linux/`).
 Check `images.json` and the raw
 linker reports before attributing any difference to layout.
+
+`fori-ci/profile-start-order-pages-*` also runs Go HEAD and clean status.
+`cold-*.json` separates distinct guest virtual pages referenced under Lackey
+(including data, excluding kernel and page-cache reads), successful strace path
+keys and one native cold launch after dropping caches. `own-cache.json` records
+fori priming and reusing its own untracked cache with 100 × 100 extra files,
+then counts both clients with and without cache use on that same index.
+This diagnostic leaves the ordinary benchmark's Git-only cache control intact.
 
 `fori-ci/profile-start-order-*` isolates link order on Linux ARM64. Both
 images use lld and static PIE. Cachegrind records symbol names for version,

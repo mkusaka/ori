@@ -294,6 +294,14 @@ class Measurement(unittest.TestCase):
         ]
         self.assertEqual(startup.config_opens(lines), 3)
 
+    def test_guest_pages(self):
+        import cold
+
+        lines = [b"I  0004,4", b"I  0fff,4", b" L 1000,8", b" M 2fff,2", b" S 3000,1"]
+        self.assertEqual(cold.pages(lines, 4096), dict(page_size=4096, instruction=2, data=3, distinct=4))
+        with self.assertRaises(RuntimeError):
+            cold.pages([], 4096)
+
     def test_file_trace(self):
         import file_trace
 

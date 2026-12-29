@@ -52,7 +52,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 fn compare<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     let snapshot = stage::Snapshot::<H>::read_for_diff(&layout.index_file)?;
-    let parent = revision::head(layout)?.id;
+    let parent = revision::initial_head(ctx, &*revision::refs::<H>(layout)?)?.id;
     let store = ctx.objects()?;
     let raw = Raw { nul: opts.nul, quote_path: ctx.repo.config.boolean("core.quotepath", true)? };
     let abbrev = if opts.style == Style::Raw && !opts.full && !opts.quiet {

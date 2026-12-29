@@ -749,7 +749,10 @@ fn compare<H: HashKind>(
             }
         }
         (Command::Index | Command::Diff, [old], _) => (Some(tree(resolve(old)?)?), None),
-        (Command::Diff, [], true) => (revision::head::<H>(&ctx.repo.layout)?.id.map(&mut tree).transpose()?, None),
+        (Command::Diff, [], true) => {
+            let head = revision::initial_head(ctx, &*revision::refs::<H>(&ctx.repo.layout)?)?;
+            (head.id.map(&mut tree).transpose()?, None)
+        }
         (Command::Files | Command::Diff, [], false) => (None, None),
         _ => return Ok(ExitStatus::Usage),
     };

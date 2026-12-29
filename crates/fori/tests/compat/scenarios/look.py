@@ -368,6 +368,9 @@ def index_diff(r):
         yield step('diff-index', '--cached', *args, 'HEAD')
     yield step('diff', '--cached')
     yield step('diff', '--cached', '-p', '--', 'binary')
+    r.setup('checkout', '-q', '--detach', 'HEAD')
+    yield step('diff', '--cached', '--raw', '-z')
+    yield step('diff', '--cached', '-p', '--', 'binary')
 
 
 def work_diff(r):
