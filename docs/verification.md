@@ -444,6 +444,36 @@ that a restart is a record boundary, that index keys are sorted or describe the
 right children, or that the whole cursor returns the first matching reference.
 File reads, varints, block padding and target decoding are outside the proof.
 
+### F12 — cache-tree invalidation and reuse boundaries
+
+`compat/verify/fori_cache.rs` imports the production functions from
+`crates/fori/index/src/cache/decision.rs`. They operate on one level of the
+`TREE` extension or one candidate directory range, not on a model of the index.
+
+`CacheTree::invalidate` passes a component lookup to `invalidate`. The current
+node loses its cached count and object ID even if there is no matching child.
+Given an in-range match, the rest of the path determines the next action:
+
+| Lookup | Children after this step | Recursion request |
+| --- | --- | --- |
+| No match | Unchanged | None |
+| Exact component, no slash | Remove just the matched subtree, preserving sibling order | None |
+| Component followed by a slash | Unchanged | Matched row and the exact remaining bytes, even an empty suffix |
+
+`Splice::covers` uses `covers` before the tree builder reuses a non-root cache
+entry. A zero count, overflowing end or end beyond the index fails the check
+without reading a row. Otherwise the last claimed row must have the directory
+prefix. Only then, if a following row exists, must that row lack the prefix.
+Errors from required probes propagate. Assuming the starting row and a contiguous
+prefix run, the harness proves acceptance exactly for the positive run length.
+
+Fifteen controls retain stale entries, skip or misdirect recursion, remove the
+wrong child, accept invalid counts, probe the wrong boundary or hide a read
+error. Rust tests exercise component lookup and recursion, including similar
+sibling names, and record the boundary probes. Verus does not check the path
+split, binary search, recursive caller, edit classification, prefix comparison,
+index ordering, or whether a cached object exists and has the right contents.
+
 ## Properties
 
 Paths are relative to `crates/gitcore/src`.

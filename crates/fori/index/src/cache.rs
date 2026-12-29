@@ -1,4 +1,5 @@
 //! TREE is a preorder stream; children use length-first component ordering.
+pub(super) mod decision;
 use super::{
     Index,
     decode::{bad, take},
@@ -45,17 +46,16 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         Ok(Self { name, valid, children })
     }
     pub fn invalidate(&mut self, path: &[u8]) {
-        self.valid = None;
-        let mut components = path.splitn(2, |&c| c == b'/');
-        let Some(name) = components.next() else { return };
-        if let Ok(i) = self.children.binary_search_by_key(&(name.len(), name), |e| (e.name.len(), e.name)) {
-            if let Some(rest) = components.next() {
-                if let Some(child) = self.children.get_mut(i) {
-                    child.invalidate(rest);
-                }
-            } else {
-                self.children.remove(i);
-            }
+        let next = decision::invalidate(&mut self.valid, &mut self.children, |children| {
+            let mut components = path.splitn(2, |&c| c == b'/');
+            let name = components.next()?;
+            let i = children.binary_search_by_key(&(name.len(), name), |e| (e.name.len(), e.name)).ok()?;
+            Some((i, components.next()))
+        });
+        if let Some((i, rest)) = next
+            && let Some(child) = self.children.get_mut(i)
+        {
+            child.invalidate(rest);
         }
     }
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -77,6 +77,31 @@ impl<'a, H: HashKind> CacheTree<'a, H> {
         self.children.get(i)
     }
 }
+#[test]
+fn invalidation_follows_components_and_removes_only_an_exact_subtree() {
+    use fori_core::Sha1;
+    let valid = Some((1, Id::<Sha1>::null()));
+    let leaf = |name| CacheTree { name, valid, children: Vec::new() };
+    let mut root = leaf(b"");
+    let mut dir = leaf(b"a");
+    dir.children = vec![leaf(b"b"), leaf(b"bb")];
+    root.children = vec![dir, leaf(b"z"), leaf(b"aa")];
+
+    root.invalidate(b"a/b/new");
+    assert!(root.valid.is_none());
+    let dir = root.child(b"a").expect("ancestor");
+    assert!(dir.valid.is_none());
+    assert!(dir.child(b"b").expect("edited directory").valid.is_none());
+    assert_eq!(dir.child(b"bb").expect("neighbor").valid, valid);
+
+    root.invalidate(b"a/b");
+    let dir = root.child(b"a").expect("ancestor");
+    assert!(dir.child(b"b").is_none());
+    assert_eq!(dir.child(b"bb").expect("neighbor").valid, valid);
+    assert_eq!(root.child(b"aa").expect("similar prefix").valid, valid);
+    assert_eq!(root.child(b"z").expect("shorter sibling").valid, valid);
+}
+
 impl<H: HashKind> Index<H> {
     pub fn cache_tree(&self) -> Result<Option<CacheTree<'_, H>>> {
         self.extension(b"TREE").map(|data| Self::decode_cache(data, self.len())).transpose()
