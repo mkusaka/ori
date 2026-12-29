@@ -306,6 +306,7 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     let mut prepared = prepare(ctx, &store, base, None, &plan)?;
     prepared.delay = false;
     let lock = opts.update.then(|| LockedIndex::reserve(ctx, base)).transpose()?;
+    let cleanup = opts.update.then(|| prepared.cleanup(base, &plan));
     let stats = match materialize(ctx, &store, prepared, &tree, &plan) {
         Err(error) if matches!(error.reason(), fori_core::Reason::Io { .. }) => {
             eprintln!("error: {error}");
@@ -316,11 +317,11 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
     if opts.update && status == ExitStatus::Success {
         let mut updates = Updates::for_image(base);
         updates.force_write = true;
-        for ((path, _), stat) in plan.files.iter().zip(stats) {
+        for ((path, _), &stat) in plan.files.iter().zip(&stats) {
             updates.push(path.as_bytes(), Action::Refresh(stat));
         }
-        if let Some(held) = lock {
-            held.bind(snapshot)?.check(ctx, updates)?.publish(ctx)?;
+        if let (Some(held), Some(cleanup)) = (lock, cleanup) {
+            held.bind(snapshot)?.check(ctx, updates)?.publish(ctx).inspect_err(|_| cleanup(ctx, &tree, &stats))?;
         }
     }
     Ok(status)
@@ -374,9 +375,67 @@ pub(super) struct Prepared<H: HashKind> {
     pub(super) reference: Option<Vec<u8>>,
     delay: bool,
     recipes: Vec<Recipe>,
+    refreshed: Option<ObjectStore<H>>,
 }
 
 impl<H: HashKind> Prepared<H> {
+    // The plan borrows the old index, which publication consumes. Keep only
+    // the output names and recipes; reopen blobs only on publication failure.
+    pub(super) fn cleanup(
+        &self,
+        base: &Snapshot<H>,
+        plan: &Plan<'_, H>,
+    ) -> impl FnOnce(&Context<'_>, &Worktree, &[StatData]) + use<H> {
+        let original = base.metadata.as_ref().map(StatData::from);
+        let mut names = Vec::new();
+        let files: Vec<_> = plan
+            .files
+            .iter()
+            .zip(&self.recipes)
+            .map(|((path, item), (recipe, driver))| {
+                names.extend_from_slice(path.as_bytes());
+                (names.len(), *item, *recipe, driver.is_some())
+            })
+            .collect();
+        move |ctx, work, stats| {
+            if stats.is_empty() {
+                return;
+            }
+            // A failed hook can follow a successful rename. Never undo an
+            // installed index, or race a peer that has since taken the lock.
+            let lock = LockedIndex::<H>::take(ctx).ok();
+            let unchanged = lock.as_ref().is_some_and(|l| l.base().metadata.as_ref().map(StatData::from) == original);
+            let store = ctx.objects::<H>().ok();
+            let mut data = Vec::new();
+            let mut scratch = Vec::new();
+            let mut start = 0;
+            for ((end, item, recipe, external), &stat) in files.into_iter().zip(stats) {
+                let path = &names[start..end];
+                start = end;
+                if item.mode == 0o160000 || stat == StatData::default() {
+                    continue;
+                }
+                let mut discard = || -> Result<bool> {
+                    let Some(objects) = &store else { return Ok(false) };
+                    if !unchanged || external || objects.read(&item.id, &mut data)? != ObjectKind::Blob {
+                        return Ok(false);
+                    }
+                    if let Some((recipe, eol)) = recipe {
+                        let crlf = eol.convert(&data);
+                        recipe.apply(item.id, &mut data, &mut scratch, crlf)?;
+                    }
+                    Ok(work.discard_written(RepoPath::new(path)?, stat, &data))
+                };
+                if !discard().unwrap_or(false) {
+                    eprintln!(
+                        "error: checkout left '{}' in the worktree; inspect it before retrying",
+                        String::from_utf8_lossy(path)
+                    );
+                }
+            }
+        }
+    }
+
     pub(super) fn has_filters(&self) -> bool {
         self.recipes.iter().any(|(_, driver)| driver.is_some())
     }
@@ -400,11 +459,42 @@ pub(super) fn prepare<H: HashKind>(
     prepare_paths(ctx, store, base, source, plan, fallback)
 }
 
+pub(super) fn promised<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    collect: impl FnOnce() -> Result<Vec<Id<H>>>,
+) -> Result<Option<ObjectStore<H>>> {
+    if crate::submodule::children::partial(&ctx.repo) && crate::transfer::promisor::ensure(ctx, store, collect()?)? {
+        return ctx.objects().map(Some);
+    }
+    Ok(None)
+}
+
 pub(super) fn prepare_paths<H: HashKind>(
     ctx: &Context<'_>,
     store: &fori_odb::ObjectStore<H>,
     base: &Snapshot<H>,
     source: Option<fori_core::Id<H>>,
+    plan: &Plan<'_, H>,
+    worktree_attributes: bool,
+) -> Result<Prepared<H>> {
+    // The writer removes old paths before reading its first page. Resolve the
+    // entire batch here, including blobs needed to select checkout attributes.
+    let refreshed = promised(ctx, store, || {
+        Ok(plan.files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id).collect())
+    })?;
+    let mut prepared =
+        prepare_resolved(ctx, refreshed.as_ref().unwrap_or(store), base, source, plan, worktree_attributes)?;
+    prepared.refreshed = refreshed;
+    Ok(prepared)
+}
+
+// Conflict checkout resolves all stages before computing private output IDs.
+pub(super) fn prepare_resolved<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &ObjectStore<H>,
+    base: &Snapshot<H>,
+    source: Option<Id<H>>,
     plan: &Plan<'_, H>,
     worktree_attributes: bool,
 ) -> Result<Prepared<H>> {
@@ -450,7 +540,7 @@ pub(super) fn prepare_paths<H: HashKind>(
         };
         recipes.push(recipe);
     }
-    Ok(Prepared { source, recipes, reference: None, delay: true })
+    Ok(Prepared { source, recipes, reference: None, delay: true, refreshed: None })
 }
 
 pub(super) fn materialize<H: HashKind>(
@@ -516,7 +606,8 @@ pub(super) fn materialize_paths<H: HashKind>(
     mut session: Option<&mut fori_work::SmudgeFilters>,
 ) -> Result<(Vec<StatData>, ExitStatus)> {
     let mut failed = 0usize;
-    let Prepared { source, recipes, reference, delay } = prepared;
+    let Prepared { source, recipes, reference, delay, refreshed } = prepared;
+    let store = refreshed.as_ref().unwrap_or(store);
     if session.is_none()
         && plan.files.len() >= 512
         && recipes.iter().all(|(recipe, driver)| recipe.is_none() && driver.is_none())

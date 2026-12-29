@@ -224,6 +224,29 @@ pub(super) enum Input<H: HashKind> {
     Resolved([Id<H>; 2], Vec<Id<H>>),
 }
 
+// Diffstat, merge drivers and checkout must see the same available inputs.
+// Use only stored tree pairs here, never objects created by the merge.
+pub(super) fn prepare_blobs<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    pairs: impl IntoIterator<Item = (Option<Id<H>>, Id<H>)>,
+) -> Result<Option<ObjectStore<H>>> {
+    crate::checkout_index::promised(ctx, objects, || {
+        let mut ids = Vec::new();
+        for (from, to) in pairs {
+            fori_diff::tree_to_tree(&stage::Store(objects), from, Some(to), |change| {
+                for item in [change.before, change.after].into_iter().flatten() {
+                    if item.mode != 0o160000 {
+                        ids.push(item.id);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        Ok(ids)
+    })
+}
+
 pub(super) fn integrate<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -238,24 +261,12 @@ pub(super) fn integrate<H: HashKind>(
     {
         let mut buf = Vec::new();
         let left = revision::tree(objects, *left, &mut buf)?;
-        let mut ids = Vec::new();
+        let mut pairs = Vec::new();
         for &id in bases.iter().chain([right]) {
-            let tree = revision::tree(objects, id, &mut buf)?;
-            fori_diff::tree_to_tree(&stage::Store(objects), Some(left), Some(tree), |change| {
-                for item in [change.before, change.after].into_iter().flatten() {
-                    if item.mode != 0o160000 {
-                        ids.push(item.id);
-                    }
-                }
-                Ok(())
-            })?;
+            pairs.push((Some(left), revision::tree(objects, id, &mut buf)?));
         }
-        if crate::transfer::promisor::ensure(ctx, objects, ids)? {
-            refreshed = ctx.objects()?;
-            &refreshed
-        } else {
-            objects
-        }
+        refreshed = prepare_blobs(ctx, objects, pairs)?;
+        refreshed.as_ref().unwrap_or(objects)
     } else {
         objects
     };

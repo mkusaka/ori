@@ -21,6 +21,22 @@ pub(super) fn apply<H: HashKind>(
     }
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let store = ctx.objects::<H>()?;
+    // Expanding a sparse index can validate the staged trees before checkout.
+    let store = checkout_index::promised(ctx, &store, || {
+        let mut ids = Vec::new();
+        for slot in base.index.slots() {
+            let entry = base.index.entry(slot)?;
+            if entry.flags.skip_worktree
+                && !matches!(entry.mode, fori_diff::DIRECTORY | 0o160000)
+                && rules.includes(entry.path)
+                && tree.stat(RepoPath::new(entry.path)?)?.is_none()
+            {
+                ids.push(entry.id);
+            }
+        }
+        Ok(ids)
+    })?
+    .unwrap_or(store);
     let rebuild = conversion == Some(false)
         || (conversion.is_none()
             && base.index.conflicts().len() == 0
@@ -120,16 +136,6 @@ pub(super) fn apply<H: HashKind>(
             match store.header(&entry.id) {
                 Ok((ObjectKind::Blob, _)) => (),
                 Ok(_) => return Err(Error::corrupt("expected blob")),
-                Err(e)
-                    if matches!(e.reason(), fori_core::Reason::Missing(_))
-                        && ctx
-                            .repo
-                            .config
-                            .entries()
-                            .any(|(_, key, _)| key.starts_with(b"remote.") && key.ends_with(b".promisor")) =>
-                {
-                    return Err(Error::unsupported("sparse checkout requires a promised blob"));
-                }
                 Err(e) => return Err(e),
             }
             change = true;
@@ -180,6 +186,8 @@ pub(super) fn apply<H: HashKind>(
     let prepared = checkout_index::prepare(ctx, &store, &base, None, &plan)?;
     updates.updated_workdir = !changes.is_empty();
     updates.updated_skipworktree = true;
+    let discard = prepared.cleanup(&base, &plan);
+    let mut written = Vec::new();
     let mut finish = None;
     let edit = || {
         for (range, _, before) in &changes {
@@ -193,15 +201,16 @@ pub(super) fn apply<H: HashKind>(
             trees.objects.commit()?;
         }
         finish = Some(metadata.start()?);
-        let stats = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
-        Ok(plan.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())
+        written = checkout_index::materialize(ctx, &store, prepared, &tree, &plan)?;
+        Ok(plan.files.iter().zip(&written).map(|((path, _), &stat)| (path.as_bytes().to_vec(), stat)).collect())
     };
-    if conversion == Some(true) {
-        updates.sparse_reset(ctx, base, |dir| !rules.includes(dir), edit)?;
+    let result = if conversion == Some(true) {
+        updates.sparse_reset(ctx, base, |dir| !rules.includes(dir), edit)
     } else {
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        checked.publish_sparse(ctx, cache, edit)?;
-    }
+        checked.publish_sparse(ctx, cache, edit)
+    };
+    result.inspect_err(|_| discard(ctx, &tree, &written))?;
     finish.ok_or_else(|| Error::invalid("missing sparse checkout transition"))?.publish()?;
     warn_dirty(&cleanup.warnings, &dirty, &unmerged);
     Ok(ExitStatus::Success)

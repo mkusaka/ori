@@ -527,25 +527,6 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         }
         rebase::execute(ctx, &opts.rebase_args, &action, deferred, checked.upkeep())
     } else {
-        // Fast-forward diffstat reads the changed blobs before checkout
-        // can prefetch them. Merge opens a new reader after this batch.
-        if forward && before != next && crate::submodule::children::partial(&ctx.repo) {
-            let mut scratch = Vec::new();
-            let from = revision::tree(&objects, before, &mut scratch)?;
-            let to = revision::tree(&objects, next, &mut scratch)?;
-            let mut ids = Vec::new();
-            fori_diff::tree_to_tree(&crate::stage::Store(&objects), Some(from), Some(to), |change| {
-                if change.before.map(|i| i.id) != change.after.map(|i| i.id) {
-                    for item in [change.before, change.after].into_iter().flatten() {
-                        if item.mode != 0o160000 {
-                            ids.push(item.id);
-                        }
-                    }
-                }
-                Ok(())
-            })?;
-            crate::transfer::promisor::ensure(ctx, &objects, ids).map_err(after_fetch)?;
-        }
         merge::pull::<H>(ctx, checked, &action, opts.recurse).map_err(after_fetch)
     }
 }

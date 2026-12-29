@@ -346,6 +346,26 @@ fn inspect_with<H: HashKind>(
     let rules = if restrict_sparse { crate::sparse_checkout::Rules::open(ctx)? } else { None };
     let mut plain = true;
     let source = Proposed { trees: &stage::Store(objects).materialize(ctx)?, plan };
+    // A replay refreshes the index after this check, before switch runs.
+    // Newly merged blobs are private and must never be requested from a peer.
+    let refreshed = crate::checkout_index::promised(ctx, objects, || {
+        let mut ids = Vec::new();
+        if !restrict_sparse || replay.is_none() {
+            return Ok(ids);
+        }
+        fori_diff::tree_to_tree(&source, Some(old), Some(new), |change| {
+            if let Some(item) = change.after
+                && item.mode != 0o160000
+                && rules.as_ref().is_none_or(|rules| rules.includes(change.path))
+                && !plan.is_some_and(|p| p.blobs.contains_key(&item.id))
+            {
+                ids.push(source.trees.resolve(item.id)?);
+            }
+            Ok(())
+        })?;
+        Ok(ids)
+    })?;
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let mut attrs = SnapshotAttributes::from_tree(&ctx.repo, new, |id, buf| {
         if let Some(plan) = plan {
             for (kind, items) in [(ObjectKind::Tree, &plan.trees), (ObjectKind::Blob, &plan.blobs)] {

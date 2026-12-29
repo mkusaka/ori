@@ -69,11 +69,11 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     }
     let root = ctx.root()?;
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() || ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        if let [from] = sources {
-            return rename::<H>(ctx, opts, from, to);
-        }
-        return Err(Error::unsupported("batch move in sparse checkout"));
+    let rules = crate::sparse_checkout::Rules::open(ctx)?;
+    let rebuild = base.index.extension(b"sdir").is_some() && base.index.cache_tree()?.is_none_or(|t| t.valid.is_none());
+    let (base, collapsed) = crate::sparse_checkout::expand_snapshot(ctx, base)?;
+    if collapsed && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
+        crate::sparse_checkout::expansion_advice(ctx);
     }
     let mut selected = Vec::new();
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
@@ -142,11 +142,11 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     let timestamp = base.timestamp();
     let mut names = std::collections::HashSet::new();
     for (from, dest) in &selected {
-        let entry = base
-            .index
-            .cursor()
-            .get(from, 0)?
-            .ok_or_else(|| Error::unsupported("batch move directory or untracked source"))?;
+        if let Some(rules) = &rules
+            && !sparse::outside(&base, rules, from, dest)?.is_empty()
+        {
+            return Err(Error::unsupported("batch move outside sparse checkout"));
+        }
         let src = work_path::parent(root, from)?;
         let dst = work_path::destination(root, dest, from)?;
         let original = cleaner.stat(from)?.ok_or_else(|| Error::invalid("bad source"))?;
@@ -154,12 +154,21 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
         if existing.is_some() && !opts.force {
             return Err(Error::invalid("destination exists"));
         }
+        if !names.insert(dest.to_ascii_lowercase()) || !names.insert(from.to_ascii_lowercase()) {
+            return Err(Error::unsupported("overlapping batch move"));
+        }
+        if original.mode & 0o170000 == 0o040000 {
+            if existing.is_some() || !directory_updates(ctx, &base, from, dest, &mut edits)?.is_empty() {
+                return Err(Error::unsupported("batch move over directory or with submodules"));
+            }
+            moves.push((src, dst, original, dest, None, existing));
+            continue;
+        }
+        let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;
         if !matches!(original.mode & 0o170000, 0o100000 | 0o120000)
             || original.nlink != 1
             || entry.mode == 0o160000
             || entry.flags.skip_worktree
-            || !names.insert(dest.to_ascii_lowercase())
-            || !names.insert(from.to_ascii_lowercase())
             || existing.is_some_and(|s| !matches!(s.mode & 0o170000, 0o100000 | 0o120000) || s.nlink != 1)
             || base.index.cursor().get(dest, 0)?.is_some_and(|e| e.flags.skip_worktree || e.mode == 0o160000)
             || !base.index.directory(dest).is_empty()
@@ -171,10 +180,10 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
         edits.push(from, working::Action::Remove);
         edits.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
         let clean = unchanged(&mut cleaner, &entry, original, dest, policy)?;
-        moves.push((src, dst, original, dest, entry.stat, clean, existing));
+        moves.push((src, dst, original, dest, Some((entry.stat, clean)), existing));
     }
     if opts.dry || opts.verbose {
-        for ((from, dest), (_, _, _, _, _, _, existing)) in selected.iter().zip(&moves) {
+        for ((from, dest), (_, _, _, _, _, existing)) in selected.iter().zip(&moves) {
             if opts.dry {
                 ctx.out
                     .write_all(&[b"Checking rename of '".as_slice(), from, b"' to '", dest, b"'\n"].concat())
@@ -193,37 +202,56 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     }
     working::preflight_racy(&base, &mut cleaner)?;
     drop(cleaner);
-    let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
+    // Expansion repairs an invalid pre-move TREE too. Keep those objects
+    // private until the replacement index is checked under the lock.
+    let objects;
+    let expanded = if rebuild {
+        objects = ctx.objects::<H>()?;
+        let plan = base.index.splice(&[], &Default::default())?.discard_tree();
+        Some(crate::stage::prepare_trees(&objects, &plan)?.objects)
+    } else {
+        None
+    };
     let mut moved = 0;
-    checked
-        .publish_paths(ctx, || {
-            let mut stats = Vec::new();
-            for (src, dst, original, dest, cached, clean, existing) in moves {
-                let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                    .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
-                if fori_work::FileStat::from(now) != original {
-                    return Err(Error::invalid("move source changed"));
-                }
-                if let Some(expected) = existing {
-                    let now = fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW)
-                        .map_err(|e| Error::io("stat", dst.leaf, e.into()))?;
-                    if fori_work::FileStat::from(now) != expected {
-                        return Err(Error::invalid("move destination changed"));
-                    }
-                }
-                move_file(&src, &dst, existing.is_some())?;
-                moved += 1;
-                if let Some(stat) = refreshed(&dst, original, cached, clean, policy, timestamp) {
-                    stats.push((dest.clone(), stat));
+    let apply = || {
+        if let Some(pending) = expanded {
+            pending.commit()?;
+        }
+        let mut stats = Vec::new();
+        for (src, dst, original, dest, refresh, existing) in moves {
+            let now = fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(|e| Error::io("stat", src.leaf, e.into()))?;
+            if fori_work::FileStat::from(now) != original {
+                return Err(Error::invalid("move source changed"));
+            }
+            if let Some(expected) = existing {
+                let now = fs::statat(&dst.dir, dst.leaf, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| Error::io("stat", dst.leaf, e.into()))?;
+                if fori_work::FileStat::from(now) != expected {
+                    return Err(Error::invalid("move destination changed"));
                 }
             }
-            Ok(stats)
-        })
-        .inspect_err(|_| {
-            for (_, dest) in &selected[..moved] {
-                eprintln!("error: file moved to '{}'; check the index", String::from_utf8_lossy(dest));
+            move_file(&src, &dst, existing.is_some())?;
+            moved += 1;
+            if let Some((cached, clean)) = refresh
+                && let Some(stat) = refreshed(&dst, original, cached, clean, policy, timestamp)
+            {
+                stats.push((dest.clone(), stat));
             }
-        })?;
+        }
+        Ok(stats)
+    };
+    let result = if collapsed {
+        let rules = rules.ok_or_else(|| Error::unsupported("inactive sparse index"))?;
+        edits.sparse_reset(ctx, base, |dir| !rules.includes(dir), apply)
+    } else {
+        working::LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?.publish_paths(ctx, apply)
+    };
+    result.inspect_err(|_| {
+        for (_, dest) in &selected[..moved] {
+            eprintln!("error: file moved to '{}'; check the index", String::from_utf8_lossy(dest));
+        }
+    })?;
     Ok(ExitStatus::Success)
 }
 
@@ -363,7 +391,11 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     }
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     if base.index.extension(b"sdir").is_some() {
-        return Err(Error::unsupported("move with sparse index"));
+        let rules =
+            crate::sparse_checkout::Rules::open(ctx)?.ok_or_else(|| Error::unsupported("inactive sparse index"))?;
+        if !sparse::outside(&base, &rules, from, &dest)?.is_empty() {
+            return Err(Error::unsupported("move outside sparse index"));
+        }
     }
     for slot in base.index.conflicts() {
         let path = base.index.path(slot)?;

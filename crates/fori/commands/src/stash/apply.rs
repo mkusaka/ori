@@ -173,6 +173,8 @@ pub(super) fn run<H: HashKind>(
             }
         }
         crate::effects::index::policy(ctx)?;
+        let pairs = [(Some(base), commit.tree), (Some(base), staged)].into_iter().chain(extra.map(|id| (None, id)));
+        let objects = merge::prepare_blobs(ctx, &objects, pairs)?.unwrap_or(objects);
         // For a staged-only stash, installing its worktree already installs
         // the requested index. No second merge or read-tree is needed.
         let staged_only = index && staged == commit.tree && ctx.repo.config.boolean("core.sparsecheckout", false)?;

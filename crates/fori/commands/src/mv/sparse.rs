@@ -17,8 +17,8 @@ pub(super) fn check<H: HashKind>(
 ) -> Result<Option<ExitStatus>> {
     let Some(rules) = Rules::open(ctx)? else { return Ok(None) };
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
-    if base.index.extension(b"sdir").is_some() || base.index.conflicts().next().is_some() {
-        return Err(fori_core::Error::unsupported("move with sparse or unmerged index"));
+    if base.index.conflicts().next().is_some() {
+        return Err(fori_core::Error::unsupported("move with unmerged sparse index"));
     }
     let mut dest = to.to_vec();
     let directory = to.is_empty()
@@ -33,9 +33,23 @@ pub(super) fn check<H: HashKind>(
         }
         dest.extend_from_slice(from.rsplit(|&b| b == b'/').next().unwrap_or_default());
     }
+    let mut rejected = outside(&base, &rules, from, &dest)?;
+    if rejected.is_empty() {
+        return Ok(None);
+    }
     if opts.sparse {
+        if base.index.extension(b"sdir").is_some() {
+            return Err(Error::unsupported("move outside sparse index"));
+        }
         return explicit(ctx, opts, base, &rules, from, &dest);
     }
+    rejected.pop();
+    crate::sparse_checkout::rejected(ctx, &rejected)?;
+    Ok(Some(if opts.keep_going { ExitStatus::Success } else { ExitStatus::Failure }))
+}
+
+pub(super) fn outside<H: HashKind>(base: &Snapshot<H>, rules: &Rules, from: &[u8], to: &[u8]) -> Result<Vec<u8>> {
+    let mut dest = to.to_vec();
     let mut rejected = Vec::new();
     let mut consider = |path: &[u8]| {
         if !rules.includes(path) {
@@ -51,6 +65,9 @@ pub(super) fn check<H: HashKind>(
         for pos in base.index.directory(from) {
             let slot = base.index.slot(pos).ok_or_else(|| fori_core::Error::corrupt("missing move source"))?;
             let entry = base.index.entry(slot)?;
+            if entry.mode == fori_diff::DIRECTORY {
+                return Err(Error::unsupported("move across a collapsed directory"));
+            }
             let Some(suffix) = entry.path.strip_prefix(from).filter(|s| s.starts_with(b"/")) else { continue };
             dest.truncate(len);
             dest.extend_from_slice(suffix);
@@ -58,12 +75,7 @@ pub(super) fn check<H: HashKind>(
             consider(&dest);
         }
     }
-    if rejected.is_empty() {
-        return Ok(None);
-    }
-    rejected.pop();
-    crate::sparse_checkout::rejected(ctx, &rejected)?;
-    Ok(Some(if opts.keep_going { ExitStatus::Success } else { ExitStatus::Failure }))
+    Ok(rejected)
 }
 
 // A materialized file in pattern mode still uses the ordinary rename.

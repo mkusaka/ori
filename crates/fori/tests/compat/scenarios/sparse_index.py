@@ -68,6 +68,27 @@ def debug_flags(version):
     return scenario
 
 
+def move_batch(collapsed):
+    def scenario(r):
+        for path in ('in/a', 'in/b', 'in/dir/file', 'in/second/sub/file', 'in/dest/keep', 'out/hidden'):
+            r.write(path, b'base\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('sparse-checkout', 'set', '--sparse-index' if collapsed else '--no-sparse-index', 'in')
+        r.write('in/dir/file', b'staged\n')
+        r.setup('add', 'in/dir/file')
+        r.write('in/dir/file', b'local\n')
+        r.write('in/dir/untracked', b'keep\n')
+        yield step('mv', 'in/a', 'in/b', 'in/dest')
+        yield step('mv', 'in/dir', 'in/second', 'in/dest')
+        yield step('ls-files', '--sparse', '-st')
+        assert r.setup('show', ':in/dest/dir/file') == b'staged\n'
+        assert (r.root/'in/dest/dir/file').read_bytes() == b'local\n'
+        assert (r.root/'in/dest/dir/untracked').read_bytes() == b'keep\n'
+        assert not (r.root/'out').exists()
+    return scenario
+
+
 def move_outside(version):
     def scenario(r):
         r.write('inside/a', b'one\n')
@@ -1463,6 +1484,8 @@ cases.update({
     f'sparse.racy-siblings.v{v}.{form}': racy_siblings(v, form == 'collapsed')
     for v in (2, 4) for form in ('full', 'collapsed')
 })
+cases['sparse.move-batch.full'] = move_batch(False)
+cases['sparse.move-batch.collapsed'] = move_batch(True)
 cases.update({f'sparse.mv.v{v}': move_outside(v) for v in (2, 4)})
 cases.update({f'sparse.dirty-move.v{v}': move_dirty(v) for v in (2, 4)})
 cases.update({

@@ -150,5 +150,11 @@ fn modes_and_stats_follow_the_written_file() -> TestResult {
     assert_eq!(fs::read_link(scratch.0.join("link"))?, PathBuf::from("dir/script"));
     assert!(tree.execute(&plan, |_| Ok(vec![vec![], vec![]])).is_err());
     assert_eq!(fs::read(scratch.0.join("dir/script"))?, b"#!/bin/sh\n");
+    let (script, link) = (RepoPath::new(b"dir/script")?, RepoPath::new(b"link")?);
+    assert!(!tree.discard_written(script, stats[0], b"same size!"));
+    assert!(!tree.discard_written(script, stats[1], b"#!/bin/sh\n"));
+    assert!(!tree.discard_written(link, stats[1], b"elsewhere"));
+    assert!(tree.discard_written(link, stats[1], b"dir/script"));
+    assert!(tree.discard_written(script, stats[0], b"#!/bin/sh\n"));
     Ok(())
 }

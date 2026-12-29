@@ -507,6 +507,24 @@ fn collect<H: HashKind>(
     } else {
         Leaves::read(&Store(objects), tree)?
     };
+    let refreshed = crate::checkout_index::promised(ctx, objects, || {
+        let mut ids = Vec::new();
+        let mut pos = 0;
+        while let Some((name, item)) = leaves.get(pos)? {
+            if matches!(item.mode, 0o100644 | 0o100755) && spec.matches(name, None)? {
+                ids.push(item.id);
+            }
+            pos += 1;
+        }
+        let mut cursor = snapshot.index.cursor();
+        while let Some(entry) = cursor.advance()? {
+            if entry.stage == 0 && matches!(entry.mode, 0o100644 | 0o100755) && spec.matches(entry.path, None)? {
+                ids.push(entry.id);
+            }
+        }
+        Ok(ids)
+    })?;
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &snapshot.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
     working::preflight_racy(snapshot, &mut cleaner)?;

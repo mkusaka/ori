@@ -370,16 +370,21 @@ fn sparse_update<H: HashKind>(
     for (path, item) in &plan.files {
         updates.push(path.as_bytes(), Action::Stage(0, item.id, item.mode, Default::default(), Default::default()));
     }
+    let cleanup = prepared.cleanup(&snapshot, &plan);
+    let mut written = Vec::new();
     let checked = lock.bind(snapshot)?.check(ctx, updates)?;
-    checked.publish_sparse(ctx, None, || {
-        let (stats, status) =
-            crate::checkout_index::materialize_paths(ctx, objects, prepared, &work, &plan, None, None)?;
-        if status != ExitStatus::Success {
-            return Err(Error::invalid("sparse read-tree checkout failed"));
-        }
-        pending.commit()?;
-        Ok(plan.files.iter().zip(stats).map(|((p, _), s)| (p.as_bytes().to_vec(), s)).collect())
-    })?;
+    checked
+        .publish_sparse(ctx, None, || {
+            let (stats, status) =
+                crate::checkout_index::materialize_paths(ctx, objects, prepared, &work, &plan, None, None)?;
+            if status != ExitStatus::Success {
+                return Err(Error::invalid("sparse read-tree checkout failed"));
+            }
+            written = stats;
+            pending.commit()?;
+            Ok(plan.files.iter().zip(&written).map(|((p, _), &s)| (p.as_bytes().to_vec(), s)).collect())
+        })
+        .inspect_err(|_| cleanup(ctx, &work, &written))?;
     Ok(ExitStatus::Success)
 }
 

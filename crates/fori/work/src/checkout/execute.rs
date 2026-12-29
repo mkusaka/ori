@@ -494,6 +494,45 @@ impl Worktree {
         Ok(())
     }
 
+    /// Only an exclusive checkout creation with the same stat and exact output
+    /// bytes may be discarded when its index could not be published.
+    pub fn discard_written(&self, name: RepoPath<'_>, written: StatData, data: &[u8]) -> bool {
+        use std::io::Read;
+        self.at(name.as_bytes(), |dir, leaf| {
+            let current = || fs::statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW).map(crate::FileStat::from);
+            let before = current()?;
+            if before.nlink != 1 || before.stat != written || written == StatData::default() {
+                return Ok(false);
+            }
+            match before.mode & 0o170000 {
+                0o100000 => {
+                    let mut file = File::from(fs::openat(dir, leaf, flags() | OFlags::NONBLOCK, Mode::empty())?);
+                    if crate::FileStat::from(fs::fstat(&file)?) != before {
+                        return Ok(false);
+                    }
+                    let mut buf = [0; 8192];
+                    for chunk in data.chunks(buf.len()) {
+                        let out = &mut buf[..chunk.len()];
+                        if file.read_exact(out).is_err() || out != chunk {
+                            return Ok(false);
+                        }
+                    }
+                    if !matches!(file.read(&mut buf), Ok(0)) {
+                        return Ok(false);
+                    }
+                }
+                0o120000 if fs::readlinkat(dir, leaf, Vec::new())?.as_bytes() == data => (),
+                _ => return Ok(false),
+            }
+            if current()? != before {
+                return Ok(false);
+            }
+            fs::unlinkat(dir, leaf, AtFlags::empty())?;
+            Ok(true)
+        })
+        .unwrap_or(false)
+    }
+
     fn remove(&self, name: &[u8], prune: bool) -> Result<()> {
         if self.remove_cached(name, &mut None)? && prune {
             self.prune_parents(name);

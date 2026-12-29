@@ -2073,19 +2073,9 @@ fn install_checked<H: HashKind>(
             .collect();
     }
     drop(observed_files);
-    // A filtered clone may have trees but no checkout blobs. Do not
-    // discover this after removing paths or creating the first file.
-    let mut refreshed = None;
-    if crate::submodule::children::partial(&ctx.repo) {
-        let ids = plan.files.iter().filter(|(_, item)| item.mode != 0o160000).map(|(_, item)| item.id).collect();
-        if recursion.is_some() {
-            return Err(Error::unsupported("recursive partial checkout"));
-        }
-        if crate::transfer::promisor::ensure(ctx, objects, ids)? {
-            refreshed = Some(ctx.objects::<H>()?);
-        }
+    if recursion.is_some() && crate::submodule::children::partial(&ctx.repo) {
+        return Err(Error::unsupported("recursive partial checkout"));
     }
-    let objects = refreshed.as_ref().unwrap_or(objects);
     // Unlike reset/read-tree, unpack-trees repairs TREE from the resulting entries.
     let repair = !incremental
         && !physical
@@ -2187,6 +2177,7 @@ fn install_checked<H: HashKind>(
         }
         Ok(())
     };
+    let cleanup = prepared.cleanup(base, &plan);
     if collapsed {
         let rules = sparse_rules.ok_or_else(|| Error::invalid("missing sparse checkout rules"))?;
         if !prime && operation != Operation::Switch {
@@ -2208,24 +2199,32 @@ fn install_checked<H: HashKind>(
         let mut names = Vec::new();
         let retained = sparse::retain(&plan, &mut names)?;
         let advise = expanded_on_disk && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
-        updates.sparse_reset(
-            ctx,
-            snapshot,
-            // Reset keeps the siblings of an explicit staged edit expanded
-            // until a subsequent sparse-checkout reapply.
-            |dir| {
-                let pos = keep_expanded.partition_point(|path| path.as_slice() < dir);
-                !rules.includes(dir) && !keep_expanded.get(pos).is_some_and(|p| p.starts_with(dir))
-            },
-            || {
-                before_checkout()?;
-                if advise {
-                    crate::sparse_checkout::expansion_advice(ctx);
-                }
-                let stats = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
-                Ok(retained.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())
-            },
-        )?;
+        let mut written = Vec::new();
+        updates
+            .sparse_reset(
+                ctx,
+                snapshot,
+                // Reset keeps the siblings of an explicit staged edit expanded
+                // until a subsequent sparse-checkout reapply.
+                |dir| {
+                    let pos = keep_expanded.partition_point(|path| path.as_slice() < dir);
+                    !rules.includes(dir) && !keep_expanded.get(pos).is_some_and(|p| p.starts_with(dir))
+                },
+                || {
+                    before_checkout()?;
+                    if advise {
+                        crate::sparse_checkout::expansion_advice(ctx);
+                    }
+                    written = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
+                    Ok(retained
+                        .files
+                        .iter()
+                        .zip(&written)
+                        .map(|((path, _), &stat)| (path.as_bytes().to_vec(), stat))
+                        .collect())
+                },
+            )
+            .inspect_err(|_| cleanup(ctx, &work, &written))?;
         return Ok(true);
     }
     if let Some(forward) = forward {
@@ -2254,7 +2253,7 @@ fn install_checked<H: HashKind>(
     updates.force_write = force_write;
     updates.updated_workdir = true;
     updates.discard_undo = unmerged || (!preserve_undo && base.index.extension(b"REUC").is_some());
-    let mut stats = stats.into_iter();
+    let mut written = stats.iter().copied();
     for (path, change) in plan.edits {
         let action = match change {
             Change::Replace(None) => Action::Remove,
@@ -2262,7 +2261,7 @@ fn install_checked<H: HashKind>(
                 0,
                 item.id,
                 item.mode,
-                stats.next().ok_or_else(|| Error::invalid("missing written stat"))?,
+                written.next().ok_or_else(|| Error::invalid("missing written stat"))?,
                 fori_index::Flags {
                     skip_worktree: manual_skip.binary_search(&path.as_bytes()).is_ok(),
                     ..Default::default()
@@ -2285,7 +2284,7 @@ fn install_checked<H: HashKind>(
     } else if prime {
         checked.prime(ctx, &target.cache)?;
     }
-    checked.publish(ctx)?;
+    checked.publish(ctx).inspect_err(|_| cleanup(ctx, &work, &stats))?;
     Ok(true)
 }
 

@@ -766,6 +766,8 @@ fn execute<H: HashKind>(
         return Ok(ExitStatus::Failure);
     }
     let target = revision::tree(&objects, next, &mut scratch)?;
+    drop(graph);
+    let objects = super::prepare_blobs(ctx, &objects, [(Some(old), target)])?.unwrap_or(objects);
     if sparse_forward
         && !fori_diff::merge::staged_paths(&stage::Store(&objects).materialize(ctx)?, old, &snapshot.index)?.is_empty()
     {

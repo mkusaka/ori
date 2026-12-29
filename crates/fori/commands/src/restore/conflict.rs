@@ -77,6 +77,21 @@ pub(super) fn recreate<H: HashKind>(
         .or_else(|| style(config.get("merge.conflictstyle").unwrap_or(b"merge")))
         .ok_or_else(|| Error::invalid("invalid merge conflict style"))?;
     let tree = Worktree::open(ctx.root()?, config)?;
+    let refreshed = checkout_index::promised(ctx, objects, || {
+        let mut ids = Vec::new();
+        let mut cursor = image.cursor();
+        for state in &paths {
+            for stage in 0..=3 {
+                if let Some(entry) = cursor.get(state.path.as_bytes(), stage)?
+                    && matches!(entry.mode, 0o100644 | 0o100755)
+                {
+                    ids.push(entry.id);
+                }
+            }
+        }
+        Ok(ids)
+    })?;
+    let objects = refreshed.as_ref().unwrap_or(objects);
     let mut cleaner =
         fori_work::Cleaner::with_blobs(&ctx.repo, &image, checkout_index::blobs(objects, "expected attribute blob"))?;
     let mut cursor = image.cursor();
@@ -168,42 +183,46 @@ pub(super) fn recreate<H: HashKind>(
         return Err(Error::invalid("conflict checkout refused"));
     };
     crate::effects::index::check_checkout(ctx, &plan)?;
-    let prepared = checkout_index::prepare_paths(ctx, objects, &base, None, &plan, true)?;
+    let prepared = checkout_index::prepare_resolved(ctx, objects, &base, None, &plan, true)?;
     if prepared.has_filters() {
         return Err(Error::unsupported("filtered conflict checkout"));
     }
+    let cleanup = prepared.cleanup(&base, &plan);
+    let mut written = Vec::new();
     let conflicts = regular.iter().filter(|&&file| !file).count();
     let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-    checked.publish_paths(ctx, || {
-        // Run configured drivers only after every path and the index have passed preflight.
-        for (slot, command, data, marker_size) in drivers {
-            let (path, item) = plan.files.get_mut(slot).ok_or_else(|| Error::invalid("missing merge path"))?;
-            let request = fori_diff::merge::DriverInput {
-                path: path.as_bytes(),
-                labels: [ancestor, ours, theirs],
-                data: data.each_ref().map(Vec::as_slice),
-                marker_size,
-                virtual_base: false,
-            };
-            let result = crate::effects::driver::run(ctx.root()?, command, request)?;
-            item.id = hash_object::<H>(ObjectKind::Blob, &result.data)?;
-            merged.push(result.data);
-        }
-        let mut transaction = objects.transaction();
-        for bytes in merged {
-            transaction.write(ObjectKind::Blob, &bytes)?;
-        }
-        transaction.commit()?;
-        let stats = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)?;
-        Ok(plan
-            .files
-            .iter()
-            .zip(stats)
-            .zip(regular)
-            .filter(|(_, refresh)| *refresh)
-            .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
-            .collect())
-    })?;
+    checked
+        .publish_paths(ctx, || {
+            // Run configured drivers only after every path and the index have passed preflight.
+            for (slot, command, data, marker_size) in drivers {
+                let (path, item) = plan.files.get_mut(slot).ok_or_else(|| Error::invalid("missing merge path"))?;
+                let request = fori_diff::merge::DriverInput {
+                    path: path.as_bytes(),
+                    labels: [ancestor, ours, theirs],
+                    data: data.each_ref().map(Vec::as_slice),
+                    marker_size,
+                    virtual_base: false,
+                };
+                let result = crate::effects::driver::run(ctx.root()?, command, request)?;
+                item.id = hash_object::<H>(ObjectKind::Blob, &result.data)?;
+                merged.push(result.data);
+            }
+            let mut transaction = objects.transaction();
+            for bytes in merged {
+                transaction.write(ObjectKind::Blob, &bytes)?;
+            }
+            transaction.commit()?;
+            written = checkout_index::materialize(ctx, objects, prepared, &tree, &plan)?;
+            Ok(plan
+                .files
+                .iter()
+                .zip(written.iter().copied())
+                .zip(regular)
+                .filter(|(_, refresh)| *refresh)
+                .map(|(((path, _), stat), _)| (path.as_bytes().to_vec(), stat))
+                .collect())
+        })
+        .inspect_err(|_| cleanup(ctx, &tree, &written))?;
     if opts.count {
         if conflicts != 0 {
             eprintln!("Recreated {conflicts} merge conflict{}", if conflicts == 1 { "" } else { "s" });

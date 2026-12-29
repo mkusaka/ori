@@ -612,6 +612,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 state.disk = if directory && gitlink {
                     // Leave the directory in place; only update the superproject index.
                     Disk::Missing
+                } else if directory
+                    && state.target.is_some()
+                    && entry.is_some()
+                    && !old_link
+                    && !tree.vacant_after(state.path, |_| false)?
+                {
+                    return Err(Error::unsupported("restore over a populated directory replacing a tracked file"));
                 } else if old_link && directory && !tree.vacant_after(state.path, |_| false)? {
                     if state.target.is_some() {
                         return Err(Error::unsupported("restore over populated submodule"));
@@ -670,7 +677,8 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     } else {
         None
     };
-    let (lock, stats, status) = if let Some(tree) = tree {
+    let mut cleanup = None;
+    let (lock, stats, status) = if let Some(tree) = &tree {
         let prepared = checkout_index::prepare_paths(ctx, &objects, base, root, &plan, true)?;
         updates.filter_ran |= prepared.has_filters();
         if nested.is_some() {
@@ -687,11 +695,14 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         if let Some(batch) = &mut nested {
             batch.apply(ctx, false)?;
         }
+        if opts.staged || root.is_none() {
+            cleanup = Some(prepared.cleanup(base, &plan));
+        }
         let (stats, status) = checkout_index::materialize_paths(
             ctx,
             &objects,
             prepared,
-            &tree,
+            tree,
             &plan,
             summary.as_deref(),
             Some(&mut filters),
@@ -712,7 +723,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         for (path, id, flags) in directories {
             updates.push(&path, Action::Stage(0, id, fori_diff::DIRECTORY, StatData::default(), flags));
         }
-        let mut stats = stats.into_iter();
+        let mut written = stats.iter().copied();
         let mut cursor = base.index.cursor();
         for (path, change) in plan.edits {
             let action = match change {
@@ -720,7 +731,7 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
                 Change::Replace(None) => Action::Remove,
                 Change::Replace(Some(item)) => {
                     let stat = if opts.work {
-                        stats.next().ok_or_else(|| Error::invalid("missing checkout stat"))?
+                        written.next().ok_or_else(|| Error::invalid("missing checkout stat"))?
                     } else {
                         StatData::default()
                     };
@@ -761,15 +772,20 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             None
         };
         let mut checked = lock.bind(snapshot)?.check_with_filters(ctx, updates, Some(filters))?;
-        if let Some(rules) = recollapse {
+        let result = if let Some(rules) = recollapse {
             checked.recollapse(ctx, rules)?;
-            checked.publish(ctx)?;
+            checked.publish(ctx)
         } else if let Some(payload) = payload {
             checked.prime(ctx, &payload)?;
-            checked.publish_after(ctx, || pending.commit())?;
+            checked.publish_after(ctx, || pending.commit())
         } else {
-            checked.publish(ctx)?;
-        }
+            checked.publish(ctx)
+        };
+        result.inspect_err(|_| {
+            if let (Some(cleanup), Some(tree)) = (cleanup, &tree) {
+                cleanup(ctx, tree, &stats);
+            }
+        })?;
     } else {
         drop(lock);
     }
