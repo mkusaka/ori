@@ -123,19 +123,33 @@ def compare(script, baseline, candidate, trace, expected):
     counts = collections.defaultdict(collections.Counter)
     used = collections.defaultdict(set)
     alerts = collections.defaultdict(list)
+    native = set()
+    assisted = set()
+    reasons = collections.Counter()
     for case, cmd, reason, detail in calls(trace):
         counts[cmd][reason] += 1
+        if reason == 'fori':
+            native.add(case)
+        elif reason != 'server':
+            assisted.add(case)
+        if reason == 'unsupported':
+            # Parse only the final Rust-debug field, never a matching argument.
+            message = detail.rsplit('\t', 1)[-1].strip('"').split(r'\n', 1)[0]
+            reasons[message.partition('not supported by fori yet')[2].lstrip(': ') or 'unspecified'] += 1
+        elif reason == 'server':
+            reasons['direct server'] += 1
         used[case].add(cmd)
         if reason in ('panic', 'signal', 'changed', 'unverified', 'interrupted'):
             alerts[case].append([cmd, reason, detail])
     differences = []
-    passed = 0
+    passed = alone = 0
     for n, ref in baseline['cases'].items():
         if ref['status'] != 'pass':
             continue
         got = candidate['cases'].get(n, {}).get('status', 'missing')
         ok = got == 'pass'
         passed += ok
+        alone += ok and n in native and n not in assisted
         for cmd in used[n]:
             counts[cmd]['passed' if ok else 'failed'] += 1
         if not ok:
@@ -148,20 +162,71 @@ def compare(script, baseline, candidate, trace, expected):
             differences.append(dict(case=n, title=ref['title'], status=got, category=category,
                                     reason=why if category == 'wording' else None))
     return dict(script=script, baseline=baseline, candidate=candidate, commands=counts,
-                passed=passed, failed=len(differences), findings=differences,
+                passed=passed, passed_by_fori_alone=alone, reasons=reasons,
+                failed=len(differences), findings=differences,
                 alerts={n: rows for n, rows in alerts.items() if rows})
+
+
+DISPOSITIONS = 'fori unsupported server changed unverified interrupted panic signal'.split()
+
+
+def call_count(values):
+    return sum(values[k] for k in DISPOSITIONS)
+
+
+def coverage(totals):
+    inventory = (HERE.parents[1] / 'COMMANDS.md').read_text()
+    rows = dict(re.findall(r'^\|\s*`([^`]+)`\s*\|\s*(done|partly)\s*\|', inventory, re.M))
+    if not rows:
+        raise ValueError('no registered commands found in COMMANDS.md')
+    # Some shares (currently the whole inventory) have no done commands.
+    # Do not let a blanket refusal silently pass in that case.
+    for status in ('done', 'partly'):
+        values = collections.Counter()
+        for cmd, counts in totals.items():
+            if rows.get(cmd) == status:
+                values.update(counts)
+        clients = call_count(values) - values['server']
+        if clients:
+            return status, values['fori'], clients
+    return 'done', 0, 0
 
 
 def table(results):
     totals = collections.defaultdict(collections.Counter)
+    reasons = collections.Counter()
+    all_calls = collections.Counter()
     for row in results:
+        reasons.update(row['reasons'])
         for cmd, values in row['commands'].items():
             totals[cmd].update(values)
-    columns = 'fori unsupported server changed unverified interrupted panic signal passed failed'.split()
-    print(f'{"command":24}', *(f'{k:>11}' for k in columns))
+            all_calls.update(values)
+    columns = DISPOSITIONS + ['passed', 'failed']
+    print(f'{"command":24} {"fori %":>8}', *(f'{k:>11}' for k in columns))
     for cmd, values in sorted(totals.items()):
-        print(f'{cmd:24}', *(f'{values[k]:11}' for k in columns))
-    print('Cases:', sum(r['passed'] for r in results), 'passed,', sum(r['failed'] for r in results), 'failed')
+        fraction = values['fori'] / call_count(values)
+        print(f'{cmd:24} {fraction:8.1%}', *(f'{values[k]:11}' for k in columns))
+    summary = dict(by_fori=all_calls['fori'], passed_on=all_calls['unsupported'] + all_calls['server'],
+                   passed=sum(r['passed'] for r in results), failed=sum(r['failed'] for r in results),
+                   passed_by_fori_alone=sum(r['passed_by_fori_alone'] for r in results), reasons=reasons)
+    print('Calls: {by_fori} by fori, {passed_on} passed on'.format(**summary))
+    print('Cases: {passed} passed, {failed} failed, {passed_by_fori_alone} passed by fori alone'.format(**summary))
+    print('Top reasons for passing on:')
+    for reason, count in reasons.most_common(10):
+        print(f'{count:9}  {reason}')
+    return summary, totals
+
+
+def exit_status(results):
+    _, totals = table(results)
+    status, native, clients = coverage(totals)
+    print(f'Coverage ({status}): {native}/{clients} by fori', flush=True)
+    if native * 4 < clients:
+        print(f'ERROR: fori handled less than 25% of {status} client calls ({native}/{clients})', file=sys.stderr)
+        return 2
+    return int(any(r['alerts'] or any(f['category'] != 'wording' for f in r['findings']) or
+                   any(r[s]['timeout'] or r[s]['plan'] != len(r[s]['cases']) for s in ('baseline','candidate'))
+                   for r in results))
 
 
 def share(scripts, spec):
@@ -221,10 +286,7 @@ def main():
             results.append(row)
             (a.out / (script + '.json')).write_text(json.dumps(dict(kind=a.kind, **row))+'\n')
             print(row['passed'], 'passed', row['failed'], 'failed', ref['seconds'], got['seconds'], flush=True)
-    table(results)
-    return int(any(r['alerts'] or any(f['category'] != 'wording' for f in r['findings']) or
-                   any(r[s]['timeout'] or r[s]['plan'] != len(r[s]['cases']) for s in ('baseline','candidate'))
-                   for r in results))
+    return exit_status(results)
 
 
 if __name__ == '__main__':

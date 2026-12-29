@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the real shim with a client which deliberately breaks refusal rules."""
+from contextlib import redirect_stderr, redirect_stdout
+from io import StringIO
 import os
 from pathlib import Path
 import select
@@ -8,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from run import calls, collect_trace, compare, parse, prepare, run, share
+from run import calls, collect_trace, compare, exit_status, parse, prepare, run, share
 
 
 def main(wrapper, build):
@@ -107,10 +109,36 @@ test_done
             result = run(root, script, 'candidate', root, kind, 30)
             assert result['exit'] == 0 and result['cases']['1']['status'] == 'pass', result
             assert any(n == '1' and cmd == 'version' for n, cmd, *_ in calls(root / 'calls'))
+            row = compare(script, result, result, root / 'calls', {})
+            assert row['passed'] == 1 and row['passed_by_fori_alone'] == 0
+            assert row['reasons']['probe'] > 0
+            with redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors:
+                assert exit_status([row]) == 2
+            assert 'less than 25%' in errors.getvalue()
+            print(kind, 'all-refusing client caught despite passing TAP')
             (root / 'calls').unlink()
             print(kind, 'actual repository and nested alias OK')
 
 
+def metrics():
+    with tempfile.TemporaryDirectory() as tmp:
+        trace = Path(tmp) / 'calls'
+        trace.write_text('1\tfori\t"add"\targs\n1\tserver\t"upload-pack"\targs\n'
+                         '2\tfori\t"add"\targs\n2\tunsupported\t"add"\targs\n'
+                         '3\tserver\t"upload-pack"\targs\n4\tchanged\t"add"\targs\n')
+        tap = dict(cases=parse('ok 1\nok 2\nok 3\nok 4\nok 5'), timeout=False, plan=5)
+        row = compare('probe', tap, tap, trace, {})
+        assert row['passed'] == 5 and row['passed_by_fori_alone'] == 1
+        row['alerts'].clear()
+        row['commands'] = {'add': {'fori': 1, 'unsupported': 3, 'passed': 5}}
+        with redirect_stdout(StringIO()), redirect_stderr(StringIO()):
+            assert exit_status([row]) == 0
+            row['commands']['add']['unsupported'] = 4
+            assert exit_status([row]) == 2
+        print('mixed clients, server, blocked and empty cases; 25% accepted, 20% rejected')
+
+
 if __name__ == '__main__':
+    metrics()
     main(*sys.argv[1:])
     formats(*sys.argv[1:])

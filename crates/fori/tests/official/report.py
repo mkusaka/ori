@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 import sys
 
-from run import table
+from run import compare, table
 
 PRIORITY = ('wrong state', 'crash', 'review', 'wrong result', 'missing feature not refused',
             'time limit', 'wording')
@@ -50,7 +50,16 @@ def main():
         if key in seen:
             raise ValueError(f'duplicate result: {key}')
         seen.add(key)
-        commands.append({k: row[k] for k in ('commands', 'passed', 'failed')})
+        if 'passed_by_fori_alone' not in row or 'reasons' not in row:
+            # Older shares contain the same trace but predate the coverage fields.
+            trace = path.with_suffix('.calls')
+            if not trace.is_file():
+                parser.error(f'cannot reconstruct client coverage without {trace}')
+            stats = compare(script, row['baseline'], row['candidate'], trace, {})
+            if stats['commands'] != row['commands']:
+                parser.error(f'trace does not match call counts: {trace}')
+            row.update({k: stats[k] for k in ('passed_by_fori_alone', 'reasons')})
+        commands.append({k: row[k] for k in ('commands', 'passed', 'failed', 'passed_by_fori_alone', 'reasons')})
         for side in ('baseline', 'candidate'):
             run = row[side]
             if run['timeout'] or run['plan'] != len(run['cases']):
@@ -79,9 +88,10 @@ def main():
         issues.append([*key, 'unmatched review'])
     findings.sort(key=lambda f: (PRIORITY.index(f['category']), f['script'], int(f['case']), f['kind']))
     counts = Counter(f['category'] for f in findings)
+    summary, totals = table(commands)
     if args.json:
-        args.json.write_text(json.dumps(dict(scripts=len(seen), counts=counts, issues=issues, findings=findings))+'\n')
-    table(commands)
+        args.json.write_text(json.dumps(dict(scripts=len(seen), counts=counts, issues=issues,
+                                             findings=findings, commands=totals, **summary))+'\n')
     print('Scripts by kind:', dict(Counter(kind for kind, script in seen)))
     print('Findings:', dict(counts), 'other alerts or gaps:', len(issues))
     for issue in issues[:10]:
