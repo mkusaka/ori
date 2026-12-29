@@ -1,9 +1,11 @@
-"""Standalone safety check: staging while am is still reading its input."""
+"""Standalone native safety checks for peers changing state while am waits."""
 import argparse
 import array
 import fcntl
 import os
 from pathlib import Path
+import select
+import shutil
 import subprocess
 import tempfile
 import termios
@@ -12,7 +14,7 @@ import time
 from run import Repo
 
 
-def check(repo, client):
+def series(repo):
     repo.write('p', b'base\n')
     repo.setup('add', '.')
     repo.setup('commit', '-qm', 'base')
@@ -20,7 +22,11 @@ def check(repo, client):
     repo.setup('commit', '-qam', 'incoming')
     mail = repo.setup('format-patch', '--stdout', '-1')
     repo.setup('reset', '--hard', 'HEAD^')
-    head = repo.setup('rev-parse', 'HEAD')
+    return mail, repo.setup('rev-parse', 'HEAD')
+
+
+def check(repo, client):
+    mail, head = series(repo)
     read, write = os.pipe()
     with os.fdopen(read, 'rb') as reader, os.fdopen(write, 'wb') as writer, subprocess.Popen(
         [client, 'am'], cwd=repo.root, env=repo.env, stdin=reader, stderr=subprocess.PIPE
@@ -52,10 +58,119 @@ def check(repo, client):
     assert not (repo.root / '.git/rebase-apply').exists()
 
 
+def interactive(repo, client, action):
+    mail, head = series(repo)
+    repo.write('mail', mail)
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    staging = action.startswith('stage')
+    with subprocess.Popen([client, 'am', '-i', 'mail'], cwd=repo.root, env=repo.env,
+                          stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as child:
+        try:
+            prompt = b''
+            deadline = time.monotonic() + 10
+            while not prompt.endswith(b'[a]ccept all: '):
+                assert select.select([child.stdout], [], [], max(0, deadline - time.monotonic()))[0]
+                part = os.read(child.stdout.fileno(), 4096)
+                assert part, prompt
+                prompt += part
+            if staging:
+                repo.write('peer', b'unrelated\n')
+                repo.setup('add', 'peer')
+                if action.startswith('stage-patch'):
+                    (journal / 'patch').write_bytes(b'peer')
+            elif action == 'refresh':
+                os.utime(repo.root / 'p', (1700000000,) * 2)
+                old = (git / 'index').read_bytes()
+                repo.setup('update-index', '--refresh')
+                assert old != (git / 'index').read_bytes()
+            elif action == 'detach':
+                repo.setup('update-ref', '--no-deref', 'HEAD', head.strip().decode())
+            elif action == 'replace':
+                journal.rename(git / 'saved')
+                shutil.copytree(git / 'saved', journal)
+                (journal / 'foreign').write_bytes(b'peer')
+            elif action == 'quit':
+                repo.setup('am', '--quit')
+            else:
+                (journal / action).write_bytes(b'2\n' if action == 'next' else b'peer')
+            index = (git / 'index').read_bytes()
+            before = {p.name: p.read_bytes() for p in journal.glob('*')}
+            _, err = child.communicate(b'n\n' if action == 'next' else b'y\n', timeout=10)
+            if action == 'refresh':
+                assert child.returncode == 0 and repo.setup('show', 'HEAD:p') == b'incoming\n', err
+                assert not journal.exists()
+                return
+            assert child.returncode == 128, (action, err)
+        finally:
+            if child.poll() is None:
+                child.kill()
+    assert repo.setup('rev-parse', 'HEAD') == head
+    assert (git / 'index').read_bytes() == index
+    assert (repo.root / 'p').read_bytes() == b'base\n'
+    assert not (git / 'rebase-apply.lock').exists()
+    if staging:
+        before['dirtyindex'] = b't\n'
+    assert {p.name: p.read_bytes() for p in journal.glob('*')} == before
+    if staging:
+        abort = client if action.endswith('-native') else repo.git
+        assert repo.call(abort, ['am', '--abort'])[0] == 0
+        assert repo.setup('show', ':peer') == b'unrelated\n'
+        assert not journal.exists()
+    if action == 'quit':
+        assert not journal.exists()
+
+
+def retarget(repo, client):
+    mail, head = series(repo)
+    # Detach at the old tip after the proposal but before the ref locks.
+    repo.write('.git/hooks/reference-transaction', b'#!/bin/sh\n'
+               b'if test "$1" = preparing && read old new name && test "$name" = HEAD; then\n'
+               b'    echo "$old" >.git/HEAD\nfi\n').chmod(0o755)
+    code, _, err = repo.call(client, ['am'], mail)
+    assert code == 128 and b'HEAD changed during am' in err, err
+    assert repo.call(repo.git, ['symbolic-ref', '-q', 'HEAD'])[0] == 1
+    assert repo.setup('rev-parse', 'HEAD') == head == repo.setup('rev-parse', 'main')
+    assert repo.setup('show', ':p') == b'incoming\n'
+    assert (repo.root / '.git/rebase-apply/next').read_bytes() == b'1\n'
+    assert not (repo.root / '.git/HEAD.lock').exists()
+
+
+def hooks(repo, client, hook, abort=False):
+    mail, head = series(repo)
+    if abort:
+        assert repo.call(repo.git, ['am'], mail + mail)[0] == 128
+        head = repo.setup('rev-parse', 'HEAD')
+        assert head != repo.setup('rev-parse', 'ORIG_HEAD')
+    git = repo.root / '.git'
+    journal = git / 'rebase-apply'
+    # A replacement can have valid counters and identical numbered mail.
+    phase = (b'test "$1" = prepared && grep -q " refs/heads/main$" || exit 0\n'
+             if hook == 'reference-transaction' else b'')
+    repo.write('.git/hooks/' + hook, b'#!/bin/sh\nset -e\n' + phase + b'mv .git/rebase-apply .git/saved\n'
+               b'cp -R .git/saved .git/rebase-apply\necho peer >.git/rebase-apply/foreign\n').chmod(0o755)
+    code, _, err = repo.call(client, ['am', '--abort']) if abort else repo.call(client, ['am'], mail)
+    assert code == 128, (hook, err)
+    assert (journal / 'foreign').read_bytes() == b'peer\n'
+    assert (journal / 'next').read_bytes() == (b'2\n' if abort else b'1\n')
+    assert (journal / 'author-script').is_file()
+    assert (repo.setup('rev-parse', 'HEAD') != head) == (hook == 'post-applypatch')
+    expected = b'base\n' if abort or hook == 'applypatch-msg' else b'incoming\n'
+    assert (repo.root / 'p').read_bytes() == expected == repo.setup('show', ':p')
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True)
     parser.add_argument('--fori', required=True)
     args = parser.parse_args()
     with tempfile.TemporaryDirectory() as directory:
-        check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), Path(args.fori).resolve())
+        client = Path(args.fori).resolve()
+        check(Repo(Path(directory) / 'repo', args.upstream, 'sha1-files'), client)
+        retarget(Repo(Path(directory) / 'late', args.upstream, 'sha1-files'), client)
+        for action in ('stage', 'stage-native', 'stage-patch', 'stage-patch-native', 'refresh', 'detach',
+                       'replace', 'quit', 'next', 'patch', 'patch.lock'):
+            interactive(Repo(Path(directory) / action, args.upstream, 'sha1-files'), client, action)
+        for hook in ('applypatch-msg', 'pre-applypatch', 'post-applypatch', 'reference-transaction'):
+            hooks(Repo(Path(directory) / hook, args.upstream, 'sha256-reftable'), client, hook)
+        hooks(Repo(Path(directory) / 'abort', args.upstream, 'sha1-files'), client, 'reference-transaction', True)

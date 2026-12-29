@@ -550,6 +550,24 @@ def am_selection(r):
     yield step('format-patch', '-o', 'threaded', '--thread=shallow', '-s', '--in-reply-to=format', 'HEAD^1')
 
 
+def am_hook_edits(r):
+    r.write('p', b'base\n')
+    r.setup('add', 'p')
+    r.setup('commit', '-qm', 'base')
+    for name in ('one', 'two'):
+        r.write('p', name.encode() + b'\n')
+        r.setup('commit', '-qam', name)
+    r.write('mail', r.setup('format-patch', '--stdout', '-2'))
+    r.setup('reset', '--hard', 'HEAD~2')
+    r.write('.git/hooks/applypatch-msg', b'#!/bin/sh\nset -e\n'
+            b'printf "edited: " >"$1.new"\ncat "$1" >>"$1.new"\nmv "$1.new" "$1"\n').chmod(0o755)
+    for hook in ('pre-applypatch', 'post-applypatch'):
+        r.write('.git/hooks/' + hook, b'#!/bin/sh\necho ' + hook.encode() + b' >>events\n').chmod(0o755)
+    yield step('am', '-i', 'mail', data=b'e\na\n')
+    assert r.setup('log', '-2', '--format=%s') == b'edited: two\nedited: one\n'
+    assert (r.root / 'events').read_bytes() == b'pre-applypatch\npost-applypatch\n' * 2
+
+
 def am_resume(r):
     r.write('f', b'base\n')
     r.setup('add', 'f')
@@ -2112,6 +2130,7 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.mail-outputs': mail_outputs,
          'patches.am-messages': am_messages,
          'patches.am-selection': am_selection,
+         'patches.am-hook-edits': am_hook_edits,
          'patches.am-attributes': am_attributes,
          'patches.worktrees': patch_worktrees,
          'patches.am-sparse-structural': am_sparse_structural,

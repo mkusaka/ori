@@ -426,7 +426,7 @@ fn execute<'a, H: HashKind>(
                             follow: Follow::Dereference,
                             message: b"am --abort",
                         };
-                        refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
+                        publish_head(ctx, refs.as_ref(), state, &resolved.name, edit, &committer)?;
                     }
                 } else if opts.action == Action::Abort && state.interrupted() {
                     return Err(Error::invalid("state changed while preparing interrupted am"));
@@ -595,6 +595,7 @@ fn execute<'a, H: HashKind>(
     let session = Session {
         state,
         head,
+        branch: &resolved.name,
         objects: &objects,
         refs: refs.as_ref(),
         work_dir_advice,
@@ -689,9 +690,29 @@ enum Step<'a> {
     Empty,
     Patch(Box<MailPatch<'a>>),
 }
+fn publish_head<H: HashKind>(
+    ctx: &Context<'_>,
+    refs: &dyn RefStore<H>,
+    state: &State,
+    branch: &[u8],
+    edit: Edit<'_, H>,
+    committer: &[u8],
+) -> Result<()> {
+    // The expected ID alone also matches a different branch at the same tip.
+    let edits = [edit];
+    let mut update = refs::Move::checked(ctx, &edits, committer, refs::log_policy(ctx)?)?;
+    let prepared = update.prepare(refs)?;
+    if refs.resolve(edit.name)?.name != branch {
+        return Err(Error::invalid("HEAD changed during am"));
+    }
+    state.position()?;
+    prepared.commit()
+}
+
 struct Session<'a, H: HashKind> {
     state: State,
     head: Option<Id<H>>,
+    branch: &'a [u8],
     objects: &'a ObjectStore<H>,
     refs: &'a dyn RefStore<H>,
     work_dir_advice: bool,
@@ -716,6 +737,71 @@ impl<H: HashKind> Session<'_, H> {
             }
         }
     }
+    fn check_head(&self) -> Result<()> {
+        let current = self.refs.resolve(RefName::new(b"HEAD")?)?;
+        if current.id != self.head || current.name != self.branch {
+            return Err(Error::invalid("HEAD changed during am"));
+        }
+        Ok(())
+    }
+
+    // Do not hold index.lock across human input or a child process.
+    fn pause<T>(
+        &self,
+        ctx: &mut Context<'_>,
+        editing: bool,
+        wait: impl FnOnce(&mut Context<'_>) -> Result<T>,
+    ) -> Result<T> {
+        self.check_head()?;
+        let before = self.state.checkpoint(editing)?;
+        let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let result = wait(ctx);
+        let path = &ctx.repo.layout.index_file;
+        // Protect peer staging on abort even when the same hook edited the patch.
+        if !index.unchanged(path) {
+            // A read-only hook can refresh stat data without changing the staged tree.
+            let after = Snapshot::<H>::read(path)?;
+            let a = &index.index;
+            let b = &after.index;
+            let mut changed = a.slots().len() != b.slots().len();
+            for (left, right) in a.slots().zip(b.slots()) {
+                let old = a.entry(left)?;
+                let new = b.entry(right)?;
+                if old.path != new.path
+                    || old.id != new.id
+                    || old.mode != new.mode
+                    || old.stage != new.stage
+                    || old.flags.intent_to_add != new.flags.intent_to_add
+                    || old.flags.skip_worktree != new.flags.skip_worktree
+                {
+                    changed = true;
+                    break;
+                }
+            }
+            if changed {
+                // Both clients must leave the peer's staged paths alone on abort.
+                self.state.position()?;
+                if !self.state.dirty_index()? {
+                    sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
+                }
+                return Err(Error::invalid("index changed during am"));
+            }
+        }
+        if self.state.checkpoint(editing)? != before {
+            return Err(Error::invalid("mail state changed during am"));
+        }
+        self.check_head()?;
+        result
+    }
+
+    fn hook(&self, ctx: &mut Context<'_>, event: Hook<'_>, name: &str) -> Result<Outcome> {
+        let hooks = fori_repo::Hooks::new(&ctx.repo)?;
+        if hooks.configured(name)?.next().is_none() && hooks.find(name).is_none() {
+            return Ok(Outcome::Absent);
+        }
+        self.pause(ctx, matches!(event, Hook::ApplyPatchMessage(_)), |ctx| ctx.hook(event))
+    }
+
     fn prompt(
         &self,
         ctx: &mut Context<'_>,
@@ -727,17 +813,19 @@ impl<H: HashKind> Session<'_, H> {
             os::unix::ffi::OsStringExt,
         };
         while *interactive {
-            ctx.line(b"Commit Body is:\n--------------------------")?;
-            ctx.out.write_all(message).map_err(output_error)?;
-            ctx.line(b"--------------------------")?;
-            ctx.out.write_all(b"Apply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: ").map_err(output_error)?;
-            ctx.out.flush().map_err(output_error)?;
             let mut reply = Vec::new();
-            std::io::stdin()
-                .lock()
-                .take(63)
-                .read_until(b'\n', &mut reply)
-                .map_err(|e| Error::io("read", "stdin", e))?;
+            self.pause(ctx, false, |ctx| {
+                ctx.line(b"Commit Body is:\n--------------------------")?;
+                ctx.out.write_all(message).map_err(output_error)?;
+                ctx.line(b"--------------------------")?;
+                ctx.out.write_all(b"Apply? [y]es/[n]o/[e]dit/[v]iew patch/[a]ccept all: ").map_err(output_error)?;
+                ctx.out.flush().map_err(output_error)?;
+                std::io::stdin()
+                    .lock()
+                    .take(63)
+                    .read_until(b'\n', &mut reply)
+                    .map_err(|e| Error::io("read", "stdin", e))
+            })?;
             match reply.first().map(u8::to_ascii_lowercase) {
                 None => return Err(Error::invalid("unable to read from stdin; aborting")),
                 Some(b'y') => return Ok(true),
@@ -748,7 +836,9 @@ impl<H: HashKind> Session<'_, H> {
                     let editor = crate::var::editor(&ctx.repo.config)
                         .ok_or_else(|| Error::invalid("Terminal is dumb, but EDITOR unset"))?;
                     let path = ctx.repo.layout.git_dir.join("rebase-apply/final-commit");
-                    crate::config::editor::launch(OsString::from_vec(editor), ctx.root()?, &path, Some(ctx))?;
+                    self.pause(ctx, true, |ctx| {
+                        crate::config::editor::launch(OsString::from_vec(editor), ctx.root()?, &path, Some(ctx))
+                    })?;
                     let edited = self.state.final_message()?;
                     if edited.contains(&0) {
                         return Err(Error::invalid("a NUL byte in commit log message not allowed"));
@@ -813,7 +903,7 @@ impl<H: HashKind> Session<'_, H> {
                 if self.verify {
                     let path = ctx.repo.layout.git_dir.join("rebase-apply/final-commit");
                     let arg = path.strip_prefix(ctx.root()?).unwrap_or(&path);
-                    match ctx.hook(Hook::ApplyPatchMessage(arg.as_os_str()))? {
+                    match self.hook(ctx, Hook::ApplyPatchMessage(arg.as_os_str()), "applypatch-msg")? {
                         Outcome::Veto => return Ok(ExitStatus::Failure),
                         Outcome::Passed => message = std::borrow::Cow::Owned(self.state.final_message()?),
                         Outcome::Absent => (),
@@ -868,11 +958,11 @@ impl<H: HashKind> Session<'_, H> {
                 }
                 continue;
             }
-            if self.verify && ctx.hook(Hook::PreApplyPatch)? == Outcome::Veto {
+            if self.verify && self.hook(ctx, Hook::PreApplyPatch, "pre-applypatch")? == Outcome::Veto {
                 return Ok(ExitStatus::Failure);
             }
             self.record(ctx, letter, &message, keep_empty, opts.action == Action::AllowEmpty && i == 0)?;
-            ctx.hook(Hook::PostApplyPatch)?;
+            self.hook(ctx, Hook::PostApplyPatch, "post-applypatch")?;
             self.state.advance(ctx, self.head)?;
         }
         if let Some(error) = invalid {
@@ -937,7 +1027,7 @@ impl<H: HashKind> Session<'_, H> {
             follow: Follow::Dereference,
             message: &message,
         };
-        refs::publish_as(ctx, self.refs, &[edit], &committer)?;
+        publish_head(ctx, self.refs, &self.state, self.branch, edit, &committer)?;
         self.head = Some(id);
         Ok(())
     }
