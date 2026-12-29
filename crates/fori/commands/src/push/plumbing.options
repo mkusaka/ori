@@ -1,0 +1,17 @@
+--remote=<name> --no-remote|check the destination against a remote and update its tracking refs
+--stdin --no-stdin|read additional refspecs one per line
+--helper-status --no-helper-status|report per-ref results on standard output
+--all --no-all|send all local branches
+--mirror --no-mirror|mirror all refs, including deletions
+-f --force --no-force|allow non-fast-forward updates
+--force-with-lease[=<ref>[:<expect>]]|require the expected remote tip
+--no-force-with-lease|clear lease requirements
+--force-if-includes --no-force-if-includes|check integration of tracking updates
+--atomic --no-atomic|request an all-or-nothing remote update
+--thin --no-thin|allow deltas against remote objects
+--receive-pack=<program> --exec=<program>|select the receiving service
+--push-option=<value> --no-push-option|send or reset server options
+--signed[=<mode>] --no-signed|sign the push certificate (yes, no or if-asked)
+-n --dry-run --no-dry-run|preview without updating refs
+--progress --no-progress|control pack progress
+-q --quiet -v --verbose|adjust reporting detail
