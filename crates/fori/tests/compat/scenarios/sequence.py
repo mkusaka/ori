@@ -2510,6 +2510,69 @@ def rebase_backend_options(r):
     assert r.setup('rev-parse', 'HEAD') == before
 
 
+def rebase_patch_fix(r):
+    divergence(r, False)
+    r.write('file', b'main \nnew\n\n')
+    r.setup('commit', '-qam', 'extend')
+    yield step('rebase', '--whitespace=fix', 'HEAD^^')
+    assert (r.root / 'file').read_bytes() == b'main\nnew\n'
+
+
+def rebase_patch_context(r):
+    divergence(r, True)
+    yield step('rebase', '-C4', 'topic')
+    assert b'-C4' in (r.root / '.git/rebase-apply/apply-opt').read_bytes()
+    yield step('rebase', '--abort')
+
+
+def rebase_patch_threeway(r):
+    r.write('file', b'a\nb\nc\nd\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.setup('switch', '-qc', 'topic')
+    r.write('file', b'A\nb\nc\nd\n')
+    r.setup('commit', '-qam', 'first')
+    r.setup('switch', '-q', 'main')
+    r.write('file', b'a\nb\nc\nD\n')
+    r.setup('commit', '-qam', 'last')
+    yield step('rebase', '-C4', 'topic')
+    assert (r.root / 'file').read_bytes() == b'A\nb\nc\nD\n'
+
+
+def rebase_reset_dates(r):
+    divergence(r, True)
+    yield step('rebase', '--ignore-date', '--committer-date-is-author-date', 'topic')
+    for name in ('ignore_date', 'cdate_is_adate'):
+        assert (r.root / '.git/rebase-merge' / name).exists()
+    yield step('rebase', '--abort')
+
+
+def rebase_empty_graph(r):
+    divergence(r, False)
+    before = r.setup('rev-parse', 'HEAD')
+    yield step('rebase', '-ir', 'HEAD')
+    assert r.setup('rev-parse', 'HEAD') == before
+
+
+def rebase_move_cousin(r):
+    divergence(r, False)
+    r.setup('merge', '--no-ff', '-qm', 'join', 'topic')
+    yield step('rebase', '--rebase-merges=rebase-cousins', 'HEAD^')
+    assert r.setup('rev-parse', 'HEAD^2^') == r.setup('rev-parse', 'HEAD^')
+
+
+def rebase_move_root(r):
+    divergence(r, False)
+    r.setup('switch', '--orphan', 'separate')
+    r.write('separate', b'root\n')
+    r.setup('add', 'separate')
+    r.setup('commit', '-qm', 'root')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '--allow-unrelated-histories', '-qm', 'join', 'separate')
+    yield step('rebase', '--rebase-merges=rebase-cousins', 'HEAD^')
+    assert r.setup('rev-parse', 'HEAD^2^') == r.setup('rev-parse', 'HEAD^')
+
+
 def rebase_manual_commit(r):
     divergence(r, True)
     yield step('rebase', '-i', 'topic')
@@ -2601,6 +2664,96 @@ def merge_octopus_progress(r):
     r.setup('switch', '-q', 'main')
     yield step('merge', '-q', 'topic', 'other')
     assert len(r.setup('rev-list', '--parents', '-1', 'HEAD').split()) == 4
+
+
+def merge_tags(r):
+    next(merge_octopus_progress(r))
+    r.setup('tag', '-am', 'first message', 'one', 'topic')
+    r.setup('tag', '-am', 'second message', 'two', 'other')
+    yield step('merge', '--no-edit', 'one', 'two')
+    assert r.setup('rev-parse', 'HEAD^2', 'HEAD^3') == r.setup('rev-parse', 'topic', 'other')
+    assert b'second message' in r.setup('log', '-1', '--format=%B')
+
+
+def merge_fetch_group(r):
+    divergence(r, False)
+    r.write('.git/FETCH_HEAD', b''.join(r.setup('rev-parse', name).strip() + b"\t\tbranch '" + name.encode() + b"' of .\n" for name in ('topic', 'topic', 'main')))
+    yield step('merge', '--no-edit', 'FETCH_HEAD')
+    assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+
+
+def merge_fetch_octopus(r):
+    next(merge_octopus_progress(r))
+    r.write('.git/FETCH_HEAD', b''.join(r.setup('rev-parse', name).strip() + b"\t\tbranch '" + name.encode() + b"' of .\n" for name in ('topic', 'other')))
+    yield step('merge', '--no-edit', 'FETCH_HEAD')
+    assert r.setup('rev-parse', 'HEAD^2', 'HEAD^3') == r.setup('rev-parse', 'topic', 'other')
+
+
+def merge_builtin(method):
+    def run(r):
+        next(merge_octopus_progress(r))
+        extra = ['other'] if method == 'ours' else []
+        yield step('merge', '--no-edit', '-s', method, 'topic', *extra)
+        assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
+    return run
+
+
+def merge_verbatim(r):
+    divergence(r, False)
+    r.write('body', b'\n# text\n\n')
+    yield step('merge', '--cleanup=verbatim', '-F', 'body', 'topic')
+    assert r.setup('cat-file', 'commit', 'HEAD').endswith(b'\n# text\n\n')
+
+
+def am_original_before_counters(r):
+    divergence(r, False)
+    mail = r.setup('format-patch', '--stdout', '-1', 'topic')
+    r.write('.git/hooks/reference-transaction', b'''#!/bin/sh
+if test "$1" = prepared && grep -q ' ORIG_HEAD$'; then
+    if test -e .git/rebase-apply/next || test -e .git/rebase-apply/last; then
+        echo live
+    else
+        echo setup
+    fi >observed
+fi
+exit 0
+''').chmod(0o755)
+    yield step('am', data=mail)
+    assert (r.root / 'observed').read_bytes() == b'setup\n'
+
+
+def interrupted_setup(r):
+    divergence(r, False)
+    for command in ('--abort', '--quit'):
+        r.write('.git/rebase-apply/0001', b'mail\n')
+        r.write('.git/rebase-apply/applying', b'')
+        yield step('am', command)
+        assert not (r.root / '.git/rebase-apply').exists()
+    r.write('.git/rebase-merge/head-name', b'refs/heads/main\n')
+    yield step('rebase', '--continue')
+    yield step('rebase', '--abort')
+    yield step('rebase', '--quit')
+
+
+def interrupted_todo(r):
+    divergence(r, True)
+    original = r.setup('rev-parse', 'HEAD')
+    r.setup('switch', '-q', '--detach', 'topic')
+    for name, data in [('head-name', b'refs/heads/main\n'), ('onto', r.setup('rev-parse', 'HEAD')),
+                       ('orig-head', original), ('git-rebase-todo', b''), ('end', b'1\n'), ('interactive', b'')]:
+        r.write('.git/rebase-merge/' + name, data)
+    yield step('rebase', '--continue')
+    assert r.setup('rev-parse', 'main') == original
+    assert (r.root / '.git/rebase-merge').is_dir()
+    yield step('rebase', '--abort')
+
+
+def interrupted_author(r):
+    divergence(r, True)
+    assert r.call(r.git, ('am', '-3'), r.setup('format-patch', '--stdout', '-1', 'topic'))[0] == 128
+    r.write('.git/rebase-apply/author-script', b'')
+    yield step('am', '--quit')
+    assert (r.root / '.git/rebase-apply').is_dir()
 
 
 def rebase_observed_noop(r, racy=True):
@@ -3294,6 +3447,24 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-shared-fork': lambda r: rebase_cousin(r, True),
          'sequence.merge-octopus-progress': merge_octopus_progress,
          'sequence.merge-reduced-heads': merge_reduced_heads,
+         'sequence.merge-tags': merge_tags,
+         'sequence.merge-fetch-group': merge_fetch_group,
+         'sequence.merge-fetch-octopus': merge_fetch_octopus,
+         'sequence.merge-resolve': merge_builtin('resolve'),
+         'sequence.merge-subtree': merge_builtin('subtree'),
+         'sequence.merge-ours-group': merge_builtin('ours'),
+         'sequence.merge-verbatim': merge_verbatim,
+         'sequence.am-original-before-counters': am_original_before_counters,
+         'sequence.interrupted-setup': interrupted_setup,
+         'sequence.interrupted-todo': interrupted_todo,
+         'sequence.interrupted-author': interrupted_author,
+         'sequence.rebase-patch-threeway': rebase_patch_threeway,
+         'sequence.rebase-patch-fix': rebase_patch_fix,
+         'sequence.rebase-patch-context': rebase_patch_context,
+         'sequence.rebase-reset-dates': rebase_reset_dates,
+         'sequence.rebase-empty-graph': rebase_empty_graph,
+         'sequence.rebase-move-cousin': rebase_move_cousin,
+         'sequence.rebase-move-root': rebase_move_root,
          'sequence.merge-sparse-template': merge_sparse_template,
          'sequence.rebase-saved-veto': rebase_saved_veto,
          'sequence.replay-unborn': replay_unborn,

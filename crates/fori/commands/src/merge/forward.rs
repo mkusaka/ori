@@ -87,7 +87,7 @@ pub(crate) fn pull<H: HashKind>(
 }
 
 fn requires_staged_refusal(opts: &Options<'_>) -> bool {
-    opts.methods.len() > 1 || opts.methods.iter().any(|s| matches!(*s, b"subtree" | b"resolve" | b"octopus"))
+    opts.methods.len() > 1 || opts.methods.iter().any(|s| matches!(*s, b"resolve" | b"octopus"))
 }
 
 fn failed_strategy<H: HashKind>(
@@ -319,18 +319,27 @@ fn execute<H: HashKind>(
         let before = resolved.id.ok_or_else(|| Error::invalid("Cannot merge multiple branches into empty head."))?;
         let group = octopus::group(ctx, &objects, before, &resolved.name, &opts, tips)?;
         if opts.action.is_none() {
-            let names = if group.names.is_empty() { std::slice::from_ref(&opts.name) } else { &group.names };
-            action_text = [b"merge ".as_slice(), &names.join(&b' ')].concat();
+            let names = if group.names.is_empty() {
+                group.raw.iter().map(ToString::to_string).collect::<Vec<_>>().join(" ").into_bytes()
+            } else {
+                group.names.join(&b' ')
+            };
+            action_text = [b"merge ".as_slice(), &names].concat();
             opts.action = Some(&action_text);
         }
         if let [name] = group.names.as_slice() {
             opts.name = name;
-            reduced = group.heads.first().copied();
+            reduced = group.raw.first().copied();
             None
         } else {
-            hex = group.heads.first().unwrap_or(&before).hex();
+            hex = group.raw.first().unwrap_or(&before).hex();
             opts.name = hex.as_bytes();
-            (!group.heads.is_empty()).then_some(group)
+            if group.heads.len() == 1 {
+                opts.message = Some(group.title);
+                None
+            } else {
+                (!group.heads.is_empty()).then_some(group)
+            }
         }
     } else {
         if let Some((id, description)) = tips.pop() {
@@ -493,7 +502,8 @@ fn execute<H: HashKind>(
             for &tip in group.heads.iter().skip(1) {
                 super::verify::tip(ctx, &objects, &opts, tip)?;
             }
-            source.heads = group.heads;
+            source.heads = group.raw;
+            source.parents = group.heads;
             message = group.title;
         }
         if octopus && opts.methods.iter().any(|m| matches!(*m, b"ort" | b"recursive")) {
@@ -517,11 +527,16 @@ fn execute<H: HashKind>(
         };
         // Each built-in strategy requires the index to match HEAD. A dirty
         // index fails before any leg needs to compute its result tree.
-        if requires_staged_refusal(&opts) && staged.is_empty() {
+        let resolve = opts.methods.as_slice() == [b"resolve"] && !octopus && bases.len() == 1;
+        if requires_staged_refusal(&opts)
+            && staged.is_empty()
+            && !resolve
+            && !(octopus && opts.methods.as_slice() == [b"octopus"])
+        {
             return Err(Error::unsupported("merge strategy"));
         }
-        let (merged, label) = if octopus && staged.is_empty() {
-            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.heads, &opts)?, Vec::new())
+        let (merged, label) = if octopus && !opts.ours && staged.is_empty() {
+            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.parents, &opts)?, Vec::new())
         } else if opts.ours || !staged.is_empty() {
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
@@ -534,6 +549,12 @@ fn execute<H: HashKind>(
                 result => result?,
             }
         };
+        if resolve && staged.is_empty() {
+            if !merged.plan.clean() || !merged.plan.messages.is_empty() || !merged.plan.gitlink_forwards.is_empty() {
+                return Err(Error::unsupported("merge-resolve needs automatic merge"));
+            }
+            output.extend_from_slice(b"Trying really trivial in-index merge...\nWonderful.\n");
+        }
         if sparse_merge && !staged.is_empty() {
             return Err(Error::unsupported("sparse merge with staged changes"));
         }
@@ -651,8 +672,8 @@ fn execute<H: HashKind>(
             report_collision(&path);
             return failed_strategy(ctx, &objects, backup, &opts, false);
         }
-        // The simple octopus strategy does not publish ort's AUTO_MERGE tree.
-        let installed = if octopus {
+        // Simple read-tree strategies do not publish ort's AUTO_MERGE tree.
+        let installed = if (octopus || resolve) && !opts.ours {
             crate::switch::transition(
                 ctx,
                 &objects,
@@ -686,8 +707,12 @@ fn execute<H: HashKind>(
             else {
                 return Ok(ExitStatus::Failure);
             };
-            let report = if octopus {
+            let report = if octopus && !opts.ours {
                 b"Merge made by the 'octopus' strategy.".as_slice()
+            } else if resolve {
+                b"In-index merge".as_slice()
+            } else if opts.methods.as_slice() == [b"subtree"] {
+                b"Merge made by the 'subtree' strategy.".as_slice()
             } else if opts.ours {
                 b"Merge made by the 'ours' strategy.".as_slice()
             } else if opts.recursive {

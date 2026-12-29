@@ -183,19 +183,15 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
                     return Err(Error::unsupported("combined merge message sources"));
                 }
                 let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(next()?));
-                let mut text = std::fs::read(&path).map_err(|e| Error::io("read", path, e))?;
-                if text.last() == Some(&b'\n') {
-                    text.pop();
-                }
-                message = Some(text);
+                message = Some(std::fs::read(&path).map_err(|e| Error::io("read", path, e))?);
             }
             b"--strategy" | b"-s" => methods.push(next()?),
             _ if arg.starts_with(b"--strategy=") || arg.starts_with(b"-s") => {
                 methods.push(arg.strip_prefix(b"--strategy=").or_else(|| arg.strip_prefix(b"-s")).unwrap_or_default());
             }
             _ if arg.starts_with(b"--into-name=") => into = arg.strip_prefix(b"--into-name="),
-            _ if arg.starts_with(b"-X") => {
-                let value = match arg.strip_prefix(b"-X") {
+            _ if arg.starts_with(b"-X") || arg.starts_with(b"--strategy-option=") => {
+                let value = match arg.strip_prefix(b"-X").or_else(|| arg.strip_prefix(b"--strategy-option=")) {
                     Some(b"") | None => next()?,
                     Some(v) => v,
                 };
@@ -203,6 +199,8 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
                     b"ours" => strategy.favor = fori_diff::text::merge::Favor::Ours,
                     b"theirs" => strategy.favor = fori_diff::text::merge::Favor::Theirs,
                     b"no-renames" => strategy.renames = None,
+                    b"subtree" => strategy.subtree = Some(b""),
+                    _ if value.starts_with(b"subtree=") => strategy.subtree = value.strip_prefix(b"subtree="),
                     _ => return Err(Error::unsupported("merge strategy option")),
                 }
             }
@@ -214,7 +212,10 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
             b"ort" => recursive = false,
             b"recursive" => recursive = true,
             b"ours" => ours = true,
-            b"subtree" => ff = FastForward::Never,
+            b"subtree" => {
+                ff = FastForward::Never;
+                strategy.subtree.get_or_insert(b"");
+            }
             b"resolve" | b"octopus" => (),
             _ => return Err(Error::unsupported("merge strategy")),
         }

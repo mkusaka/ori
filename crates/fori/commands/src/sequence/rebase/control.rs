@@ -36,8 +36,14 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     let apply = !dir.symlink_metadata().is_ok_and(|m| m.is_dir());
     if apply {
         dir = ctx.repo.layout.git_dir.join("rebase-apply");
-        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) || read(&dir, "rebasing")?.is_none() {
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) || read(&dir, "applying")?.is_some() {
             return Err(Error::invalid("no rebase in progress"));
+        }
+        if read(&dir, "rebasing")?.is_none()
+            && read(&dir, "head-name")?.is_none()
+            && std::fs::read_dir(&dir).map_err(|e| Error::io("inspect rebase", &dir, e))?.next().is_some()
+        {
+            return Err(Error::invalid("unrecognized apply journal"));
         }
         // Abort and quit use only the backend-independent basic state.
         if command == b"--edit-todo" {
@@ -90,17 +96,22 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return Ok(ExitStatus::Success);
     }
     let action = super::reflog_action();
-    let name = required("head-name")?;
+    let name = read(&dir, "head-name")?.unwrap_or_default();
     let branch = name.trim_ascii_end();
     let target = if branch == b"detached HEAD" {
         None
     } else if branch.starts_with(b"refs/heads/") {
         Some(RefName::new(branch)?)
     } else {
-        return Err(Error::invalid("invalid rebase head-name"));
+        eprintln!("error: invalid rebase head-name");
+        return Ok(ExitStatus::Failure);
     };
-    let original = Id::<H>::parse(required("orig-head")?.trim_ascii_end())?;
-    let onto = Id::<H>::parse(required("onto")?.trim_ascii_end())?;
+    let saved_id =
+        |key| -> Result<_> { Ok(Id::<H>::parse(read(&dir, key)?.unwrap_or_default().trim_ascii_end()).ok()) };
+    let (Some(original), Some(onto)) = (saved_id("orig-head")?, saved_id("onto")?) else {
+        eprintln!("error: incomplete rebase state");
+        return Ok(ExitStatus::Failure);
+    };
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
     // A user can check out a temporary branch while stopped (for
@@ -110,7 +121,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     if (head.name != b"HEAD" && !reattach)
         || (if let Some(target) = target { refs.resolve(target)?.id != Some(original) } else { false })
     {
-        return Err(Error::invalid("branch changed during rebase"));
+        eprintln!("error: branch changed during rebase");
+        return Ok(ExitStatus::Failure);
     }
     let tip = head.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
     let tree = revision::tree(&objects, tip, &mut Vec::new())?;
@@ -159,7 +171,16 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     if apply {
         let session = super::apply::Session { dir: &dir, branch, original, onto, before: Ready { tip, tree } };
-        return session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip");
+        return match session.resume(ctx, &objects, &*refs, &snapshot.index, command == b"--skip") {
+            Err(e)
+                if command == b"--continue"
+                    && matches!(e.reason(), fori_core::Reason::Corrupt(_) | fori_core::Reason::Invalid(_)) =>
+            {
+                eprintln!("error: {e}");
+                Ok(ExitStatus::Failure)
+            }
+            result => result,
+        };
     }
     let amend = read(&dir, "amend")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     let mut folding = Vec::new();
@@ -183,13 +204,17 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         None | Some(b"") => None,
         _ => return Err(Error::invalid("invalid saved rerere option")),
     };
-    for name in ["gpg_sign_opt", "ignore_date"] {
-        if read(&dir, name)?.is_some() {
-            return Err(Error::unsupported("saved rebase option"));
-        }
+    if read(&dir, "gpg_sign_opt")?.is_some() {
+        return Err(Error::unsupported("saved rebase option"));
     }
+    let ignore_date = read(&dir, "ignore_date")?.is_some();
     let done = read(&dir, "done")?;
     let todo = required("git-rebase-todo")?;
+    // The todo replacement can land before the first done entry is durable.
+    if done.is_none() && todo.trim_ascii().is_empty() {
+        eprintln!("error: no commits parsed.");
+        return Ok(ExitStatus::Failure);
+    }
     let dropped = read(&dir, "dropped")?.is_some();
     if dropped || done.is_none() {
         // A rejected first edit stops after detaching, before writing done.
@@ -233,7 +258,8 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         signoff,
         trailers,
         author_date,
-        force: signoff || author_date,
+        ignore_date,
+        force: signoff || author_date || ignore_date,
         root: sentinel == Some(tip),
         strategy: crate::sequence::strategy::Strategy::load(&dir)?,
         commit_hook: super::has_hook(ctx, "post-commit")? || super::has_hook(ctx, "prepare-commit-msg")?,
@@ -256,7 +282,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         objects: &objects,
         refs: &*refs,
         action: Action::Pick,
-        opts: Options { signoff, author_date, rerere_auto, ..Default::default() },
+        opts: Options { signoff, author_date, ignore_date, rerere_auto, ..Default::default() },
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
         strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,

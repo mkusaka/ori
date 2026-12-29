@@ -8,6 +8,7 @@ use fori_odb::ObjectStore;
 
 pub(super) struct Group<'a, H: HashKind> {
     pub heads: Vec<Id<H>>,
+    pub raw: Vec<Id<H>>,
     pub title: Vec<u8>,
     pub progress: Vec<u8>,
     pub names: Vec<&'a [u8]>,
@@ -22,7 +23,7 @@ pub(super) fn group<'a, H: HashKind>(
     opts: &Options<'a>,
     mut tips: Vec<(Id<H>, Vec<u8>)>,
 ) -> Result<Group<'a, H>> {
-    if opts.log != 0 || opts.ours || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
+    if opts.log != 0 || opts.methods.len() > 1 || ctx.repo.config.get("pull.octopus").is_some() {
         return Err(Error::unsupported("octopus strategy or log options"));
     }
     let explicit = tips.is_empty();
@@ -49,16 +50,33 @@ pub(super) fn group<'a, H: HashKind>(
     }
     let mut history = ranges::history(ctx, objects)?;
     let mut heads = Vec::new();
+    let mut tags = Vec::new();
+    for (id, _) in &mut tips {
+        let original = *id;
+        let mut message = None;
+        if objects.header(id)?.0 == ObjectKind::Tag {
+            let mut data = Vec::new();
+            objects.read(id, &mut data)?;
+            let tag = fori_history::Tag::<H>::parse(&data)?;
+            if tag.kind != ObjectKind::Commit
+                || !crate::verify_signature::split_tag(&tag, &data, &mut Vec::new())?.1.is_empty()
+            {
+                return Err(Error::unsupported("nested or signed octopus tag"));
+            }
+            *id = tag.target;
+            message = Some(tag.message().trim_ascii_end().to_vec());
+        }
+        tags.push((original, message));
+    }
+    let mut raw = Vec::new();
+    let mut annotations = Vec::new();
     let mut labels = Vec::new();
     let mut progress = Vec::new();
     let mut requested = std::iter::once(opts.name).chain(opts.other.iter().copied());
     let mut keep_head = true;
     let mut names = Vec::new();
-    for (id, label) in &tips {
+    for ((id, label), (original, message)) in tips.iter().zip(tags) {
         let name = requested.next();
-        if objects.header(id)?.0 != ObjectKind::Commit {
-            return Err(Error::unsupported("octopus annotated tag"));
-        }
         if heads.contains(id) || history.is_ancestor(*id, before)? {
             continue;
         }
@@ -89,31 +107,55 @@ pub(super) fn group<'a, H: HashKind>(
             }
             progress.push(b'\n');
             heads.push(*id);
-            labels.push(label.strip_suffix(b" of .").unwrap_or(label));
+            raw.push(original);
+            let label = label.strip_suffix(b" of .").unwrap_or(label);
+            if let Some(message) = message {
+                annotations.push((label, message));
+            }
+            labels.push(label);
         }
     }
-    if heads.len() < 2 {
-        if !explicit {
-            return Err(Error::unsupported("reduced FETCH_HEAD octopus"));
-        }
-        return Ok(Group { heads, title: Vec::new(), progress, names, keep_head });
+    if opts.ours {
+        progress.clear();
+    }
+    if heads.is_empty() || (explicit && heads.len() == 1) {
+        return Ok(Group { heads, raw, title: Vec::new(), progress, names, keep_head });
+    }
+    if !explicit {
+        // fmt-merge-msg keeps every description of each surviving parent,
+        // including a named HEAD, but drops subsumed ancestors.
+        labels = tips
+            .iter()
+            .filter(|(id, _)| heads.contains(id) || (*id == before && keep_head))
+            .map(|(_, label)| label.strip_suffix(b" of .").unwrap_or(label))
+            .collect();
     }
     let title = if let Some(message) = &opts.message {
         message.clone()
     } else {
-        let (prefix, plural) = if labels.iter().all(|s| s.starts_with(b"tag '") && s.ends_with(b"'")) {
+        let (prefix, plural) = if labels.len() == 1 {
+            (b"".as_slice(), b"Merge ".as_slice())
+        } else if labels.iter().all(|s| s.starts_with(b"tag '") && s.ends_with(b"'")) {
             (b"tag ".as_slice(), b"Merge tags ".as_slice())
         } else if labels.iter().all(|s| s.starts_with(b"branch '") && s.ends_with(b"'")) {
             (b"branch ".as_slice(), b"Merge branches ".as_slice())
         } else if labels.iter().all(|s| s.starts_with(b"commit '") && s.ends_with(b"'")) {
             (b"commit ".as_slice(), b"Merge commits ".as_slice())
+        } else if let [a, b] = labels.as_mut_slice()
+            && ((a.starts_with(b"tag '") && b.starts_with(b"branch '"))
+                || (a.starts_with(b"branch '") && b.starts_with(b"tag '")))
+        {
+            if a.starts_with(b"tag '") {
+                std::mem::swap(a, b);
+            }
+            (b"".as_slice(), b"Merge ".as_slice())
         } else {
             return Err(Error::unsupported("mixed octopus descriptions"));
         };
         let mut title = plural.to_vec();
         for (i, label) in labels.iter().enumerate() {
             if i != 0 {
-                title.extend_from_slice(if i + 1 == labels.len() { b" and " } else { b", " });
+                title.extend_from_slice(if i + 1 == labels.len() && !prefix.is_empty() { b" and " } else { b", " });
             }
             title.extend_from_slice(label.strip_prefix(prefix).ok_or_else(|| Error::invalid("missing merge label"))?);
         }
@@ -122,9 +164,19 @@ pub(super) fn group<'a, H: HashKind>(
             opts.into.unwrap_or_else(|| branch.strip_prefix(b"refs/heads/").unwrap_or(branch)),
             &mut title,
         );
+        for (label, message) in &annotations {
+            title.extend_from_slice(b"\n\n");
+            if annotations.len() > 1 {
+                title.extend_from_slice(crate::config::editor::comment(ctx)?);
+                title.push(b' ');
+                title.extend_from_slice(label);
+                title.push(b'\n');
+            }
+            title.extend_from_slice(message);
+        }
         title
     };
-    Ok(Group { heads, title, progress, names, keep_head })
+    Ok(Group { heads, raw, title, progress, names, keep_head })
 }
 
 pub(super) fn fold<H: HashKind>(

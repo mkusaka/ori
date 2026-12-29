@@ -9,7 +9,7 @@ use std::io::Write;
 /// the commit it names. The two IDs differ even for an unsigned tag.
 pub(super) struct Source<H: HashKind> {
     pub heads: Vec<Id<H>>,
-    pub parent: Id<H>,
+    pub parents: Vec<Id<H>>,
     pub signed_tag: Option<Vec<u8>>,
     signature_at: Option<usize>,
 }
@@ -223,5 +223,5 @@ pub(super) fn describe<H: HashKind>(
     if opts.squash {
         title.clear();
     }
-    Ok((Source { heads: vec![source.id], parent: next, signed_tag, signature_at }, title))
+    Ok((Source { heads: vec![source.id], parents: vec![next], signed_tag, signature_at }, title))
 }

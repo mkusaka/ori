@@ -180,7 +180,14 @@ pub(super) fn for_commit<H: HashKind>(
         Action::Revert => (commit.tree, base, label, ancestor),
     };
     let options = fori_diff::merge::Options { labels: [&base_label, b"HEAD", &next_label], ..machine.strategy };
-    let merged = integrate([base_tree, ours, target], &options, pending)?;
+    let trees = [base_tree, ours, target];
+    let merged = if !machine.opts.patch.is_empty()
+        && let Some(applied) = crate::apply::replay(ctx, store, &machine.opts.patch, trees, pending, machine.minimum)?
+    {
+        applied
+    } else {
+        integrate(trees, &options, pending)?
+    };
     let mut text = message::prepare(ctx, machine, id, commit, parent)?;
     message::trailers(ctx, machine, id, &mut text)?;
     let mut output = Vec::new();

@@ -24,7 +24,7 @@ pub(super) fn quote(out: &mut Vec<u8>, value: &[u8]) {
     }
     out.push(b'\'');
 }
-fn encode(args: &[OsString]) -> Vec<u8> {
+pub(crate) fn encode(args: &[OsString]) -> Vec<u8> {
     let mut out = Vec::new();
     for arg in args {
         out.push(b' ');
@@ -35,7 +35,7 @@ fn encode(args: &[OsString]) -> Vec<u8> {
     }
     out
 }
-fn decode(mut data: &[u8]) -> Result<Vec<OsString>> {
+pub(crate) fn decode(mut data: &[u8]) -> Result<Vec<OsString>> {
     let mut args = Vec::new();
     data = data.trim_ascii();
     while !data.is_empty() {
@@ -116,6 +116,9 @@ impl State {
         {
             return Err(Error::unsupported("other am state options"));
         }
+        if dir.join("author-script").symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0) {
+            return Err(bad());
+        }
         let number = |field| crate::revision::number(load(dir, field)?.trim_ascii());
         let next = number("next")?;
         let last = number("last")?;
@@ -154,6 +157,7 @@ impl State {
     }
     pub(super) fn begin<H: HashKind>(
         ctx: &Context<'_>,
+        refs: &dyn fori_refs::RefStore<H>,
         head: Option<Id<H>>,
         letters: &[Vec<u8>],
         opts: &Options<'_>,
@@ -186,6 +190,8 @@ impl State {
         if head.is_none() {
             Apply::save(ctx, "fori-unborn", b"t\n")?;
         }
+        // Either client treats the counters as a live series and can abort to ORIG_HEAD.
+        crate::effects::sequence::operation_head(ctx, refs, b"ORIG_HEAD", head)?;
         let last = letters.len();
         Apply::save(ctx, "next", b"1\n")?;
         Apply::save(ctx, "last", format!("{last}\n").as_bytes())?;

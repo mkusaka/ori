@@ -83,7 +83,7 @@ impl Mail {
         let original = Commit::<H>::parse(buf)?;
         if !step.merged.plan.clean() && !quiet {
             super::conflict::check(machine, step, original.tree)?;
-        } else if !step.merged.plan.clean() || !step.output.is_empty() {
+        } else if !step.merged.plan.clean() {
             return Err(Error::unsupported("apply rebase requires three-way resolution"));
         }
         let author = original
@@ -136,7 +136,7 @@ impl Series {
         for (i, raw) in messages.enumerate() {
             Apply::save(ctx, &format!("{:04}", i.saturating_add(1)), raw)?;
         }
-        for name in ["apply-opt", "quoted-cr", "scissors", "rebasing"] {
+        for name in ["quoted-cr", "scissors"] {
             Apply::save(ctx, name, b"")?;
         }
         Apply::save(ctx, "sign", if signoff { b"t\n" } else { b"f\n" })?;
@@ -165,6 +165,8 @@ impl<H: HashKind> Session<'_, H> {
     ) -> Result<ExitStatus> {
         let Self { dir, branch, original, onto, before: Ready { mut tip, mut tree } } = self;
         let mut rewritten = Vec::new();
+        Apply::save(ctx, "rebasing", b"")?;
+        Apply::save(ctx, "apply-opt", &crate::am::encode_options(&machine.opts.patch))?;
         series.open(ctx, onto, machine.opts.signoff)?;
         if let Some(auto) = machine.opts.rerere_auto {
             Apply::save(ctx, "rerere-autoupdate", if auto { b"t\n" } else { b"f\n" })?;
@@ -203,6 +205,7 @@ impl<H: HashKind> Session<'_, H> {
             )? {
                 return Ok(ExitStatus::Failure);
             }
+            super::conflict::clean(ctx, machine, &step, series.quiet)?;
             tree = step.merged.root;
             tip = publish(ctx, machine, action, tip, tree, &mail.author, &step.text)?;
             rebase::rewrite(&mut rewritten, id, tip);

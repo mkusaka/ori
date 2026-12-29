@@ -36,7 +36,9 @@ impl<H: HashKind> Session<'_, H> {
             return Err(Error::unsupported("apply mail numbering"));
         }
         let saved = saved::<H>(ctx, dir)?;
-        if !required("apply-opt")?.trim_ascii().is_empty() || ctx.repo.config.boolean("commit.gpgsign", false)? {
+        let patch = crate::am::decode_options(&required("apply-opt")?)?;
+        crate::apply::validate_mail_options(ctx, &patch)?;
+        if ctx.repo.config.boolean("commit.gpgsign", false)? {
             return Err(Error::unsupported("apply rebase options"));
         }
         let hooks = fori_repo::Hooks::new(&ctx.repo)?;
@@ -76,6 +78,7 @@ impl<H: HashKind> Session<'_, H> {
             action: Action::Pick,
             opts: Options {
                 mail: true,
+                patch,
                 rerere_auto,
                 signoff: read(dir, "sign")?.as_deref() == Some(b"t\n"),
                 ..Default::default()
@@ -101,7 +104,7 @@ impl<H: HashKind> Session<'_, H> {
                 tail.push((number, id, step, Some(active)));
                 break;
             }
-            if !step.output.is_empty() || step.merged.root == tree {
+            if step.merged.root == tree {
                 return Err(Error::unsupported("apply tail requires three-way resolution"));
             }
             tree = step.merged.root;
@@ -178,6 +181,7 @@ impl<H: HashKind> Session<'_, H> {
             )? {
                 return Ok(ExitStatus::Failure);
             }
+            conflict::clean(ctx, &machine, &step, quiet)?;
             visible = step.merged.root;
             tip = publish(ctx, &machine, &action, tip, visible, author, &step.text)?;
             rewrite(&mut rewritten, id, tip);

@@ -11,6 +11,95 @@ pub(crate) fn validate_mail_options(ctx: &Context<'_>, args: &[OsString]) -> Res
     Ok(())
 }
 
+// Rebase plans against private trees, not the worktree index. A context
+// miss leaves the caller's three-way plan intact.
+pub(crate) fn replay<H: HashKind>(
+    ctx: &Context<'_>,
+    store: &fori_odb::ObjectStore<H>,
+    args: &[OsString],
+    [base, ours, target]: [fori_core::Id<H>; 3],
+    pending: &fori_diff::merge::Plan<H>,
+    minimum: usize,
+) -> Result<Option<fori_diff::merge::Merged<H>>> {
+    use fori_core::{ObjectKind, hash_object};
+    use fori_diff::{TreeIter, append_entry};
+    let (opts, _) = options(&ctx.repo.config, args)?;
+    let mut raw = Vec::new();
+    crate::diff_tree::LogDiff::parse(
+        ctx,
+        &["-p".into(), "--full-index".into(), "--no-renames".into(), "--default-prefix".into()],
+    )?
+    .render(store, minimum, Some(base), target, &mut raw)?;
+    let patches = parse::parse(&raw, &opts)?;
+    let [patch] = patches.as_slice() else { return Err(Error::unsupported("multi-path rebase patch options")) };
+    let name = patch.name()?;
+    if name.contains(&b'/')
+        || patch.new.is_none()
+        || patch.binary.is_some()
+        || patch.gitlink()
+        || patch.after.is_some() && patch.before != patch.after && patch.old.is_some()
+    {
+        return Err(Error::unsupported("special rebase patch options"));
+    }
+    // A merge of the original trees cannot represent a rewritten incoming blob.
+    let miss = || match opts.rules.whitespace {
+        super::Whitespace::Fix | super::Whitespace::Error => {
+            Err(Error::unsupported("three-way rebase with whitespace changes"))
+        }
+        _ => Ok(None),
+    };
+    let create = patch.old.is_none();
+    if create && ours != base {
+        return miss();
+    }
+    let root = if create { target } else { ours };
+    let mut buf = Vec::new();
+    let data = if let Some(data) = pending.trees.get(&root) {
+        data
+    } else {
+        store.read(&root, &mut buf)?;
+        &buf
+    };
+    let mut out = Vec::new();
+    let mut plan = fori_diff::merge::Plan::default();
+    for entry in TreeIter::<H>::new(data) {
+        let mut entry = entry?;
+        if entry.name == name {
+            if !matches!(entry.item.mode, 0o100644 | 0o100755) {
+                return Err(Error::unsupported("non-file rebase patch"));
+            }
+            let mut blob = Vec::new();
+            if !create {
+                if let Some(bytes) = pending.blobs.get(&entry.item.id) {
+                    blob.extend_from_slice(bytes);
+                } else {
+                    store.read(&entry.item.id, &mut blob)?;
+                }
+            }
+            let mut image = super::Image::new(&blob);
+            for hunk in &patch.hunks {
+                if !image.apply(hunk, &opts.rules)? {
+                    return miss();
+                }
+            }
+            if image.errors != 0 && opts.rules.whitespace == super::Whitespace::Error {
+                return Err(Error::unsupported("rebase whitespace rejection"));
+            }
+            let bytes = image.finish();
+            entry.item.id = hash_object(ObjectKind::Blob, &bytes)?;
+            plan.blobs.insert(entry.item.id, bytes);
+            plan.checkout.insert(name.to_vec(), Some(entry.item));
+        }
+        append_entry(&mut out, entry)?;
+    }
+    if plan.checkout.is_empty() {
+        return miss();
+    }
+    let root = hash_object(ObjectKind::Tree, &out)?;
+    plan.trees.insert(root, out);
+    Ok(Some(fori_diff::merge::Merged { root, plan }))
+}
+
 // The synthetic merge base for am contains the original patch path. Follow
 // an exact first-parent rename only when both sides are unambiguous.
 fn follow_rename<H: HashKind>(

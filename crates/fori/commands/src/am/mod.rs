@@ -16,6 +16,7 @@ use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use letter::Letter;
 use state::State;
+pub(crate) use state::{decode as decode_options, encode as encode_options};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -504,8 +505,7 @@ fn execute<'a, H: HashKind>(
     let state = if let Some(state) = current {
         state
     } else {
-        let state = State::begin(ctx, head, &raw_letters, &opts, three)?;
-        sequence::operation_head(ctx, refs.as_ref(), b"ORIG_HEAD", head)?;
+        let state = State::begin(ctx, refs.as_ref(), head, &raw_letters, &opts, three)?;
         if !dirty.is_empty() {
             sequence::Apply::save(ctx, "dirtyindex", b"t\n")?;
             return Err(Error::invalid(format!(

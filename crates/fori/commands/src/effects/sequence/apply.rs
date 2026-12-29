@@ -16,23 +16,45 @@ impl Apply {
     pub(crate) fn path(&self) -> &Path {
         &self.0
     }
-    // An interrupted setup can leave an empty directory or just the two counters.
+    // Mail and options precede the counters. Never retire a rebase or a live series.
     // Inspect before locking: even a transient lock changes .git on refusal.
     pub(crate) fn remove_stray(ctx: &Context<'_>, quit: bool) -> Result<bool> {
+        const SETUP: &[&str] = &[
+            "0001",
+            "applying",
+            "apply-opt",
+            "quoted-cr",
+            "scissors",
+            "threeway",
+            "quiet",
+            "sign",
+            "utf8",
+            "keep",
+            "messageid",
+            "abort-safety",
+            "next",
+            "last",
+        ];
         let state = Self::at(ctx);
         let matches = || -> Result<bool> {
             if !state.0.symlink_metadata().is_ok_and(|m| m.is_dir()) {
                 return Ok(false);
             }
             let files = state.journal()?;
-            if !quit {
-                return Ok(files.is_empty());
+            if !files.iter().all(|path| SETUP.iter().any(|name| path == &state.0.join(name))) {
+                return Ok(false);
             }
-            Ok(files.len() == 2
-                && ["next", "last"].iter().all(|name| {
-                    let path = state.0.join(name);
-                    files.contains(&path) && path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
-                }))
+            let last = state.0.join("last");
+            if files.contains(&last) && last.symlink_metadata().map_err(|_| bad())?.len() != 0 {
+                return Ok(false);
+            }
+            Ok(files.is_empty()
+                || files.contains(&state.0.join("0001"))
+                || (quit
+                    && files.len() == 2
+                    && ["next", "last"]
+                        .iter()
+                        .all(|name| state.0.join(name).symlink_metadata().is_ok_and(|m| m.len() == 0))))
         };
         if !matches()? {
             return Ok(false);
@@ -41,7 +63,7 @@ impl Apply {
         if !matches()? {
             return Err(bad());
         }
-        super::cleanup::retire(&state.0, Some(if quit { &["next", "last"] } else { &[] }))?;
+        super::cleanup::retire(&state.0, Some(SETUP))?;
         Ok(true)
     }
     pub(crate) fn create(ctx: &Context<'_>) -> Result<Self> {

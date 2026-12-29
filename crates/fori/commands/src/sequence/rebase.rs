@@ -44,7 +44,10 @@ struct Request<'a> {
     action: &'a [u8],
     signoff: bool,
     trailers: Vec<Vec<u8>>,
+    patch: Vec<OsString>,
     author_date: bool,
+    ignore_date: bool,
+    cousins: bool,
     quiet: bool,
     stat: bool,
     verbose: Option<crate::diff_tree::LogDiff>,
@@ -85,6 +88,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     let mut other = None;
     let mut signoff = false;
     let mut author_date = false;
+    let mut ignore_date = false;
     let mut quiet = false;
     let mut reapply = None;
     let mut strategy = super::strategy::Strategy::default();
@@ -92,7 +96,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     let mut discard_empty = false;
     let mut force = false;
     let mut root = false;
-    let mut patch_option = None;
+    let mut patch = Vec::new();
     let mut merge_only = false;
     let mut strategy_name = None;
     let mut ignore_whitespace = false;
@@ -131,6 +135,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             b"--no-signoff" => signoff = false,
             b"--ignore-whitespace" => ignore_whitespace = true,
             b"--committer-date-is-author-date" => author_date = true,
+            b"--reset-author-date" | b"--ignore-date" => ignore_date = true,
             b"--reapply-cherry-picks" => reapply = Some(true),
             b"--no-reapply-cherry-picks" => reapply = Some(false),
             b"--keep-empty" | b"--no-keep-empty" => {
@@ -180,7 +185,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
                 if !value.iter().all(u8::is_ascii_digit) {
                     return Err(Error::invalid("switch `C' expects a numerical value"));
                 }
-                patch_option = Some("rebase patch context");
+                patch.push(OsString::from(std::ffi::OsStr::from_bytes(&[b"-C".as_slice(), value].concat())));
             }
             _ if arg == b"--whitespace" || arg.starts_with(b"--whitespace=") => {
                 let value = arg.strip_prefix(b"--whitespace=").or_else(|| args.next()).unwrap_or_default();
@@ -190,7 +195,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
                         String::from_utf8_lossy(value)
                     )));
                 }
-                patch_option = Some("rebase patch whitespace");
+                patch.push(OsString::from(std::ffi::OsStr::from_bytes(&[b"--whitespace=".as_slice(), value].concat())));
             }
             b"--interactive" | b"-i" => interactive = true,
             b"-ir" | b"-ri" => {
@@ -222,6 +227,10 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             b"--no-autostash" => autostash = false,
             b"--autostash" => autostash = true,
             b"--update-refs" => update_refs = Some(true),
+            b"--rebase-merges=rebase-cousins" => {
+                merges = Some(true);
+                cousins = true;
+            }
             b"-r" | b"--rebase-merges" | b"--rebase-merges=no-rebase-cousins" | b"--no-rebase-merges" => {
                 merges = Some(arg != b"--no-rebase-merges");
                 cousins = false;
@@ -251,7 +260,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     }
     // Validate backend combinations before handing off unsupported patch policies.
     let configured_updates = ctx.repo.config.boolean("rebase.updaterefs", false)?;
-    if apply || patch_option.is_some() {
+    if apply || !patch.is_empty() {
         if merge_only
             || interactive
             || !exec.is_empty()
@@ -276,9 +285,11 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
                 "apply options are incompatible with rebase.updateRefs.  Consider adding --no-update-refs",
             ));
         }
-        if let Some(reason) = patch_option {
-            return Err(Error::unsupported(reason));
+        apply = true;
+        if ignore_whitespace {
+            patch.push("--ignore-whitespace".into());
         }
+        crate::apply::validate_mail_options(ctx, &patch)?;
     }
     let merges = merges.unwrap_or(configured_merges);
     let update_refs = update_refs.unwrap_or(configured_updates);
@@ -290,9 +301,6 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
             return Err(Error::invalid("--trailer requires the merge backend"));
         }
         crate::mail::check_commit_trailers(&ctx.repo.config)?;
-    }
-    if cousins {
-        return Err(Error::unsupported("rebase cousins"));
     }
     if ignore_whitespace && !apply {
         strategy.push(b"ignore-space-change")?;
@@ -306,7 +314,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
     if root && stat {
         return Err(Error::unsupported("root rebase diffstat"));
     }
-    if apply && (root || reapply == Some(true) || ignore_whitespace) {
+    if apply && (root || reapply == Some(true)) {
         return Err(Error::unsupported("apply backend rebase"));
     }
     if root {
@@ -351,6 +359,7 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
         commit_hook: has_hook(ctx, "post-commit")? || has_hook(ctx, "prepare-commit-msg")?,
         root,
         apply,
+        patch,
         rerere_auto,
         keep_base,
         fork_point,
@@ -376,11 +385,13 @@ fn parse<'a>(ctx: &Context<'_>, args: &'a [OsString], warn: bool, mut apply: boo
         signoff,
         reschedule: reschedule.unwrap_or(ctx.repo.config.boolean("rebase.reschedulefailedexec", false)?),
         author_date,
+        ignore_date,
+        cousins,
         quiet,
         stat,
         verbose: verbose.then(|| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()])).transpose()?,
         reapply: reapply.unwrap_or(keep_base),
-        force: force || signoff || author_date || !trailers.is_empty(),
+        force: force || signoff || author_date || ignore_date || !trailers.is_empty(),
         trailers,
     }))
 }
@@ -432,6 +443,10 @@ fn identity(raw: &[u8]) -> Result<(&[u8], &[u8])> {
     let end = raw.iter().rposition(|b| *b == b'>').ok_or_else(|| Error::corrupt("invalid rebase identity"))?;
     raw.split_at_checked(end.saturating_add(1)).ok_or_else(|| Error::corrupt("invalid identity length"))
 }
+fn reset_date(author: &[u8]) -> Result<Vec<u8>> {
+    Ok([identity(author)?.0, b" ", fori_repo::parse_date("")?.as_bytes()].concat())
+}
+
 fn write_commit<H: HashKind>(
     ctx: &Context<'_>,
     machine: &Replay<'_, H>,
@@ -440,6 +455,13 @@ fn write_commit<H: HashKind>(
     author: &[u8],
     text: &[u8],
 ) -> Result<Id<H>> {
+    let reset;
+    let author = if machine.opts.ignore_date {
+        reset = reset_date(author)?;
+        &reset
+    } else {
+        author
+    };
     if !machine.opts.author_date {
         return record::write(ctx, machine.objects, tree, parents, author, text);
     }
@@ -589,6 +611,7 @@ fn prepare<H: HashKind>(
             tip = hash_object(ObjectKind::Commit, &body)?;
             Outcome::Commit(tip, body)
         } else if !request.force
+            && !request.apply
             && !dynamic
             && (original.parents().next() == Some(tip) || (new_root && original.parents().next().is_none()))
         {
@@ -604,6 +627,13 @@ fn prepare<H: HashKind>(
             Outcome::Drop
         } else {
             let dated;
+            let reset;
+            let author = if request.ignore_date {
+                reset = reset_date(author)?;
+                &reset
+            } else {
+                author
+            };
             let actor = if request.author_date {
                 dated = [identity(committer()?)?.0, identity(author)?.1].concat();
                 &dated
@@ -885,9 +915,11 @@ pub(crate) fn execute<H: HashKind>(
         action: Action::Pick,
         opts: Options {
             mail: request.apply,
+            patch: request.patch.clone(),
             rerere_auto: request.rerere_auto,
             signoff: request.signoff,
             author_date: request.author_date,
+            ignore_date: request.ignore_date,
             ..Default::default()
         },
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
@@ -1006,8 +1038,9 @@ pub(crate) fn execute<H: HashKind>(
     }
     // An unchanged merge graph must not move a cousin's fork onto the upstream.
     let up_to_date = ((join.is_none() && !request.merges)
-        || (request.merges && upstream == Some(onto) && !request.discard_empty))
+        || (request.merges && !request.cousins && upstream == Some(onto) && !request.discard_empty))
         && !request.interactive
+        && !request.patch.iter().any(|arg| matches!(arg.as_bytes(), b"--whitespace=fix" | b"--whitespace=strip"))
         && !request.autosquash
         && request.exec.is_empty()
         && restriction.is_none_or(|base| base == onto)
@@ -1079,9 +1112,6 @@ pub(crate) fn execute<H: HashKind>(
         request.discard_empty = true;
     }
     ids.reverse();
-    if request.merges && request.interactive && ids.is_empty() && join.is_none() {
-        return Err(Error::unsupported("interactive rebase without a source graph"));
-    }
     let graph_ids = request.merges.then(|| ids.clone());
     equivalent::filter(ctx, &machine, &request, &mut graph, before, range_base, &mut ids)?;
     let mut pending = fori_diff::merge::Plan::default();
@@ -1102,20 +1132,27 @@ pub(crate) fn execute<H: HashKind>(
         return Err(Error::invalid("invalid --pretty format"));
     }
     let (mut journal, steps) = if let Some(graph_ids) = graph_ids {
-        let text = if joins > 1 {
+        let text = if graph_ids.is_empty() && join.is_none() {
+            if request.interactive
+                && (ctx.repo.config.get("sequence.editor").is_some()
+                    || std::env::var_os("GIT_SEQUENCE_EDITOR").is_some_and(|s| s != ":"))
+            {
+                return Err(Error::unsupported("edited empty rebase graph"));
+            }
+            b"label onto\n\nreset onto\n".to_vec()
+        } else if joins > 1 {
             if request.force || graph_ids != ids {
                 return Err(Error::unsupported("rewriting multiple rebase branches"));
             }
             topology::spine(&objects, before, onto, joins)?
         } else {
             topology::generate(
-                &objects,
+                &machine,
                 &graph_ids,
                 &ids,
                 before,
                 join,
-                upstream.filter(|id| *id == onto),
-                machine.minimum,
+                upstream.filter(|id| *id == onto && !request.cousins),
             )?
         };
         let (journal, steps, _) = Journal::resume::<H>(Vec::new(), &text)?;

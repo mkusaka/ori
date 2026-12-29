@@ -109,13 +109,12 @@ pub(super) fn record<H: HashKind>(
     title: &[u8],
 ) -> Result<Option<Id<H>>> {
     let (before, source) = parents;
-    let next = source.parent;
     let Some(message) = prepare(ctx, opts, &source.heads, title)? else {
         eprintln!("Not committing merge; use 'git commit' to complete the merge.");
         sequence::pending_merge(ctx, &source.heads, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
         return Ok(None);
     };
-    let parents = before.into_iter().chain([next]).chain(source.heads.iter().skip(1).copied());
+    let parents = before.into_iter().chain(source.parents);
     let mut body =
         fori_history::Commit::prefix(tree, parents, &ctx.repo.config.author()?, &ctx.repo.config.committer()?);
     if let Some(raw) = source.signed_tag {

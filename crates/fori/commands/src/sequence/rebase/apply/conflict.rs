@@ -31,6 +31,33 @@ pub(super) fn check<H: HashKind>(machine: &Replay<'_, H>, step: &plan::Prepared<
     })
 }
 
+fn fallback<'a>(ctx: &mut Context<'_>, modified: impl Iterator<Item = &'a [u8]>) -> Result<()> {
+    ctx.line(b"Using index info to reconstruct a base tree...")?;
+    for path in modified {
+        let mut line = b"M\t".to_vec();
+        fori_diff::quote_path(&mut line, path, ctx.repo.config.boolean("core.quotepath", true)?);
+        ctx.line(&line)?;
+    }
+    ctx.line(b"Falling back to patching base and 3-way merge...")
+}
+
+pub(super) fn clean<H: HashKind>(
+    ctx: &mut Context<'_>,
+    machine: &Replay<'_, H>,
+    step: &plan::Prepared<H>,
+    quiet: bool,
+) -> Result<()> {
+    if step.output.is_empty() {
+        return Ok(());
+    }
+    crate::effects::sequence::auto_merge(ctx, machine.objects, step.merged.root, None)?;
+    if !quiet {
+        fallback(ctx, step.merged.plan.messages.iter().filter_map(|m| m.paths.first().map(Vec::as_slice)))?;
+        ctx.out.write_all(&step.output).map_err(crate::output_error)?;
+    }
+    Ok(())
+}
+
 pub(super) fn stop<H: HashKind>(
     ctx: &mut Context<'_>,
     machine: &Replay<'_, H>,
@@ -62,13 +89,7 @@ pub(super) fn stop<H: HashKind>(
         splice.write(Some(&cache), &mut encoded)?;
         Apply::save(ctx, "patch-merge-index", &encoded)?;
     }
-    ctx.line(b"Using index info to reconstruct a base tree...")?;
-    if base.is_some() {
-        let mut line = b"M\t".to_vec();
-        fori_diff::quote_path(&mut line, path, ctx.repo.config.boolean("core.quotepath", true)?);
-        ctx.line(&line)?;
-    }
-    ctx.line(b"Falling back to patching base and 3-way merge...")?;
+    fallback(ctx, base.iter().map(|_| path.as_slice()))?;
     if !merge::checkout::installed(ctx, machine.objects, tree, &step.merged, [&step.ancestor, b"HEAD", &step.label])? {
         return Ok(ExitStatus::Failure);
     }

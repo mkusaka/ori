@@ -279,6 +279,9 @@ impl Journal {
                 if auto { b"--rerere-autoupdate\n" } else { b"--no-rerere-autoupdate\n" },
             )?;
         }
+        if request.ignore_date {
+            write(ctx, "ignore_date", b"")?;
+        }
         if request.author_date {
             write(ctx, "cdate_is_adate", b"")?;
         }

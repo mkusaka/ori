@@ -230,7 +230,12 @@ impl<H: HashKind> Labels<H> {
     }
 }
 
-fn chain<H: HashKind>(objects: &ObjectStore<H>, selected: &BTreeSet<Id<H>>, mut id: Id<H>) -> Result<Vec<Id<H>>> {
+fn chain<H: HashKind>(
+    objects: &ObjectStore<H>,
+    selected: &BTreeSet<Id<H>>,
+    mut id: Id<H>,
+    move_root: bool,
+) -> Result<Vec<Id<H>>> {
     let mut out = Vec::new();
     let mut raw = Vec::new();
     while selected.contains(&id) {
@@ -240,7 +245,11 @@ fn chain<H: HashKind>(objects: &ObjectStore<H>, selected: &BTreeSet<Id<H>>, mut 
             return Err(Error::unsupported("nested rebase merge"));
         }
         out.push(id);
-        id = commit.parents().next().ok_or_else(|| Error::unsupported("rebasing unrelated roots"))?;
+        match commit.parents().next() {
+            Some(parent) => id = parent,
+            None if move_root => break,
+            None => return Err(Error::unsupported("rebasing unrelated roots")),
+        }
     }
     out.reverse();
     Ok(out)
@@ -272,20 +281,21 @@ pub(super) fn spine<H: HashKind>(objects: &ObjectStore<H>, head: Id<H>, onto: Id
 
 /// A single fork and join. Emit the side first so each shared pick appears once.
 pub(super) fn generate<H: HashKind>(
-    objects: &ObjectStore<H>,
+    machine: &super::Replay<'_, H>,
     ids: &[Id<H>],
     replay: &[Id<H>],
     head: Id<H>,
     join: Option<Id<H>>,
     upstream: Option<Id<H>>,
-    minimum: usize,
 ) -> Result<Vec<u8>> {
+    let objects = machine.objects;
+    let minimum = machine.minimum;
     let selected: BTreeSet<_> = ids.iter().copied().collect();
     let mut raw = Vec::new();
     // The graph walk omits merge commits from `selected`, so the first
     // parent chain above the join naturally stops just before it.
     let merge = join.unwrap_or(head);
-    let tail = if merge != head { chain(objects, &selected, head)? } else { Vec::new() };
+    let tail = if merge != head { chain(objects, &selected, head, false)? } else { Vec::new() };
     if let Some(first) = tail.first() {
         objects.read(first, &mut raw)?;
         if Commit::<H>::parse(&raw)?.parents().next() != Some(merge) {
@@ -300,7 +310,7 @@ pub(super) fn generate<H: HashKind>(
     if parents.next().is_some() {
         return Err(Error::unsupported("octopus rebase"));
     }
-    let main = chain(objects, &selected, if side.is_some() { first } else { head })?;
+    let main = chain(objects, &selected, if side.is_some() { first } else { head }, false)?;
     let mut body = b"label onto\n\nreset onto\n".to_vec();
     let mut buf = Vec::new();
     // Walk the full topology even when an equivalent patch drops a branch tip.
@@ -318,7 +328,7 @@ pub(super) fn generate<H: HashKind>(
         Ok(())
     };
     if let Some(side) = side {
-        let other = chain(objects, &selected, side)?;
+        let other = chain(objects, &selected, side, upstream.is_none())?;
         let shared = main.iter().zip(&other).take_while(|(a, b)| a == b).count();
         if main.len().saturating_add(other.len()).saturating_sub(shared).saturating_add(tail.len()) != ids.len() {
             return Err(Error::unsupported("complex rebase graph"));
@@ -329,7 +339,20 @@ pub(super) fn generate<H: HashKind>(
             return Ok(body);
         }
         let title = message::subject(tip.message());
-        let label = title.strip_prefix(b"Merge branch '").and_then(|s| s.strip_suffix(b"'")).unwrap_or(b"side");
+        let mut decoration = None;
+        crate::ranges::ref_pages(machine.refs, b"refs/heads/", |page| {
+            for row in page.rows().filter(|row| row.id == side) {
+                decoration = row.name.strip_prefix(b"refs/heads/").map(<[u8]>::to_vec);
+            }
+            Ok(())
+        })?;
+        let label = decoration
+            .as_deref()
+            .or_else(|| title.strip_prefix(b"Merge branch '").and_then(|s| s.split(|&b| b == b'\'').next()))
+            .unwrap_or(b"side");
+        if matches!(label, b"onto" | b"branch-point") || label.contains(&b'/') {
+            return Err(Error::unsupported("rebase label needs disambiguation"));
+        }
         name(label)?;
         body = [b"label onto\n\n# Branch ".as_slice(), label, b"\nreset "].concat();
         // A cousin starts below the upstream, not at the new mainline tip.

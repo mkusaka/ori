@@ -7,7 +7,7 @@ mod index;
 pub(crate) use index::SparseTrees;
 mod mail;
 mod obstructions;
-pub(crate) use mail::{MailPatch, MailResult, validate_mail_options};
+pub(crate) use mail::{MailPatch, MailResult, replay, validate_mail_options};
 
 // Compare patch contents independently of blob IDs and line numbers.
 pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
