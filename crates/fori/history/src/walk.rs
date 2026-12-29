@@ -142,6 +142,11 @@ impl<'a, H: HashKind> History<'a, H> {
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
+    /// Graft and shallow parents apply before path simplification, including for diffs.
+    pub fn graft_parents(&self, id: Id<H>) -> Option<&[Id<H>]> {
+        self.history.overrides.parents(id)
+    }
+
     /// Get the parents used by the simplified walk, without changing
     /// the original bytes displayed by raw formats or used by diffs.
     pub fn rewritten_parents(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<bool> {

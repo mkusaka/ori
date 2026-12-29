@@ -264,7 +264,7 @@ impl<'a> Listing<'a> {
                     && (arg.starts_with(b":(")
                         || arg.iter().any(|&c| b"*?[".contains(&c))
                             && !arg.starts_with(b"-")
-                            && !arg.contains(&b':')
+                            && (!arg.contains(&b':') || arg.starts_with(b":/"))
                             && !(arg.ends_with(b"}") && arg.windows(2).any(|w| matches!(w, b"^{" | b"@{")))) =>
                 {
                     first_path = Some(arg);
@@ -548,7 +548,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let filter_provided = flags.clone().any(|a| a == "--filter-provided-objects");
     let print_omitted = flags.clone().any(|a| a == "--filter-print-omitted");
     let mut missing = objects::Missing::Error;
-    let fetch_missing = flags.clone().any(|a| a == "--missing=error");
     let missing_only = flags.clone().any(|s| s == "--missing-only");
     if missing_only && (disk_usage || flags.clone().any(|s| s == "--count")) {
         return Err(Error::invalid("--missing-only and count or disk usage cannot be used together"));
@@ -723,7 +722,6 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             || test_bitmap
             || bitmap
             || modes.nul
-            || list.search.is_some() && list.walk.reverse
             || list.pretty.is_some() && header)
     {
         return Err(Error::unsupported("modified message or pretty walk"));
@@ -842,8 +840,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Err(Error::unsupported("missing object walk options"));
     }
     list.missing = missing;
-    list.fetch_missing = fetch_missing
-        && missing == objects::Missing::Error
+    list.fetch_missing = missing == objects::Missing::Error
         && !checking
         && list.objects
         && !filtered
@@ -1045,6 +1042,8 @@ fn show<H: HashKind>(
     } else {
         (0, usize::MAX)
     };
+    let reverse_selected = (skip != 0 || remaining != usize::MAX) && std::mem::take(&mut list.walk.reverse);
+    let mut selected = Vec::new();
     let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
     if list.children {
         // A later tip may add another child to an already visited parent.
@@ -1251,12 +1250,19 @@ fn show<H: HashKind>(
                 bytes.push(0);
             }
         }
-        ctx.out.write_all(&bytes).map_err(output_error)?;
+        if reverse_selected {
+            selected.push(std::mem::take(&mut bytes));
+        } else {
+            ctx.out.write_all(&bytes).map_err(output_error)?;
+        }
         if list.in_order
             && let Some(o) = &mut objects
         {
             o.finish(&store, ctx)?;
         }
+    }
+    for row in selected.into_iter().rev() {
+        ctx.out.write_all(&row).map_err(output_error)?;
     }
     if list.count && index.is_some() {
         total = ids.len();

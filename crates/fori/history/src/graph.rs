@@ -151,7 +151,17 @@ impl<H: HashKind> Layer<H> {
 
     fn load_reporting(bytes: Image, bases: &[Self], warn: fn(&str), path: std::path::PathBuf) -> Option<Self> {
         let len = bytes.len().checked_sub(H::LEN)?;
-        let [b'C', b'G', b'P', b'H', 1, hash, count, depth] = *bytes.get(0..8)?.first_chunk()? else { return None };
+        let [a, b, c, d, version, hash, count, depth] = *bytes.get(0..8)?.first_chunk()?;
+        let signature = u32::from_be_bytes([a, b, c, d]);
+        let expected = u32::from_be_bytes(*b"CGPH");
+        if signature != expected {
+            warn(&format!("error: commit-graph signature {signature:X} does not match signature {expected:X}"));
+            return None;
+        }
+        if version != 1 {
+            warn(&format!("error: commit-graph version {version:X} does not match version 1"));
+            return None;
+        }
         let expected = match H::FORMAT {
             Format::Sha1 => 1,
             Format::Sha256 => 2,

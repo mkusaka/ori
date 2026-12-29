@@ -91,6 +91,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 
 struct Search<'a, H: HashKind> {
     repo: &'a Repository,
+    root_repo: &'a Repository,
     store: ObjectStore<H>,
     opts: &'a Options,
     paths: &'a Pathspec,
@@ -134,16 +135,12 @@ fn search<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options) -> Result<ExitS
     }
     let repo = &ctx.repo;
     let paths = repo.config.pathspec(&repo.layout.prefix, &opts.paths)?;
-    if paths.needs_attributes()
-        && (opts.revisions.is_empty() || opts.recurse || opts.textconv || repo.layout.worktree.is_none())
-    {
-        return Err(Error::unsupported("grep attribute pathspec outside a checkout tree search"));
-    }
     if opts.recurse && opts.source == Source::Untracked {
         return Err(Error::invalid("--untracked not supported with --recurse-submodules"));
     }
     let mut search = Search::<H> {
         repo,
+        root_repo: repo,
         store,
         opts: &opts,
         paths: &paths,
@@ -240,13 +237,34 @@ impl<H: HashKind> Search<'_, H> {
         scratch
     }
 
-    fn selected(&self, path: &[u8], scratch: &mut Vec<u8>, attrs: Option<&Resolved<'_>>) -> Result<bool> {
-        let path = self.full(path, scratch);
-        let relative = path.strip_prefix(self.prefix);
-        if (self.opts.paths.is_empty() || self.paths.only_negative()) && relative.is_none() {
-            return Ok(false);
-        }
-        Ok(self.paths.matches(path, attrs)? && self.opts.within_depth(relative.unwrap_or(path))?)
+    fn selector<'a>(&'a self, image: &'a Image<H>) -> Result<impl FnMut(&[u8], &mut Vec<u8>) -> Result<bool> + 'a> {
+        // Recursive pathspecs match the full path in the invoking checkout.
+        let repo = self.root_repo;
+        let needs = self.paths.needs_attributes();
+        let mut bare =
+            (needs && repo.layout.worktree.is_none()).then(|| fori_repo::Attributes::open(repo)).transpose()?;
+        let mut files = (needs && bare.is_none())
+            .then(|| {
+                Cleaner::with_blobs(repo, image, |id: &Id<H>, data| {
+                    if self.store.read(id, data)? != ObjectKind::Blob {
+                        return Err(Error::corrupt("expected attribute blob"));
+                    }
+                    Ok(())
+                })
+            })
+            .transpose()?;
+        Ok(move |path: &[u8], scratch: &mut Vec<u8>| {
+            let path = self.full(path, scratch);
+            let relative = path.strip_prefix(self.prefix);
+            if (self.opts.paths.is_empty() || self.paths.only_negative()) && relative.is_none() {
+                return Ok(false);
+            }
+            let attrs = match &mut bare {
+                Some(attrs) => Some(attrs.query(path, false)),
+                None => files.as_mut().map(|f| f.checkout_attributes(path)).transpose()?,
+            };
+            Ok(self.paths.matches(path, attrs.as_ref())? && self.opts.within_depth(relative.unwrap_or(path))?)
+        })
     }
 
     fn name(&self, path: &[u8], tree: &[u8], buffer: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Result<()> {
@@ -331,6 +349,11 @@ impl<H: HashKind> Search<'_, H> {
                     opts.search(candidate, name, kind, out)?;
                 }
             }
+            [name] if !opts.recurse => {
+                let id = revision::resolve_in(ctx, name.as_bytes(), &self.store)?.id;
+                let tree = revision::tree(&self.store, id, &mut Vec::new())?;
+                self.converted_tree(tree, name.as_bytes(), drivers.as_deref(), out)?;
+            }
             _ => return Err(Error::unsupported("grep textconv revisions")),
         }
         if !self.checking_conversions
@@ -358,6 +381,7 @@ impl<H: HashKind> Search<'_, H> {
             && self.repo.config.boolean("core.sparsecheckout", false)?
             && !self.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?;
         let mut probe = None;
+        let mut selected = self.selector(image)?;
         for entry in entries {
             let entry = entry?;
             if self.opts.source == Source::Work && entry.flags.skip_worktree {
@@ -392,7 +416,7 @@ impl<H: HashKind> Search<'_, H> {
                 self.cached_directory(image, entry, scan, out)?;
                 continue;
             }
-            if !self.selected(entry.path, &mut scratch, None)? {
+            if !selected(entry.path, &mut scratch)? {
                 continue;
             }
             if entry.mode & 0o170000 != 0o100000 {
@@ -418,7 +442,7 @@ impl<H: HashKind> Search<'_, H> {
             return Ok(());
         }
         if let Some(converters) = converters {
-            return self.scan_files(image, &paths, out, Some(converters), &ids);
+            return self.scan_files(image, &paths, out, Some(converters), &ids, b"");
         }
         if cached {
             return self.cached(image, &paths, &ids, out);
@@ -427,7 +451,7 @@ impl<H: HashKind> Search<'_, H> {
         if self.opts.source == Source::Untracked {
             scan = fori_work::scan(self.repo, image, Untracked::All)?;
             for path in scan.untracked.iter() {
-                if !path.ends_with(b"/") && self.selected(path, &mut scratch, None)? {
+                if !path.ends_with(b"/") && selected(path, &mut scratch)? {
                     paths.push(path);
                 }
             }
@@ -522,7 +546,7 @@ impl Options {
 
 impl<H: HashKind> Search<'_, H> {
     fn files(&self, image: &Image<H>, paths: &[&[u8]], out: &mut Matches) -> Result<()> {
-        self.scan_files(image, paths, out, None, &[])
+        self.scan_files(image, paths, out, None, &[], b"")
     }
 
     fn scan_files(
@@ -532,6 +556,7 @@ impl<H: HashKind> Search<'_, H> {
         out: &mut Matches,
         converters: Option<&Converters>,
         ids: &[Id<H>],
+        tree: &[u8],
     ) -> Result<()> {
         let mut reader = self.store.reader();
         let mut files = Cleaner::with_blobs(self.repo, image, |id: &Id<H>, bytes| {
@@ -578,7 +603,7 @@ impl<H: HashKind> Search<'_, H> {
             if converted {
                 kind.binary = Some(false);
             }
-            self.name(path, b"", &mut name, &mut scratch)?;
+            self.name(path, tree, &mut name, &mut scratch)?;
             self.opts.search(candidate, &name, kind, out)?;
             if out.hit && self.opts.quiet {
                 break;

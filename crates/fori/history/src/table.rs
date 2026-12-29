@@ -150,7 +150,7 @@ pub struct History<'a, H: HashKind> {
     reader: fori_odb::Reader<'a, H>,
     display_only: bool,
     pub(crate) collect_author: bool,
-    overrides: Overrides<H>,
+    pub(crate) overrides: Overrides<H>,
     graph: Option<Graph<H>>,
     pub(crate) changed_paths: i64,
     missing_parent: Option<MissingParent<H>>,
@@ -252,6 +252,10 @@ impl<'a, H: HashKind> History<'a, H> {
     /// -1 accepts the stored version, 0 disables, 1/2 select a specific version.
     pub fn set_changed_paths(&mut self, version: i64) {
         self.changed_paths = version;
+    }
+
+    pub fn graft_ids(&self) -> impl Iterator<Item = Id<H>> + '_ {
+        self.overrides.grafts.keys().copied()
     }
 
     pub fn graph(&self) -> Option<&Graph<H>> {

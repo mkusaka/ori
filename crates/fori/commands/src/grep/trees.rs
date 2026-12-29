@@ -78,7 +78,7 @@ impl<H: HashKind> Search<'_, H> {
         let mut ids = Vec::new();
         names.spans.clear();
         names.bytes.clear();
-        self.walk(entry.id, &mut entry.path.to_vec(), 0, names, &mut ids, &mut None)?;
+        self.walk(entry.id, &mut entry.path.to_vec(), 0, names, &mut ids, &mut self.selector(image)?)?;
         if !names.links.is_empty() {
             return Err(Error::unsupported("recursive grep in a sparse directory"));
         }
@@ -88,6 +88,25 @@ impl<H: HashKind> Search<'_, H> {
             .map(|range| names.bytes.get(range.clone()).ok_or_else(|| Error::corrupt("invalid sparse grep path")))
             .collect::<Result<Vec<_>>>()?;
         self.cached(image, &paths, &ids, out)
+    }
+
+    pub(super) fn converted_tree(
+        &self,
+        tree: Id<H>,
+        prefix: &[u8],
+        converters: Option<&super::Converters>,
+        out: &mut Matches,
+    ) -> Result<()> {
+        let empty = Image::<H>::empty();
+        let mut names = Names::default();
+        let mut ids = Vec::new();
+        self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids, &mut self.selector(&empty)?)?;
+        let paths = names
+            .spans
+            .iter()
+            .map(|r| names.bytes.get(r.clone()).ok_or_else(|| Error::corrupt("invalid grep path")))
+            .collect::<Result<Vec<_>>>()?;
+        self.scan_files(&empty, &paths, out, converters, &ids, prefix)
     }
 
     pub(super) fn tree(
@@ -102,8 +121,7 @@ impl<H: HashKind> Search<'_, H> {
         let mut ids = Vec::new();
         // A pathspec on a named tree consults the current checkout, just like its diff drivers.
         let empty = Image::<H>::empty();
-        let mut attrs = self.paths.needs_attributes().then(|| Cleaner::new(self.repo, &empty)).transpose()?;
-        self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids, &mut attrs)?;
+        self.walk(tree, &mut Vec::new(), 0, &mut names, &mut ids, &mut self.selector(&empty)?)?;
         let download = self.promises(ctx, &ids, &names.links)?;
         let mut start = 0;
         if !names.links.is_empty() {
@@ -189,7 +207,7 @@ impl<H: HashKind> Search<'_, H> {
         depth: usize,
         names: &mut Names,
         ids: &mut Vec<Id<H>>,
-        attrs: &mut Option<Cleaner<'_, H>>,
+        selected: &mut impl FnMut(&[u8], &mut Vec<u8>) -> Result<bool>,
     ) -> Result<()> {
         if depth > 256 {
             return Err(Error::unsupported("deep grep tree"));
@@ -214,16 +232,23 @@ impl<H: HashKind> Search<'_, H> {
             match entry.item.mode {
                 DIRECTORY => {
                     path.push(b'/');
-                    self.walk(entry.item.id, path, depth.saturating_add(1), names, ids, attrs)?;
+                    self.walk(entry.item.id, path, depth.saturating_add(1), names, ids, selected)?;
                 }
-                0o160000 if self.opts.recurse && self.tree_link(path, &mut names.scratch)? => {
+                0o160000 if self.opts.recurse => {
+                    let descend = if self.paths.needs_attributes() {
+                        selected(path, &mut names.scratch)?
+                    } else {
+                        self.tree_link(path, &mut names.scratch)?
+                    };
+                    if !descend {
+                        continue;
+                    }
                     names.links.push((ids.len(), path.clone()));
                     names.spans.push(0..0);
                     ids.push(entry.item.id);
                 }
                 0o100644 | 0o100755 => {
-                    let resolved = attrs.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
-                    if !self.selected(path, &mut names.scratch, resolved.as_ref())? {
+                    if !selected(path, &mut names.scratch)? {
                         continue;
                     }
                     let start = names.bytes.len();

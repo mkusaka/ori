@@ -470,7 +470,7 @@ fn select<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options
             }
             Ok(())
         })?;
-        let driver = match attrs.attributes(&opts.path, false)?.get(b"diff") {
+        let driver = match attrs.checkout_attributes(&opts.path)?.get(b"diff") {
             fori_repo::Attribute::Value(name) => name,
             _ => b"default",
         };
@@ -591,6 +591,9 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         let total = lines.iter().fold(0usize, |n, span| n.saturating_add(span.source.len()));
         (std::time::Instant::now(), total)
     });
+    // Worktree, range and staged-copy checks are complete. Parent blobs can
+    // now be faulted in without publishing a pack for a refused request.
+    let lazy = lazy.or_else(|| opts.drivers.is_none().then_some((&*ctx, &store)));
     let credits = trace.run(lazy, bases, &sources, final_data, lines, image.as_ref())?;
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
     if let Some((start, total)) = progress

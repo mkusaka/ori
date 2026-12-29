@@ -1,4 +1,4 @@
-use crate::{Context, for_each_ref::object::date_value, output_error};
+use crate::{for_each_ref::object::date_value, output_error};
 use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::Tag;
@@ -54,17 +54,21 @@ impl<H: HashKind> fori_diff::ReadTrees<H> for Trees<'_, H> {
 }
 
 pub(crate) fn object<H: HashKind>(
-    ctx: &mut Context<'_>,
+    output: &mut dyn std::io::Write,
     store: &Trees<'_, H>,
     mut id: Id<H>,
     arg: &[u8],
     fmt: &crate::pretty::Format,
     replacements: Option<&fori_history::Overrides<H>>,
+    first: &mut bool,
 ) -> Result<Option<(Id<H>, Vec<u8>)>> {
     let mut buf = Vec::new();
     let mut out = Vec::new();
-    let heading = |out: &mut Vec<u8>, kind: &[u8], name: &[u8]| {
+    let mut heading = |out: &mut Vec<u8>, kind: &[u8], name: &[u8]| {
         out.clear();
+        if !std::mem::take(first) {
+            out.push(b'\n');
+        }
         out.extend_from_slice(fmt.colour.slot("commit", b"\x1b[33m"));
         out.extend_from_slice(kind);
         out.extend_from_slice(name);
@@ -76,7 +80,7 @@ pub(crate) fn object<H: HashKind>(
         match store.read(&source, &mut buf)? {
             ObjectKind::Commit => return Ok(Some((id, buf))),
             ObjectKind::Blob => {
-                ctx.out.write_all(&buf).map_err(output_error)?;
+                output.write_all(&buf).map_err(output_error)?;
                 return Ok(None);
             }
             ObjectKind::Tree => {
@@ -90,7 +94,7 @@ pub(crate) fn object<H: HashKind>(
                     }
                     out.push(b'\n');
                 }
-                ctx.out.write_all(&out).map_err(output_error)?;
+                output.write_all(&out).map_err(output_error)?;
                 return Ok(None);
             }
             ObjectKind::Tag => {
@@ -106,9 +110,19 @@ pub(crate) fn object<H: HashKind>(
                 {
                     let (name, time) = tagger.split_at(end.saturating_add(1));
                     let fuller = style == b"fuller";
-                    out.extend_from_slice(if fuller { b"Tagger:     " } else { b"Tagger: " });
+                    let mail = matches!(style, b"email" | b"mboxrd");
+                    out.extend_from_slice(if mail {
+                        b"From: "
+                    } else if fuller {
+                        b"Tagger:     "
+                    } else {
+                        b"Tagger: "
+                    });
                     out.extend_from_slice(name);
-                    if matches!(style, b"" | b"medium" | b"fuller") {
+                    if mail {
+                        out.extend_from_slice(b"\nDate: ");
+                        date_value(time.trim_ascii(), b"rfc", &mut out)?;
+                    } else if matches!(style, b"" | b"medium" | b"fuller") {
                         out.extend_from_slice(if fuller { b"\nTaggerDate: " } else { b"\nDate:   " });
                         date_value(time.trim_ascii(), &fmt.date, &mut out)?;
                     }
@@ -116,10 +130,7 @@ pub(crate) fn object<H: HashKind>(
                 }
                 out.push(b'\n');
                 out.extend_from_slice(tag.message());
-                if fmt.multiline() || fmt.separator {
-                    out.push(b'\n');
-                }
-                ctx.out.write_all(&out).map_err(output_error)?;
+                output.write_all(&out).map_err(output_error)?;
                 id = tag.target;
             }
         }

@@ -138,6 +138,9 @@ impl<H: HashKind> Search<'_, H> {
             });
             self.index(image, run, out, converters)?;
             let Some(path) = link else { return Ok(()) };
+            if self.paths.needs_attributes() && !self.selector(image)?(path, &mut Vec::new())? {
+                continue;
+            }
             if children.is_none() {
                 children = Some(Children::active(ctx, &snapshot)?);
             }

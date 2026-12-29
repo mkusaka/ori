@@ -659,9 +659,13 @@ impl Batch<'_> {
                 Err(e) if matches!(e.reason(), Reason::Missing(_)) => {
                     // Another process may have added an alternate since this long-running
                     // batch opened its reader. Only rescan on a miss.
-                    if store.dirs().any(|dir| dir.join("info/alternates").is_file()) {
+                    let fetched = contents
+                        && !self.textconv
+                        && crate::submodule::children::partial(&ctx.repo)
+                        && crate::transfer::promisor::ensure(ctx, store, vec![answers.replacements.resolve(id)?])?;
+                    if fetched || store.dirs().any(|dir| dir.join("info/alternates").is_file()) {
                         let fresh = ctx.objects::<H>()?;
-                        if fresh.dirs().ne(store.dirs()) {
+                        if fetched || fresh.dirs().ne(store.dirs()) {
                             let mut retry = Answers {
                                 index: None,
                                 reader: fresh.reader(),

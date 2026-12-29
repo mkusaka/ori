@@ -4,7 +4,7 @@ use super::{
     trace::{Origin, Trace},
 };
 use crate::stage::Store;
-use fori_core::{Error, HashKind, ObjectKind, Result};
+use fori_core::{Error, HashKind, Result};
 use fori_diff::{text::Workspace, tree_to_tree};
 use std::rc::Rc;
 
@@ -43,7 +43,7 @@ struct Winner<H: HashKind> {
     score: usize,
 }
 
-impl<H: HashKind> Trace<'_, H> {
+impl<'s, H: HashKind> Trace<'s, H> {
     pub(super) fn sources(&mut self, target: &Origin<H>, parents: &[Origin<H>]) -> Result<Vec<Vec<Origin<H>>>> {
         let mut sets: Vec<_> = parents.iter().map(|p| vec![p.clone()]).collect();
         if self.opts.copy_level == 0 {
@@ -82,6 +82,7 @@ impl<H: HashKind> Trace<'_, H> {
 
     pub(super) fn copies(
         &mut self,
+        lazy: Option<super::trace::Promisor<'_, '_, 's, H>>,
         suspects: &mut Vec<Span>,
         candidates: &[Origin<H>],
         image: &Lines<'_>,
@@ -96,9 +97,7 @@ impl<H: HashKind> Trace<'_, H> {
             let mut best: Option<Winner<H>> = None;
             if score(fragment) > threshold {
                 for origin in candidates {
-                    if self.reader.read(&origin.blob, &mut bytes)? != ObjectKind::Blob {
-                        return Err(Error::corrupt("expected copy source blob"));
-                    }
+                    super::trace::blob(&mut self.reader, lazy, origin.blob, &mut bytes)?;
                     self.opts.convert(&origin.path, &mut bytes, origin.mode, origin.blob)?;
                     let edits = workspace.diff(&bytes, fragment, self.opts.diff());
                     let local = Span { source: 0..span.source.len(), ..span };

@@ -70,21 +70,20 @@ impl<H: HashKind> Trace<H> {
     pub(super) fn parents(
         &mut self,
         store: &ObjectStore<H>,
-        walk: fori_history::Walk<'_, '_, H>,
+        mut walk: fori_history::Walk<'_, '_, H>,
         first: bool,
     ) -> Result<HashMap<Id<H>, Vec<Id<H>>>> {
         let initial = self.pending.clone();
         let mut edges = Vec::new();
         let mut raw = Vec::new();
         let mut patch = Vec::new();
-        for id in walk {
-            let id = id?;
+        while let Some(id) = walk.next().transpose()? {
             if !self.pending.contains_key(&id) {
                 continue;
             }
             store.read(&id, &mut raw)?;
             patch.clear();
-            let shown = self.step(store, id, &Commit::parse(&raw)?, first, &mut patch)?;
+            let shown = self.step(store, id, &Commit::parse(&raw)?, walk.graft_parents(id), first, &mut patch)?;
             edges.push((id, shown, std::mem::take(&mut self.followed)));
         }
         self.pending = initial;
@@ -109,12 +108,14 @@ impl<H: HashKind> Trace<H> {
         store: &ObjectStore<H>,
         id: Id<H>,
         commit: &Commit<'_, H>,
+        graft: Option<&[Id<H>]>,
         first: bool,
         out: &mut Vec<u8>,
     ) -> Result<bool> {
         self.followed.clear();
         let Some(files) = self.pending.remove(&id) else { return Ok(false) };
-        let mut parents: Vec<_> = commit.parents().take(if first { 1 } else { usize::MAX }).map(Some).collect();
+        let mut parents: Vec<_> =
+            super::parents(commit, graft).take(if first { 1 } else { usize::MAX }).map(Some).collect();
         if parents.is_empty() {
             parents.push(None);
         }
@@ -152,8 +153,9 @@ impl<H: HashKind> Trace<H> {
                 let old_lines: Vec<_> = old.split_inclusive(|&b| b == b'\n').collect();
                 let new_lines: Vec<_> = new.split_inclusive(|&b| b == b'\n').collect();
                 let context = spans.iter().map(Range::len).max().unwrap_or_default().max(3);
-                for span in spans {
-                    let mapped = project(span, edits, &old_lines, &new_lines, context, reverse, &mut body)?;
+                for (i, span) in spans.iter().enumerate() {
+                    let next = spans.get(i + 1).map(|s| s.start);
+                    let mapped = project(span, next, edits, (&old_lines, &new_lines), context, reverse, &mut body)?;
                     if !mapped.is_empty() {
                         prior.entry(name.clone()).or_default().push(mapped);
                     }
@@ -175,7 +177,8 @@ impl<H: HashKind> Trace<H> {
             out.extend(patch);
             next.push((parent, prior));
         }
-        if next.len() > 1 {
+        // First-parent restricts tracing but does not turn a merge into a single-parent patch.
+        if super::parents(commit, graft).nth(1).is_some() {
             out.clear();
         }
         for (parent, prior) in next {
@@ -217,15 +220,19 @@ fn records(out: &mut Vec<u8>, prefix: u8, lines: &[&[u8]], range: Range<usize>) 
 // touching the selected lines restores its entire deleted side in the parent.
 fn project(
     span: &Range<usize>,
+    next: Option<usize>,
     edits: &[Edit],
-    old: &[&[u8]],
-    new: &[&[u8]],
+    (old, new): (&[&[u8]], &[&[u8]]),
     context: usize,
     reverse: bool,
     out: &mut Vec<u8>,
 ) -> Result<Range<usize>> {
     let first = edits.partition_point(|e| e.new.end <= span.start);
-    let end = edits.partition_point(|e| e.new.start < span.end);
+    // A replacement straddling the gap contributes its removals to the
+    // preceding hunk when its additions reach the next selected range.
+    let end = edits.partition_point(|e| {
+        e.new.start < span.end || e.new.start == span.end && !e.old.is_empty() && next.is_some_and(|n| n < e.new.end)
+    });
     let map = |line: usize, index: usize| {
         index
             .checked_sub(1)

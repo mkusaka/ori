@@ -16,6 +16,11 @@ impl Selector {
             return Ok(if n >= 100_000_000 { Self::Time(n as u64) } else { Self::Index(n) });
         }
         let value = std::str::from_utf8(raw).map_err(|_| missing())?;
+        // Approximate selectors tolerate commentary after the time expression.
+        let value = match value.split_once('[') {
+            Some((time, prose)) if prose.trim_end().ends_with(']') => time.trim_end(),
+            _ => value,
+        };
         let now = || u64::try_from(crate::for_each_ref::object::date_now()).map_err(|_| missing());
         if value.eq_ignore_ascii_case("now") {
             return Ok(Self::Time(now()?));
@@ -30,7 +35,7 @@ impl Selector {
             return Err(missing());
         }
         if value.ends_with(" ago") || value.ends_with(".ago") {
-            return crate::rev_list::time(raw).map(Self::Time);
+            return crate::rev_list::time(value.as_bytes()).map(Self::Time);
         }
         let stamp = if value.contains(':') {
             fori_repo::parse_date(value)

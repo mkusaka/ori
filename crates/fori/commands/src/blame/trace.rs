@@ -74,9 +74,9 @@ fn read<H: HashKind>(store: &mut Reader<'_, H>, id: Id<H>, kind: ObjectKind, dat
 
 // A historical blame needs only the blobs reached by live intervals. Fetch
 // on an actual miss, not for every path in a commit or every ancestor.
-type Promisor<'a, 'c, 's, H> = (&'a crate::Context<'c>, &'s ObjectStore<H>);
+pub(super) type Promisor<'a, 'c, 's, H> = (&'a crate::Context<'c>, &'s ObjectStore<H>);
 
-fn blob<'s, H: HashKind>(
+pub(super) fn blob<'s, H: HashKind>(
     reader: &mut Reader<'s, H>,
     lazy: Option<Promisor<'_, '_, 's, H>>,
     id: Id<H>,
@@ -360,7 +360,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
             && !lines.is_empty()
             && let (Some(image), Some(score)) = (image, self.opts.copy_score)
         {
-            for (origin, span) in self.copies(&mut lines, staged, image, score, &mut workspace)? {
+            for (origin, span) in self.copies(lazy, &mut lines, staged, image, score, &mut workspace)? {
                 self.enqueue_copy(&mut queue, origin, span)?;
             }
         }
@@ -428,7 +428,9 @@ impl<'s, H: HashKind> Trace<'s, H> {
                     }
                     let threshold = if i < parents.len() { self.opts.move_score } else { self.opts.copy_score };
                     let Some(threshold) = threshold else { continue };
-                    for (origin, span) in self.copies(&mut job.lines, sources, image, threshold, &mut workspace)? {
+                    for (origin, span) in
+                        self.copies(lazy, &mut job.lines, sources, image, threshold, &mut workspace)?
+                    {
                         self.enqueue_copy(&mut queue, origin, span)?;
                     }
                 }

@@ -252,6 +252,66 @@ def release_history(r):
     yield step('show', '-s', '--pretty=fuller', 'release')
 
 
+def historical_lines(r):
+    seed(r)
+    r.write('old/code.c', b'int value(void) {\n    return 1;\n}\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'function')
+    r.setup('branch', 'topic')
+    r.setup('commit', '--allow-empty', '-qm', 'other')
+    r.setup('switch', '-q', 'topic')
+    r.write('old/code.c', b'int value(void) {\n    int n = 2;\n    return n;\n}\n')
+    r.setup('commit', '-qam', 'fix')
+    r.setup('switch', '-q', 'main')
+    r.setup('merge', '-qm', 'merge', 'topic')
+    r.setup('mv', 'old', 'new')
+    r.setup('commit', '-qm', 'move')
+    yield step('log', '--summary', '-1', 'topic')
+    yield step('log', '-L1,1:old/code.c', '-L3,3:old/code.c', '--format=%h', 'topic')
+    yield step('log', '-L:value:old/code.c', '--oneline', 'HEAD^')
+    yield step('log', '-L2,2:old/code.c', '--first-parent', 'HEAD^')
+    yield step('log', '--follow', '-Sreturn', '--format=%s', '--', 'new/code.c')
+    r.write('.git/shallow', r.setup('rev-parse', 'HEAD^'))
+    yield step('log', '-L2,2:new/code.c', '--format=%p:%s')
+    yield step('log', '--graph', '--decorate', '--oneline', '-p')
+
+
+def mixed_show(r):
+    seed(r)
+    for tag, target in [('release', 'HEAD'), ('nested', 'release'), ('snapshot', 'HEAD^{tree}'), ('file', 'HEAD:a')]:
+        r.setup('tag', '-am', tag, tag, target)
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    yield step('show', '--color=always', '--oneline', 'nested', 'HEAD')
+    yield step('show', '--format=email', 'release', 'release^{tree}', 'HEAD:a')
+    yield step('show', '--pretty=format:%s', 'snapshot', 'HEAD', 'file')
+    yield step('show', '-s', 'HEAD', 'HEAD:a')
+
+
+def history_selection(r):
+    seed(r)
+    r.write('test.t', b'first\n')
+    r.write('dir/file', b'new\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'test first')
+    r.setup('notes', 'add', '-m', 'reviewed')
+    for title in ('test second', 'unrelated', 'test third'):
+        r.setup('commit', '-q', '--allow-empty', '-m', title)
+    yield step('log', '--format=%s', 'HEAD@{now [or thereabouts]}')
+    yield step('-C', 'dir', 'log', '--format=%s', ':/*.t')
+    yield step('log', '--reverse', '--grep=test', '--skip=1', '--pretty=format:%s')
+    yield step('log', '--reverse', '--grep=test', '-2')
+    yield step('log', '--reverse', '-Sfirst', '-1', '--format=%s')
+    yield step('rev-list', '--reverse', '--grep=test', '--skip=1', '-2', 'HEAD')
+    yield step('log', '--notes', '--grep=reviewed', '--oneline')
+    r.setup('commit-graph', 'write', '--reachable')
+    graph = r.root / '.git/objects/info/commit-graph'
+    data = graph.read_bytes()
+    graph.unlink()
+    graph.write_bytes(b'BAD!' + data[4:])
+    yield step('log', '--oneline')
+    yield step('show', '-s', 'HEAD')
+
+
 def pending_history(r):
     seed(r)
     r.setup('branch', 'topic')
@@ -264,6 +324,9 @@ def pending_history(r):
     yield step('log', '--cherry-pick', '--right-only', '--oneline', 'main...topic')
     yield step('log', '--left-only', '--cherry-pick', '--format=%H', 'main...topic')
     yield step('log', '--right-only', '--skip=1', '--format=%s', 'main...topic')
+    yield step('log', '--cherry-mark', '--left-right', '--oneline', 'main...topic')
+    yield step('log', '--cherry', '--format=%m:%s', 'main...topic')
+    yield step('log', '--cherry-pick', '--format=%s', 'main...topic')
 
 
 def tree_attributes(r):
@@ -276,6 +339,31 @@ def tree_attributes(r):
     yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:-label)')
     yield step('grep', '-l', 'first', 'HEAD', ':(attr:label=here)sub/')
     yield step('grep', '-l', 'first', 'HEAD', '--', ':(attr:label)')
+
+
+def grep_sources(r):
+    seed(r)
+    r.write('b', b'second\n')
+    r.write('.gitattributes', b'a mark\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attributes')
+    r.setup('clone', '-q', '--bare', '.', '../bare')
+    r.setup('-C', '../bare', 'config', '--unset', 'remote.origin.url')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'child')
+    r.write('child/a', b'first\n')
+    r.write('child/.gitattributes', b'a mark\n')
+    r.setup('-C', 'child', 'add', '.')
+    r.setup('-C', 'child', 'commit', '-qm', 'child')
+    r.setup('submodule', 'add', './child', 'child')
+    r.setup('commit', '-qm', 'child')
+    r.setup('config', 'diff.upper.textconv', 'tr a-z A-Z <')
+    r.write('.gitattributes', b'b mark diff=upper\nchild mark\n')
+    yield step('grep', '--cached', '-l', 'second', '--', ':(attr:mark)')
+    yield step('grep', '--recurse-submodules', '-l', 'first', '--', ':(attr:mark)')
+    yield step('grep', '--recurse-submodules', '-l', 'first', 'HEAD', '--', ':(attr:mark)')
+    yield step('grep', '--textconv', 'SECOND', '--', ':(attr:mark)')
+    yield step('grep', '--textconv', 'SECOND', 'HEAD', '--', ':(attr:mark)')
+    yield step('-C', '../bare', 'grep', '-l', 'first', 'HEAD', '--', ':(attr:!mark)')
 
 
 def perl_search(r):
@@ -342,6 +430,8 @@ def pretty_headers(r):
     seed(r)
     r.setup('config', 'i18n.commitEncoding', 'ISO-8859-1')
     r.setup('commit', '--allow-empty', '-qF', '-', data=b'caf\xe9\n')
+    yield step('log', '-1', '--format=%e:%B', '--encoding=none')
+    yield step('log', '-1', '--format=%s', '--encoding=US-ASCII')
     r.setup('config', '--unset', 'i18n.commitEncoding')
     yield step('rev-list', '--format=%e %S %s', 'HEAD')
     yield step('rev-list', '--pretty=format:%b', 'HEAD')
@@ -531,6 +621,23 @@ def promised(r):
     yield step('-C', '../partial', 'cat-file', 'blob', oid)
 
 
+def partial_readers(r):
+    seed(r)
+    old = r.setup('rev-parse', 'HEAD:a').strip()
+    r.write('a', b'first\nsecond\n')
+    r.setup('commit', '-qam', 'extend')
+    r.setup('config', 'uploadpack.allowFilter', 'true')
+    r.setup('config', 'uploadpack.allowAnySHA1InWant', 'true')
+    for i, args in enumerate([('blame', 'a'), ('blame', '-C', 'a'), ('show', 'HEAD^:a'),
+                              ('cat-file', '--batch'), ('rev-list', '--objects', 'HEAD')]):
+        path = '../partial-' + str(i)
+        r.setup('clone', '-q', '--filter=blob:none', r.root.as_uri(), path)
+        yield step('-C', path, *args, data=old + b'\n' if args[0] == 'cat-file' else b'')
+        r.env['GIT_NO_LAZY_FETCH'] = '1'
+        yield step('-C', path, 'cat-file', '-e', old.decode())
+        del r.env['GIT_NO_LAZY_FETCH']
+
+
 def partial_walk(r):
     seed(r)
     r.write('dir/file', b'child\n')
@@ -550,6 +657,7 @@ def graft(r):
     r.setup('commit', '--allow-empty', '-qm', 'third')
     r.write('.git/info/grafts', r.setup('rev-parse', 'HEAD').strip() + b' ' + base + b'\n')
     yield step('-c', 'advice.graftFileDeprecated=false', 'rev-parse', 'HEAD^')
+    yield step('-c', 'advice.graftFileDeprecated=false', 'log', '--decorate', '--format=%h:%p%d')
 
 
 def crlf(r):
@@ -559,6 +667,11 @@ def crlf(r):
 
 
 cases = {
+    'revision.historical-lines': historical_lines,
+    'revision.mixed-show': mixed_show,
+    'revision.history-selection': history_selection,
+    'revision.grep-sources': grep_sources,
+    'revision.partial-readers': partial_readers,
     'rev-parse.prefix': parse_prefix,
     'rev-parse.verify-options': verify_options,
     'revision.ancestry': ancestry,

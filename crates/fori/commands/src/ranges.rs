@@ -146,18 +146,20 @@ pub(super) fn read_ancestry<H: HashKind>(ctx: &Context<'_>, overrides: &mut Over
     Ok(())
 }
 
+pub(super) fn commit_graph<H: HashKind>(ctx: &Context<'_>, overrides: &Overrides<H>) -> Result<Option<Graph<H>>> {
+    if !overrides.allows_graph() || !ctx.repo.config.boolean("core.commitgraph", true)? {
+        return Ok(None);
+    }
+    Ok(Graph::open_for_walk_with_warnings(&ctx.repo.layout.objects_dir, |message| eprintln!("{message}")))
+}
+
 pub(crate) fn history_with<'a, H: HashKind>(
     ctx: &Context<'_>,
     store: &'a ObjectStore<H>,
     mut overrides: Overrides<H>,
 ) -> Result<History<'a, H>> {
-    let layout = &ctx.repo.layout;
     read_ancestry(ctx, &mut overrides)?;
-    let graph = if overrides.allows_graph() && ctx.repo.config.boolean("core.commitgraph", true)? {
-        Graph::open_for_walk_with_warnings(&layout.objects_dir, |message| eprintln!("{message}"))
-    } else {
-        None
-    };
+    let graph = commit_graph(ctx, &overrides)?;
     let mut history = History::with_graph(store, overrides, graph);
     if history.graph().is_some() {
         let config = &ctx.repo.config;
