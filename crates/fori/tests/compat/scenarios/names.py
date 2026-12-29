@@ -258,6 +258,18 @@ def ref_formats(r):
     yield step('for-each-ref', '--format=%(push:short) %(push:nobracket,track) %(push:trackshort)', 'refs/heads/main')
 
 
+def ref_colours(r):
+    seed(r)
+    fmt = '--format=%(color:green)%(refname:short)'
+    yield step('refs', 'list', '--color', fmt)
+    yield step('-c', 'color.ui=always', 'for-each-ref', fmt)
+    yield step('for-each-ref', '--color=always', '--shell', fmt)
+    yield step('for-each-ref', '--color', '--no-color', fmt)
+    yield step('branch', '--color', '--list', fmt + '%(color:reset)')
+    for atom in ('color:bad', 'color:', 'HEAD:foo', 'subject:foo'):
+        yield step('for-each-ref', '--no-color', '--format=%(' + atom + ')')
+
+
 def ref_expansions(r):
     seed(r)
     r.setup('tag', '-a', 'v1', '-m', 'First\n\nKey:   one\n continuation\nOther: two')
@@ -1041,6 +1053,7 @@ cases = {'names.log-signature-fields': log_signature_fields, 'names.reflog-displ
          'names.verified-tags': verified_tags, 'names.signatures': signatures, 'names.linked': linked, 'names.operations': operations, 'names.reflogs': reflogs, 'names.config-failures': config_failures, 'names.descriptions': descriptions, 'names.config-edits': config_edits, 'names.alternating': alternating,
          'names.tracking': tracking, 'names.auto-tracking': auto_tracking,
          'names.config-selection': config_selection, 'names.config-inputs': config_inputs, 'names.config': configuration, 'names.config-file': config_file, 'names.tags': tags, 'names.validation': validation, 'names.listing': listing, 'names.branches': branches,
+         'names.ref-colours': ref_colours,
          'names.ref-formats': ref_formats, 'names.ref-expansions': ref_expansions,
          'names.ref-languages': ref_languages, 'names.branch-options': branch_options,
          'names.packing': packing, 'names.batch-delete': batch_delete, 'names.veto': veto}

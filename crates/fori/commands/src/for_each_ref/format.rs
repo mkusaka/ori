@@ -6,7 +6,7 @@ pub(crate) struct VerifiedFormat<'a>(Format<'a>);
 
 impl<'a> VerifiedFormat<'a> {
     pub(crate) fn parse(input: &'a [u8]) -> Result<Self> {
-        let format = Format::parse(input)?;
+        let format = Format::parse(input, None)?;
         for atom in format.atoms() {
             if atom.peel
                 || !atom.arg.is_empty()
@@ -87,7 +87,9 @@ impl<'a> Atom<'a> {
                 )
             }
             b"objectname" | b"tree" | b"parent" => matches!(arg, b"" | b"short") || arg.starts_with(b"short="),
-            b"subject" => matches!(arg, b"" | b"sanitize"),
+            b"subject" if matches!(arg, b"" | b"sanitize") => true,
+            b"subject" => return Err(invalid_arg(arg)),
+            b"HEAD" if !arg.is_empty() => return Err(Error::invalid("%(HEAD) does not take arguments")),
             b"objectsize" => matches!(arg, b"" | b"disk"),
             b"trailers" => {
                 if crate::pretty::trailers::Settings::parse(arg).is_none() {
@@ -252,6 +254,7 @@ impl<'a> Align<'a> {
 }
 
 enum Token<'a> {
+    Colour(Vec<u8>),
     Align(Align<'a>),
     Text(Vec<u8>),
     Field(Atom<'a>),
@@ -283,8 +286,9 @@ impl<'a> Format<'a> {
         self.tokens.iter().any(|t| matches!(t,Token::Field(a) if a.key==key))
     }
 
-    pub(super) fn parse(mut s: &'a [u8]) -> Result<Self> {
+    pub(super) fn parse(mut s: &'a [u8], colour: Option<bool>) -> Result<Self> {
         let mut tokens = Vec::new();
+        let mut reset = false;
         let mut text = Vec::new();
         let mut nesting = Vec::new();
         let invalid = || Error::invalid("invalid conditional format");
@@ -318,6 +322,17 @@ impl<'a> Format<'a> {
                 tokens.push(Token::Text(std::mem::take(&mut text)));
             }
             let token = match name {
+                b"color" | b"color:" => return Err(Error::invalid("expected format: %(color:<color>)")),
+                _ if let Some(value) = name.strip_prefix(b"color:") => {
+                    let enabled = colour.ok_or_else(|| Error::unsupported("verified tag format atom"))?;
+                    let code = crate::colour::parse(value).map_err(|_| {
+                        let value = String::from_utf8_lossy(value);
+                        eprintln!("error: invalid color value: {value}");
+                        Error::invalid(format!("unrecognized color: %(color:{value})"))
+                    })?;
+                    reset = enabled && value != b"reset";
+                    Token::Colour(if enabled { code } else { Vec::new() })
+                }
                 _ if let Some(options) = name.strip_prefix(b"align:") => {
                     nesting.push(3);
                     Token::Align(Align::parse(options)?)
@@ -356,6 +371,9 @@ impl<'a> Format<'a> {
         if !text.is_empty() {
             tokens.push(Token::Text(text));
         }
+        if reset {
+            tokens.push(Token::Colour(b"\x1b[m".to_vec()));
+        }
         Ok(Self { tokens, stack: Vec::new(), quote: None })
     }
 
@@ -371,7 +389,7 @@ impl<'a> Format<'a> {
             let quote = self.quote.filter(|_| !self.stack.is_empty() || !matches!(token, Token::Text(_)));
             let target = if quote.is_some() { &mut unquoted } else { &mut *out };
             match token {
-                Token::Text(bytes) => target.extend_from_slice(bytes),
+                Token::Text(bytes) | Token::Colour(bytes) => target.extend_from_slice(bytes),
                 Token::Field(atom) => field(*atom, target)?,
                 Token::If(test) => self.stack.push(Frame { start: target.len(), test, keep: false, align: None }),
                 Token::Align(align) => {

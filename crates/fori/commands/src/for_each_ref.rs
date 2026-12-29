@@ -46,7 +46,7 @@ struct Query<'a> {
 }
 
 impl<'a> Query<'a> {
-    fn parse(args: &'a [OsString]) -> Result<Self> {
+    fn parse(args: &'a [OsString], mut colour: crate::colour::Palette) -> Result<Self> {
         let default = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut template = default;
         let mut sorts = Vec::new();
@@ -75,6 +75,15 @@ impl<'a> Query<'a> {
             match key {
                 b"--" if value.is_none() => options = false,
                 b"--format" => template = required()?,
+                b"--color" => {
+                    colour = match value.unwrap_or(b"always") {
+                        b"always" => colour.force(true),
+                        b"never" => colour.force(false),
+                        b"auto" => colour.auto(),
+                        _ => return Err(Error::invalid("invalid color mode")),
+                    };
+                }
+                b"--no-color" if value.is_none() => colour = colour.force(false),
                 b"--no-format" if value.is_none() => template = default,
                 b"--stdin" | b"--no-stdin" if value.is_none() => stdin = key == b"--stdin",
                 b"--ignore-case" | b"--no-ignore-case" if value.is_none() => ignore_case = key == b"--ignore-case",
@@ -142,7 +151,7 @@ impl<'a> Query<'a> {
             }
         }
         sorts.reverse();
-        let mut format = format::Format::parse(template)?;
+        let mut format = format::Format::parse(template, Some(colour.enabled()))?;
         let compile = |raw: &'a [u8]| (raw, Pattern::new(raw, true, ignore_case));
         format.quote = styles.first().copied();
         if styles.len() == 1
@@ -171,7 +180,7 @@ impl<'a> Query<'a> {
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut input = Vec::new();
-    let mut query = Query::parse(args)?;
+    let mut query = Query::parse(args, ctx.colour("ui")?.auto())?;
     if query.conflicting_quotes {
         eprintln!("error: more than one quoting style?");
         return Ok(ExitStatus::Usage);
@@ -194,7 +203,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 
 pub(crate) fn tags(ctx: &mut Context<'_>, args: &[OsString], tags: crate::tag::Listing) -> Result<ExitStatus> {
-    let mut query = Query::parse(args)?;
+    let mut query = Query::parse(args, ctx.colour("tag")?)?;
     query.tags = Some(tags);
     dispatch(ctx, query, None)
 }
@@ -206,9 +215,9 @@ pub(crate) fn validate_sort(spec: &[u8]) -> Result<()> {
 }
 
 pub(crate) fn branches(ctx: &mut Context<'_>, args: &[OsString], opts: &crate::branch::List) -> Result<ExitStatus> {
-    let mut query = Query::parse(args)?;
+    let mut query = Query::parse(args, opts.colour.clone())?;
     if let Some(template) = opts.template() {
-        query.format = format::Format::parse(template)?;
+        query.format = format::Format::parse(template, Some(opts.colour.enabled()))?;
     }
     dispatch(ctx, query, Some(opts))
 }

@@ -41,7 +41,7 @@ def pruned_object(r):
     oid = r.git('hash-object --stdin', data).decode()
     parent = r.dot / 'objects' / oid[:2]
     parent.mkdir()
-    r.overlap('hash-object -w --stdin', 'rename ' + oid, 'prune --expire=2.weeks.ago',
+    r.overlap('hash-object -w --stdin', 'link ' + oid[2:], 'prune --expire=2.weeks.ago',
               pause_candidate=True, stdin=data, expected_stdout=oid.encode() + b'\n',
               receipt=lambda: check(not parent.exists(), 'fanout still present'))
     check(not r.errors, r.errors)
@@ -125,6 +125,76 @@ def interrupted_log(r):
     check(p.returncode != 0 and path.read_bytes() == before, 'discarded possible root')
 
 
+def delayed_pack(r, peer, point):
+    (r.root / 'one').write_text('A\n')
+    r.git('stash push -qm A')
+    first = r.oid('refs/stash')
+    (r.root / 'one').write_text('B\n')
+    for name in ('alias', 'reborn', 'topic'):
+        r.git('branch ' + name)
+
+    def run(command):
+        p = r.run(command, exe=peer)
+        check(not p.returncode, (command, p.stderr))
+
+    def changed():
+        second = r.oid('refs/stash')
+        check(second != first, 'stash did not advance')
+        run('update-ref refs/heads/topic HEAD~')
+        run('pack-refs --all')
+        run('stash pop -q')
+        run('update-ref refs/heads/topic HEAD')
+        run('update-ref -d refs/heads/reborn')
+        run('update-ref refs/heads/reborn HEAD')
+        run('symbolic-ref refs/heads/alias refs/heads/main')
+        packed = (r.dot / 'packed-refs').read_bytes()
+        check(f'{second} refs/stash\n'.encode() in packed and f'{r.a} refs/heads/topic\n'.encode() in packed,
+              'missing intervening values')
+        check(b' refs/heads/reborn\n' not in packed, 'packed deletion missing')
+        check(r.oid('refs/stash') == first and r.oid('topic') == r.oid('reborn') == r.b, 'peer failed')
+
+    r.upstream = peer
+    r.overlap('pack-refs --all --prune', point + ' packed-refs.lock', 'stash push -q -m B',
+              pause_candidate=True, receipt=changed)
+    check(not r.errors, r.errors)
+    check(r.oid('refs/stash') == first and r.git('stash list --format=%H') == first.encode(), 'lost pop')
+    check(r.oid('topic') == r.oid('reborn') == r.b, 'lost branch update')
+    check(r.git('symbolic-ref refs/heads/alias') == b'refs/heads/main', 'lost alias')
+    for name, expected in [('refs/stash', first), ('refs/heads/topic', r.b), ('refs/heads/reborn', r.b)]:
+        p = r.run('rev-parse --verify ' + name, exe=FORI)
+        check(not p.returncode and p.stdout.strip() == expected.encode(), (name, p.stderr))
+        check((r.dot / name).exists() == (point == 'after-unlink'), 'unexpected pruning: ' + name)
+    check(not list(r.dot.rglob('*.lock')), 'leaked lock')
+
+
+def pending_pack(r):
+    lock = r.dot / 'packed-refs.lock'
+    # A second packer may have sampled HEAD~ but not installed its replacement yet.
+    def pending():
+        check(r.oid('main') == r.a, 'missing intervening update')
+        with lock.open('xb') as f:
+            f.write(b'pending')
+        r.git('update-ref refs/heads/main ' + r.b)
+
+    r.overlap('pack-refs --all', 'after-unlink packed-refs.lock', 'update-ref refs/heads/main HEAD~',
+              pause_candidate=True, receipt=pending)
+    check(not r.errors, r.errors)
+    check(lock.read_bytes() == b'pending', 'changed foreign lock')
+    check((r.dot / 'refs/heads/main').read_text().strip() == r.b, 'pruned during pending pack')
+
+
+def rename_log(r, peer):
+    r.git('branch original')
+    log = r.dot / 'logs/refs/heads/original'
+    original = log.read_bytes()
+    r.upstream = peer
+    r.overlap('branch -m original moved', 'unlink logs/refs/heads/original',
+              'reflog expire --expire=all refs/heads/original', pause_candidate=True,
+              held=['refs/heads/original.lock'], success=(True, False))
+    check(not r.errors, r.errors)
+    check(not log.exists() and log.with_name('moved').read_bytes().startswith(original), 'lost source log')
+
+
 def packed_cleanup(r):
     r.git('branch packed')
     r.git('pack-refs --all')
@@ -178,9 +248,15 @@ if __name__ == '__main__':
             linked_rerere(Repo(base / f'inspect-{peer.name}', FORI, trace, False), peer, True, inspect=True)
         print('Stopped linked rerere recorders and pruners passed')
         for tool in (GIT, FORI):
+            for packer in (GIT, FORI):
+                delayed_pack(Repo(base / f'early-{packer.name}-{tool.name}', packer, trace, False), tool, 'create')
+            delayed_pack(Repo(base / f'delayed-{tool.name}', FORI, trace, False), tool, 'after-unlink')
+            rename_log(Repo(base / f'rename-{tool.name}', FORI, trace, False), tool)
             packed_cleanup(Repo(base / f'packed-{tool.name}', tool, trace, False))
             for log in (False, True):
                 pruned_ref(Repo(base / f'{tool.name}-{log}', tool, trace, False), log)
+        pending_pack(Repo(base / 'pending', FORI, trace, False))
+        print('Stopped packers and branch log transfers passed')
         for log in (False, True):
             pruned_ref(Repo(base / f'replaced-{log}', FORI, trace, False), log, replace=True)
         if sys.platform == 'darwin':

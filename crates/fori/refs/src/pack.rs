@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     io::{self, Write},
+    os::unix::fs::MetadataExt,
 };
 
 pub(crate) const HEADER: &[u8] = b"# pack-refs with: peeled fully-peeled sorted \n";
@@ -128,10 +129,24 @@ impl<H: HashKind> Files<H> {
                 }
             }
         }
-        self.stage_packed(&path, records, peel)?.persist(&path)?;
+        let staged = self.stage_packed(&path, records, peel)?;
+        // Pin this generation across rename and pruning so its inode cannot be recycled.
+        let pinned = (!candidates.is_empty())
+            .then(|| staged.file().try_clone())
+            .transpose()
+            .map_err(|e| Error::io("pin packed references", &path, e))?;
+        staged.persist(&path)?;
         crate::published();
+        let Some(pinned) = pinned else { return Ok(()) };
+        let installed = pinned.metadata().map_err(|e| Error::io("stat packed references", &path, e))?;
+        let packing = packed_lock.path().to_owned();
         drop(packed_lock);
-        self.prune_packed(candidates)
+        let path = self.common.join("packed-refs");
+        self.prune_packed(candidates, || {
+            // An in-flight packer could already have sampled an intervening loose value.
+            matches!(packing.symlink_metadata(), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                && path.metadata().is_ok_and(|m| (m.dev(), m.ino()) == (installed.dev(), installed.ino()))
+        })
     }
 
     fn stage_packed(
@@ -165,7 +180,7 @@ impl<H: HashKind> Files<H> {
         Ok(tmp)
     }
 
-    fn prune_packed(&self, candidates: Vec<(RefName<'_>, Id<H>)>) -> Result<()> {
+    fn prune_packed(&self, candidates: Vec<(RefName<'_>, Id<H>)>, still_installed: impl Fn() -> bool) -> Result<()> {
         // The loose value can change during the rewrite. Never prune a different one.
         for (name, id) in candidates {
             let file = self.path(name, false)?;
@@ -175,6 +190,9 @@ impl<H: HashKind> Files<H> {
                 Err(e) => return Err(e),
             };
             if matches!(loose::<H>(&file)?,Some(Target::Direct(current,_)) if current == id) {
+                if !still_installed() {
+                    break;
+                }
                 match fs::remove_file(&file) {
                     Ok(()) => (),
                     Err(e) if e.kind() == io::ErrorKind::NotFound => continue,

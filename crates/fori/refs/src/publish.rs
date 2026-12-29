@@ -565,14 +565,11 @@ impl<H: HashKind> Files<H> {
         check_path(&src, source.name, true)?;
         check_path(&dst, dest.name, true)?;
         let rename = source.change == Change::Delete;
-        let saved = if rename {
-            SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?
-        } else {
-            None
-        };
+        let (source_lock, saved) = if rename { self.hide_log(source.name, &src)? } else { (None, None) };
         // Only the old branch deletion is a transaction in the files backend.
         let same = source.name == dest.name;
-        let mut prepared = self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id))?;
+        let mut prepared =
+            self.prepare_inner(tx, usize::from(rename), None, (same && rename).then_some(id), source_lock)?;
         prepared.created = created;
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
@@ -602,6 +599,15 @@ impl<H: HashKind> Files<H> {
         )?;
         prepared.destination = Some(Box::new(destination));
         Ok(prepared)
+    }
+
+    // Hide the log before the preparing hook, but never before excluding expiry and appends.
+    fn hide_log(&self, name: RefName<'_>, src: &Path) -> Result<(Option<Lock>, Option<SavedLog>)> {
+        let path = self.path(name, false)?;
+        check_path(&path, name, false)?;
+        let lock = self.loose_timeout.take_loose(&path, name, false, self.shared)?;
+        let saved = SavedLog::hide(src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, name)?;
+        Ok((Some(lock), saved))
     }
 
     fn prepare_nested<'a>(
@@ -648,10 +654,10 @@ impl<H: HashKind> Files<H> {
         } else {
             None
         };
-        let saved = SavedLog::hide(&src, self.common.join("logs/refs/.tmp-renamed-log"), self.shared, source.name)?;
+        let (source_lock, saved) = self.hide_log(source.name, &src)?;
         let create = creates(tx.logs, dest.name.as_bytes());
         let line = log_record(id, id, tx.committer, dest.message);
-        let mut prepared = self.prepare(tx)?;
+        let mut prepared = self.prepare_inner(tx, 1, None, None, source_lock)?;
         if !matches!(self.read(source.name)?, Some(Target::Direct(old, _)) if old == id) {
             return Err(Error::invalid("cannot move symbolic branch"));
         }
@@ -753,7 +759,7 @@ impl<H: HashKind> Files<H> {
 
     pub fn prepare<'a>(&self, tx: Transaction<'a, H>) -> Result<Prepared<'a>> {
         let count = tx.edits.len();
-        self.prepare_inner(tx, count, None, None)
+        self.prepare_inner(tx, count, None, None, None)
     }
 
     pub(crate) fn prepare_inner<'a>(
@@ -762,6 +768,7 @@ impl<H: HashKind> Files<H> {
         hook_count: usize,
         mut rejected: Option<&mut Vec<crate::Rejection>>,
         recreate: Option<Id<H>>,
+        mut source_lock: Option<Lock>,
     ) -> Result<Prepared<'a>> {
         tx.validate()?;
         if hook_count == 0 && !tx.edits.is_empty() {
@@ -807,8 +814,10 @@ impl<H: HashKind> Files<H> {
                 }
                 let path = self.path(name, false)?;
                 prepared.created.remember(&path, name).map_err(ancestor_error)?;
-                let lock = match self.loose_timeout.take_loose(&path, name, false, self.shared).map_err(ancestor_error)
-                {
+                let lock = match source_lock.take().map_or_else(
+                    || self.loose_timeout.take_loose(&path, name, false, self.shared).map_err(ancestor_error),
+                    Ok,
+                ) {
                     Ok(lock) => lock,
                     Err(error) => {
                         if rejected.is_none()

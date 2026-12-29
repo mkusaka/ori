@@ -17,7 +17,7 @@ enum Scope {
 
 #[derive(Default)]
 pub(crate) struct List {
-    colour: crate::colour::Palette,
+    pub(crate) colour: crate::colour::Palette,
     scope: Scope,
     patterns: Vec<Pattern>,
     verbose: u8,

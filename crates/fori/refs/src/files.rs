@@ -368,7 +368,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     ) -> Result<(crate::PreparedUpdate<'a>, Vec<crate::Rejection>)> {
         let count = tx.edits.len();
         let mut locked = Vec::new();
-        let prepared = self.prepare_inner(tx, count, Some(&mut locked), None)?;
+        let prepared = self.prepare_inner(tx, count, Some(&mut locked), None, None)?;
         Ok((crate::PreparedUpdate::Files(prepared), locked))
     }
     fn reflog(&self, name: RefName<'_>) -> Result<crate::Reflog<H>> {
