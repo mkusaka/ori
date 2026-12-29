@@ -8,7 +8,7 @@ inputs:
     description: Install the HTTP and TLS helpers alongside the selected CLI
     default: 'false'
   mode:
-    description: lint, tests, controls, release or interpose (Linux dynamic client only)
+    description: lint, tests, controls, release or interpose (Linux dynamic clients only)
     default: release
 runs:
   using: composite
@@ -64,16 +64,16 @@ runs:
         readelf -lW "$exe" | grep INTERP || { echo 'needs a dynamic build' >&2; exit 1; }
         readelf -Ws "$exe" | grep -E ' UND linkat(@|$)' || { echo 'needs interposable linkat' >&2; exit 1; }
         echo "FORI=$exe" >> "$GITHUB_ENV"
-    - if: inputs.mode == 'release' && inputs.http == 'true'
+    - if: inputs.http == 'true' && (inputs.mode == 'release' || (runner.os == 'Linux' && inputs.mode == 'interpose'))
       shell: bash
       working-directory: crates/fori
       env:
-        DYNAMIC: ${{ inputs.dynamic }}
+        DYNAMIC: ${{ inputs.mode == 'interpose' && 'true' || inputs.dynamic }}
       run: |
         host=$(rustc -vV | awk '/^host:/ {print $2}')
         target=target
         if [[ "$RUNNER_OS" == Linux && "$DYNAMIC" == true ]]; then
-          target=target-dynamic
+          target='target-dynamic'
           export RUSTFLAGS='-C target-feature=-crt-static --cfg rustix_use_libc'
         fi
         cargo build --locked --release --target-dir "$target" -p fori-net --features plain-http --bin fori-http

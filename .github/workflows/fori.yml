@@ -221,20 +221,57 @@ jobs:
       - *compat-writers
       - *compat-compare
       - *compat-log
-  overlap:
+  overlap-tools:
+    # Build only the interposable Linux clients, alongside the release producer.
     if: *full
     timeout-minutes: 35
     strategy:
-      fail-fast: false
       matrix:
-        os: *systems
+        os: *compat-linux
     runs-on: *platform
     steps:
       - *checkout
       - uses: ./crates/fori/ci
         with:
+          mode: interpose
+          http: true
+      - run: bash crates/fori/ci/compat_clients.sh pack-dynamic
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: overlap-clients-${{ matrix.os }}
+          path: overlap-clients.tar
+          retention-days: 1
+          if-no-files-found: error
+  overlap:
+    needs: [compat-linux-tools, overlap-tools]
+    if: *full
+    name: &overlap-name overlap (${{ matrix.os }})
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *compat-linux
+        local: [false]
+    runs-on: *platform
+    steps: &overlap-steps
+      - *checkout
+      - uses: ./crates/fori/ci
+        with:
+          mode: ${{ matrix.local && 'release' || 'controls' }}
           dynamic: true
           http: true
+      - if: ${{ !matrix.local }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: clients-${{ matrix.os }}
+      - if: ${{ !matrix.local }}
+        run: bash crates/fori/ci/compat_clients.sh restore
+      - if: ${{ !matrix.local && runner.os == 'Linux' }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: overlap-clients-${{ matrix.os }}
+      - if: ${{ !matrix.local && runner.os == 'Linux' }}
+        run: bash crates/fori/ci/compat_clients.sh restore-dynamic
       - name: Stop writers during directory pruning and expiry
         run: python3 -B crates/fori/refs/tests/stopped.py
       - name: Stop fetch writers
@@ -289,6 +326,31 @@ jobs:
             path-overlap.txt
             damaged.txt
             damaged.jsonl
+  overlap-macos:
+    needs: compat-macos-tools
+    if: *full
+    name: *overlap-name
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: *compat-macos
+        local: [false]
+    runs-on: *platform
+    steps: *overlap-steps
+  # When ARM is primary there is no x64 compatibility artifact. Keep the
+  # additional hosted x64 comparison independent, including on pull requests.
+  overlap-hosted:
+    if: github.event_name == 'pull_request' || ((github.event_name == 'schedule' || (github.event_name == 'push' && github.ref != 'refs/heads/main')) && !vars.FORI_LINUX_X64)
+    name: *overlap-name
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        local: [true]
+    runs-on: *platform
+    steps: *overlap-steps
   self-comparison:
     # Shows that the comparison itself is right; it does not depend on fori.
     if: github.event_name != 'workflow_dispatch' && github.ref != 'refs/heads/main'

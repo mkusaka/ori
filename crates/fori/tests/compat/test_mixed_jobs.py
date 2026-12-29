@@ -132,6 +132,25 @@ class MixedJobs(unittest.TestCase):
                 log = root / f'sequence-sha1-files-detach-{producer}' / 'sequence.jsonl'
                 self.assertEqual(log.read_text(), f'sha1-files --case detach --producer {producer}\n')
 
+    def test_overlap_keeps_native_builds_independent_and_metrics_on_release(self):
+        workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
+        jobs = workflow.split('\n  overlap-tools:', 1)[1].split('\n  self-comparison:', 1)[0]
+        producer, rest = jobs.split('\n  overlap:', 1)
+        linux, rest = rest.split('\n  overlap-macos:', 1)
+        mac, hosted = rest.split('\n  overlap-hosted:', 1)
+        self.assertNotIn('needs:', producer)
+        self.assertIn('mode: interpose', producer)
+        self.assertIn('http: true', producer)
+        self.assertIn('needs: [compat-linux-tools, overlap-tools]', linux)
+        self.assertIn('needs: compat-macos-tools', mac)
+        self.assertNotIn('needs:', hosted)
+        self.assertIn('local: [true]', hosted)
+        self.assertEqual(jobs.count('steps: *overlap-steps'), 2)
+        self.assertLess(linux.index('compat_clients.sh restore-dynamic'), linux.index('refs/tests/stopped.py'))
+        self.assertIn('fetch_interrupted.py "$FORI"', linux)
+        self.assertIn('metrics.sh "$PWD/crates/fori/target/release/fori"', linux)
+        self.assertIn('--fori "$PWD/crates/fori/target/release/fori"', linux)
+
     def test_faults_and_counts_use_the_same_static_build(self):
         workflow = (Path(__file__).resolve().parents[4] / '.github/workflows/fori.yml').read_text()
         jobs = workflow.split('\n  static-tools:', 1)[1]
