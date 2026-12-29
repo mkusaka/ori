@@ -188,12 +188,16 @@ impl Tracking {
 
     pub(crate) fn install(self, ctx: &mut Context<'_>, name: &[u8], quiet: bool) -> Result<()> {
         let key = |suffix: &[u8]| [b"branch.".as_slice(), name, suffix].concat();
-        config::set_local(ctx, &key(b".remote"), Some(&self.remote))?;
-        config::set_local(ctx, &key(b".merge"), None)?;
-        config::set_local(ctx, &key(b".merge"), Some(&self.merge))?;
+        let remote = key(b".remote");
+        let merge = key(b".merge");
+        let rebase = key(b".rebase");
+        use config::LocalPair::{Append, Single};
+        // Git warns on a multivalued merge key, then appends the new upstream.
+        let mut changes = vec![Single(&remote, Some(&self.remote)), Single(&merge, None), Append(&merge, &self.merge)];
         if self.rebase {
-            config::set_local(ctx, &key(b".rebase"), Some(b"true"))?;
+            changes.push(Single(&rebase, Some(b"true")));
         }
+        config::set_local_checked(ctx, &changes)?;
         if !quiet {
             let mut msg = [b"branch '".as_slice(), name, b"' set up to track '"].concat();
             if self.remote != b"." || self.inherited {
@@ -273,17 +277,17 @@ pub(super) fn update<H: HashKind>(
                 String::from_utf8_lossy(short)
             )));
         }
-        for suffix in [b".remote".as_slice(), b".merge"] {
-            let key = [b"branch.".as_slice(), short, suffix].concat();
-            config::set_local(ctx, &key, None).map_err(|e| {
-                if matches!(e.reason(), fori_core::Reason::Locked(_)) {
-                    locked(ctx);
-                    Error::invalid(format!("could not unset '{}'", String::from_utf8_lossy(&key)))
-                } else {
-                    e
-                }
-            })?;
-        }
+        let remote = [b"branch.".as_slice(), short, b".remote"].concat();
+        let merge = [b"branch.".as_slice(), short, b".merge"].concat();
+        use config::LocalPair::ReplaceAll;
+        config::set_local_checked(ctx, &[ReplaceAll(&remote, None), ReplaceAll(&merge, None)]).map_err(|e| {
+            if matches!(e.reason(), fori_core::Reason::Locked(_)) {
+                locked(ctx);
+                Error::invalid(format!("could not unset '{}'", String::from_utf8_lossy(&remote)))
+            } else {
+                e
+            }
+        })?;
     }
     Ok(ExitStatus::Success)
 }

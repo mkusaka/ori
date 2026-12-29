@@ -38,6 +38,9 @@ def trial(base, trace, seed, writer, left, reverse, stop=None, dirty=False):
     gates = base/'gates'
     gates.mkdir()
     env = dict(r.env, **trace, OV_DELETE_DIR=str(gates), OV_MOVE_DIR=str(gates))
+    removal_trace = base/'removal.trace'
+    if stop is None and removing and not reverse and left == GIT:
+        env['GIT_TRACE2_EVENT'] = str(removal_trace)
     peer = None
     relocate = dirty and left == FORI and writer == 'module-rm-embedded'
     with subprocess.Popen(argv(left, first), env=env, cwd=r.root, stdin=subprocess.DEVNULL,
@@ -65,6 +68,11 @@ def trial(base, trace, seed, writer, left, reverse, stop=None, dirty=False):
                 proc.kill()
             _, err = proc.communicate(timeout=TIMEOUT)
     if stop is None:
+        if proc.returncode and removal_trace.exists():
+            try:
+                removal_failure(r, trace, removal_trace)
+            except (OSError, ValueError, KeyError, subprocess.TimeoutExpired) as exc:
+                print('rm diagnostic failed', repr(exc), flush=True)
         check(not proc.returncode and events, (first, err, events))
         return events
     if relocate:
@@ -112,6 +120,21 @@ def trial(base, trace, seed, writer, left, reverse, stop=None, dirty=False):
                 check(r.git('show :' + path) == data.rstrip(), ('lost staged edit', path))
     r.git('fsck --full --strict')
     return events[stop-1]
+
+
+def removal_failure(r, trace, log):
+    # Git suppresses the recursive gitfile check's stderr and treats failure as dirty.
+    import json
+    for line in log.read_bytes().splitlines():
+        event = json.loads(line)
+        if event['event'] in ('child_start', 'child_exit'):
+            print('rm child', event['sid'], event['child_id'], event.get('argv', event.get('code')), flush=True)
+    env = dict(r.env, **trace, GIT_DIR='.git')
+    for args in (['submodule', 'foreach', '--quiet', '--recursive', 'test -f .git'],
+                 ['--no-optional-locks', 'status', '--porcelain', '--ignore-submodules=none', '-uall']):
+        probe = subprocess.run([GIT, *args], env=env, cwd=r.root/'sub', stdin=subprocess.DEVNULL,
+                               capture_output=True, timeout=TIMEOUT)
+        print('rm diagnostic', args, probe.returncode, probe.stdout[:500], probe.stderr[:1000], flush=True)
 
 
 def limited(repo, args, data=b'', *, cap=256):
@@ -277,6 +300,58 @@ def dirty_move_advice(base):
     print('PASS dirty move preserved edits and path notice without hints', flush=True)
 
 
+def tracking_peers(base, trace):
+    for field, action in [('merge', '--set-upstream-to=main'), ('remote', '--unset-upstream'),
+                          ('description', '--set-upstream-to=main')]:
+        r = Repo(base/field, FORI, trace, False)
+        r.git('branch topic')
+        r.git('config branch.topic.remote old')
+        r.git('config branch.topic.merge refs/heads/old')
+        r.git('config branch.autoSetupRebase always')
+        independent = field == 'description'
+        config = r.dot/'config'
+        receipt = []
+        result = r.overlap('branch ' + action + ' topic', 'create config.lock', 'config branch.topic.' + field + ' peer',
+                           pause_candidate=True, success=(independent, True),
+                           receipt=lambda: receipt.append((config.stat().st_ino, config.read_bytes())))
+        check(not r.errors and result == (0 if independent else 128, 0), (field, result, r.errors))
+        if independent:
+            check(r.git('config branch.topic.remote') == b'.' and r.git('config branch.topic.description') == b'peer'
+                  and r.git('config branch.topic.merge') == b'refs/heads/main'
+                  and r.git('config branch.topic.rebase') == b'true', 'partial tracking update')
+        else:
+            check(receipt == [(config.stat().st_ino, config.read_bytes())], ('overwrote peer', field))
+        check(not (r.dot/'config.lock').exists(), 'tracking lock left behind')
+    r = Repo(base/'editor', FORI, {}, False)
+    r.git('branch topic')
+    r.git('config branch.topic.description original')
+    r.env['GIT_EDITOR'] = 'git config branch.topic.description peer && echo edited >'
+    result = r.run('branch --edit-description topic', exe=FORI)
+    check(result.returncode == 128 and r.git('config branch.topic.description') == b'peer', result.stderr)
+    check(not (r.dot/'config.lock').exists(), 'description lock left behind')
+    print('PASS tracking config kept conflicting and independent peer edits', flush=True)
+
+
+def saved_stash_cleanup(base):
+    r = Repo(base, FORI, {}, True)
+    cmd, data = prepare(r, 'push-quiet')
+    hook = r.dot/'hooks/reference-transaction'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text('''#!/bin/sh
+if test "$1" = committed && grep -q ' refs/stash$'; then
+    (set -C; echo peer >.git/index.lock)
+fi
+''')
+    hook.chmod(0o755)
+    result = r.run(cmd, data, exe=FORI)
+    tip = r.git('rev-parse refs/stash')
+    check(result.returncode == 128 and b'git stash apply ' + tip in result.stderr
+          and b"Check 'git status' before retrying" in result.stderr, result.stderr)
+    check(r.git('show stash:two') == b'saved' and r.git('show stash^3:extra') == b'untracked edit', 'lost input')
+    check((r.dot/'index.lock').read_bytes() == b'peer\n', 'lost peer lock')
+    print('PASS post-save cleanup failure named the saved stash and retained the peer lock', flush=True)
+
+
 def replaced_hunk(base):
     for kind in ('symlink', 'fifo', 'regular'):
         r = Repo(base/kind, FORI, {}, False)
@@ -358,6 +433,8 @@ def main():
         if FORI != GIT:
             skipped_move(base/'skipped', trace)
             dirty_move_advice(base/'advice')
+            tracking_peers(base/'tracking', trace)
+            saved_stash_cleanup(base/'stash-cleanup')
             replaced_hunk(base/'hunk')
             failed_difftool(base/'tool')
             edited_gitfile(base/'edited', trace)

@@ -421,10 +421,16 @@ fn create_with<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut recovery = None;
     let result = create_inner(ctx, store, op, args, capture, &mut recovery);
-    if matches!(result, Ok(ExitStatus::Success))
-        && let Some(saved) = recovery
-    {
-        saved.done();
+    if let Some(saved) = recovery {
+        if matches!(result, Ok(ExitStatus::Success)) {
+            saved.done();
+        } else {
+            drop(saved);
+            let _ = writeln!(
+                std::io::stderr().lock(),
+                "Worktree cleanup may be incomplete. Check 'git status' before retrying; another stash push may save unintended deletions."
+            );
+        }
     }
     result
 }

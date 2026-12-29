@@ -33,7 +33,15 @@ impl Transition<'_> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum LocalPair<'a> {
+    ReplaceAll(&'a [u8], Option<&'a [u8]>),
+    Single(&'a [u8], Option<&'a [u8]>),
+    Append(&'a [u8], &'a [u8]),
+}
+
 pub(crate) enum Request<'a> {
+    Batch { path: &'a Path, expected: &'a Config, pairs: &'a [LocalPair<'a>] },
     Pair { key: &'a [u8], value: Option<&'a [u8]>, matcher: Matcher<'a>, all: bool, append: bool },
     Section { old: &'a [u8], new: Option<&'a [u8]> },
     Copy { old: &'a [u8], new: &'a [u8] },
@@ -199,6 +207,7 @@ pub(crate) fn rewrite_annotated(
     comment: Option<&[u8]>,
 ) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
+        Request::Batch { path, expected, pairs } => return batch(bytes, path, expected, pairs, out),
         Request::AddSection { name, fields } => {
             fori_repo::parse(bytes, |key, _| {
                 if key.rsplitn(2, |&b| b == b'.').nth(1) == Some(name) {
@@ -275,6 +284,96 @@ pub(crate) fn rewrite_annotated(
     }
     out.extend_from_slice(bytes.get(cursor..).ok_or_else(invalid)?);
     Ok(Outcome::Changed)
+}
+
+// Compare every key against the same locked image, even for unset followed by set.
+fn batch(bytes: &[u8], path: &Path, expected: &Config, pairs: &[LocalPair<'_>], out: &mut Vec<u8>) -> Result<Outcome> {
+    let mut current = Config::default();
+    current.parse(Source { scope: Scope::Local, file: None }, bytes)?;
+    use LocalPair::{Append, ReplaceAll, Single};
+    for &(ReplaceAll(key, _) | Single(key, _) | Append(key, _)) in pairs {
+        let key = canonical(key)?;
+        let before = expected.entries().filter_map(|(src, k, v)| {
+            (src.scope == Scope::Local && src.file.as_deref() == Some(path) && k == key).then_some(v)
+        });
+        let now = current.entries().filter_map(|(_, k, v)| (k == key).then_some(v));
+        if !before.eq(now) {
+            return Err(Error::invalid(format!("config changed before updating '{}'", String::from_utf8_lossy(&key))));
+        }
+    }
+    let mut scratch = Vec::new();
+    let mut result = Outcome::Missing;
+    for &pair in pairs {
+        let (key, value, all, append) = match pair {
+            ReplaceAll(k, v) => (k, v, true, false),
+            Single(k, v) => (k, v, false, false),
+            Append(k, v) => (k, Some(v), false, true),
+        };
+        let request = Request::Pair { key, value, matcher: Matcher::Any, all, append };
+        let input = if result == Outcome::Changed { out.as_slice() } else { bytes };
+        scratch.clear();
+        match rewrite(input, request, &mut scratch)? {
+            Outcome::Changed => {
+                std::mem::swap(out, &mut scratch);
+                result = Outcome::Changed;
+            }
+            Outcome::Multiple => eprintln!("warning: {} has multiple values", String::from_utf8_lossy(key)),
+            Outcome::Missing => (),
+        }
+    }
+    Ok(result)
+}
+
+#[test]
+fn checked_batch_preserves_concurrent_settings() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use std::{
+        fs,
+        os::unix::fs::{MetadataExt, PermissionsExt, symlink},
+    };
+    let dir = crate::effects::claim::Claimed::create(&std::env::temp_dir())?;
+    let path = dir.path().join("config");
+    let target = dir.path().join("actual");
+    symlink("actual", &path)?;
+    let base = b"[branch \"Topic\"]\n\tremote = old\n\tmerge\n\tmerge =\n\tmerge = tip\n";
+    let mut expected = Config::default();
+    expected.parse(Source { scope: Scope::Local, file: Some(path.clone()) }, base)?;
+    expected.parse(Source { scope: Scope::Local, file: Some(dir.path().join("included")) }, base)?;
+    use LocalPair::{Append, ReplaceAll};
+    let pairs: &[LocalPair<'_>] = &[
+        ReplaceAll(b"Branch.Topic.remote", Some(b"new")),
+        ReplaceAll(b"branch.Topic.MERGE", None),
+        Append(b"branch.Topic.merge", b"refs/heads/main"),
+        ReplaceAll(b"branch.Topic.missing", None),
+    ];
+    let update = |pairs| apply_with(&path, Request::Batch { path: &path, expected: &expected, pairs }, 0, &path);
+    for tail in ["merge = peer\n", "missing\n", "remote = old\n"] {
+        let peer = [base.as_slice(), tail.as_bytes()].concat();
+        fs::write(&target, &peer)?;
+        let original = fs::File::open(&target)?;
+        assert!(update(pairs).is_err());
+        assert_eq!(original.metadata()?.ino(), target.metadata()?.ino());
+        assert_eq!(fs::read(&target)?, peer);
+        assert!(!dir.path().join("actual.lock").exists());
+    }
+    let peer = [base.as_slice(), b"[branch \"topic\"]\nremote = peer\n"].concat();
+    fs::write(&target, &peer)?;
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640))?;
+    let lock = dir.path().join("actual.lock");
+    fs::write(&lock, b"foreign")?;
+    assert!(update(pairs).is_err());
+    assert_eq!(fs::read(&lock)?, b"foreign");
+    fs::remove_file(&lock)?;
+    let invalid = [pairs[0], ReplaceAll(b"bad", None)];
+    assert!(update(&invalid).is_err());
+    assert_eq!(fs::read(&target)?, peer);
+    assert_eq!(update(pairs)?, Outcome::Changed);
+    assert_eq!(
+        fs::read(&target)?,
+        b"[branch \"Topic\"]\n\tremote = new\n\tmerge = refs/heads/main\n[branch \"topic\"]\nremote = peer\n"
+    );
+    assert!(path.is_symlink() && !lock.exists());
+    assert_eq!(target.metadata()?.mode() & 0o777, 0o640);
+    Ok(())
 }
 
 #[test]
