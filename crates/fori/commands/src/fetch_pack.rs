@@ -19,6 +19,8 @@ use std::{
 struct Options<'a> {
     all: bool,
     verbose: bool,
+    quiet: bool,
+    no_progress: bool,
     filter: Option<fori_net::protocol::BlobFilter>,
     keep: bool,
     thin: bool,
@@ -52,7 +54,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--keep" | b"-k" => opts.keep = true,
             b"--lock-pack" => opts.lock = true,
             b"--thin" => opts.thin = true,
-            b"--no-progress" | b"-q" | b"--quiet" => (),
+            b"--no-progress" => opts.no_progress = true,
+            b"-q" | b"--quiet" => opts.quiet = true,
             _ if let Some(value) = arg.strip_prefix(b"--depth=") => {
                 opts.depth = Some(Depth::Absolute(shallow::number(value)?))
             }
@@ -77,7 +80,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
         opts.refs.extend(data.split(|&b| b == b'\n').filter(|line| !line.is_empty()));
     }
-    let peer = transfer::open(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), url)?;
+    let mut peer = transfer::open(&ctx.repo.config, transfer::setup_dir(&ctx.repo.layout, &ctx.cwd), url)?;
+    // Unlike porcelain, fetch-pack requests server counters even with redirected stderr.
+    if let Peer::Wire(wire) = &mut peer {
+        wire.set_progress(!opts.no_progress, opts.quiet);
+    }
     if matches!(peer, Peer::Bundle(_)) {
         return Err(Error::invalid("fetch-pack requires an upload-pack service"));
     }
@@ -177,8 +184,7 @@ fn fetch<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options<'_>, peer: Peer) 
     }
     if opts.verbose {
         for (name, id) in &selected {
-            let state = if store.stored(id)? { "already have" } else { "want" };
-            eprintln!("{state} {id} ({})", String::from_utf8_lossy(name));
+            receive::report_want(&store, name, id)?;
         }
     }
     let pack = receive::fetch(&options, session, opts.depth, &*refs, &store, selected.iter().map(|(_, id)| *id))?;

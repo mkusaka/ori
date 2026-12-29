@@ -265,11 +265,18 @@ impl std::fmt::Display for BlobFilter {
 
 #[derive(Default)]
 pub(crate) struct PackOptions {
+    pub progress: Option<bool>,
     pub uri_origin: Option<Vec<u8>>,
     pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     pub wanted: std::collections::BTreeMap<Vec<u8>, Vec<u8>>,
     pub thin: bool,
     pub include_tag: bool,
+}
+
+impl PackOptions {
+    pub(crate) fn show_progress(&self) -> bool {
+        self.progress.unwrap_or_else(|| std::io::IsTerminal::is_terminal(&std::io::stderr()))
+    }
 }
 
 pub(crate) fn fetch_with<H: HashKind>(
@@ -298,7 +305,7 @@ pub(crate) fn fetch_with<H: HashKind>(
         Packet::Data(b"include-tag\n").encode(&mut out)?;
     }
     Packet::Data(b"ofs-delta\n").encode(&mut out)?;
-    if !std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+    if !options.show_progress() {
         Packet::Data(b"no-progress\n").encode(&mut out)?;
     }
     if let Some(filter) = filter {

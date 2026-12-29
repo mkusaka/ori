@@ -17,6 +17,29 @@ def run(*args, exe=None, data=None, trace=None, fail=False):
     return result.stderr if fail else result.stdout.strip()
 
 
+def progress():
+    # A quiet client can still ask the server for progress. Check the actual
+    # counters separately from the request packets in the compatibility tests.
+    src = (root / 'src').as_uri()
+    for i, (flags, remote, local) in enumerate([
+            (['--progress'], True, True), (['-q', '--progress'], True, False),
+            (['--progress', '--no-progress'], False, False), (['-v'], False, False)]):
+        for j, tool in enumerate((git, cli)):
+            dest = f'progress-{i}-{j}'
+            result = subprocess.run([tool, 'clone', *flags, src, dest], cwd=root, env=base,
+                                    capture_output=True, check=True, timeout=20)
+            assert not result.stdout
+            assert (b'remote: Counting objects: 100% (3/3)' in result.stderr) == remote
+            assert (b'Receiving objects: 100% (3/3), done.' in result.stderr) == local
+            assert (root / dest / 'file').read_bytes() == b'content'
+    for j, tool in enumerate((git, cli)):
+        result = subprocess.run([tool, 'clone', '-vv', src, f'verbose-{j}'], cwd=root, env=base,
+                                capture_output=True, check=True, timeout=20)
+        tip = run('-C', 'src', 'rev-parse', 'HEAD')
+        assert result.stderr.splitlines()[1:] == [b'want '+tip+b' (HEAD)', b'want '+tip+b' (refs/heads/main)']
+    print('redirected clone progress, quiet override and verbose wants passed')
+
+
 def partial():
     run('init', '-q', '-b', 'main', 'source')
     source = root / 'source'
@@ -157,6 +180,7 @@ if __name__ == '__main__':
         (root / 'src/file').write_bytes(b'content')
         run('-C', 'src', 'add', 'file')
         run('-C', 'src', 'commit', '-qm', 'base')
+        progress()
         parent = run('-C', 'src', 'rev-parse', 'HEAD')
         run('-C', 'src', 'checkout', '-q', '--detach')
         run('-C', 'src', 'commit', '--allow-empty', '-qm', 'detached')

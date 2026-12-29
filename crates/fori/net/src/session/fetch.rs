@@ -77,7 +77,7 @@ fn legacy<H: HashKind>(
         buf.extend_from_slice(id.hex().as_bytes());
         if i == 0 {
             buf.extend_from_slice(b" side-band-64k");
-            if caps.no_progress && !std::io::IsTerminal::is_terminal(&io::stderr()) {
+            if caps.no_progress && !session.pack.show_progress() {
                 buf.extend_from_slice(b" no-progress");
             }
             if let Some(sid) = caps.client_sid {
@@ -166,6 +166,7 @@ impl<H: HashKind> Session<H> {
 
     fn into_pack(self) -> Pack {
         let mut pack = Pack::new(self.upload);
+        pack.local_progress = self.caps.local_progress;
         pack.wanted = self.pack.wanted;
         pack.uris = self.pack.uris;
         pack.diagnostics = self.caps.diagnostics;
@@ -567,6 +568,7 @@ fn ack<H: HashKind>(response: &[u8], haves: &[Id<H>]) -> io::Result<()> {
 }
 
 pub struct Pack {
+    pub local_progress: bool,
     pub uris: Vec<(Vec<u8>, Vec<u8>)>,
     upload: Channel,
     diagnostics: super::push::Diagnostics,
@@ -585,6 +587,7 @@ impl Pack {
     fn new(upload: Channel) -> Self {
         Self {
             diagnostics: Default::default(),
+            local_progress: false,
             wanted: Default::default(),
             uris: Vec::new(),
             upload: upload.streaming_pack(),

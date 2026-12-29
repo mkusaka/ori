@@ -30,5 +30,5 @@
 -u --upload-pack <program> --no-upload-pack|select or reset the upload service
 --server-option=<value> --no-server-option|pass or clear protocol options
 -4 --ipv4 -6 --ipv6|select an address family
--q --quiet -v --verbose|adjust output detail
---progress --no-progress|request progress from a batch helper
+-q --quiet --no-quiet -v --verbose --no-verbose|adjust output detail
+--progress --no-progress|force or suppress transfer progress

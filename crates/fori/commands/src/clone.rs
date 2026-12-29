@@ -47,7 +47,7 @@ struct Options<'a> {
     sparse: bool,
     no_tags: bool,
     local: Option<bool>,
-    verbose: bool,
+    verbose: u8,
     progress: Option<bool>,
     copy: bool,
     shared: bool,
@@ -266,17 +266,34 @@ fn prepare<'a>(
             b"--no-server-option" => opts.server.clear(),
             b"--no-bundle-uri" => opts.bundle_uri = None,
             b"--progress" | b"--no-progress" => opts.progress = Some(key == b"--progress"),
-            b"-q" | b"--quiet" => {
-                opts.init.quiet = true;
-                opts.verbose = false;
-            }
-            b"-v" | b"--verbose" => {
+            b"--no-quiet" | b"--no-verbose" => {
                 opts.init.quiet = false;
-                opts.verbose = true;
+                opts.verbose = 0;
+            }
+            b"--quiet" | b"--verbose" | [b'-', b'q' | b'v' | b'n', ..] => {
+                let flags = match key {
+                    b"--quiet" => b"q".as_slice(),
+                    b"--verbose" => b"v".as_slice(),
+                    _ => &key[1..],
+                };
+                for flag in flags {
+                    match flag {
+                        b'n' => opts.no_checkout = true,
+                        b'q' => {
+                            opts.init.quiet = true;
+                            opts.verbose = 0;
+                        }
+                        b'v' => {
+                            opts.init.quiet = false;
+                            opts.verbose = (opts.verbose + 1).min(3);
+                        }
+                        _ => return Err(Error::unsupported("clone option")),
+                    }
+                }
             }
             b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
             b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
-            b"-n" | b"--no-checkout" => opts.no_checkout = true,
+            b"--no-checkout" => opts.no_checkout = true,
             b"--checkout" => opts.no_checkout = false,
             b"--sparse" => opts.sparse = true,
             b"--no-sparse" => opts.sparse = false,
@@ -475,8 +492,6 @@ fn prepare<'a>(
     }
     if helper {
         transfer::check_url(config, transport)?;
-    } else if opts.progress.is_some() {
-        return Err(Error::unsupported("explicit clone progress"));
     }
     let daemon = matches!(endpoint, Endpoint::Git(_));
     if daemon {
@@ -605,11 +620,6 @@ fn prepare<'a>(
     if opts.init.ref_uri.is_some() && direct.is_none() {
         return Err(Error::unsupported("alternate reference clone through a service"));
     }
-    // Local object copying reports the same start/done messages at normal
-    // and verbose levels. Wire verbosity also changes transport progress.
-    if opts.verbose && local.is_none() && !daemon && !helper {
-        return Err(Error::unsupported("verbose non-local clone"));
-    }
     let seed =
         opts.bundle_uri.map(|uri| bundles::prepare(config, cwd, uri, &dest)).transpose()?.flatten().map(Box::new);
     let remote = Remote::new(name, url);
@@ -642,7 +652,7 @@ fn prepare<'a>(
             opts.family,
             None,
             transfer::Controls {
-                verbose: opts.verbose.into(),
+                verbose: opts.verbose,
                 quiet: opts.init.quiet,
                 progress: opts.progress,
                 depth: opts.depth.as_ref(),
@@ -1046,6 +1056,18 @@ fn download<'a, H: HashKind>(
             .join(&b';'),
         _ => Vec::new(),
     };
+    if opts.verbose > 1 && local.is_none() && matches!(session, Some(transfer::source::Download::Wire(_))) {
+        // Use the final mapping, not another refspec scan for every advertised name.
+        let mut names: std::collections::HashSet<_> = plan.rows.iter().map(|row| row.source).collect();
+        if !opts.single || opts.branch.is_none() {
+            names.insert(b"HEAD");
+        }
+        for (name, id) in listing.advertised() {
+            if names.contains(name) {
+                receive::report_want(&store, name, &id)?;
+            }
+        }
+    }
     let mut options = receive::options::<H>(&ctx, true)?;
     options.clone_source(opts.reject_shallow);
     if let Some(filter) = opts.filter {
