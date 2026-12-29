@@ -328,7 +328,7 @@ fn finish_collection<H: HashKind>(
     let cfg = &ctx.repo.config;
     // Filtering can put the only copy of an object in a different store.
     // Refuse before acquiring locks or expiring any reflog.
-    if cfg.get("gc.repackfilter").is_some() || cfg.get("gc.repackfilterto").is_some() {
+    if cfg.get("gc.repackfilterto").is_some() {
         return Err(Error::unsupported("filtered gc repack"));
     }
     if cfg.entries().any(|(_, k, _)| k.starts_with(b"repack.cruft")) {
@@ -340,6 +340,12 @@ fn finish_collection<H: HashKind>(
     };
     let precious = ctx.repo.layout.precious_objects;
     let retain = !precious && prune::retain_all(ctx)?;
+    if retain {
+        prune::check_promisor::<H>(ctx)?;
+    }
+    if cfg.get("gc.repackfilter").is_some() && (retain || precious || opts.auto || opts.cruft) {
+        return Err(Error::unsupported("filtered gc repack layout"));
+    }
     if let Some(dir) = &opts.archive
         && (precious
             || retain

@@ -104,8 +104,9 @@ impl<H: HashKind> Ages<H> {
         live: &mut HashSet<Id<H>>,
         skipped: &HashSet<Id<H>>,
         expiry: u64,
+        recent: Vec<Id<H>>,
     ) -> Result<Cruft<H>> {
-        self.collect_inner(store, live, skipped, expiry, None)
+        self.collect_inner(store, live, skipped, expiry, None, recent)
     }
 
     pub(crate) fn for_pack(
@@ -115,7 +116,7 @@ impl<H: HashKind> Ages<H> {
         expiry: u64,
         tips: &HashSet<Id<H>>,
     ) -> Result<Cruft<H>> {
-        self.collect_inner(store, fresh, &HashSet::new(), expiry, Some(tips))
+        self.collect_inner(store, fresh, &HashSet::new(), expiry, Some(tips), Vec::new())
     }
 
     fn collect_inner(
@@ -125,18 +126,15 @@ impl<H: HashKind> Ages<H> {
         skipped: &HashSet<Id<H>>,
         expiry: u64,
         standalone: Option<&HashSet<Id<H>>>,
+        mut recent: Vec<Id<H>>,
     ) -> Result<Cruft<H>> {
         self.times.retain(|id, _| !live.contains(id) && !skipped.contains(id));
         // Age is a root-selection criterion, not a filter on the closure.
         // A recent tree may still need a much older packed or loose blob.
         if expiry != 0 {
-            let recent: Vec<_> = self
-                .times
-                .iter()
-                .filter_map(|(&id, &age)| {
-                    (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))).then_some(id)
-                })
-                .collect();
+            recent.extend(self.times.iter().filter_map(|(&id, &age)| {
+                (u64::from(age) > expiry || standalone.is_some_and(|tips| tips.contains(&id))).then_some(id)
+            }));
             if standalone.is_some() {
                 let rescued = crate::pack_objects::cruft_closure(store, &recent, live)?;
                 // pack-objects records the cutoff for older links, even in unlisted packs.

@@ -91,6 +91,7 @@ struct Options {
     expiry: u64,
     expire_logs: bool,
     incremental_gc: bool,
+    recent_hook: bool,
 }
 
 impl Options {
@@ -103,6 +104,7 @@ impl Options {
             cruft_limit: 0,
             expire_logs: false,
             incremental_gc: false,
+            recent_hook: false,
             selection: Selection::Incremental,
             bases: BasePacks::None,
             delete: false,
@@ -287,8 +289,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             }
         }
         opts.rollup = opts.delete && geometry.is_some();
-        if opts.delete != geometry.is_some() || opts.selection != Selection::Incremental || cruft || bitmap {
-            return Err(Error::unsupported("incremental multi-pack-index retirement or bitmap"));
+        if opts.delete != geometry.is_some() || opts.selection != Selection::Incremental || cruft {
+            return Err(Error::unsupported("incremental multi-pack-index retirement"));
         }
     }
     if let Some(raw) = filter {
@@ -309,7 +311,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if !cruft {
             return Err(Error::unsupported("cruft expiration without --cruft"));
         }
-        prune::check_layout(ctx, false)?;
+        prune::check_layout(ctx, true)?;
+        opts.recent_hook = ctx.repo.config.raw("gc.recentobjectshook").is_some();
         // Cruft uses a timestamp cutoff, not prune's unconditional expiry sentinel.
         if opts.expiry == u64::MAX {
             opts.expiry = std::time::UNIX_EPOCH.elapsed().map_err(|_| Error::invalid("system time"))?.as_secs();
@@ -351,11 +354,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if incremental {
         opts.midx = false;
-    }
-    if incremental && !opts.rollup {
         return match ctx.repo.layout.format {
-            Format::Sha1 => append_midx::<Sha1>(ctx, opts),
-            Format::Sha256 => append_midx::<Sha256>(ctx, opts),
+            Format::Sha1 => append_midx::<Sha1>(ctx, opts, bitmap),
+            Format::Sha256 => append_midx::<Sha256>(ctx, opts, bitmap),
         };
     }
     opts.bitmap = bitmap;
@@ -365,11 +366,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
 }
 
-fn append_midx<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus> {
+fn append_midx<H: HashKind>(ctx: &mut Context<'_>, mut opts: Options, bitmap: bool) -> Result<ExitStatus> {
     let root = &ctx.repo.layout.objects_dir;
     let dir = root.join("pack");
     let layers = dir.join("multi-pack-index.d");
     let chain = layers.join("multi-pack-index-chain");
+    if opts.rollup && (!bitmap || Stamp::get(&chain)?.is_some()) {
+        opts.bitmap = bitmap;
+        return prepare::<H>(ctx, opts)?.run(ctx, None);
+    }
     if ctx.storage()?.shared_repository != 0 || Stamp::get(&dir.join("multi-pack-index"))?.is_some() {
         return Err(Error::unsupported("shared or monolithic MIDX conversion"));
     }
@@ -384,9 +389,30 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<Exit
     if Stamp::get(&chain.with_extension("lock"))?.is_some() {
         return Err(Error::invalid("MIDX chain locked"));
     }
+    if let Selection::Geometric(factor) = opts.selection {
+        // A first layer may cover kept packs without retiring anything.
+        let (ids, old) = geometry::<H>(root, factor, true, &opts.bases, None)?;
+        if !ids.is_empty()
+            || !old.is_empty()
+            || Stamp::get(&chain)?.is_some()
+            || crate::fsck::has_promisor(ctx)?
+            || ctx.objects::<H>()?.dirs().nth(1).is_some()
+        {
+            return Err(Error::unsupported("initial incremental MIDX rollup"));
+        }
+        return crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into(), "--bitmap".into()]);
+    }
     let prepared = prepare::<H>(ctx, opts)?;
     if Stamp::get(&chain)?.is_some() {
         prepared.store.verify_multi_pack_index(root)?;
+        if bitmap {
+            let mut order = Vec::new();
+            let mut count = 0;
+            prepared.store.visit_multi_pack_base(root, None, Some(&mut order), |_, _| count += 1, |_, _| {})?;
+            if order.len() != count {
+                return Err(Error::unsupported("incomplete MIDX bitmap base"));
+            }
+        }
     }
     if prepared.plan.ids.is_empty() && prune_packed::midx_catalogs::<H>(&dir)?.is_empty() {
         return Err(Error::unsupported("empty MIDX chain"));
@@ -397,7 +423,8 @@ fn append_midx<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<Exit
     }
     // Reopen after installing the pack; the layer writer locks and rechecks
     // the chain and the fresh pack inventory before publishing the new tip.
-    crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into()])
+    let flag = if bitmap { "--bitmap" } else { "--no-bitmap" };
+    crate::multi_pack_index::run(ctx, &["write".into(), "--incremental".into(), flag.into()])
 }
 
 pub(super) struct Prepared<H: HashKind> {
@@ -449,6 +476,9 @@ pub(super) fn gc<H: HashKind>(
     opts.expiry = expiry;
     opts.expire_logs = expire_logs;
     opts.incremental_gc = !full;
+    if let Some(raw) = cfg.get("gc.repackfilter") {
+        opts.blob_limit = Some(filtered::limit(raw)?);
+    }
     if full {
         opts.bases = bases;
         opts.selection = if let Some(limit) = cruft_limit.filter(|_| expiry != u64::MAX) {
@@ -459,6 +489,9 @@ pub(super) fn gc<H: HashKind>(
         };
         opts.bitmap =
             cfg.boolean("repack.writebitmaps", cfg.boolean("pack.writebitmaps", ctx.repo.layout.worktree.is_none())?)?;
+    }
+    if opts.blob_limit.is_some() && opts.bitmap {
+        return Err(Error::unsupported("filtered gc repack with bitmaps"));
     }
     if aggressive {
         opts.pack.reuse_deltas = false;
@@ -545,6 +578,7 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: Options) -> Result<Prepared<H>>
         return Err(Error::unsupported("delta islands"));
     }
     if opts.bitmap
+        && !opts.rollup
         && ((opts.midx && (!opts.delete || opts.selection == Selection::Cruft))
             || matches!(opts.selection, Selection::Incremental | Selection::Geometric(_)))
     {
@@ -596,7 +630,7 @@ struct Plan<H: HashKind> {
     old: Vec<Old<H>>,
     cruft: Option<cruft::Cruft<H>>,
     midx: Option<Writer>,
-    tip: Option<rollup::Tip>,
+    tip: Option<rollup::Tip<H>>,
     existing: Option<Existing<H>>,
     bitmap: Option<bitmap::Bitmaps>,
 }
@@ -626,8 +660,12 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         if !opts.local && store.dirs().nth(1).is_some() {
             return Err(Error::unsupported("geometric repack with borrowed packs"));
         }
-        let (ids, old) = geometry::<H>(root, factor, retire, &opts.bases)?;
-        let tip = opts.rollup.then(|| rollup::Tip::capture(ctx, store, &old)).transpose()?;
+        let mut tip = opts.rollup.then(|| rollup::Tip::capture(ctx, store)).transpose()?;
+        let base = tip.as_ref().and_then(rollup::Tip::base);
+        let (ids, old) = geometry::<H>(root, factor, retire, &opts.bases, base)?;
+        if let Some(tip) = &mut tip {
+            tip.plan(ctx, store, &old, &ids, opts.bitmap)?;
+        }
         return Ok(Plan {
             ids,
             old,
@@ -780,7 +818,8 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
         return Err(Error::unsupported("too many objects for one pack"));
     }
     let cruft = if opts.selection == Selection::Cruft {
-        Some(ages.collect(store, &mut seen, &skip, opts.expiry)?)
+        let recent = if opts.recent_hook { prune::recent(ctx, store)? } else { Vec::new() };
+        Some(ages.collect(store, &mut seen, &skip, opts.expiry, recent)?)
     } else {
         None
     };
@@ -852,7 +891,13 @@ fn split(weights: &[usize], factor: usize) -> Result<usize> {
 }
 
 type Rollup<H> = (Vec<Id<H>>, Vec<Old<H>>);
-fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool, bases: &BasePacks) -> Result<Rollup<H>> {
+fn geometry<H: HashKind>(
+    root: &Path,
+    factor: usize,
+    retire: bool,
+    bases: &BasePacks,
+    base: Option<Id<H>>,
+) -> Result<Rollup<H>> {
     let mut packs = Vec::new();
     let mut retained = HashSet::new();
     let inventory = catalogs::<H>(&root.join("pack"))?;
@@ -866,7 +911,7 @@ fn geometry<H: HashKind>(root: &Path, factor: usize, retire: bool, bases: &BaseP
             cruft::Ages::check(&pack, stamp)?;
             continue;
         }
-        if kept.contains(&pack.path) || !plain(&pack.path) {
+        if base == Some(pack.catalog.checksum()) || kept.contains(&pack.path) || !plain(&pack.path) {
             for i in 0..pack.catalog.count() {
                 retained.insert(pack.catalog.id(i)?);
             }
@@ -938,7 +983,7 @@ pub(super) fn archive<H: HashKind>(
     for &(id, stamp, _) in victims {
         ages.record(id, u32::try_from(stamp.seconds()).map_err(|_| Error::invalid("mtime outside cruft format"))?);
     }
-    let mut cruft = ages.collect(store, &mut HashSet::new(), &HashSet::new(), 0)?;
+    let mut cruft = ages.collect(store, &mut HashSet::new(), &HashSet::new(), 0, Vec::new())?;
     let receipt = install_loose_batch(ctx, store, &cruft.ids, &Options::defaults(ctx)?.pack, Some(dir))?;
     let path = dir.join(format!("pack-{}.pack", receipt.checksum));
     let mut pack = catalogs::<H>(dir)?
@@ -1216,7 +1261,7 @@ fn apply<H: HashKind>(
             replacements.push(new);
         }
         drop(check);
-        let chain = plan.tip.map(|tip| tip.publish(ctx, &plan.old, &replacements, &mut copies)).transpose()?;
+        let chain = plan.tip.map(|tip| tip.publish(ctx, &plan.old, &replacements)).transpose()?;
         let _phase = fori_core::trace::region("fori-repack", "retire");
         let published = match plan.existing {
             Some(index) => index.invalidate(&dir, &plan.old)?,
@@ -1228,7 +1273,15 @@ fn apply<H: HashKind>(
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
             }
-            prior.retire(ReplacementProof::Repacked { packs: &replacements, copies: &copies, published, chain })?;
+            prior.retire(ReplacementProof::Repacked {
+                packs: &replacements,
+                copies: &copies,
+                published,
+                chain: chain.as_ref(),
+            })?;
+        }
+        if let Some(chain) = chain {
+            chain.cleanup(&dir)?;
         }
     }
     if opts.delete {
@@ -1249,8 +1302,16 @@ fn apply<H: HashKind>(
 /// Borrow the verified replacements for the entire removal sequence. An
 /// expiry always has a published MIDX; repack may instead have invalidated it.
 pub(super) enum ReplacementProof<'a, H: HashKind> {
-    Repacked { packs: &'a [Pack<H>], copies: &'a [(PathBuf, Stamp)], published: Option<Stamp>, chain: Option<Stamp> },
-    Retained { packs: &'a [Pack<H>], published: Stamp },
+    Repacked {
+        packs: &'a [Pack<H>],
+        copies: &'a [(PathBuf, Stamp)],
+        published: Option<Stamp>,
+        chain: Option<&'a rollup::Published>,
+    },
+    Retained {
+        packs: &'a [Pack<H>],
+        published: Stamp,
+    },
 }
 
 impl<H: HashKind> ReplacementProof<'_, H> {
@@ -1258,12 +1319,8 @@ impl<H: HashKind> ReplacementProof<'_, H> {
         let dir = source.parent().ok_or_else(|| Error::invalid("pack directory missing"))?;
         let (packs, published, chain) = match self {
             Self::Repacked { packs, copies, published, chain } => {
-                if chain.is_some() {
-                    for (path, _) in *copies {
-                        if !rollup::bare_layer(path)? {
-                            return Err(Error::invalid("MIDX sidecar changed during retirement"));
-                        }
-                    }
+                if let Some(chain) = chain {
+                    chain.check()?;
                     for pack in *packs {
                         if Stamp::get(&pack.path.with_extension("mtimes"))?.is_some()
                             || Stamp::get(&pack.path.with_extension("promisor"))?.is_some()
@@ -1275,7 +1332,7 @@ impl<H: HashKind> ReplacementProof<'_, H> {
                 if copies.iter().any(|(path, stamp)| !stamp.matches(path)) {
                     return Err(Error::invalid("replacement changed during repack"));
                 }
-                (*packs, *published, *chain)
+                (*packs, *published, chain.map(|c| c.stamp))
             }
             Self::Retained { packs, published } => (*packs, Some(*published), None),
         };

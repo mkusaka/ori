@@ -606,6 +606,28 @@ def check_retention(repo, tool):
             assert not list((repo.root / '.git/objects/pack').glob('*.keep'))
 
 
+def check_repack_hook(repo, tool):
+    seed(repo)
+    git = repo.setup
+    blob = git('hash-object', '-w', '--stdin', data=b'old child').strip()
+    tree = git('mktree', data=b'100644 blob ' + blob + b'\tfile\n').strip()
+    old = git('hash-object', '-w', '--stdin', data=b'discard').strip()
+    new = git('hash-object', '-w', '--stdin', data=b'new').strip()
+    root = repo.root / '.git/objects'
+    for oid in (blob, tree, old, new):
+        when = int(time()) + (1000 if oid == new else -2000)
+        os.utime(root / oid[:2].decode() / oid[2:].decode(), (when, when))
+    cmd = ['repack', '--cruft', '--cruft-expiration=now', '-d']
+    assert repo.call(tool, ['-c', 'gc.recentObjectsHook=exit 1', *cmd])[0]
+    assert not list((root / 'pack').glob('*.pack'))
+    for opts, expected in [(['-c', 'gc.recentObjectsHook=echo ' + tree.decode()], {blob, tree, new}), ([], {new})]:
+        candidate(repo, tool, *opts, *cmd)
+        table, = (root / 'pack').glob('*.mtimes')
+        rows = git('show-index', data=table.with_suffix('.idx').read_bytes()).splitlines()
+        assert {row.split()[1] for row in rows} == expected
+        git('fsck', '--full')
+
+
 def check_recent_hook(repo, tool):
     seed(repo)
     git = repo.setup
@@ -649,6 +671,53 @@ def check_gc_archive_refusal(repo, tool):
     assert int.from_bytes(table.read_bytes()[12:16], 'big') == 1500000000
     assert victim.encode() not in objects(repo) and git('cat-file', 'blob', oid) == b'archive me'
     git('fsck', '--full')
+
+
+def check_boundary(repo, tool, case):
+    seed(repo)
+    git = repo.setup
+    repo.write('a', b'second')
+    git('commit', '-qam', 'second')
+    git('config', 'uploadpack.allowFilter', 'true')
+    partial = case == 'prune-partial'
+    git('clone', '-q', '--no-checkout', '--filter=blob:none' if partial else '--depth=1', repo.root.as_uri(), '../copy')
+    repo.env['GIT_NO_LAZY_FETCH'] = '1'
+    copy = repo.base / 'copy'
+    prefix = ['-C', str(copy)]
+    inventory = [*prefix, 'rev-list', '--objects', '--all', '--missing=print']
+    before = git(*inventory)
+    if partial:
+        assert sum(line.startswith(b'?') for line in before.splitlines()) == 2
+    else:
+        assert (copy / '.git/shallow').read_bytes() == git('rev-parse', 'HEAD')
+    oid = git(*prefix, 'hash-object', '-w', '--stdin', data=b'expire me').strip().decode()
+    cmd = [*prefix, 'prune', '--expire=now']
+    if partial:
+        cmd.append('--exclude-promisor-objects')
+    for mode in ('--full', '--connectivity-only'):
+        candidate(repo, tool, *prefix, 'fsck', mode)
+    code, out, err = repo.call(tool, [*cmd, '-n'])
+    assert code == 0 and oid.encode() in out, (code, out, err)
+    git(*prefix, 'cat-file', '-e', oid)
+    candidate(repo, tool, *cmd)
+    assert repo.call(repo.git, [*prefix, 'cat-file', '-e', oid])[0] != 0
+    assert git(*inventory) == before
+    git(*prefix, 'fsck', '--full')
+    candidate(repo, tool, *prefix, 'fsck', '--full')
+    # Missing history without its boundary evidence must block expiration.
+    if partial:
+        marker, = (copy / '.git/objects/pack').glob('*.promisor')
+    else:
+        marker = copy / '.git/shallow'
+    if not partial:
+        marker.write_bytes(marker.read_bytes() + b'\n')
+        assert repo.call(tool, [*prefix, 'fsck', '--full'])[0] != 0
+        assert repo.call(tool, cmd)[0] != 0
+    marker.unlink()
+    git(*prefix, 'hash-object', '-w', '--stdin', data=b'expire me')
+    assert repo.call(tool, [*prefix, 'fsck', '--full'])[0] != 0
+    assert repo.call(tool, cmd)[0] != 0
+    git(*prefix, 'cat-file', '-e', oid)
 
 
 def check_gc_retain(repo, tool, case):
@@ -1099,6 +1168,24 @@ def check_filter_options(repo, tool):
     assert code and not out and b'referenced by the current index' in err, err
 
 
+def check_gc_filter(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('clone', '--bare', '--no-local', '.', '../bare')
+    base = ['-C', '../bare']
+    candidate(repo, tool, *base, '-c', 'gc.cruftPacks=false', 'gc')
+    directory = repo.base / 'bare/objects/pack'
+    assert len(list(directory.glob('*.pack'))) == 1
+    candidate(repo, tool, *base, '-c', 'gc.repackFilter=blob:none', '-c', 'repack.writeBitmaps=false',
+              '-c', 'gc.cruftPacks=false', 'gc')
+    kinds = []
+    for idx in directory.glob('*.idx'):
+        kinds.append({line.split()[1] for line in git(*base, 'verify-pack', '-v', str(idx)).splitlines()
+                      if len(line.split()[0]) == hashlib.new(repo.algo).digest_size * 2})
+    assert len(kinds) == 2 and {b'blob'} in kinds and {b'commit', b'tree'} in kinds, kinds
+    git(*base, 'fsck', '--full')
+
+
 def check_filter_preflight(repo, tool):
     seed(repo)
     repo.setup('repack', '-adn')
@@ -1144,6 +1231,42 @@ def check_pack_follow(repo, tool):
     assert pack_members(repo, tool, '--stdin-packs=follow', data=line) == sorted([blob, tree.strip()])
     assert pack_members(repo, tool, '--stdin-packs=follow', data=b'!'+line) == [blob]
     assert not pack_members(repo, tool, '--stdin-packs=follow', data=b'^'+line)
+
+
+def check_existing_bitmap(repo, tool, case):
+    seed(repo)
+    git = repo.setup
+    pack = repo.root / '.git/objects/pack'
+    cmd = ['repack', '--write-midx=incremental', '--write-bitmap-index']
+    if case == 'kept-layer':
+        git('repack', '-d')
+        next(pack.glob('*.pack')).with_suffix('.keep').touch()
+        cmd.extend(['-d', '--geometric=2'])
+    else:
+        git('hash-object', '-w', '--stdin', data=b'cruft\n')
+        git('repack', '--cruft', '-d')
+    repo.write('b', b'cruft\n')
+    git('add', 'b')
+    git('commit', '-qm', 'second')
+    git('repack', '-d')
+    before = {p: p.stat().st_ino for p in pack.glob('pack-*')}
+    candidate(repo, tool, *cmd)
+    assert before == {p: p.stat().st_ino for p in pack.glob('pack-*')}
+    git('multi-pack-index', 'verify')
+    git('rev-list', '--test-bitmap', 'HEAD')
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+
+
+def check_append_bitmap(repo, tool):
+    seed(repo)
+    chain = repo.root / '.git/objects/pack/multi-pack-index.d/multi-pack-index-chain'
+    for i in range(2):
+        repo.setup('commit', '--allow-empty', '-qm', str(i))
+        candidate(repo, tool, 'repack', '--write-midx=incremental', '--write-bitmap-index')
+        assert len(chain.read_text().splitlines()) == i + 1
+        repo.setup('multi-pack-index', 'verify')
+        repo.setup('rev-list', '--test-bitmap', 'HEAD')
+        candidate(repo, tool, 'multi-pack-index', 'verify')
 
 
 def check_repack_append(repo, tool):
@@ -1289,6 +1412,37 @@ def check_standalone_index(repo, tool):
         assert answers[3][0] == (0 if repo.algo == 'sha1' else 128)
         results.append(answers)
     assert results[0] == results[1]
+
+
+def check_pack_v3(repo, tool):
+    seed(repo)
+    git = repo.setup
+    git('bundle', 'create', 'test.bundle', '--all')
+    header, pack = (repo.root / 'test.bundle').read_bytes().split(b'\n\n', 1)
+    width = hashlib.new(repo.algo).digest_size
+    body = b'PACK' + (3).to_bytes(4, 'big') + pack[8:-width]
+    pack = body + hashlib.new(repo.algo, body).digest()
+    count = int.from_bytes(body[8:12], 'big')
+    assert repo.call(tool, ['index-pack', '--stdin', '--pack_header=3,' + str(count)], pack[12:])[0] == 0
+    idx, = (repo.root / '.git/objects/pack').glob('*.idx')
+    assert idx.with_suffix('.pack').read_bytes() == pack
+    git('prune-packed')
+    candidate(repo, tool, 'verify-pack', '-v', str(idx))
+    candidate(repo, tool, 'fsck', '--full')
+    git('verify-pack', str(idx))
+    candidate(repo, tool, 'multi-pack-index', 'write', '--bitmap')
+    candidate(repo, tool, 'multi-pack-index', 'verify')
+    for exe in (tool, repo.git):
+        candidate(repo, exe, 'rev-list', '--test-bitmap', 'HEAD')
+    code, output, err = repo.call(tool, ['pack-objects', '--stdout', '--all'])
+    assert code == 0 and output.startswith(b'PACK'), err
+    git('index-pack', '--stdin', data=output)
+    (repo.root / 'test.bundle').write_bytes(header + b'\n\n' + pack)
+    git('init', '-q', '--bare', '--object-format=' + repo.algo, '../receiver')
+    candidate(repo, tool, '-C', '../receiver', 'bundle', 'unbundle', str(repo.root / 'test.bundle'))
+    git('-C', '../receiver', 'cat-file', '-e', git('rev-parse', 'HEAD').strip().decode())
+    bad = body[:4] + (4).to_bytes(4, 'big') + body[8:]
+    assert repo.call(tool, ['index-pack', '--stdin'], bad + hashlib.new(repo.algo, bad).digest())[0] != 0
 
 
 def check_pack_damage(repo, tool):
@@ -1860,14 +2014,22 @@ def main():
                   'layer-bitmap',
                   'tree-checkout',
                   'cruft-input',
+                  'gc-filter',
+                  'kept-layer',
+                  'cruft-layer',
+                  'append-bitmap',
                   'repack-append',
                   'standalone-index',
+                  'pack-v3',
                   'pack-damage',
                   'cruft-options',
                   'cruft-split',
                   'cruft-refresh',
+                  'repack-hook',
                   'recent-hook',
                   'gc-archive-refusal',
+                  'prune-shallow',
+                  'prune-partial',
                   'gc-shallow',
                   'gc-partial',
                   'gc-sequencer'])
@@ -1891,6 +2053,8 @@ def main():
                 check_tree_checkout(repo, args.fori.resolve())
             elif case == 'standalone-index':
                 check_standalone_index(repo, args.fori.resolve())
+            elif case == 'pack-v3':
+                check_pack_v3(repo, args.fori.resolve())
             elif case == 'pack-damage':
                 check_pack_damage(repo, args.fori.resolve())
             elif case == 'cruft-split':
@@ -1903,6 +2067,12 @@ def main():
                 check_wire_filters(repo, args.fori.resolve())
             elif case == 'pack-follow':
                 check_pack_follow(repo, args.fori.resolve())
+            elif case == 'gc-filter':
+                check_gc_filter(repo, args.fori.resolve())
+            elif case in ('kept-layer', 'cruft-layer'):
+                check_existing_bitmap(repo, args.fori.resolve(), case)
+            elif case == 'append-bitmap':
+                check_append_bitmap(repo, args.fori.resolve())
             elif case == 'repack-append':
                 check_repack_append(repo, args.fori.resolve())
             elif case == 'incremental-midx':
@@ -1960,10 +2130,14 @@ def main():
                 check_batches(repo, args.fori.resolve())
             elif case == 'cruft-refresh':
                 check_cruft_refresh(repo, args.fori.resolve())
+            elif case == 'repack-hook':
+                check_repack_hook(repo, args.fori.resolve())
             elif case == 'recent-hook':
                 check_recent_hook(repo, args.fori.resolve())
             elif case == 'gc-archive-refusal':
                 check_gc_archive_refusal(repo, args.fori.resolve())
+            elif case in ('prune-shallow', 'prune-partial'):
+                check_boundary(repo, args.fori.resolve(), case)
             elif case in ('gc-shallow', 'gc-partial', 'gc-sequencer'):
                 check_gc_retain(repo, args.fori.resolve(), case)
             elif case == 'operation-ages':

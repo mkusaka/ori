@@ -713,12 +713,9 @@ fn check<H: HashKind>(ctx: &mut Context<'_>, opts: Options, tips: &[&[u8]]) -> R
     let mut policy = Fsck::default();
     policy.modules = Some(crate::index_pack::modules);
     policy.configure::<H>(FsckScope::Local, &ctx.cwd, ctx.repo.config.entries().map(|(_, key, value)| (key, value)))?;
-    let mut shallow = HashSet::new();
-    if let Some(data) = optional(&ctx.repo.layout.common_dir.join("shallow"))? {
-        for line in data.split(|&b| b == b'\n').filter(|line| !line.is_empty()) {
-            shallow.insert(Id::<H>::parse(line)?);
-        }
-    }
+    let shallow = crate::transfer::shallow::read::<H>(&ctx.repo.layout.common_dir.join("shallow"))?
+        .into_iter()
+        .collect::<HashSet<_>>();
     let dirs = worktrees(&ctx.repo.layout)?;
     let mut snapshot = Vec::new();
     let mut inventory = Inventory { labels: opts.name_objects.then(labels::Labels::default), ..Inventory::default() };

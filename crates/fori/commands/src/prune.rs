@@ -1,10 +1,10 @@
 //! Stored reachability, independent of revision display, grafts or replace refs.
 use crate::prune_packed::Stamp;
 use crate::{Context, ExitStatus, count_objects, fsck, prune_packed, revision};
-use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
+use fori_core::{Error, FileMode, Format, HashKind, Id, Lock, ObjectKind, Result, Sha1, Sha256};
 use fori_history::Graph;
 use fori_odb::{ObjectStore, PackIndex};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, Read, Write};
@@ -111,7 +111,7 @@ pub(super) fn mark_for_pack<H: HashKind>(
     {
         // Even a checksummed graph can have wrong links. Never let a
         // graph shortcut omit a single member of the retiring pack.
-        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph));
+        let attempt = expand(store, roots.clone(), seen, verified, Some(&graph), None);
         drop(graph);
         if let Ok(ids) = attempt
             && seen.len() >= index.count()
@@ -120,12 +120,12 @@ pub(super) fn mark_for_pack<H: HashKind>(
             ids
         } else {
             seen.clear();
-            expand(store, roots, seen, verified, None)?
+            expand(store, roots, seen, verified, None, None)?
         }
     } else {
-        expand(store, roots, seen, verified, None)?
+        expand(store, roots, seen, verified, None, None)?
     };
-    for id in expand(store, operations, seen, verified, None)? {
+    for id in expand(store, operations, seen, verified, None, None)? {
         seen.remove(&id);
     }
     Ok(ids)
@@ -209,7 +209,13 @@ pub(super) fn mark<H: HashKind>(
     pending: Vec<Id<H>>,
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    expand(store, pending, seen, None, None)
+    expand(store, pending, seen, None, None, None)
+}
+
+#[derive(Default)]
+struct Boundaries<H: HashKind> {
+    shallow: BTreeSet<Id<H>>,
+    promisor: HashSet<Id<H>>,
 }
 
 fn expand<H: HashKind>(
@@ -218,6 +224,7 @@ fn expand<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     verified: Option<&PackIndex<H>>,
     graph: Option<&Graph<H>>,
+    boundaries: Option<&Boundaries<H>>,
 ) -> Result<Vec<Id<H>>> {
     let mut reader = store.reader();
     let mut bytes = Vec::new();
@@ -254,7 +261,24 @@ fn expand<H: HashKind>(
             if kind != actual {
                 return Err(Error::corrupt("object type changed while marking"));
             }
-            fsck::links(kind, &bytes, false, |child, _| pending.push(child))?;
+            let mut error = None;
+            fsck::links(kind, &bytes, false, |child, expected| {
+                // A boundary excuses a missing edge, never a locally stored dependency.
+                if boundaries.is_some_and(|b| {
+                    b.promisor.contains(&id)
+                        || kind == ObjectKind::Commit && expected == ObjectKind::Commit && b.shallow.contains(&id)
+                }) {
+                    match store.contains(&child) {
+                        Ok(true) => (),
+                        Ok(false) => return,
+                        Err(err) => error = Some(err),
+                    }
+                }
+                pending.push(child);
+            })?;
+            if let Some(err) = error {
+                return Err(err);
+            }
         }
     }
     Ok(order)
@@ -304,8 +328,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--verbose" => opts.verbose = true,
             b"--no-verbose" => opts.verbose = false,
             b"--progress" | b"--no-progress" => (),
-            // The layout preflight rejects partial stores for either value.
-            // In a complete store there are no promised links to exclude.
+            // Never fetch promised links. Protect all locally present descendants.
             b"--exclude-promisor-objects" | b"--no-exclude-promisor-objects" => (),
             b"--no-expire" => opts.expiry = 0,
             b"--expire" => {
@@ -331,7 +354,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value => opts.tips.push(value),
         }
     }
-    check_layout(ctx, true)?;
+    standalone_layout(ctx)?;
     let (dry, report) = (opts.dry, opts.dry || opts.verbose);
     // Without an age cutoff a temporary file could still be in use.
     let temporary = if opts.expiry == u64::MAX {
@@ -367,6 +390,30 @@ pub(super) fn retain_all(ctx: &Context<'_>) -> Result<bool> {
     if fsck::has_promisor(ctx)? || Stamp::get(&layout.common_dir.join("shallow"))?.is_some() {
         return Ok(true);
     }
+    sequencing(ctx)
+}
+
+pub(super) fn check_promisor<H: HashKind>(ctx: &Context<'_>) -> Result<bool> {
+    if !fsck::has_promisor(ctx)? {
+        return Ok(false);
+    }
+    for pack in prune_packed::catalogs::<H>(&ctx.repo.layout.objects_dir.join("pack"))? {
+        if Stamp::get(&pack.path.with_extension("promisor"))?.is_some() {
+            return Ok(true);
+        }
+    }
+    Err(Error::unsupported("promisor configuration without a marked pack"))
+}
+
+fn standalone_layout(ctx: &Context<'_>) -> Result<()> {
+    if ctx.repo.layout.precious_objects || sequencing(ctx)? {
+        return Err(Error::unsupported("prune with protected objects"));
+    }
+    Ok(())
+}
+
+fn sequencing(ctx: &Context<'_>) -> Result<bool> {
+    let layout = &ctx.repo.layout;
     // A sequencer todo may contain abbreviated IDs. Do not prune based on
     // an incomplete reconstruction of those operations.
     for dir in fsck::worktrees(layout)? {
@@ -381,7 +428,7 @@ pub(super) fn retain_all(ctx: &Context<'_>) -> Result<bool> {
 
 // Unlike a hooks-directory event, this is a multivalued configuration
 // command whose stdout is a list of roots. Fail before any expiration.
-fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
+pub(super) fn recent<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>) -> Result<Vec<Id<H>>> {
     let mut ids = Vec::new();
     for (_, key, value) in ctx.repo.config.entries() {
         if key != b"gc.recentobjectshook" {
@@ -462,6 +509,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
     let root = store.dirs().next().ok_or_else(|| Error::invalid("missing object directory"))?;
     crate::refs::verify_stores::<H>(ctx, false)?;
     let mut pending = roots(ctx, &store)?;
+    let shallow = ctx.repo.layout.common_dir.join("shallow");
+    let prior = Stamp::get(&shallow)?;
+    let partial = check_promisor::<H>(ctx)?;
+    let mut boundaries = Boundaries::<H>::default();
+    if prior.is_some() {
+        boundaries.shallow.extend(crate::transfer::shallow::read::<H>(&shallow)?);
+    }
     if opts.expiry == 0 && opts.tips.is_empty() {
         return prune_packed::duplicates::<H>(ctx, opts.dry);
     }
@@ -513,9 +567,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
                 }
             }
         }
-        for pack in packs {
+        for mut pack in packs {
+            let promised = partial && Stamp::get(&pack.path.with_extension("promisor"))?.is_some();
+            if promised {
+                pack.verify()?;
+            }
             for row in 0..pack.catalog.count() {
-                pending.push(pack.catalog.id(row)?);
+                let id = pack.catalog.id(row)?;
+                if promised {
+                    boundaries.promisor.insert(id);
+                }
+                pending.push(id);
             }
         }
         count_objects::loose_files::<H>(dir, |path, id| {
@@ -528,7 +590,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         })?;
     }
     let mut live = HashSet::new();
-    mark(&store, pending, &mut live)?;
+    let walk = |pending, seen: &mut HashSet<_>| expand(&store, pending, seen, None, None, Some(&boundaries));
+    walk(pending, &mut live)?;
     let mut path = PathBuf::new();
     let mut victims = Vec::new();
     for id in ordered {
@@ -538,19 +601,24 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         let Some(stamp) = possible.remove(&id) else { continue };
         loose_path(root, id, &mut path)?;
         if !stamp.matches(&path) || !available(&path) {
-            mark(&store, vec![id], &mut live)?;
+            walk(vec![id], &mut live)?;
             continue;
         }
         if let Some(kind) = prune_packed::inspect_candidate(&store, &path, &id)? {
             victims.push((id, stamp, kind));
         } else {
-            mark(&store, vec![id], &mut live)?;
+            walk(vec![id], &mut live)?;
         }
     }
     // Catch references, reflogs and staged entries that appeared during the
     // physical scan before making the first change.
-    check_layout(ctx, true).map_err(|_| Error::invalid("reachability changed during prune"))?;
-    mark(&store, roots(ctx, &store)?, &mut live)?;
+    if horizon.is_some() { check_layout(ctx, true) } else { standalone_layout(ctx) }
+        .map_err(|_| Error::invalid("reachability changed during prune"))?;
+    let _guard = if prior.is_some() && !opts.dry { Some(Lock::take(&shallow, FileMode::Normal)?) } else { None };
+    if Stamp::get(&shallow)? != prior {
+        return Err(Error::invalid("shallow boundary changed"));
+    }
+    walk(roots(ctx, &store)?, &mut live)?;
     victims.retain(|(id, _, _)| !live.contains(id));
     let order = if opts.dry { Vec::new() } else { removal_order(&store, &victims)? };
     // Keep Git's enumeration order for reporting, independent of unlink order.
@@ -591,9 +659,27 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>, horizon: Optio
         {
             return Err(Error::invalid("gc archive changed during expiration"));
         }
+        if prior.is_some() && Stamp::get(&shallow)? != prior {
+            return Err(Error::invalid("shallow boundary changed"));
+        }
         touched.unlink(&path).map_err(|e| Error::io("prune loose object", &path, e))?;
     }
     touched.finish();
+    // Only drop the file when every boundary was actually removed by this prune.
+    if !opts.dry
+        && !boundaries.shallow.is_empty()
+        && victims.iter().filter(|v| boundaries.shallow.contains(&v.0)).count() == boundaries.shallow.len()
+    {
+        let fresh = ctx.objects::<H>()?;
+        for id in &boundaries.shallow {
+            if fresh.contains(id)? {
+                return Ok(ExitStatus::Success);
+            }
+        }
+        if Stamp::get(&shallow)? == prior {
+            fs::remove_file(&shallow).map_err(|e| Error::io("prune shallow", &shallow, e))?;
+        }
+    }
     prune_packed::duplicates::<H>(ctx, opts.dry)
 }
 

@@ -645,6 +645,59 @@ def geometric_named(r):
     check(r.oid('peer') == r.oid(), 'lost concurrent reference')
 
 
+@case('tip-absorb')
+@case('tip-survivor')
+@case('tip-bitmap')
+@case('tip-cleanup')
+def tip_compact(r):
+    r.git('repack -ad')
+    base, = r.packs.glob('*.pack')
+    write = 'multi-pack-index write --incremental --bitmap'
+    r.git(write)
+    chain = r.packs / 'multi-pack-index.d/multi-pack-index-chain'
+    keep = None
+    for name in ('three', 'four', 'five'):
+        r.commit(name)
+        checksum = r.git('pack-objects --revs .git/objects/pack/pack', b'HEAD\n^HEAD^\n').decode()
+        if name == 'three':
+            keep = r.packs / f'pack-{checksum}.pack'
+            keep.with_suffix('.keep').touch()
+    r.git('prune-packed')
+    r.git('multi-pack-index write --incremental')
+    layers = chain.read_text().splitlines()
+    check(len(layers) == 2, 'expected two layers')
+    tip = chain.with_name('multi-pack-index-' + layers[-1] + '.midx')
+    before = {p: p.stat().st_ino for p in r.packs.glob('*.pack')}
+    cmd = '-c repack.midxNewLayerThreshold=2 repack -dn --geometric=2 --write-midx=incremental --write-bitmap-index'
+    conflict = r.name != 'tip-absorb' and r.exe != GIT
+    receipts = {}
+
+    def peer():
+        current, = chain.read_text().splitlines()
+        check(current not in layers, 'did not absorb base')
+        r.git('multi-pack-index verify')
+        r.git('rev-list --test-bitmap HEAD')
+        if not conflict:
+            return
+        path = {'tip-survivor': keep.with_suffix('.idx'), 'tip-cleanup': tip,
+                'tip-bitmap': chain.with_name('multi-pack-index-' + current + '.bitmap')}[r.name]
+        tmp = r.base / 'replacement'
+        shutil.copyfile(path, tmp)
+        tmp.replace(path)
+        receipts[path] = path.stat().st_ino
+
+    r.overlap(cmd, 'after-rename multi-pack-index-chain', 'branch peer HEAD', pause_candidate=True,
+              receipt=peer, success=(not conflict, True))
+    for path in (base, keep):
+        check(path.stat().st_ino == before[path], 'changed surviving pack')
+    if conflict:
+        check(all(p.exists() for p in before), 'retired inputs despite changed publication')
+        check(all(p.stat().st_ino == ino for p, ino in receipts.items()), 'lost peer replacement')
+    elif r.exe != GIT:
+        check(not tip.exists() and len(list(r.packs.glob('*.pack'))) == 3, 'stale bare tip or old packs')
+    r.git('rev-list --test-bitmap HEAD')
+
+
 @case('tip-rollup')
 @case('tip-chain')
 @case('tip-layer')
@@ -1222,6 +1275,39 @@ def prune(r):
         r.overlap('prune --expire=now', 'after-unlink ' + path, 'hash-object -w --stdin',
                   pause_candidate=True, other_input=b'receipt')
     r.expect(r.git('cat-file blob ' + blob) == b'receipt', 'LOST blob ' + blob)
+
+
+@case('prune-shallow')
+@case('prune-shallow-peer')
+@case('prune-promisor')
+def prune_boundary(r):
+    partial = r.name == 'prune-promisor'
+    if partial:
+        r.git('repack -ad')
+        r.git('config remote.origin.promisor true')
+        pack, = r.packs.glob('*.pack')
+        pack.with_suffix('.promisor').touch()
+    oid = r.git('commit-tree HEAD^{tree}', b'orphan').decode()
+    shallow = r.dot / 'shallow'
+    if not partial:
+        shallow.write_text(oid + '\n')
+    cmd = 'prune --expire=now' + (' --exclude-promisor-objects' if partial else '')
+    check(oid.encode() in r.run(cmd + ' -n', exe=r.exe).stdout, 'dry run omitted orphan')
+    replace = r.name == 'prune-shallow-peer' and r.exe != GIT
+
+    def peer():
+        if replace:
+            new = r.base / 'new'
+            new.write_text(r.b + '\n')
+            new.replace(shallow)
+
+    r.overlap(cmd, 'after-unlink ' + oid[2:], 'branch peer', pause_candidate=True, receipt=peer)
+    check(r.run('cat-file -e ' + oid).returncode, 'orphan survived')
+    if replace:
+        check(shallow.read_text().strip() == r.b, 'removed a peer boundary')
+        shallow.unlink()
+    else:
+        check(not shallow.exists(), 'stale shallow file')
 
 
 @case('gc-roots')
