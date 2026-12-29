@@ -141,30 +141,35 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     let policy = working::policy(ctx)?;
     let timestamp = base.timestamp();
     let mut names = std::collections::HashSet::new();
+    let mut links = Vec::new();
     for (from, dest) in &selected {
         if let Some(rules) = &rules
             && !sparse::outside(&base, rules, from, dest)?.is_empty()
         {
             return Err(Error::unsupported("batch move outside sparse checkout"));
         }
+        if !names.insert(dest.to_ascii_lowercase()) || !names.insert(from.to_ascii_lowercase()) {
+            return Err(Error::unsupported("overlapping batch move"));
+        }
         let src = work_path::parent(root, from)?;
         let dst = work_path::destination(root, dest, from)?;
         let original = cleaner.stat(from)?.ok_or_else(|| Error::invalid("bad source"))?;
         let existing = cleaner.stat(dest)?;
-        if existing.is_some() && !opts.force {
+        let directory = original.mode & 0o170000 == 0o040000;
+        if existing.is_some() && (!opts.force || directory) {
             return Err(Error::invalid("destination exists"));
         }
-        if !names.insert(dest.to_ascii_lowercase()) || !names.insert(from.to_ascii_lowercase()) {
-            return Err(Error::unsupported("overlapping batch move"));
-        }
-        if original.mode & 0o170000 == 0o040000 {
-            if existing.is_some() || !directory_updates(ctx, &base, from, dest, &mut edits)?.is_empty() {
-                return Err(Error::unsupported("batch move over directory or with submodules"));
+        let entry = base.index.cursor().get(from, 0)?;
+        if directory {
+            if entry.is_some_and(|e| e.mode == 0o160000) {
+                links.push((from.to_vec(), dest.clone()));
+            } else {
+                links.extend(directory_updates(ctx, &base, from, dest, &mut edits)?);
             }
             moves.push((src, dst, original, dest, None, existing));
             continue;
         }
-        let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;
+        let entry = entry.ok_or_else(|| Error::invalid("not under version control"))?;
         if !matches!(original.mode & 0o170000, 0o100000 | 0o120000)
             || original.nlink != 1
             || entry.mode == 0o160000
@@ -183,25 +188,21 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
         moves.push((src, dst, original, dest, Some((entry.stat, clean)), existing));
     }
     if opts.dry || opts.verbose {
-        for ((from, dest), (_, _, _, _, _, existing)) in selected.iter().zip(&moves) {
-            if opts.dry {
-                ctx.out
-                    .write_all(&[b"Checking rename of '".as_slice(), from, b"' to '", dest, b"'\n"].concat())
-                    .map_err(output_error)?;
-            }
+        for ((_, dest), (_, _, _, _, _, existing)) in selected.iter().zip(&moves) {
             if opts.verbose && existing.is_some() {
                 eprintln!("warning: overwriting '{}'", String::from_utf8_lossy(dest));
             }
         }
-        for (from, dest) in &selected {
-            ctx.out.write_all(&[b"Renaming ".as_slice(), from, b" to ", dest, b"\n"].concat()).map_err(output_error)?;
-        }
+        describe(ctx.out, &base, &selected, opts.dry)?;
         if opts.dry {
             return Ok(ExitStatus::Success);
         }
     }
     working::preflight_racy(&base, &mut cleaner)?;
     drop(cleaner);
+    if collapsed && !links.is_empty() {
+        return Err(Error::unsupported("sparse submodule move"));
+    }
     // Expansion repairs an invalid pre-move TREE too. Keep those objects
     // private until the replacement index is checked under the lock.
     let objects;
@@ -244,8 +245,10 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
     let result = if collapsed {
         let rules = rules.ok_or_else(|| Error::unsupported("inactive sparse index"))?;
         edits.sparse_reset(ctx, base, |dir| !rules.includes(dir), apply)
-    } else {
+    } else if links.is_empty() {
         working::LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?.publish_paths(ctx, apply)
+    } else {
+        crate::submodule::move_link(ctx, base, edits, &links, apply).map(|_| ())
     };
     result.inspect_err(|_| {
         for (_, dest) in &selected[..moved] {
@@ -253,6 +256,35 @@ fn moves<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, sources: &[Vec<u8>]
         }
     })?;
     Ok(ExitStatus::Success)
+}
+
+// The top-level operands precede all their index descendants in both passes.
+fn describe<H: HashKind>(
+    out: &mut dyn std::io::Write,
+    base: &Snapshot<H>,
+    selected: &[(&[u8], Vec<u8>)],
+    dry: bool,
+) -> Result<()> {
+    for checking in [true, false] {
+        if checking && !dry {
+            continue;
+        }
+        let mut line = |from: &[u8], dest: &[u8], suffix: &[u8]| {
+            let (start, middle, end): (&[u8], &[u8], &[u8]) =
+                if checking { (b"Checking rename of '", b"' to '", b"'\n") } else { (b"Renaming ", b" to ", b"\n") };
+            out.write_all(&[start, from, middle, dest, suffix, end].concat()).map_err(output_error)
+        };
+        for (from, dest) in selected {
+            line(from, dest, b"")?;
+        }
+        for (from, dest) in selected {
+            for pos in base.index.directory(from) {
+                let path = base.index.path(base.index.slot(pos).ok_or_else(|| Error::corrupt("move source"))?)?;
+                line(path, dest, &path[from.len()..])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 // A directory changes names once on disk. Keep every staged blob (and
@@ -342,9 +374,6 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let stat =
         fs::statat(&src.dir, src.leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| Error::io("stat", src.leaf, e.into()))?;
     let directory = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
-    if directory && (opts.verbose || opts.force) {
-        return Err(Error::unsupported("directory move with options"));
-    }
     if !directory && !matches!(FileType::from_raw_mode(stat.st_mode), FileType::RegularFile | FileType::Symlink) {
         return Err(Error::unsupported("move special file"));
     }
@@ -383,7 +412,8 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             }
         }
         Ok(s)
-            if opts.force
+            if !directory
+                && opts.force
                 && matches!(FileType::from_raw_mode(s.st_mode), FileType::RegularFile | FileType::Symlink) => {}
         Ok(_) => return Err(Error::invalid("destination exists")),
         Err(Errno::NOENT) => (),
@@ -420,43 +450,26 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
             }
             fori_core::check_interrupt();
             crate::effects::claim::move_new_at(&src.dir, src.leaf.as_ref(), &dst.dir, dst.leaf.as_ref())
-                .map_err(|e| Error::io("rename", src.leaf, e.into()))
+                .map_err(|e| Error::io("rename", src.leaf, e.into()))?;
+            Ok(Vec::new())
         };
         let mut updates = working::Updates::for_image(&base);
-        if base.index.cursor().get(from, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+        let links = if base.index.cursor().get(from, 0)?.is_some_and(|entry| entry.mode == 0o160000) {
+            vec![(from.to_vec(), dest.clone())]
+        } else {
+            directory_updates(ctx, &base, from, &dest, &mut updates)?
+        };
+        if opts.dry || opts.verbose {
+            describe(ctx.out, &base, &[(from, dest.clone())], opts.dry)?;
             if opts.dry {
-                ctx.out
-                    .write_all(
-                        &[
-                            b"Checking rename of '".as_slice(),
-                            from,
-                            b"' to '",
-                            &dest,
-                            b"'\nRenaming ",
-                            from,
-                            b" to ",
-                            &dest,
-                            b"\n",
-                        ]
-                        .concat(),
-                    )
-                    .map_err(output_error)?;
                 return Ok(ExitStatus::Success);
             }
-            return crate::submodule::move_link(ctx, base, updates, &[(from.to_vec(), dest.clone())], rename);
         }
-        if opts.dry {
-            return Err(Error::unsupported("directory move dry run"));
-        }
-        let links = directory_updates(ctx, &base, from, &dest, &mut updates)?;
         if !links.is_empty() {
             return crate::submodule::move_link(ctx, base, updates, &links, rename);
         }
         let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
-        checked.publish_paths(ctx, || {
-            rename()?;
-            Ok(Vec::new())
-        })?;
+        checked.publish_paths(ctx, rename)?;
         return Ok(ExitStatus::Success);
     }
     let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;

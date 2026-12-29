@@ -222,7 +222,7 @@ fn ignore(pattern: &[u8]) -> Result<regex::bytes::Regex> {
         .map_err(|_| Error::invalid(format!("invalid regex given to -I: {text}")))
 }
 
-fn score(bytes: &[u8]) -> Result<u16> {
+pub(crate) fn score(bytes: &[u8]) -> Result<u16> {
     if bytes.is_empty() {
         return Ok(MAX_SCORE / 2);
     }

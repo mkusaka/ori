@@ -103,7 +103,7 @@ impl<'a> Options<'a> {
             Some(Mode::Object) => b"%(objectname)",
         });
         let fields = format::parse(raw).map_err(|_| Error::invalid("invalid ls-tree format"))?;
-        if fields.iter().any(|f| matches!(f, Field::Stage)) {
+        if fields.iter().any(|f| matches!(f, Field::Stage | Field::Eol(_))) {
             return Err(Error::invalid("invalid ls-tree field"));
         }
         Ok(fields)
@@ -305,7 +305,7 @@ impl<H: HashKind> Listing<'_, H> {
                         fori_diff::quote_path(line, path, self.high);
                     }
                 }
-                Field::Stage => return Err(Error::invalid("invalid ls-tree field")),
+                Field::Stage | Field::Eol(_) => return Err(Error::invalid("invalid ls-tree field")),
             }
         }
         line.push(if self.opts.zero { 0 } else { b'\n' });

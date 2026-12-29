@@ -212,7 +212,13 @@ fn report(
             b"--no-ahead-behind" => ahead_behind = Some(false),
             b"--no-renames" => opts.renames.mode = crate::diff_tree::options::Detection::Off,
             b"--renames" | b"--find-renames" | b"-M" => {
-                opts.renames.mode = crate::diff_tree::options::Detection::Renames
+                opts.renames.mode = crate::diff_tree::options::Detection::Renames;
+                opts.renames.minimum = 0;
+            }
+            flag if flag.starts_with(b"--find-renames=") || flag.starts_with(b"-M") => {
+                opts.renames.mode = crate::diff_tree::options::Detection::Renames;
+                opts.renames.minimum =
+                    crate::diff_tree::options::score(flag.strip_prefix(b"--find-renames=").unwrap_or(&flag[2..]))?;
             }
             b"--branch" | b"-b" => branch = Some(true),
             b"--no-branch" => branch = Some(false),

@@ -4,12 +4,13 @@ use signal_hook::{
     iterator::Signals,
     low_level,
 };
+use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 /// Finish the directory read before a migration can publish its next step.
 /// On Linux, ReadDir's destructor asserts on closedir EIO instead of returning it.
@@ -64,34 +65,81 @@ impl FileMode {
 }
 
 // Hold this mutex across creation and publication, never across writes or child calls.
-static LIVE: Mutex<Vec<OwnedFile>> = Mutex::new(Vec::new());
+static LIVE: LazyLock<Mutex<HashMap<u64, OwnedFile>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+// Keep ordinary admin moves recoverable without pinning a whole ref transaction.
+const PIN_LIMIT: usize = 8;
+
+struct Parent {
+    pin: Option<File>,
+    id: (u64, u64),
+}
+
+fn open_parent(path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, open};
+    // Creating and removing a name requires search permission, not a directory listing.
+    #[cfg(target_os = "macos")]
+    let search = OFlags::from_bits_retain(nix::libc::O_SEARCH as _);
+    #[cfg(not(target_os = "macos"))]
+    let search = OFlags::PATH;
+    Ok(open(path, search | OFlags::DIRECTORY | OFlags::CLOEXEC, Mode::empty())?.into())
+}
+
+fn identity(meta: fs::Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
 
 struct OwnedFile {
     path: Arc<Path>,
-    dev: u64,
-    ino: u64,
+    parent: Option<Parent>,
+    id: (u64, u64),
     editable: bool,
 }
 
 impl OwnedFile {
+    fn moved(&self) -> bool {
+        let Some(parent) = &self.parent else { return false };
+        !self.path.parent().is_some_and(|p| fs::metadata(p).is_ok_and(|m| identity(m) == parent.id))
+    }
+
     fn unlink(&self) -> io::Result<()> {
-        let stat = self.path.symlink_metadata()?;
-        if !self.editable && (stat.dev(), stat.ino()) != (self.dev, self.ino) {
+        use rustix::fs::{AtFlags, statat};
+        let Some(parent) = &self.parent else {
+            if identity(self.path.symlink_metadata()?) != self.id {
+                return Err(io::Error::other("file was replaced; leaving it in place"));
+            }
+            return fs::remove_file(&self.path);
+        };
+        let reopened;
+        let dir = match &parent.pin {
+            Some(dir) => dir,
+            None => {
+                reopened = open_parent(self.path.parent().ok_or_else(|| io::Error::other("missing lock directory"))?)?;
+                if identity(reopened.metadata()?) != parent.id {
+                    return Err(io::Error::other("lock directory moved; lock retained"));
+                }
+                &reopened
+            }
+        };
+        let leaf = self.path.file_name().ok_or_else(|| io::Error::other("missing lock name"))?;
+        let stat = statat(dir, leaf, AtFlags::SYMLINK_NOFOLLOW)?;
+        if (i128::from(stat.st_dev), stat.st_ino) != (i128::from(self.id.0), self.id.1)
+            && (!self.editable || self.moved())
+        {
             return Err(io::Error::other("file was replaced; leaving it in place"));
         }
-        fs::remove_file(&self.path)
+        Ok(rustix::fs::unlinkat(dir, leaf, AtFlags::empty())?)
     }
 
     fn cleanup(&self) {
         if let Err(e) = self.unlink()
-            && e.kind() != io::ErrorKind::NotFound
+            && (e.kind() != io::ErrorKind::NotFound || self.moved())
         {
             let _ = writeln!(io::stderr(), "warning: unable to remove '{}': {e}", self.path.display());
         }
     }
 }
 
-fn live() -> MutexGuard<'static, Vec<OwnedFile>> {
+fn live() -> MutexGuard<'static, HashMap<u64, OwnedFile>> {
     LIVE.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -101,7 +149,9 @@ pub fn broken_pipe() -> ! {
 
 fn terminate(sig: i32) -> ! {
     let files = live();
-    for file in files.iter().rev() {
+    let mut ordered: Vec<_> = files.iter().collect();
+    ordered.sort_unstable_by_key(|(id, _)| **id);
+    for (_, file) in ordered.into_iter().rev() {
         file.cleanup();
     }
     let _ = low_level::emulate_default_handler(sig);
@@ -147,7 +197,7 @@ fn listen() -> Result<()> {
 
 // Publication can accept a hook's replacement index; cleanup must not unlink a replacement.
 #[derive(Debug)]
-pub struct Guard(Arc<Path>);
+pub struct Guard(Arc<Path>, u64);
 
 impl Guard {
     pub fn path(&self) -> &Path {
@@ -156,23 +206,25 @@ impl Guard {
 
     pub fn keep(self) {
         check_interrupt();
-        live().retain(|file| !Arc::ptr_eq(&file.path, &self.0));
+        live().remove(&self.1);
     }
 
     fn publish(&self, to: &Path, new: bool) -> Result<()> {
         check_interrupt();
         let mut files = live();
-        let slot = files
-            .iter()
-            .position(|f| Arc::ptr_eq(&f.path, &self.0))
-            .ok_or_else(|| Error::invalid("unregistered temporary file"))?;
+        let std::collections::hash_map::Entry::Occupied(slot) = files.entry(self.1) else {
+            return Err(Error::invalid("unregistered temporary file"));
+        };
+        if slot.get().moved() {
+            return Err(Error::invalid(format!("lock directory moved: {}", self.path().display())));
+        }
         if new {
             fs::hard_link(&self.0, to).map_err(|e| Error::io("link", to, e))?;
             // The caller reports this failure; Drop must not retry against a different file.
-            files.swap_remove(slot).unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
+            slot.remove().unlink().map_err(|e| Error::io("unlink", &self.0, e))?;
         } else {
             fs::rename(&self.0, to).map_err(|e| Error::io("rename to", to, e))?;
-            files.swap_remove(slot);
+            slot.remove();
         }
         Ok(())
     }
@@ -181,8 +233,8 @@ impl Guard {
 impl Drop for Guard {
     fn drop(&mut self) {
         let mut files = live();
-        if let Some(i) = files.iter().position(|f| Arc::ptr_eq(&f.path, &self.0)) {
-            files.swap_remove(i).cleanup();
+        if let Some(file) = files.remove(&self.1) {
+            file.cleanup();
         }
     }
 }
@@ -226,16 +278,31 @@ impl TempFile {
         };
         listen()?;
         let mut files = live();
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create_new(true)
-            .mode(mode.bits())
-            .open(&path)
-            .map_err(|e| Error::io("create", &path, e))?;
-        let stat = file.metadata().map_err(|e| Error::io("stat newly created file", &path, e))?;
-        let guard = Guard(path.into());
-        files.push(OwnedFile { path: guard.0.clone(), dev: stat.dev(), ino: stat.ino(), editable: false });
+        let (file, parent) = if path.extension().is_some_and(|ext| ext == "lock") {
+            use rustix::fs::{Mode, OFlags, openat};
+            let dir = path.parent().ok_or_else(|| Error::invalid("missing lock directory"))?;
+            let leaf = path.file_name().ok_or_else(|| Error::invalid("missing lock name"))?;
+            let parent = open_parent(dir).map_err(|e| Error::io("open lock directory", dir, e))?;
+            let id = identity(parent.metadata().map_err(|e| Error::io("inspect lock directory", dir, e))?);
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC;
+            let file = openat(&parent, leaf, flags, Mode::from_raw_mode((mode.bits() & 0o7777) as _))
+                .map_err(|e| Error::io("create", &path, e.into()))?;
+            (File::from(file), Some(Parent { pin: (files.len() < PIN_LIMIT).then_some(parent), id }))
+        } else {
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .mode(mode.bits())
+                .open(&path)
+                .map_err(|e| Error::io("create", &path, e))?;
+            (file, None)
+        };
+        let id = identity(file.metadata().map_err(|e| Error::io("stat newly created file", &path, e))?);
+        // A relocated lock and a new registration can have the same original pathname.
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let guard = Guard(path.into(), NEXT.fetch_add(1, Ordering::Relaxed));
+        files.insert(guard.1, OwnedFile { path: guard.0.clone(), parent, id, editable: false });
         Ok(Self { guard, file })
     }
 
@@ -370,16 +437,28 @@ impl ClosedLock {
     /// The path to hand to a hook that may atomically replace this private index.
     /// The replacement is then ours to publish or remove.
     pub fn editable_path(&self) -> &Path {
-        if let Some(file) = live().iter_mut().find(|f| Arc::ptr_eq(&f.path, &self.guard.0)) {
+        if let Some(file) = live().get_mut(&self.guard.1) {
             file.editable = true;
         }
         self.path()
     }
 
+    /// Check both close and cleanup when a lock guards a migration.
+    pub fn unlock(self) -> Result<()> {
+        let mut files = live();
+        let file = files.remove(&self.guard.1).ok_or_else(|| Error::invalid("unregistered lock"))?;
+        if let Err(err) = file.unlink() {
+            // Retry transient errors only with another identity check.
+            let _ = file.unlink();
+            return Err(Error::io("unlock", self.path(), err));
+        }
+        Ok(())
+    }
+
     /// The containing registration was removed with its lock. The same path
     /// may already belong to a different registration.
     pub fn parent_removed(self) {
-        live().retain(|file| !Arc::ptr_eq(&file.path, &self.guard.0));
+        live().remove(&self.guard.1);
     }
 
     pub fn commit(self) -> Result<()> {

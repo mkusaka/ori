@@ -403,7 +403,7 @@ pub(crate) fn stash<H: HashKind>(
     spec: Pathspec,
     unified: Unified<'_>,
     base: Id<H>,
-    publish: impl FnOnce(&mut Context<'_>, Id<H>, Id<H>) -> Result<Option<Vec<OsString>>>,
+    publish: impl FnOnce(&mut Context<'_>, Option<Id<H>>, Id<H>) -> Result<Option<Vec<OsString>>>,
 ) -> Result<ExitStatus> {
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     // The selectable patch is HEAD -> disk, not index -> disk. Build the
@@ -428,10 +428,6 @@ pub(crate) fn stash<H: HashKind>(
         return Ok(ExitStatus::Success);
     }
     let choices = interact(ctx, objects, files, Destination::Stash, unified).map_err(after_input)?;
-    if choices.is_empty() {
-        eprintln!("No changes selected");
-        return Ok(ExitStatus::Failure);
-    }
     let reservation = LockedIndex::reserve(ctx, &snapshot).map_err(after_input)?;
     let mut edits = std::collections::BTreeMap::new();
     let mut cursor = snapshot.index.cursor();
@@ -484,7 +480,11 @@ pub(crate) fn stash<H: HashKind>(
         }
         updated
     };
-    let reset = publish(ctx, tree, index_tree).map_err(after_input)?;
+    let reset = publish(ctx, (!choices.is_empty()).then_some(tree), index_tree).map_err(after_input)?;
+    if choices.is_empty() {
+        eprintln!("No changes selected");
+        return Ok(ExitStatus::Failure);
+    }
     install(ctx, objects, snapshot, choices, Some(&work), false).map_err(after_input)?;
     if let Some(args) = reset {
         return crate::reset::run(ctx, &args).map_err(after_input);
@@ -567,14 +567,25 @@ fn collect<H: HashKind>(
                 continue;
             }
             if cleaner.would_convert(name)? {
-                return Err(Error::unsupported("interactive converted path"));
+                use fori_repo::Attribute;
+                let attrs = cleaner.attributes(name, false)?;
+                if attrs.get(b"eol") != Attribute::Value(b"lf")
+                    || attrs.get(b"ident") == Attribute::Set
+                    || matches!(attrs.get(b"filter"), Attribute::Value(_))
+                    || attrs.get(b"working-tree-encoding") != Attribute::Unspecified
+                {
+                    return Err(Error::unsupported("interactive converted path"));
+                }
             }
             if let Some(file) = stat {
                 if index.is_none() || file.mode & 0o170000 != 0o100000 {
                     return Err(Error::unsupported("interactive converted or obstructed path"));
                 }
                 let mode = working::mode(&file, index.map(|v| v.mode), policy)?;
-                cleaner.read(name, &file, &mut after)?;
+                let read = cleaner.read(name, &file, &mut after)?;
+                if read.stat.stat.size as usize != after.len() {
+                    return Err(Error::unsupported("interactive line ending conversion"));
+                }
                 new = Some(Item { mode, id: hash_object::<H>(ObjectKind::Blob, &after)? });
             } else {
                 new = None;

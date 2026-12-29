@@ -267,6 +267,26 @@ def remove_deep(r):
     assert not (r.root/'dir/sub').exists()
 
 
+def move_deep(r):
+    module_worktree(r)
+    r.setup('submodule', 'absorbgitdirs', 'dir/sub')
+    r.setup('init', '-q', '--object-format=' + r.algo, 'dir/sub/lib/inner')
+    r.write('dir/sub/lib/inner/leaf', b'original\n')
+    r.setup('-C', 'dir/sub/lib/inner', 'add', 'leaf')
+    r.setup('-C', 'dir/sub/lib/inner', 'commit', '-qm', 'leaf')
+    r.setup('-C', 'dir/sub', 'submodule', 'add', './lib/inner', 'lib/inner')
+    r.setup('-C', 'dir/sub', 'commit', '-qm', 'nested')
+    r.setup('submodule', 'absorbgitdirs')
+    r.setup('commit', '-qam', 'nested')
+    yield step('mv', 'dir/sub', 'top')
+    yield step('-C', 'top/lib/inner', 'status', '--porcelain')
+    r.setup('commit', '-qm', 'move')
+    r.write('top/lib/inner/leaf', b'local edit\n')
+    yield step('rm', 'top')
+    yield step('rm', '-f', 'top')
+    yield step('ls-files', '--stage')
+
+
 def remove_populated(r):
     module_worktree(r)
     yield step('rm', 'dir/sub')
@@ -589,6 +609,7 @@ cases = {'nested.retained': retained, 'nested.promised': promised, 'nested.reade
          'nested.move-parent': move_parent,
          'nested.move-modules': move_modules,
          'nested.remove-deep': remove_deep,
+         'nested.move-deep': move_deep,
          'nested.remove-populated': remove_populated,
          'nested.move-remove': nested_move_remove,
          'nested.directory-collision': directory_collision, 'nested.external-gitdir': external_gitdir,

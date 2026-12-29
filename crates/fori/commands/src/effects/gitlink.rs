@@ -29,35 +29,10 @@ impl Pointer {
         Ok(pointer)
     }
 
-    pub(crate) fn relocated(
-        &self,
-        repo: &Repository,
-        destination: &Path,
-    ) -> Result<impl FnOnce() -> Result<()> + use<>> {
-        use std::os::unix::fs::MetadataExt;
-        let dot = destination.join(".git");
-        let before = self.0.metadata().map_err(|e| Error::io("inspect", &dot, e))?;
-        let mut replacement = TempFile::new(&repo.layout.git_dir, FileMode::Normal)?;
-        let path = crate::rev_parse::relative(destination, &repo.layout.git_dir);
-        replacement
-            .write_all(&[b"gitdir: ".as_slice(), &path, b"\n"].concat())
-            .map_err(|e| Error::io("write", &dot, e))?;
-        Ok(move || {
-            let now = dot.symlink_metadata().map_err(|e| Error::io("inspect", &dot, e))?;
-            if (before.dev(), before.ino()) != (now.dev(), now.ino()) || now.nlink() != 1 {
-                return Err(Error::invalid("submodule pointer changed during move"));
-            }
-            replacement.persist(&dot)
-        })
-    }
-
     pub(crate) fn verify(&self, repo: &Repository) -> Result<()> {
         let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
         self.check_file(root)?;
-        if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir) {
-            return Err(Error::invalid("submodule gitfile target changed"));
-        }
-        Ok(())
+        verify_target(repo, root)
     }
 
     fn check_file(&self, root: &Path) -> Result<()> {
@@ -72,6 +47,84 @@ impl Pointer {
             return Err(Error::invalid("submodule gitfile changed during checkout"));
         }
         Ok(())
+    }
+}
+
+fn verify_target(repo: &Repository, root: &Path) -> Result<()> {
+    if Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir) {
+        return Err(Error::invalid("submodule gitfile target changed"));
+    }
+    Ok(())
+}
+
+// A move can have thousands of descendants. Keep the identity and contents,
+// not an open descriptor, and check both again at the moved pathname.
+#[derive(PartialEq, Eq)]
+pub(super) struct Image {
+    stamp: (u64, u64, u64, i64, i64),
+    size: u64,
+    content: fori_core::Id<fori_core::Sha256>,
+}
+
+impl Image {
+    fn stamp(meta: &fs::Metadata) -> (u64, u64, u64, i64, i64) {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino(), meta.nlink(), meta.ctime(), meta.ctime_nsec())
+    }
+
+    pub(super) fn new(meta: &fs::Metadata, bytes: &[u8]) -> Result<Self> {
+        Ok(Self {
+            stamp: Self::stamp(meta),
+            size: bytes.len() as u64,
+            content: fori_core::hash_object(fori_core::ObjectKind::Blob, bytes)?,
+        })
+    }
+
+    pub(super) fn check(&self, path: &Path) -> Result<()> {
+        let (bytes, meta) = read(path, self.size)?;
+        if Self::new(&meta, &bytes)? != *self || !path.symlink_metadata().is_ok_and(|m| Self::stamp(&m) == self.stamp) {
+            return Err(Error::invalid(format!("submodule file changed: {}", path.display())));
+        }
+        Ok(())
+    }
+}
+
+pub(crate) struct Backlink(Image);
+impl Backlink {
+    pub(crate) fn capture(repo: &Repository) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let (bytes, meta) = read(&root.join(".git"), 4096)?;
+        if meta.nlink() != 1 {
+            return Err(Error::invalid("shared submodule gitfile"));
+        }
+        let saved = Self(Image::new(&meta, &bytes)?);
+        saved.verify(repo)?;
+        Ok(saved)
+    }
+
+    pub(crate) fn verify(&self, repo: &Repository) -> Result<()> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        self.0.check(&root.join(".git"))?;
+        verify_target(repo, root)
+    }
+
+    pub(crate) fn relocated(&self, repo: &Repository, destination: &Path) -> Result<impl FnOnce() -> Result<()> + '_> {
+        let dot = destination.join(".git");
+        let mut replacement = TempFile::new(&repo.layout.git_dir, FileMode::Normal)?;
+        let path = crate::rev_parse::relative(destination, &repo.layout.git_dir);
+        let bytes = [b"gitdir: ".as_slice(), &path, b"\n"].concat();
+        replacement.write_all(&bytes).map_err(|e| Error::io("write", &dot, e))?;
+        let meta = replacement.file().metadata().map_err(|e| Error::io("inspect", replacement.path(), e))?;
+        let prepared = Image::new(&meta, &bytes)?;
+        let replacement = replacement.close()?;
+        Ok(move || {
+            prepared.check(replacement.path())?;
+            self.0.check(&dot)?;
+            fs::rename(replacement.path(), &dot).map_err(|e| Error::io("rename to", &dot, e))?;
+            replacement.keep();
+            Ok(())
+        })
     }
 }
 
@@ -119,7 +172,7 @@ impl Relink {
     }
 }
 
-fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Permissions)> {
+pub(super) fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Metadata)> {
     let file = regular(path)?;
     let meta = file.metadata().map_err(|e| Error::io("inspect", path, e))?;
     if !meta.is_file() || meta.len() > limit {
@@ -130,7 +183,7 @@ fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Permissions)> {
     if bytes.len() as u64 > limit {
         return Err(Error::invalid("oversized submodule metadata"));
     }
-    Ok((bytes, meta.permissions()))
+    Ok((bytes, meta))
 }
 
 // Lock the pointer first, then prepare the config rewrite. Neither name
@@ -145,7 +198,7 @@ impl Transition {
         let pointer = Lock::take(&cwd.join(".git"), FileMode::Normal)?;
         let path = repo.layout.common_dir.join("config");
         let mut config = Lock::take(&path, FileMode::Normal)?;
-        let (bytes, perms) = read(&path, 16 * 1024 * 1024)?;
+        let (bytes, meta) = read(&path, 16 * 1024 * 1024)?;
         let value = connect.then(|| crate::rev_parse::relative(&repo.layout.git_dir, cwd));
         let request = Request::Pair {
             key: b"core.worktree",
@@ -162,7 +215,7 @@ impl Transition {
         };
         if changed {
             fori_repo::parse(&out, |_, _| Ok(()))?;
-            config.file().set_permissions(perms).map_err(|e| Error::io("chmod", &path, e))?;
+            config.file().set_permissions(meta.permissions()).map_err(|e| Error::io("chmod", &path, e))?;
             config.write_all(&out).map_err(|e| Error::io("write", &path, e))?;
         }
         Ok(Self { pointer, config, changed })

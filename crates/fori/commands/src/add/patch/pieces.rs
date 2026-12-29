@@ -450,7 +450,26 @@ impl Pieces {
                         writeln!(out, "HUNKS SUMMARY - Hunks: {n}, USE: {yes}, SKIP: {}", n.saturating_sub(yes))
                             .map_err(output_error)?;
                     }
-                    out.write_all(b"y - accept this hunk\nn - skip this hunk\nq - stop selecting\na - accept remaining hunks\nd - skip remaining hunks\ns - split this hunk\ne - edit this hunk\ng - go to a hunk\n/ - search hunks\n").map_err(output_error)?;
+                    let action = self.prompt.split_whitespace().next().unwrap_or("accept").to_ascii_lowercase();
+                    write!(out, "y - {action} this hunk\nn - do not {action} this hunk\nq - quit; do not {action} this hunk or any of the remaining ones\na - {action} this hunk and all later hunks in the file\nd - do not {action} this hunk or any of the later hunks in the file\n").map_err(output_error)?;
+                    for (option, text) in [
+                        ('j', "go to the next undecided hunk, roll over at the bottom"),
+                        ('J', "go to the next hunk, roll over at the bottom"),
+                        ('k', "go to the previous undecided hunk, roll over at the top"),
+                        ('K', "go to the previous hunk, roll over at the top"),
+                        ('g', "select a hunk to go to"),
+                        ('/', "search for a hunk matching the given regex"),
+                        ('s', "split the current hunk into smaller hunks"),
+                        ('e', "manually edit the current hunk"),
+                    ] {
+                        if options.contains(option) {
+                            writeln!(out, "{option} - {text}").map_err(output_error)?;
+                        }
+                    }
+                    out.write_all(
+                        b"p - print the current hunk\nP - print the current hunk using the pager\n? - print help\n",
+                    )
+                    .map_err(output_error)?;
                     print = false;
                 }
                 _ => {

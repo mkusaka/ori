@@ -153,15 +153,21 @@ WRAP(unlink)(const char *p) {
     return r;
 }
 RECORD(unlink)
+static const char *at_path(int, const char *, char *);
 WRAP(unlinkat)(int fd, const char *p, int flags) {
-    if (getenv("OV_IO_UNLINK") && event("unlink",p)) return -1;
+    char buf[4096];
+    size_t len = strlen(p);
+    const char *path = len >= 5 && !strcmp(p+len-5,".lock") ? at_path(fd,p,buf) : p;
+    if (getenv("OV_IO_UNLINK") && event("unlink",path)) return -1;
     const char *dir = getenv("OV_DELETE_DIR");
     int saved = errno;
     struct stat st;
     if (dir && fstatat(fd,p,&st,AT_SYMLINK_NOFOLLOW)) dir = NULL;
     if (dir) deletion(dir,"before",p);
     errno = saved;
+    gate("unlink",path);
     int r = REAL(unlinkat)(fd,p,flags);
+    if (!r) gate("after-unlink",path);
     if (dir && !r) deletion(dir,"after",p);
     return r;
 }
@@ -205,7 +211,35 @@ FOPEN(fopen)
     } else { gate("open",p); r = REAL(f)(p,flags); } \
     if (r >= 0 && (flags & O_APPEND)) gate("append",p); return r; } RECORD(f)
 OPEN(open)
+// Descriptor-relative lock creation must reach the same gates as open().
+static const char *at_path(int dir, const char *p, char *path) {
+    if (dir == AT_FDCWD || *p == '/') return p;
+    int saved = errno;
+#ifdef __APPLE__
+    if (fcntl(dir,F_GETPATH,path)) { errno = saved; return p; }
+#else
+    char name[64];
+    snprintf(name,sizeof name,"/proc/self/fd/%d",dir);
+    ssize_t n = readlink(name,path,4095);
+    if (n < 0) { errno = saved; return p; }
+    path[n] = 0;
+#endif
+    size_t len = strlen(path);
+    if (len + strlen(p) + 2 > 4096) _exit(125);
+    path[len] = '/'; strcpy(path+len+1,p);
+    errno = saved;
+    return path;
+}
+#define OPENAT(f) WRAP(f)(int dir, const char *p, int flags, ...) { \
+    if (!(flags & O_CREAT)) return REAL(f)(dir,p,flags); \
+    va_list ap; va_start(ap,flags); int mode = va_arg(ap,int); va_end(ap); \
+    char buf[4096]; const char *path = at_path(dir,p,buf); \
+    if (getenv("OV_IO_CREATE") && event("create",path)) return -1; \
+    gate("create",path); int r = REAL(f)(dir,p,flags,mode); \
+    if (r >= 0) gate("after-create",path); return r; } RECORD(f)
+OPENAT(openat)
 #ifndef __APPLE__
+OPENAT(openat64)
 OPEN(open64)
 #ifdef __GLIBC__
 // Git's git_open_cloexec uses runtime flags and 64-bit file offsets.

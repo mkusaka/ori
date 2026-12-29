@@ -1,5 +1,6 @@
 import os
 import re
+import time
 
 from . import seed, step
 
@@ -22,6 +23,31 @@ def update_untracked(r):
     yield step('add', '-u', 'untracked', 'tracked')
     yield step('add', '-u', 'untracked', 'missing')
     yield step('diff', '--cached', '--name-only')
+
+
+def update_attributes(r):
+    r.write('.gitattributes', b'*.txt pick lang=en\n*.bin -pick\n')
+    r.write('dir/.gitattributes', b'local.txt lang=fr\n')
+    paths = ('one.txt', 'dir/two.txt', 'dir/local.txt', 'other.bin', 'plain')
+    for path in paths:
+        r.write(path, b'base\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'attribute selection')
+    for path in paths:
+        r.write(path, b'changed\n')
+    r.write('new.txt', b'untracked\n')
+    (r.root / 'dir/.gitattributes').unlink()
+    (r.root / 'dir/two.txt').unlink()
+    yield step('add', '-u', ':(attr:pick)', ':(attr:missing)absent')
+    yield step('add', '-u', '-n', ':(exclude,attr:pick)')
+    assert not r.setup('diff', '--cached', '--name-only')
+    yield step('-C', 'dir', 'add', '-u', ':(attr:pick lang=en)')
+    assert r.setup('diff', '--cached', '--name-only') == b'dir/two.txt\n'
+    yield step('add', '-u', ':(attr:pick)', ':(exclude,attr:lang=fr)')
+    yield step('add', '-u', '--pathspec-from-file=-', data=b':(attr:-pick)\n:(attr:!pick)plain\n')
+    assert r.setup('diff', '--cached', '--name-only') == b'dir/two.txt\none.txt\nother.bin\nplain\n'
+    yield step('diff', '--cached', '--name-status', '-z')
+    yield step('status', '--porcelain=v2', '-z')
 
 
 def interactive_path_file(r):
@@ -67,6 +93,12 @@ def ignored_listing(r):
     yield step('ls-files', '-io', '--exclude=d', '--directory', '--no-empty-directory')
 
 
+def next_stat_second(path):
+    # Both clients compare whole seconds by default. Require a real refresh on both sides.
+    deadline = path.stat().st_ctime_ns // 10**9 + 1
+    time.sleep(max(0, deadline - time.time() + .01))
+
+
 def conflict_tools(r):
     r.write('file', b'initial\n')
     r.setup('add', 'file')
@@ -81,8 +113,10 @@ def conflict_tools(r):
     yield step('ls-files', '--eol', '-s')
     yield step('add', '-p', 'file', data=b'y\n')
     yield step('ls-files', '--stage')
+    next_stat_second(r.cwd / 'file')
     r.write('file', b'edited\n')
     yield step('stash', 'create')
+    next_stat_second(r.cwd / 'file')
     r.write('file', b'edited\n')
     r.setup('config', 'merge.tool', 'probe')
     r.setup('config', 'mergetool.probe.cmd', 'false')
@@ -103,6 +137,39 @@ def sparse_ignored(r):
     yield step('ls-files', '--sparse')
 
 
+def directory_options(r):
+    for path in ('one/f', 'one/g', 'two/h', 'file', 'out/keep'):
+        r.write(path, path.encode() + b'\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'paths')
+    r.write('one/f', b'staged\n')
+    r.setup('add', 'one/f')
+    r.write('one/f', b'local\n')
+    yield step('mv', '-n', 'one', 'out')
+    yield step('mv', '-nv', 'one', 'file', 'two', 'out')
+    next_stat_second(r.cwd / 'file')
+    yield step('mv', '-vf', 'one', 'file', 'two', 'out')
+    yield step('mv', '-vf', 'out/one', 'moved')
+    yield step('status', '--find-renames=75%', '--short')
+    yield step('ls-files', '--stage')
+
+
+def interactive_subdir(r):
+    lines = b''.join(f'line {n}\n'.encode() for n in range(24))
+    r.write('dir/file', lines)
+    r.write('.gitattributes', b'dir/file text eol=lf\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.cwd /= 'dir'
+    r.write('file', lines.replace(b'line 2\n', b'first\n').replace(b'line 20\n', b'last\n'))
+    yield step('ls-files', '--format=%(eolinfo:index) %(eolinfo:worktree) %(eolattr) %(path)')
+    yield step('ls-files', '--format=%(objectname:short)')
+    yield step('add', '-p', 'file', data=b'?\ne\nn\n')
+    yield step('stash', 'push', '-p', '--', 'file', data=b'q\n')
+    yield step('stash', 'push', '-p', '--', 'file', data=b'n\ny\n')
+    yield step('diff', '--cached')
+
+
 def batch_options(r):
     for name in ('a', 'b', 'out/a'):
         r.write(name, name.encode() + b'\n')
@@ -112,6 +179,7 @@ def batch_options(r):
     os.utime(r.cwd / 'a', (1700000000,) * 2)
     r.write('b', b'local edit\n')
     yield step('mv', '-nf', 'a', 'b', 'out')
+    next_stat_second(r.cwd / 'a')
     yield step('mv', '-vf', 'a', 'b', 'out')
     yield step('ls-files', '--stage')
     yield step('diff', '--name-only')
@@ -658,10 +726,13 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.init-branch': init_branch,
          'ordinary.attached-switch': attached_switch,
          'ordinary.update-untracked': update_untracked,
+         'ordinary.update-attributes': update_attributes,
          'ordinary.interactive-path-file': interactive_path_file,
          'ordinary.absolute-move': absolute_move,
          'ordinary.batch-move': batch_move,
          'ordinary.batch-options': batch_options,
+         'ordinary.directory-options': directory_options,
+         'ordinary.interactive-subdir': interactive_subdir,
          'ordinary.sparse-ignored': sparse_ignored,
          'ordinary.conflict-tools': conflict_tools,
          'ordinary.global-paths': global_paths,

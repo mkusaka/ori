@@ -242,7 +242,7 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         Ok(())
     }
 
-    fn endings(&mut self, path: &[u8], blob: Option<&fori_core::Id<H>>) -> Result<()> {
+    fn endings(&mut self, path: &[u8], blob: Option<&fori_core::Id<H>>) -> Result<[&'static str; 3]> {
         let source = self.attributes.as_mut().ok_or_else(|| Error::invalid("missing ls-files attribute source"))?;
         let index = if let Some(id) = blob {
             if self.store.read(id, &mut self.content)? != fori_core::ObjectKind::Blob {
@@ -258,7 +258,10 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
             ""
         };
         let attr = fori_work::eol_attr(&source.checkout_attributes(path)?);
-        write!(self.bytes, "i/{index:<5} w/{work:<5} attr/{attr:<17}\t").map_err(output_error)
+        if self.opts.eol {
+            write!(self.bytes, "i/{index:<5} w/{work:<5} attr/{attr:<17}\t").map_err(output_error)?;
+        }
+        Ok([index, work, attr])
     }
 
     fn other(&mut self, path: &[u8]) -> Result<()> {
@@ -282,7 +285,12 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         if let Some(fields) = &self.opts.format {
             let hex = entry.id.hex();
             let id = hex.as_bytes().get(..width).unwrap_or(hex.as_bytes());
-            format::render(fields, entry, self.store, &self.name, id, &mut self.bytes)?;
+            let endings = if fields.iter().any(|f| matches!(f, format::Field::Eol(_))) {
+                self.endings(entry.path, (entry.mode & 0o170000 == 0o100000).then_some(&entry.id))?
+            } else {
+                [""; 3]
+            };
+            format::render(fields, entry, self.store, &self.name, id, endings, &mut self.bytes)?;
         } else {
             if self.opts.tags || self.opts.valid {
                 let lower =
@@ -524,7 +532,10 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let gitlinks = gitlink_paths(prefix, &base, path_args)?;
     let path_args = gitlinks.as_ref();
     let paths = ctx.repo.config.pathspec(prefix, path_args)?;
-    let attributes = if opts.eol || paths.needs_attributes() {
+    let attributes = if opts.eol
+        || paths.needs_attributes()
+        || opts.format.iter().flatten().any(|f| matches!(f, format::Field::Eol(_)))
+    {
         if opts.recurse {
             return Err(Error::unsupported("recursive ls-files attribute pathspec"));
         }

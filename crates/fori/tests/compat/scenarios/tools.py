@@ -135,6 +135,8 @@ def diff_paths(r):
                'difftool.probe.cmd=echo "$LOCAL $REMOTE $BASE $MERGED" >>seen',
                'difftool', '--no-prompt', '--no-index')
     yield step(*outside, 'left', 'right')
+    r.setup('config', 'difftool.probe.cmd', 'cat "$LOCAL" "$REMOTE"')
+    yield step('-C', 'dir', 'difftool', '-y', '--no-index', '../a', 'with spaces.txt')
     yield step(*outside, 'left', 'left')
 
 
