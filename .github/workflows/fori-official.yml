@@ -55,7 +55,7 @@ jobs:
     timeout-minutes: 29
     strategy:
       # Runners are few and shared with other runs.
-      max-parallel: 5
+      max-parallel: 14
       fail-fast: false
       matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
