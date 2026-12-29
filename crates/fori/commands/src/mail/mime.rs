@@ -8,6 +8,26 @@ pub(super) fn charset(name: &[u8]) -> Result<()> {
         Err(Error::unsupported("mail character set"))
     }
 }
+pub(super) fn to_utf8(name: &[u8], bytes: &mut Vec<u8>, start: usize) -> Result<()> {
+    if name.is_empty() || charset(name).is_ok() {
+        return Ok(());
+    }
+    let input = bytes.get(start..).unwrap_or_default();
+    let text = if [b"iso8859-1".as_slice(), b"iso-8859-1", b"latin1"].iter().any(|n| name.eq_ignore_ascii_case(n)) {
+        input.iter().copied().map(char::from).collect::<String>()
+    } else {
+        let codec = encoding_rs::Encoding::for_label_no_replacement(name)
+            .filter(|c| c.is_ascii_compatible() || *c == encoding_rs::ISO_2022_JP)
+            .ok_or_else(|| Error::unsupported("mail character set"))?;
+        codec
+            .decode_without_bom_handling_and_without_replacement(input)
+            .ok_or_else(|| Error::invalid("invalid mail encoding"))?
+            .into_owned()
+    };
+    bytes.truncate(start);
+    bytes.extend_from_slice(text.as_bytes());
+    Ok(())
+}
 fn quoted(mut data: &[u8], header: bool, out: &mut Vec<u8>) {
     while let Some((&b, tail)) = data.split_first() {
         data = tail;
@@ -78,9 +98,7 @@ pub(super) fn header(mut input: &[u8], convert: bool) -> Result<Vec<u8>> {
         if !adjacent || !gap.trim_ascii().is_empty() {
             result.extend_from_slice(gap);
         }
-        if convert {
-            charset(cs)?;
-        }
+        let start = result.len();
         let (encoded, tail) = data.split_at(end);
         if code.eq_ignore_ascii_case(b"B") {
             base64(encoded, &mut result);
@@ -88,6 +106,9 @@ pub(super) fn header(mut input: &[u8], convert: bool) -> Result<Vec<u8>> {
             quoted(encoded, true, &mut result);
         } else {
             return Err(Error::unsupported("mail encoded word"));
+        }
+        if convert {
+            to_utf8(cs, &mut result, start)?;
         }
         input = tail.strip_prefix(b"?=").unwrap_or_default();
         adjacent = true;

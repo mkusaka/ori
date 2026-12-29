@@ -32,6 +32,7 @@ struct Driver {
 pub(crate) struct Drivers {
     attrs: RefCell<Attributes>,
     root: PathBuf,
+    prefix: OsString,
     global: Driver,
     named: BTreeMap<Vec<u8>, Driver>,
     autocrlf: bool,
@@ -166,6 +167,7 @@ impl Drivers {
         Ok(Some(Box::new(Self {
             attrs: RefCell::new(attrs),
             root: root.to_owned(),
+            prefix: ctx.map_or_else(OsString::new, |ctx| OsString::from_vec(ctx.repo.layout.prefix.clone())),
             global,
             named,
             autocrlf: cfg.get("core.autocrlf") == Some(b"true"),
@@ -181,7 +183,7 @@ impl Drivers {
         key: Option<&[u8]>,
     ) -> Result<bool> {
         let work = key.is_none();
-        if let Cow::Owned(converted) = self.choose(name).convert_blob(name, data, mode, work, key)? {
+        if let Cow::Owned(converted) = self.choose(name, mode).convert_blob(name, data, mode, work, key)? {
             *data = converted;
             return Ok(true);
         }
@@ -196,8 +198,7 @@ impl Drivers {
             }
         }
     }
-    pub(super) fn choose(&self, path: &[u8]) -> Choice<'_> {
-        let mut attrs = self.attrs.borrow_mut();
+    pub(super) fn choose(&self, path: &[u8], mode: u32) -> Choice<'_> {
         let mut choice = Choice {
             drivers: self,
             ext: &self.global,
@@ -208,7 +209,10 @@ impl Drivers {
             function: None,
             builtin: None,
         };
-        match attrs.query(path, false).get(b"diff") {
+        if mode == 0o120000 {
+            return choice;
+        }
+        match self.attrs.borrow_mut().query(path, false).get(b"diff") {
             Attribute::Set => choice.binary = Some(false),
             Attribute::Unset => choice.binary = Some(true),
             Attribute::Value(name) => {
@@ -232,7 +236,7 @@ impl Drivers {
         let mut cmd = Command::new("/bin/sh");
         let mut script = program.to_owned();
         script.push(" \"$@\"");
-        cmd.current_dir(&self.root).arg("-c").arg(script).arg(program);
+        cmd.current_dir(&self.root).env("GIT_PREFIX", &self.prefix).arg("-c").arg(script).arg(program);
         child::prepare_path(&mut cmd);
         cmd
     }

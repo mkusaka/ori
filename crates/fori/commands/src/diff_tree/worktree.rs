@@ -55,6 +55,9 @@ pub(super) fn compare<H: HashKind>(
 ) -> Result<Plans<H>> {
     let mut plans = Plans { parent: None, children: Vec::new() };
     let base = crate::ls_files::snapshot(repo)?;
+    if let Some(links) = &mut output.links {
+        links.check_index(&base.index)?;
+    }
     let watch = crate::monitor::query(repo, &base)?;
     if watch.reuse && tree.is_none() {
         return Ok(plans);

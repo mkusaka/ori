@@ -124,7 +124,7 @@ impl<H: HashKind> Combined<'_, H> {
         let (mut left, mut right, mut result) = (load(a)?, load(b)?, load(c)?);
         let mut binary = None;
         if let Some(drivers) = &opts.drivers {
-            let choice = drivers.choose(self.path);
+            let choice = drivers.choose(self.path, if c.mode == 0 { a.mode } else { c.mode });
             binary = choice.binary;
             for (item, bytes) in [(a, &mut left), (b, &mut right), (c, &mut result)] {
                 if let std::borrow::Cow::Owned(converted) = choice.convert_blob(
@@ -139,7 +139,12 @@ impl<H: HashKind> Combined<'_, H> {
                 }
             }
         }
-        if !opts.unified.force_text && binary.unwrap_or_else(|| [&*left, &*right, &*result].into_iter().any(is_binary))
+        if !opts.unified.force_text
+            && binary.unwrap_or_else(|| {
+                [&*left, &*right, &*result]
+                    .into_iter()
+                    .any(|data| data.len() > opts.big_file_threshold || is_binary(data))
+            })
         {
             out.extend_from_slice(b"Binary files differ\n");
             return Ok(());

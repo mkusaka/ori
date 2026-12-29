@@ -43,7 +43,7 @@ pub(super) fn render<H: HashKind>(
     // The full options include command-owned driver state. Workers receive
     // only the immutable settings needed to emit a plain patch.
     let (unified, prefixes, reverse) = (opts.unified, opts.prefixes, opts.reverse);
-    let (full_index, binary_level) = (opts.full_index, opts.binary_level);
+    let (full_index, binary_level, big_file_threshold) = (opts.full_index, opts.binary_level, opts.big_file_threshold);
     let (store, minimum, high, display) = (batches.store, batches.minimum, batches.high, batches.display_only);
     std::thread::scope(|scope| {
         let mut handles = Vec::new();
@@ -60,6 +60,7 @@ pub(super) fn render<H: HashKind>(
                             reverse,
                             full_index,
                             binary_level,
+                            big_file_threshold,
                             ..Options::default()
                         };
                         let mut page = Render::default();

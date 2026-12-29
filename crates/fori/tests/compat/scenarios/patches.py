@@ -241,6 +241,47 @@ def am_conflict(r):
     yield step('am', '--continue')
 
 
+def diff_drivers(r):
+    r.write('.gitattributes', b'*.bin -diff\n')
+    r.write('dir/file', b'old\n')
+    (r.cwd / 'link.bin').symlink_to('dir/file')
+    r.setup('add', '.')
+    yield step('diff', '--cached', '--', 'link.bin')
+    r.write('dir/file', b'changed\n')
+    yield step('-C', 'dir', '-c', 'diff.external=echo "$GIT_PREFIX"; :', 'diff')
+    yield step('-c', 'core.bigFileThreshold=4', 'diff', '--', 'dir/file')
+    yield step('diff', '--inter-hunk-context=-1')
+
+
+def diff_conflicts(r):
+    r.write('source', b'base\n')
+    r.setup('add', 'source')
+    r.setup('commit', '-qm', 'base')
+    base = r.setup('rev-parse', 'HEAD:source').strip()
+    other = r.setup('hash-object', '-w', '--stdin', data=b'other\n').strip()
+    r.setup('update-index', '--index-info', data=(
+        b'0 ' + b'0' * len(base) + b'\tsource\n100644 ' + base + b' 2\tsource\n100644 ' + other +
+        b' 3\tsource\n100644 ' + base + b'\tcopy\n'))
+    yield step('diff-index', '--cached', '-C', '--name-status', 'HEAD')
+    yield step('diff', '--name-only', '--diff-filter=U', '--', 'source', 'copy')
+    r.setup('update-index', '--index-info', data=(
+        b'100644 ' + base + b' 2\t.gitmodules\n100644 ' + other + b' 3\t.gitmodules\n160000 ' +
+        r.setup('rev-parse', 'HEAD').strip() + b'\tchild\n'))
+    r.write('.gitmodules', b'<<<<<<< HEAD\nbase\n=======\nother\n>>>>>>> topic\n')
+    yield step('diff', '--cached', '--name-only', '--', 'child')
+
+
+def format_link(r):
+    r.write('file', b'base\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    r.setup('update-index', '--add', '--cacheinfo', '160000', r.setup('rev-parse', 'HEAD').strip().decode(), 'child')
+    r.setup('commit', '-qm', 'add link\n\nFrom here')
+    yield step('format-patch', '--stdout', '--ignore-submodules=dirty', '-1')
+    yield step('format-patch', '--stdout', '--pretty=mboxrd', '-1')
+    yield step('format-patch', '-oout', '-1')
+
+
 def format_patch(r):
     for n in range(3):
         r.write('letter', b'common\n' + str(n).encode() + b'\n')
@@ -489,7 +530,8 @@ cases = {'patches.hash': hashing, 'patches.trees': trees, 'patches.unpack': unpa
          'patches.stripspace': whitespace, 'patches.ignore': ignores, 'patches.attrs': attributes,
          'patches.describe': descriptions, 'patches.names': names, 'patches.patch-id': patch_ids,
          'patches.trailers': trailers, 'patches.identities': identities, 'patches.cherry': cherry,
-         'patches.range-diff': range_diff,
+         'patches.range-diff': range_diff, 'patches.format-link': format_link,
+         'patches.diff-drivers': diff_drivers, 'patches.diff-conflicts': diff_conflicts,
          'patches.apply-text': apply_text, 'patches.apply-paths': apply_paths,
          'patches.apply-binary': apply_binary, 'patches.apply-three': apply_three,
          'patches.format-patch': format_patch, 'patches.mailinfo': mailinfo, 'patches.mailsplit': mailsplit,

@@ -215,6 +215,7 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
             b"-o" | b"--output-directory" => {
                 opts.dir = Some(iter.next().ok_or_else(|| Error::invalid("missing output directory"))?.as_bytes())
             }
+            [b'-', b'o', name @ ..] => opts.dir = Some(name),
             v if let Some(name) = v.strip_prefix(b"--output-directory=") => opts.dir = Some(name),
             v if let Some(prefix) = v.strip_prefix(b"--subject-prefix=") => {
                 explicit_prefix = true;
@@ -224,7 +225,9 @@ fn render(ctx: &mut Context<'_>, args: &[OsString], capture: Option<&mut Vec<u8>
                 explicit_prefix = true;
                 opts.prefix = iter.next().ok_or_else(|| Error::invalid("missing subject prefix"))?.as_bytes();
             }
-            b"--relative" | b"--no-relative" => opts.diff.push(arg.clone()),
+            b"--pretty=mboxrd" => opts.comparison.mboxrd = true,
+            b"--relative" | b"--no-relative" | b"--ignore-submodules" => opts.diff.push(arg.clone()),
+            v if v.starts_with(b"--ignore-submodules=") => opts.diff.push(arg.clone()),
             v if v.starts_with(b"--relative=") => opts.diff.push(arg.clone()),
             v if let Some(sig) = v.strip_prefix(b"--signature=") => opts.signature = sig,
             v if let Some(n) = v.strip_prefix(b"--max-count=") => opts.limit = Some(revision::number(n)?),

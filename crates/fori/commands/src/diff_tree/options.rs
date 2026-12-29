@@ -116,6 +116,7 @@ pub(super) struct Options {
     pub quiet: bool,
     pub recursive: bool,
     pub max_depth: usize,
+    pub big_file_threshold: usize,
     /// --max-depth controls output. core.maxTreeDepth is a separate safety limit.
     pub tree_levels: Option<usize>,
     pub root: bool,
@@ -225,6 +226,18 @@ fn score(bytes: &[u8]) -> Result<u16> {
     Ok(((n as u128 * u128::from(MAX_SCORE)) / (scale as u128)) as u16)
 }
 
+#[test]
+fn plumbing_indent_override() -> Result<()> {
+    let mut config = fori_repo::Config::default();
+    config
+        .parse(fori_repo::Source { scope: fori_repo::Scope::Local, file: None }, b"[diff]\nindentHeuristic=false\n")?;
+    for (args, expected) in [(vec![], false), (vec![OsString::from("--indent-heuristic")], true)] {
+        let (opts, _, _) = Options::configured(None, &config, std::path::Path::new("."), &args, Command::Tree)?;
+        assert_eq!(opts.unified.diff.indent_heuristic, expected);
+    }
+    Ok(())
+}
+
 impl Options {
     pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
         if self.line_prefix.is_empty() {
@@ -319,6 +332,8 @@ impl Options {
             highlight: super::colour::highlight(config.get("diff.wserrorhighlight").unwrap_or(b"default"))?,
             colour: if porcelain { palette } else { palette.force(false) },
             recursive: command != Command::Tree,
+            big_file_threshold: usize::try_from(config.integer("core.bigfilethreshold", 512 << 20)?)
+                .map_err(|_| Error::invalid("invalid core.bigFileThreshold"))?,
             max_depth: usize::try_from(config.integer("core.maxtreedepth", 2048)?)
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
             ellipsis: std::env::var_os("GIT_PRINT_SHA1_ELLIPSIS")
@@ -347,6 +362,7 @@ impl Options {
             options.stat_name = usize::try_from(config.integer("diff.statnamewidth", 0)?).unwrap_or(0);
             options.stat_graph = usize::try_from(config.integer("diff.statgraphwidth", 0)?).unwrap_or(0);
         }
+        options.unified.diff.indent_heuristic = config.boolean("diff.indentheuristic", true)?;
         let mut no_prefix = porcelain && config.boolean("diff.noprefix", false)?;
         let mut mnemonic = command == Command::Diff && config.boolean("diff.mnemonicprefix", false)?;
         if porcelain && !no_prefix && !mnemonic {
@@ -512,7 +528,7 @@ impl Options {
                 b"--no-commit-id" => options.no_id = true,
                 b"--cached" | b"--staged" if matches!(command, Command::Diff | Command::Index) => options.cached = true,
                 b"--diff-filter=D" if command == Command::Index => options.deletions_only = true,
-                _ if command == Command::Log && arg.starts_with(b"--diff-filter=") => {
+                _ if matches!(command, Command::Log | Command::Diff) && arg.starts_with(b"--diff-filter=") => {
                     options.statuses.add(arg.strip_prefix(b"--diff-filter=").unwrap_or_default())?;
                 }
                 b"--no-textconv" => textconv = false,
@@ -563,6 +579,7 @@ impl Options {
                 b"--submodule" | b"--submodule=log" => options.submodule = Submodule::Log,
                 b"--submodule=short" => options.submodule = Submodule::Short,
                 b"--submodule=diff" => options.submodule = Submodule::Diff,
+                b"--indent-heuristic" => options.unified.diff.indent_heuristic = true,
                 b"--no-indent-heuristic" => options.unified.diff.indent_heuristic = false,
                 b"--minimal" => set_algorithm(&mut options, b"minimal")?,
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
@@ -587,7 +604,12 @@ impl Options {
                     match key {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
                         b"--diff-algorithm" => set_algorithm(&mut options, value)?,
-                        b"--inter-hunk-context" => options.unified.inter_hunk = number(value)?,
+                        b"--inter-hunk-context" => {
+                            options.unified.inter_hunk = fori_repo::config_integer(value)
+                                .ok()
+                                .and_then(|n| usize::try_from(n).ok())
+                                .ok_or_else(|| Error::invalid("--inter-hunk-context expects a non-negative integer"))?;
+                        }
                         b"--stat" => {
                             options.stat = true;
                             let mut fields = value.split(|&b| b == b',');
@@ -700,6 +722,10 @@ impl Options {
             } else {
                 options.names = Names::Raw;
             }
+        }
+        // Combined worktree patches bypass the queue's final status filter.
+        if command == Command::Diff && options.statuses.active() && (options.patch || revs.len() >= 3) {
+            return Err(Error::unsupported("diff-filter with patch or combined output"));
         }
         if options.bodies() {
             options.drivers = super::drivers::Drivers::build_with_attributes(

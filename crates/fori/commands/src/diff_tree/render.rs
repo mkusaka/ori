@@ -160,7 +160,8 @@ impl Render {
         let mut binary = false;
         let (old, new);
         let file = if let Some(drivers) = &opts.drivers {
-            let choice = drivers.choose(file.from.unwrap_or(file.path));
+            let mode = if p.old.mode == 0 { p.new.mode } else { p.old.mode };
+            let choice = drivers.choose(file.from.unwrap_or(file.path), mode);
             if !opts.explicit_algorithm
                 && let Some(algorithm) = choice.algorithm
             {
@@ -226,6 +227,7 @@ impl Render {
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
         let rewrite = p.status == b'M' && p.score != 0;
         let stat = if binary
+            || !unified.force_text && file.old.len().max(file.new.len()) > opts.big_file_threshold
             || unchanged_blob && fori_diff::text::is_binary(file.old)
             || rewrite
                 && !unified.force_text

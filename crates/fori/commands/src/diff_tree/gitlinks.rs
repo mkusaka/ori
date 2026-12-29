@@ -37,6 +37,19 @@ impl<'a> Links<'a> {
         Self { repo, overrides, command, modules: None }
     }
 
+    pub(super) fn check_index<H: HashKind>(&mut self, index: &fori_index::Image<H>) -> Result<()> {
+        // Conflict markers are not configuration. Keep repository overrides active.
+        for slot in index.conflicts() {
+            match index.path(slot)?.cmp(b".gitmodules") {
+                std::cmp::Ordering::Less => continue,
+                std::cmp::Ordering::Equal => self.modules = Some(Config::default()),
+                std::cmp::Ordering::Greater => (),
+            }
+            break;
+        }
+        Ok(())
+    }
+
     pub(super) fn policy(&mut self, path: &[u8], opts: &Options) -> Result<Ignore> {
         if let Some(value) = opts.ignore_submodules {
             return Ok(value);

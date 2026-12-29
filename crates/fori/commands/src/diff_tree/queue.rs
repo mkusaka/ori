@@ -149,7 +149,9 @@ impl<H: HashKind> Queue<H> {
         let mut sources = Vec::new();
         let mut destinations = Vec::new();
         for (i, p) in self.pairs.iter().enumerate() {
-            if p.status == b'D' || mode == Detection::Copies && matches!(p.status, b'M' | b'T' | b'=') {
+            if p.status == b'D'
+                || mode == Detection::Copies && p.old.mode != 0 && matches!(p.status, b'M' | b'T' | b'=' | b'U')
+            {
                 sources.push(i);
                 src.push(File { path: name(&self.paths, p.path.clone())?, id: p.old.id, mode: p.old.mode });
             }

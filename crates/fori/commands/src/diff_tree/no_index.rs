@@ -344,6 +344,9 @@ fn run<H: HashKind>(
     paths: &[OsString],
 ) -> Result<ExitStatus> {
     // Raw output precedes content hashing, even when a patch follows it.
+    if opts.statuses.active() {
+        return Err(Error::unsupported("diff-filter with --no-index"));
+    }
     opts.filesystem = true;
     let [a, b, rest @ ..] = paths else { return Ok(usage()) };
     let mut left = Side::new(cwd, a)?;

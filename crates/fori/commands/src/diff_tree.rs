@@ -197,7 +197,7 @@ fn sourced_blobs<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], source: 
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match diff_inner(ctx, args) {
-        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg == "invalid option: --no-rename") =>
+        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:") || msg.starts_with("--unified expects ") || msg.starts_with("--inter-hunk-context expects ") || msg == "invalid option: --no-rename") =>
         {
             eprintln!("error: {error}");
             Ok(ExitStatus::Usage)
@@ -732,6 +732,9 @@ fn compare<H: HashKind>(
         pending = worktree::compare(&mut output, &ctx.repo, &ctx.overrides, policy, command, before, refresh)?;
     } else if opts.cached {
         let index = crate::ls_files::snapshot(&ctx.repo)?;
+        if let Some(links) = &mut output.links {
+            links.check_index(&index.index)?;
+        }
         let intent = if command == Command::Diff { Intent::Hide } else { Intent::Show };
         staged(&stage::Store(&store), before, &index.index, intent, |c| {
             if opts.deletions_only && stage::letter(c) != b'D' {
@@ -793,7 +796,7 @@ pub(crate) struct LogDiff {
 impl LogDiff {
     pub(crate) fn converted<'a>(&self, path: &[u8], bytes: &'a [u8], mode: u32) -> Result<std::borrow::Cow<'a, [u8]>> {
         if let Some(drivers) = &self.opts.drivers {
-            drivers.choose(path).convert(path, bytes, mode, false)
+            drivers.choose(path, mode).convert(path, bytes, mode, false)
         } else {
             Ok(std::borrow::Cow::Borrowed(bytes))
         }

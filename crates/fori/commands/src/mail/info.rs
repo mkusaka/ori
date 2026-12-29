@@ -25,6 +25,7 @@ struct Headers {
     date: Option<Vec<u8>>,
     id: Option<Vec<u8>>,
     transfer: Vec<u8>,
+    charset: Vec<u8>,
 }
 fn line(input: &[u8]) -> (&[u8], &[u8]) {
     let n = input.iter().position(|&b| b == b'\n').map_or(input.len(), |i| i + 1);
@@ -49,12 +50,30 @@ impl Headers {
                 rest = tail;
                 continue;
             }
+            if inbody {
+                if let Some(hash) =
+                    first.strip_prefix(b">From ").and_then(|v| v.strip_suffix(b" Mon Sep 17 00:00:00 2001\n"))
+                    && hash.len() == 40
+                    && hash.iter().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+                {
+                    rest = tail;
+                    continue;
+                }
+                if first.strip_prefix(b"[PATCH]").and_then(|v| v.first()).is_some_and(u8::is_ascii_whitespace) {
+                    self.subject = Some(first.trim_ascii_end().to_vec());
+                    rest = tail;
+                    continue;
+                }
+            }
             let Some((key, value)) = field(first) else {
                 break;
             };
             let mut raw = value.to_vec();
             while matches!(tail.first(), Some(b' ' | b'\t')) {
                 let (more, next) = line(tail);
+                if inbody && opts.scissors && cut(more) {
+                    break;
+                }
                 raw.push(b' ');
                 raw.extend_from_slice(more.trim_ascii());
                 tail = next;
@@ -66,7 +85,13 @@ impl Headers {
             match key.as_slice() {
                 b"from" => self.from = Some(mime::header(&raw, !opts.no_convert)?),
                 b"subject" => self.subject = Some(mime::header(&raw, !opts.no_convert)?),
-                b"date" => self.date = Some(mime::header(&raw, !opts.no_convert)?),
+                b"date" => {
+                    let mut date = mime::header(&raw, !opts.no_convert)?;
+                    if inbody && first.ends_with(b"\n") {
+                        date.push(b' ');
+                    }
+                    self.date = Some(date);
+                }
                 b"message-id" => self.id = Some(mime::header(&raw, !opts.no_convert)?),
                 b"content-transfer-encoding" => self.transfer = raw,
                 b"content-type" => {
@@ -79,7 +104,8 @@ impl Headers {
                         if let Some(cs) = part.strip_prefix(b"charset=")
                             && !opts.no_convert
                         {
-                            mime::charset(cs.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(cs))?;
+                            self.charset =
+                                cs.strip_prefix(b"\"").and_then(|v| v.strip_suffix(b"\"")).unwrap_or(cs).to_vec();
                         }
                         if part.starts_with(b"format=flowed") {
                             return Err(Error::unsupported("flowed mail"));
@@ -140,10 +166,13 @@ fn subject(mut value: &[u8], opts: &Options) -> Vec<u8> {
     space(&prefix)
 }
 fn author(from: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    let remainder;
     let (name, address) = if let Some(at) = from.iter().position(|&c| c == b'<') {
         let (left, right) = from.split_at(at);
         let addr = right.strip_prefix(b"<").unwrap_or_default().split(|&c| c == b'>').next().unwrap_or_default();
-        (left.trim_ascii(), addr)
+        let suffix = right.get(addr.len() + 2..).unwrap_or_default();
+        remainder = space(&[left, b" ", suffix].concat());
+        (remainder.as_slice(), addr)
     } else if let Some(at) = from.iter().position(|&c| c == b'@') {
         let (left, right) = from.split_at(at);
         let start = left.iter().rposition(u8::is_ascii_whitespace).map_or(0, |i| i + 1);
@@ -154,19 +183,28 @@ fn author(from: &[u8]) -> (Vec<u8>, Vec<u8>) {
     } else {
         return (Vec::new(), Vec::new());
     };
-    let name = match name {
-        [b'"', inner @ .., b'"'] | [b'(', inner @ .., b')'] => inner,
-        _ => name,
-    };
     let mut cleaned = Vec::new();
-    let mut escaped = false;
-    for &b in name {
-        if b == b'\\' && !escaped {
-            escaped = true;
-            continue;
+    let mut quoted = false;
+    let mut depth = 0usize;
+    let mut chars = name.iter().copied();
+    while let Some(b) = chars.next() {
+        match b {
+            b'\\' if quoted || depth > 0 => {
+                cleaned.extend(chars.next());
+                continue;
+            }
+            b'"' if depth == 0 => {
+                quoted = !quoted;
+                continue;
+            }
+            b'(' if !quoted => depth += 1,
+            b')' if !quoted => depth = depth.saturating_sub(1),
+            _ => (),
         }
         cleaned.push(b);
-        escaped = false;
+    }
+    if let [b'(', inner @ .., b')'] = cleaned.as_slice() {
+        cleaned = inner.to_vec();
     }
     if cleaned.is_empty() || cleaned.len() > 60 || cleaned.iter().any(|b| matches!(b, b'@' | b'<' | b'>')) {
         cleaned = address.to_vec();
@@ -181,10 +219,28 @@ fn patch_start(s: &[u8]) -> bool {
         })
 }
 fn cut(s: &[u8]) -> bool {
-    let s = s.trim_ascii();
-    s.len() >= 8
-        && s.windows(2).any(|p| matches!(p, b">8" | b"8<" | b">%" | b"%<"))
-        && s.iter().filter(|&&c| c == b'-').count().saturating_add(2) > s.len() / 3
+    // Git mailinfo.c counts spaces following perforations but rejects sparse marks.
+    let s = s.trim_ascii_start();
+    let mut rest = s;
+    let (mut marked, mut gap, mut visible) = (0, 0, 0);
+    let (mut active, mut scissors) = (false, false);
+    while let Some((&b, tail)) = rest.split_first() {
+        rest = tail;
+        if b.is_ascii_whitespace() {
+            gap += usize::from(active);
+            continue;
+        }
+        visible = s.len() - tail.len();
+        active = b == b'-';
+        if matches!((b, tail.first()), (b'>', Some(b'8' | b'%')) | (b'8' | b'%', Some(b'<'))) {
+            scissors = true;
+            active = true;
+            marked += 1;
+            rest = tail.get(1..).unwrap_or_default();
+        }
+        marked += usize::from(active);
+    }
+    scissors && visible >= 8 && marked + gap > visible / 3 && marked > gap
 }
 #[derive(Default)]
 pub(crate) struct Mail {
@@ -236,6 +292,7 @@ impl Mail {
             }
             rest = tail;
         }
+        mime::to_utf8(&primary.charset, &mut mail.message, 0)?;
         if mail.patch.is_empty() {
             secondary = Headers::default();
         } else if opts.message_id
@@ -254,7 +311,11 @@ impl Mail {
             mail.record(b"Subject: ", &subject(&s, opts));
         }
         if let Some(date) = secondary.date.or(primary.date) {
-            mail.record(b"Date: ", &space(&date));
+            let mut value = space(&date);
+            if date.ends_with(b" ") {
+                value.push(b' ');
+            }
+            mail.record(b"Date: ", &value);
         }
         mail.metadata.push(b'\n');
         Ok(mail)
@@ -315,6 +376,30 @@ pub(super) fn run(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsSt
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn legacy_words_and_body_leave_patch_bytes_alone() -> Result<()> {
+        let mail = Mail::for_am(b"Subject: =?ISO8859-1?Q?caf=E9?= =?ISO8859-2?Q?_=A1?=\nContent-Type: text/plain; charset=iso-8859-1\n\ncaf\xe9\n---\n+\xe9\n")?;
+        assert_eq!(mail.metadata, "Subject: café Ą\n\n".as_bytes());
+        assert_eq!(mail.message, "café\n".as_bytes());
+        assert_eq!(mail.patch, b"---\n+\xe9\n");
+        Ok(())
+    }
+    #[test]
+    fn author_comments_and_quoted_phrases() {
+        assert_eq!(author(br#"(a "note") "Some One" <a@b> (extra)"#).0, br#"a "note") Some One (extra"#);
+        assert_eq!(author(b"<a@b> (Some One)").0, b"Some One");
+    }
+    #[test]
+    fn embedded_patch_headers() -> Result<()> {
+        let mail = Mail::for_am(b"Subject: outer\n\n>From 1234567890123456789012345678901234567890 Mon Sep 17 00:00:00 2001\n[PATCH] inner\nDate: today\n\n---\n")?;
+        assert_eq!(mail.metadata, b"Subject: inner\nDate: today \n\n");
+        Ok(())
+    }
+    #[test]
+    fn spaced_scissors() {
+        assert!(cut(b" - - >8 - - please remove everything above this line - - >8 - -\n"));
+        assert!(!cut(b" This line is not a scissors mark -- >8 -- but talks about it.\n"));
+    }
     #[test]
     fn damaged_headers() {
         let sample=b"From: User <a@b>\nSubject: =?utf-8?q?=5BPATCH=5D_title?=\nContent-Transfer-Encoding: quoted-printable\n\nhello\n---\ndiff --git a/a b/a\n";
