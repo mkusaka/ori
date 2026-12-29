@@ -22,19 +22,23 @@ def select(value, allowed):
     return [name for name in allowed if not names or name in names]
 
 
-def plan(event, part, kinds, systems, seeds):
-    push = event == 'push'
-    if push:
-        part, kinds, systems, seeds = 'all', '', ' '.join(SYSTEMS[:2]), 170
+def plan(event, part, kinds, systems, seeds, ref=''):
+    parts = ('races', 'kills', 'series')
+    if event == 'push':
+        kinds, seeds = '', 170
+        if ref.startswith('fori-ci/mixed-series-'):
+            parts, systems = ('series',), SYSTEMS[0]
+        else:
+            parts, systems = ('races', 'kills'), ' '.join(SYSTEMS[:2])
+    elif part not in (*parts, 'all') or seeds < 1:
+        raise ValueError('expected a mixed part and a positive series count')
+    elif part != 'all':
+        parts = (part,)
     kinds = select(kinds, KINDS)
     systems = select(systems, SYSTEMS)
-    if part not in ('series', 'races', 'kills', 'all') or seeds < 1:
-        raise ValueError('expected a mixed part and a positive series count')
     pairs = [dict(kind=k, os=s) for k in kinds for s in systems]
     matrices = {}
-    for name in ('races', 'kills', 'series'):
-        if part not in ('all', name) or (push and name == 'series'):
-            continue
+    for name in parts:
         rows = pairs
         if name == 'series':
             if len(pairs) * ((seeds+BATCH-1)//BATCH) > 256:
@@ -82,7 +86,8 @@ def main():
                    '--upstream', os.environ['FORI_GIT'], '--fori', os.environ['FORI'], '--kind', args.kind]
         return series(command, args.seed, args.count)
     matrices = plan(os.environ['GITHUB_EVENT_NAME'], os.environ.get('PART', 'all'),
-                    os.environ.get('KINDS', ''), os.environ.get('SYSTEMS', ''), int(os.environ.get('SEEDS') or 170))
+                    os.environ.get('KINDS', ''), os.environ.get('SYSTEMS', ''), int(os.environ.get('SEEDS') or 170),
+                    os.environ.get('GITHUB_REF_NAME', ''))
     with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
         for name, matrix in matrices.items():
             print(name, len(matrix['include']), 'jobs')
