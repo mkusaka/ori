@@ -1,3 +1,5 @@
+from contextlib import redirect_stdout
+from io import BytesIO, StringIO
 from itertools import combinations
 import json
 import os
@@ -7,7 +9,11 @@ import sys
 import tempfile
 import unittest
 
-from mixed_jobs import KINDS, SEQUENCE_COST, native_shards, plan
+from unittest.mock import patch
+from zipfile import ZipFile
+
+from mixed_jobs import KINDS, SEQUENCE_COST, native_shards, plan, series, series_order
+from replay_series import replay, timings
 
 
 def workflow_outputs(event, part, ref, x64, *, kinds='', systems=''):
@@ -22,6 +28,67 @@ def workflow_outputs(event, part, ref, x64, *, kinds='', systems=''):
             name, matrix = line.split('=', 1)
             matrices[name] = json.loads(matrix)
         return matrices
+
+
+class SeriesScheduling(unittest.TestCase):
+    def test_priority_does_not_change_seed_membership(self):
+        for start in (0, 60, 120, 180, 53):
+            for count in range(1, 61):
+                self.assertEqual(sorted(series_order(start, count)), list(range(start, start + count)))
+        costs = dict.fromkeys(range(60), 1)
+        costs[54] = 20
+        self.assertEqual(replay(costs), (34, 20))
+
+    def test_failure_does_not_skip_later_seeds_or_interleave_logs(self):
+        command = [sys.executable, '-c', '''
+import sys
+seed = int(sys.argv[2])
+assert sys.argv[1:] == ['--seed', str(seed), '--count', '1', '--steps', '100']
+print(f'result {seed}')
+print(f'detail {seed}', file=sys.stderr)
+raise SystemExit(3 if seed == 54 else 0)
+''']
+        with tempfile.TemporaryDirectory() as tmp, patch('mixed_jobs.LANES', 2):
+            previous = Path.cwd()
+            try:
+                os.chdir(tmp)
+                out = StringIO()
+                with redirect_stdout(out):
+                    self.assertEqual(series(command, 52, 5), 1)
+                    self.assertEqual(series(command, 120, 1), 0)
+                results = [line for line in out.getvalue().splitlines() if line.startswith('result ')]
+                self.assertEqual(results, [f'result {n}' for n in (52, 53, 54, 55, 56, 120)])
+                for n in (52, 53, 54, 55, 56, 120):
+                    self.assertIn(f'detail {n}', Path(f'series-{n}.log').read_text())
+                self.assertIn('series-54.log: exit 3,', out.getvalue())
+            finally:
+                os.chdir(previous)
+
+    def test_replay_requires_unique_results_and_complete_failure_evidence(self):
+        log = ('sha1-files 8 refused {} equal\n'
+               'series sha1-files seed 8: 100 steps in 2.50s\n'
+               'sha1-files 9 refused {} (4, "state", "changed")\n'
+               'series sha1-files seed 9: 4 steps in 0.50s\n'
+               'reducing gc step 4 (state); checkpoint: mixed-failures/sha1-files-9.json\n'
+               'reduced 4 to 2 steps in 8.00s; replay with --replay mixed-failures/sha1-files-9.json\n')
+        members = ['8.full.refs.jsonl.gz', '9.full.refs.jsonl.gz', '9.json', '9.full.json', '9.refs.jsonl.gz']
+
+        def audit(text, files):
+            with ZipFile(BytesIO(), 'w') as archive:
+                archive.writestr('run.log', text)
+                for name in files:
+                    archive.writestr('mixed-failures/sha1-files-' + name, 'fixture')
+                return timings(archive, 'sha1-files', 8, 2)
+
+        self.assertEqual(audit(log, members), ({8: 2.5, 9: 8.5}, 1))
+        for item in members:
+            with self.subTest(missing=item), self.assertRaises(ValueError):
+                audit(log, [m for m in members if m != item])
+        for broken in (log + log, log.replace('seed 9', 'seed 8'), log.split('reduced')[0],
+                       log.replace('equal', '(100, "state", "changed")'),
+                       log.replace('sha1-files', 'sha256-files'), log.replace('100 steps', '99 steps')):
+            with self.assertRaises(ValueError):
+                audit(broken, members)
 
 
 class MixedJobs(unittest.TestCase):
