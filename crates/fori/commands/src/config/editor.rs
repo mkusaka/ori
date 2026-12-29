@@ -50,10 +50,9 @@ pub(crate) fn edit_in(repo: &fori_repo::Repository, file: &'static str, template
     let editor = program(&repo.config)?;
     let dir = &repo.layout.git_dir;
     if file == "addp-hunk-edit.diff" {
-        let draft = crate::effects::message::Message::patch(dir, template)?;
+        let (draft, original) = crate::effects::message::Message::patch(dir, template)?;
         launch_in(editor, repo.layout.worktree.as_deref().unwrap_or(dir), draft.path(), Some(repo))?;
-        // An editor may save by rename. Read the opened replacement, never a symlink or pipe.
-        return crate::effects::message::Message::budget().regular_file(draft.path());
+        return crate::effects::message::Message::read_patch(draft, original);
     }
     let draft = crate::effects::message::Message::template(dir, file, template)?;
     let path = draft.path();

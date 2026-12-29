@@ -1418,6 +1418,48 @@ def partial_bitmap_peer(r):
               'retired or published against changed MIDX membership')
 
 
+@case('hunk-editor-save')
+def hunk_editor_save(r):
+    (r.root/'two').write_bytes(b'changed\n')
+    edited = b'@@ -1 +1 @@\n-two\n+edited\n'
+    (r.dot/'replacement').write_bytes(edited)
+    editor = r.dot/'editor'
+    editor.write_text('#!/bin/sh\nset -e\necho "$1" >.git/draft-name\nmv .git/replacement "$1"\n')
+    editor.chmod(0o755)
+    r.env.update(GIT_EDITOR='.git/editor', TERM='dumb')
+    result = r.run('add -p -- two', b'e\nn\n', exe=r.exe)
+    check(not result.returncode and not result.stderr, result.stderr)
+    check(r.git('show :two') == b'edited' and (r.root/'two').read_bytes() == b'changed\n', 'wrong edited hunk')
+    if r.exe != GIT:
+        saved = r.root/(r.dot/'draft-name').read_text().strip()
+        check(saved.read_bytes() == edited, 'removed editor replacement')
+
+
+@case('checkout-empty-smudge')
+def checkout_empty_smudge(r):
+    r.git('config core.checkStat minimal')
+    for direction in ('clean', 'smudge'):
+        r.git(['config', 'filter.test.' + direction, f'echo {direction} >>.git/calls; false'])
+    (r.root/'.gitattributes').write_bytes(b'*.disable filter=test\n')
+    file = r.root/'test.disable'
+    file.write_bytes(b'test\n')
+    add = r.run(['-c', 'filter.test.clean=', 'add', file.name], exe=r.exe)
+    check(not add.returncode and not add.stderr, add.stderr)
+    file.unlink()
+    checkout = r.run(['-c', 'filter.test.smudge=', 'checkout', '--', file.name], exe=r.exe)
+    check(not checkout.returncode and not checkout.stderr, checkout.stderr)
+    check(not (r.dot/'calls').exists(), 'unexpected filter on checkout output')
+    check(file.read_bytes() == b'test\n' and r.git('show :test.disable') == b'test', 'incorrect checkout')
+    r.git('-c filter.test.clean= commit -qm base')
+    file.write_bytes(b'edit\n')
+    r.git('-c filter.test.clean= add test.disable')
+    file.unlink()
+    restore = r.run('-c filter.test.smudge= restore -SW --source=HEAD -- test.disable', exe=r.exe)
+    check(not restore.returncode and not restore.stderr, restore.stderr)
+    check(not (r.dot/'calls').exists(), 'unexpected filter on staged restore output')
+    check(file.read_bytes() == b'test\n' and r.git('show :test.disable') == b'test', 'incorrect staged restore')
+
+
 @case('commit-racy-filter')
 def commit_racy_filter(r):
     (r.dot/'info').mkdir(exist_ok=True)

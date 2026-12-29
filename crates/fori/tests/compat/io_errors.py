@@ -6,8 +6,10 @@ from pathlib import Path
 import re
 import shlex
 import subprocess
+import sys
 import tempfile
 
+import module_guard
 import writers
 
 ERRORS = (errno.ENOSPC, errno.EIO)
@@ -135,7 +137,10 @@ def run(trace, base, root, args, env, data, site, writer, *, full=False):
             leaf = path.replace(RETIRED, '.git/.fori-stage-*-*/retired').replace('#', '????????')
             env['OV_IO_LEAF'] = str(root / leaf) if op in ('close', 'rename') or retired_unlink(op, path) else leaf
         env.update(OV_IO_OP=op, OV_IO_NTH=str(nth), OV_IO_ERR=str(error), OV_IO_HIT=str(hit))
-    p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
+    if site and sys.platform == 'linux' and module_guard.selected(writer, op, path) and path.endswith(' (deleted)'):
+        p = module_guard.run(args, data, root, env, hit)
+    else:
+        p = subprocess.run(args, input=data, cwd=root, env=env, capture_output=True, timeout=60)
     events = list(sites(log, root))
     if not site and not p.returncode and 'DYLD_INSERT_LIBRARIES' in trace:
         if writer == 'push' and not any(op == 'link' and '../source/.git/objects/' in path for op, _, path in events):
@@ -171,6 +176,12 @@ int main(int argc, char **argv) {
         const char text[] = "[edited]\n value = saved\n";
         int fd = open(argv[1],O_WRONLY|O_APPEND);
         return fd < 0 || write(fd,text,sizeof text-1) != sizeof text-1 || close(fd);
+    }
+    if (argc == 3 && !strcmp(argv[1],"guard")) {
+        int fd = open(argv[2],O_CREAT|O_WRONLY|O_EXCL,0600);
+        if (fd < 0 || unlink(argv[2])) return 2;
+        if (close(fd) != -1 || errno != EIO) return 3;
+        return fcntl(fd,F_GETFD) != -1 || errno != EBADF;
     }
     if (argc == 3 && !strcmp(argv[1],"resolve")) {
         /* Statuses 1..128 mean a usable conflict image, not a failed driver. */
@@ -325,7 +336,23 @@ def check_retry_tables():
     reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 5), None)
     reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 2), marker)
     reject('gc-full', gc, interrupted, 1, ('log', b'HEAD', 5), (*marker[:-1], b'changed'))
-    print('PASS interrupted table controls: ref, log, expiry marker and tombstone damage rejected')
+    original_head = ('ref', b'ORIG_HEAD')
+    log = (start, tip, b'user', b'', 1, 0, b'pull --ff-only origin main: Fast-forward\n')
+    logs = {('log', name, 7): log for name in (b'HEAD', main[1])}
+    previous = header | {'range': (1, 5), main: (2, 1, (start,)), ('log', main[1], 3): (zero, start)}
+    saved = header | {'range': (6, 6), original_head: (0, 1, (start,))}
+    moved = header | {'range': (7, 7), main: (0, 1, (tip,))} | logs
+    merged = previous | {'range': (1, 7), main: (6, 1, (tip,)), original_head: (5, 1, (start,))} | logs
+    if rt.before_compaction(rt.assemble(seed, [merged]), 'pull', start, tip) != rt.assemble(seed, [previous, saved, moved]):
+        raise RuntimeError('missed pending HEAD compaction')
+    for key, wrong in ((main, (5, 1, (tip,))), (original_head, (5, 1, (tip,))),
+                       (('log', main[1], 3), (zero, midpoint)), (('log', b'HEAD', 7), (*log[:-1], b'other'))):
+        try:
+            rt.before_compaction(rt.assemble(seed, [merged | {key: wrong}]), 'pull', start, tip)
+        except RuntimeError:
+            continue
+        raise RuntimeError(('accepted damaged committed HEAD transaction', key))
+    print('PASS interrupted table controls: ref, log, expiry marker, committed HEAD and tombstone damage rejected')
 
 
 def check_fetch_compaction():
@@ -426,6 +453,7 @@ def controls(trace, base):
     check_pop_compaction()
     check_fetch_compaction()
     check_retry_tables()
+    module_guard.controls()
     with tempfile.TemporaryDirectory(dir=base) as td:
         check_table_inventory(Path(td))
     assert list(replays('add-path', [('write', 1, index)])) == [
@@ -739,6 +767,17 @@ def effects(opts, trial):
         for exe in (opts.upstream, opts.fori):
             overlap.require_dynamic(exe, opts.trace_env, base)
         opts.io_editor = controls(opts.trace_env, base)
+        if 'module-fetch' in opts.effects:
+            root = base/'guard-control'
+            path = root/module_guard.LOCK
+            path.parent.mkdir(parents=True)
+            leaf = module_guard.LOCK + (' (deleted)' if sys.platform == 'linux' else '')
+            site = ('close', 1, leaf, errno.EIO)
+            result, events = run(opts.trace_env, root, root, [opts.io_editor, 'guard', path],
+                                 os.environ, b'', site, 'module-fetch')
+            if result.returncode or events != [site[:3]] or path.exists():
+                raise RuntimeError(('failed child lock control', result.returncode, events))
+            print('PASS child lock close control: unlinked exclusive guard, EIO, descriptor consumed')
         # Reuse the overlap identity and dates: am must reconstruct the exact tip.
         algorithm, refs = opts.kind.split('-')
         opts.io_seed = overlap.Repo(base/'seed', opts.upstream, {}, refs == 'reftable', algorithm=algorithm)
@@ -820,9 +859,15 @@ def effects(opts, trial):
                                           and opts.fori != opts.upstream)
                         record = rerere_record_site(writer, op, path)
                         absorb = opts.fori != opts.upstream and absorption_site(writer, op, path)
-                        compare_image = op == 'write' or retirement or reset_table or checkout_table or tool_output or record or absorb
+                        guard = module_guard.selected(writer, op, path)
+                        compare_image = (op == 'write' or retirement or reset_table or checkout_table
+                                         or tool_output or record or absorb or guard or writer == 'diagnose'
+                                         or (writer == 'push' and op == 'close'))
                         code, retry_error = trial(opts, writer, io_site=site, full=full, diagnostics=diagnostics,
                                                   baseline=baseline if compare_image else None)
+                        if writer == 'diagnose' and opts.fori != opts.upstream and op in ('write', 'close'):
+                            if code != 128 or retry_error:
+                                raise RuntimeError(('ignored diagnostic archive error or failed retry', code, retry_error))
                         if record and (not code or retry_error):
                             raise RuntimeError(('ignored rerere record error or failed retry', code, retry_error))
                         if tool_output and (not code or retry_error):

@@ -144,9 +144,19 @@ impl<H: HashKind> Updates<H> {
         let store = ctx.objects::<H>()?;
         let mut cleaner =
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| store.read(id, buf).map(|_| ()))?;
+        let mut written = std::collections::BTreeMap::new();
         if let Some(filters) = filters {
             cleaner.resume_filters(filters);
+            for (range, action) in &self.items {
+                let output = match action {
+                    Action::Refresh(stat) => (*stat, None),
+                    Action::Stage(0, id, _, stat, _) => (*stat, Some(*id)),
+                    _ => continue,
+                };
+                written.insert(&self.names[range.clone()], output);
+            }
         }
+        let mut dirty = Vec::new();
         let mut data = Vec::new();
         let mut reopen = false;
         for slot in pending {
@@ -159,10 +169,23 @@ impl<H: HashKind> Updates<H> {
             {
                 continue;
             }
+            // Path checkout just installed this blob. A coarse stat match with
+            // the old entry must not run a clean filter on the checkout output.
+            if file.mode & 0o170000 == 0o100000
+                && let Some(&(stat, id)) = written.get(entry.path)
+                && stat == file.stat
+                && cleaner.read_raw_stat(entry.path, &mut data)? == Some(file)
+                && fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? == id.unwrap_or(entry.id)
+            {
+                continue;
+            }
             reopen |= cleaner.read(entry.path, &file, &mut data)?.filter_ran;
             if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
-                self.push(entry.path, Action::Racy);
+                dirty.push(entry.path);
             }
+        }
+        for path in dirty {
+            self.push(path, Action::Racy);
         }
         // Check after all conversions, without invoking a filter a second time.
         for (slot, (stat, raw)) in std::mem::take(&mut self.filter_inputs) {

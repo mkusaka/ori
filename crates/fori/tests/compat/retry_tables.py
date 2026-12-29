@@ -1,4 +1,4 @@
-"""Physical retry expectations for the no-checkout bisect and full GC fixtures."""
+"""Physical retry expectations for interrupted reftable writers."""
 import shutil
 import tempfile
 from pathlib import Path
@@ -124,6 +124,55 @@ def expected(clean, interrupted, writer, oracle):
     if assemble(clean, before) != members(interrupted):
         raise RuntimeError('unexpected interrupted table records')
     return assemble(clean, retry)
+
+
+def before_compaction(clean, writer, old, new):
+    # The last two transactions set ORIG_HEAD and advance main. Compaction
+    # folds both into the existing stack and shadows the original main ref.
+    table, = parts(clean)
+    end = 7 if writer == 'pull' else 10
+    message = b'pull --ff-only origin main: Fast-forward\n' if writer == 'pull' else b'reset: moving to topic\n'
+    main, orig = ('ref', b'refs/heads/main'), ('ref', b'ORIG_HEAD')
+    if (table['range'] != (1, end) or table[main] != (end - 1, 1, (new,))
+            or table[orig] != (end - 2, 1, (old,)) or table['log', main[1], 3][1] != old):
+        raise RuntimeError('unexpected compacted HEAD transaction')
+    base = table | {'range': (1, end - 2), main: (2, 1, (old,))}
+    head = {key: table[key] for key in ('version', 'width')}
+    previous = head | {'range': (end - 1, end - 1), orig: (0, *base.pop(orig)[1:])}
+    moved = head | {'range': (end, end), main: (0, 1, (new,))}
+    for name in (b'HEAD', main[1]):
+        key = 'log', name, end
+        entry = base.pop(key)
+        if entry[:2] != (old, new) or entry[-1] != message:
+            raise RuntimeError('incorrect committed HEAD log')
+        moved[key] = entry
+    return assemble(clean, [base, previous, moved])
+
+
+def maintenance(r, writer, clean, algorithm, old, new):
+    writers.check_listed_tables(r)
+    before = writers.retry_state(r, algorithm)
+    expected = before_compaction(clean, writer, old, new)
+    compacted = members(clean)
+    if before != {k: v for k, v in clean.items() if k not in compacted} | expected:
+        raise RuntimeError('late HEAD error changed more than pending compaction')
+    # Test maintenance on a copy, retaining the independent command retry check.
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        copy = shutil.copytree(r.root, base/'repo', symlinks=True)
+        peer = SimpleNamespace(base=base, dot=copy/'.git')
+        writers.check_listed_tables(peer)
+        initial = writers.retry_state(r, algorithm, base)
+        if members(initial) != expected or initial['references'] != before['references']:
+            raise RuntimeError('changed HEAD stack in maintenance copy')
+        r.git('pack-refs --auto', cwd=copy)
+        writers.check_locks(peer)
+        writers.check_listed_tables(peer)
+        r.git('fsck --full --strict', cwd=copy)
+        after = writers.retry_state(r, algorithm, base)
+        if after != {k: v for k, v in initial.items() if k not in expected} | compacted:
+            raise RuntimeError('maintenance did not restore just the compacted stack')
+    print('verified committed HEAD and maintenance-only recovery', writer, old, new, flush=True)
 
 
 def paired(r, writer, cmd, clean, algorithm):

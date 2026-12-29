@@ -4,6 +4,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, nullcontext, suppress
 from collections import Counter
+import json
 import os
 from pathlib import Path
 import random
@@ -16,7 +17,9 @@ import sys
 import tempfile
 import time
 
+import diagnostic_zip
 import io_errors
+import module_guard
 import retry_tables
 import writers
 from mixed_checks import check, controls
@@ -443,6 +446,34 @@ def check_migration_error(r, cmd, p, before, keys, key, original):
         raise RuntimeError('retry changed references or logs')
 
 
+def trace_failed_removal(opts, writer, env):
+    # Trace2 writes are themselves interposed. Never enable them in a measured run.
+    import overlap
+    with tempfile.TemporaryDirectory() as td:
+        base = Path(td).resolve()
+        r = overlap.Repo(base, opts.upstream, {}, False, seed=opts.io_seed)
+        with writers.fixture(r, writer) as (cmd, data):
+            r.git('branch keep-tip')
+            lock = r.dot/'info/exclude.lock'
+            lock.parent.mkdir(exist_ok=True)
+            lock.write_bytes(b'held')
+            trace, output = base/'trace2', base/'diagnostic.log'
+            output.touch()
+            child = dict(r.env, **opts.trace_env, GIT_TRACE2_EVENT=str(trace), OV_IO_LOG=str(output),
+                         OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1')
+            if 'GIT_EXEC_PATH' in env:
+                child['GIT_EXEC_PATH'] = env['GIT_EXEC_PATH']
+            result = subprocess.run(overlap.argv(opts.upstream, cmd), input=data, cwd=r.root,
+                                    env=child, capture_output=True, timeout=60)
+            print('diagnostic-only fresh rm', writer, result.returncode, result.stderr[:512], flush=True)
+            with trace.open() as stream:
+                for line in stream:
+                    row = json.loads(line)
+                    if row['event'] in ('child_start', 'child_exit'):
+                        print('rm trace2', row['event'], row['sid'].rsplit('-P', 1)[-1], row['child_id'],
+                              row.get('code', row.get('argv')), flush=True)
+
+
 def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None, io_site=None, oracle=False,
                  full=False, diagnostics=None, volume=None, baseline=None):
     import overlap
@@ -564,6 +595,9 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if editor:
                 env['GIT_EDITOR'] = shlex.quote(str(opts.io_editor))
             receipts = writers.acknowledged(r)
+            guard = io_site and module_guard.selected(writer, io_site[0], io_site[2])
+            if guard:
+                child_target = module_guard.symref(r)
             stash_rename = (not oracle and writer in ('stash-drop', 'stash-pop') and io_site
                             and io_site[0] == 'rename' and io_site[2] == '.git/refs/stash')
             if stash_rename:
@@ -580,6 +614,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                        and io_site[0] == 'rmdir' and io_site[2] == '.git/objects/tmp_objdir')
             if cleanup and any((r.dot/'objects').glob('tmp_objdir-*')):
                 raise RuntimeError('unexpected pre-existing object transaction')
+            if writer == 'diagnose':
+                archive_start = int(time.time())
             if volume is not None:
                 from full_volume import run_full
                 p = run_full(base, r.root, args, env, data)
@@ -624,6 +660,10 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
             if oracle and not interrupted_io:
                 if p.returncode and writer in ('module-rm-embedded', 'module-rm-populated'):
                     print('failed unforced rm', writer, 'private tip', r.private_tip, 'events', len(events), flush=True)
+                    try:
+                        trace_failed_removal(opts, writer, env)
+                    except (OSError, ValueError, KeyError, RuntimeError, AssertionError, subprocess.SubprocessError) as exc:
+                        print('fresh rm diagnostic failed', str(exc)[:512], flush=True)
                     if (r.root/'sub/.git').is_file():
                         # submodule_uses_gitfile suppresses this child's diagnostic. Repeat only the read probe.
                         child = dict(env, **opts.trace_env, GIT_DIR='.git', OV_IO_UNLINK='1', OV_IO_UNLINK_AT='1',
@@ -729,6 +769,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                       writers.disk_state(r, writer), flush=True)
             if io:
                 writers.check_acknowledged(r, receipts, writer)
+                if guard:
+                    module_guard.receipts(r, child_target, phase, p if phase == 'before' else retry)
+                    if phase == 'before' and not p.returncode and baseline:
+                        if writers.retry_state(r, opts.kind.split('-')[0]) != baseline:
+                            raise RuntimeError('successful child guard fault changed the pre-retry fetch image')
+                        print('verified exact pre-retry fetch image', io_site, flush=True)
                 if stash_rename and (phase == 'before' or writer == 'stash-pop'):
                     if (r.git('rev-parse refs/stash') != receipts[1][b'refs/stash']
                             or (r.dot/'logs/refs/stash').read_bytes() != stash_log):
@@ -742,8 +788,12 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                 if not oracle and interrupted_io and p.returncode and phase == 'before':
                     writers.check_first_failure(r, writer, p, io_site)
                     reset_table = io_site and io_errors.reset_table_site(opts, writer, io_site[2])
-                    if reset_table:
-                        committed_reset = writers.check_reset_commit(r, writer, p, tip, published)
+                    pull_table = (writer == 'pull' and opts.fori != opts.upstream and io_site
+                                  and io_site[0] == 'write' and io_site[2].startswith('.git/reftable/'))
+                    if (reset_table or pull_table) and writers.check_head_commit(r, writer, p, tip, published):
+                        committed_reset = reset_table
+                        if io_site[0] == 'write' and (pull_table or p.returncode == 1):
+                            retry_tables.maintenance(r, writer, baseline, opts.kind.split('-')[0], tip, published)
                     if check_tables and writer in writers.CHECKOUT_HEAD and opts.fori != opts.upstream:
                         committed_checkout = writers.check_checkout_commit(r, writer, p, tip, published)
                     if reset_table or (io_site and io_site[0] in ('write', 'close')
@@ -820,6 +870,8 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if detached or applied:
                         copy = shutil.copytree(r.root, base/'restart', symlinks=True)
                         peer = r.run(cmd, data, cwd=copy)
+                    if writer == 'diagnose':
+                        archive_start = int(time.time())
                     retry = subprocess.run(args, input=data, env=env, cwd=r.root, capture_output=True, timeout=60)
                     writers.check_locks(r)
                     if retry.returncode < 0:
@@ -857,6 +909,11 @@ def effect_trial(opts, writer, site=None, *, probe=False, kind=None, fault=None,
                     if writer in writers.STASH_PUSH + ('gc-full', 'bisect-start', 'filter-branch') and opts.kind.endswith('-reftable'):
                         writers.check_listed_tables(r)
                     image = writers.retry_state(r, opts.kind.split('-')[0])
+                    if writer == 'diagnose':
+                        end = int(time.time())
+                        if not interrupted_io:
+                            diagnostic_zip.controls(image[diagnostic_zip.PATH][1], archive_start, end)
+                        diagnostic_zip.check(r, image, (retry or p).stdout, archive_start, end)
                     if not interrupted_io:
                         baseline.update(image)
                     else:
