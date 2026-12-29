@@ -22,6 +22,135 @@ def fail_close(r, command, lock, error):
     return result
 
 
+def append_retry(base, trace, algorithm, writer):
+    op = {'push': 'close', 'history': 'write', 'commit-amend': 'close', 'commit-staged': 'rename'}[writer]
+    faults = [(op, errno.EIO), (op, errno.ENOSPC)]
+    if writer == 'push':
+        faults.append(('write', errno.ENOSPC))
+    for op, error in [('clean', None), *faults]:
+        r = Repo(base / f'{op}-{error}', FORI, trace, False, algorithm=algorithm)
+        command, data = writers.prepare(r, writer)
+        r.git('branch keep-tip')
+        tip = r.oid()
+        head = r.dot / 'logs/HEAD'
+        main = r.dot / 'logs/refs/heads/main'
+        tracking = r.dot / 'logs/refs/remotes/origin/published'
+
+        def original():
+            return [(p.stat().st_mode, p.read_bytes()) for p in (r.dot / 'HEAD', r.dot / 'refs/heads/main', head, main)]
+
+        before = original()
+        if error is None:
+            r.run(command, data, exe=FORI).check_returncode()
+            expected = writers.retry_state(r, algorithm)
+            continue
+        path = tracking if writer == 'push' else main
+        if op == 'rename':
+            path = r.dot / 'refs/heads/main'
+        events, hit = r.base / 'io.log', r.base / 'injected'
+        events.touch()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(path),
+                        OV_IO_NTH='1', OV_IO_ERR=str(error), OV_IO_HIT=str(hit)):
+            p = r.run(command, data, exe=FORI)
+        check(hit.is_dir() and p.returncode == 128 and os.fsencode(path) in p.stderr, p)
+        check(r.oid() == tip and r.oid('keep-tip') == tip and not list(r.dot.rglob('*.lock')), p)
+        check(original() == before, (writer, op, error))
+        if writer == 'push':
+            check(r.git('rev-parse published', cwd=r.base / 'source') == tip.encode(), 'missing receiver tip')
+            check(not tracking.exists() and not r.git('for-each-ref refs/remotes/origin/published'), p)
+        r.git('fsck --full --strict')
+        r.run(command, data, exe=FORI).check_returncode()
+        actual = writers.retry_state(r, algorithm)
+        check(actual == expected, (writer, error, [k for k in actual.keys() | expected.keys()
+                                                   if actual.get(k) != expected.get(k)]))
+        r.git('fsck --full --strict')
+
+
+def append_chain(base, trace):
+    r = Repo(base, FORI, trace, False)
+    main = r.dot / 'logs/refs/heads/main'
+    head = r.dot / 'logs/HEAD'
+    # A failed append must also undo its separator, not silently repair an old fragment.
+    head.write_bytes(head.read_bytes().rstrip(b'\n'))
+    before = head.read_bytes(), main.read_bytes()
+    for i, (op, path) in enumerate((('close', head), ('close', main), ('rename', r.dot / 'refs/heads/main'))):
+        events, hit = base / f'events{i}', base / f'hit{i}'
+        events.touch()
+        data = f'create refs/heads/earlier{i} {r.b}\nupdate HEAD {r.a}\n'.encode()
+        with patch.dict(r.env, trace, OV_IO_LOG=str(events), OV_IO_OP=op, OV_IO_LEAF=str(path),
+                        OV_IO_NTH='1', OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit)):
+            p = r.run('update-ref --stdin', data, exe=FORI)
+        check(hit.is_dir() and p.returncode and os.fsencode(path) in p.stderr, (op, p))
+        check((head.read_bytes(), main.read_bytes()) == before and r.oid() == r.b, (op, p))
+        check(r.oid(f'earlier{i}') == r.b and r.git(f'reflog show --format=%H earlier{i}') == r.b.encode(), p)
+        check(not list(r.dot.rglob('*.lock')), op)
+    r.run('update-ref HEAD HEAD~', exe=FORI).check_returncode()
+    check(r.oid() == r.a and head.read_bytes().startswith(before[0] + b'\n'), 'missing repaired tail')
+    # A direct main update publishes the tip before the implicit HEAD log. Keep both records.
+    late = fail_close(r, f'update-ref refs/heads/main {r.b}', head, errno.EIO)
+    check(r.oid() == r.b and r.oid('HEAD@{1}') == r.a and r.oid('main@{1}') == r.a, late)
+    r.git('fsck --full --strict')
+
+
+def append_lost_guard(base, trace):
+    r = Repo(base, FORI, trace, False)
+    head, main = r.dot / 'logs/HEAD', r.dot / 'logs/refs/heads/main'
+    before = head.read_bytes(), main.read_bytes()
+    lock, peer = r.dot / 'HEAD.lock', base / 'peer'
+
+    def replace():
+        peer.write_bytes(lock.read_bytes())
+        lock.unlink()
+        lock.hardlink_to(peer)
+
+    # Lose the closed alias guard before any append, not just before rollback.
+    r.overlap('update-ref HEAD HEAD~', 'create refs/heads/main.lock', 'rev-parse HEAD',
+              pause_candidate=True, receipt=replace, success=(False, True))
+    check(not r.errors and lock.samefile(peer) and r.oid() == r.b, r.errors)
+    check((head.read_bytes(), main.read_bytes()) == before, 'wrote through replacement guard')
+    lock.unlink()
+    r.git('fsck --full --strict')
+
+
+def append_peer(base, trace, target):
+    r = Repo(base, FORI, trace, False)
+    head, main = r.dot / 'logs/HEAD', r.dot / 'logs/refs/heads/main'
+    original = head.read_bytes()
+    branch = main.read_bytes()
+    events, hit = base / 'events', base / 'injected'
+    events.touch()
+    if target != 'before-publish':
+        r.env.update(OV_IO_LOG=str(events), OV_IO_OP='write', OV_IO_LEAF=str(main), OV_IO_NTH='1',
+                     OV_IO_ERR=str(errno.EIO), OV_IO_HIT=str(hit))
+    peer = base / 'peer'
+    saved = []
+
+    def replace():
+        check(head.read_bytes().startswith(original) and head.read_bytes() != original, 'no speculative append')
+        if target in ('suffix', 'before-publish'):
+            with head.open('ab') as f:
+                f.write(original.splitlines(keepends=True)[-1])
+        else:
+            path = r.dot / 'HEAD.lock' if target == 'guard' else head
+            stat = path.stat()
+            peer.write_bytes(path.read_bytes())
+            os.utime(peer, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+            path.unlink()
+            path.hardlink_to(peer)
+        saved.append((head.stat().st_ino, head.read_bytes()))
+
+    r.overlap('update-ref HEAD HEAD~', 'append logs/refs/heads/main', 'rev-parse HEAD',
+              pause_candidate=True, held=['refs/heads/main.lock'], receipt=replace, success=(False, True))
+    check(hit.is_dir() == (target != 'before-publish'), target)
+    check(not r.errors and r.oid() == r.b and main.read_bytes() == branch, (target, r.errors))
+    check(saved == [(head.stat().st_ino, head.read_bytes())], target)
+    if target == 'guard':
+        check((r.dot / 'HEAD.lock').samefile(peer), target)
+    else:
+        check(not list(r.dot.rglob('*.lock')), target)
+    r.git('fsck --full --strict')
+
+
 def packed_deletion(base, trace, algorithm):
     r = Repo(base, FORI, trace, False, algorithm=algorithm)
     r.git('branch old HEAD^')
@@ -674,7 +803,13 @@ if __name__ == '__main__':
         faults.mkdir()
         injection = build_trace(faults, io_errors=True)
         cleanup_error(root / 'cleanup', injection)
+        append_chain(root / 'append-chain', injection)
+        append_lost_guard(root / 'append-lost-guard', injection)
+        for target in ('suffix', 'log', 'guard', 'before-publish'):
+            append_peer(root / 'append-peer' / target, injection, target)
         for algo in ('sha1', 'sha256'):
+            for writer in ('push', 'history', 'commit-amend', 'commit-staged'):
+                append_retry(root / 'append' / algo / writer, injection, algo, writer)
             packed_deletion(root / 'delete' / algo, injection, algo)
         for case in ('rename', 'force', 'packed', 'copy', 'same', 'equal', 'checked'):
             relocation_failure(root / 'relocate' / case, injection, case)
