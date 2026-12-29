@@ -2,8 +2,10 @@
 pub(crate) mod bootstrap;
 pub(crate) mod claim;
 pub(crate) mod clean;
+pub(crate) mod config;
 pub(crate) mod download;
 pub(crate) mod driver;
+pub(crate) mod fetch_head;
 pub(crate) mod gitlink;
 pub(crate) mod hooks;
 pub(crate) mod index;
@@ -15,5 +17,6 @@ pub(crate) mod refs;
 pub(crate) mod registration;
 pub(crate) mod remove_link;
 pub(crate) mod sequence;
+pub(crate) mod shallow;
 pub(crate) mod sparse;
 pub(crate) mod state;

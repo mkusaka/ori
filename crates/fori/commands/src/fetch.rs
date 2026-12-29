@@ -1217,24 +1217,7 @@ fn failed_transfer<H: HashKind>(ctx: &Context<'_>, opts: &Options, error: Error)
 }
 
 fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
-    use rustix::fs::OFlags;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-    let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
-    // Git builtin/fetch.c:open_fetch_head. Replacing the inode loses
-    // concurrent appends, including writes through an already open fd.
-    let mut file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits() as i32)
-        .open(&path)
-        .map_err(|e| Error::io("open", &path, e))?;
-    let meta = file.metadata().map_err(|e| Error::io("stat", &path, e))?;
-    if !meta.is_file() || meta.nlink() != 1 {
-        return Err(Error::invalid("FETCH_HEAD is not a private regular file"));
-    }
-    if !append {
-        file.set_len(0).map_err(|e| Error::io("truncate", &path, e))?;
-    }
+    let file = effects::fetch_head::FetchHead::open(&ctx.repo.layout.git_dir, append)?;
     let anonymous = transfer::anonymize(url);
     let url = display_url(&anonymous);
     let mut data = Vec::new();
@@ -1265,6 +1248,5 @@ fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8
         }
         data.push(b'\n');
     }
-    // Submit all records together so two fetches cannot interleave rows.
-    file.write_all(&data).map_err(|e| Error::io("write", &path, e))
+    file.publish(&data)
 }

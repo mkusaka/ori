@@ -1,6 +1,7 @@
 """Run from the fori workspace. Unknown licence expressions fail closed."""
 
 import json, re, subprocess, tomllib
+from collections import Counter
 from pathlib import Path
 
 ALLOWED = {
@@ -87,9 +88,9 @@ for p in metadata["packages"]:
         path = Path(target["src_path"])
         if not re.search(r"^#!\[forbid\(unsafe_code\)\]$", path.read_text(), re.M):
             errors.append(str(path))
-# Review physical writers by source file, including storage backends and inline
-# tests. A new caller of an existing typed effect does not need an exception.
-WRITERS = set(Path('ci/file-writers.txt').read_text().splitlines())
+# Pin the multiset of writer calls, not permission to write anywhere in a file.
+# A new caller of a typed effect needs no entry. Include storage and inline tests.
+WRITERS = dict(line.split(' ', 1) for line in Path('ci/file-writers.txt').read_text().splitlines())
 NON_CODE = re.compile(r'''//[^\n]*|/\*.*?\*/|'(?:\\.|[^'\\])'|\b(?:b|c)?r(#*)".*?"\1|"(?:\\.|[^"\\])*"''', re.S)
 FS_OP = (r'create_dir(?:_all)?|remove_(?:dir(?:_all)?|file)|write|copy|rename|hard_link|symlink|'
          r'set_permissions|chown|lchown|mkdirat|unlinkat|renameat(?:_with)?|linkat|symlinkat|'
@@ -104,23 +105,38 @@ WRITER = re.compile(
     r'\bLock\s*::\s*take(?:_index)?\b|\bOFlags\s*::\s*(?:CREATE|WRONLY|RDWR|TRUNC|APPEND|TMPFILE)\b|'
     r'\.\s*(?:create_new|set_len|set_times|set_modified|set_permissions|write_at|write_all_at|persist(?:_new)?)\s*\(|'
     r'\.\s*(?:create|truncate|append|write)\s*\(\s*true\b|'
-    r'\b(?:file|tmp|temp|lock|gitfile)\s*\.\s*write(?:_all|_vectored)?\s*\(')
+    r'\b(?:file|tmp|temp|lock|gitfile|\w+_lock)\s*\.\s*(?:file_mut\(\)\.)?write(?:_all|_vectored)?\s*\(|'
+    r'\bwrite(?:ln)?!\(\s*(?:file|tmp|temp|lock|gitfile|\w+_lock)\b|'
+    r'\b(?:lock|\w+_lock)\s*\.\s*commit\s*\(|\.\s*unlink\s*\(|'
+    r'\b(?:renameat(?:_with)?|unlinkat|mkdirat|linkat|symlinkat|utimensat)\s*\(')
 OPTIONS = re.compile(r'\.\s*(?:create|truncate|append|write)\s*\(')
 HANDLE = re.compile(r'\b(\w+)\s*:\s*(?:&\s*(?:mut\s+)?)?(?:(?:std::)?fs::)?(?:File|TempFile|Lock)\b')
 
 
-def file_writer(source):
+def file_writers(source):
     code = NON_CODE.sub(lambda m: ' ' * len(m[0]), source)
-    hit = WRITER.search(code)
-    if not hit and ('OpenOptions' in code or 'File::options' in code):
-        hit = OPTIONS.search(code)
-    if not hit:
-        for name in set(HANDLE.findall(code)):
-            hit = re.search(rf'\b{name}\s*\.\s*write(?:_all|_vectored|_fmt)?\s*\(|\bwrite(?:ln)?!\(\s*{name}\b', code)
-            if hit:
-                break
-    return hit
+    hits = {m.start(): m for m in WRITER.finditer(code)}
+    if re.search(r'\buse\b[^;]*\bfs\s*::[^;]*\bsymlink\b', code):
+        for m in re.finditer(r'(?<![.:])\bsymlink\s*\(', code):
+            hits[m.start()] = m
+    if 'OpenOptions' in code or 'File::options' in code:
+        for m in OPTIONS.finditer(code):
+            hits.setdefault(m.start(), m)
+    for name in set(HANDLE.findall(code)):
+        for m in re.finditer(rf'\b{name}\s*\.\s*write(?:_all|_vectored|_fmt)?\s*\(|\bwrite(?:ln)?!\(\s*{name}\b', code):
+            hits.setdefault(m.start(), m)
+    calls = Counter()
+    for hit in hits.values():
+        call = re.sub(r'\s+', '', hit[0])
+        if call.startswith('fs::{'):
+            call = 'import:' + call[5:].split(',')[-1]
+        calls[call.rsplit('(', 1)[0]] += 1
+    return ' '.join(name if count == 1 else f'{name}*{count}' for name, count in sorted(calls.items()))
 
+
+# A second call in a reviewed file must not inherit the first one's approval.
+if file_writers('fs::write(a, data)?; fs::write(b, data)?; lock.commit()?;') != 'fs::write*2 lock.commit':
+    errors.append('direct writer check missed a repeated call or lock publication')
 
 # The compiler forbids unsafe code; this finds an attribute or a macro that would get around it. The word may be in a string.
 STRING = re.compile(r'r(#*)".*?"\1|"(?:\\.|[^"\\])*"', re.S)
@@ -130,11 +146,14 @@ for path in Path(".").rglob("*.rs"):
     source = path.read_text()
     if re.search(r"\bunsafe\b", STRING.sub('""', source)):
         errors.append(str(path))
-    if ('src' in path.parts or path.name == 'build.rs') and path.as_posix() not in WRITERS:
-        if hit := file_writer(source):
-            line = source.count('\n', 0, hit.start()) + 1
-            errors.append(f'{path}:{line}: new direct file writer; use a typed effect in commands/src/effects/ '
-                          'or review the storage boundary before adding this file to ci/file-writers.txt')
+    if 'src' in path.parts or path.name == 'build.rs':
+        expected = WRITERS.pop(path.as_posix(), '')
+        actual = file_writers(source)
+        if actual != expected:
+            errors.append(f'{path}: direct file writers changed; use a typed effect in commands/src/effects/ '
+                          f'or review ci/file-writers.txt\n  expected: {expected}\n  found: {actual}')
+for path in WRITERS:
+    errors.append(f'{path}: stale entry in ci/file-writers.txt')
 if errors:
     raise SystemExit("\n".join(errors))
 print("Checked Rust sources and", len(licences), "packages")

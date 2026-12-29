@@ -1,13 +1,9 @@
 //! Compute byte splices against the exact image read after acquiring config.lock.
 use super::{Matcher, canonical, section_name};
-use fori_core::{Error, FileMode, Lock, Result};
+use crate::effects;
+use fori_core::{Error, Result};
 use fori_repo::{Config, Scope, Source};
-use std::{
-    fs,
-    io::{ErrorKind, Write},
-    ops::Range,
-    path::Path,
-};
+use std::{ops::Range, path::Path};
 
 /// One command transition. Git gives an interactive editor the real path,
 /// not a lockfile: it may itself run a config writer or save by rename.
@@ -31,7 +27,7 @@ impl Transition<'_> {
             }
             Self::Rewrite(request) => {
                 let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
-                apply_annotated(path, request, timeout, display, comment)
+                effects::config::apply(path, request, timeout, display, comment)
             }
         }
     }
@@ -50,94 +46,12 @@ pub(crate) enum Outcome {
     Multiple,
 }
 
-/// Keep the format change invisible until the replacement store is in place.
-pub(crate) fn format_lock(path: &Path, tables: bool, version_one: bool) -> Result<fori_core::ClosedLock> {
-    let mut lock = Lock::take(path, FileMode::Normal)?;
-    let metadata = fs::symlink_metadata(path).map_err(|e| Error::io("stat config", path, e))?;
-    if !metadata.is_file() {
-        return Err(Error::invalid("migration needs a regular config file"));
-    }
-    lock.file().set_permissions(metadata.permissions()).map_err(|e| Error::io("chmod config", path, e))?;
-    let mut bytes = fs::read(path).map_err(|e| Error::io("read config", path, e))?;
-    let version = if version_one { b"1".as_slice() } else { b"0" };
-    for (key, value) in [
-        (b"core.repositoryformatversion".as_slice(), Some(version)),
-        (b"extensions.refstorage", tables.then_some(b"reftable".as_slice())),
-    ] {
-        let mut out = Vec::new();
-        let request = Request::Pair { key, value, matcher: Matcher::Any, all: true, append: false };
-        match rewrite(&bytes, request, &mut out)? {
-            Outcome::Changed => bytes = out,
-            Outcome::Missing if value.is_none() => (),
-            _ => return Err(Error::invalid("cannot update repository format")),
-        }
-    }
-    fori_repo::parse(&bytes, |_, _| Ok(()))?;
-    lock.write_all(&bytes).map_err(|e| Error::io("write config", path, e))?;
-    lock.close()
-}
-
 pub(crate) fn apply(path: &Path, request: Request<'_>) -> Result<Outcome> {
     apply_with(path, request, 1000, path)
 }
 
 pub(super) fn apply_with(path: &Path, request: Request<'_>, timeout: i64, display: &Path) -> Result<Outcome> {
-    apply_annotated(path, request, timeout, display, None)
-}
-
-fn apply_annotated(
-    path: &Path,
-    request: Request<'_>,
-    timeout: i64,
-    display: &Path,
-    comment: Option<&[u8]>,
-) -> Result<Outcome> {
-    let mut target = path.to_owned();
-    for _ in 0..5 {
-        if !target.is_symlink() {
-            break;
-        }
-        let link = fs::read_link(&target).map_err(|e| Error::io("resolve config", path, e))?;
-        target = target.with_file_name(link);
-    }
-    if target.is_symlink() {
-        return Err(Error::invalid("too many symbolic links in config path"));
-    }
-    if let Ok(meta) = fs::metadata(&target) {
-        if !meta.is_file() {
-            return Err(Error::unsupported("non-regular config file"));
-        }
-        if matches!(request, Request::Pair { .. }) {
-            fs::OpenOptions::new().write(true).open(&target).map_err(|e| Error::io("write config", display, e))?;
-        }
-    }
-    let mut lock = fori_refs::LockTimeout::from_millis(timeout)?.take(&target)?;
-    let bytes = match fs::read(&target) {
-        Ok(bytes) => {
-            let permissions = fs::metadata(&target).map_err(|e| Error::io("stat config", path, e))?.permissions();
-            lock.file().set_permissions(permissions).map_err(|e| Error::io("chmod config", path, e))?;
-            bytes
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(Error::io("read config", path, e)),
-    };
-    if !matches!(request, Request::Pair { .. })
-        && let Some(index) = bytes.split_inclusive(|&b| b == b'\n').position(|line| line.len() >= 512 * 1024)
-    {
-        return Err(Error::invalid(format!(
-            "refusing to work with overly long line in '{}' on line {}",
-            display.display(),
-            index + 1
-        )));
-    }
-    let mut output = Vec::with_capacity(bytes.len());
-    let result = rewrite_annotated(&bytes, request, &mut output, comment)?;
-    if result == Outcome::Changed {
-        fori_repo::parse(&output, |_, _| Ok(()))?;
-        lock.write_all(&output).map_err(|e| Error::io("write config", path, e))?;
-        lock.commit()?;
-    }
-    Ok(result)
+    effects::config::apply(path, request, timeout, display, None)
 }
 
 struct Section {
@@ -267,7 +181,12 @@ pub(crate) fn rewrite(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>) -> 
     rewrite_annotated(bytes, request, out, None)
 }
 
-fn rewrite_annotated(bytes: &[u8], request: Request<'_>, out: &mut Vec<u8>, comment: Option<&[u8]>) -> Result<Outcome> {
+pub(crate) fn rewrite_annotated(
+    bytes: &[u8],
+    request: Request<'_>,
+    out: &mut Vec<u8>,
+    comment: Option<&[u8]>,
+) -> Result<Outcome> {
     let (key, value, matcher, all, append) = match request {
         Request::Section { old, new } => return rewrite_section(bytes, old, new, false, out),
         Request::Copy { old, new } => return rewrite_section(bytes, old, Some(new), true, out),

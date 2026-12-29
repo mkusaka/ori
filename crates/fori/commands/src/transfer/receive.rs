@@ -425,7 +425,7 @@ fn receive<H: HashKind>(
         boundary.exclude_complete(store)?;
     }
     if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
-        let prepared = boundary.prepare()?;
+        let prepared = crate::effects::shallow::prepare(&boundary)?;
         let installed = install(options, store, &boundary, stream, keep, &wants, None)?;
         prepared.commit(store)?;
         return Ok(Receipt::Success(installed));
@@ -460,8 +460,10 @@ fn receive<H: HashKind>(
             return Ok(Receipt::Shallow(installed, rejected));
         }
     }
-    if updating || accept_boundary && depth.is_none() && boundary.original.is_empty() {
-        boundary.prepare_clone(store)?.commit(store)?;
+    if (updating || accept_boundary && depth.is_none() && boundary.original.is_empty())
+        && let Some(prepared) = boundary.prepare_clone(store)?
+    {
+        prepared.commit(store)?;
     }
     Ok(Receipt::Success(installed))
 }

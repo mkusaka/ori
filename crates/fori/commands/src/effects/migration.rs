@@ -1,7 +1,7 @@
 //! Git's files backend has no repository-wide writer lock. Like upstream,
 //! migration requires exclusive use. Detect changes before switching and keep
 //! the old image until the format change is published in config.
-use crate::{Context, config};
+use crate::Context;
 use fori_core::{ClosedLock, Error, HashKind, Result};
 use fori_refs::RefName;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
@@ -61,7 +61,7 @@ impl<'a> Snapshot<'a> {
                 .config
                 .entries()
                 .any(|(_, k, _)| k.starts_with(b"extensions.") && k != b"extensions.refstorage");
-        let lock = if dry { None } else { Some(config::edit::format_lock(&root.join("config"), tables, version)?) };
+        let lock = if dry { None } else { Some(super::config::format_lock(&root.join("config"), tables, version)?) };
         let mut stage = Stage::new(root)?;
         if !tables {
             for sub in ["refs/heads", "refs/tags"] {

@@ -1,13 +1,13 @@
-//! Stage boundary changes under shallow.lock. Only the recorded commit's
-//! parent edges may be missing; a tag, tree or wanted tip never gets a waiver.
-use fori_core::{Error, FileMode, HashKind, Id, Lock, ObjectKind, Result};
+//! Only the recorded commit's parent edges may be missing; a tag, tree or
+//! wanted tip never gets a waiver.
+use crate::effects::shallow::{Prepared, prepare};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_history::History;
 use fori_net::protocol::Depth;
 use fori_odb::{Connectivity, ObjectStore};
 use std::{
     collections::{BTreeSet, HashSet},
-    fs,
-    io::{self, Write},
+    fs, io,
     num::NonZeroU32,
     path::{Path, PathBuf},
 };
@@ -62,12 +62,13 @@ pub(crate) struct Boundary<H: HashKind> {
     current: BTreeSet<Id<H>>,
 }
 
-#[must_use]
-pub(super) enum Publication<'a, H: HashKind> {
-    Unchanged,
-    PreparedBoundary { lock: Lock, boundary: &'a Boundary<H> },
-}
 impl<H: HashKind> Boundary<H> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+    pub(crate) fn current(&self) -> &BTreeSet<Id<H>> {
+        &self.current
+    }
     pub(super) fn open(dir: &Path, depth: Option<Depth>) -> Result<Self> {
         Self::from_file(dir.join("shallow"), depth)
     }
@@ -149,11 +150,11 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(())
     }
-    pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Publication<'_, H>> {
+    pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Option<Prepared<'_, H>>> {
         // A shallow server advertises roots of unrelated branches as
         // well. Only record roots present in the verified clone pack.
         if self.current.is_empty() {
-            return Ok(Publication::Unchanged);
+            return Ok(None);
         }
         let ids: Vec<_> = self.current.iter().copied().collect();
         let mut present = Vec::new();
@@ -163,17 +164,7 @@ impl<H: HashKind> Boundary<H> {
                 self.current.remove(&id);
             }
         }
-        if self.changed() { self.prepare() } else { Ok(Publication::Unchanged) }
-    }
-    pub(super) fn prepare(&self) -> Result<Publication<'_, H>> {
-        let mut lock = Lock::take(&self.path, FileMode::Normal)?;
-        if read::<H>(&self.path)? != self.original {
-            return Err(Error::invalid("shallow file changed during fetch"));
-        }
-        for id in &self.current {
-            writeln!(lock, "{id}").map_err(|e| Error::io("write shallow file", lock.path(), e))?;
-        }
-        Ok(Publication::PreparedBoundary { lock, boundary: self })
+        self.changed().then(|| prepare(self)).transpose()
     }
     pub(crate) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> Links<'a, H> {
         Links { history: History::new(store, Default::default()), boundary: &self.current, frontier: None }
@@ -193,38 +184,6 @@ impl<H: HashKind> Boundary<H> {
             return Ok(());
         }
         self.verify_objects(store, tips, haves)
-    }
-    fn publish(&self, lock: Lock, store: &ObjectStore<H>) -> Result<()> {
-        let mut history = History::new(store, Default::default());
-        for id in &self.current {
-            history.check(id, ObjectKind::Commit)?;
-        }
-        // A server cannot remove an old boundary without supplying its parents.
-        let mut parents = Vec::new();
-        for &id in &self.original {
-            if !self.current.contains(&id) {
-                let pos = history.position(id)?;
-                parents.extend_from_slice(history.get(pos)?.parents);
-                for parent in parents.drain(..) {
-                    history.check(&history.id(parent)?, ObjectKind::Commit)?;
-                }
-            }
-        }
-        if self.current.is_empty() {
-            if !self.original.is_empty() {
-                fs::remove_file(&self.path).map_err(|e| Error::io("remove shallow file", &self.path, e))?;
-            }
-            return Ok(());
-        }
-        lock.commit()
-    }
-}
-impl<H: HashKind> Publication<'_, H> {
-    pub(super) fn commit(self, store: &ObjectStore<H>) -> Result<()> {
-        match self {
-            Self::Unchanged => Ok(()),
-            Self::PreparedBoundary { lock, boundary } => boundary.publish(lock, store),
-        }
     }
 }
 
