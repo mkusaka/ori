@@ -5,9 +5,13 @@ use fori_odb::ObjectStore;
 use fori_work::{SnapshotAttributes, checkout::Smudge};
 
 pub(crate) fn index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>) -> Result<()> {
+    checked_index(ctx, image, false)
+}
+
+pub(super) fn checked_index<H: HashKind>(ctx: &Context<'_>, image: &fori_index::Image<H>, pull: bool) -> Result<()> {
     effects::index::check_write_config(ctx)?;
     let config = &ctx.repo.config;
-    if config.boolean("core.sparsecheckout", false)? || config.boolean("submodule.recurse", false)? {
+    if config.boolean("core.sparsecheckout", false)? || !pull && config.boolean("submodule.recurse", false)? {
         return Err(Error::unsupported("sparse or recursive checkout"));
     }
     if (cfg!(target_os = "macos") && !config.boolean("core.protecthfs", true)?)

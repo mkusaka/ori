@@ -60,15 +60,16 @@ static void gate(const char *kind, const char *path) {
     const char *fd = getenv("OV_TRACE_FD");
     const char *op = getenv("OV_OP"), *tail = getenv("OV_PATH");
     if (fd) {
-        // faults.py counts each kind independently in a fresh process. Record
-        // the selected occurrence before signalling at this exact boundary.
+        // Only the session leader is the writer faults.py can wait for.
+        if (getpid() != getsid(0)) { errno = saved; return; }
+        // Count each kind independently in a fresh process.
         static _Atomic unsigned int count;
         if (!op || !*op || (!strcmp(op,kind) &&
                 atomic_fetch_add(&count,1)+1 == strtoul(getenv("OV_NTH"),NULL,10))) {
             char line[64];
             int n = snprintf(line,sizeof line,"%s\n",kind);
             if (n <= 0 || n >= sizeof line || write(atoi(fd),line,n) != n) _exit(125);
-            if (op && *op) kill(getpid(),SIGKILL);
+            if (op && *op) kill(getpid(),SIGSTOP);
         }
         errno = saved;
         return;

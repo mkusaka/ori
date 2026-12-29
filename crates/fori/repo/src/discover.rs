@@ -74,7 +74,10 @@ fn setting(cwd: &Path, name: &str) -> Option<PathBuf> {
     env::var_os(name).map(|p| cwd.join(p))
 }
 pub(crate) fn env_bool(key: &str, default: bool) -> Result<bool> {
-    env::var_os(key).map_or(Ok(default), |v| crate::config::boolean(Some(v.as_bytes())))
+    env::var_os(key).map_or(Ok(default), |v| {
+        crate::config::boolean(Some(v.as_bytes()))
+            .map_err(|_| Error::invalid(format!("bad boolean environment value '{}' for '{key}'", v.to_string_lossy())))
+    })
 }
 fn bounded(file: &Path, limit: u64) -> Result<Vec<u8>> {
     let mut data = Vec::with_capacity(limit.min(1024) as usize);
@@ -184,6 +187,9 @@ pub struct DiscoverOptions<'a> {
     pub worktree: Option<&'a Path>,
     pub overrides: &'a [OsString],
 }
+type ImplicitBare = fn(&Config, &Path);
+static IMPLICIT_BARE: std::sync::OnceLock<ImplicitBare> = std::sync::OnceLock::new();
+
 fn find(cwd: &Path, git_dir: Option<&Path>) -> Result<(Found, bool)> {
     if let Some(dir) = git_dir.map(|p| cwd.join(p)).or_else(|| setting(cwd, "GIT_DIR")) {
         return probe(cwd, &dir, None)?.map(|f| (f, true)).ok_or_else(|| Error::invalid("invalid GIT_DIR"));
@@ -503,6 +509,10 @@ impl Repository {
             Selection::default(),
         )
     }
+    /// Report the discovery before applying policy, including rejected bare repositories.
+    pub fn observe_implicit_bare(observer: ImplicitBare) {
+        let _ = IMPLICIT_BARE.set(observer);
+    }
     pub fn discover_with(cwd: &Path, options: &DiscoverOptions<'_>) -> Result<Self> {
         Self::open(cwd, options, false, Selection::default())
     }
@@ -545,6 +555,13 @@ impl Repository {
         let trusted = explicit || owned(&f)?;
         if !trusted || (!explicit && f.root.is_none()) {
             let protected = includes.protected(&c, &command)?;
+            if !nested
+                && !explicit
+                && f.root.is_none()
+                && let Some(report) = IMPLICIT_BARE.get()
+            {
+                report(&protected, &f.git);
+            }
             if !trusted {
                 check_owner(&cwd, &f, &protected)?;
             }
@@ -584,7 +601,9 @@ impl Repository {
                         b"refstorage" => {
                             ref_storage = reference_backend(v.unwrap_or_default())?;
                             if version == 0 {
-                                return Err(Error::invalid("extension requires version 1"));
+                                return Err(Error::invalid(
+                                    "repo version is 0, but v1-only extension found: refstorage",
+                                ));
                             }
                         }
                         b"noop-v1" if version == 1 => (),
@@ -603,13 +622,24 @@ impl Repository {
                         | b"submodulepathconfig"
                             if version == 0 =>
                         {
-                            return Err(Error::invalid("extension requires version 1"));
+                            return Err(Error::invalid(format!(
+                                "repo version is 0, but v1-only extension found: {}",
+                                String::from_utf8_lossy(ext)
+                            )));
                         }
                         _ if version == 0 => (),
                         _ => return Err(Error::unsupported("repository extension")),
                     }
                 }
             }
+        }
+        // A process override selects the payload, not the repository's format on disk.
+        if !nested && let Some(value) = env::var_os("GIT_OBJECT_STORAGE_FORMAT") {
+            let raw = value.as_bytes();
+            if raw != b"files" && !raw.starts_with(b"files://") {
+                return Err(Error::invalid(format!("unknown object storage format: '{}'", value.to_string_lossy())));
+            }
+            payload = Self::object_payload(raw)?.map(Path::to_owned);
         }
         // Never publish to the default stack when an alternate backend was requested.
         if !nested

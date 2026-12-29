@@ -195,11 +195,21 @@ impl<H: HashKind> Snapshot<H> {
 type Catalog<H> = Arc<Snapshot<H>>;
 #[derive(Default)]
 pub(super) struct Packs<H: HashKind> {
+    midx: super::midx::ReadPolicy,
     catalog: RwLock<Option<Catalog<H>>>,
     cache: Mutex<Cache<H>>,
     scratch: Mutex<Option<Scratch<H>>>,
 }
 impl<H: HashKind> ObjectStore<H> {
+    /// Configure a read-only command's MIDX diagnostics before its first
+    /// lookup. Never reuse a snapshot built under another policy.
+    pub fn configure_midx_reader(&mut self, enabled: bool, report: fn(&str)) -> Result<()> {
+        *self.packs.catalog.get_mut().map_err(|_| invalid())? = None;
+        self.packs.midx =
+            if enabled { super::midx::ReadPolicy::Display(report) } else { super::midx::ReadPolicy::Disabled };
+        Ok(())
+    }
+
     pub(super) fn indexes(&self, refresh: bool) -> Result<Catalog<H>> {
         if !refresh && let Some(current) = self.packs.catalog.read().map_err(|_| invalid())?.as_ref() {
             return Ok(current.clone());
@@ -228,7 +238,7 @@ impl<H: HashKind> ObjectStore<H> {
                     indexes.push(index);
                 }
             }
-            if let Some(m) = super::midx::MultiIndex::load(&path, &indexes)? {
+            if let Some(m) = self.packs.midx.load(&path, &indexes)? {
                 multi.push(m);
             }
         }

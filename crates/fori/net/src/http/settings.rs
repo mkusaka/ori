@@ -6,15 +6,41 @@ use crate::{
 };
 use std::io::{self, Read, Write};
 
+pub trait Credentials: Send + Sync {
+    fn fill(&mut self, challenge: &[u8]) -> io::Result<Vec<u8>>;
+    fn finish(&mut self, accepted: bool) -> io::Result<()>;
+}
+
 pub struct Settings {
+    pub credentials: Option<Box<dyn Credentials>>,
     pub follow: u8,
     pub post_buffer: u64,
+    pub report_post: bool,
     pub headers: Vec<Vec<u8>>,
     pub proxy: Vec<u8>,
+    pub proxy_login: Vec<u8>,
+    pub cookie_file: Vec<u8>,
+    pub save_cookies: bool,
+    pub proactive: Option<bool>,
+    pub speed: u64,
+    pub seconds: u64,
 }
 impl Default for Settings {
     fn default() -> Self {
-        Self { follow: 1, post_buffer: 16 * 65520, headers: Vec::new(), proxy: Vec::new() }
+        Self {
+            credentials: None,
+            follow: 1,
+            post_buffer: 16 * 65520,
+            report_post: false,
+            headers: Vec::new(),
+            proxy: Vec::new(),
+            proxy_login: Vec::new(),
+            cookie_file: Vec::new(),
+            save_cookies: false,
+            proactive: None,
+            speed: 0,
+            seconds: 0,
+        }
     }
 }
 
@@ -35,7 +61,20 @@ impl Settings {
     pub(crate) fn send(&self, out: &mut impl Write) -> io::Result<()> {
         out.write_all(&[self.follow])?;
         out.write_all(&self.post_buffer.to_be_bytes())?;
+        out.write_all(&self.speed.to_be_bytes())?;
+        out.write_all(&self.seconds.to_be_bytes())?;
+        out.write_all(&[
+            u8::from(self.save_cookies),
+            u8::from(self.report_post),
+            match self.proactive {
+                None => 0,
+                Some(true) => 1,
+                Some(false) => 2,
+            },
+        ])?;
+        field(out, &self.cookie_file)?;
         field(out, &self.proxy)?;
+        field(out, &self.proxy_login)?;
         for header in &self.headers {
             field(out, header)?;
         }
@@ -47,7 +86,16 @@ impl Settings {
         input.read_exact(&mut follow)?;
         input.read_exact(&mut size)?;
         let [follow] = follow;
+        let mut speed = [0; 8];
+        let mut seconds = [0; 8];
+        let mut save = [0; 3];
+        input.read_exact(&mut speed)?;
+        input.read_exact(&mut seconds)?;
+        input.read_exact(&mut save)?;
+        let [save, report_post, proactive] = save;
+        let cookie_file = read(input)?;
         let proxy = read(input)?;
+        let proxy_login = read(input)?;
         let mut headers = Vec::new();
         loop {
             let line = read(input)?;
@@ -59,6 +107,55 @@ impl Settings {
             }
             headers.push(line);
         }
-        Ok(Self { follow, post_buffer: u64::from_be_bytes(size), headers, proxy })
+        Ok(Self {
+            credentials: None,
+            follow,
+            post_buffer: u64::from_be_bytes(size),
+            report_post: report_post == 1,
+            headers,
+            proxy,
+            proxy_login,
+            cookie_file,
+            save_cookies: save == 1,
+            proactive: match proactive {
+                0 => None,
+                1 => Some(true),
+                2 => Some(false),
+                _ => return Err(invalid("invalid proactive auth")),
+            },
+            speed: u64::from_be_bytes(speed),
+            seconds: u64::from_be_bytes(seconds),
+        })
+    }
+}
+
+pub fn basic(credentials: &[u8]) -> io::Result<Vec<u8>> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = b"Basic ".to_vec();
+    for chunk in credentials.chunks(3) {
+        let mut data = [0; 4];
+        data.get_mut(1..=chunk.len()).ok_or_else(|| invalid("invalid credentials"))?.copy_from_slice(chunk);
+        let bits = u32::from_be_bytes(data);
+        for (index, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            let digit = ((bits >> shift) & 63) as usize;
+            out.push(if index > chunk.len() {
+                b'='
+            } else {
+                *ALPHABET.get(digit).ok_or_else(|| invalid("invalid credentials"))?
+            });
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn basic_padding() -> io::Result<()> {
+        assert_eq!(basic(b"a:b")?, b"Basic YTpi");
+        assert_eq!(basic(b"a:bc")?, b"Basic YTpiYw==");
+        assert_eq!(basic(b"a:bcd")?, b"Basic YTpiY2Q=");
+        Ok(())
     }
 }

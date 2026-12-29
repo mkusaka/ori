@@ -1,0 +1,204 @@
+//! Worktree lifecycle for submodules whose repositories are already stored
+//! under the superproject's modules directory. No URLs are consulted.
+use crate::{
+    Context,
+    config::{self, Matcher, Outcome, Request},
+};
+use fori_core::{Error, FileMode, Lock, Result, TempFile};
+use fori_repo::Repository;
+use std::{
+    fs,
+    io::{Read, Write},
+    os::unix::ffi::OsStrExt,
+    path::{Path, PathBuf},
+};
+
+fn regular(path: &Path) -> Result<fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let fd = open(path, OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK, Mode::empty())
+        .map_err(|e| Error::io("open", path, e.into()))?;
+    Ok(fs::File::from(fd))
+}
+
+pub(crate) struct Pointer(fs::File);
+impl Pointer {
+    pub(crate) fn pin(repo: &Repository) -> Result<Self> {
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let pointer = Self(regular(&root.join(".git"))?);
+        pointer.verify(repo)?;
+        Ok(pointer)
+    }
+
+    pub(crate) fn verify(&self, repo: &Repository) -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let root = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing submodule worktree"))?;
+        let dot = root.join(".git");
+        let pin = self.0.metadata().map_err(|e| Error::io("inspect", &dot, e))?;
+        if !pin.is_file()
+            || pin.len() > 4096
+            || pin.nlink() != 1
+            || !dot.symlink_metadata().is_ok_and(|m| (m.dev(), m.ino()) == (pin.dev(), pin.ino()))
+            || Repository::resolve_child_git_dir(root)?.as_ref() != Some(&repo.layout.git_dir)
+        {
+            return Err(Error::invalid("submodule gitfile changed during checkout"));
+        }
+        Ok(())
+    }
+}
+
+fn read(path: &Path, limit: u64) -> Result<(Vec<u8>, fs::Permissions)> {
+    let file = regular(path)?;
+    let meta = file.metadata().map_err(|e| Error::io("inspect", path, e))?;
+    if !meta.is_file() || meta.len() > limit {
+        return Err(Error::invalid("invalid submodule metadata"));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes).map_err(|e| Error::io("read", path, e))?;
+    if bytes.len() as u64 > limit {
+        return Err(Error::invalid("oversized submodule metadata"));
+    }
+    Ok((bytes, meta.permissions()))
+}
+
+// Lock the pointer first, then prepare the config rewrite. Neither name
+// changes until both locks and both replacement images are ready.
+struct Transition {
+    pointer: Lock,
+    config: Lock,
+    changed: bool,
+}
+impl Transition {
+    fn prepare(repo: &Repository, cwd: &Path, connect: bool) -> Result<Self> {
+        let pointer = Lock::take(&cwd.join(".git"), FileMode::Normal)?;
+        let path = repo.layout.common_dir.join("config");
+        let mut config = Lock::take(&path, FileMode::Normal)?;
+        let (bytes, perms) = read(&path, 16 * 1024 * 1024)?;
+        let value = connect.then(|| crate::rev_parse::relative(&repo.layout.git_dir, cwd));
+        let request = Request::Pair {
+            key: b"core.worktree",
+            value: value.as_deref(),
+            matcher: Matcher::Any,
+            all: true,
+            append: false,
+        };
+        let mut out = Vec::new();
+        let changed = match config::edit::rewrite(&bytes, request, &mut out)? {
+            Outcome::Changed => true,
+            Outcome::Missing if !connect => false,
+            _ => return Err(Error::invalid("cannot update core.worktree")),
+        };
+        if changed {
+            fori_repo::parse(&out, |_, _| Ok(()))?;
+            config.file().set_permissions(perms).map_err(|e| Error::io("chmod", &path, e))?;
+            config.write_all(&out).map_err(|e| Error::io("write", &path, e))?;
+        }
+        Ok(Self { pointer, config, changed })
+    }
+    fn finish(self) -> Result<()> {
+        if self.changed {
+            self.config.commit()?;
+        }
+        Ok(())
+    }
+}
+
+// Walk one component at a time. Never use core.worktree to find a destination.
+pub(crate) fn destination(ctx: &Context<'_>, raw: &[u8], applying: bool) -> Result<PathBuf> {
+    fori_core::RepoPath::checked(raw, true, true)?;
+    let mut path = ctx.root()?.to_path_buf();
+    for part in raw.split(|&b| b == b'/') {
+        path.push(std::ffi::OsStr::from_bytes(part));
+        match path.symlink_metadata() {
+            Ok(m) if m.is_dir() => (),
+            Ok(m) if !applying && m.is_file() && path == ctx.root()?.join(std::ffi::OsStr::from_bytes(raw)) => {
+                return Ok(path);
+            }
+            Err(e) if !applying && e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("check submodule directory", &path, e)),
+            _ => return Err(Error::invalid("unexpected submodule directory")),
+        }
+    }
+    if path.is_dir()
+        && fs::read_dir(&path).map_err(|e| Error::io("read submodule directory", &path, e))?.next().is_some()
+    {
+        return Err(Error::unsupported("reconnect non-empty submodule destination"));
+    }
+    Ok(path)
+}
+
+// A forced checkout can repair a stale relative gitfile, but must not
+// redirect through it. The destination gitdir is always determined from a
+// validated name in this parent's modules directory, never from this text.
+pub(crate) fn stale(ctx: &Context<'_>, path: &[u8]) -> Result<Option<Vec<u8>>> {
+    use std::os::unix::fs::MetadataExt;
+    let mut dir = ctx.root()?.to_owned();
+    for component in path.split(|&b| b == b'/') {
+        dir.push(std::ffi::OsStr::from_bytes(component));
+        if !dir.symlink_metadata().is_ok_and(|m| m.is_dir()) {
+            return Ok(None);
+        }
+    }
+    let dot = dir.join(".git");
+    if !dot.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() < 4096 && m.nlink() == 1) {
+        return Ok(None);
+    }
+    let (bytes, _) = read(&dot, 4096)?;
+    let Some(target) = bytes.strip_prefix(b"gitdir: ") else { return Ok(None) };
+    let target = target.strip_suffix(b"\n").unwrap_or(target);
+    if fori_core::RepoPath::checked(target, true, true).is_err() {
+        return Ok(None);
+    }
+    for part in target.split(|&b| b == b'/') {
+        dir.push(std::ffi::OsStr::from_bytes(part));
+        match dir.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Some(bytes)),
+            Ok(m) if m.is_dir() => (),
+            _ => return Ok(None),
+        }
+    }
+    Ok(None)
+}
+
+pub(crate) fn repair(ctx: &Context<'_>, path: &[u8], expected: &[u8], repo: &Repository) -> Result<()> {
+    let cwd = repo.layout.worktree.as_deref().ok_or_else(|| Error::invalid("missing child worktree"))?;
+    let dot = cwd.join(".git");
+    let mut transition = Transition::prepare(repo, cwd, true)?;
+    let lock = &mut transition.pointer;
+    if stale(ctx, path)?.as_deref() != Some(expected) {
+        return Err(Error::invalid("submodule gitfile changed"));
+    }
+    lock.write_all(&[b"gitdir: ".as_slice(), &crate::rev_parse::relative(cwd, &repo.layout.git_dir), b"\n"].concat())
+        .map_err(|e| Error::io("write", &dot, e))?;
+    transition.pointer.commit()?;
+    if transition.changed {
+        transition.config.commit()?;
+    }
+    Ok(())
+}
+
+pub(crate) fn link(ctx: &Context<'_>, path: &[u8], repo: &Repository) -> Result<PathBuf> {
+    let cwd = destination(ctx, path, true)?;
+    let admin = &repo.layout.git_dir;
+    let dot = cwd.join(".git");
+    let transition = Transition::prepare(repo, &cwd, true)?;
+    let mut gitfile = TempFile::new(&cwd, FileMode::Normal)?;
+    gitfile
+        .write_all(&[b"gitdir: ".as_slice(), &crate::rev_parse::relative(&cwd, admin), b"\n"].concat())
+        .map_err(|e| Error::io("write", &dot, e))?;
+    gitfile.persist_new(&dot)?;
+    transition.finish()?;
+    Ok(cwd)
+}
+
+pub(crate) fn disconnect(ctx: &Context<'_>, pointer: Pointer) -> Result<()> {
+    let root = ctx.root()?;
+    let transition = Transition::prepare(&ctx.repo, root, false)?;
+    let dot = root.join(".git");
+    pointer.verify(&ctx.repo)?;
+    fs::remove_file(&dot).map_err(|e| Error::io("remove", &dot, e))?;
+    transition.finish()?;
+    if fs::read_dir(root).map_err(|e| Error::io("inspect", root, e))?.next().is_none() {
+        fs::remove_dir(root).map_err(|e| Error::io("remove", root, e))?;
+    }
+    Ok(())
+}

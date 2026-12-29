@@ -16,8 +16,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(usage());
     };
     match action.as_bytes() {
-        b"write" => return write(ctx, args, None),
-        b"verify" => (),
+        b"write" => {
+            fori_core::trace::mode("write");
+            return write(ctx, args, None);
+        }
+        b"verify" => fori_core::trace::mode("verify"),
         _ => {
             eprintln!("error: unknown subcommand: `{}'", action.to_string_lossy());
             return Ok(usage());
@@ -514,7 +517,7 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     } else {
         None
     };
-    let sync = storage.fsync_commit_graph;
+    let sync = storage.fsync_commit_graph.then_some(storage.fsync_method);
     let parent = if split { &split_dir } else { &info };
     fs::create_dir_all(parent).map_err(|e| Error::io("create directory", parent, e))?;
     let mut lock = Lock::take(target, FileMode::ReadOnly)?;
@@ -561,8 +564,8 @@ fn generate<H: HashKind>(ctx: &Context<'_>, opts: Options, dir: &Path) -> Result
     } else {
         lock.write_all(&layer.bytes).map_err(|e| Error::io("write graph", target, e))?;
     }
-    if sync {
-        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync graph", target, e))?;
+    if let Some(method) = sync {
+        fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync graph", target, e))?;
     }
     let installed = lock.file().metadata().map_err(|e| Error::io("stat graph lock", target, e))?;
     lock.commit()?;
@@ -657,7 +660,7 @@ fn layer_path<H: HashKind>(dir: &Path, id: Id<H>) -> PathBuf {
     dir.join(format!("graph-{id}.graph"))
 }
 
-fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: bool) -> Result<()> {
+fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
     let path = layer_path(dir, id);
     if Stamp::get(&path)?.is_some() {
         if fs::read(&path).map_err(|e| Error::io("read graph", &path, e))? != data {
@@ -667,8 +670,8 @@ fn install_layer<H: HashKind>(dir: &Path, id: Id<H>, data: &[u8], sync: bool) ->
     }
     let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
     temp.write_all(data).map_err(|e| Error::io("write graph", &path, e))?;
-    if sync {
-        fori_core::fsync(temp.file()).map_err(|e| Error::io("sync graph", &path, e))?;
+    if let Some(method) = sync {
+        fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync graph", &path, e))?;
     }
     temp.persist_new(&path)
 }

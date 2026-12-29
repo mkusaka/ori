@@ -39,9 +39,9 @@ impl<H: HashKind> Index<H> {
         Ok(Some(Id::from_bytes(take(&mut data, H::LEN)?).ok_or_else(bad)?))
     }
     pub fn expand_split(&self, base: &Self) -> Result<Self> {
-        self.expand_at(base, Default::default(), false)
+        Ok(self.expand_at(base, Default::default(), false)?.0)
     }
-    pub(super) fn expand_at(&self, base: &Self, time: super::Timestamp, nanos: bool) -> Result<Self> {
+    pub(super) fn expand_at(&self, base: &Self, time: super::Timestamp, nanos: bool) -> Result<(Self, Vec<u64>)> {
         let mut data = self.extension(b"link").ok_or_else(|| Error::invalid("not a split index"))?;
         if take(&mut data, H::LEN)? != base.checksum.as_bytes() || base.extension(b"link").is_some() {
             return Err(Error::corrupt("wrong shared index"));
@@ -105,6 +105,6 @@ impl<H: HashKind> Index<H> {
             out.bytes.extend_from_slice(self.bytes.get(start..ext.payload.end).ok_or_else(bad)?);
         }
         encode::finish::<H>(&mut out.bytes, 0, self.checksum.is_null())?;
-        Self::parse_at(out.bytes, time, nanos)
+        Ok((Self::parse_at(out.bytes, time, nanos)?, deleted))
     }
 }

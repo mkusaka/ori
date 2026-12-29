@@ -8,25 +8,20 @@ use std::{
     path::Path,
 };
 
-pub(crate) fn messages(input: &[u8]) -> Vec<Vec<u8>> {
-    let input = input.trim_ascii_start();
-    let mut messages = Vec::new();
-    let mut message = Vec::new();
-    for line in input.split_inclusive(|&c| c == b'\n') {
-        if !message.is_empty() && envelope(line) {
-            messages.push(std::mem::take(&mut message));
+pub(crate) fn messages(input: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let mut lines = input.trim_ascii_start().split_inclusive(|&c| c == b'\n').peekable();
+    std::iter::from_fn(move || {
+        let mut message = Vec::new();
+        while let Some(line) = lines.next_if(|line| message.is_empty() || !envelope(line)) {
+            if let Some(body) = line.strip_suffix(b"\r\n") {
+                message.extend_from_slice(body);
+                message.push(b'\n');
+            } else {
+                message.extend_from_slice(line);
+            }
         }
-        if let Some(body) = line.strip_suffix(b"\r\n") {
-            message.extend_from_slice(body);
-            message.push(b'\n');
-        } else {
-            message.extend_from_slice(line);
-        }
-    }
-    if !message.is_empty() {
-        messages.push(message);
-    }
-    messages
+        (!message.is_empty()).then_some(message)
+    })
 }
 fn envelope(line: &[u8]) -> bool {
     if line.len() < 20 || !line.starts_with(b"From ") {
@@ -147,6 +142,27 @@ fn natural(mut a: &[u8], mut b: &[u8]) -> std::cmp::Ordering {
     }
     a.len().cmp(&b.len())
 }
+pub(crate) fn maildir_paths(path: &Path) -> Result<Vec<std::path::PathBuf>> {
+    let mut paths = Vec::new();
+    for sub in ["cur", "new"] {
+        let sub = path.join(sub);
+        let entries = match fs::read_dir(&sub) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            other => other.map_err(|e| Error::io("read maildir", &sub, e))?,
+        };
+        for item in entries {
+            let item = item.map_err(|e| Error::io("read maildir", &sub, e))?;
+            if !item.file_name().as_bytes().starts_with(b".") {
+                if paths.len() >= 65_536 {
+                    return Err(Error::invalid("too many maildir entries"));
+                }
+                paths.push(item.path());
+            }
+        }
+    }
+    paths.sort_by(|a, b| natural(a.as_os_str().as_bytes(), b.as_os_str().as_bytes()));
+    Ok(paths)
+}
 fn bad() -> Error {
     Error::invalid("invalid mailsplit arguments")
 }
@@ -209,25 +225,7 @@ pub(super) fn run(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<
             continue;
         }
         let maildir = path.is_dir();
-        let mut paths = Vec::new();
-        if maildir {
-            for sub in ["cur", "new"] {
-                let sub = path.join(sub);
-                let entries = match fs::read_dir(&sub) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-                    other => other.map_err(|e| Error::io("read maildir", &sub, e))?,
-                };
-                for item in entries {
-                    let item = item.map_err(|e| Error::io("read maildir", &sub, e))?;
-                    if !item.file_name().as_bytes().starts_with(b".") {
-                        paths.push(item.path());
-                    }
-                }
-            }
-            paths.sort_by(|a, b| natural(a.as_os_str().as_bytes(), b.as_os_str().as_bytes()));
-        } else {
-            paths.push(path);
-        }
+        let paths = if maildir { maildir_paths(&path)? } else { vec![path] };
         for file in paths {
             let input = File::open(&file).map_err(|e| Error::io("open mbox", &file, e))?;
             if !rules.read(BufReader::new(input), &file, maildir, &mut create)? {

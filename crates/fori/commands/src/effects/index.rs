@@ -1,3 +1,4 @@
+mod split;
 use crate::{Context, stage::Snapshot};
 use fori_core::{Error, HashKind, Id, Lock, Result};
 use fori_index::{Edit, Entry, Flags, StatData, StatOptions, Timestamp, WriteOptions};
@@ -284,10 +285,8 @@ pub(crate) fn check_write_config(ctx: &Context<'_>) -> Result<()> {
     acceleration(config, 0)?;
     fori_repo::Hooks::new(&ctx.repo)?;
     config.integer("index.version", 2)?;
-    if config.boolean("core.splitindex", false)?
-        || config.boolean("core.ignorestat", false)?
-        || config.raw("core.bigfilethreshold").is_some()
-    {
+    split::preflight(ctx)?;
+    if config.boolean("core.ignorestat", false)? || config.raw("core.bigfilethreshold").is_some() {
         return Err(Error::unsupported("index write configuration"));
     }
     Ok(())
@@ -310,8 +309,10 @@ fn lock_index(ctx: &Context<'_>) -> Result<Lock> {
 
 fn write(ctx: &Context<'_>, lock: &mut Lock, bytes: &[u8]) -> Result<()> {
     lock.write_all(bytes).map_err(|e| Error::io("write index", lock.path(), e))?;
-    if ctx.storage()?.fsync_index {
-        fori_core::fsync(lock.file()).map_err(|e| Error::io("sync index", lock.path(), e))?;
+    let storage = ctx.storage()?;
+    if storage.fsync_index {
+        fori_core::fsync_with(lock.file(), storage.fsync_method)
+            .map_err(|e| Error::io("sync index", lock.path(), e))?;
     }
     Ok(())
 }
@@ -583,11 +584,17 @@ impl<H: HashKind> CheckedIndex<H> {
             }
             self.encode(ctx, None)?;
         }
-        write(ctx, &mut self.lock, self.encoded.as_deref().ok_or_else(|| Error::corrupt("index encoding"))?)?;
+        let encoded = self.encoded.take().ok_or_else(|| Error::corrupt("index encoding"))?;
+        let retired = split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, Some(encoded))?;
         let held = self.lock.close()?;
         std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
         edit()?;
         let result = held.commit();
+        if result.is_ok()
+            && let Some(old) = retired
+        {
+            old.after_commit();
+        }
         ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
         if optional { Ok(()) } else { result }
     }
@@ -596,21 +603,26 @@ impl<H: HashKind> CheckedIndex<H> {
         if self.encoded.is_none() && !self.updates.is_empty() {
             self.encode(ctx, None)?;
         }
-        write(ctx, &mut self.lock, self.encoded.as_deref().unwrap_or_else(|| self.base.index.as_bytes()))?;
+        let retired =
+            split::write(ctx, &mut self.lock, &self.base.index, self.base.split_request, self.encoded.take())?;
         let held = self.lock.close()?;
         std::fs::metadata(held.path()).map_err(|e| Error::io("stat index lock", held.path(), e))?;
         ctx.post_index_change(self.updates.updated_workdir, self.updates.updated_skipworktree)?;
-        Ok(Held(held))
+        Ok(Held(held, retired))
     }
 }
 
 /// Hooks can replace the file at this path. Only a completed move may publish it.
-pub(crate) struct Held(fori_core::ClosedLock);
+pub(crate) struct Held(fori_core::ClosedLock, Option<split::Retired>);
 impl Held {
     pub(crate) fn path(&self) -> &std::path::Path {
         self.0.path()
     }
     pub(super) fn publish(self) -> Result<()> {
-        self.0.commit()
+        self.0.commit()?;
+        if let Some(old) = self.1 {
+            old.after_commit();
+        }
+        Ok(())
     }
 }

@@ -1,5 +1,6 @@
 //! Compare two ordered series, pairing patches before comparing their metadata.
 mod matching;
+mod paint;
 use crate::{Context, ExitStatus, apply, diff_tree::LogDiff, output_error, pretty::Person, ranges, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_diff::text::{Unified, Workspace};
@@ -13,6 +14,13 @@ struct Settings {
     factor: usize,
     context: usize,
     summary: bool,
+    stat: bool,
+    short: bool,
+    patch: bool,
+    color: crate::colour::Palette,
+    dual: bool,
+    merges: bool,
+    paths: Vec<OsString>,
     left: bool,
     right: bool,
 }
@@ -57,6 +65,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         factor: 60,
         context: 3,
         summary: false,
+        stat: false,
+        short: false,
+        patch: false,
+        color: ctx.colour("diff")?,
+        dual: true,
+        merges: false,
+        paths: Vec::new(),
         left: true,
         right: true,
     };
@@ -66,7 +81,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         match arg {
             // Submodule display affects the outer diff only. The series reader
             // always requests short gitlink patches, independent of user config.
-            b"--no-color" | b"--no-dual-color" | b"--submodule=short" | b"--submodule=log" => (),
+            b"--submodule=short" | b"--submodule=log" => (),
+            b"--no-color" | b"--color=never" => opts.color = opts.color.force(false),
+            b"--color" | b"--color=always" => opts.color = opts.color.force(true),
+            b"--color=auto" => opts.color = opts.color.auto(),
+            b"--dual-color" | b"--no-dual-color" => opts.dual = arg == b"--dual-color",
+            b"--stat" => opts.stat = true,
+            b"--shortstat" => opts.short = true,
+            b"-p" | b"--patch" => opts.patch = true,
+            b"--diff-merges=1" | b"--diff-merges=first-parent" => opts.merges = true,
+            b"--diff-merges=off" => opts.merges = false,
             b"-s" | b"--no-patch" => opts.summary = true,
             b"--no-notes" => opts.notes = crate::log::notes::Selection { enabled: Some(false), ..Default::default() },
             b"--notes" => {
@@ -76,7 +100,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if let Some(name) = arg.strip_prefix(b"--notes=") => opts.notes.add(name),
             b"--left-only" => opts.right = false,
             b"--right-only" => opts.left = false,
-            b"--" if args.len() == 0 => break,
+            b"--" => {
+                opts.paths.extend(args.map(|s| std::ffi::OsStr::from_bytes(s).to_owned()));
+                break;
+            }
             b"--no-abbrev" => opts.abbrev = Some(usize::MAX),
             b"--creation-factor" => opts.factor = revision::number(args.next().unwrap_or_default())?,
             _ if let Some(n) = arg.strip_prefix(b"--creation-factor=") => opts.factor = revision::number(n)?,
@@ -105,6 +132,46 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha1 => compare::<Sha1>(ctx, &a, &b, opts),
         Format::Sha256 => compare::<Sha256>(ctx, &a, &b, opts),
     }
+    .and_then(|data| {
+        ctx.out.write_all(&data).map_err(output_error)?;
+        Ok(ExitStatus::Success)
+    })
+}
+
+pub(crate) fn commentary<H: HashKind>(
+    ctx: &Context<'_>,
+    prior: &[u8],
+    base: &[u8],
+    tip: &[u8],
+    notes: &crate::log::notes::Selection,
+) -> Result<Vec<u8>> {
+    let (a, b) = if prior.windows(2).any(|w| w == b"..") {
+        (series(prior)?, span(base, tip))
+    } else {
+        (span(tip, prior), span(prior, tip))
+    };
+    let settings = Settings {
+        notes: crate::log::notes::Selection {
+            enabled: notes.enabled,
+            defaults: notes.defaults,
+            extra: notes.extra.clone(),
+        },
+        abbrev: None,
+        // Rerolls describe the same series, so prefer pairing changed patches.
+        factor: 999,
+        context: 3,
+        summary: false,
+        stat: false,
+        short: false,
+        patch: false,
+        color: Default::default(),
+        dual: false,
+        merges: false,
+        paths: Vec::new(),
+        left: true,
+        right: true,
+    };
+    compare::<H>(ctx, &a, &b, settings)
 }
 fn read<H: HashKind>(
     ctx: &Context<'_>,
@@ -112,16 +179,19 @@ fn read<H: HashKind>(
     range: &[u8],
     minimum: usize,
     notes: &mut [crate::log::notes::Source<H>],
+    settings: &Settings,
 ) -> Result<Vec<Patch>> {
     let mut history = ranges::history(ctx, store)?;
     let mut selection = ranges::Range::default();
     selection.add(ctx, store, &mut history, range)?;
-    let diff = LogDiff::parse(
-        ctx,
-        &["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into()],
-    )?;
+    let mut flags =
+        vec!["-p".into(), "--no-color".into(), "--default-prefix".into(), "--submodule=short".into(), "--".into()];
+    flags.extend_from_slice(&settings.paths);
+    let diff = LogDiff::parse(ctx, &flags)?;
     let mut opts = Options { reverse: true, ..Default::default() };
-    opts.parents.max = Some(1);
+    if !settings.merges {
+        opts.parents.max = Some(1);
+    }
     let mut walk = history.excluding(&selection.tips, &selection.negative, opts)?;
     let mut page = Page::default();
     let mut scratch = Vec::new();
@@ -163,6 +233,9 @@ fn read<H: HashKind>(
             let parent = commit.parents().next().map(|id| revision::tree(store, id, &mut scratch)).transpose()?;
             body.clear();
             diff.render(store, minimum, parent, commit.tree, &mut body)?;
+            if body.is_empty() && !settings.paths.is_empty() {
+                continue;
+            }
             if !body.is_empty() {
                 full.push(b'\n');
             }
@@ -196,9 +269,29 @@ impl Output {
             _ => b'!',
         };
         let width = self.width;
+        let p = &self.settings.color;
+        let red = p.slot("old", b"\x1b[31m");
+        let green = p.slot("new", b"\x1b[32m");
+        let yellow = p.slot("commit", b"\x1b[33m");
+        let reset = p.reset();
+        self.buf.extend_from_slice(match sign {
+            b'!' | b'<' => red,
+            b'>' => green,
+            _ => yellow,
+        });
         for (n, p) in [left, right].into_iter().enumerate() {
             if n == 1 {
-                self.buf.extend_from_slice(&[b' ', sign, b' ']);
+                self.buf.push(b' ');
+                if sign == b'!' {
+                    self.buf.extend_from_slice(reset);
+                    self.buf.extend_from_slice(yellow);
+                }
+                self.buf.push(sign);
+                if sign == b'!' {
+                    self.buf.extend_from_slice(reset);
+                    self.buf.extend_from_slice(green);
+                }
+                self.buf.push(b' ');
             }
             if let Some(p) = p {
                 write!(self.buf, "{:>width$}:  ", p.number).map_err(output_error)?;
@@ -208,20 +301,32 @@ impl Output {
                 self.buf.extend_from_slice(&self.dashes);
             }
         }
+        if sign == b'!' {
+            self.buf.extend_from_slice(reset);
+            self.buf.extend_from_slice(yellow);
+        }
         self.buf.push(b' ');
         self.buf.extend_from_slice(&item.title);
+        self.buf.extend_from_slice(reset);
         self.buf.push(b'\n');
         if !self.settings.summary
             && sign == b'!'
             && let (Some(old), Some(new)) = (left, right)
         {
             let mut patch = Vec::new();
-            self.workspace.unified(
+            let stat = self.workspace.unified(
                 &old.full,
                 &new.full,
                 Unified { context: self.settings.context, ..Default::default() },
                 &mut patch,
             )?;
+            if self.settings.stat || self.settings.short {
+                paint::stat(&mut self.buf, stat, p, self.settings.short)?;
+                if !self.settings.patch {
+                    return Ok(());
+                }
+                self.buf.push(b'\n');
+            }
             let mut source = old.full.split(|&b| b == b'\n').enumerate().peekable();
             let mut section = b"".as_slice();
             for line in patch.split_inclusive(|&b| b == b'\n') {
@@ -238,29 +343,37 @@ impl Output {
                             section = s;
                         }
                     }
+                    if p.enabled() && self.settings.dual {
+                        self.buf.extend_from_slice(b"\x1b[7m");
+                    }
+                    self.buf.extend_from_slice(p.slot("frag", b"\x1b[36m"));
                     self.buf.extend_from_slice(b"@@");
+                    self.buf.extend_from_slice(reset);
                     if !section.is_empty() {
                         self.buf.push(b' ');
+                        self.buf.extend_from_slice(reset);
+                        self.buf.extend_from_slice(p.slot("func", b""));
                         self.buf.extend_from_slice(section);
+                        self.buf.extend_from_slice(reset);
                     }
                     self.buf.push(b'\n');
                 } else {
-                    self.buf.extend_from_slice(line);
+                    paint::line(&mut self.buf, p, self.settings.dual, line);
                 }
             }
         }
         Ok(())
     }
 }
-fn compare<H: HashKind>(ctx: &mut Context<'_>, a: &[u8], b: &[u8], settings: Settings) -> Result<ExitStatus> {
+fn compare<H: HashKind>(ctx: &Context<'_>, a: &[u8], b: &[u8], settings: Settings) -> Result<Vec<u8>> {
     let store = ctx.objects::<H>()?;
     let minimum = match settings.abbrev {
         None => revision::minimum(&ctx.repo.config, &store)?,
         Some(n) => n.clamp(4, H::LEN * 2),
     };
     let mut notes = settings.notes.resolve(ctx, &store)?;
-    let mut left = read(ctx, &store, a, minimum, &mut notes)?;
-    let mut right = read(ctx, &store, b, minimum, &mut notes)?;
+    let mut left = read(ctx, &store, a, minimum, &mut notes, &settings)?;
+    let mut right = read(ctx, &store, b, minimum, &mut notes, &settings)?;
     matching::pair(&mut left, &mut right, settings.factor)?;
     let width = (left.len().max(right.len()) + 1).to_string().len();
     let mut out = Output { settings, width, buf: Vec::new(), workspace: Workspace::default(), dashes: Vec::new() };
@@ -286,6 +399,5 @@ fn compare<H: HashKind>(ctx: &mut Context<'_>, a: &[u8], b: &[u8], settings: Set
             out.show(None, Some(new))?;
         }
     }
-    ctx.out.write_all(&out.buf).map_err(output_error)?;
-    Ok(ExitStatus::Success)
+    Ok(out.buf)
 }

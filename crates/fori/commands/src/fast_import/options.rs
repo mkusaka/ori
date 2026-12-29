@@ -34,6 +34,7 @@ impl Options {
             pack: PackOptions { compression: storage.pack_compression, depth: 50, window: 10, ..Default::default() },
             install: ReceiveOptions {
                 keep: Some(b"fast-import".to_vec()),
+                fsync_method: storage.fsync_method,
                 fsync_pack: storage.fsync_pack,
                 fsync_index: storage.fsync_pack_metadata,
                 no_reverse_index: !storage.write_reverse_index,

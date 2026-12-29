@@ -303,34 +303,14 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             specs.push(normalize(&ctx.repo.layout.prefix, path)?);
         }
     }
-    let recursive = !opts.update
-        && (specs.is_empty()
-            || specs.iter().any(|name| {
-                name.is_empty() || fs::symlink_metadata(root.join(OsStr::from_bytes(name))).is_ok_and(|m| m.is_dir())
-            }));
-    // Discover nested repositories before even touching index.lock. No content
-    // reads or filters precede the lock, and it protects the exact scanned image.
     if ctx.repo.config.raw("core.fsmonitor").is_some() {
         crate::effects::index::check_write_config(ctx)?;
     }
-    let sparse = base.index.extension(b"sdir").is_some();
     let mut watch = crate::monitor::query(&ctx.repo, &base)?;
     // An ordinary status never proves the absence of ignored files.
     watch.reuse &=
         opts.listing() != Untracked::Unfiltered && opts.chmod.is_none() && !opts.renormalize && !opts.refresh;
-    let preview = if (recursive || sparse) && !(watch.reuse && specs.is_empty()) {
-        let listing = scan(&ctx.repo, &base.index, opts.listing())?;
-        if sparse
-            && !opts.update
-            && listing.untracked.iter().any(|p| specs.is_empty() || specs.iter().any(|s| matches(s, p)))
-        {
-            return Err(Error::unsupported("sparse index edit needs expansion"));
-        }
-        Some(listing)
-    } else {
-        None
-    };
-    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, preview, watch, None)?;
+    let (reservation, updates, status) = plan(ctx, &base, &opts, &specs, None, watch, None)?;
     let locked = reservation.bind(base)?;
     if !opts.dry && !updates.is_empty() {
         let mut checked = locked.check(ctx, updates)?;
@@ -757,6 +737,12 @@ fn plan<H: HashKind>(
     for path in untracked() {
         if !selected(path)? {
             continue;
+        }
+        if base.index.extension(b"sdir").is_some() {
+            if opts.rules.is_none() || path.ends_with(b"/") {
+                return Err(Error::unsupported("sparse addition without rules or embedded repository"));
+            }
+            base.index.check_sparse_addition(path)?;
         }
         if let Some(name) = path.strip_suffix(b"/") {
             if opts.intent {

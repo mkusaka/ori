@@ -124,8 +124,12 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
         };
         match line {
             b"done" => break,
-            b"checkpoint" => state.checkpoint(ctx)?,
+            b"checkpoint" => {
+                state.checkpoint(ctx)?;
+                input.optional_lf()?;
+            }
             b"alias" => {
+                input.optional_lf()?;
                 let mark = optional_mark(&mut input)?.ok_or_else(|| Error::invalid("alias requires a mark"))?;
                 let token =
                     input.required()?.strip_prefix(b"to ").ok_or_else(|| Error::invalid("alias requires a target"))?;
@@ -179,9 +183,7 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, opts: Options, mut input: Input<im
             _ if line.starts_with(b"progress ") => {
                 ctx.line(line)?;
                 ctx.out.flush().map_err(output_error)?;
-                if input.next()?.is_some_and(|line| !line.is_empty()) {
-                    input.unread();
-                }
+                input.optional_lf()?;
             }
             _ if state.query(ctx, line, None)? => (),
             _ => return Err(Error::invalid(format!("unsupported command: {}", String::from_utf8_lossy(line)))),

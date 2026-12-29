@@ -2,7 +2,7 @@ use crate::revision::number;
 use fori_core::{Error, Result};
 
 pub(super) struct Wrap {
-    start: usize,
+    pub(super) start: usize,
     width: usize,
     first: usize,
     later: usize,
@@ -67,6 +67,11 @@ enum Align {
     Left,
     Right,
     Centre,
+    Steal,
+}
+
+fn columns(bytes: &[u8]) -> usize {
+    std::str::from_utf8(bytes).map_or(bytes.len(), |s| s.chars().filter(|c| !c.is_control()).count())
 }
 pub(super) struct Padding<'a> {
     align: Align,
@@ -86,18 +91,29 @@ impl<'a> Padding<'a> {
             (Align::Left, tail)
         } else if let Some(rest) = tail.strip_prefix(b"<") {
             (Align::Centre, rest)
+        } else if let Some(rest) = tail.strip_prefix(b">") {
+            (Align::Steal, rest)
         } else {
             (Align::Right, tail)
         };
         let (spec, next) = arguments(rest.strip_prefix(b"|").unwrap_or(rest))?;
         let mut fields = spec.split(|&c| c == b',');
-        let mut width = number(fields.next().unwrap_or_default())?;
+        let value = fields.next().unwrap_or_default();
+        let mut width = if rest.starts_with(b"|")
+            && let Some(offset) = value.strip_prefix(b"-")
+        {
+            let terminal =
+                std::env::var("COLUMNS").ok().and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0).unwrap_or(80);
+            terminal.saturating_sub(number(offset)?)
+        } else {
+            number(value)?
+        };
         if width > 16_384 {
             return Err(Error::invalid("excessive pretty field width"));
         }
         if rest.starts_with(b"|") {
             let line = out.rsplit(|&c| c == b'\n').next().unwrap_or_default();
-            width = width.saturating_sub(line.len());
+            width = width.saturating_sub(columns(line));
         }
         let cut = fields.next().unwrap_or_default();
         if !matches!(cut, b"" | b"trunc" | b"mtrunc" | b"ltrunc") {
@@ -107,25 +123,42 @@ impl<'a> Padding<'a> {
     }
 
     pub(super) fn apply(&self, start: usize, out: &mut Vec<u8>) {
-        let bytes = out.get(start..).unwrap_or_default();
-        let text = std::str::from_utf8(bytes).ok();
-        let n = text.map_or(bytes.len(), |s| s.chars().count());
-        if n > self.width && self.width >= 2 && !self.cut.is_empty() {
-            let keep = self.width.saturating_sub(2);
+        let n = columns(out.get(start..).unwrap_or_default());
+        let mut width = self.width;
+        let mut start = start;
+        if matches!(self.align, Align::Steal) && n > width {
+            let spaces = out
+                .get(..start)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .take(n.saturating_sub(width))
+                .take_while(|&&b| b == b' ')
+                .count();
+            let from = start.saturating_sub(spaces);
+            out.drain(from..start);
+            start = from;
+            width = width.saturating_add(spaces);
+        }
+        if n > width && width >= 2 && !self.cut.is_empty() {
+            let text = std::str::from_utf8(out.get(start..).unwrap_or_default()).ok();
+            let keep = width.saturating_sub(2);
             let left = match self.cut {
                 b"ltrunc" => 0,
                 b"mtrunc" => keep / 2,
                 _ => keep,
             };
             let right = n.saturating_sub(keep.saturating_sub(left));
-            let at = |i| text.map_or(i, |s| s.char_indices().nth(i).map_or(s.len(), |p| p.0));
+            let at = |i| {
+                text.map_or(i, |s| s.char_indices().filter(|(_, c)| !c.is_control()).nth(i).map_or(s.len(), |p| p.0))
+            };
             let range = start.saturating_add(at(left))..start.saturating_add(at(right));
             out.splice(range, *b"..");
-        } else if n < self.width {
-            let extra = self.width.saturating_sub(n);
+        } else if n < width {
+            let extra = width.saturating_sub(n);
             let before = match self.align {
                 Align::Left => 0,
-                Align::Right => extra,
+                Align::Right | Align::Steal => extra,
                 Align::Centre => extra / 2,
             };
             out.extend(std::iter::repeat_n(b' ', extra));

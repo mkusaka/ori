@@ -11,6 +11,8 @@ pub(crate) use worktree::gitlink;
 
 #[derive(Default)]
 struct Options {
+    defaults: fori_repo::PathspecDefaults,
+    eol: bool,
     cached: bool,
     debug: bool,
     recurse: bool,
@@ -46,6 +48,7 @@ impl Options {
                     break;
                 }
                 b"--cached" => opts.cached = true,
+                b"--eol" | b"--no-eol" => opts.eol = bytes == b"--eol",
                 b"--debug" | b"--no-debug" => opts.debug = bytes == b"--debug",
                 b"--recurse-submodules" => opts.recurse = true,
                 b"--no-recurse-submodules" => opts.recurse = false,
@@ -116,8 +119,23 @@ impl Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let opts = Options::parse(args)?;
+    with_defaults(ctx, args, Default::default())
+}
+
+pub(super) fn with_defaults(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    defaults: fori_repo::PathspecDefaults,
+) -> Result<ExitStatus> {
+    let mut opts = Options::parse(args)?;
+    opts.defaults = defaults;
+    if opts.eol && opts.format.is_some() {
+        return Ok(ExitStatus::Usage);
+    }
     if opts.recurse {
+        if opts.eol || defaults != Default::default() {
+            return Err(Error::unsupported("recursive ls-files eol or global pathspec"));
+        }
         if opts.deleted || opts.others || opts.unmerged || opts.modified {
             return Err(Error::invalid("ls-files --recurse-submodules unsupported mode"));
         }
@@ -147,6 +165,7 @@ struct Output<'a, H: HashKind, F> {
     high: bool,
     name: Vec<u8>,
     relative: Vec<u8>,
+    content: Vec<u8>,
     bytes: Vec<u8>,
 }
 
@@ -154,6 +173,11 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
     fn selected(&mut self, path: &[u8]) -> Result<bool> {
         if self.opts.paths.is_empty() {
             return Ok(path.starts_with(self.prefix));
+        }
+        // Without a positive argument, exclusions subtract from the
+        // same directory that a pathless ls-files would have listed.
+        if self.paths.only_negative() && !path.starts_with(self.prefix) {
+            return Ok(false);
         }
         let attrs = self.attributes.as_mut().map(|source| source.checkout_attributes(path)).transpose()?;
         self.paths.matches(path, attrs.as_ref())
@@ -201,6 +225,25 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         Ok(())
     }
 
+    fn endings(&mut self, path: &[u8], blob: Option<&fori_core::Id<H>>) -> Result<()> {
+        let source = self.attributes.as_mut().ok_or_else(|| Error::invalid("missing ls-files attribute source"))?;
+        let index = if let Some(id) = blob {
+            if self.store.read(id, &mut self.content)? != fori_core::ObjectKind::Blob {
+                return Err(Error::corrupt("non-blob ls-files entry"));
+            }
+            fori_work::eol_info(&self.content)
+        } else {
+            ""
+        };
+        let work = if !path.ends_with(b"/") && source.read_raw(path, &mut self.content)? {
+            fori_work::eol_info(&self.content)
+        } else {
+            ""
+        };
+        let attr = fori_work::eol_attr(&source.checkout_attributes(path)?);
+        write!(self.bytes, "i/{index:<5} w/{work:<5} attr/{attr:<17}\t").map_err(output_error)
+    }
+
     fn other(&mut self, path: &[u8]) -> Result<()> {
         if !self.selected(path)? {
             return Ok(());
@@ -208,6 +251,9 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
         self.path(path)?;
         if self.opts.tags || self.opts.valid {
             self.bytes.extend_from_slice(b"? ");
+        }
+        if self.opts.eol {
+            self.endings(path, None)?;
         }
         self.bytes.extend_from_slice(&self.name);
         self.bytes.push(if self.opts.zero { 0 } else { b'\n' });
@@ -231,6 +277,9 @@ impl<H: HashKind, F: FnMut(&fori_core::Id<H>, &mut Vec<u8>) -> Result<()>> Outpu
                 let hex = entry.id.hex();
                 self.bytes.extend_from_slice(hex.as_bytes().get(..width).unwrap_or(hex.as_bytes()));
                 self.bytes.extend_from_slice(&[b' ', b'0'.saturating_add(entry.stage), b'\t']);
+            }
+            if self.opts.eol {
+                self.endings(entry.path, (entry.mode & 0o170000 == 0o100000).then_some(&entry.id))?;
             }
             self.bytes.extend_from_slice(&self.name);
         }
@@ -371,11 +420,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         base = crate::sparse_checkout::read_expanded(ctx)?.0;
     }
     if (!opts.sparse || materialized) && collapsed && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
-        writeln!(
-            std::io::stderr().lock(),
-            "hint: Expanding sparse index for ls-files. Use --sparse to list collapsed directories."
-        )
-        .map_err(output_error)?;
+        crate::sparse_checkout::expansion_advice(ctx);
     }
     let store = ctx.objects::<H>()?;
     let prefix = &ctx.repo.layout.prefix;
@@ -405,8 +450,15 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     }
     let gitlinks = gitlink_paths(prefix, &base, path_args)?;
     let path_args = gitlinks.as_ref();
-    let paths = Pathspec::parse(prefix, path_args)?;
-    let attributes = if paths.needs_attributes() {
+    let paths = Pathspec::parse_with(prefix, path_args, opts.defaults)?;
+    if opts.eol {
+        for slot in base.index.slots() {
+            if base.index.entry(slot)?.stage != 0 {
+                return Err(Error::unsupported("ls-files --eol on unmerged index"));
+            }
+        }
+    }
+    let attributes = if opts.eol || paths.needs_attributes() {
         if opts.recurse {
             return Err(Error::unsupported("recursive ls-files attribute pathspec"));
         }
@@ -420,7 +472,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
     let mut required = Vec::new();
     if opts.error_unmatch {
         for arg in path_args {
-            required.push((Pathspec::parse(prefix, std::slice::from_ref(arg))?, false));
+            required.push((Pathspec::parse_with(prefix, std::slice::from_ref(arg), opts.defaults)?, false));
         }
     }
     let mut output = Output {
@@ -433,6 +485,7 @@ fn list<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus>
         high: ctx.repo.config.boolean("core.quotepath", true)?,
         name: Vec::new(),
         relative: Vec::new(),
+        content: Vec::new(),
         bytes: Vec::new(),
     };
     if opts.recurse {

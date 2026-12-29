@@ -90,13 +90,14 @@ impl Extras {
         }
         let mut data = Vec::new();
         let policy = index::policy(ctx)?;
+        let mut blobs = objects.transaction();
         for (path, file) in self.selected() {
             data.clear();
             let read = cleaner.read(path, file, &mut data)?;
             if &read.stat != file {
                 return Err(Error::invalid("untracked file changed while stashing"));
             }
-            let id = objects.write(ObjectKind::Blob, &data)?;
+            let id = blobs.write(ObjectKind::Blob, &data)?;
             edits.push(Edit::Put(Entry {
                 path,
                 stage: 0,
@@ -106,8 +107,9 @@ impl Extras {
                 flags: Default::default(),
             }));
         }
+        blobs.commit()?;
         let empty = Index::<H>::empty();
-        Ok(fori_diff::trees_for_splice(&Store(objects), &empty.splice(&edits, &Default::default())?)?.0)
+        Ok(crate::stage::build_trees(objects, &empty.splice(&edits, &Default::default())?)?.0)
     }
     pub(super) fn remove<H: HashKind>(&self, ctx: &Context<'_>) -> Result<()> {
         if self.is_empty() && self.empty_dirs.is_empty() {

@@ -33,24 +33,62 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
         b"reject" => "erase",
         _ => return Ok(ExitStatus::Usage),
     };
+    validate(config)?;
+    let mut c = Credential::read(&mut io::stdin().lock())?;
+    let fill = action == "get";
+    if action == "store" && (!c.full() || c.meta.expired()) {
+        return Ok(ExitStatus::Success);
+    }
+    let mut protect = true;
+    if !fill || !c.full() {
+        let policy = Policy::new(config, &c)?;
+        protect = policy.protect;
+        policy.process(&mut c, cwd, action)?;
+    }
+    if fill {
+        c.meta.next();
+        out.write_all(&c.serialize(true, protect)?).map_err(output_error)?;
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn validate(config: &Config) -> Result<()> {
     for (_, key, _) in config.entries() {
         if let Some(rest) = key.strip_prefix(b"credential.")
             && rest.contains(&b'*')
+            && rest.rsplitn(2, |&c| c == b'.').nth(1).and_then(wildcard).is_none()
         {
             return Err(Error::unsupported("wildcard credential URL pattern"));
         }
     }
-    let mut c = Credential::read(&mut io::stdin().lock())?;
-    let fill = action == "get";
-    let mut protect = true;
-    if action == "store" && (!c.full() || c.meta.expired()) {
-        return Ok(ExitStatus::Success);
-    }
-    if !fill || !c.full() {
-        c.meta.next();
-        if fill {
-            c.meta.more = false;
-        }
+    Ok(())
+}
+
+// Support a single leading DNS label, not shell globs or partial suffixes.
+fn wildcard(scope: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (protocol, suffix) = if let Some(suffix) = scope.strip_prefix(b"https://*.") {
+        (b"https".as_slice(), suffix)
+    } else {
+        (b"http".as_slice(), scope.strip_prefix(b"http://*.")?)
+    };
+    suffix.split(|&c| c == b'.').all(dns_label).then_some((protocol, suffix))
+}
+
+fn dns_label(label: &[u8]) -> bool {
+    !label.is_empty() && label.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'-')
+}
+
+struct Policy {
+    helpers: Vec<Vec<u8>>,
+    username: Option<Vec<u8>>,
+    askpass: Option<OsString>,
+    use_path: bool,
+    sanitize: bool,
+    protect: bool,
+}
+impl Policy {
+    fn new(config: &Config, c: &Credential) -> Result<Self> {
+        let mut protect = true;
         if c.host.is_none() {
             return Err(Error::invalid("refusing to work with credential missing host field"));
         }
@@ -73,7 +111,7 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             match name {
                 b"helper" => {
                     if let Some(h) = value.filter(|v| !v.is_empty()) {
-                        helpers.push(h);
+                        helpers.push(h.to_vec());
                     } else {
                         helpers.clear();
                     }
@@ -85,14 +123,31 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
                 _ => (),
             }
         }
-        if c.username.is_none() {
-            c.username = username.map(<[u8]>::to_vec);
+        let askpass =
+            if matches!(config.get("credential.interactive"), Some(b"never" | b"false" | b"0" | b"off" | b"no")) {
+                None
+            } else {
+                env::var_os("GIT_ASKPASS")
+                    .or_else(|| config.get("core.askpass").map(|v| OsStr::from_bytes(v).to_owned()))
+                    .or_else(|| env::var_os("SSH_ASKPASS"))
+                    .filter(|v| !v.is_empty())
+            };
+        Ok(Self { helpers, username: username.map(<[u8]>::to_vec), askpass, use_path: path, sanitize, protect })
+    }
+    fn process(&self, c: &mut Credential, cwd: &Path, action: &str) -> Result<()> {
+        let fill = action == "get";
+        c.meta.next();
+        if fill {
+            c.meta.more = false;
         }
-        if !path && matches!(c.protocol.as_deref(), Some(b"http" | b"https")) {
+        if c.username.is_none() {
+            c.username.clone_from(&self.username);
+        }
+        if !self.use_path && matches!(c.protocol.as_deref(), Some(b"http" | b"https")) {
             c.path = None;
         }
-        for h in helpers {
-            let request = c.serialize(false, protect)?;
+        for h in &self.helpers {
+            let request = c.serialize(false, self.protect)?;
             let mut cmd = helper(h, action)?;
             cmd.current_dir(cwd);
             let result = child::capture(cmd, &request)?;
@@ -118,27 +173,95 @@ fn execute(config: &Config, cwd: &Path, out: &mut dyn Write, args: &[OsString]) 
             }
         }
         if fill && !c.full() {
-            if matches!(config.get("credential.interactive"), Some(b"never" | b"false" | b"0" | b"off" | b"no")) {
-                return Err(Error::invalid("unable to get password from user"));
-            }
-            let askpass = env::var_os("GIT_ASKPASS")
-                .or_else(|| config.get("core.askpass").map(|v| OsStr::from_bytes(v).to_owned()))
-                .or_else(|| env::var_os("SSH_ASKPASS"))
-                .filter(|v| !v.is_empty())
-                .ok_or_else(|| Error::invalid("unable to get password from user"))?;
+            let askpass = self.askpass.as_ref().ok_or_else(|| Error::invalid("unable to get password from user"))?;
+            let _region = fori_core::trace::region("credential", "interactive");
             if c.username.is_none() {
-                c.username = Some(c.ask(&askpass, cwd, b"Username", sanitize)?);
+                c.username = Some(c.ask(askpass, cwd, b"Username", self.sanitize)?);
             }
             if c.password.is_none() {
-                c.password = Some(c.ask(&askpass, cwd, b"Password", sanitize)?);
+                c.password = Some(c.ask(askpass, cwd, b"Password", self.sanitize)?);
             }
         }
+        Ok(())
     }
-    if fill {
-        c.meta.next();
-        out.write_all(&c.serialize(true, protect)?).map_err(output_error)?;
+}
+
+struct Login {
+    fields: Credential,
+    challenge: Vec<Vec<u8>>,
+    policy: Policy,
+    cwd: std::path::PathBuf,
+}
+
+pub(crate) fn http_login(
+    config: &Config,
+    cwd: &Path,
+    url: &[u8],
+) -> Result<Box<dyn fori_net::http_settings::Credentials>> {
+    validate(config)?;
+    let mut fields = Credential::default();
+    if !fields.parse_url(url) || fields.host.as_deref().is_none_or(<[u8]>::is_empty) {
+        return Err(Error::invalid("invalid credential URL"));
     }
-    Ok(ExitStatus::Success)
+    fields.serialize(false, true)?;
+    let policy = Policy::new(config, &fields)?;
+    Ok(Box::new(Login { fields, challenge: Vec::new(), policy, cwd: cwd.to_owned() }))
+}
+
+impl fori_net::http_settings::Credentials for Login {
+    fn fill(&mut self, challenge: &[u8]) -> io::Result<Vec<u8>> {
+        let c = &mut self.fields;
+        // A same-origin discovery redirect can change the repository path.
+        let challenge = if let Some((path, lines)) = super::split(challenge, 0) {
+            let path = path.strip_prefix(b"/").unwrap_or(path);
+            if path.is_empty() {
+                c.path = None;
+            } else if !super::decode(&mut c.path, path) {
+                return Err(io::Error::other("invalid credential path"));
+            }
+            c.serialize(false, true).map_err(io::Error::other)?;
+            lines
+        } else {
+            challenge
+        };
+        self.challenge = challenge.split(|&b| b == b'\n').filter(|s| !s.is_empty()).map(<[u8]>::to_vec).collect();
+        if !c.full() {
+            c.meta.initial.auth = true;
+            c.meta.initial.state = true;
+            c.meta.headers.clone_from(&self.challenge);
+            self.policy.process(c, &self.cwd, "get").map_err(io::Error::other)?;
+        }
+        c.meta.headers.clear();
+        if let Some(token) = &c.credential {
+            if !c.meta.helper.auth
+                || !c.meta.auth.as_deref().is_some_and(|s| s.eq_ignore_ascii_case(b"Basic"))
+                || token.is_empty()
+                || !token.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
+            {
+                return Err(io::Error::other("expected Basic credential from helper"));
+            }
+            return Ok([b"Basic ".as_slice(), token].concat());
+        }
+        let (Some(user), Some(password)) = (&c.username, &c.password) else {
+            return Err(io::Error::other("HTTP Basic authentication requires username and password"));
+        };
+        if user.contains(&b':') || user.iter().chain(password).any(u8::is_ascii_control) {
+            return Err(io::Error::other("invalid Basic credentials"));
+        }
+        fori_net::http_settings::basic(&[user.as_slice(), b":", password].concat())
+    }
+    fn finish(&mut self, accepted: bool) -> io::Result<()> {
+        self.fields.meta.initial = self.fields.meta.helper;
+        if !accepted {
+            self.fields.meta.headers.clone_from(&self.challenge);
+        }
+        if accepted && self.fields.meta.ephemeral {
+            return Ok(());
+        }
+        self.policy
+            .process(&mut self.fields, &self.cwd, if accepted { "store" } else { "erase" })
+            .map_err(io::Error::other)
+    }
 }
 
 fn helper(h: &[u8], action: &str) -> Result<Command> {
@@ -178,6 +301,14 @@ impl Credential {
         self.credential.is_some() || (self.username.is_some() && self.password.is_some())
     }
     fn in_scope(&self, scope: &[u8]) -> bool {
+        if let Some((protocol, suffix)) = wildcard(scope) {
+            let port = if protocol == b"https" { b":443".as_slice() } else { b":80" };
+            return self.protocol.as_deref() == Some(protocol)
+                && self.host.as_deref().is_some_and(|host| {
+                    let mut parts = host.strip_suffix(port).unwrap_or(host).splitn(2, |&c| c == b'.');
+                    parts.next().is_some_and(dns_label) && parts.next().is_some_and(|s| s.eq_ignore_ascii_case(suffix))
+                });
+        }
         let mut pattern = Self::default();
         let partial = !scope.windows(3).any(|w| w == b"://");
         let expanded;
@@ -331,6 +462,12 @@ mod tests {
     #[test]
     fn scope_is_component_bounded() -> Result<()> {
         let c = Credential::read(&mut b"url=https://user@example.org/org/repo".as_slice())?;
+        assert!(c.in_scope(b"https://*.org"));
+        assert!(!c.in_scope(b"https://*.example.org"));
+        assert!(!c.in_scope(b"http://*.org"));
+        let nested = Credential::read(&mut b"url=https://sub.example.org/path".as_slice())?;
+        assert!(!nested.in_scope(b"https://*.org"));
+        assert!(nested.in_scope(b"https://*.example.org"));
         for scope in [b"https://example.org/org".as_slice(), b"https://", b"user@example.org", b"/org/repo"] {
             assert!(c.in_scope(scope));
         }

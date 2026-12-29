@@ -44,14 +44,8 @@ pub(super) struct Choice<'a> {
 }
 
 impl Drivers {
-    pub(super) fn open(ctx: &Context<'_>, external: bool, textconv: bool) -> Result<Option<Box<Self>>> {
-        Self::build(
-            Some(ctx),
-            &ctx.repo.config,
-            ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd),
-            external,
-            textconv,
-        )
+    pub(super) fn has_external(&self) -> bool {
+        self.global.command.is_some() || self.named.values().any(|d| d.command.is_some())
     }
     pub(super) fn build(
         ctx: Option<&Context<'_>>,

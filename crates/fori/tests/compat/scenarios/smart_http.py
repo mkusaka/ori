@@ -1,7 +1,9 @@
 """Use the installed upstream server, never upstream as a client substitute."""
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 import subprocess
+import tempfile
 import threading
 from urllib.parse import urlsplit
 
@@ -32,6 +34,24 @@ class Handler(BaseHTTPRequestHandler):
         if not r or suffix not in ('info/refs', 'git-upload-pack', 'git-receive-pack'):
             return self.send_error(404)
         data = self.payload()
+        if getattr(r, 'auth', None) in ('all', self.command) and self.headers.get('Authorization') != 'Basic dXNlcjpwYXNz':
+            self.send_response(401)
+            self.send_header('WWW-Authenticate', 'Basic realm="test"')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+            return
+        if getattr(r, 'cookies', False) and 'session=known' not in self.headers.get('Cookie', ''):
+            return self.send_error(403)
+        if getattr(r, 'extra', False) and self.headers.get('X-Example') != 'yes':
+            return self.send_error(403)
+        if suffix == 'git-receive-pack' and getattr(r, 'omit_report', False):
+            body = b'0013\x01000eunpack ok\n0009\x0100000000'
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/x-git-receive-pack-result')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         env = dict(r.env, GIT_PROJECT_ROOT=str(r.base), GIT_HTTP_EXPORT_ALL='1',
                    PATH_INFO='/peer/.git/'+suffix, REQUEST_METHOD=self.command,
                    QUERY_STRING=url.query, CONTENT_TYPE=self.headers.get('Content-Type', ''),
@@ -43,8 +63,13 @@ class Handler(BaseHTTPRequestHandler):
                                 input=data, capture_output=True, timeout=15)
         raw, body = result.stdout.split(b'\r\n\r\n', 1)
         headers = dict(line.split(': ', 1) for line in raw.decode().split('\r\n'))
+        if getattr(r, 'bad_head', False) and suffix == 'git-upload-pack':
+            body = body.replace(b'symref-target:refs/heads/main', b'symref-target:refs/heads/ma*n')
+            body = body.replace(b' refs/heads/other\n', b' refs/heads/oth*r\n')
         self.send_response(int(headers.get('Status', '200').split()[0]))
         self.send_header('Content-Type', headers.get('Content-Type', 'text/plain'))
+        if getattr(r, 'cookies', False):
+            self.send_header('Set-Cookie', 'second=one; Path=/')
         self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -75,7 +100,7 @@ def backend(r):
             del _local.server
 
 
-def smart(r):
+def peer(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').strip().decode()
     template = r.write('../templates/description', b'http test\n').parent
@@ -83,6 +108,10 @@ def smart(r):
     r.setup('clone', '-q', '--bare', '.', '../peer/.git')
     r.setup('-C', '../peer/.git', 'config', '--remove-section', 'remote.origin')
     r.setup('-C', '../peer/.git', 'config', 'http.receivepack', 'true')
+
+
+def smart(r):
+    peer(r)
     with backend(r) as url:
         for version in ('0', '1', '2'):
             yield step('-c', 'protocol.version='+version, 'ls-remote', '--symref', url)
@@ -90,9 +119,94 @@ def smart(r):
         assert r.setup('-C', '../copy', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
         r.write('a', b'second\n')
         r.setup('commit', '-qam', 'next')
-        yield step('push', '-q', url, 'main')
+        yield step('push', '-v', '-v', url, 'main')
         yield step('-C', '../copy', 'fetch', '-q', 'origin')
         assert r.setup('-C', '../copy', 'rev-parse', 'origin/main') == r.setup('rev-parse', 'HEAD')
 
 
-cases = {'http.smart': smart}
+def login(r):
+    peer(r)
+    script = r.write('../ask', b'''#!/bin/sh
+case "$1" in
+Username*) echo user ;;
+Password*) echo pass ;;
+*) exit 1 ;;
+esac
+''')
+    script.chmod(0o755)
+    r.env['GIT_ASKPASS'] = str(script)
+    with backend(r) as url:
+        r.auth = 'all'
+        yield step('ls-remote', url.replace('http://', 'http://user@'))
+        yield step('clone', '-q', url, '../protected')
+        assert r.setup('-C', '../protected', 'rev-parse', 'HEAD') == r.setup('rev-parse', 'HEAD')
+        r.auth = 'POST'
+        r.extra = True
+        yield step('-c', 'http.'+url+'.extraHeader=X-Example: yes', 'ls-remote', url)
+        r.extra = False
+        yield step('-c', 'credential.helper=!f() { test "$1" != get || printf "username=user\\npassword=pass\\n"; }; f',
+                   'ls-remote', url)
+
+
+def cookies(r):
+    peer(r)
+    r.cookies = True
+    with backend(r) as url, tempfile.TemporaryDirectory() as home:
+        jar = Path(home)/'cookies'
+        original = '127.0.0.1\tFALSE\t/\tFALSE\t0\tsession\tknown'
+        jar.write_text(original+'\n')
+        r.env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='http.cookieFile', GIT_CONFIG_VALUE_0=str(jar),
+                     GIT_CONFIG_KEY_1='http.saveCookies', GIT_CONFIG_VALUE_1='true')
+        yield step('ls-remote', url)
+        rows = sorted(line for line in jar.read_text().splitlines() if line and not line.startswith('#'))
+        assert rows == sorted([original, '127.0.0.1\tFALSE\t/\tFALSE\t0\tsecond\tone']), rows
+
+
+def shallow(r):
+    peer(r)
+    r.setup('commit', '--allow-empty', '-qm', 'another')
+    r.setup('push', '-q', '../peer/.git', 'main')
+    with backend(r) as url:
+        for version in ('0', '1', '2'):
+            dst = '../depth'+version
+            yield step('-c', 'protocol.version='+version, 'clone', '-q', '--depth=1', url, dst)
+            assert r.setup('-C', dst, 'rev-list', '--count', 'HEAD') == b'1\n'
+            yield step('-C', dst, '-c', 'protocol.version='+version, 'fetch', '-q', '--unshallow')
+            assert r.setup('-C', dst, 'rev-list', '--count', 'HEAD') == b'2\n'
+
+
+def metadata(r):
+    peer(r)
+    r.setup('-C', '../peer/.git', 'config', 'transfer.advertiseObjectInfo', 'true')
+    oid = r.setup('-C', '../peer/.git', 'hash-object', '-w', '--stdin', data=b'only on server').strip()
+    with backend(r) as url:
+        r.setup('remote', 'add', 'metadata', url)
+        query = b'remote-object-info metadata ' + oid + b' ' + b'0' * len(oid)
+        yield step('cat-file', '--batch-command', data=query + b'\ninfo ' + oid + b'\n')
+
+
+def reports(r):
+    peer(r)
+    with backend(r) as url:
+        r.omit_report = True
+        yield step('push', '--porcelain', url, 'HEAD:refs/tags/unreported')
+        assert not r.setup('-C', '../peer/.git', 'tag', '-l', 'unreported')
+        r.auth = 'all'
+        private = url.replace('http://', 'http://user:pass@')
+        yield step('fetch', '-q', private, 'main:refs/remotes/test/main')
+        log = r.setup('reflog', 'show', 'refs/remotes/test/main')
+        assert b'user:pass' not in log and b'127.0.0.1' in log
+
+
+def bad_refs(r):
+    peer(r)
+    r.setup('-C', '../peer/.git', 'branch', 'other')
+    r.bad_head = True
+    with backend(r) as url:
+        yield step('clone', '-q', url, '../copy')
+        assert r.setup('-C', '../copy', 'symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+        assert b'oth' not in r.setup('-C', '../copy', 'branch', '-r')
+
+
+cases = {'http.smart': smart, 'http.login': login, 'http.cookies': cookies, 'http.shallow': shallow,
+         'http.reports': reports, 'http.bad-refs': bad_refs, 'http.metadata': metadata}

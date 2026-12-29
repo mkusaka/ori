@@ -102,9 +102,14 @@ def check_bitmap_batches(repo, tool):
             return int.from_bytes(stream.read(12)[8:], 'big')
     expected = count()
     assert expected > 192, expected
-    for extra in ([], ['--write-midx']):
-        for path in directory.glob('*.bitmap'):
-            path.unlink()
+    # First consume a Git bitmap, then our own. A newly packed annotated tag
+    # changes the old-to-new position mapping without changing selection.
+    for iteration, extra in enumerate(([], [], ['--write-midx'])):
+        if iteration == 1:
+            repo.setup('tag', '-am', 'new tag', 'anchor-test', 'HEAD~3000')
+        if extra:
+            for path in directory.glob('*.bitmap'):
+                path.unlink()
         candidate(repo, tool, '-c', 'pack.writeBitmapLookupTable=true', 'repack', '-adbn', *extra)
         assert count() == expected, (count(), expected)
         bitmap, = directory.glob('*.bitmap')
@@ -716,6 +721,21 @@ def check_bases(repo, tool):
                 assert groups == expected, (threshold, extra, groups, expected)
 
 
+def check_offsets(repo, tool):
+    seed(repo)
+    for n, limit in enumerate(('0x0', '014', '12', '0x40', '2147483647')):
+        option = '--index-version=2,' + limit
+        prefix = 'offset-' + str(n)
+        candidate(repo, tool, 'pack-objects', '--all', option, prefix)
+        pack = next(repo.root.glob(prefix + '-*.pack'))
+        index = pack.with_suffix('.idx')
+        output = prefix + '.idx'
+        repo.setup('index-pack', option, '-o', output, pack.name)
+        assert index.read_bytes() == (repo.root / output).read_bytes()
+        if limit != '0x0':  # Git's own reader requires at least one inline row.
+            repo.setup('verify-pack', index.name)
+
+
 def check_named_bases(repo, tool):
     seed(repo)
     directory = repo.root / '.git/objects/pack'
@@ -797,14 +817,16 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--upstream', required=True, type=Path)
     parser.add_argument('--fori', required=True, type=Path)
-    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes']
+    cases = ['pack', 'multi', 'combined', 'geometry', 'index', 'expire', 'cruft', 'detach', 'loose', 'strategy', 'source-pin', 'operation-ages', 'batches', 'cruft-expiry', 'retention', 'empty-midx', 'indexed-repack', 'filter-preflight', 'bases', 'named-bases', 'kept-overlap', 'gc-trace', 'sparse-roots', 'foreign-publication', 'borrowed-layers', 'bitmap-batches', 'bitmap-preferred', 'bitmap-hashes', 'offset-tables']
     parser.add_argument('--case', choices=cases, action='append')
     parser.add_argument('--kind', choices=['sha1-files', 'sha256-files', 'sha1-reftable', 'sha256-reftable'], required=True)
     args = parser.parse_args()
     for case in args.case or cases:
         with TemporaryDirectory() as temp:
             repo = Repo(Path(temp), args.upstream.resolve(), args.kind)
-            if case == 'named-bases':
+            if case == 'offset-tables':
+                check_offsets(repo, args.fori.resolve())
+            elif case == 'named-bases':
                 check_named_bases(repo, args.fori.resolve())
             elif case == 'bases':
                 check_bases(repo, args.fori.resolve())

@@ -3,7 +3,7 @@
 use crate::{Context, ExitStatus, effects::refs, fetch, merge, ranges, revision, sequence::rebase, switch};
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
-use std::{ffi::OsString, fs, os::unix::ffi::OsStrExt};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) mod autostash;
 mod fork;
@@ -18,6 +18,7 @@ enum Ff {
 
 #[derive(Default)]
 struct Options {
+    recurse: bool,
     fetch: Vec<OsString>,
     merge: Vec<OsString>,
     rebase_args: Vec<OsString>,
@@ -36,7 +37,7 @@ fn rebase_mode(value: Option<&[u8]>) -> Result<bool> {
 
 impl Options {
     fn parse(ctx: &Context<'_>, args: &[OsString], branch: Option<&[u8]>) -> Result<Self> {
-        let mut opts = Self::default();
+        let mut opts = Self { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Self::default() };
         let mut args = args.iter();
         while let Some(arg) = args.next() {
             match arg.as_bytes() {
@@ -49,6 +50,14 @@ impl Options {
                     opts.fetch.push(arg.clone());
                     opts.merge.push(arg.clone());
                     opts.rebase_args.push(arg.clone());
+                }
+                b"--recurse-submodules" | b"--no-recurse-submodules" => {
+                    opts.recurse = arg == "--recurse-submodules";
+                    opts.fetch.push(arg.clone());
+                }
+                raw if let Some(value) = raw.strip_prefix(b"--recurse-submodules=") => {
+                    opts.recurse = if value == b"on-demand" { true } else { fori_repo::config_boolean(Some(value))? };
+                    opts.fetch.push(arg.clone());
                 }
                 b"--ff-only" => opts.ff = Some(Ff::Only),
                 b"--no-ff" => opts.ff = Some(Ff::Never),
@@ -174,14 +183,18 @@ fn divergent(colors: &crate::colour::Palette) -> Error {
     Error::invalid("Need to specify how to reconcile divergent branches.")
 }
 
+enum Target<H: HashKind> {
+    Single(Id<H>),
+    Multiple,
+}
+
 fn target<H: HashKind>(
     ctx: &Context<'_>,
     opts: &Options,
     unborn: bool,
     colors: &crate::colour::Palette,
-) -> Result<Option<Id<H>>> {
-    let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
-    let data = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+) -> Result<Option<Target<H>>> {
+    let data = crate::bounded::fetch_head(ctx)?;
     let mut heads = data.split(|&b| b == b'\n').filter_map(|line| {
         let mut fields = line.splitn(3, |&b| b == b'\t');
         let hex = fields.next()?;
@@ -211,10 +224,10 @@ fn target<H: HashKind>(
         } else if opts.ff == Some(Ff::Only) {
             "Cannot fast-forward to multiple branches."
         } else {
-            "cannot integrate multiple heads"
+            return Ok(Some(Target::Multiple));
         }));
     }
-    Ok(Some(id))
+    Ok(Some(Target::Single(id)))
 }
 
 fn clean_for_rebase<H: HashKind>(ctx: &Context<'_>, tip: Option<Id<H>>, autostash: bool) -> Result<bool> {
@@ -260,8 +273,11 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let advise = ctx.repo.config.boolean("advice.diverging", true)?;
     let colors = ctx.colour("advice")?;
     merge::preflight_pull(ctx, &opts.merge)?;
-    if !opts.dry {
-        crate::submodule::children::require_unpopulated::<H>(ctx, "pull with populated submodule")?;
+    if opts.recurse
+        && !opts.dry
+        && (opts.rebase == Some(true) || opts.ff == Some(Ff::Never) || opts.autostash == Some(true))
+    {
+        return Err(Error::unsupported("recursive pull with rebase, autostash or forced merge"));
     }
     let mut fork = None;
     if opts.rebase == Some(true) {
@@ -287,7 +303,10 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     }
     // Git builtin/pull.c: run_fetch is a child whose failures collapse
     // to one. The merge/rebase child's own status is returned unchanged.
-    match fetch::run_as(ctx, &opts.fetch, &action) {
+    if opts.recurse && update_current {
+        return Err(Error::unsupported("recursive pull updating checked out branch"));
+    }
+    match fetch::run_as(ctx, &opts.fetch, &action, opts.recurse && !opts.dry) {
         Ok(ExitStatus::Success) if opts.dry => return Ok(ExitStatus::Success),
         Ok(ExitStatus::Success) => (),
         Ok(_) => return Ok(ExitStatus::Failure),
@@ -300,6 +319,12 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
     let Some(next) = target::<H>(ctx, &opts, head.id.is_none(), &colors)? else {
         missing::explain(ctx, &opts, head.name.strip_prefix(b"refs/heads/"));
         return Ok(ExitStatus::Failure);
+    };
+    let Target::Single(next) = next else {
+        if update_current || opts.recurse {
+            return Err(Error::invalid("cannot integrate multiple heads with recursion or a local branch update"));
+        }
+        return merge::pull(ctx, &opts.merge, &action, false).map_err(after_fetch);
     };
     let objects = ctx.objects::<H>()?;
     let Some(before) = head.id else {
@@ -403,6 +428,6 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
             })?;
             crate::transfer::promisor::ensure(ctx, &objects, ids).map_err(after_fetch)?;
         }
-        merge::pull(ctx, &opts.merge, &action).map_err(after_fetch)
+        merge::pull(ctx, &opts.merge, &action, opts.recurse).map_err(after_fetch)
     }
 }

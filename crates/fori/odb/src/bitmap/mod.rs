@@ -1,5 +1,6 @@
 //! Bitmap sidecars are optional. Verification must not silently turn a
 //! damaged sidecar into an ordinary cache miss.
+mod anchor;
 mod write;
 use fori_core::{Error, FileDigest, HashKind, Id, Result};
 use std::fs::File;

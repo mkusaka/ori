@@ -1,7 +1,9 @@
 //! Check both names against the sparse definition even if a skipped file
 //! has reappeared or its destination is not yet tracked.
-use super::{Context, ExitStatus, HashKind, Result, Snapshot, work_path};
+use super::{Context, ExitStatus, HashKind, Options, Result, Snapshot, work_path, working};
 use crate::{output_error, sparse_checkout::Rules};
+use fori_core::{Error, RepoPath};
+use fori_work::checkout::{Decision, Disk, Mode, PathState, Trees, Worktree, plan};
 use rustix::fs::{self, AtFlags, FileType};
 use std::io::Write;
 
@@ -9,7 +11,7 @@ pub(super) fn check<H: HashKind>(
     ctx: &Context<'_>,
     from: &[u8],
     to: &[u8],
-    keep_going: bool,
+    opts: &Options,
 ) -> Result<Option<ExitStatus>> {
     let Some(rules) = Rules::open(ctx)? else { return Ok(None) };
     let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -28,6 +30,9 @@ pub(super) fn check<H: HashKind>(
             dest.push(b'/');
         }
         dest.extend_from_slice(from.rsplit(|&b| b == b'/').next().unwrap_or_default());
+    }
+    if opts.sparse {
+        return explicit(ctx, opts, base, &rules, from, &dest);
     }
     let mut rejected = Vec::new();
     let mut consider = |path: &[u8]| {
@@ -61,5 +66,112 @@ pub(super) fn check<H: HashKind>(
     if advice {
         writeln!(err, "hint: If you intend to update such entries, try one of the following:\nhint: * Use the --sparse option.\nhint: * Disable or modify the sparsity rules.\nhint: Disable this message with \"git config set --global advice.updateSparsePath false\"").map_err(output_error)?;
     }
-    Ok(Some(if keep_going { ExitStatus::Success } else { ExitStatus::Failure }))
+    Ok(Some(if opts.keep_going { ExitStatus::Success } else { ExitStatus::Failure }))
+}
+
+// A materialized file in pattern mode still uses the ordinary rename.
+// In cone mode only one side may need a worktree operation.
+fn explicit<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options,
+    base: Snapshot<H>,
+    rules: &Rules,
+    from: &[u8],
+    dest: &[u8],
+) -> Result<Option<ExitStatus>> {
+    if opts.verbose || opts.dry || opts.keep_going || from == dest || dest.is_empty() {
+        return Err(Error::unsupported("sparse move options"));
+    }
+    let mut cursor = base.index.cursor();
+    let entry = cursor.get(from, 0)?.ok_or_else(|| Error::unsupported("sparse directory move"))?;
+    let other = cursor.get(dest, 0)?;
+    if entry.mode == 0o160000
+        || entry.flags.assume_valid
+        || entry.flags.intent_to_add
+        || other.is_some_and(|e| e.mode == 0o160000)
+        || !base.index.directory(dest).is_empty()
+    {
+        return Err(Error::unsupported("sparse move of a special entry"));
+    }
+    let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
+    let actual = tree.stat(RepoPath::new(from)?)?;
+    let path = RepoPath::new(dest)?;
+    let target = tree.stat(path)?;
+    let cone = ctx.repo.config.boolean("core.sparsecheckoutcone", false)?;
+    let excluded = cone && !rules.includes(dest);
+    if actual.is_some() && !excluded {
+        return Ok(None);
+    }
+    let exists = |reason: &str| {
+        Error::invalid(format!(
+            "{reason}, source={}, destination={}",
+            String::from_utf8_lossy(from),
+            String::from_utf8_lossy(dest)
+        ))
+    };
+    if !opts.force {
+        if target.is_some() {
+            return Err(exists("destination exists"));
+        }
+        if excluded && other.is_some() {
+            return Err(exists("destination exists in the index"));
+        }
+    }
+    if target.is_some_and(|f| excluded || !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+        || (!cone && target.is_some())
+        || (actual.is_none() && !entry.flags.skip_worktree)
+    {
+        return Err(Error::unsupported("sparse move obstruction"));
+    }
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+    working::preflight_racy(&base, &mut cleaner)?;
+    if let Some(file) = actual {
+        let mut data = Vec::new();
+        if working::mode(&file, Some(entry.mode), working::policy(ctx)?)? != entry.mode
+            || cleaner.would_convert(from)?
+        {
+            return Err(Error::unsupported("sparse move with conversion or mode change"));
+        }
+        cleaner.read(from, &file, &mut data)?;
+        if fori_core::hash_object(fori_core::ObjectKind::Blob, &data)? != entry.id {
+            return Err(Error::unsupported("dirty move outside the sparse cone"));
+        }
+    }
+    drop(cleaner);
+    let mut flags = entry.flags;
+    flags.skip_worktree = excluded || !cone;
+    flags.fsmonitor_valid = false;
+    let mut updates = working::Updates::for_image(&base);
+    updates.push(from, working::Action::Remove);
+    updates.push(dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
+    if flags.skip_worktree {
+        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_after(ctx, || {
+            if let Some(file) = actual {
+                work_path::remove(ctx.root()?, from, file, from)?;
+            }
+            Ok(())
+        })?;
+    } else {
+        let objects = ctx.objects::<H>()?;
+        let state = PathState {
+            path,
+            trees: Trees::One,
+            index: None,
+            target: Some(fori_diff::Item { id: entry.id, mode: entry.mode }),
+            disk: if target.is_some() { Disk::Modified } else { Disk::Missing },
+        };
+        let Decision::Ready(plan) = plan([state], Mode::Discard)? else {
+            return Err(Error::invalid("sparse move refused"));
+        };
+        let prepared = crate::checkout_index::prepare_paths(ctx, &objects, &base, None, &plan, true)?;
+        if prepared.has_filters() || objects.header(&entry.id)?.0 != fori_core::ObjectKind::Blob {
+            return Err(Error::unsupported("sparse move with filters or non-blob"));
+        }
+        let checked = working::LockedIndex::after_preflight(ctx, base)?.check(ctx, updates)?;
+        checked.publish_move(ctx, dest, || {
+            Ok(crate::checkout_index::materialize(ctx, &objects, prepared, &tree, &plan)?.pop())
+        })?;
+    }
+    Ok(Some(ExitStatus::Success))
 }

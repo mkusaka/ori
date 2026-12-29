@@ -1,7 +1,7 @@
 //! Collect status before writing so a nested refusal leaves stdout empty.
+use super::children::{Check, Child};
 use crate::{Context, describe, output_error, ranges, rev_parse, revision};
 use fori_core::{Error, HashKind, Id, Reason, Result};
-use fori_repo::Repository;
 use std::{ffi::OsString, io::Write, path::Path};
 
 #[derive(Default)]
@@ -33,24 +33,12 @@ impl Listing {
         if depth >= 32 {
             return Err(Error::invalid("submodule recursion too deep"));
         }
-        let repo = Repository::discover_child(dir, &ctx.overrides)?;
-        if repo.layout.worktree.as_deref() != Some(dir) || repo.layout.format != H::FORMAT {
-            return Err(Error::invalid("unexpected submodule layout"));
-        }
-        let head = revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule"))?;
+        let session = Child::open(dir, H::FORMAT, &ctx.overrides, Check::Populated)?;
+        let head =
+            revision::head::<H>(&session.repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule"))?;
         let id = if self.cached { index } else { head };
         let mut name = Vec::new();
-        let mut child = Context {
-            repo,
-            cwd: ctx.cwd.clone(),
-            out: &mut name,
-            optional_locks: false,
-            overrides: ctx.overrides.clone(),
-            git_dir: None,
-            storage: Default::default(),
-            author_env: None,
-            paging: false,
-        };
+        let mut child = session.context(ctx.cwd.clone(), &mut name);
         if !self.quiet {
             self.bytes.push(if head == index { b' ' } else { b'+' });
             write!(self.bytes, "{id} ").map_err(output_error)?;

@@ -83,7 +83,14 @@ impl<H: HashKind> Scan<H> {
             let mut stages = [None; 3];
             for &(i, entry) in group {
                 if stages.get_mut(i).ok_or_else(crate::bad)?.replace(entry.item).is_some() {
-                    return Err(crate::bad());
+                    if !path.is_empty() {
+                        path.push(b'/');
+                    }
+                    path.extend_from_slice(name);
+                    return Err(Error::corrupt(format!(
+                        "tree has duplicate entries for '{}'",
+                        String::from_utf8_lossy(path)
+                    )));
                 }
             }
             if stages[0] == stages[1] && stages[1] == stages[2] {

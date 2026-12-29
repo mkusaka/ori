@@ -1,3 +1,5 @@
+mod staged;
+
 use super::{
     Options,
     spans::{self, Span},
@@ -37,6 +39,16 @@ fn enqueue<H: HashKind>(queue: &mut Vec<Job<H>>, job: Job<H>) {
         if let Some(first) =
             queue.iter().position(|j| j.origin.position == job.origin.position && j.origin.path == job.origin.path)
         {
+            // A fuzzy pass may add earlier source lines to an origin that
+            // already received unchanged lines. Incremental output follows
+            // source order, not the order of the two passes.
+            if job.lines.iter().any(|s| s.marks.ignored)
+                && let Some(prior) = queue.get_mut(first)
+            {
+                prior.lines.extend(job.lines);
+                prior.lines.sort_by_key(|s| s.source.start);
+                return;
+            }
             at = first;
         }
     }
@@ -117,6 +129,7 @@ pub(super) struct Base<H: HashKind> {
     position: Position,
     blob: Id<H>,
     pub data: Option<Vec<u8>>,
+    renamed: Option<Rc<[u8]>>,
 }
 
 pub(super) fn start<'s, H: HashKind>(
@@ -129,7 +142,7 @@ pub(super) fn start<'s, H: HashKind>(
     let mut data = Vec::new();
     let Some(id) = lookup(store, tree, path, &mut data)? else { return Ok(None) };
     blob(store, lazy, id, &mut data)?;
-    Ok(Some(Base { position, blob: id, data: Some(data) }))
+    Ok(Some(Base { position, blob: id, data: Some(data), renamed: None }))
 }
 
 type Renamed<H> = (Rc<[u8]>, Id<H>);
@@ -150,12 +163,22 @@ fn renamed<H: HashKind>(
         }
         Ok(())
     })?;
+    select_rename(store, &deleted, &target.path, target.blob, data)
+}
+
+fn select_rename<H: HashKind>(
+    store: &ObjectStore<H>,
+    deleted: &[(Vec<u8>, fori_diff::Item<H>)],
+    path: &[u8],
+    blob: Id<H>,
+    data: &[u8],
+) -> Result<Option<Renamed<H>>> {
     if deleted.is_empty() {
         return Ok(None);
     }
     let sources: Vec<_> =
         deleted.iter().map(|(path, file)| rename::File { path, id: file.id, mode: file.mode }).collect();
-    let dest = [rename::File { path: &target.path, id: target.blob, mode: 0o100644 }];
+    let dest = [rename::File { path, id: blob, mode: 0o100644 }];
     let mut scratch = Vec::new();
     let mut reader = store.reader();
     let mut signature = None;
@@ -276,10 +299,19 @@ impl<'s, H: HashKind> Trace<'s, H> {
         Ok((boundary, candidates))
     }
 
+    fn enqueue_copy(&mut self, queue: &mut Vec<Job<H>>, origin: Origin<H>, span: Span) -> Result<()> {
+        let time = self.history.get(origin.position)?.time;
+        let mut bytes = Vec::new();
+        read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
+        enqueue(queue, Job { origin, lines: vec![span], data: Some(bytes), time });
+        Ok(())
+    }
+
     pub(super) fn run(
         &mut self,
         lazy: Option<Promisor<'_, '_, 's, H>>,
         bases: Vec<Base<H>>,
+        staged: &[Origin<H>],
         data: &[u8],
         mut lines: Vec<Span>,
         image: Option<&super::copies::Lines<'_>>,
@@ -299,6 +331,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 break;
             }
             let position = base.position;
+            let path = base.renamed.unwrap_or_else(|| path.clone());
             if previous.is_none() {
                 previous = Some((self.history.id(position)?, path.clone()));
             }
@@ -313,6 +346,14 @@ impl<'s, H: HashKind> Trace<'s, H> {
                 let time = self.history.get(position)?.time;
                 let origin = Origin { position, blob: base.blob, path: path.clone() };
                 enqueue(&mut queue, Job { origin, lines: passed, data: body, time });
+            }
+        }
+        if !staged.is_empty()
+            && !lines.is_empty()
+            && let (Some(image), Some(score)) = (image, self.opts.copy_score)
+        {
+            for (origin, span) in self.copies(&mut lines, staged, image, score, &mut workspace)? {
+                self.enqueue_copy(&mut queue, origin, span)?;
             }
         }
         for span in lines {
@@ -379,10 +420,7 @@ impl<'s, H: HashKind> Trace<'s, H> {
                     let threshold = if i < parents.len() { self.opts.move_score } else { self.opts.copy_score };
                     let Some(threshold) = threshold else { continue };
                     for (origin, span) in self.copies(&mut job.lines, sources, image, threshold, &mut workspace)? {
-                        let time = self.history.get(origin.position)?.time;
-                        let mut bytes = Vec::new();
-                        read(&mut self.reader, origin.blob, ObjectKind::Blob, &mut bytes)?;
-                        enqueue(&mut queue, Job { origin, lines: vec![span], data: Some(bytes), time });
+                        self.enqueue_copy(&mut queue, origin, span)?;
                     }
                 }
             }

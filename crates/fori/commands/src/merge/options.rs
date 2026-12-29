@@ -11,6 +11,7 @@ pub(super) enum FastForward {
 
 pub(super) struct Options<'a> {
     pub name: &'a [u8],
+    pub other: Vec<&'a [u8]>,
     pub action: Option<&'a [u8]>,
     pub fetched: Option<Vec<u8>>,
     pub ff: FastForward,
@@ -102,6 +103,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     }
     let mut strategy = super::settings(config)?;
     let mut name = None;
+    let mut other = Vec::new();
     let mut commit = None;
     let mut squash = false;
     let mut edit = None;
@@ -115,8 +117,10 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let mut args = defaults.iter().chain(args).map(|arg| arg.as_bytes());
     while let Some(arg) = args.next() {
         if !options || !arg.starts_with(b"-") {
-            if name.replace(arg).is_some() {
-                return Err(Error::unsupported("octopus merge"));
+            if name.is_none() {
+                name = Some(arg);
+            } else {
+                other.push(arg);
             }
             continue;
         }
@@ -229,6 +233,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     let commit = commit.unwrap_or(!squash);
     Ok(Options {
         name,
+        other,
         action: None,
         fetched: None,
         ff,

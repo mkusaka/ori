@@ -83,7 +83,167 @@ def move_outside(version):
     return scenario
 
 
-cases = {f'split.path.v{v}': shared_path(v) for v in (2, 4)}
+def sibling_refresh(version):
+    def scenario(r):
+        for path in ('a', 'inside/b', 'folder1/a', 'folder1/sub/c', 'folder2/d'):
+            r.write(path, b'content\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        r.write('folder1/.gitattributes', b'a -crlf myAttr\n')
+        r.setup('add', '--sparse', 'folder1/.gitattributes')
+        r.write('folder1/a', b'content\n')
+        yield step('commit', '-m', 'add .gitattributes')
+        yield step('ls-files', '--sparse', '-t')
+    return scenario
+
+
+def cached_split(version):
+    def scenario(r):
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'content\n').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', f'100644,{blob},a')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('update-index', '--split-index')
+        yield step('diff', '--cached', '--raw', '-z')
+        yield step('grep', '--cached', 'content')
+    return scenario
+
+
+def split_write(version):
+    def scenario(r):
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'content\n').strip().decode()
+        r.setup('config', 'splitIndex.maxPercentChange', '100')
+        r.setup('update-index', '--add', '--cacheinfo', f'100644,{blob},a')
+        r.setup('update-index', f'--index-version={version}')
+        yield step('update-index', '--split-index')
+        yield step('rev-parse', '--shared-index-path')
+        yield step('update-index', '--add', '--cacheinfo', f'100644,{blob},b')
+        yield step('update-index', '--cacheinfo', f'100755,{blob},a')
+        yield step('update-index', '--force-remove', 'a')
+        yield step('update-index', '--add', '--cacheinfo', f'100644,{blob},a')
+        yield step('ls-files', '--stage')
+        yield step('update-index', '--no-split-index')
+        yield step('rev-parse', '--shared-index-path')
+    return scenario
+
+
+def split_policy(version):
+    def scenario(r):
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'content\n').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', f'100644,{blob},a')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('config', 'core.splitIndex', 'true')
+        r.setup('config', 'splitIndex.maxPercentChange', '0')
+        r.setup('config', 'splitIndex.sharedIndexExpire', 'never')
+        for path in ('b', 'c', 'd'):
+            yield step('update-index', '--add', '--cacheinfo', f'100644,{blob},{path}')
+        r.setup('config', 'splitIndex.sharedIndexExpire', 'now')
+        yield step('update-index', '--force-remove', 'c')
+        yield step('rev-parse', '--shared-index-path')
+        r.setup('config', 'core.splitIndex', 'false')
+        yield step('update-index', '--force-remove', 'b')
+        yield step('rev-parse', '--shared-index-path')
+    return scenario
+
+
+def split_merge(version):
+    def scenario(r):
+        blob = r.setup('hash-object', '-w', '--stdin', data=b'content\n').strip().decode()
+        r.setup('update-index', '--add', '--cacheinfo', f'100644,{blob},a')
+        r.setup('commit', '-qm', 'base')
+        r.setup('config', 'splitIndex.maxPercentChange', '100')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('update-index', '--split-index')
+        r.write('a', b'changed\n')
+        yield step('read-tree', '-m', 'HEAD')
+        yield step('ls-files', '--stage')
+        yield step('rev-parse', '--shared-index-path')
+    return scenario
+
+
+def add_inside(version):
+    def scenario(r):
+        for path in ('inside/a', 'outside/b'):
+            r.write(path, b'tracked\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        r.setup('sparse-checkout', 'set', '--cone', '--sparse-index', 'inside')
+        r.write('inside/a', b'changed\n')
+        yield step('add', 'inside/a')
+        r.write('inside/new', b'new\n')
+        yield step('add', 'inside/new')
+        r.write('root', b'root\n')
+        r.write('inside/sub/x', b'sub\n')
+        yield step('add', '.')
+        yield step('ls-files', '-t', '--sparse')
+        yield step('commit', '-qm', 'change')
+        yield step('status', '--porcelain')
+        assert not (r.root / 'outside').exists()
+    return scenario
+
+
+def restore_inside(version, collapsed):
+    def scenario(r):
+        for path in ('inside/a', 'inside/b', 'outside/c'):
+            r.write(path, b'tracked\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        r.write('inside/a', b'changed\n')
+        yield step('restore', '.')
+        yield step('restore', 'outside/c')
+        r.write('inside/b', b'staged\n')
+        r.setup('add', 'inside/b')
+        yield step('restore', '--staged', '.')
+        yield step('checkout', 'HEAD', '--', 'inside/b')
+        yield step('ls-files', '-t', '--sparse')
+        assert (r.root / 'inside/a').read_bytes() == b'tracked\n'
+        assert not (r.root / 'outside').exists()
+    return scenario
+
+
+def reset_outside(version, collapsed, copied):
+    def scenario(r):
+        for path in ('inside/a', 'outside/b', 'outside/c', 'other/d'):
+            r.write(path, b'tracked\n')
+        r.setup('add', '.')
+        r.setup('commit', '-qm', 'base')
+        r.setup('update-index', f'--index-version={version}')
+        if copied:
+            # Replacing a tracked file reproduces a copied template's stale stat.
+            for path in ('outside/b', 'outside/c', 'other/d'):
+                (r.root / path).unlink()
+                r.write(path, b'changed\n')
+        flag = '--sparse-index' if collapsed else '--no-sparse-index'
+        r.setup('sparse-checkout', 'set', '--cone', flag, 'inside')
+        r.write('outside/b', b'changed\n')
+        r.write('outside/untracked', b'keep\n')
+        yield step('reset', '--hard')
+        yield step('ls-files', '--sparse', '-t')
+        assert not (r.root / 'outside/b').exists()
+        assert (r.root / 'outside/untracked').read_bytes() == b'keep\n'
+    return scenario
+
+
+cases = {
+    f'sparse.reset-outside.v{v}.{form}.{state}': reset_outside(v, form == 'collapsed', state == 'copied')
+    for v in (2, 4) for form in ('full', 'collapsed') for state in ('copied', 'reappeared')
+}
+cases.update({
+    f'sparse.restore.v{v}.{form}': restore_inside(v, form == 'collapsed')
+    for v in (2, 4) for form in ('full', 'collapsed')
+})
+cases.update({f'sparse.add-inside.v{v}': add_inside(v) for v in (2, 4)})
+cases.update({f'split.path.v{v}': shared_path(v) for v in (2, 4)})
+cases.update({f'split.merge.v{v}': split_merge(v) for v in (2, 4)})
+cases.update({f'split.policy.v{v}': split_policy(v) for v in (2, 4)})
+cases.update({f'split.write.v{v}': split_write(v) for v in (2, 4)})
+cases.update({f'split.cached.v{v}': cached_split(v) for v in (2, 4)})
+cases.update({f'sparse.sibling-refresh.v{v}': sibling_refresh(v) for v in (2, 4)})
 cases.update({f'sparse.mv.v{v}': move_outside(v) for v in (2, 4)})
 cases.update({f'sparse.debug.v{v}': debug_flags(v) for v in (2, 4)})
 cases.update({f'sparse.materialized.v{v}': materialized(v) for v in (2, 4)})

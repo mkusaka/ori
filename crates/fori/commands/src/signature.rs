@@ -214,7 +214,10 @@ fn inspect(
     raw: bool,
     diagnostics: &mut dyn Write,
 ) -> Result<Verdict> {
-    let signature = temporary(ctx, armor)?;
+    // Verification must also work in a read-only repository. Like Git,
+    // put detached verification material in the process temporary directory.
+    let mut signature = TempFile::new(&env::temp_dir(), FileMode::Private)?;
+    signature.write_all(armor).map_err(|e| Error::io("write signature data", signature.path(), e))?;
     if armor.starts_with(b"-----BEGIN SSH SIGNATURE-----") {
         return Ok(match ssh_verify(ctx, payload, signature.path(), time, diagnostics)? {
             Some(principal) if minimum <= Trust::Fully => Verdict::Good(principal),

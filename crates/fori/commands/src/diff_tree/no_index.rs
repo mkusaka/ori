@@ -1,7 +1,7 @@
 //! Compare filesystem operands without loading the index or writing objects.
 //! The labels are the arguments, not paths relative to the worktree root.
-use super::{Command, Context, ExitStatus, Options, Render, options::Names, queue::Pair, render::File};
-use crate::{Standalone, output_error, revision};
+use super::{Command, Context, ExitStatus, Options, Render, queue::Pair, render::File};
+use crate::{Standalone, revision};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_diff::{
     Item,
@@ -39,6 +39,22 @@ fn split(args: &[OsString]) -> Arguments<'_> {
                 break;
             }
             b"--no-index" => explicit = true,
+            b"-I"
+            | b"-S"
+            | b"-G"
+            | b"--ignore-matching-lines"
+            | b"--output-indicator-new"
+            | b"--output-indicator-old"
+            | b"--output-indicator-context"
+                if !rest.is_empty() =>
+            {
+                flags.push(arg.clone());
+                if let Some((value, tail)) = rest.split_first() {
+                    flags.push(value.clone());
+                    paths = tail;
+                    continue;
+                }
+            }
             b"-" => break,
             s if s.starts_with(b"-") => flags.push(arg.clone()),
             _ => break,
@@ -70,10 +86,7 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
     if input.paths.len() < 2 {
         return Ok(Some(usage()));
     }
-    if input.flags.iter().any(|arg| {
-        matches!(arg.as_bytes(), b"--cached" | b"--staged" | b"--root" | b"--summary" | b"-M" | b"-C")
-            || arg.as_bytes().starts_with(b"--find-")
-    }) {
+    if input.flags.iter().any(|arg| matches!(arg.as_bytes(), b"--cached" | b"--staged" | b"--root")) {
         return Err(Error::unsupported("no-index comparison option"));
     }
     input.flags.push("--".into());
@@ -90,44 +103,20 @@ pub(super) fn repository(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Opt
 }
 
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let input = split(args);
-    let mut opts = Options { unified: super::options::configured_patch(&ctx.config)?, ..Options::default() };
-    let (mut external, mut textconv) = (true, true);
-    for arg in &input.flags {
-        match arg.as_bytes() {
-            b"--ext-diff" | b"--no-ext-diff" => external = arg == "--ext-diff",
-            b"--textconv" | b"--no-textconv" => textconv = arg == "--textconv",
-            b"--exit-code" => (),
-            b"--quiet" => opts.quiet = true,
-            b"-R" => opts.reverse = true,
-            b"--raw" => opts.names = Names::Raw,
-            b"--name-only" => opts.names = Names::Only,
-            b"--name-status" => opts.names = Names::Status,
-            b"--stat" => opts.stat = true,
-            b"--numstat" => opts.numstat = true,
-            b"-z" => opts.z = true,
-            b"--no-prefix" => opts.prefixes = Some((b"", b"")),
-            s if s.starts_with(b"--find-object=") => {
-                return Err(Error::invalid("--find-object requires a git repository"));
-            }
-            _ => return Err(Error::unsupported("standalone diff option")),
-        }
+    let mut input = split(args);
+    if input.flags.iter().any(|a| a.as_bytes().starts_with(b"--find-object=")) {
+        return Err(Error::invalid("--find-object requires a git repository"));
+    }
+    if input.flags.iter().any(|a| matches!(a.as_bytes(), b"--cached" | b"--staged" | b"--root")) {
+        return Err(Error::unsupported("no-index comparison option"));
     }
     if input.paths.len() < 2 {
         return Ok(usage());
     }
-    opts.patch = opts.names == Names::None && !opts.summary();
-    if opts.patch {
-        opts.drivers = super::drivers::Drivers::build(None, &ctx.config, &ctx.cwd, external, textconv)?;
-    }
-    if ctx.config.boolean("diff.renames", true)? {
-        opts.detection = super::Detection::Renames;
-    }
-    if opts.prefixes.is_none() && ctx.config.boolean("diff.mnemonicprefix", false)? {
+    input.flags.push("--".into());
+    let (mut opts, _, _) = Options::configured(None, &ctx.config, &ctx.cwd, &input.flags, Command::Diff)?;
+    if opts.prefixes == Some((b"i/", b"w/")) {
         opts.prefixes = Some((b"1/", b"2/"));
-    }
-    if ctx.config.boolean("diff.noprefix", false)? {
-        opts.prefixes = Some((b"", b""));
     }
     run::<Sha1>(&ctx.cwd, &ctx.config, ctx.out, opts, input.paths)
 }
@@ -257,6 +246,7 @@ impl Candidates {
 
 struct Comparison {
     candidates: Candidates,
+    summary: Vec<u8>,
     opts: Options,
     spec: Pathspec,
     high: bool,
@@ -331,7 +321,17 @@ impl Comparison {
             widths: [self.width; 2],
             high: self.high,
         };
-        self.changed |= self.render.file(&self.opts, file, false, None)?;
+        let changed = self.render.file(&self.opts, file, false, None)?;
+        if changed
+            && let Some(quote) = self.opts.merge_summary
+            && old.mode != new.mode
+        {
+            let mut queue = super::queue::Queue::<H>::default();
+            queue.paths.extend_from_slice(path);
+            queue.pairs.push(Pair { path: 0..path.len(), ..pair });
+            crate::merge::stat::summary(&queue, &mut self.summary, quote)?;
+        }
+        self.changed |= changed;
         Ok(())
     }
 }
@@ -385,6 +385,7 @@ fn run<H: HashKind>(
     }
     let mut compare = Comparison {
         candidates: Candidates::default(),
+        summary: Vec::new(),
         opts,
         spec,
         high: config.boolean("core.quotepath", true)?,
@@ -396,15 +397,27 @@ fn run<H: HashKind>(
     };
     compare.compare::<H>(&left, &right, &mut PathBuf::new(), 0)?;
     let render = &mut compare.render;
+    if compare.opts.pickaxe_all && !render.picked {
+        return Ok(ExitStatus::Success);
+    }
+    render.finish_patch(&compare.opts);
     if !compare.opts.quiet {
         render.stats.render(&compare.opts, &mut render.raw)?;
         if let Some(settings) = compare.opts.dirstat {
             render.directories.render(settings, &mut render.raw)?;
         }
+        render.raw.extend_from_slice(&compare.summary);
         if !render.raw.is_empty() && !render.patch.is_empty() {
             render.raw.push(compare.opts.term());
         }
-        out.write_all(&render.raw).and_then(|()| out.write_all(&render.patch)).map_err(output_error)?;
+        compare.opts.write_output(out, &render.raw)?;
+        compare.opts.write_output(out, &render.patch)?;
     }
-    Ok(if compare.changed { ExitStatus::Failure } else { ExitStatus::Success })
+    Ok(if render.check_failed {
+        ExitStatus::Code(3)
+    } else if compare.changed {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
+    })
 }

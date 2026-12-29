@@ -13,7 +13,13 @@ use std::{
 pub(super) struct Snapshot<H: HashKind> {
     pub index: Image<H>,
     pub metadata: Option<Metadata>,
+    pub(crate) split_request: Option<bool>,
     identity: std::rc::Rc<()>,
+}
+
+fn read_shared<H: HashKind>(index: &Path, id: Id<H>) -> Result<Vec<u8>> {
+    let path = index.with_file_name(format!("sharedindex.{id}"));
+    std::fs::read(&path).map_err(|e| Error::io("read shared index", path, e))
 }
 
 fn same(a: &Metadata, b: &Metadata) -> bool {
@@ -86,20 +92,38 @@ impl<H: HashKind> Snapshot<H> {
 
     pub(super) fn read(path: &Path) -> Result<Self> {
         // Coarse racy slots form a superset; refine under the configured stat policy.
-        Self::read_with(path, |bytes, before| Image::open(bytes, StatData::from(before).mtime, false))
+        Self::read_with(path, |bytes, before| {
+            let image = Image::open_with(bytes, StatData::from(before).mtime, false, |id| read_shared(path, id))?;
+            if let Some(shared) = image.shared_base() {
+                shared.verify_checksum()?;
+                if shared.checksum().is_null()
+                    || image.extension(b"sdir").is_some()
+                    || image.extension(b"FSMN").is_some()
+                {
+                    return Err(Error::unsupported("split index with sparse directories, monitor or missing checksum"));
+                }
+            }
+            Ok(image)
+        })
     }
 
     pub(super) fn read_for_diff(path: &Path) -> Result<Self> {
-        Self::read_with(path, |bytes, _| Image::open_for_diff(bytes))
+        Self::read_with(path, |bytes, _| Image::open_for_diff_with(bytes, |id| read_shared(path, id)))
     }
 
     pub(super) fn read_with(path: &Path, open: impl FnOnce(Vec<u8>, &Metadata) -> Result<Image<H>>) -> Result<Self> {
+        let _region = fori_core::trace::region_path("index", "do_read_index", Some(path));
         let err = |e| Error::io("read index", path, e);
         for _ in 0..3 {
             let mut file = match File::open(path) {
                 Ok(f) => f,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                    return Ok(Self { index: Image::empty(), metadata: None, identity: Default::default() });
+                    return Ok(Self {
+                        index: Image::empty(),
+                        metadata: None,
+                        identity: Default::default(),
+                        split_request: None,
+                    });
                 }
                 Err(e) => return Err(err(e)),
             };
@@ -117,10 +141,12 @@ impl<H: HashKind> Snapshot<H> {
                 continue;
             }
             let index = open(bytes, &before)?;
+            fori_core::trace::number("index", "read/version", index.version());
+            fori_core::trace::number("index", "read/cache_nr", index.len());
             if index.extension(b"link").is_some() {
                 return Err(Error::unsupported("split index"));
             }
-            return Ok(Self { index, metadata: Some(before), identity: Default::default() });
+            return Ok(Self { index, metadata: Some(before), identity: Default::default(), split_request: None });
         }
         Err(Error::invalid("index changed while reading"))
     }

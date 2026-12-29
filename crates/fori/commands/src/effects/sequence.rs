@@ -148,23 +148,9 @@ pub(crate) fn edit_todo(ctx: &Context<'_>, editor: std::ffi::OsString, template:
     std::fs::read(&path).map(Some).map_err(|e| Error::io("read", path, e))
 }
 
-/// The named lock is the sequencer's exclusion protocol. An anonymous
-/// temporary file plus rename would bypass another writer's reservation.
-pub(crate) fn save_todo(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<bool> {
-    let path = ctx.repo.layout.git_dir.join(name);
-    let mut lock = match fori_core::Lock::take(&path, 0o666) {
-        Ok(lock) => lock,
-        Err(err) if matches!(err.reason(), fori_core::Reason::Locked(_)) => {
-            let relative = path.strip_prefix(ctx.root()?).unwrap_or(&path);
-            eprintln!("error: could not lock '{}': File exists", relative.display());
-            return Ok(false);
-        }
-        Err(err) => return Err(err),
-    };
-    lock.write_all(data).map_err(|e| Error::io("write", &path, e))?;
-    lock.commit()?;
-    Ok(true)
-}
+pub(crate) mod resolution;
+mod todo;
+pub(crate) use todo::{Publication, ReplayFile, TodoFile};
 
 pub(crate) fn state(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
     let path = ctx.repo.layout.git_dir.join(name);
@@ -192,6 +178,17 @@ pub(crate) fn operation_head<H: HashKind>(
 pub(crate) fn begin(ctx: &Context<'_>) -> Result<()> {
     let dir = ctx.repo.layout.git_dir.join("sequencer");
     std::fs::create_dir(&dir).map_err(|e| fori_core::Error::io("create", dir, e))
+}
+
+/// An ordinary commit consumes the operation ref, not the remaining
+/// series. Only the replay loop updates abort-safety after a step.
+pub(crate) fn finish_pick<H: HashKind>(ctx: &Context<'_>, store: &dyn RefStore<H>, pick: bool) -> Result<()> {
+    let name: &[u8] = if pick { b"CHERRY_PICK_HEAD" } else { b"REVERT_HEAD" };
+    operation_head(ctx, store, name, None)?;
+    if todo::last_pick(ctx)? {
+        forget(ctx)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn forget(ctx: &Context<'_>) -> Result<()> {
@@ -235,11 +232,16 @@ pub(crate) fn auto_merge<H: HashKind>(
 
 pub(crate) fn pending_merge<H: HashKind>(
     ctx: &Context<'_>,
-    next: fori_core::Id<H>,
+    heads: &[fori_core::Id<H>],
     no_ff: bool,
     message: &[u8],
 ) -> Result<()> {
-    state(ctx, "MERGE_HEAD", &[next.hex().as_bytes(), b"\n"].concat())?;
+    let mut lines = Vec::new();
+    for head in heads {
+        lines.extend_from_slice(head.hex().as_bytes());
+        lines.push(b'\n');
+    }
+    state(ctx, "MERGE_HEAD", &lines)?;
     state(ctx, "MERGE_MODE", if no_ff { b"no-ff" } else { b"" })?;
     state(ctx, "MERGE_MSG", message)
 }

@@ -2,7 +2,7 @@ mod relocate;
 pub(crate) mod tracking;
 use crate::{Context, ExitStatus, config, effects::refs, ranges, revision};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore, Target};
+use fori_refs::{Follow, RefName, RefStore, Target};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt, path::PathBuf};
 use tracking::Mode;
 
@@ -222,13 +222,13 @@ fn change<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<Exit
         (ranges::commit(ctx, &objects, start)?, tracking)
     };
     let prefix = if existing { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
-    let edit = Edit {
-        name,
-        expected: if existing { Expected::Any } else { Expected::Missing },
-        change: Change::Set(id),
-        follow: Follow::Dereference,
-        message: &[prefix, start].concat(),
+    let update = if existing {
+        refs::Update::Unconditional { reason: refs::Replace::ForceBranch(id) }
+    } else {
+        refs::Update::Observed { target: id, expected: None }
     };
+    let message = [prefix, start].concat();
+    let edit = update.edit(name, Follow::Dereference, &message);
     refs::publish_named(ctx, &*store, edit, opts.log)?;
     if let Some(plan) = tracking {
         return plan.install_branch(ctx, short, opts.quiet);

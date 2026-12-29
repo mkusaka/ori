@@ -65,10 +65,21 @@ impl<H: HashKind> Listing<H> {
 
     pub(crate) fn read_with_haves(peer: Peer, mut extra: Option<&mut Vec<Id<H>>>) -> Result<(Self, Download<H>)> {
         let mut list = Self::default();
+        let http_v2 = matches!(&peer, Peer::Wire(peer) if peer.http_v2());
         let session = peer
             .list::<H>(|item| {
+                if http_v2 && RefName::new(item.name).is_err() {
+                    eprintln!("warning: remote advertised invalid ref name");
+                    return Ok(());
+                }
                 if item.name == b"HEAD" {
-                    list.head = item.symref.map(<[u8]>::to_vec);
+                    list.head = match item.symref {
+                        Some(target) if http_v2 && RefName::new(target).is_err() => {
+                            eprintln!("warning: remote advertised invalid symref-target");
+                            None
+                        }
+                        target => target.map(<[u8]>::to_vec),
+                    };
                 }
                 let Some(id) = item.id else { return Ok(()) };
                 if let Some(base) = item.name.strip_suffix(b"^{}") {
@@ -151,6 +162,7 @@ impl<H: HashKind> Listing<H> {
     }
 
     fn tips(&self) -> impl Iterator<Item = Tip<&[u8], H>> {
+        // Only record() creates these spans; their storage never leaves this listing.
         self.rows.iter().map(|row| Tip { name: &self.names[row.name.clone()], id: row.id, peeled: row.peeled })
     }
 }
@@ -172,7 +184,7 @@ pub(crate) struct Mapping<'a, H: HashKind> {
 }
 impl<H: HashKind> Mapping<'_, H> {
     pub(crate) fn destination<'b>(&self, arena: &'b [u8]) -> Option<&'b [u8]> {
-        (!self.dest.is_empty()).then(|| &arena[self.dest.clone()])
+        arena.get(self.dest.clone()).filter(|name| !name.is_empty())
     }
 }
 
@@ -370,7 +382,7 @@ impl<'a, H: HashKind> Plan<'a, H> {
         if !explicit.is_empty() {
             for &spec in configured.iter().filter(|s| s.mode != Mode::Exclude && s.destination.is_some()) {
                 for i in 0..primary {
-                    let row = &plan.rows[i];
+                    let row = plan.rows.get(i).ok_or_else(|| Error::invalid("missing primary mapping"))?;
                     if spec.matches(row.source) && !excluded(configured, row.source) {
                         plan.add(spec, row.source, row.id, Entry::Tracking)?;
                     }
@@ -380,5 +392,25 @@ impl<'a, H: HashKind> Plan<'a, H> {
         plan.dedup()?;
         plan.rows.sort_by_key(|row| row.entry);
         Ok(plan)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destination_checks_the_supplied_storage() {
+        let mut row = Mapping {
+            source: b"HEAD",
+            id: Id::<fori_core::Sha1>::null(),
+            force: false,
+            entry: Entry::Merge,
+            dest: 1..5,
+        };
+        assert_eq!(row.destination(b"xHEAD"), Some(b"HEAD".as_slice()));
+        assert_eq!(row.destination(b"HEAD"), None);
+        row.dest = 0..0;
+        assert_eq!(row.destination(b""), None);
     }
 }

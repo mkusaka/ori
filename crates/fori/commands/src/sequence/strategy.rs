@@ -1,0 +1,98 @@
+//! The same ort options are persisted as config entries for cherry-pick
+//! and revert, but as a quoted command line for rebase.
+use crate::{Context, effects::sequence::state};
+use fori_core::{Error, Result};
+use fori_diff::{merge::Options, text::merge::Favor};
+use std::{io::Write, os::unix::ffi::OsStrExt, path::Path};
+
+#[derive(Default)]
+pub(super) struct Strategy {
+    name: Option<&'static str>,
+    options: Vec<&'static str>,
+}
+
+impl Strategy {
+    pub(super) fn parse<'a>(&mut self, arg: &[u8], args: &mut impl Iterator<Item = &'a [u8]>) -> Result<bool> {
+        let mut next = || args.next().ok_or_else(|| Error::invalid("missing merge strategy argument"));
+        match arg {
+            b"--strategy" => self.select(next()?)?,
+            b"-X" | b"--strategy-option" => self.push(next()?)?,
+            _ if let Some(name) = arg.strip_prefix(b"--strategy=") => self.select(name)?,
+            _ if let Some(value) = arg.strip_prefix(b"-X").or_else(|| arg.strip_prefix(b"--strategy-option=")) => {
+                self.push(value)?
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+
+    pub(super) fn select(&mut self, name: &[u8]) -> Result<()> {
+        self.name = Some(match name {
+            b"ort" => "ort",
+            b"recursive" => "recursive",
+            _ => return Err(Error::unsupported("replay merge strategy")),
+        });
+        Ok(())
+    }
+
+    pub(super) fn push(&mut self, value: &[u8]) -> Result<()> {
+        self.options.push(match value {
+            b"ours" => "ours",
+            b"theirs" => "theirs",
+            b"no-renames" => "no-renames",
+            _ => return Err(Error::unsupported("replay strategy option")),
+        });
+        Ok(())
+    }
+
+    pub(super) fn specified(&self) -> bool {
+        self.name.is_some() || !self.options.is_empty()
+    }
+
+    pub(super) fn configure(&self, mut settings: Options<'static>) -> Options<'static> {
+        for &option in &self.options {
+            match option {
+                "ours" => settings.favor = Favor::Ours,
+                "theirs" => settings.favor = Favor::Theirs,
+                _ => settings.renames = None,
+            }
+        }
+        settings
+    }
+
+    pub(super) fn append(&self, body: &mut Vec<u8>) -> Result<()> {
+        if let Some(name) = self.name {
+            writeln!(body, "\tstrategy = {name}").map_err(crate::output_error)?;
+        }
+        for option in &self.options {
+            writeln!(body, "\tstrategy-option = {option}").map_err(crate::output_error)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn save(&self, ctx: &Context<'_>) -> Result<()> {
+        if self.specified() {
+            let name = self.name.unwrap_or("ort");
+            state(ctx, "rebase-merge/strategy", format!("{name}\n").as_bytes())?;
+        }
+        if !self.options.is_empty() {
+            // All accepted options are literal words without quotes or escapes.
+            let text = format!("\"{}\"\n", self.options.join("\" \""));
+            state(ctx, "rebase-merge/strategy_opts", text.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn load(dir: &Path) -> Result<Self> {
+        let mut strategy = Self::default();
+        if let Some(name) = super::resume::read(dir, "strategy")? {
+            strategy.select(name.trim_ascii_end())?;
+            if let Some(raw) = super::resume::read(dir, "strategy_opts")? {
+                for value in crate::alias::split(raw.trim_ascii_end())? {
+                    strategy.push(value.as_bytes())?;
+                }
+            }
+        }
+        Ok(strategy)
+    }
+}

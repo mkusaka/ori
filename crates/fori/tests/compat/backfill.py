@@ -20,11 +20,11 @@ def check(kind, git, fori):
                    GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=algo,
                    PATH=str(git.parent) + os.pathsep + os.environ['PATH'])
 
-        def run(cwd, *args, binary=git):
+        def run(cwd, *args, binary=git, data=None):
             command_env = env.copy()
             if args[0] == 'backfill':
                 command_env.pop('GIT_NO_LAZY_FETCH')
-            p = subprocess.run([binary, *args], env=command_env, cwd=cwd, capture_output=True, timeout=45)
+            p = subprocess.run([binary, *args], env=command_env, cwd=cwd, input=data, capture_output=True, timeout=45)
             if p.returncode:
                 raise RuntimeError((kind, args, p.returncode, p.stderr))
             return p.stdout
@@ -50,8 +50,9 @@ def check(kind, git, fori):
 
             result = [missing()]
             for args in [('--no-include-edges', 'HEAD~2..HEAD', '--', 'one'),
-                         ('HEAD~2..HEAD', '--', 'two'), ('--all',), ()]:
-                run(dest, 'backfill', *args, binary=binary)
+                         ('--stdin', '--', 'two'), ('HEAD~2..HEAD', '--', 'two'), ('--all',), ()]:
+                data = b'HEAD\n^HEAD~1\n' if '--stdin' in args else None
+                run(dest, 'backfill', *args, binary=binary, data=data)
                 result.append(missing())
                 assert not list((dest / '.git/objects/pack').glob('*.keep'))
             return result

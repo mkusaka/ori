@@ -69,5 +69,7 @@ pub(crate) fn destination<'a>(config: &'a Config, branch: &[u8]) -> Result<(&'a 
     if remote == b"." {
         return Ok((remote, dest.to_vec()));
     }
-    Ok((remote, refspec(config, remote, b".fetch", dest)?.ok_or_else(missing)?))
+    // A URL may borrow a unique remote's tracking refspec, not its push policy.
+    let tracking = crate::transfer::config::push_tracking(config, remote)?.unwrap_or(remote);
+    Ok((remote, refspec(config, tracking, b".fetch", dest)?.ok_or_else(missing)?))
 }

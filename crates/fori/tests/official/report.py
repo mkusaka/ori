@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import sys
 
+import plan
 from run import compare, table
 
 PRIORITY = ('wrong state', 'crash', 'review', 'wrong result', 'missing feature not refused',
@@ -35,11 +36,13 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('artifacts', type=Path)
     parser.add_argument('--reviews', type=Path)
-    parser.add_argument('--whole', type=Path, metavar='BUILD', help='require all scripts and all four kinds')
+    parser.add_argument('--whole', type=Path, metavar='BUILD', help='require exactly the selected script matrix')
+    parser.add_argument('--scope', choices=plan.SCOPES, help='default: infer from results, full for legacy runs')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()
     reviews = read_reviews(args.reviews)
     seen = set()
+    scopes = set()
     issues = []
     findings = []
     commands = []
@@ -47,6 +50,7 @@ def main():
         row = json.loads(path.read_text())
         kind, script = row['kind'], row['script']
         key = kind, script
+        scopes.add(row.get('scope', 'full'))
         if key in seen:
             raise ValueError(f'duplicate result: {key}')
         seen.add(key)
@@ -75,15 +79,16 @@ def main():
     if not seen:
         parser.error('no results')
     if args.whole:
-        scripts = list((args.whole / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
-        if not scripts:
+        if not args.scope and (len(scopes) != 1 or not scopes.issubset(plan.SCOPES)):
+            parser.error('mixed or unknown run scopes')
+        scope = args.scope or scopes.pop()
+        expected = {(k, s) for k in plan.KINDS for s in plan.scripts(args.whole, k, scope)}
+        if not expected:
             parser.error('no reference scripts')
-        for h in ('sha1', 'sha256'):
-            for refs in ('files', 'reftable'):
-                for script in scripts:
-                    key = f'{h}-{refs}', script.name
-                    if key not in seen:
-                        issues.append([*key, 'missing result'])
+        for key in sorted(expected - seen):
+            issues.append([*key, 'missing result'])
+        for key in sorted(seen - expected):
+            issues.append([*key, 'outside scope'])
     for key in reviews:
         issues.append([*key, 'unmatched review'])
     findings.sort(key=lambda f: (PRIORITY.index(f['category']), f['script'], int(f['case']), f['kind']))

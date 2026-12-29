@@ -93,10 +93,14 @@ base
 M 100644 :1 file
 
 alias
+
 mark :3
 to :2
 
 checkpoint
+
+progress checkpoint saved
+
 get-mark :3
 commit refs/heads/topic
 mark :4
@@ -208,7 +212,8 @@ def export(r):
     r.write('file', b'one\nnew\n')
     r.setup('commit', '-qam', 'new')
     r.setup('repack', '-ad')
-    for args in [('HEAD',), ('--all',), ('--no-data', 'HEAD'),
+    for args in [('--signed-tags=verbatim',), ('--use-done-feature',),
+                 ('HEAD',), ('--all',), ('--no-data', 'HEAD'),
                  ('--show-original-ids', '--use-done-feature', '--all'),
                  ('--full-tree', 'HEAD'), ('HEAD^..HEAD',),
                  ('--reference-excluded-parents', 'HEAD^..HEAD')]:

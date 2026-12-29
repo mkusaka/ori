@@ -1,9 +1,9 @@
 //! Summaries compare gitlinks, not ordinary dirty files inside a child.
+use super::children::{Check, Child};
 use super::{Selection, foreach, mapping};
 use crate::{Context, ExitStatus, output_error, ranges, rev_parse, revision, sparse_checkout, stage};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Reason, Result, Sha1, Sha256};
 use fori_history::{Commit, Options};
-use fori_repo::Repository;
 use std::{
     collections::BTreeMap,
     ffi::OsString,
@@ -185,29 +185,13 @@ impl Summary {
             if foreach::populated(&ctx.repo, root, &path, name)?.is_none() {
                 continue;
             }
-            let repo = Repository::discover_child(&dir, &ctx.overrides)?;
-            if repo.layout.format != H::FORMAT
-                || repo.layout.worktree.as_ref() != Some(&dir)
-                || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&repo.layout.git_dir)
-            {
-                return Err(Error::invalid("unexpected submodule repository"));
-            }
-            let new = if self.cached { index } else { revision::head::<H>(&repo.layout)?.id.unwrap_or(index) };
+            let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::GitDir)?;
+            let new = if self.cached { index } else { revision::head::<H>(&session.repo.layout)?.id.unwrap_or(index) };
             if old == new {
                 continue;
             }
             let mut sink = io::sink();
-            let child = Context {
-                repo,
-                cwd: dir,
-                out: &mut sink,
-                overrides: ctx.overrides.clone(),
-                optional_locks: false,
-                git_dir: None,
-                storage: Default::default(),
-                author_env: None,
-                paging: false,
-            };
+            let child = session.context(dir, &mut sink);
             self.describe(&child, old, new, kind, &display, &mut out)?;
         }
         io::stderr().write_all(&diagnostics).map_err(output_error)?;

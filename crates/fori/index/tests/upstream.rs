@@ -419,6 +419,12 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
         assert_eq!(id, base_id);
         Ok(base.as_bytes().to_vec())
     })?;
+    let for_diff = Image::<H>::open_for_diff_with(split.as_bytes().to_vec(), |id| {
+        assert_eq!(id, base_id);
+        Ok(base.as_bytes().to_vec())
+    })?;
+    assert_eq!(for_diff.as_bytes(), expanded.as_bytes());
+    assert_eq!(for_diff.shared_base().map(Index::checksum), Some(base_id));
     assert_eq!(image.original_bytes(), split.as_bytes());
     assert_eq!(image.as_bytes(), expanded.as_bytes());
     assert_eq!(image.slots().len(), expanded.len());
@@ -537,7 +543,21 @@ fn special<H: HashKind>(repo: &Repo) -> Result<(), Box<dyn std::error::Error>> {
     repo.git(&["add", "kept", "excluded"]);
     repo.git(&["-c", "user.name=Tester", "-c", "user.email=test@example.org", "commit", "-qm", "initial"]);
     repo.git(&["sparse-checkout", "set", "--sparse-index", "--cone", "kept"]);
-    roundtrip::<H>(repo, Some(b"sdir"))?;
+    let sparse = roundtrip::<H>(repo, Some(b"sdir"))?;
+    let original = sparse.cursor().get(b"kept/file", 0)?.ok_or("missing included file")?;
+    for name in [b"excluded".as_slice(), b"excluded/new", b"kept/file/new", b"kept"] {
+        assert!(sparse.check_sparse_addition(name).is_err());
+        let put = fori_index::Edit::Put(fori_index::Entry { path: name, ..original });
+        assert!(sparse.splice(&[put], &Default::default()).is_err());
+    }
+    let put = fori_index::Edit::Put(fori_index::Entry { path: b"kept/new", ..original });
+    let mut added = Vec::new();
+    sparse.splice(&[put], &Default::default())?.write(None, &mut added)?;
+    fs::write(&file, added)?;
+    let physical = repo.git(&["ls-files", "--sparse"]);
+    let mut paths = physical.split(|&b| b == b'\n');
+    assert!(paths.any(|p| p == b"excluded/"));
+    assert!(paths.any(|p| p == b"kept/new"));
     Ok(())
 }
 fn edits<H: HashKind>(repo: &Repo, file: &std::path::Path) -> Result<(), Box<dyn std::error::Error>> {

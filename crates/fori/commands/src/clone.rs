@@ -36,11 +36,14 @@ struct Options<'a> {
     filter: Option<fori_net::protocol::BlobFilter>,
     reject_shallow: bool,
     recursive: bool,
+    remote_submodules: bool,
+    also_filter: bool,
     single: bool,
     depth: Option<fori_net::protocol::Depth>,
     no_checkout: bool,
     no_tags: bool,
     local: Option<bool>,
+    verbose: bool,
     copy: bool,
     shared: bool,
     references: Vec<(&'a Path, bool)>,
@@ -50,6 +53,7 @@ struct Options<'a> {
 }
 
 pub(crate) mod modules;
+mod recursive;
 mod reference;
 
 fn path(bytes: &[u8]) -> &Path {
@@ -95,7 +99,21 @@ fn guess(url: &[u8], bare: bool) -> Result<PathBuf> {
 }
 
 pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (cwd, config, out, overrides) = (ctx.cwd.as_path(), &ctx.config, &mut *ctx.out, ctx.overrides.as_slice());
+    let Some((format, request, peer)) = prepare(&ctx.cwd, &ctx.config, &ctx.overrides, args)? else {
+        return Ok(ExitStatus::Usage);
+    };
+    match format {
+        Format::Sha1 => recursive::create::<Sha1>(request, peer, ctx.out),
+        Format::Sha256 => recursive::create::<Sha256>(request, peer, ctx.out),
+    }
+}
+
+fn prepare<'a>(
+    cwd: &'a Path,
+    config: &'a Config,
+    overrides: &'a [OsString],
+    args: &'a [OsString],
+) -> Result<Option<(Format, Request<'a>, Source)>> {
     let mut opts = Options { reject_shallow: config.boolean("clone.rejectshallow", false)?, ..Options::default() };
     let mut single = None;
     let mut args = args.iter().map(|s| s.as_bytes());
@@ -104,7 +122,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     while let Some(arg) = args.next() {
         if !arg.starts_with(b"-") || arg == b"-" {
             if operands.len() == 2 {
-                return Ok(ExitStatus::Usage);
+                return Ok(None);
             }
             operands.push(arg);
             continue;
@@ -136,7 +154,14 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
                 opts.init.bare = true;
                 opts.no_tags = true;
             }
-            b"-q" | b"--quiet" => opts.init.quiet = true,
+            b"-q" | b"--quiet" => {
+                opts.init.quiet = true;
+                opts.verbose = false;
+            }
+            b"-v" | b"--verbose" => {
+                opts.init.quiet = false;
+                opts.verbose = true;
+            }
             b"-4" | b"--ipv4" => opts.family = Some(fori_net::process::Family::V4),
             b"-6" | b"--ipv6" => opts.family = Some(fori_net::process::Family::V6),
             b"-n" | b"--no-checkout" => opts.no_checkout = true,
@@ -145,6 +170,10 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             b"--no-tags" => opts.no_tags = true,
             b"-l" | b"--local" => opts.local = Some(true),
             b"--no-local" => opts.local = Some(false),
+            b"--remote-submodules" => opts.remote_submodules = true,
+            b"--no-remote-submodules" => opts.remote_submodules = false,
+            b"--also-filter-submodules" => opts.also_filter = true,
+            b"--no-also-filter-submodules" => opts.also_filter = false,
             b"--recurse-submodules" | b"--recursive" => opts.recursive = true,
             b"--no-recurse-submodules" | b"--no-recursive" => opts.recursive = false,
             b"--reject-shallow" => opts.reject_shallow = true,
@@ -156,7 +185,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
         }
     }
     let mut args = operands.into_iter().chain(args);
-    let Some(raw) = args.next() else { return Ok(ExitStatus::Usage) };
+    let Some(raw) = args.next() else { return Ok(None) };
     // Refuse unsupported storage URIs before even launching a service.
     opts.init.refs = Some(init::clone_storage(config, opts.init.refs)?);
     let bundle = transfer::source::is_bundle(&cwd.join(path(raw)));
@@ -167,9 +196,12 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     };
     let dest = cwd.join(&display);
     if args.next().is_some() {
-        return Ok(ExitStatus::Usage);
+        return Ok(None);
     }
     opts.single = single.unwrap_or(opts.depth.is_some());
+    if opts.also_filter && (!opts.recursive || opts.filter.is_none()) {
+        return Err(Error::invalid("--also-filter-submodules requires --filter and --recurse-submodules"));
+    }
     if opts.init.bare && opts.init.separate.is_some() {
         return Err(Error::invalid("options '--bare' and '--separate-git-dir' cannot be used together"));
     }
@@ -316,6 +348,11 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
             }
         }
     }
+    // Local object copying reports the same start/done messages at normal
+    // and verbose levels. Wire verbosity also changes transport progress.
+    if opts.verbose && local.is_none() {
+        return Err(Error::unsupported("verbose non-local clone"));
+    }
     if !opts.references.is_empty() && local.is_none() {
         return Err(Error::unsupported("references for non-local clones"));
     }
@@ -336,10 +373,7 @@ pub(crate) fn run(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<
     // the new repository. A local path still needs its absolute spelling.
     let original = raw.windows(3).any(|w| w == b"://").then_some(raw);
     let request = Request { cwd, config, dest, local, opts, remote, original, overrides };
-    match format {
-        Format::Sha1 => create::<Sha1>(request, peer, out),
-        Format::Sha256 => create::<Sha256>(request, peer, out),
-    }
+    Ok(Some((format, request, peer)))
 }
 
 struct Request<'a> {
@@ -358,9 +392,19 @@ enum Source {
     Remote(Peer),
 }
 
-fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
-    let Request { cwd, config, dest, local, opts, remote, original, overrides } = request;
-    let recorded_url = original.unwrap_or(&remote.url);
+struct Selection<H: HashKind> {
+    listing: Listing<H>,
+    session: Option<transfer::source::Download<H>>,
+    branch: Option<Vec<u8>>,
+    head: Option<Id<H>>,
+    prefix: Vec<u8>,
+    mapping: Vec<u8>,
+}
+
+fn select<H: HashKind>(request: &Request<'_>, peer: Source) -> Result<Selection<H>> {
+    let config = request.config;
+    let opts = &request.opts;
+    let remote = &request.remote;
     let (mut listing, session) = match peer {
         Source::Local(layout) => (Listing::<H>::local(&layout)?, None),
         Source::Remote(peer) => {
@@ -394,7 +438,6 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         return Err(Error::invalid("source repository is shallow, reject to clone."));
     }
     let find = |name: &[u8]| listing.advertised().find_map(|(key, id)| (key == name).then_some(id));
-    let empty = listing.advertised().next().is_none();
     // builtin/clone.c: a bundle may advertise branches but no HEAD. Use
     // the local initial branch, checking it out only if it was advertised.
     let mut branch = listing.head.clone().or_else(|| {
@@ -431,6 +474,61 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         let suffix = if opts.single { short.unwrap_or(b"*") } else { b"*" };
         [b"+refs/heads/".as_slice(), suffix, b":", &prefix, suffix].concat()
     };
+    Ok(Selection { listing, session, branch, head, prefix, mapping })
+}
+
+// Release the download and publication frames before entering checkout.
+struct Checkout<'a, H: HashKind> {
+    ctx: Context<'a>,
+    store: fori_odb::ObjectStore<H>,
+    id: Id<H>,
+    url: Vec<u8>,
+}
+
+fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
+    let opts = &request.opts;
+    let recursive = opts.recursive;
+    let quiet = opts.init.quiet;
+    let policy = (opts.remote_submodules || opts.also_filter).then_some(modules::Policy {
+        remote: opts.remote_submodules,
+        filter: opts.filter.filter(|_| opts.also_filter),
+    });
+    let Some(checkout) = download::<H>(request, peer, out)? else {
+        return Ok(ExitStatus::Success);
+    };
+    let Checkout { mut ctx, store, id, url } = *checkout;
+    let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
+    if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Clone, switch::Ignored::Overwrite), true)? {
+        return Ok(ExitStatus::Failure);
+    }
+    // builtin/clone.c:checkout retains the hook's actual nonzero code.
+    let old = Id::<H>::null().hex();
+    let (_, code) =
+        ctx.hook_status(crate::effects::hooks::Hook::PostCheckout(old.as_str(), id.hex().as_str(), true))?;
+    if code != 0 {
+        return Ok(ExitStatus::Code(code));
+    }
+    if recursive {
+        if let Some(policy) = policy {
+            modules::populate_with::<H>(&mut ctx, &url, quiet, 0, policy)?;
+        } else {
+            modules::populate::<H>(&mut ctx, &url, quiet, 0)?;
+        }
+    }
+    Ok(ExitStatus::Success)
+}
+
+fn download<'a, H: HashKind>(
+    request: Request<'_>,
+    peer: Source,
+    out: &'a mut dyn Write,
+) -> Result<Option<Box<Checkout<'a, H>>>> {
+    let Selection { listing, session, branch, head, prefix, mapping } = select::<H>(&request, peer)?;
+    let Request { cwd, config, dest, local, opts, remote, original, overrides } = request;
+    let recorded_url = original.unwrap_or(&remote.url);
+    let bare = opts.init.bare;
+    let empty = listing.advertised().next().is_none();
+    let short = branch.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/"));
     let tags = if opts.no_tags || opts.single { Tags::None } else { Tags::All };
     let selection = Spec::fetch(&mapping)?;
     let plan = if empty { Plan::default() } else { Plan::select(&listing, &remote, &[], &[selection], tags, None)? };
@@ -447,7 +545,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
     // This is the private repository just initialized by this operation,
     // not a second discovery of an untrusted source directory.
     let worktree = (!bare).then(|| init.worktree.as_deref().unwrap_or(&dest));
-    let mut ctx = Context {
+    let ctx = Context {
         repo: Repository::discover_with(
             worktree.unwrap_or(&dest),
             &fori_repo::DiscoverOptions { git_dir: Some(&git), worktree, overrides },
@@ -522,12 +620,15 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         options.promisor(Vec::new());
     }
     let extra = if opts.single && !opts.no_tags { plan.backfill(&listing, &[], &store)? } else { Plan::default() };
-    let mut extra_pack = None;
-    if !extra.rows.is_empty() && local.is_none() {
+    let reconnect = || {
         let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
-        let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
-        extra_pack = receive::fetch(&options, session, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?;
-    }
+        peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)
+    };
+    let extra_pack = if !extra.rows.is_empty() && local.is_none() {
+        receive::fetch(&options, reconnect()?, None, &*refs, &store, extra.rows.iter().map(|r| r.id))?
+    } else {
+        None
+    };
     let mut edits = Vec::new();
     for selections in [&plan, &extra] {
         for row in &selections.rows {
@@ -570,80 +671,83 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
             // Unlike the initial advertised refs, promisor fetches name
             // blobs by hex ID. Git fetch-pack sorts these names too.
             ids.sort_unstable();
-            let peer = transfer::open_upload(config, cwd, &remote.url, opts.upload, opts.family)?;
-            let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+            let session = reconnect()?;
             options.missing_blobs();
             checkout_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
         }
     }
-    let (initial, followed) =
-        edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
-    if !initial.is_empty() {
-        // Git's initial transaction packs only the advertised direct refs;
-        // the tracking symref and the local branch are created afterwards.
-        refs::initialize_refs(&ctx, &*refs, initial, &store)?;
-    }
-    let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
-    for edit in followed {
-        refs::publish(
-            &ctx,
-            &*refs,
-            &[Edit { message: &message, expected: Expected::Any, follow: Follow::Dereference, ..*edit }],
-            false,
-        )?;
-    }
-    if !bare && let Some(target) = listing.head.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/")) {
-        let name = [prefix.as_slice(), b"HEAD"].concat();
-        let target = [prefix.as_slice(), target].concat();
-        let target = RefName::qualified(&target)?;
-        if refs.read(target)?.is_some() {
+    let publish = || -> Result<()> {
+        let (initial, followed) =
+            edits.split_at_checked(plan.rows.len()).ok_or_else(|| Error::invalid("incomplete clone mapping"))?;
+        if !initial.is_empty() {
+            // Git's initial transaction packs only the advertised direct refs;
+            // the tracking symref and the local branch are created afterwards.
+            refs::initialize_refs(&ctx, &*refs, initial, &store)?;
+        }
+        let message = [b"clone: from ".as_slice(), transfer::anonymize(recorded_url).as_ref()].concat();
+        for edit in followed {
+            refs::publish(
+                &ctx,
+                &*refs,
+                &[Edit { message: &message, expected: Expected::Any, follow: Follow::Dereference, ..*edit }],
+                false,
+            )?;
+        }
+        if !bare && let Some(target) = listing.head.as_deref().and_then(|n| n.strip_prefix(b"refs/heads/")) {
+            let name = [prefix.as_slice(), b"HEAD"].concat();
+            let target = [prefix.as_slice(), target].concat();
+            let target = RefName::qualified(&target)?;
+            if refs.read(target)?.is_some() {
+                let edit = Edit {
+                    name: RefName::qualified(&name)?,
+                    change: Change::Symbolic(target),
+                    expected: Expected::Missing,
+                    follow: Follow::NoDeref,
+                    message: &message,
+                };
+                refs::publish(&ctx, &*refs, &[edit], false)?;
+            }
+        }
+        // Git builtin/clone.c:update_head publishes the symbolic HEAD even
+        // if the files bootstrap already points at the selected branch.
+        if let Some(branch) = branch.as_deref() {
             let edit = Edit {
-                name: RefName::qualified(&name)?,
-                change: Change::Symbolic(target),
-                expected: Expected::Missing,
+                name: RefName::new(b"HEAD")?,
+                change: Change::Symbolic(RefName::qualified(branch)?),
+                expected: Expected::Any,
                 follow: Follow::NoDeref,
+                message: b"",
+            };
+            refs::publish(&ctx, &*refs, &[edit], false)?;
+        }
+        if let Some(id) = checkout
+            && (!bare || branch.is_none())
+        {
+            let edit = Edit {
+                name: RefName::new(b"HEAD")?,
+                change: Change::Set(id),
+                expected: Expected::Any,
+                follow: if branch.is_some() { Follow::Dereference } else { Follow::NoDeref },
                 message: &message,
             };
             refs::publish(&ctx, &*refs, &[edit], false)?;
         }
-    }
-    // Git builtin/clone.c:update_head publishes the symbolic HEAD even
-    // if the files bootstrap already points at the selected branch.
-    if let Some(branch) = branch.as_deref() {
-        let edit = Edit {
-            name: RefName::new(b"HEAD")?,
-            change: Change::Symbolic(RefName::qualified(branch)?),
-            expected: Expected::Any,
-            follow: Follow::NoDeref,
-            message: b"",
-        };
-        refs::publish(&ctx, &*refs, &[edit], false)?;
-    }
-    if let Some(id) = checkout
-        && (!bare || branch.is_none())
-    {
-        let edit = Edit {
-            name: RefName::new(b"HEAD")?,
-            change: Change::Set(id),
-            expected: Expected::Any,
-            follow: if branch.is_some() { Follow::Dereference } else { Follow::NoDeref },
-            message: &message,
-        };
-        refs::publish(&ctx, &*refs, &[edit], false)?;
-    }
-    if !bare
-        && let Some(short) = short
-        && let Some(full) = branch.as_deref()
-    {
-        config::set_local(&ctx, &[b"branch.", short, b".remote"].concat(), Some(remote.name))?;
-        config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
-        if config
-            .get("branch.autosetuprebase")
-            .is_some_and(|mode| mode.eq_ignore_ascii_case(b"remote") || mode.eq_ignore_ascii_case(b"always"))
+        if !bare
+            && let Some(short) = short
+            && let Some(full) = branch.as_deref()
         {
-            config::set_local(&ctx, &[b"branch.", short, b".rebase"].concat(), Some(b"true"))?;
+            config::set_local(&ctx, &[b"branch.", short, b".remote"].concat(), Some(remote.name))?;
+            config::set_local(&ctx, &[b"branch.", short, b".merge"].concat(), Some(full))?;
+            if config
+                .get("branch.autosetuprebase")
+                .is_some_and(|mode| mode.eq_ignore_ascii_case(b"remote") || mode.eq_ignore_ascii_case(b"always"))
+            {
+                config::set_local(&ctx, &[b"branch.", short, b".rebase"].concat(), Some(b"true"))?;
+            }
         }
-    }
+        Ok(())
+    };
+    publish()?;
     // Git builtin/clone.c releases transport keeps after refs protect the
     // pack but before post-index-change and post-checkout can observe it.
     drop((installed, extra_pack, checkout_pack));
@@ -658,20 +762,7 @@ fn create<H: HashKind>(request: Request<'_>, peer: Source, out: &mut dyn Write) 
         && !opts.no_checkout
         && let Some(id) = checkout
     {
-        let tree = crate::revision::tree(&store, id, &mut Vec::new())?;
-        if !switch::transition(&ctx, &store, None, tree, (switch::Operation::Clone, switch::Ignored::Overwrite), true)?
-        {
-            return Ok(ExitStatus::Failure);
-        }
-        // builtin/clone.c:checkout retains the hook's actual nonzero code.
-        let old = Id::<H>::null().hex();
-        let (_, code) =
-            ctx.hook_status(crate::effects::hooks::Hook::PostCheckout(old.as_str(), id.hex().as_str(), true))?;
-        let status = if code == 0 { ExitStatus::Success } else { ExitStatus::Code(code) };
-        if opts.recursive && status == ExitStatus::Success {
-            modules::populate::<H>(&mut ctx, &remote.url, opts.init.quiet, 0)?;
-        }
-        return Ok(status);
+        return Ok(Some(Box::new(Checkout { ctx, store, id, url: remote.url })));
     }
-    Ok(ExitStatus::Success)
+    Ok(None)
 }

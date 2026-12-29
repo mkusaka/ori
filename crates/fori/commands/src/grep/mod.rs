@@ -170,10 +170,36 @@ impl<H: HashKind> Search<'_, H> {
             buffer.extend_from_slice(tree);
             buffer.push(b':');
         }
-        let relative = self
-            .full(path, scratch)
-            .strip_prefix(self.prefix)
-            .ok_or_else(|| Error::unsupported("grep outside subdirectory"))?;
+        let full = self.full(path, scratch);
+        let relative = if let Some(name) = full.strip_prefix(self.prefix) {
+            name
+        } else {
+            // An explicit ../ pathspec can select siblings. Reuse the path
+            // buffer and back up only to the last common directory boundary.
+            let shared = full
+                .iter()
+                .zip(self.prefix)
+                .take_while(|(a, b)| a == b)
+                .enumerate()
+                .filter_map(|(n, (&byte, _))| (byte == b'/').then_some(n + 1))
+                .last()
+                .unwrap_or(0);
+            let (_, tail) = self.prefix.split_at_checked(shared).ok_or_else(|| Error::invalid("grep prefix"))?;
+            let parents = tail.iter().filter(|&&b| b == b'/').count();
+            scratch.clear();
+            for _ in 0..parents {
+                scratch.extend_from_slice(b"../");
+            }
+            if shared < self.base.len() {
+                scratch.extend_from_slice(self.base.get(shared..).ok_or_else(|| Error::invalid("grep base"))?);
+                scratch.extend_from_slice(path);
+            } else {
+                scratch.extend_from_slice(
+                    path.get(shared - self.base.len()..).ok_or_else(|| Error::invalid("grep path"))?,
+                );
+            }
+            scratch.as_slice()
+        };
         if self.opts.zero {
             buffer.extend_from_slice(relative);
         } else {

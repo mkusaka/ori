@@ -190,6 +190,8 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     permit = ['-c', 'protocol.file.allow=always']
     write(source)
     rejected(*update)
+    rejected(*permit, 'submodule', 'add', '--name', '../outside', source, 'nested/sub')
+    rejected(*permit, 'submodule', 'add', source, '../outside/new')
     for url in (f'ext::touch {marker}', f'!touch {marker}', '-bad', 'ssh://example.invalid/x'):
         write(url)
         rejected(*permit, *update)
@@ -197,6 +199,7 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     for path in (parent / 'nested', parent / '.git/modules'):
         path.symlink_to(outside)
         rejected(*permit, *update)
+        rejected(*permit, 'submodule', 'add', '--name', 'child', source, 'nested/sub')
         rejected(*permit, 'submodule--helper', 'clone', '--name', 'child', '--path', 'nested/sub', '--url', source)
         path.unlink()
     rejected(*permit, 'submodule--helper', 'clone', '--name', '../outside', '--path', 'nested/sub', '--url', source)
@@ -208,6 +211,7 @@ def clone_rejections(root, outside, setup, flags, env, kind, fori):
     oid = setup('-C', 'source', 'rev-parse', 'HEAD').decode()
     setup('-C', 'parent', 'update-index', '--add', '--cacheinfo', '160000', oid, 'nested/sub')
     rejected(*permit, *update)
+    rejected(*permit, 'submodule', 'add', '--name', 'child', source, 'nested/sub')
     return count
 
 

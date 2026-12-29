@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Crash a writer in a disposable fixture and check upstream recovery."""
 import argparse
-from contextlib import nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext, suppress
 from collections import Counter
 import os
 from pathlib import Path
@@ -89,6 +90,19 @@ def linked_control(opts):
             raise AssertionError('lost linked edit not detected')
 
 
+def kill_parked(pid):
+    # communicate() must keep feeding stdin and draining both pipes. Leave the
+    # exit status to it, including when a missed checkpoint exits normally.
+    try:
+        event = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WEXITED | os.WNOWAIT)
+    except ChildProcessError:
+        return False  # communicate already reaped a miss
+    if event.si_code != os.CLD_STOPPED or event.si_status != signal.SIGSTOP:
+        return False
+    os.killpg(pid, signal.SIGKILL)
+    return True
+
+
 def attempt(opts,site=None,delay=None):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
@@ -154,11 +168,19 @@ def attempt(opts,site=None,delay=None):
                     time.sleep(delay)
                     if proc.poll() is None:
                         os.killpg(proc.pid,signal.SIGKILL)
-                try:
-                    out,err = proc.communicate(stdin,timeout=60)
-                except subprocess.TimeoutExpired:
-                    os.killpg(proc.pid,signal.SIGKILL)
-                    raise
+                park = interpose and site
+                with (ThreadPoolExecutor(1) if park else nullcontext()) as monitor:
+                    stopped = monitor.submit(kill_parked, proc.pid) if park else None
+                    try:
+                        out,err = proc.communicate(stdin,timeout=60)
+                    except BaseException:
+                        with suppress(ProcessLookupError):
+                            os.killpg(proc.pid, signal.SIGKILL)
+                        raise
+                    if stopped and stopped.result():
+                        print('parked', site, flush=True)
+                    elif park and proc.returncode == -signal.SIGKILL:
+                        raise RuntimeError(('unobserved stop', site))
         if not os.path.samestat(identity, foreign.stat()) or foreign.read_bytes() != b'held by peer':
             raise RuntimeError('interrupted writer changed a foreign lock')
         foreign.unlink()  # the simulated peer releases its own lock

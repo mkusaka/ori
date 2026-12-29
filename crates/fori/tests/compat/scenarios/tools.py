@@ -93,11 +93,18 @@ def merge_command(r):
     r.setup('config', 'mergetool.guiDefault', 'auto')
     r.setup('config', 'merge.tool', 'choose')
     r.setup('config', 'mergetool.choose.trustExitCode', 'true')
-    r.setup('config', 'mergetool.choose.cmd', 'echo discarded >"$MERGED"; false')
+    r.setup('config', 'mergetool.choose.cmd', 'echo discarded >"$MERGED"; cat "$BACKUP" >recovery; false')
     yield step('mergetool', '--no-prompt', '--', name)
     r.setup('config', 'mergetool.choose.cmd',
             'cat "$BASE" "$LOCAL" "$REMOTE" >"$MERGED"; printf "%s\\n" "$1" "$GIT_PREFIX" >seen')
     yield step('mergetool', '--no-prompt', '--', name)
+    yield step('ls-files', '--stage')
+    other = 'discard.txt'
+    r.setup('update-index', '--index-info', data=''.join(lines).replace(name, other).encode())
+    r.write(other, b'unsaved resolution\n')
+    r.setup('config', 'mergetool.keepBackup', 'false')
+    r.setup('config', 'mergetool.choose.cmd', 'cat "$REMOTE" >"$MERGED"; cat "$BACKUP" >discarded')
+    yield step('mergetool', '--no-prompt', '--', other)
     yield step('ls-files', '--stage')
 
 

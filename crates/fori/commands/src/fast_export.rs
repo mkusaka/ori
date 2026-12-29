@@ -1,6 +1,6 @@
 //! Assign a source ref while walking children first, then emit parents first.
 //! Only commit IDs, source ordinals and marks live longer than one commit.
-use crate::{Context, ExitStatus, output_error, ranges, revision, stage::Store};
+use crate::{Context, ExitStatus, output_error, ranges, revision, show::Trees};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256};
 use fori_diff::{Item, quote_path, tree_to_tree};
 use fori_history::{Commit, Order, Tag};
@@ -71,7 +71,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             arg => opts.args.push(arg),
         }
     }
-    if opts.args.is_empty() {
+    // Only the bare invocation is usage. An option-only invocation has
+    // an empty revision set and can still emit the done protocol.
+    if args.is_empty() {
+        eprintln!("usage: git fast-export [<options>] [<revision-range>] [[--] <path>...]");
         return Ok(ExitStatus::Usage);
     }
     match ctx.repo.layout.format {
@@ -198,8 +201,10 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
             }
         }
     }
+    // Reuse the pinned pack descriptor and decompression buffers across
+    // all tree walks, including both sides of each parent comparison.
+    let trees = Trees::new(&store);
     let mut stream = Stream {
-        store: &store,
         reader: store.reader(),
         out: BufWriter::with_capacity(65536, &mut *ctx.out),
         opts,
@@ -240,7 +245,7 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
             _ => None,
         };
         previous = Some((id, commit.tree));
-        stream.commit(id, name, &commit, base)?;
+        stream.commit(&trees, id, name, &commit, base)?;
     }
     for (name, id) in sources.extra.into_iter().rev() {
         stream.send(b"reset ")?;
@@ -269,7 +274,6 @@ fn export<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitS
 }
 
 struct Stream<'a, H: HashKind> {
-    store: &'a ObjectStore<H>,
     reader: Reader<'a, H>,
     out: BufWriter<&'a mut dyn Write>,
     opts: Options<'a>,
@@ -313,14 +317,21 @@ impl<H: HashKind> Stream<'_, H> {
         })?;
         self.send(b"\n")
     }
-    fn commit(&mut self, id: Id<H>, name: &[u8], commit: &Commit<'_, H>, base: Option<Id<H>>) -> Result<()> {
+    fn commit(
+        &mut self,
+        trees: &Trees<'_, H>,
+        id: Id<H>,
+        name: &[u8],
+        commit: &Commit<'_, H>,
+        base: Option<Id<H>>,
+    ) -> Result<()> {
         if commit.encoding().is_some() && !self.opts.keep_encoding {
             return Err(Error::invalid("commit has an explicit encoding; use --reencode=no"));
         }
         self.paths.clear();
         self.changes.clear();
         let base = if self.opts.full { None } else { base };
-        tree_to_tree(&Store(self.store), base, Some(commit.tree), |change| {
+        tree_to_tree(trees, base, Some(commit.tree), |change| {
             if let Some(item) = change.after
                 && item.mode != 0o160000
             {

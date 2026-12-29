@@ -43,7 +43,26 @@ pub fn parse(input: &[u8]) -> io::Result<(Packet<'_>, &[u8])> {
     Ok((packet(size, body), rest))
 }
 
+/// Trace after a successful write, never while preparing a request that
+/// might still be discarded. Only parse the command portion, not its pack.
+pub(crate) fn sent(mut bytes: &[u8]) {
+    let Some(send) = fori_core::trace::packet_sink() else { return };
+    while let Ok((packet, rest)) = parse(bytes) {
+        send(true, packet.trace_bytes());
+        bytes = rest;
+    }
+}
+
 impl Packet<'_> {
+    fn trace_bytes(&self) -> &[u8] {
+        match self {
+            Self::Data(bytes) => bytes,
+            Self::Flush => b"0000",
+            Self::Delimiter => b"0001",
+            Self::ResponseEnd => b"0002",
+        }
+    }
+
     pub fn encode(self, out: &mut Vec<u8>) -> io::Result<()> {
         use std::io::Write;
         out.extend_from_slice(match self {
@@ -63,6 +82,26 @@ impl Packet<'_> {
     }
 }
 
+fn read_part(input: &mut impl Read, mut remaining: &mut [u8], header: bool) -> io::Result<()> {
+    let total = remaining.len();
+    while !remaining.is_empty() {
+        match input.read(remaining) {
+            Ok(0) => {
+                let message = if header {
+                    format!("{} bytes of length header were received", total - remaining.len())
+                } else {
+                    format!("{} bytes of body are still expected", remaining.len())
+                };
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, message));
+            }
+            Ok(n) => remaining = remaining.get_mut(n..).ok_or_else(short)?,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /// The returned view expires on the next read. No intermediate packet buffer.
 pub struct Reader<R> {
     input: R,
@@ -77,11 +116,15 @@ impl<R: Read> Reader<R> {
     }
     pub fn read(&mut self) -> io::Result<Packet<'_>> {
         let mut prefix = [0; 4];
-        self.input.read_exact(&mut prefix)?;
+        read_part(&mut self.input, &mut prefix, true)?;
         let n = header(&prefix)?;
         let body = self.storage.get_mut(..n.saturating_sub(4)).ok_or_else(short)?;
-        self.input.read_exact(body)?;
-        Ok(packet(n, body))
+        read_part(&mut self.input, body, false)?;
+        let received = packet(n, body);
+        if let Some(send) = fori_core::trace::packet_sink() {
+            send(false, received.trace_bytes());
+        }
+        Ok(received)
     }
 }
 

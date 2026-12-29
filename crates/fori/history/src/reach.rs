@@ -109,11 +109,13 @@ impl<H: HashKind> History<'_, H> {
         }
         let mut processed = HashMap::new();
         let mut ordered = true;
+        let mut steps = 0usize;
         while let Some((generation, time, _, pos)) = f.queue.pop() {
             ordered &= generation != u64::MAX;
             if ordered && f.active.is_empty() {
                 break;
             }
+            steps = steps.saturating_add(1);
             f.active.remove(&pos);
             let Some(&side) = f.marks.get(&pos) else { continue };
             // Bad dates can bring us back to a node after its other side arrives.
@@ -135,6 +137,7 @@ impl<H: HashKind> History<'_, H> {
                 }
             }
         }
+        fori_core::trace::number("paint_down_to_common", "steps", steps);
         Ok(f)
     }
 

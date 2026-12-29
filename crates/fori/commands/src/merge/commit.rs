@@ -7,10 +7,15 @@ use crate::{
         sequence,
     },
 };
-use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_core::{HashKind, Id, ObjectKind, Result};
 use fori_odb::ObjectStore;
 
-fn prepare<H: HashKind>(ctx: &Context<'_>, opts: &Options<'_>, next: Id<H>, title: &[u8]) -> Result<Option<Vec<u8>>> {
+fn prepare<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Options<'_>,
+    next: &[Id<H>],
+    title: &[u8],
+) -> Result<Option<Vec<u8>>> {
     if opts.verify && ctx.hook(Hook::PreMergeCommit(opts.edit))? == Outcome::Veto {
         return Ok(None);
     }
@@ -37,24 +42,21 @@ fn prepare<H: HashKind>(ctx: &Context<'_>, opts: &Options<'_>, next: Id<H>, titl
             .concat(),
         );
     }
-    sequence::pending_merge(ctx, next, opts.ff == FastForward::Never, &template)?;
-    let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
-    let arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
-    if ctx.hook(Hook::PrepareMergeMessage(arg, opts.edit))? == Outcome::Veto {
+    let draft = crate::effects::message::Message::merge(ctx, next, opts.ff == FastForward::Never, &template)?;
+    if draft.prepare_merge(ctx, opts.edit)? == Outcome::Veto {
         return Ok(None);
     }
-    let read = || std::fs::read(&path).map_err(|e| Error::io("read", &path, e));
     if opts.edit
-        && let Err(e) = editor::edit(ctx, "MERGE_MSG", &read()?)
+        && let Err(e) = draft.edit(ctx, &draft.read()?)
     {
         eprintln!("error: {e}");
         return Ok(None);
     }
-    if opts.verify && ctx.hook(Hook::MergeMessage(arg, opts.edit))? == Outcome::Veto {
+    if opts.verify && draft.verify_merge(ctx, opts.edit)? == Outcome::Veto {
         return Ok(None);
     }
     let mut message = Vec::new();
-    editor::strip(&read()?, opts.edit.then_some(comment), &mut message);
+    editor::strip(&draft.read()?, opts.edit.then_some(comment), &mut message);
     if message.is_empty() {
         eprintln!("error: Empty commit message.");
         return Ok(None);
@@ -74,12 +76,17 @@ pub(super) fn record<H: HashKind>(
 ) -> Result<Option<Id<H>>> {
     let (before, source) = parents;
     let next = source.parent;
-    let Some(message) = prepare(ctx, opts, source.head, title)? else {
+    let Some(message) = prepare(ctx, opts, &source.heads, title)? else {
         eprintln!("Not committing merge; use 'git commit' to complete the merge.");
-        sequence::pending_merge(ctx, source.head, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
+        sequence::pending_merge(ctx, &source.heads, opts.ff == FastForward::Never, &[title, b"\n"].concat())?;
         return Ok(None);
     };
-    let mut body = format!("tree {tree}\nparent {before}\nparent {next}\nauthor ").into_bytes();
+    let mut body = format!("tree {tree}\nparent {before}\nparent {next}").into_bytes();
+    for parent in source.heads.iter().skip(1) {
+        body.extend_from_slice(b"\nparent ");
+        body.extend_from_slice(parent.hex().as_bytes());
+    }
+    body.extend_from_slice(b"\nauthor ");
     body.extend_from_slice(&ctx.repo.config.author()?);
     body.extend_from_slice(b"\ncommitter ");
     body.extend_from_slice(&ctx.repo.config.committer()?);

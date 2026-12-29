@@ -4,7 +4,16 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::TreeIter;
 use fori_history::{Commit, History, Need, Page, Tag};
 use fori_odb::ObjectStore;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
+
+#[derive(Clone, Copy, Default, Eq, PartialEq)]
+pub(super) enum Missing {
+    #[default]
+    Error,
+    Allow,
+    Print,
+    Info,
+}
 
 struct Pending<H: HashKind> {
     item: fori_diff::Item<H>,
@@ -18,9 +27,13 @@ pub(super) struct Objects<H: HashKind> {
     selection: Option<Filter>,
     pending: Vec<Pending<H>>,
     names_buf: Vec<u8>,
-    seen: HashSet<Id<H>>,
+    seen: HashMap<Id<H>, ObjectKind>,
     pub(super) roots: Vec<Id<H>>,
     tags: Vec<Id<H>>,
+    direct: Vec<(Id<H>, ObjectKind, Vec<u8>)>,
+    missing: Missing,
+    missing_only: bool,
+    absent: BTreeMap<Id<H>, Vec<u8>>,
     path: Vec<u8>,
     paths: Vec<Vec<u8>>,
     patterns: Option<std::sync::Arc<fori_repo::Pathspec>>,
@@ -34,7 +47,7 @@ impl<H: HashKind> Objects<H> {
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         list: &Listing<'_>,
-        negative: &[Id<H>],
+        range: &mut ranges::Range<H>,
         history: &mut History<'_, H>,
     ) -> Result<Self> {
         if list.sides && list.count {
@@ -46,9 +59,13 @@ impl<H: HashKind> Objects<H> {
             selection: list.selection,
             pending: Vec::new(),
             names_buf: Vec::new(),
-            seen: HashSet::new(),
+            seen: HashMap::new(),
             roots: Vec::new(),
             tags: Vec::new(),
+            direct: Vec::new(),
+            missing: list.missing,
+            missing_only: list.missing_only,
+            absent: BTreeMap::new(),
             path: Vec::new(),
             paths: list.walk.paths.clone(),
             patterns: list.patterns.clone(),
@@ -60,6 +77,83 @@ impl<H: HashKind> Objects<H> {
         let mut buf = Vec::new();
         let mut inverted = false;
         for &arg in &list.revs {
+            // A revision naming a tree or blob belongs to the pending
+            // object list, never the commit queue. Process exclusions
+            // first, regardless of the order in which tips were given.
+            let name = arg.strip_prefix(b"^").unwrap_or(arg);
+            if !name.starts_with(b"-")
+                && !name.starts_with(b":/")
+                && !name.ends_with(b"^!")
+                && !name.ends_with(b"^@")
+                && !name.windows(2).any(|p| p == b"..")
+            {
+                if list.missing != Missing::Error
+                    && let Ok(id) = Id::<H>::parse(name)
+                    && !store.contains(&id)?
+                {
+                    result.absent.entry(id).or_default();
+                    continue;
+                }
+                let rev = revision::resolve::<H>(ctx, name)?;
+                let kind = history.tip_kind(rev.id)?;
+                if kind == ObjectKind::Tag {
+                    let excluded = inverted ^ arg.starts_with(b"^");
+                    let (target, target_kind) =
+                        match fori_history::peel(store, rev.id, fori_history::Peel::Tags, &mut buf) {
+                            Ok(target) => target,
+                            Err(e)
+                                if !excluded
+                                    && list.missing != Missing::Error
+                                    && matches!(e.reason(), fori_core::Reason::Missing(_)) =>
+                            {
+                                // The tag itself still has to be emitted. Its
+                                // missing target will be reported in finish.
+                                result.tags.push(rev.id);
+                                continue;
+                            }
+                            Err(e) => return Err(e),
+                        };
+                    if excluded {
+                        result.tag_end(ctx, store, name, true, &mut buf)?;
+                    } else {
+                        result.tags.push(rev.id);
+                    }
+                    if target_kind == ObjectKind::Commit {
+                        if excluded {
+                            range.negative.push(target);
+                        } else {
+                            range.tips.push(target);
+                        }
+                    }
+                    continue;
+                }
+                if kind == ObjectKind::Commit {
+                    if inverted ^ arg.starts_with(b"^") {
+                        range.negative.push(rev.id);
+                    } else {
+                        range.tips.push(rev.id);
+                    }
+                    continue;
+                }
+                if matches!(kind, ObjectKind::Tree | ObjectKind::Blob) {
+                    if inverted ^ arg.starts_with(b"^") {
+                        if kind == ObjectKind::Tree {
+                            result.tree(store, rev.id, &mut buf)?;
+                        } else {
+                            result.visit(rev.id, kind)?;
+                        }
+                    } else {
+                        let path = if rev.mode.is_some() {
+                            name.splitn(2, |&b| b == b':').nth(1).unwrap_or_default()
+                        } else {
+                            b""
+                        };
+                        result.direct.push((rev.id, kind, path.to_vec()));
+                    }
+                    continue;
+                }
+            }
+            range.add(ctx, store, history, arg)?;
             if arg == b"--not" {
                 inverted = !inverted;
                 continue;
@@ -103,8 +197,8 @@ impl<H: HashKind> Objects<H> {
                 _ => {}
             }
         }
-        if !negative.is_empty() {
-            let mut walk = history.walk(negative, Default::default())?;
+        if !range.negative.is_empty() {
+            let mut walk = history.walk(&range.negative, Default::default())?;
             let mut page = Page::default();
             while walk.read_page(Need::Bodies, 64, &mut page)? {
                 for (_, raw) in page.bodies() {
@@ -129,12 +223,48 @@ impl<H: HashKind> Objects<H> {
             self.tags.push(id);
             return Ok(());
         }
-        while !self.seen.contains(&id) && store.header(&id)?.0 == ObjectKind::Tag {
-            self.seen.insert(id);
-            store.read(&id, buf)?;
-            id = Tag::<H>::parse(buf)?.target;
+        while !self.seen.contains_key(&id) {
+            match store.header(&id)?.0 {
+                ObjectKind::Commit => break,
+                ObjectKind::Tree => return self.tree(store, id, buf),
+                ObjectKind::Blob => {
+                    self.seen.insert(id, ObjectKind::Blob);
+                    break;
+                }
+                ObjectKind::Tag => {
+                    self.seen.insert(id, ObjectKind::Tag);
+                    store.read(&id, buf)?;
+                    id = Tag::<H>::parse(buf)?.target;
+                }
+            }
         }
         Ok(())
+    }
+    // Deduplication must not conceal an incompatible type already
+    // encountered at another edge. No extra object read is needed.
+    fn visit(&mut self, id: Id<H>, kind: ObjectKind) -> Result<bool> {
+        match self.seen.insert(id, kind) {
+            None => Ok(true),
+            Some(previous) if previous == kind => Ok(false),
+            Some(_) => Err(Error::corrupt(format!("object {id} is not a {}", kind.name()))),
+        }
+    }
+    pub(super) fn absent(&mut self, id: Id<H>, kind: ObjectKind) {
+        let info = self.absent.entry(id).or_default();
+        if self.missing != Missing::Info || !info.is_empty() {
+            return;
+        }
+        if !self.path.is_empty() {
+            info.extend_from_slice(b" path=");
+            let start = info.len();
+            fori_diff::quote_path(info, &self.path, true);
+            if self.path.contains(&b' ') && info.get(start) != Some(&b'"') {
+                info.insert(start, b'"');
+                info.push(b'"');
+            }
+        }
+        info.extend_from_slice(b" type=");
+        info.extend_from_slice(kind.name().as_bytes());
     }
     fn record(&mut self, id: Id<H>, kind: ObjectKind, size: u64) {
         if self.selection.is_some_and(|filter| filter.excludes(kind, size)) {
@@ -151,11 +281,15 @@ impl<H: HashKind> Objects<H> {
         }
     }
     fn descend(&mut self, store: &ObjectStore<H>, id: Id<H>, depth: usize, buf: &mut Vec<u8>) -> Result<()> {
-        if !self.seen.insert(id) {
+        if !self.visit(id, ObjectKind::Tree)? {
             return Ok(());
         }
         if depth > self.max_depth {
             return Err(Error::invalid("exceeded maximum allowed tree depth"));
+        }
+        if self.missing != Missing::Error && !store.contains(&id)? {
+            self.absent(id, ObjectKind::Tree);
+            return Ok(());
         }
         self.record(id, ObjectKind::Tree, 0);
         if store.read(&id, buf)? != ObjectKind::Tree {
@@ -181,6 +315,9 @@ impl<H: HashKind> Objects<H> {
     }
     fn tree(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
         self.path.clear();
+        self.tree_at_path(store, id, buf)
+    }
+    fn tree_at_path(&mut self, store: &ObjectStore<H>, id: Id<H>, buf: &mut Vec<u8>) -> Result<()> {
         self.names_buf.clear();
         self.descend(store, id, 0, buf)?;
         while let Some(e) = self.pending.pop() {
@@ -214,12 +351,18 @@ impl<H: HashKind> Objects<H> {
             if e.item.mode == 0o040000 {
                 self.descend(store, e.item.id, e.depth.saturating_add(1), buf)?;
                 continue;
-            } else if self.seen.insert(e.item.id) {
+            } else if self.visit(e.item.id, ObjectKind::Blob)? {
                 let size = match self.selection {
                     Some(Filter::BlobLimit(0)) => continue,
                     Some(Filter::BlobLimit(_)) => store.header(&e.item.id)?.1,
                     Some(Filter::Type(kind)) if kind != ObjectKind::Blob => continue,
-                    _ if !store.contains(&e.item.id)? => return Err(Error::corrupt("missing blob")),
+                    _ if !store.contains(&e.item.id)? => {
+                        if self.missing == Missing::Error {
+                            return Err(Error::corrupt("missing blob"));
+                        }
+                        self.absent(e.item.id, ObjectKind::Blob);
+                        continue;
+                    }
                     _ => 0,
                 };
                 self.record(e.item.id, ObjectKind::Blob, size);
@@ -231,14 +374,35 @@ impl<H: HashKind> Objects<H> {
     pub(super) fn finish(mut self, store: &ObjectStore<H>, ctx: &mut Context<'_>) -> Result<usize> {
         let mut buf = Vec::new();
         for mut id in std::mem::take(&mut self.tags) {
-            while !self.seen.contains(&id) && store.header(&id)?.0 == ObjectKind::Tag {
-                self.seen.insert(id);
+            while !self.seen.contains_key(&id) {
+                match store.header(&id)?.0 {
+                    ObjectKind::Commit => break,
+                    kind @ (ObjectKind::Tree | ObjectKind::Blob) => {
+                        self.direct.push((id, kind, Vec::new()));
+                        break;
+                    }
+                    ObjectKind::Tag => {}
+                }
+                self.seen.insert(id, ObjectKind::Tag);
                 store.read(&id, &mut buf)?;
                 let tag = Tag::<H>::parse(&buf)?;
                 self.path.extend_from_slice(tag.name);
                 self.record(id, ObjectKind::Tag, 0);
                 self.path.clear();
                 id = tag.target;
+                if self.missing != Missing::Error && !store.contains(&id)? {
+                    self.absent(id, tag.kind);
+                    break;
+                }
+            }
+        }
+        for (id, kind, path) in std::mem::take(&mut self.direct) {
+            self.path = path;
+            if kind == ObjectKind::Tree {
+                self.tree_at_path(store, id, &mut buf)?;
+            } else if self.visit(id, kind)? {
+                let size = if self.selection.is_some() { store.header(&id)?.1 } else { 0 };
+                self.record(id, kind, size);
             }
         }
         for root in std::mem::take(&mut self.roots) {
@@ -246,6 +410,16 @@ impl<H: HashKind> Objects<H> {
             ctx.out.write_all(&self.bytes).map_err(output_error)?;
             result?;
             self.bytes.clear();
+        }
+        if matches!(self.missing, Missing::Print | Missing::Info) {
+            for (id, info) in self.absent {
+                if !self.missing_only {
+                    self.bytes.push(b'?');
+                }
+                self.bytes.extend_from_slice(id.hex().as_bytes());
+                self.bytes.extend_from_slice(&info);
+                self.bytes.push(b'\n');
+            }
         }
         ctx.out.write_all(&self.bytes).map_err(output_error)?;
         Ok(self.total)

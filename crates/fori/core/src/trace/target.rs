@@ -69,6 +69,25 @@ pub fn publish(target: &str, sid: &str, limit: usize, records: &[String]) -> io:
     Err(io::ErrorKind::AlreadyExists.into())
 }
 
+/// The binary pack stream is a legacy target, not a Trace2 record stream.
+pub fn publish_pack(target: &str, mut source: File) -> io::Result<()> {
+    use io::Seek;
+    source.rewind()?;
+    if target == "1" || target == "2" || target.eq_ignore_ascii_case("true") {
+        io::copy(&mut source, &mut io::stderr().lock())?;
+    } else {
+        let mut out = if matches!(target.as_bytes(), [b'3'..=b'9']) {
+            OpenOptions::new().write(true).open(format!("/dev/fd/{target}"))?
+        } else if Path::new(target).is_absolute() {
+            OpenOptions::new().append(true).create(true).open(target)?
+        } else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        io::copy(&mut source, &mut out)?;
+    }
+    Ok(())
+}
+
 fn write(mut out: impl Write, records: &[String]) -> io::Result<()> {
     for line in records {
         out.write_all(line.as_bytes())?;

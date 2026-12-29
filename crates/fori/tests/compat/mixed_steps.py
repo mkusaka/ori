@@ -143,7 +143,7 @@ hook run --ignore-missing pre-commit
 last-modified a
 merge-index -o git-merge-one-file -a
 merge-one-file '' @ours '' a '' 100644 ''
-pack-redundant --all
+pack-redundant --i-still-use-this --all
 range-diff initial..main initial..other
 replace -l
 repo info

@@ -6,13 +6,13 @@ use crate::{
         map::{Entry, Listing, Plan, Tags},
         receive,
         refspec::Spec,
-        updates::{self, Action, FollowHead, Update},
+        updates::{self, Action, Decided, FollowHead, Publication},
     },
 };
 use fori_core::{Error, Format, HashKind, Id, Result, Sha1, Sha256};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     io::{self, Read, Write},
     os::unix::ffi::OsStrExt,
 };
@@ -22,7 +22,9 @@ use submodules::Mode;
 
 #[derive(Clone, Default)]
 struct Options {
+    upload: Option<OsString>,
     recursion: Option<Mode>,
+    integrate: bool,
     default_mode: Option<Mode>,
     jobs: Option<usize>,
     prefix: Vec<u8>,
@@ -52,7 +54,7 @@ struct Options {
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    execute(ctx, args, &action(b"fetch", args), false)
+    execute(ctx, args, &action(b"fetch", args), false, false)
 }
 
 pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
@@ -62,7 +64,12 @@ pub(crate) fn action(command: &[u8], args: &[OsString]) -> Vec<u8> {
     let mut action = command.to_vec();
     for arg in args {
         action.push(b' ');
-        action.extend_from_slice(arg.as_bytes());
+        let value = arg.as_bytes();
+        if value.starts_with(b"http://") || value.starts_with(b"https://") {
+            action.extend_from_slice(&transfer::anonymize(value));
+        } else {
+            action.extend_from_slice(value);
+        }
     }
     action
 }
@@ -93,15 +100,23 @@ pub(crate) fn preflight_recursion(ctx: &Context<'_>, requested: Option<bool>) ->
     }
 }
 
-pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
-    execute(ctx, args, action, true)
+pub(crate) fn run_as(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], integrate: bool) -> Result<ExitStatus> {
+    fori_core::trace::builtin("fetch", args);
+    fori_core::trace::with_packet_identity("fetch", || execute(ctx, args, action, true, integrate))
 }
 
-fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: bool) -> Result<ExitStatus> {
-    let mut opts = Options::default();
+fn execute(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    action: &[u8],
+    inherited: bool,
+    integrate: bool,
+) -> Result<ExitStatus> {
+    let mut opts = Options { integrate, ..Default::default() };
     let mut all = None;
     let mut many = false;
     let mut write_graph = None;
+    let mut auto_gc = true;
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -133,6 +148,13 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
         match opt {
             b"--" => options = false,
             b"--refetch" => opts.refetch = true,
+            b"--upload-pack" => {
+                let Some(value) = argv.next() else { return Ok(ExitStatus::Usage) };
+                opts.upload = Some(OsStr::from_bytes(value).to_owned());
+            }
+            _ if let Some(value) = opt.strip_prefix(b"--upload-pack=") => {
+                opts.upload = Some(OsStr::from_bytes(value).to_owned());
+            }
             b"--no-filter" => {
                 opts.filter = None;
                 opts.no_filter = true;
@@ -169,7 +191,8 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
             b"--no-all" => all = Some(false),
             b"--write-commit-graph" => write_graph = Some(true),
             b"--no-write-commit-graph" => write_graph = Some(false),
-            b"--no-auto-maintenance" | b"--no-auto-gc" => (),
+            b"--no-auto-maintenance" | b"--no-auto-gc" => auto_gc = false,
+            b"--auto-maintenance" | b"--auto-gc" => auto_gc = true,
             b"--no-recurse-submodules" => opts.recursion = Some(Mode::No),
             b"--recurse-submodules" => opts.recursion = Some(Mode::Yes),
             _ if let Some(value) = opt.strip_prefix(b"--recurse-submodules=") => {
@@ -219,6 +242,9 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
         )));
     }
     let all = all.unwrap_or(positional.is_empty() && config.boolean("fetch.all", false)?);
+    if (all || many) && opts.upload.is_some() {
+        return Err(Error::unsupported("custom upload-pack with multiple remotes"));
+    }
     if all || many && !positional.is_empty() {
         if all && !positional.is_empty() || stdin {
             return Err(Error::invalid("fetch --all does not take a repository or refspecs"));
@@ -371,7 +397,24 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
             return Ok(ExitStatus::Success);
         }
     }
-    let peer = transfer::open_remote(config, &ctx.cwd, &remote)?;
+    let maintenance = if auto_gc
+        && !opts.dry_run
+        && config.get("maintenance.strategy").is_some_and(|v| v.eq_ignore_ascii_case(b"gc"))
+        && config.boolean("maintenance.auto", true)?
+    {
+        let detach = if config.raw("maintenance.autodetach").is_some() {
+            config.boolean("maintenance.autodetach", true)?
+        } else {
+            config.boolean("gc.autodetach", true)?
+        };
+        Some((opts.quiet, detach))
+    } else {
+        None
+    };
+    let peer = match opts.upload.as_deref() {
+        Some(program) => transfer::open_upload(config, &ctx.cwd, &remote.url, Some(program), None)?,
+        None => transfer::open_remote(config, &ctx.cwd, &remote)?,
+    };
     let request = Request { action, opts, remote: &remote, specs, configured };
     let mut output = Vec::new();
     let status = match layout.format {
@@ -379,10 +422,26 @@ fn execute(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], inherited: b
         Format::Sha256 => fetch::<Sha256>(ctx, request, peer, &mut output),
     }?;
     ctx.out.write_all(&output).map_err(crate::output_error)?;
+    // The transfer has dropped its object readers, pack guards and locks.
+    // A housekeeping failure must never make the caller retry the fetch.
+    if let Some((quiet, detach)) = maintenance {
+        let args = [
+            "run".into(),
+            "--auto".into(),
+            if quiet { "--quiet" } else { "--no-quiet" }.into(),
+            if detach { "--detach" } else { "--no-detach" }.into(),
+        ];
+        if !matches!(crate::maintenance::run(ctx, &args), Ok(ExitStatus::Success)) {
+            eprintln!("warning: automatic maintenance failed");
+        }
+    }
     Ok(status)
 }
 
 fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited: Option<&[u8]>) -> Result<ExitStatus> {
+    if opts.integrate {
+        return Err(Error::unsupported("recursive pull from multiple remotes"));
+    }
     if opts.atomic || opts.depth.is_some() || opts.filter.is_some() || opts.set_upstream {
         return Err(Error::invalid("incompatible options for multiple fetch"));
     }
@@ -436,7 +495,7 @@ fn multiple(ctx: &mut Context<'_>, opts: &Options, names: &[OsString], inherited
         }
         child.push(name.clone());
         let status_for_remote = match inherited {
-            Some(action) => run_as(ctx, &child, action),
+            Some(action) => run_as(ctx, &child, action, false),
             None => run(ctx, &child),
         };
         match status_for_remote {
@@ -498,9 +557,6 @@ fn fetch<H: HashKind>(
     }
     if matches!(opts.depth, Some(fori_net::protocol::Depth::Unshallow)) && !shallow {
         return Err(Error::invalid("--unshallow on a complete repository"));
-    }
-    if session.shallow() && !opts.update_shallow {
-        return Err(Error::unsupported("shallow source"));
     }
     let follow = if !specs.is_empty() || configured.is_empty() || opts.dry_run || opts.prefetch {
         FollowHead::Never
@@ -629,6 +685,20 @@ fn fetch<H: HashKind>(
     let bundle = matches!(session, transfer::source::Download::Bundle(_));
     let installed = match receive::try_fetch(&options, session, opts.depth, &*refs, &store, wants) {
         Ok(receive::Receipt::Success(pack)) => pack,
+        Ok(receive::Receipt::Shallow(pack, rejected)) => {
+            rows.retain(|row| {
+                if rejected.binary_search(&row.new).is_err() {
+                    return true;
+                }
+                let name = row.dest.map_or(row.source, |dest| dest.as_bytes());
+                eprintln!(
+                    "warning: rejected {} because shallow roots are not allowed to be updated",
+                    String::from_utf8_lossy(name)
+                );
+                false
+            });
+            pack
+        }
         Err(error) if !bundle || matches!(error.reason(), fori_core::Reason::Unsupported(_)) => return Err(error),
         failure => {
             if let Err(error) = failure {
@@ -658,14 +728,21 @@ fn fetch<H: HashKind>(
             let mut present = Vec::new();
             store.probe(&ids, &mut present)?;
             if present.contains(&false) {
-                let peer = transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?;
+                let peer = match opts.upload.as_deref() {
+                    Some(program) => {
+                        transfer::open_upload(&ctx.repo.config, &ctx.cwd, &remote.url, Some(program), None)?
+                    }
+                    None => transfer::open_remote(&ctx.repo.config, &ctx.cwd, remote)?,
+                };
                 let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
                 tag_pack = receive::fetch(&options, session, None, &*refs, &store, ids.into_iter())?;
             }
             rows.extend(extra);
         }
     }
-    let mut rejected = updates::decide(ctx, &store, &mut rows, empty_tree)?;
+    let mut rows = updates::decide(ctx, &store, rows, empty_tree)?;
+    let mut rejected = rows.iter().any(|r| r.action == Action::Reject);
+    let mut conflicts = std::collections::HashSet::new();
     let mut widths = Vec::new();
     if !opts.quiet && !opts.porcelain && rows.iter().any(|row| matches!(row.action, Action::Advance | Action::Replace))
     {
@@ -691,7 +768,14 @@ fn fetch<H: HashKind>(
     if !(rejected && opts.atomic) {
         // The transaction owns all attempted edits, including failures,
         // for all hook phases. Never replay a rejected or uncertain batch.
-        let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, opts.dry_run, opts.atomic) {
+        let mode = if opts.dry_run {
+            Publication::DryRun
+        } else if opts.atomic {
+            Publication::Atomic
+        } else {
+            Publication::Each
+        };
+        let locked = match updates::publish(ctx, &*refs, action, &rows, &deletions, mode) {
             Ok(paths) => paths,
             Err(error) if opts.atomic => {
                 let fori_core::Reason::Locked(path) = error.reason() else { return Err(error) };
@@ -710,11 +794,10 @@ fn fetch<H: HashKind>(
                         );
                         advised = true;
                     }
-                    let row = rows
-                        .iter_mut()
-                        .find(|r| r.dest.is_some_and(|d| d.as_bytes() == name))
-                        .ok_or_else(|| Error::invalid("unexpected rejected reference"))?;
-                    row.failed = true;
+                    if !rows.iter().any(|r| r.dest.is_some_and(|d| d.as_bytes() == name)) {
+                        return Err(Error::invalid("unexpected rejected reference"));
+                    }
+                    conflicts.insert(name);
                     rejected = true;
                     continue;
                 }
@@ -734,7 +817,7 @@ fn fetch<H: HashKind>(
             if opts.atomic {
                 // REF_TRANSACTION_ERROR_CREATE_EXISTS: report planned rows,
                 // even though FETCH_HEAD remains empty.
-                report(out, &opts, &rows, &remote.url, displayed, &widths);
+                report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
                 return Ok(ExitStatus::Code(253));
             }
             let row = rows
@@ -756,17 +839,19 @@ fn fetch<H: HashKind>(
         updates::remote_head(ctx, &*refs, remote.name, head, follow, out)?;
     }
     if opts.set_upstream && !(opts.atomic && rejected) && !opts.dry_run {
-        let mut merge = rows.iter().filter(|row| row.entry == Entry::Merge);
+        // Git selects ref_map entries with no peer_ref. Mapped rows
+        // (even explicit wildcards) and backfilled tags do not compete.
+        let mut merge = rows.iter().filter(|row| row.dest.is_none());
         if let Some(row) = merge.next()
             && merge.next().is_none()
-            && row.source.starts_with(b"refs/heads/")
+            && (row.source == b"HEAD" || row.source.starts_with(b"refs/heads/"))
             && let Some(branch) = refs.resolve(RefName::new(b"HEAD")?)?.name.strip_prefix(b"refs/heads/")
         {
             crate::config::set_local(ctx, &[b"branch.", branch, b".remote"].concat(), Some(remote.name))?;
             crate::config::set_local(ctx, &[b"branch.", branch, b".merge"].concat(), Some(row.source))?;
         }
     }
-    report(out, &opts, &rows, &remote.url, displayed, &widths);
+    report(out, &opts, &rows, &remote.url, displayed, &widths, &conflicts);
     Ok(if rejected { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
@@ -793,10 +878,11 @@ fn display_url(mut url: &[u8]) -> &[u8] {
 fn report<H: HashKind>(
     out: &mut Vec<u8>,
     opts: &Options,
-    rows: &[Update<'_, H>],
+    rows: &[Decided<'_, H>],
     url: &[u8],
     mut displayed: bool,
     widths: &[usize],
+    conflicts: &std::collections::HashSet<Vec<u8>>,
 ) {
     if opts.quiet {
         return;
@@ -826,7 +912,8 @@ fn report<H: HashKind>(
             continue;
         }
         let dst = row.dest.map_or(b"FETCH_HEAD".as_slice(), |name| name.as_bytes());
-        let flag = if row.failed { b'!' } else { row.action.flag() };
+        let failed = conflicts.contains(dst);
+        let flag = if failed { b'!' } else { row.action.flag() };
         if opts.porcelain {
             porcelain(out, flag, row.old.unwrap_or_else(Id::null), row.new, dst);
         } else {
@@ -873,7 +960,7 @@ fn report<H: HashKind>(
                     &hash_range
                 }
             };
-            if row.failed {
+            if failed {
                 detail = "  (unable to update local ref)";
             }
             let dst = pretty_ref(dst);
@@ -888,7 +975,7 @@ fn report<H: HashKind>(
     }
 }
 
-fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Update<'_, H>], url: &[u8], append: bool) -> Result<()> {
+fn fetch_head<H: HashKind>(ctx: &Context<'_>, rows: &[Decided<'_, H>], url: &[u8], append: bool) -> Result<()> {
     use rustix::fs::OFlags;
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");

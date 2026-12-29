@@ -23,6 +23,7 @@ pub struct Update<'a, H: HashKind> {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Accepted,
+    Missing,
     Rejected(Vec<u8>),
     UnpackFailed(Vec<u8>),
 }
@@ -115,10 +116,7 @@ fn report<H: HashKind>(input: impl Read, changes: &[Update<'_, H>], v2: bool) ->
         start = true;
         *slot = Some(status);
     }
-    let statuses = results
-        .into_iter()
-        .map(|s| s.ok_or_else(|| invalid("remote omitted a push status")))
-        .collect::<io::Result<_>>()?;
+    let statuses = results.into_iter().map(|s| s.unwrap_or(Status::Missing)).collect();
     Ok(Reports { statuses, rewrites })
 }
 
@@ -221,6 +219,10 @@ impl<H: HashKind> Session<H> {
                 if !options.is_empty() {
                     buf.extend_from_slice(b" push-options");
                 }
+                if let Some(sid) = self.caps.client_sid {
+                    buf.extend_from_slice(b" session-id=");
+                    buf.extend_from_slice(sid.as_bytes());
+                }
                 if self.caps.format.is_some() {
                     buf.extend_from_slice(b" object-format=");
                     buf.extend_from_slice(H::FORMAT.name().as_bytes());
@@ -240,6 +242,7 @@ impl<H: HashKind> Session<H> {
         }
         self.upload.send(|out| {
             out.write_all(&commands)?;
+            crate::packet::sent(&commands);
             if changes.iter().any(|c| !c.new.is_null()) {
                 write_pack(out)?;
             }
@@ -298,7 +301,10 @@ mod tests {
         Packet::Data(b"ng refs/heads/b denied\n").encode(&mut wire)?;
         let mut missing = wire.clone();
         Packet::Flush.encode(&mut missing)?;
-        assert!(report(missing.as_slice(), &changes, false).is_err());
+        assert_eq!(
+            report(missing.as_slice(), &changes, false)?.statuses,
+            [Status::Missing, Status::Rejected(b"denied".to_vec())]
+        );
         Packet::Data(b"ok refs/heads/a\n").encode(&mut wire)?;
         assert!(report(wire.as_slice(), &changes, false).is_err());
         Packet::Flush.encode(&mut wire)?;

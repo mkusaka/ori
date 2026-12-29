@@ -279,7 +279,7 @@ def snapshot(git, base, env, algo, raw=False, held=None):
     root = base / 'repo'
     storage = object_path(algo)
     suffix = hashlib.new(algo).digest_size*2-2
-    nested_loose = re.compile(rf'.+/\.git/objects/([0-9a-f]{{2}})/([0-9a-f]{{{suffix}}})')
+    nested_loose = re.compile(rf'.+/\.git/(?:modules/.+/)?objects/([0-9a-f]{{2}})/([0-9a-f]{{{suffix}}})')
     links = {}
     result = {}
     if not raw:
@@ -332,8 +332,12 @@ def snapshot(git, base, env, algo, raw=False, held=None):
                                                    and path.with_suffix('.pack').is_file()):
                     continue
             if not rel.startswith('repo/.git/objects/') and (loose := nested_loose.fullmatch(rel)):
-                result[rel] = mode, loose_object(data, ''.join(loose.groups()), algo)
-                continue
+                # Absorbed modules can have multi-component names. Do not
+                # interpret an arbitrary objects/ directory as a module ODB.
+                gitdir = path.parents[2]
+                if gitdir.name == '.git' or (gitdir/'HEAD').is_file():
+                    result[rel] = mode, loose_object(data, ''.join(loose.groups()), algo)
+                    continue
             if '/reftable/' in rel:
                 rel = TABLE.sub(rb'\1SALT.ref', rel.encode()).decode()
                 if TABLE.fullmatch(os.fsencode(path.name)):

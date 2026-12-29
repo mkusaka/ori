@@ -1,6 +1,6 @@
 //! Local clone never follows a link from an object directory. Check identity
 //! again after linking: the source entry might have changed under us.
-use fori_core::{Error, FileMode, Result, TempFile};
+use fori_core::{Error, FileMode, Lock, Result, TempFile};
 use std::{
     fs::{self, Metadata},
     io,
@@ -50,13 +50,25 @@ pub(crate) fn borrow_objects(sources: &[PathBuf], dst: &Path) -> Result<()> {
     if !metadata(dst)?.is_dir() || !metadata(&info)?.is_dir() {
         return Err(Error::invalid("invalid shared object directory"));
     }
-    let temp = TempFile::new(&info, FileMode::Normal)?;
+    let path = info.join("alternates");
+    let mut lock = Lock::take(&path, FileMode::Normal)?;
+    let original = template_alternates(&path)?;
     let mut seen = std::collections::HashSet::new();
+    // Preserve even repeated template entries. Only newly added sources
+    // are deduplicated (Git odb/source-files.c).
+    for line in original.split_inclusive(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\n").unwrap_or(line);
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        seen.insert(line);
+        lock.write_all(line)
+            .and_then(|()| lock.write_all(b"\n"))
+            .map_err(|e| Error::io("write alternate", &path, e))?;
+    }
     for src in sources {
-        if !seen.insert(src.as_os_str()) {
+        let bytes = src.as_os_str().as_bytes();
+        if !seen.insert(bytes) {
             continue;
         }
-        let bytes = src.as_os_str().as_bytes();
         if !src.is_absolute()
             || bytes.iter().any(|b| matches!(b, b'\r' | b'\n'))
             || !metadata(src)?.is_dir()
@@ -65,12 +77,32 @@ pub(crate) fn borrow_objects(sources: &[PathBuf], dst: &Path) -> Result<()> {
         {
             return Err(Error::invalid("invalid shared object directory"));
         }
-        temp.file()
-            .write_all(bytes)
-            .and_then(|()| temp.file().write_all(b"\n"))
-            .map_err(|e| Error::io("write alternate", &info, e))?;
+        lock.write_all(bytes)
+            .and_then(|()| lock.write_all(b"\n"))
+            .map_err(|e| Error::io("write alternate", &path, e))?;
     }
-    temp.persist_new(&info.join("alternates"))
+    lock.commit()
+}
+
+fn template_alternates(path: &Path) -> Result<Vec<u8>> {
+    use rustix::fs::{Mode, OFlags, open};
+    use std::io::Read;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match open(path, flags, Mode::empty()) {
+        Ok(fd) => fs::File::from(fd),
+        Err(rustix::io::Errno::NOENT) => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("open alternates", path, e.into())),
+    };
+    if !file.metadata().map_err(|e| Error::io("stat", path, e))?.is_file() {
+        return Err(Error::invalid("not a regular alternates file"));
+    }
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes).map_err(|e| Error::io("read alternates", path, e))? > LIMIT as usize
+    {
+        return Err(Error::invalid("oversized template alternates file"));
+    }
+    Ok(bytes)
 }
 
 pub(crate) fn clone_objects(src: &Path, dst: &Path, mut link: bool, require_link: bool) -> Result<()> {

@@ -1,4 +1,7 @@
 //! One client per command. Credentials must never be shared across origins.
+#[path = "http/cookies.rs"]
+mod cookies;
+
 #[derive(Clone, Copy)]
 pub enum Protocol {
     V0,
@@ -51,7 +54,17 @@ pub struct Client<C> {
     post_buffer: usize,
     origin: Option<Uri>,
     proxy: Option<Uri>,
+    proxy_login: Option<hyper::header::HeaderValue>,
     headers: hyper::HeaderMap,
+    auth: Option<Authentication>,
+    cookies: Option<Mutex<cookies::Jar>>,
+    header_limit: Option<Duration>,
+}
+
+struct Authentication {
+    fill: fn(&[u8]) -> io::Result<hyper::header::HeaderValue>,
+    finish: fn(bool) -> io::Result<()>,
+    value: Mutex<Option<hyper::header::HeaderValue>>,
 }
 
 const LARGE_PACKET: usize = 65520;
@@ -103,6 +116,84 @@ type Data = Full<Bytes>;
 enum Sender {
     One(http1::SendRequest<Data>),
     Two(http2::SendRequest<Data>),
+}
+
+fn trace_header(outgoing: bool, first: String, headers: &hyper::HeaderMap) {
+    let mut data = first.into_bytes();
+    data.extend_from_slice(b"\r\n");
+    for (key, value) in headers {
+        let mut upper = true;
+        for byte in key.as_str().bytes() {
+            data.push(if upper { byte.to_ascii_uppercase() } else { byte });
+            upper = byte == b'-';
+        }
+        data.extend_from_slice(b": ");
+        data.extend_from_slice(value.as_bytes());
+        data.extend_from_slice(b"\r\n");
+    }
+    fori_core::trace::curl(outgoing, true, &data);
+}
+
+// Hyper unfolds each continuation with a space. Empty continuations
+// must not introduce extra separators in the helper's wwwauth[] fields.
+fn append_challenge(out: &mut Vec<u8>, line: &[u8]) {
+    let (mut quoted, mut escaped, mut space) = (false, false, false);
+    for &byte in line {
+        if !quoted && matches!(byte, b' ' | b'\t') {
+            space = true;
+            continue;
+        }
+        if space {
+            out.push(b' ');
+            space = false;
+        }
+        if !escaped && byte == b'"' {
+            quoted = !quoted;
+        }
+        escaped = quoted && !escaped && byte == b'\\';
+        out.push(byte);
+    }
+}
+
+// A broken CGI may both mislabel and truncate an RPC. Report framing
+// damage without ever passing data of the wrong media type to the driver.
+async fn bad_rpc(response: Response<Incoming>, deadline: Instant) -> io::Error {
+    use smol::io::AsyncReadExt;
+    let message = "not valid: unexpected smart HTTP content type";
+    let Ok(body) = Body::new(response, deadline) else { return invalid(message) };
+    let mut prefix = Vec::new();
+    let read = async { body.take(65520).read_to_end(&mut prefix).await };
+    if let Ok(n) = or(read, async {
+        Timer::after(Duration::from_secs(1)).await;
+        Err(io::ErrorKind::TimedOut.into())
+    })
+    .await
+        && n > 0
+        && n < 65520
+    {
+        if n < 4 && prefix.iter().all(u8::is_ascii_hexdigit) {
+            return io::Error::other(format!("{message}; {n} bytes of length header were received"));
+        }
+        if let Some(header) = prefix.get(..4).and_then(|s| std::str::from_utf8(s).ok())
+            && let Ok(size) = usize::from_str_radix(header, 16)
+            && size > n
+        {
+            return io::Error::other(format!("{message}; {} bytes of body are still expected", size - n));
+        }
+    }
+    invalid(message)
+}
+
+fn language() -> Option<String> {
+    let locale = ["LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"]
+        .into_iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|v| !v.is_empty())?;
+    let lang = locale.split([':', '.', '@']).next()?.replace('_', "-");
+    if matches!(lang.as_str(), "" | "C" | "POSIX") || !lang.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+        return None;
+    }
+    Some(format!("{lang}, *;q=0.9"))
 }
 
 fn same(a: &Uri, b: &Uri) -> bool {
@@ -176,8 +267,21 @@ where
             post_buffer: 16 * LARGE_PACKET,
             origin: None,
             proxy: None,
+            proxy_login: None,
             headers: hyper::HeaderMap::new(),
+            auth: None,
+            cookies: None,
+            header_limit: None,
         }
+    }
+    pub fn authentication(
+        mut self,
+        fill: fn(&[u8]) -> io::Result<hyper::header::HeaderValue>,
+        finish: fn(bool) -> io::Result<()>,
+        initial: Option<hyper::header::HeaderValue>,
+    ) -> Self {
+        self.auth = Some(Authentication { fill, finish, value: Mutex::new(initial) });
+        self
     }
     pub fn smart(mut self, service: Service, protocol: Protocol) -> Self {
         self.service = service;
@@ -185,8 +289,24 @@ where
         self.strict = true;
         self
     }
+    pub fn cookie_file(mut self, base: &Uri, file: &std::path::Path, save: bool) -> io::Result<Self> {
+        if !file.as_os_str().is_empty() {
+            self.cookies = Some(Mutex::new(cookies::Jar::load(base, file, save)?));
+        }
+        Ok(self)
+    }
+    pub async fn save_cookies(&self) -> io::Result<()> {
+        if let Some(jar) = &self.cookies {
+            jar.lock().await.save()?;
+        }
+        Ok(())
+    }
     pub fn post_buffer(mut self, bytes: usize) -> Self {
         self.post_buffer = bytes.max(LARGE_PACKET);
+        self
+    }
+    pub fn proxy_login(mut self, login: hyper::header::HeaderValue) -> Self {
+        self.proxy_login = Some(login);
         self
     }
     pub fn configure(mut self, base: &Uri, proxy: &[u8], headers: &[Vec<u8>]) -> io::Result<Self> {
@@ -218,14 +338,34 @@ where
                 Ok(Sender::Two(send))
             }
             Version::HTTP_11 => {
-                let (send, conn) = http1::handshake(io).await.map_err(io::Error::other)?;
+                let (send, conn) = http1::Builder::new()
+                    .allow_obsolete_multiline_headers_in_responses(true)
+                    .handshake(io)
+                    .await
+                    .map_err(io::Error::other)?;
                 smol::spawn(conn).detach();
                 Ok(Sender::One(send))
             }
             _ => Err(unsupported("HTTP version")),
         }
     }
+    pub fn header_timeout(mut self, limit: Option<Duration>) -> Self {
+        self.header_limit = limit;
+        self
+    }
     async fn once(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {
+        let transfer = self.exchange(url, op, fresh);
+        if let Some(limit) = self.header_limit {
+            or(transfer, async {
+                Timer::after(limit).await;
+                Err(io::ErrorKind::TimedOut.into())
+            })
+            .await
+        } else {
+            transfer.await
+        }
+    }
+    async fn exchange(&self, url: &Uri, op: &Operation, fresh: bool) -> io::Result<Response<Incoming>> {
         let mut active = self.active.lock().await;
         if fresh
             || !active.as_ref().is_some_and(|(old, sender)| {
@@ -239,12 +379,11 @@ where
             *active = Some((url.clone(), self.open(url).await?));
         }
         let (_, sender) = active.as_mut().ok_or_else(|| invalid("no HTTP connection"))?;
-        let mut builder = Request::builder().header("accept-encoding", "gzip").header("pragma", "no-cache");
-        builder = match self.protocol {
-            Protocol::V0 => builder,
-            Protocol::V1 => builder.header("git-protocol", "version=1"),
-            Protocol::V2 => builder.header("git-protocol", "version=2"),
-        };
+        let mut builder = Request::builder();
+        if matches!(op, Operation::Discovery) {
+            builder = builder.header("accept", "*/*");
+        }
+        builder = builder.header("accept-encoding", "gzip");
         let bytes = match op {
             Operation::Discovery => Bytes::new(),
             Operation::Rpc(bytes) => {
@@ -265,12 +404,44 @@ where
                 }
             }
         };
+        if let Some(lang) = language() {
+            builder = builder.header("accept-language", lang);
+        }
+        if matches!(op, Operation::Discovery) {
+            builder = builder.header("pragma", "no-cache");
+        }
+        builder = match self.protocol {
+            Protocol::V0 => builder,
+            Protocol::V1 => builder.header("git-protocol", "version=1"),
+            Protocol::V2 => builder.header("git-protocol", "version=2"),
+        };
+        if self.proxy.is_some()
+            && let Some(value) = &self.proxy_login
+        {
+            builder = builder.header("proxy-authorization", value);
+        }
         if self.origin.as_ref().is_some_and(|base| same(base, url)) {
+            if let Some(auth) = &self.auth
+                && let Some(value) = auth.value.lock().await.as_ref()
+            {
+                builder = builder.header("authorization", value);
+            }
+            if let Some(cookies) = &self.cookies {
+                let value = cookies.lock().await.header(url)?;
+                if !value.is_empty() {
+                    builder = builder.header("cookie", value);
+                }
+            }
             for (key, value) in &self.headers {
                 builder = builder.header(key, value);
             }
         }
-        let body = Full::new(bytes);
+        if matches!(op, Operation::Rpc(_))
+            && builder.headers_ref().is_some_and(|h| !h.contains_key("transfer-encoding"))
+        {
+            builder = builder.header("content-length", bytes.len());
+        }
+        let body = Full::new(bytes.clone());
         match sender {
             Sender::One(tx) => {
                 let request = builder
@@ -283,7 +454,17 @@ where
                     .body(body)
                     .map_err(io::Error::other)?;
                 tx.ready().await.map_err(io::Error::other)?;
-                tx.send_request(request).await.map_err(io::Error::other)
+                if self.strict {
+                    trace_header(true, format!("{} {} HTTP/1.1", request.method(), request.uri()), request.headers());
+                    for part in bytes.chunks(16384) {
+                        fori_core::trace::curl(true, false, part);
+                    }
+                }
+                let response = tx.send_request(request).await.map_err(io::Error::other)?;
+                if self.strict {
+                    trace_header(false, format!("{:?} {}", response.version(), response.status()), response.headers());
+                }
+                Ok(response)
             }
             Sender::Two(tx) => {
                 let mut tx = tx.clone();
@@ -319,6 +500,13 @@ where
             },
             async {
                 let mut retry = matches!(op, Operation::Discovery);
+                let mut approving = if matches!(op, Operation::Discovery)
+                    && let Some(auth) = &self.auth
+                {
+                    auth.value.lock().await.is_some()
+                } else {
+                    false
+                };
                 for _ in 0..=20 {
                     let response = match self.once(&url, &op, false).await {
                         Err(e) if retry && e.get_ref().is_some_and(|e| e.is::<hyper::Error>()) => {
@@ -327,6 +515,58 @@ where
                         }
                         other => other?,
                     };
+                    if let Some(cookies) = &self.cookies
+                        && self.origin.as_ref().is_some_and(|base| same(base, &url))
+                    {
+                        let mut jar = cookies.lock().await;
+                        for value in response.headers().get_all("set-cookie") {
+                            if let Ok(line) = value.to_str() {
+                                jar.set(&url, line);
+                            }
+                        }
+                    }
+                    if response.status().as_u16() == 401
+                        && let Some(auth) = &self.auth
+                        && self.origin.as_ref().is_some_and(|origin| same(origin, &url))
+                        && !self.headers.contains_key("authorization")
+                    {
+                        let mut value = auth.value.lock().await;
+                        if value.is_some() {
+                            (auth.finish)(false)?;
+                            return Err(io::Error::other("Authentication failed"));
+                        }
+                        let mut challenge = Vec::new();
+                        let mut basic = false;
+                        for line in response.headers().get_all("www-authenticate") {
+                            let line = line.as_bytes().trim_ascii();
+                            basic |= line
+                                .split(u8::is_ascii_whitespace)
+                                .next()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(b"basic"));
+                            if !challenge.is_empty() {
+                                challenge.push(b'\n');
+                            }
+                            append_challenge(&mut challenge, line);
+                        }
+                        if !basic || challenge.len() > 65536 {
+                            return Err(unsupported("expected HTTP Basic challenge"));
+                        }
+                        let path = url.path().rsplit_once('/').map_or("", |(base, _)| base);
+                        let base = if matches!(op, Operation::Discovery) {
+                            path.strip_suffix("/info").unwrap_or(path)
+                        } else {
+                            path
+                        };
+                        let request = [base.as_bytes(), b"\0", &challenge].concat();
+                        if request.len() > 65536 {
+                            return Err(invalid("oversized HTTP challenge"));
+                        }
+                        *value = Some((auth.fill)(&request)?);
+                        drop(value);
+                        approving = true;
+                        *self.active.lock().await = None;
+                        continue;
+                    }
                     if response.status().is_success() {
                         if self.strict {
                             let suffix = match op {
@@ -341,16 +581,29 @@ where
                                 .unwrap_or_default()
                                 .trim();
                             if !media.eq_ignore_ascii_case(&self.service.media(suffix)) {
-                                return Err(invalid("unexpected smart HTTP content type"));
+                                if matches!(op, Operation::Rpc(_)) {
+                                    return Err(bad_rpc(response, deadline).await);
+                                }
+                                return Err(invalid("not valid: unexpected smart HTTP content type"));
                             }
                         }
-                        return Ok((url, Body::new(response, deadline)?));
+                        let body = Body::new(response, deadline)?;
+                        if approving
+                            && let Some(auth) = &self.auth
+                            && self.origin.as_ref().is_some_and(|origin| same(origin, &url))
+                        {
+                            (auth.finish)(true)?;
+                        }
+                        return Ok((url, body));
                     }
                     if !matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308)
                         || self.follow == Follow::Never
                         || (self.follow == Follow::Initial && !matches!(op, Operation::Discovery))
                     {
-                        return Err(io::Error::other(response.status().to_string()));
+                        return Err(io::Error::other(format!(
+                            "The requested URL returned error: {}",
+                            response.status().as_u16()
+                        )));
                     }
                     let location = response
                         .headers()

@@ -52,7 +52,7 @@ struct Settings {
     block_size: usize,
     restart_interval: usize,
     index_objects: bool,
-    sync: bool,
+    sync: Option<fori_core::FsyncMethod>,
     timeout: crate::LockTimeout,
     factor: u8,
     auto_compact: bool,
@@ -64,7 +64,7 @@ impl Default for Settings {
             block_size: 4096,
             restart_interval: 16,
             index_objects: true,
-            sync: false,
+            sync: None,
             timeout: crate::LockTimeout::REFERENCE,
             factor: 2,
             auto_compact: true,
@@ -81,12 +81,9 @@ pub struct Reftable<H: HashKind> {
 
 impl<H: HashKind> Reftable<H> {
     pub fn new(git_dir: impl Into<PathBuf>) -> Self {
-        Self {
-            dir: git_dir.into().join("reftable"),
-            common: None,
-            settings: Settings::default(),
-            cache: Mutex::default(),
-        }
+        let git_dir = git_dir.into();
+        crate::store::opened(&git_dir);
+        Self { dir: git_dir.join("reftable"), common: None, settings: Settings::default(), cache: Mutex::default() }
     }
 
     pub fn with_common_dir(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
@@ -111,8 +108,12 @@ impl<H: HashKind> Reftable<H> {
     }
 
     #[must_use]
-    pub fn with_fsync(mut self, reference: bool) -> Self {
-        self.settings.sync = reference;
+    pub fn with_fsync(self, reference: bool) -> Self {
+        self.with_fsync_method(reference.then(fori_core::FsyncMethod::default))
+    }
+
+    pub fn with_fsync_method(mut self, method: Option<fori_core::FsyncMethod>) -> Self {
+        self.settings.sync = method;
         self
     }
 
@@ -273,7 +274,7 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
         self.batch(query, page)
     }
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
-        self.prepare(tx).map(crate::PreparedUpdate::Table)
+        self.prepare(tx).map(crate::PreparedUpdate::Table).inspect(crate::store::prepared)
     }
     fn reflog(&self, name: RefName<'_>) -> Result<Reflog<H>> {
         self.reflog(name)
@@ -284,9 +285,11 @@ impl<H: HashKind> RefStore<H> for Reftable<H> {
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         if name.is_pseudo() {
             let root = self.dir.parent().ok_or_else(|| Error::invalid("missing git directory"))?;
-            return crate::files::loose(&root.join(crate::files::os(name.as_bytes())?));
+            let value = crate::files::loose(&root.join(crate::files::os(name.as_bytes())?))?;
+            return Ok(crate::store::observed(name, value, false));
         }
-        let (scope, name) = name.split_scope();
-        Ok(self.scoped(scope)?.refs.get(name.as_bytes()).map(|(_, value)| value.clone()))
+        let (scope, bare) = name.split_scope();
+        let value = self.scoped(scope)?.refs.get(bare.as_bytes()).map(|(_, value)| value.clone());
+        Ok(crate::store::observed(name, value, false))
     }
 }

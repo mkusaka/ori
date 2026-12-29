@@ -15,7 +15,7 @@ fn invalid() -> Error {
 fn preferred<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
-    positions: &HashMap<Id<H>, usize>,
+    positions: &HashMap<&Id<H>, usize>,
 ) -> Result<HashSet<u32>> {
     let mut selected = HashSet::new();
     let mut scratch = Vec::new();
@@ -53,7 +53,7 @@ fn preferred<H: HashKind>(
 fn name_cache<H: HashKind>(
     store: &ObjectStore<H>,
     sorted: &[Id<H>],
-    positions: &HashMap<Id<H>, usize>,
+    positions: &HashMap<&Id<H>, usize>,
     roots: impl Iterator<Item = Result<u32>>,
 ) -> Result<Vec<u32>> {
     use crate::pack_objects::name_hash;
@@ -101,7 +101,7 @@ fn name_cache<H: HashKind>(
 
 // MIDX construction inherits name hints, not reachability, from pack
 // bitmaps. Both caches are indexed in their own lexicographic OID order.
-fn inherited<H: HashKind>(packs: &[super::Pack<H>], positions: &HashMap<Id<H>, usize>) -> Result<Vec<u32>> {
+fn inherited<H: HashKind>(packs: &[super::Pack<H>], positions: &HashMap<&Id<H>, usize>) -> Result<Vec<u32>> {
     use std::io::{BufReader, Read, Seek, SeekFrom};
     let mut hashes = vec![0; positions.len()];
     for pack in packs {
@@ -145,6 +145,46 @@ fn inherited<H: HashKind>(packs: &[super::Pack<H>], positions: &HashMap<Id<H>, u
     Ok(hashes)
 }
 
+/// A checksummed bitmap is still untrusted. During the existing topological
+/// sort, compare each claimed membership (bit 0) with the disjunction of
+/// actual incoming reachability (bit 1). All predecessors have been checked
+/// before this row. This proves both absence of extra bits and full closure.
+struct Anchor {
+    root: usize,
+    members: Vec<u8>,
+}
+
+impl Anchor {
+    fn candidate<H: HashKind>(
+        pack: &super::Pack<H>,
+        positions: &HashMap<&Id<H>, usize>,
+        kinds: &[ObjectKind],
+    ) -> Option<Self> {
+        let path = pack.path.with_extension("bitmap");
+        let stamp = super::Stamp::get(&path).ok()??;
+        let (root, mut members) = pack.catalog.bitmap_anchor(&path, |id| positions.get(&id).copied(), kinds.len())?;
+        if !stamp.matches(&path) || kinds.get(root)? != &ObjectKind::Commit {
+            return None;
+        }
+        *members.get_mut(root)? |= 2;
+        Some(Self { root, members })
+    }
+
+    fn check(&mut self, pos: usize, children: &[u32]) -> bool {
+        match self.members.get(pos) {
+            Some(0) => true,
+            Some(3) => {
+                for &child in children {
+                    let Some(slot) = self.members.get_mut(child as usize) else { return false };
+                    *slot |= 2;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Retain the graph in topological order, not the closures. Each batch
 /// replays the same edge ranges using one word of scratch per object.
 pub(crate) struct Bitmaps {
@@ -153,12 +193,34 @@ pub(crate) struct Bitmaps {
     edges: Vec<u32>,
     traversal: Vec<u32>,
     commits: Vec<u32>,
+    anchor: Option<Anchor>,
     lookup: bool,
     hashes: Option<Vec<u32>>,
 }
+enum Source<'a, H: HashKind> {
+    Repack(Option<&'a super::Pack<H>>),
+    Multi(&'a [super::Pack<H>]),
+}
+
 impl Bitmaps {
-    pub(crate) fn prepare<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, ids: &[Id<H>]) -> Result<Self> {
-        Self::build(ctx, store, ids, None)?.ok_or_else(invalid)
+    pub(super) fn prepare<H: HashKind>(
+        ctx: &Context<'_>,
+        store: &ObjectStore<H>,
+        ids: &[Id<H>],
+        old: &[super::Old<H>],
+    ) -> Result<Self> {
+        // Reuse the largest already-verified pack's blob classifications.
+        // Positive hits have no outgoing edges. Misses still read the store.
+        let hint = old.iter().map(|old| &old.pack).max_by_key(|p| p.catalog.count());
+        let current = || hint.is_none_or(super::Pack::verified_unchanged);
+        if !current() {
+            return Err(Error::invalid("bitmap source changed"));
+        }
+        let result = Self::build(ctx, store, ids, Source::Repack(hint))?.ok_or_else(invalid)?;
+        if !current() {
+            return Err(Error::invalid("bitmap source changed"));
+        }
+        Ok(result)
     }
 
     pub(crate) fn for_midx<H: HashKind>(
@@ -167,18 +229,18 @@ impl Bitmaps {
         ids: &[Id<H>],
         packs: &[super::Pack<H>],
     ) -> Result<Option<Self>> {
-        Self::build(ctx, store, ids, Some(packs))
+        Self::build(ctx, store, ids, Source::Multi(packs))
     }
 
     fn build<H: HashKind>(
         ctx: &Context<'_>,
         store: &ObjectStore<H>,
         ids: &[Id<H>],
-        packs: Option<&[super::Pack<H>]>,
+        source: Source<'_, H>,
     ) -> Result<Option<Self>> {
         let mut sorted = ids.to_vec();
         sorted.sort_unstable();
-        let positions = sorted.iter().copied().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
+        let positions = sorted.iter().enumerate().map(|(i, id)| (id, i)).collect::<HashMap<_, _>>();
         if positions.len() != ids.len() || u32::try_from(ids.len()).is_err() {
             return Err(invalid());
         }
@@ -190,7 +252,13 @@ impl Bitmaps {
         let mut scratch = Vec::new();
         let mut candidates = Vec::new();
         for (pos, id) in sorted.iter().enumerate() {
-            let (kind, _) = reader.header(id)?;
+            let kind = if let Source::Repack(Some(pack)) = source
+                && pack.catalog.verified_blob(id)?
+            {
+                ObjectKind::Blob
+            } else {
+                reader.header(id)?.0
+            };
             kinds.push(kind);
             if kind != ObjectKind::Blob {
                 reader.read(id, &mut scratch)?;
@@ -229,7 +297,7 @@ impl Bitmaps {
         candidates.sort_unstable_by_key(|&(time, pos, _)| (std::cmp::Reverse(time), pos));
         let hashes = if !ctx.repo.config.boolean("pack.writebitmaphashcache", true)? {
             None
-        } else if let Some(packs) = packs {
+        } else if let Source::Multi(packs) = source {
             Some(inherited(packs, &positions)?)
         } else {
             let roots = candidates.iter().map(|&(_, pos, _)| {
@@ -237,6 +305,10 @@ impl Bitmaps {
                 edges.get(start).copied().ok_or_else(invalid)
             });
             Some(name_cache(store, &sorted, &positions, roots)?)
+        };
+        let mut anchor = match source {
+            Source::Repack(Some(pack)) if candidates.len() >= 128 => Anchor::candidate(pack, &positions, &kinds),
+            _ => None,
         };
         drop(positions);
         drop(sorted);
@@ -265,7 +337,11 @@ impl Bitmaps {
             traversal.push(pos as u32);
             let start = pos.checked_sub(1).and_then(|i| ends.get(i)).copied().unwrap_or_default();
             let end = *ends.get(pos).ok_or_else(invalid)?;
-            for &child in edges.get(start..end).ok_or_else(invalid)? {
+            let children = edges.get(start..end).ok_or_else(invalid)?;
+            if anchor.as_mut().is_some_and(|hint| !hint.check(pos, children)) {
+                anchor = None;
+            }
+            for &child in children {
                 let child = child as usize;
                 let count = incoming.get_mut(child).ok_or_else(invalid)?;
                 *count = count.checked_sub(1).ok_or_else(invalid)?;
@@ -278,7 +354,7 @@ impl Bitmaps {
             return Err(invalid());
         }
         let lookup = ctx.repo.config.boolean("pack.writebitmaplookuptable", false)?;
-        Ok(Some(Self { kinds, ends, edges, traversal, commits, lookup, hashes }))
+        Ok(Some(Self { kinds, ends, edges, traversal, commits, anchor, lookup, hashes }))
     }
 
     pub(crate) fn encode<H: HashKind>(&self, sum: Id<H>, order: impl Iterator<Item = usize>) -> Result<Vec<u8>> {
@@ -300,12 +376,27 @@ impl Bitmaps {
             for (bit, &row) in batch.iter().enumerate() {
                 *masks.get_mut(offset(row)?).ok_or_else(invalid)? = 1 << bit;
             }
+            let mut inherited = 0;
             for &row in &self.traversal {
-                let mask = *masks.get(offset(row)?).ok_or_else(invalid)?;
+                let pos = row as usize;
+                let slot = masks.get_mut(offset(row)?).ok_or_else(invalid)?;
+                let mut mask = *slot;
+                if let Some(anchor) = &self.anchor {
+                    if pos == anchor.root {
+                        inherited = mask;
+                        continue;
+                    }
+                    // Rows in the old closure follow its root. Inherit the
+                    // root's entire batch at once; only propagate independent
+                    // paths (including tips selected inside that closure).
+                    if inherited != 0 && anchor.members.get(pos) == Some(&3) {
+                        *slot |= inherited;
+                        mask &= !inherited;
+                    }
+                }
                 if mask == 0 {
                     continue;
                 }
-                let pos = row as usize;
                 let start = pos.checked_sub(1).and_then(|i| self.ends.get(i)).copied().unwrap_or_default();
                 let end = *self.ends.get(pos).ok_or_else(invalid)?;
                 for &child in self.edges.get(start..end).ok_or_else(invalid)? {
@@ -320,7 +411,7 @@ impl Bitmaps {
         &self,
         dir: &Path,
         index: &PackIndex<H>,
-        sync: bool,
+        sync: Option<fori_core::FsyncMethod>,
         prior: Option<super::Stamp>,
     ) -> Result<()> {
         let sum = index.checksum();
@@ -333,11 +424,16 @@ impl Bitmaps {
     }
 }
 
-pub(crate) fn install(path: &Path, bytes: &[u8], sync: bool) -> Result<()> {
+pub(crate) fn install(path: &Path, bytes: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<()> {
     stage(path, bytes, sync)?.persist_new(path)
 }
 
-pub(crate) fn replace(path: &Path, bytes: &[u8], sync: bool, stamp: super::Stamp) -> Result<()> {
+pub(crate) fn replace(
+    path: &Path,
+    bytes: &[u8],
+    sync: Option<fori_core::FsyncMethod>,
+    stamp: super::Stamp,
+) -> Result<()> {
     let staged = stage(path, bytes, sync)?;
     if !stamp.matches(path) {
         return Err(Error::invalid("bitmap changed"));
@@ -345,11 +441,46 @@ pub(crate) fn replace(path: &Path, bytes: &[u8], sync: bool, stamp: super::Stamp
     staged.persist(path)
 }
 
-fn stage(path: &Path, bytes: &[u8], sync: bool) -> Result<TempFile> {
+fn stage(path: &Path, bytes: &[u8], sync: Option<fori_core::FsyncMethod>) -> Result<TempFile> {
     let mut file = TempFile::new(path.parent().ok_or_else(invalid)?, FileMode::ReadOnly)?;
     file.write_all(bytes).map_err(|e| Error::io("write bitmap", path, e))?;
-    if sync {
-        fori_core::fsync(file.file()).map_err(|e| Error::io("sync bitmap", path, e))?;
+    if let Some(method) = sync {
+        fori_core::fsync_with(file.file(), method).map_err(|e| Error::io("sync bitmap", path, e))?;
     }
     Ok(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Anchor, Bitmaps};
+    use fori_core::{Id, ObjectKind, Sha1};
+
+    #[test]
+    fn anchor_exact_closure_and_independent_paths() -> fori_core::Result<()> {
+        // A merge (0) reaches the shared ancestor (3) both through the
+        // cached root (1) and through a separate selected parent (2).
+        let graph: [&[u32]; 5] = [&[1, 2], &[3], &[3], &[4], &[]];
+        for wrong in [0, 1, 2, 3, 4] {
+            let mut anchor = Anchor { root: 1, members: vec![0, 3, 0, 1, 1] };
+            anchor.members[wrong] ^= 1;
+            assert!(!graph.iter().enumerate().all(|(i, children)| anchor.check(i, children)));
+        }
+        let mut anchor = Anchor { root: 1, members: vec![0, 3, 0, 1, 1] };
+        assert!(graph.iter().enumerate().all(|(i, children)| anchor.check(i, children)));
+        let mut bitmap = Bitmaps {
+            kinds: vec![ObjectKind::Commit; 5],
+            ends: vec![2, 3, 4, 5, 5],
+            edges: vec![1, 2, 3, 3, 4],
+            traversal: (0..5).collect(),
+            commits: (0..5).collect(),
+            anchor: Some(anchor),
+            lookup: true,
+            hashes: None,
+        };
+        let encode = |bitmap: &Bitmaps| bitmap.encode(Id::<Sha1>::null(), [4, 1, 3, 0, 2].into_iter());
+        let reused = encode(&bitmap)?;
+        bitmap.anchor = None;
+        assert_eq!(reused, encode(&bitmap)?);
+        Ok(())
+    }
 }

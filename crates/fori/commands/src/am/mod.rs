@@ -3,7 +3,10 @@ mod state;
 use crate::{
     Context, ExitStatus,
     apply::MailPatch,
-    effects::{refs, sequence},
+    effects::{
+        hooks::{Hook, Outcome},
+        refs, sequence,
+    },
     mail, output_error, revision,
     stage::{Snapshot, Store},
     working::{LockedIndex, Updates},
@@ -13,11 +16,7 @@ use fori_odb::ObjectStore;
 use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use letter::Letter;
 use state::State;
-use std::{
-    ffi::OsString,
-    io::{self, Read},
-    os::unix::ffi::OsStrExt,
-};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, PartialEq, Default)]
 enum Action {
@@ -33,6 +32,8 @@ enum Action {
 struct Options<'a> {
     action: Action,
     quiet: bool,
+    no_verify: bool,
+    three: Option<bool>,
     files: Vec<&'a OsString>,
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -46,6 +47,14 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--quit" => Action::Quit,
             b"--show-current-patch" | b"--show-current-patch=raw" => Action::Show(false),
             b"--show-current-patch=diff" => Action::Show(true),
+            b"-3" | b"--3way" | b"--no-3way" => {
+                opts.three = Some(arg != "--no-3way");
+                continue;
+            }
+            b"--no-verify" | b"--verify" => {
+                opts.no_verify = arg == "--no-verify";
+                continue;
+            }
             b"--quiet" | b"-q" => {
                 opts.quiet = true;
                 continue;
@@ -60,7 +69,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 continue;
             }
         };
-        if opts.action != Action::Start {
+        if opts.action != Action::Start && opts.action != action {
             return Ok(ExitStatus::Usage);
         }
         opts.action = action;
@@ -73,30 +82,61 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         Format::Sha256 => execute::<Sha256>(ctx, opts),
     }
 }
+// Raw mail, decoded fields and patches coexist until the session is staged.
+const MAIL_BYTES: usize = 64 << 20;
+const MAX_LETTERS: usize = 65_536;
+
 fn input(ctx: &Context<'_>, files: &[&OsString]) -> Result<Vec<Letter>> {
-    if files.iter().any(|file| *file != "-" && ctx.cwd.join(file).is_dir()) {
-        return Err(Error::unsupported("am maildir"));
-    }
+    let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
     let mut letters = Vec::new();
+    let mut append = |raw| -> Result<()> {
+        if letters.len() >= MAX_LETTERS {
+            return Err(Error::invalid("too many am letters"));
+        }
+        letters.try_reserve(1).map_err(|_| Error::invalid("am series allocation"))?;
+        letters.push(Letter::parse(raw)?);
+        Ok(())
+    };
     let stdin = OsString::from("-");
     let default = [&stdin];
     for &file in if files.is_empty() { &default[..] } else { files } {
-        let mut data = Vec::new();
+        let data;
         if file == "-" {
-            io::stdin().lock().read_to_end(&mut data).map_err(|e| Error::io("read mail", "stdin", e))?;
+            data = budget.stdin()?;
         } else {
             let path = ctx.cwd.join(file);
-            data = std::fs::read(&path).map_err(|e| Error::io("read mail", path, e))?;
+            if path.is_dir() {
+                for entry in mail::maildir_paths(&path)? {
+                    let bytes = budget.file(&entry)?;
+                    let mut raw = Vec::with_capacity(bytes.len());
+                    for line in bytes.split_inclusive(|&b| b == b'\n') {
+                        if let Some(body) = line.strip_suffix(b"\r\n") {
+                            raw.extend_from_slice(body);
+                            raw.push(b'\n');
+                        } else {
+                            raw.extend_from_slice(line);
+                        }
+                    }
+                    append(raw)?;
+                }
+                continue;
+            }
+            data = budget.file(&path)?;
+            if data.trim_ascii().is_empty() {
+                return Err(Error::invalid(format!("empty mbox: '{}'", file.to_string_lossy())));
+            }
         }
         for message in mail::messages(&data) {
-            letters.push(Letter::parse(message)?);
+            append(message)?;
         }
     }
     Ok(letters)
 }
 fn config(ctx: &Context<'_>) -> Result<()> {
     let cfg = &ctx.repo.config;
-    if cfg.entries().any(|(_, key, _)| key.starts_with(b"am.") || key.starts_with(b"mailinfo."))
+    if cfg
+        .entries()
+        .any(|(_, key, _)| key.starts_with(b"am.") && key != b"am.threeway" || key.starts_with(b"mailinfo."))
         || cfg.boolean("commit.gpgsign", false)?
         || cfg.get("i18n.commitencoding").is_some_and(|s| !s.eq_ignore_ascii_case(b"utf-8"))
     {
@@ -104,9 +144,7 @@ fn config(ctx: &Context<'_>) -> Result<()> {
     }
     let hooks = fori_repo::Hooks::new(&ctx.repo)?;
     for hook in ["applypatch-msg", "pre-applypatch", "post-applypatch"] {
-        if hooks.find(hook).is_some() || hooks.configured(hook)?.next().is_some() {
-            return Err(Error::unsupported("am hook"));
-        }
+        let _ = hooks.configured(hook)?;
     }
     crate::working::check_write_config(ctx)?;
     refs::log_policy(ctx)?;
@@ -118,7 +156,17 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?.id;
+    // Only remove an empty stray directory; never consume an unknown
+    // sequencer's files or follow a symlink to another state directory.
+    if opts.action == Action::Abort {
+        let _guard = State::lock(ctx, None)?;
+        if std::fs::remove_dir(ctx.repo.layout.git_dir.join("rebase-apply")).is_ok() {
+            return Ok(ExitStatus::Success);
+        }
+    }
     let current = State::find(ctx)?;
+    let three =
+        current.as_ref().map(|s| s.three).or(opts.three).unwrap_or(ctx.repo.config.boolean("am.threeway", false)?);
     let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
     let conflict_advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
     let mut letters = Vec::new();
@@ -131,22 +179,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
                 return Ok(ExitStatus::Success);
             }
             Action::Abort | Action::Quit => {
+                let _guard = State::lock(ctx, Some(state))?;
                 if opts.action == Action::Abort && state.safe(head)? {
                     let original = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id;
-                    let (Some(before), Some(after)) = (head, original) else {
-                        return Err(Error::unsupported("abort am on unborn branch"));
-                    };
+                    if original.is_none() != state.unborn() {
+                        return Err(Error::invalid("am original head is inconsistent"));
+                    }
                     let committer = ctx.repo.config.committer()?;
                     refs::log_policy(ctx)?;
-                    restore(ctx, &objects, after)?;
-                    let edit = Edit {
-                        name: RefName::new(b"HEAD")?,
-                        expected: Expected::Id(before),
-                        change: Change::Set(after),
-                        follow: Follow::Dereference,
-                        message: b"am --abort",
-                    };
-                    refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
+                    restore(ctx, &objects, original)?;
+                    if let Some(before) = head {
+                        let edit = Edit {
+                            name: RefName::new(b"HEAD")?,
+                            expected: Expected::Id(before),
+                            change: original.map_or(Change::Delete, Change::Set),
+                            follow: Follow::Dereference,
+                            message: b"am --abort",
+                        };
+                        refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
+                    }
                 }
                 current.ok_or_else(|| Error::invalid("am state"))?.finish()?;
                 return Ok(ExitStatus::Success);
@@ -157,8 +208,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
             return Err(Error::unsupported("am after moving HEAD"));
         }
         Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut budget = crate::bounded::Budget::new(MAIL_BYTES);
         for n in state.next..=state.last {
-            let mut letter = Letter::parse(state.raw(n)?)?;
+            let raw = state.raw(n)?;
+            budget.charge(raw.len())?;
+            let mut letter = Letter::parse(raw)?;
             if n == state.next && opts.action == Action::Continue {
                 state.resume(&mut letter)?;
             }
@@ -184,18 +238,33 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
     }
     let mut steps = Vec::new();
     for (n, letter) in letters.iter().enumerate() {
-        let patch =
-            if n == 0 && current.is_some() { None } else { Some(MailPatch::check::<H>(ctx, &letter.info.patch)?) };
+        let patch = if n == 0 && current.is_some() {
+            None
+        } else {
+            Some(MailPatch::for_am::<H>(ctx, &letter.info.patch, three)?)
+        };
         steps.push((letter, patch));
+    }
+    let _guard = State::lock(ctx, current.as_ref())?;
+    if refs.resolve(RefName::new(b"HEAD")?)?.id != head {
+        return Err(Error::invalid("HEAD changed while preparing am"));
     }
     let state = if let Some(state) = current {
         state
     } else {
-        let state = State::begin(ctx, head, &letters, opts.quiet)?;
+        let state = State::begin(ctx, head, &letters, opts.quiet, three)?;
         sequence::operation_head(ctx, refs.as_ref(), b"ORIG_HEAD", head)?;
         state
     };
-    let session = Session { state, head, objects: &objects, refs: refs.as_ref(), work_dir_advice, conflict_advice };
+    let session = Session {
+        state,
+        head,
+        objects: &objects,
+        refs: refs.as_ref(),
+        work_dir_advice,
+        conflict_advice,
+        verify: !opts.no_verify,
+    };
     session.play(ctx, steps, opts.action).map_err(|e| match e.reason() {
         Reason::Unsupported(_) => Error::invalid("repository changed during am"),
         _ => e,
@@ -203,8 +272,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<Exit
 }
 // A skip only restores paths. Unlike reset, neither operation replaces
 // ORIG_HEAD or removes another sequencer's state.
-fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Id<H>) -> Result<()> {
-    let tree = revision::tree(objects, target, &mut Vec::new())?;
+fn restore<H: HashKind>(ctx: &Context<'_>, objects: &ObjectStore<H>, target: Option<Id<H>>) -> Result<()> {
+    let tree = match target {
+        Some(id) => revision::tree(objects, id, &mut Vec::new())?,
+        None => fori_core::hash_object(ObjectKind::Tree, b"")?,
+    };
     if !crate::switch::transition(
         ctx,
         objects,
@@ -224,6 +296,7 @@ struct Session<'a, H: HashKind> {
     refs: &'a dyn RefStore<H>,
     work_dir_advice: bool,
     conflict_advice: bool,
+    verify: bool,
 }
 impl<H: HashKind> Session<'_, H> {
     fn play(
@@ -233,14 +306,25 @@ impl<H: HashKind> Session<'_, H> {
         action: Action,
     ) -> Result<ExitStatus> {
         for (letter, patch) in steps {
+            let mut message = std::borrow::Cow::Borrowed(letter.message.as_slice());
             if let Some(patch) = patch {
                 self.state.prepare(ctx, letter)?;
-                if !self.state.quiet {
-                    ctx.line(&[b"Applying: ".as_slice(), letter.subject()].concat())?;
+                if self.verify {
+                    let path = ctx.repo.layout.git_dir.join("rebase-apply/final-commit");
+                    let arg = path.strip_prefix(ctx.root()?).unwrap_or(&path);
+                    match ctx.hook(Hook::ApplyPatchMessage(arg.as_os_str()))? {
+                        Outcome::Veto => return Ok(ExitStatus::Failure),
+                        Outcome::Passed => message = std::borrow::Cow::Owned(self.state.final_message()?),
+                        Outcome::Absent => (),
+                    }
                 }
-                if patch.apply::<H>(ctx)? != ExitStatus::Success {
+                let subject = message.split(|&b| b == b'\n').next().unwrap_or_default();
+                if !self.state.quiet {
+                    ctx.line(&[b"Applying: ".as_slice(), subject].concat())?;
+                }
+                if patch.apply_mail::<H>(ctx, subject)? != ExitStatus::Success {
                     let failed = format!("Patch failed at {:04} ", self.state.next);
-                    ctx.line(&[failed.as_bytes(), letter.subject()].concat())?;
+                    ctx.line(&[failed.as_bytes(), subject].concat())?;
                     // Advice from Git builtin/am.c:die_user_resolve and am_run.
                     if self.work_dir_advice {
                         eprintln!("hint: Use 'git am --show-current-patch=diff' to see the failed patch");
@@ -258,20 +342,23 @@ impl<H: HashKind> Session<'_, H> {
                     return Ok(ExitStatus::Fatal);
                 }
             } else if action == Action::Skip {
-                let head = self.head.ok_or_else(|| Error::invalid("missing am head"))?;
-                restore(ctx, self.objects, head)?;
+                restore(ctx, self.objects, self.head)?;
                 self.state.advance(ctx, self.head)?;
                 continue;
             } else if !self.state.quiet {
                 ctx.line(&[b"Applying: ".as_slice(), letter.subject()].concat())?;
             }
-            self.record(ctx, letter)?;
+            if self.verify && ctx.hook(Hook::PreApplyPatch)? == Outcome::Veto {
+                return Ok(ExitStatus::Failure);
+            }
+            self.record(ctx, letter, &message)?;
+            ctx.hook(Hook::PostApplyPatch)?;
             self.state.advance(ctx, self.head)?;
         }
         self.state.finish()?;
         Ok(ExitStatus::Success)
     }
-    fn record(&mut self, ctx: &Context<'_>, letter: &Letter) -> Result<()> {
+    fn record(&mut self, ctx: &Context<'_>, letter: &Letter, body: &[u8]) -> Result<()> {
         let locked = LockedIndex::<H>::take(ctx)?;
         if locked.base().index.conflicts().next().is_some() {
             return Err(Error::invalid("unmerged paths"));
@@ -290,11 +377,11 @@ impl<H: HashKind> Session<'_, H> {
         if let Some(head) = self.head {
             bytes.extend_from_slice(format!("parent {head}\n").as_bytes());
         }
-        for part in [b"author ".as_slice(), &letter.author, b"\ncommitter ", &committer, b"\n\n", &letter.message] {
+        for part in [b"author ".as_slice(), &letter.author, b"\ncommitter ", &committer, b"\n\n", body] {
             bytes.extend_from_slice(part);
         }
         let id = self.objects.write(ObjectKind::Commit, &bytes)?;
-        let message = [b"am: ".as_slice(), letter.subject()].concat();
+        let message = [b"am: ".as_slice(), body.split(|&b| b == b'\n').next().unwrap_or_default()].concat();
         let edit = Edit {
             name: RefName::new(b"HEAD")?,
             expected: self.head.map_or(Expected::Missing, Expected::Id),

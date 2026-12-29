@@ -44,16 +44,40 @@ impl Mode {
             .write(out)
             .map_err(output_error)
     }
+    pub(crate) fn enabled(self) -> bool {
+        self.enabled
+    }
+    pub(crate) fn print_status(
+        self,
+        lines: &[(&[u8], usize)],
+        out: &mut dyn Write,
+        colour: &[u8],
+        reset: &[u8],
+    ) -> Result<()> {
+        let width = terminal_width().saturating_sub(7);
+        Table { lines, mode: self, indent: b"\t", nl: b"\n", padding: 1, width }
+            .render(out, Some((colour, reset)))
+            .map_err(output_error)
+    }
     fn set(&mut self, input: &[u8]) -> Result<()> {
+        self.parse_mode(input, false)
+    }
+    pub(crate) fn status(&mut self, input: &[u8], explicit: bool) -> Result<()> {
+        self.enabled |= explicit;
+        self.parse_mode(input, true)
+    }
+    fn parse_mode(&mut self, input: &[u8], status: bool) -> Result<()> {
         let mut active = None;
         let mut layout = None;
-        for part in input.split(|b| matches!(b, b' ' | b',')).filter(|s| !s.is_empty()) {
+        let separator = |b: &u8| matches!(b, b' ' | b',') || status && b.is_ascii_whitespace();
+        for part in input.split(separator).filter(|s| !s.is_empty()) {
             match part {
                 b"always" => active = Some(true),
                 b"never" => active = Some(false),
                 b"auto" => active = Some(io::stdout().is_terminal()),
                 b"column" => layout = Some(Layout::Columns),
                 b"row" => layout = Some(Layout::Rows),
+                b"plain" if status => active = Some(false),
                 b"plain" => layout = Some(Layout::Plain),
                 b"dense" => self.dense = true,
                 b"nodense" => self.dense = false,
@@ -62,7 +86,7 @@ impl Mode {
         }
         if let Some(layout) = layout {
             self.layout = layout;
-            self.enabled = true;
+            self.enabled |= !status;
         }
         if let Some(enabled) = active {
             self.enabled = enabled;
@@ -197,6 +221,9 @@ impl Table<'_> {
         widths
     }
     fn write(&self, out: &mut dyn Write) -> io::Result<()> {
+        self.render(out, None)
+    }
+    fn render(&self, out: &mut dyn Write, status: Option<(&[u8], &[u8])>) -> io::Result<()> {
         let count = self.lines.len();
         if count == 0 {
             return Ok(());
@@ -207,17 +234,23 @@ impl Table<'_> {
         let mut rows = count.div_ceil(cols);
         let mut widths = vec![widest; cols];
         if self.mode.dense && self.mode.layout != Layout::Plain {
-            widths = self.widths(rows, cols);
-            while rows > 1 {
-                let next = count.div_ceil(rows - 1);
-                let candidate = self.widths(rows - 1, next);
+            // Status tries one more column; column tries one fewer row.
+            // These differ for partially filled grids, especially in row order.
+            let mut next = Some((rows, cols));
+            while let Some((r, c)) = next {
+                let candidate = self.widths(r, c);
                 let total = candidate.iter().fold(0usize, |sum, n| sum.saturating_add(*n).saturating_add(self.padding));
-                if total > self.width {
+                if total > self.width && (status.is_some() || r != rows) {
                     break;
                 }
-                rows -= 1;
-                cols = next;
+                rows = r;
+                cols = c;
                 widths = candidate;
+                next = if status.is_some() {
+                    (cols < count.min(self.width.div_ceil(2))).then(|| (count.div_ceil(cols + 1), cols + 1))
+                } else {
+                    (rows > 1).then(|| (rows - 1, count.div_ceil(rows - 1)))
+                };
             }
         }
         for y in 0..rows {
@@ -235,7 +268,13 @@ impl Table<'_> {
                     out.write_all(&[b' '; 256][..part])?;
                     gap -= part;
                 }
-                out.write_all(text)?;
+                if let Some((colour, reset)) = status.filter(|(colour, _)| !colour.is_empty()) {
+                    out.write_all(colour)?;
+                    out.write_all(text)?;
+                    out.write_all(reset)?;
+                } else {
+                    out.write_all(text)?;
+                }
                 gap = w.saturating_sub(n).saturating_add(self.padding);
             }
             out.write_all(self.nl)?;

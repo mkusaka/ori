@@ -33,6 +33,7 @@ fn info<H: HashKind>(
     raw: &mut Vec<u8>,
     converted: &mut Vec<u8>,
     opts: &Options,
+    format: &crate::pretty::Format,
 ) -> Result<Info> {
     raw.clear();
     if id.is_null() {
@@ -68,7 +69,7 @@ fn info<H: HashKind>(
         Some(encoding) if !id.is_null() => encoding.convert(Commit::<H>::parse(raw)?.encoding(), raw, converted)?,
         _ => raw.as_slice(),
     };
-    let author = Person::parse(raw, b"author ");
+    let author = format.map.apply(Person::parse(raw, b"author "));
     let mut result = Info { who: Vec::new(), when: Vec::new(), details: Vec::new() };
     if opts.mode == Mode::Normal {
         if opts.email {
@@ -82,7 +83,7 @@ fn info<H: HashKind>(
     } else {
         let details = &mut result.details;
         identity(details, "author", &author)?;
-        identity(details, "committer", &Person::parse(raw, b"committer "))?;
+        identity(details, "committer", &format.map.apply(Person::parse(raw, b"committer ")))?;
         details.extend_from_slice(b"summary ");
         let message = Commit::<H>::parse(raw)?.message().trim_ascii_start();
         details.extend_from_slice(message.split(|&b| b == b'\n').next().unwrap_or_default());
@@ -114,14 +115,20 @@ impl Widths {
         opts: &Options,
         number: usize,
     ) -> Result<()> {
+        let start = out.len();
+        if credit.boundary && !opts.blank_boundary && !opts.annotate {
+            out.push(b'^');
+        }
+        if opts.mark_unblamable && credit.span.marks.unblamable {
+            out.push(b'*');
+        }
+        if opts.mark_ignored && credit.span.marks.ignored {
+            out.push(b'?');
+        }
+        let width = self.hash.saturating_sub(out.len().saturating_sub(start));
         if credit.boundary && opts.blank_boundary {
-            padded(out, b"", self.hash);
+            padded(out, b"", width);
         } else {
-            let mut width = self.hash;
-            if credit.boundary && !opts.annotate {
-                out.push(b'^');
-                width = width.saturating_sub(1);
-            }
             let hash = credit.id.hex();
             out.extend_from_slice(hash.as_bytes().get(..width).unwrap_or(hash.as_bytes()));
         }
@@ -178,6 +185,7 @@ pub(super) fn render<H: HashKind>(
         credits.sort_unstable_by_key(|c| c.span.final_line);
         credits.dedup_by(|right, left| {
             if left.id != right.id
+                || left.span.marks != right.span.marks
                 || left.path != right.path
                 || left.span.source.end != right.span.source.start
                 || left.span.final_line.saturating_add(left.span.source.len()) != right.span.final_line
@@ -189,6 +197,8 @@ pub(super) fn render<H: HashKind>(
         });
     }
     let mut widths = Widths { filename: opts.filename, ..Default::default() };
+    let mut format = crate::pretty::Format::default();
+    format.map.load(ctx)?;
     let mut authors = HashMap::new();
     let mut reader = store.reader();
     let mut raw = Vec::new();
@@ -200,7 +210,7 @@ pub(super) fn render<H: HashKind>(
         use std::collections::hash_map::Entry;
         match authors.entry(c.id) {
             Entry::Vacant(slot) => {
-                let meta = info(&mut reader, c.id, &mut raw, &mut converted, opts)?;
+                let meta = info(&mut reader, c.id, &mut raw, &mut converted, opts, &format)?;
                 widths.name = widths.name.max(meta.who.len());
                 slot.insert((meta, Some(c.path.as_ref())));
             }
@@ -220,7 +230,15 @@ pub(super) fn render<H: HashKind>(
         let mut lengths = vec![0; ids.len()];
         store.abbreviations(&ids, revision::minimum(&ctx.repo.config, store)?, &mut lengths)?;
         let full = Id::<H>::null().hex().as_bytes().len();
-        let extra = usize::from(!opts.annotate && !opts.blank_boundary && credits.iter().any(|c| c.boundary));
+        let extra = credits
+            .iter()
+            .map(|c| {
+                usize::from(!opts.annotate && !opts.blank_boundary && c.boundary)
+                    + usize::from(opts.mark_unblamable && c.span.marks.unblamable)
+                    + usize::from(opts.mark_ignored && c.span.marks.ignored)
+            })
+            .max()
+            .unwrap_or(0);
         widths.hash =
             if opts.long { full } else { lengths.into_iter().max().unwrap_or(0).saturating_add(extra).min(full) };
     }
@@ -247,6 +265,12 @@ pub(super) fn render<H: HashKind>(
                 }
                 if opts.mode == Mode::Incremental {
                     break;
+                }
+                if opts.mark_unblamable && c.span.marks.unblamable {
+                    out.extend_from_slice(b"unblamable\n");
+                }
+                if opts.mark_ignored && c.span.marks.ignored {
+                    out.extend_from_slice(b"ignored\n");
                 }
                 out.push(b'\t');
             }

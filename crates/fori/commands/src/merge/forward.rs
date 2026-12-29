@@ -13,14 +13,14 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    pull(ctx, args, b"")
+    pull(ctx, args, b"", false)
 }
 
-pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8]) -> Result<ExitStatus> {
+pub(crate) fn pull(ctx: &mut Context<'_>, args: &[OsString], action: &[u8], recursive: bool) -> Result<ExitStatus> {
     let action = (!action.is_empty()).then_some(action);
     match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, action),
-        Format::Sha256 => execute::<Sha256>(ctx, args, action),
+        Format::Sha1 => execute::<Sha1>(ctx, args, action, recursive),
+        Format::Sha256 => execute::<Sha256>(ctx, args, action, recursive),
     }
 }
 
@@ -45,8 +45,8 @@ pub(crate) fn preflight_pull(ctx: &Context<'_>, args: &[OsString]) -> Result<()>
     }
     crate::rerere::enabled(ctx)?;
     match ctx.repo.layout.format {
-        Format::Sha1 => check_index::<Sha1>(ctx, false).map(|_| ()),
-        Format::Sha256 => check_index::<Sha256>(ctx, false).map(|_| ()),
+        Format::Sha1 => check_index::<Sha1>(ctx, false, true).map(|_| ()),
+        Format::Sha256 => check_index::<Sha256>(ctx, false, true).map(|_| ()),
     }
 }
 
@@ -75,13 +75,11 @@ fn failed_strategy<H: HashKind>(
     Ok(ExitStatus::Code(2))
 }
 
-fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<(Id<H>, Vec<u8>)> {
-    let path = ctx.repo.layout.git_dir.join("FETCH_HEAD");
-    if !path.symlink_metadata().map_err(|e| Error::io("stat", &path, e))?.is_file() {
-        return Err(Error::invalid("invalid FETCH_HEAD"));
-    }
-    let raw = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
-    let mut selected = None;
+mod octopus;
+type Fetched<H> = Vec<(Id<H>, Vec<u8>)>;
+fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<Fetched<H>> {
+    let raw = crate::bounded::fetch_head(ctx)?;
+    let mut selected = Vec::new();
     for line in raw.split(|b| *b == b'\n').filter(|s| !s.is_empty()) {
         let mut fields = line.splitn(3, |b| *b == b'\t');
         let id = Id::parse(fields.next().unwrap_or_default())?;
@@ -91,11 +89,15 @@ fn fetched<H: HashKind>(ctx: &Context<'_>) -> Result<(Id<H>, Vec<u8>)> {
             _ => return Err(Error::invalid("malformed FETCH_HEAD")),
         }
         let description = fields.next().ok_or_else(|| Error::invalid("missing FETCH_HEAD description"))?;
-        if selected.replace((id, description.to_vec())).is_some() {
-            return Err(Error::unsupported("octopus merge"));
+        if selected.len() >= 64 {
+            return Err(Error::unsupported("more than 64 octopus heads"));
         }
+        selected.push((id, description.to_vec()));
     }
-    selected.ok_or_else(|| Error::invalid("no merge head in FETCH_HEAD"))
+    if selected.is_empty() {
+        return Err(Error::invalid("no merge head in FETCH_HEAD"));
+    }
+    Ok(selected)
 }
 
 fn unknown<H: HashKind>(store: &dyn fori_refs::RefStore<H>, name: &[u8]) -> Result<ExitStatus> {
@@ -132,7 +134,7 @@ fn original<H: HashKind>(ctx: &Context<'_>, store: &dyn fori_refs::RefStore<H>, 
     refs::publish(ctx, store, &[edit], false)
 }
 
-fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snapshot<H>> {
+fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool, checked_recursion: bool) -> Result<stage::Snapshot<H>> {
     let layout = &ctx.repo.layout;
     if !pull && refs::store::<H>(ctx)?.resolve(RefName::new(b"MERGE_AUTOSTASH")?)?.id.is_some() {
         return Err(Error::unsupported("operation in progress"));
@@ -159,10 +161,15 @@ fn check_index<H: HashKind>(ctx: &Context<'_>, pull: bool) -> Result<stage::Snap
             return Err(Error::unsupported("operation in progress"));
         }
     }
-    super::preflight::index(ctx, &snapshot.index)?;
+    super::preflight::checked_index(ctx, &snapshot.index, checked_recursion)?;
     Ok(snapshot)
 }
-fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option<&[u8]>) -> Result<ExitStatus> {
+fn execute<H: HashKind>(
+    ctx: &mut Context<'_>,
+    args: &[OsString],
+    action: Option<&[u8]>,
+    recursive: bool,
+) -> Result<ExitStatus> {
     let store = refs::store::<H>(ctx)?;
     let head = RefName::new(b"HEAD")?;
     let resolved = store.resolve(head)?;
@@ -211,15 +218,36 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     if rerere && opts.rerere_auto == Some(true) {
         crate::working::check_write_config(ctx)?;
     }
-    let hex;
-    if opts.name == b"FETCH_HEAD" {
-        let (id, description) = fetched::<H>(ctx)?;
-        hex = id.hex();
-        opts.name = hex.as_bytes();
-        opts.fetched = Some(description);
-    }
-    let name = opts.name;
     let objects = ctx.objects::<H>()?;
+    let mut tips = if opts.name == b"FETCH_HEAD" { fetched::<H>(ctx)? } else { Vec::new() };
+    let hex;
+    let action_text;
+    let group = if tips.len() > 1 || !opts.other.is_empty() {
+        if recursive || (!tips.is_empty() && !opts.other.is_empty()) {
+            return Err(Error::unsupported("recursive or mixed FETCH_HEAD octopus"));
+        }
+        let before = resolved.id.ok_or_else(|| Error::invalid("Cannot merge multiple branches into empty head."))?;
+        let group = octopus::group(ctx, &objects, before, &resolved.name, &opts, tips)?;
+        if opts.action.is_none() {
+            action_text = [b"merge".as_slice(), opts.name]
+                .into_iter()
+                .chain(opts.other.iter().copied())
+                .collect::<Vec<_>>()
+                .join(&b' ');
+            opts.action = Some(&action_text);
+        }
+        hex = group.heads.first().ok_or_else(|| Error::invalid("empty merge"))?.hex();
+        opts.name = hex.as_bytes();
+        Some(group)
+    } else {
+        if let Some((id, description)) = tips.pop() {
+            hex = id.hex();
+            opts.name = hex.as_bytes();
+            opts.fetched = Some(description);
+        }
+        None
+    };
+    let name = opts.name;
     if resolved.id.is_none() {
         if opts.squash {
             return Err(Error::invalid("Squash commit into empty head not supported yet"));
@@ -248,7 +276,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     if opts.verify_signatures {
         crate::signature::check_verification(ctx)?;
     }
-    let snapshot = check_index::<H>(ctx, action.is_some())?;
+    let snapshot = check_index::<H>(ctx, action.is_some(), action.is_some())?;
     let Some(before) = resolved.id else {
         // builtin/merge.c:read_empty uses read-tree -m -u from the empty
         // tree. It does not write ORIG_HEAD or run the post-merge hook.
@@ -279,12 +307,25 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         return Ok(ExitStatus::Success);
     };
     let mut graph = ranges::history(ctx, &objects)?;
+    let pull_root = recursive.then(|| ctx.root().map(std::path::Path::to_owned)).transpose()?;
+    let children = pull_root.as_deref().map(|root| switch::nested::Pull::new(root, action.unwrap_or(b"pull")));
     if graph.is_ancestor(next, before)? {
+        if let Some(report) = &children {
+            let tree = crate::revision::tree(&objects, before, &mut Vec::new())?;
+            if !report.apply(ctx, &objects, tree, tree)? {
+                return Ok(ExitStatus::Failure);
+            }
+        }
         original(ctx, &*store, before)?;
         if !opts.quiet {
             ctx.line(if opts.squash { b"Already up to date. (nothing to squash)" } else { b"Already up to date." })?;
         }
         sequence::finish_merge(ctx, &*store)?;
+        if !opts.quiet
+            && let Some(report) = children
+        {
+            ctx.out.write_all(&report.output()).map_err(crate::output_error)?;
+        }
         return Ok(ExitStatus::Success);
     }
     if source.id != next && opts.ff != FastForward::Only && super::describe::throwaway(&*store, &objects, source.id)? {
@@ -292,9 +333,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     }
     let mut scratch = Vec::new();
     let old = revision::tree(&objects, before, &mut scratch)?;
-    let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, next)).transpose()?;
+    let octopus = group.is_some();
+    let heads = group.as_ref().map_or(std::slice::from_ref(&next), |group| group.heads.as_slice());
+    let squash = opts.squash.then(|| super::squash::message(ctx, &objects, before, heads)).transpose()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
-    if opts.ff == FastForward::Never || !graph.is_ancestor(before, next)? {
+    if octopus || opts.ff == FastForward::Never || !graph.is_ancestor(before, next)? {
         let bases = graph.merge_bases(before, &[next])?;
         if !opts.unrelated && bases.is_empty() {
             super::verify::tip(ctx, &objects, &opts, next)?;
@@ -311,10 +354,19 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             }
             return Err(Error::invalid("Not possible to fast-forward, aborting."));
         }
-        let (source, mut message) =
+        let (mut source, mut message) =
             super::describe::describe(ctx, &objects, &opts, &resolved.name, before, next, source)?;
+        if let Some(group) = group {
+            for &tip in group.heads.iter().skip(1) {
+                super::verify::tip(ctx, &objects, &opts, tip)?;
+            }
+            source.heads = group.heads;
+            message = group.title;
+        }
         let strategy = fori_diff::merge::Options { labels: [b"", b"HEAD", name], ..opts.strategy };
-        let (merged, label) = if opts.ours {
+        let (merged, label) = if octopus {
+            (octopus::fold(ctx, &objects, &snapshot.index, before, old, &source.heads, &opts)?, Vec::new())
+        } else if opts.ours {
             if !fori_diff::merge::staged_paths(&stage::Store(&objects), old, &snapshot.index)?.is_empty() {
                 return Err(Error::unsupported("ours strategy with staged changes"));
             }
@@ -432,7 +484,9 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
             let Some(id) = super::commit::record(ctx, &objects, &opts, (before, source), merged.root, &message)? else {
                 return Ok(ExitStatus::Failure);
             };
-            let report = if opts.ours {
+            let report = if octopus {
+                b"Merge made by the 'octopus' strategy.".as_slice()
+            } else if opts.ours {
                 b"Merge made by the 'ours' strategy.".as_slice()
             } else if opts.recursive {
                 b"Merge made by the 'recursive' strategy.".as_slice()
@@ -452,7 +506,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
                 sequence::state(ctx, "MERGE_MSG", &message)?;
             }
         } else {
-            sequence::pending_merge(ctx, source.head, opts.ff == FastForward::Never, &message)?;
+            sequence::pending_merge(ctx, &source.heads, opts.ff == FastForward::Never, &message)?;
         }
         if clean {
             eprintln!("Automatic merge went well; stopped before committing as requested");
@@ -495,7 +549,12 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
     let saved = if autostash { Saved::create(ctx, &objects, before)? } else { None };
     // Git passes this flag to checkout_fast_forward, but ort always
     // allows replacement of ignored files on a divergent merge.
-    if !switch::fast_forward(ctx, &objects, Some(old), target, opts.preserve_ignored)? {
+    let applied = if let Some(report) = &children {
+        report.apply(ctx, &objects, old, target)?
+    } else {
+        switch::fast_forward(ctx, &objects, Some(old), target, opts.preserve_ignored)?
+    };
+    if !applied {
         if let Some(saved) = saved {
             saved.apply(ctx)?;
         }
@@ -518,6 +577,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Option
         return Ok(ExitStatus::Success);
     }
     finish(ctx, &*store, &opts, before, next, text, &stats)?;
+    if !opts.quiet
+        && let Some(report) = children
+    {
+        ctx.out.write_all(&report.output()).map_err(crate::output_error)?;
+    }
     if saved.is_some() {
         super::restore::Restore::from_ref(ctx, &objects, &*store, target)?;
     }

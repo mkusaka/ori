@@ -14,14 +14,19 @@ pub(crate) struct Palette {
 
 impl Context<'_> {
     pub(crate) fn colour(&self, group: &str) -> Result<Palette> {
-        let config = &self.repo.config;
+        Palette::configured(&self.repo.config, group, self.paging)
+    }
+}
+impl Palette {
+    pub(crate) fn configured(config: &fori_repo::Config, group: &str, paging: bool) -> Result<Self> {
         let key = format!("color.{group}");
         let pager = env::var_os("GIT_PAGER_IN_USE")
             .is_some_and(|v| fori_repo::config_boolean(Some(v.as_encoded_bytes())).unwrap_or(false));
-        let automatic = ((!self.paging && std::io::stdout().is_terminal())
-            || (self.paging || pager) && config.boolean("color.pager", true)?)
+        let automatic = ((!paging && std::io::stdout().is_terminal())
+            || (paging || pager) && config.boolean("color.pager", true)?)
             && env::var_os("TERM").is_some_and(|term| term != "dumb");
-        let enabled = match config.raw(&key).or_else(|| config.raw("color.ui")) {
+        let group_value = config.raw(&key).or_else(|| if group == "diff" { config.raw("diff.color") } else { None });
+        let enabled = match group_value.or_else(|| config.raw("color.ui")) {
             None => automatic,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"always") => true,
             Some(Some(v)) if v.eq_ignore_ascii_case(b"never") => false,

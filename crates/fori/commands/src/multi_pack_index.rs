@@ -30,7 +30,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             value if value.starts_with(b"--object-dir=") => {
                 dir = ctx.cwd.join(OsStr::from_bytes(value.strip_prefix(b"--object-dir=").unwrap_or_default()));
             }
-            b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => action = Some(arg.as_bytes()),
+            b"write" | b"verify" | b"expire" | b"repack" if action.is_none() => {
+                fori_core::trace::mode(&arg.to_string_lossy());
+                action = Some(arg.as_bytes());
+            }
             b"--no-incremental" if action == Some(b"write") => (),
             value if action == Some(b"repack") && (value == b"--batch-size" || value.starts_with(b"--batch-size=")) => {
                 let Some(raw) = value.strip_prefix(b"--batch-size=").or_else(|| args.next().map(|s| s.as_bytes()))
@@ -400,7 +403,7 @@ pub(super) struct Writer {
     pub(super) bitmap: Option<Bitmaps>,
     old_bitmap: Option<(std::path::PathBuf, Stamp)>,
     version: u8,
-    sync: bool,
+    sync: Option<fori_core::FsyncMethod>,
 }
 impl Writer {
     pub(super) fn capture_bitmap<H: HashKind>(
@@ -472,7 +475,15 @@ impl Writer {
         if !matches!(version, 1 | 2) {
             return Err(Error::invalid("unknown MIDX version"));
         }
-        Ok(Self { path, chain, prior, version, bitmap: None, old_bitmap: None, sync: storage.fsync_pack_metadata })
+        Ok(Self {
+            path,
+            chain,
+            prior,
+            version,
+            bitmap: None,
+            old_bitmap: None,
+            sync: storage.fsync_pack_metadata.then_some(storage.fsync_method),
+        })
     }
     pub(super) fn publish<H: HashKind>(self, packs: &[Pack<H>], preferred: Option<&[u8]>) -> Result<Stamp> {
         self.publish_index(packs, preferred, None)
@@ -519,8 +530,8 @@ impl Writer {
             return Ok(stamp);
         }
         lock.write_all(&bytes).map_err(|e| Error::io("write", &path, e))?;
-        if sync {
-            fori_core::fsync(lock.file()).map_err(|e| Error::io("sync", &path, e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync", &path, e))?;
         }
         if Stamp::get(&path)? != prior || Stamp::get(&chain)?.is_some() || !packs.iter().all(|p| p.unchanged()) {
             return Err(Error::invalid("pack directory changed while writing multi-pack-index"));
@@ -762,10 +773,7 @@ fn maintain<H: HashKind>(
     }
     let published = writer.publish(&retained, None)?;
     for entry in old {
-        if !retained.iter().all(Pack::verified_unchanged) {
-            return Err(Error::invalid("remaining packs changed during expiry"));
-        }
-        entry.retire(&pack_dir, Some(published))?;
+        entry.retire(repack::ReplacementProof::Retained { packs: &retained, published })?;
     }
     Ok(ExitStatus::Success)
 }

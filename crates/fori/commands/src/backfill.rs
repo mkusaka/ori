@@ -12,7 +12,7 @@ use fori_diff::TreeIter;
 use fori_history::{Commit, Need, Options, Page};
 use fori_odb::ObjectStore;
 use fori_repo::Pathspec;
-use std::{collections::HashSet, ffi::OsString, os::unix::ffi::OsStrExt};
+use std::{collections::HashSet, ffi::OsString, io::Read, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match ctx.repo.layout.format {
@@ -27,6 +27,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     let mut edges = true;
     let mut options = Options::default();
     let mut revisions = Vec::new();
+    let mut stdin = false;
+    let mut input = Vec::new();
     let mut args = args.iter();
     for arg in args.by_ref() {
         match arg.as_bytes() {
@@ -37,6 +39,8 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
             b"--no-include-edges" => edges = false,
             b"--first-parent" => options.first_parent = true,
             b"--objects" => (),
+            b"--stdin" if stdin => return Err(Error::invalid("duplicate --stdin")),
+            b"--stdin" => stdin = true,
             a if a.starts_with(b"--filter=blob:limit=") => {
                 return Err(Error::invalid("cannot backfill with blob size limits"));
             }
@@ -73,6 +77,20 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
     let mut range = ranges::Range::default();
+    if stdin {
+        const LIMIT: u64 = 1 << 20;
+        std::io::stdin().lock().take(LIMIT + 1).read_to_end(&mut input).map_err(|e| Error::io("read", "stdin", e))?;
+        if input.len() as u64 > LIMIT {
+            return Err(Error::unsupported("backfill revision input over 1 MiB"));
+        }
+        for line in input.split_inclusive(|&c| c == b'\n') {
+            let rev = line.strip_suffix(b"\n").unwrap_or(line);
+            if rev.is_empty() || rev.starts_with(b"-") || rev.contains(&0) || rev.ends_with(b"\r") {
+                return Err(Error::unsupported("backfill expects one revision per line"));
+            }
+            revisions.push(rev);
+        }
+    }
     if revisions.is_empty() {
         revisions.push(b"HEAD");
     }
@@ -117,10 +135,18 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
         trees: HashSet::new(),
         path: Vec::new(),
         filtered: sparse || !args.as_slice().is_empty(),
+        traced: (std::env::var_os("GIT_TRACE2_EVENT").is_some()
+            || std::env::var_os("GIT_TRACE2_PERF").is_some()
+            || config.raw("trace2.eventtarget").is_some()
+            || config.raw("trace2.perftarget").is_some())
+        .then(|| (HashSet::new(), 64 * 1024 * 1024)),
         remaining: 16_000_000,
     };
     for root in roots {
         scan.visit(root, 0)?;
+    }
+    if let Some((paths, _)) = scan.traced {
+        fori_core::trace::number("path-walk", "paths", paths.len());
     }
     let mut ids: Vec<_> = scan.blobs.into_iter().collect();
     let mut present = Vec::new();
@@ -154,6 +180,7 @@ fn execute<H: HashKind>(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStat
     ids.sort_unstable();
     let peer = transfer::open_remote(config, ctx.repo.layout.worktree.as_deref().unwrap_or(&ctx.cwd), &remote)?;
     let session = peer.list::<H>(|_| Ok(())).map_err(transfer::transport_error)?;
+    fori_core::trace::number("promisor", "fetch_count", ids.len());
     let _pack = receive::fetch(&opts, session, None, &*refs, &store, ids.into_iter())?;
     Ok(ExitStatus::Success)
 }
@@ -166,10 +193,27 @@ struct Scan<'a, H: HashKind> {
     trees: HashSet<Id<H>>,
     path: Vec<u8>,
     filtered: bool,
+    traced: Option<(HashSet<Vec<u8>>, usize)>,
     remaining: usize,
 }
 impl<H: HashKind> Scan<'_, H> {
+    // Count each path once across revisions, including the root directory.
+    fn record_path(&mut self) {
+        if let Some((paths, budget)) = &mut self.traced
+            && !paths.contains(self.path.as_slice())
+        {
+            // Omit the metric rather than retaining arbitrarily many names.
+            let Some(left) = budget.checked_sub(self.path.len().saturating_add(64)) else {
+                self.traced = None;
+                return;
+            };
+            *budget = left;
+            paths.insert(self.path.clone());
+        }
+    }
+
     fn visit(&mut self, id: Id<H>, depth: u8) -> Result<()> {
+        self.record_path();
         if !self.filtered && !self.trees.insert(id) {
             return Ok(());
         }
@@ -191,11 +235,14 @@ impl<H: HashKind> Scan<'_, H> {
                 0o160000 => (),
                 0o040000 => {
                     self.path.push(b'/');
-                    self.visit(row.item.id, depth + 1)?;
+                    if self.rules.as_ref().is_none_or(|r| r.descend(&self.path)) {
+                        self.visit(row.item.id, depth + 1)?;
+                    }
                 }
                 _ if self.rules.as_ref().is_none_or(|r| r.includes(&self.path))
                     && self.paths.matches(&self.path, None)? =>
                 {
+                    self.record_path();
                     self.blobs.insert(row.item.id);
                 }
                 _ => (),

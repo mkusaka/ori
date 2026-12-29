@@ -130,7 +130,7 @@ enum Purpose {
 }
 pub(super) struct Resolution<H: HashKind> {
     purpose: Purpose,
-    parent: Id<H>,
+    parent: Option<Id<H>>,
     second: Option<Id<H>>,
     pub tree: Id<H>,
     author: Vec<u8>,
@@ -158,7 +158,7 @@ impl<H: HashKind> Resolution<H> {
             commit.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
         let (parent, purpose) = if amend.is_some() {
             let mut parents = commit.parents();
-            let parent = parents.next().ok_or_else(|| Error::unsupported("root amendment"))?;
+            let parent = parents.next();
             if parents.next().is_some() {
                 return Err(Error::unsupported("merge amendment"));
             }
@@ -169,7 +169,7 @@ impl<H: HashKind> Resolution<H> {
             };
             (parent, purpose)
         } else {
-            (ready.tip, Purpose::Continue)
+            (Some(ready.tip), Purpose::Continue)
         };
         let mut template = required("message")?;
         if amend.is_some() {
@@ -191,7 +191,7 @@ impl<H: HashKind> Resolution<H> {
         let base = Commit::<H>::parse(&raw)?;
         let author =
             base.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("missing author"))?.to_vec();
-        let parent = base.parents().next().ok_or_else(|| Error::invalid("cannot amend root in rebase"))?;
+        let parent = base.parents().next();
         use super::fold::Mode;
         let (template, purpose) = if let Some((Mode::CombinedSquash, text)) = squash {
             (text.to_vec(), Purpose::Squash)
@@ -228,8 +228,7 @@ impl<H: HashKind> Resolution<H> {
         };
         let second = base.parents().nth(1);
         let edit = Self { tree, author, template, purpose, parent, second }.describe(ctx, machine, position)?;
-        let old = revision::tree(machine.objects, parent, &mut Vec::new())?;
-        edit.commit(ctx, machine, Ready { tip: head, tree: old })
+        edit.commit(ctx, machine, Ready { tip: head, tree: base.tree })
     }
     fn describe(self, ctx: &Context<'_>, machine: &Replay<'_, H>, position: Position<'_, H>) -> Result<Self> {
         let Position { branch, onto, journal, completed } = position;
@@ -295,34 +294,31 @@ impl<H: HashKind> Resolution<H> {
         before: Ready<H>,
     ) -> Result<Option<Id<H>>> {
         let old = if self.second.is_some() {
-            self.tree
-        } else if matches!(self.purpose, Purpose::ContinueEdit | Purpose::ContinueFold) {
-            revision::tree(machine.objects, self.parent, &mut Vec::new())?
+            Some(self.tree)
+        } else if self.purpose == Purpose::Continue {
+            Some(before.tree)
         } else {
-            before.tree
+            self.parent.map(|id| revision::tree(machine.objects, id, &mut Vec::new())).transpose()?
         };
         let candidate = commit::prepare(ctx, machine.objects, false)?;
         if candidate.tree != self.tree {
             return Err(Error::invalid("index changed during rebase"));
         }
         ctx.author_env = Some(commit::author_environment(&self.author)?);
-        state::state(ctx, "COMMIT_EDITMSG", &self.template)?;
-        let file = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
-        let arg = file.strip_prefix(ctx.root()?).unwrap_or(&file).as_os_str();
-        if ctx.hook(Hook::PrepareMessage(&ctx.repo.layout.index_file, arg))? == Outcome::Veto {
+        let draft = crate::effects::message::Message::replay(ctx, &self.template)?;
+        if draft.prepare(ctx)? == Outcome::Veto {
             return Ok(None);
         }
-        let raw = std::fs::read(&file).map_err(|e| Error::io("read", &file, e))?;
-        let edited = editor::edit(ctx, "COMMIT_EDITMSG", &raw)?;
+        let edited = draft.edit(ctx, &draft.read()?)?;
         let mut text = Vec::new();
         editor::strip(&edited, Some(b"#"), &mut text);
         if text.is_empty() {
             return Ok(None);
         }
         let title = message::subject(&text);
-        let parents: &[Id<H>] = match self.second {
-            Some(other) => &[self.parent, other],
-            None => &[self.parent],
+        let parents: &[Id<H>] = match (self.parent, self.second) {
+            (Some(first), Some(other)) => &[first, other],
+            _ => self.parent.as_slice(),
         };
         let id = record::write(ctx, machine.objects, self.tree, parents, &self.author, &text)?;
         let action: &[u8] = match self.purpose {

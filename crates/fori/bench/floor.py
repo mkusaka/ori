@@ -132,6 +132,22 @@ def semantics(programs):
         row = {
             "named_home": probe.returncode == 0 and probe.stdout == expected,
         }
+        # A local passwd hit can avoid the dynamic NSS modules consulted
+        # on a miss. Reject signals as well as false-positive expansions.
+        missing = sp.run(
+            [
+                exe,
+                "-c",
+                "core.hooksPath=~fori-no-such-user/probe",
+                "rev-parse",
+                "--git-path",
+                "hooks",
+            ],
+            capture_output=True,
+        )
+        row["unknown_account"] = missing.returncode == 128 and not missing.stdout
+        if not row["unknown_account"]:
+            print(f"{name}: missing account exit {missing.returncode}, expected 128")
         for lang in ["C", "C.UTF-8" if bench.LINUX else "en_US.UTF-8"]:
             probe = sp.run(
                 [exe, "grep", "--no-index", "-F", "café", "--", "utf-fixture"],

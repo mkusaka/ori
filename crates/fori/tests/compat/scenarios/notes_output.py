@@ -1,6 +1,30 @@
 from . import seed, step
 
 
+def highlighting(r):
+    seed(r)
+    r.write('a', b'first\n \tmixed  \n\n')
+    yield step('diff', '--check')
+    yield step('diff', '--check', '--exit-code')
+    yield step('diff', '--color', '--ws-error-highlight=all')
+    r.write('a', b'first\n  moved text with at least twenty letters\n')
+    r.setup('commit', '-qam', 'origin')
+    r.write('a', b'first\n')
+    r.write('dest', b'  moved text with at least twenty letters\n')
+    r.setup('add', 'a', 'dest')
+    for mode in ('plain', 'blocks', 'zebra', 'dimmed-zebra'):
+        yield step('diff', '--cached', '--no-renames', '--color', '--color-moved=' + mode)
+    yield step('diff', '--cached', '--color', '--color-moved', '--color-moved-ws=allow-indentation-change')
+    yield step('diff', '--cached', '-Imoved', '--stat')
+    yield step('diff', '--cached', '--ignore-matching-lines=moved', '--name-only')
+    r.write('src', b'// intro\nint one() {\n    return 1;\n}\n\nint two() {\n    return 2;\n}\n')
+    r.setup('add', 'src')
+    r.setup('commit', '-qm', 'functions')
+    r.write('src', b'// intro\nint one() {\n    return 3;\n}\n\nint two() {\n    return 2;\n}\n')
+    yield step('diff', '-W', '-U0')
+    yield step('diff', '--function-context')
+
+
 def searches(r):
     seed(r)
     r.write('a', b'first\nsecond\n')
@@ -83,6 +107,15 @@ def no_index(r):
     yield step('diff', '--no-index', '-R', 'one/a', 'two')
     yield step('diff', '--no-index', 'one/b', 'two/b')
     yield step('diff', '--no-index', '/dev/null', 'one/a')
+    yield step('diff', '--no-index', '--summary', 'one', 'two')
+    yield step('diff', '--no-index', '--stat', '--shortstat', '--numstat', 'one', 'two')
+    yield step('diff', '--no-index', '--word-diff=porcelain', 'one/a', 'two/a')
+    yield step('diff', '--no-index', '-I', 'first|next', 'one/a', 'two/a')
+    r.write('two/a', b'first\nnext\n')
+    indicators = ['--output-indicator-new=>', '--output-indicator-old=<', '--output-indicator-context=|']
+    yield step('diff', '--no-index', '--color', *indicators, 'one/a', 'two/a')
+    yield step('diff', '--no-index', *indicators, 'two/a', 'one/a')
+    yield step('log', '-p', *indicators, '-1')
 
 
 def words(r):
@@ -121,6 +154,21 @@ def local_description(r):
     yield step('-c', 'log.showRoot=false', 'whatchanged', '--i-still-use-this', '--patch-with-stat')
 
 
+def combined(r):
+    seed(r)
+    r.setup('branch', 'base')
+    for side in ('left', 'right', 'result'):
+        r.setup('checkout', '-qb', side, 'base')
+        r.write('a', b'first\n' + side.encode() + b'\n')
+        r.setup('commit', '-qam', side)
+    merge = r.setup('commit-tree', 'HEAD^{tree}', '-p', 'left', '-p', 'right', '-m', 'both').strip().decode()
+    for args in [('-m',), ('-p', '-m'), ('-c',), ('-c', '--abbrev'), ('--cc',),
+                 ('--cc', '--stat'), ('--cc', '--patch-with-stat'), ('-c', '--name-status')]:
+        yield step('diff-tree', *args, merge)
+    yield step('diff', '--stat', 'result', 'left', 'right')
+    yield step('diff', '--patch-with-stat', 'result', 'left', 'right')
+
+
 def graph(r):
     seed(r)
     r.setup('branch', 'base')
@@ -138,6 +186,20 @@ def graph(r):
         yield step('log', '--graph', *args)
 
 
+def commentary(r):
+    seed(r)
+    r.setup('branch', 'base')
+    r.write('a', b'first\nnext\n')
+    r.setup('commit', '-qam', 'next')
+    yield step('format-patch', '--range-diff=base', 'base')
+    r.write('a', b'first\nnext\nlast\n')
+    r.setup('commit', '-qam', 'last')
+    yield step('format-patch', '--range-diff=base', '-v2', 'base')
+    yield step('format-patch', '--stdout', '--cover-letter', '--range-diff=base..HEAD^', 'base')
+    r.setup('notes', '--ref=extra', 'add', '-m', 'note')
+    yield step('format-patch', '--stdout', '--notes=extra', '--no-range-diff-notes', '--range-diff=base..HEAD^', '-1')
+
+
 def ranges(r):
     seed(r)
     r.setup('branch', 'base')
@@ -149,11 +211,15 @@ def ranges(r):
         r.setup('notes', 'add', '-m', side)
         r.setup('notes', '--ref=extra', 'add', '-m', 'extra ' + side)
     yield step('range-diff', '--no-color', 'first^!', 'second^-1')
+    yield step('range-diff', '--stat', 'first...second')
+    yield step('range-diff', '--color', '--dual-color', 'first...second')
+    yield step('range-diff', '--color', '--no-dual-color', 'first...second')
+    yield step('range-diff', 'first...second', '--', 'series')
     yield step('range-diff', '--no-notes', 'first^!', 'second^-')
     yield step('range-diff', '--notes=extra', 'base..first', 'base..second')
     yield step('-c', 'diff.noprefix=true', 'range-diff', '--notes', '--notes=extra', 'first...second')
 
 
-cases = {'notes-output.external': external, 'notes-output.conversion': conversion,
+cases = {'notes-output.combined': combined, 'notes-output.commentary': commentary, 'notes-output.highlighting': highlighting, 'notes-output.external': external, 'notes-output.conversion': conversion,
          'notes-output.graph': graph, 'notes-output.local-description': local_description, 'notes-output.ranges': ranges, 'notes-output.words': words, 'notes-output.searches': searches, 'notes-output.distribution': distribution,
          'notes-output.no-index': no_index}

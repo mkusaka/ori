@@ -25,6 +25,7 @@ pub use publish::KeepGuard;
 pub(crate) use publish::{Row, install_index_files, install_rows};
 pub(crate) use thin::seal;
 mod thin;
+mod wave;
 
 /// Answers links that are not satisfied inside a received pack.
 pub trait Connectivity<H: HashKind> {
@@ -60,8 +61,16 @@ pub struct ReceiveOptions {
     pub promisor: Option<Vec<u8>>,
     pub output: Option<PathBuf>,
     pub pack_path: Option<PathBuf>,
+    /// Content-addressed pack-objects output may adopt an identical file.
+    /// Explicit names supplied to index-pack remain exclusive.
+    pub adopt_identical: bool,
+    /// Bound the original pack, not the bases appended to a thin pack.
+    pub max_input_size: u64,
     pub no_reverse_index: bool,
     pub index_v1: bool,
+    /// Largest pack offset encoded inline; bit 31 is reserved for indirection.
+    pub index_offset_limit: Option<u32>,
+    pub fsync_method: fori_core::FsyncMethod,
     pub fsync_pack: bool,
     pub fsync_index: bool,
     pub workers: Option<usize>,
@@ -73,6 +82,12 @@ pub struct ReceivedPack<H: HashKind> {
     pub guard: Option<KeepGuard>,
     pub tail: Vec<u8>,
 }
+impl ReceiveOptions {
+    pub(crate) fn inline_limit(&self) -> u64 {
+        u64::from(self.index_offset_limit.unwrap_or(u32::MAX).min(0x7fff_ffff))
+    }
+}
+
 fn invalid() -> Error {
     Error::corrupt("invalid incoming pack")
 }
@@ -159,7 +174,7 @@ fn scan_pages<H: HashKind>(
         return Err(invalid());
     }
     let mut items = Vec::new();
-    let mut buf = [0; 32768];
+    let mut buf = vec![0; 32768];
     let mut state = None;
     let count = u32::from_be_bytes([i, j, k, l]);
     let mut page_start = stream.pos;
@@ -351,27 +366,19 @@ impl<H: HashKind> Resolver<'_, H> {
         }
         *registered = items.len();
         while !ready.is_empty() {
-            // The coordinator handles small waves itself. Bound concurrent
-            // base + delta + result work; one oversized job runs alone.
-            let mut largest = 1usize;
-            let mut work = 0usize;
-            for &key in &ready {
+            let chunks = wave::ranges(&ready, workers, self.limit, |key| {
                 let item = items.get(key).ok_or_else(invalid)?;
-                let cost = usize::try_from(item.work).unwrap_or(usize::MAX);
-                largest = largest.max(cost);
-                work = work.saturating_add(cost);
-            }
-            let jobs = workers.min(self.limit / largest).min(ready.len()).min(work.div_ceil(2 << 20));
-            let n = fori_core::threads(jobs);
+                Ok(usize::try_from(item.work).unwrap_or(usize::MAX))
+            })?;
             let run = |keys: &[usize]| {
                 keys.iter().map(|&key| self.solve(items, key, offsets, refs)).collect::<Result<Vec<_>>>()
             };
-            let results = if n == 1 {
+            let results = if chunks.len() < 2 {
                 run(&ready)?
             } else {
                 std::thread::scope(|scope| {
                     let mut handles = Vec::new();
-                    for chunk in ready.chunks(ready.len().div_ceil(n)) {
+                    for chunk in chunks {
                         handles.push(
                             std::thread::Builder::new().spawn_scoped(scope, move || run(chunk)).map_err(io_error)?,
                         );

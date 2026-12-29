@@ -31,6 +31,7 @@ fn inspect(
     fd: OwnedFd,
     name: &mut Vec<u8>,
     removing: &mut impl FnMut(&[u8], bool) -> bool,
+    disconnect: bool,
     depth: u8,
     precompose: fori_repo::Precompose,
 ) -> Result<bool> {
@@ -47,6 +48,13 @@ fn inspect(
             continue;
         }
         if child.eq_ignore_ascii_case(b".git") {
+            if disconnect && depth == 0 && child == b".git" {
+                let st = fs::statat(&fd, child, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|e| Error::io("inspect gitfile", path(name), e.into()))?;
+                if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::RegularFile {
+                    continue;
+                }
+            }
             return Ok(false);
         }
         name.truncate(prefix);
@@ -57,7 +65,7 @@ fn inspect(
         if fs::FileType::from_raw_mode(st.st_mode) == fs::FileType::Directory {
             let Some(next) = crate::scan::child(&fd, child)? else { return Ok(false) };
             let size = name.len();
-            if !inspect(next, name, removing, depth + 1, precompose)? {
+            if !inspect(next, name, removing, false, depth + 1, precompose)? {
                 return Ok(false);
             }
             name.truncate(size);
@@ -275,7 +283,17 @@ impl Worktree {
         let fd = self
             .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
             .map_err(|e| Error::io("inspect directory", path(bytes), e.into()))?;
-        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), 0, self.precompose)
+        inspect(fd, &mut bytes.to_vec(), &mut |p, dir| dir || removing(p), false, 0, self.precompose)
+    }
+
+    /// Enumerate a worktree scheduled for gitfile disconnect. Only its root
+    /// pointer is accounted for by that transition, never a nested repository.
+    pub fn vacating_child(&self, name: RepoPath<'_>, mut removing: impl FnMut(&[u8], bool) -> bool) -> Result<bool> {
+        let bytes = name.as_bytes();
+        let fd = self
+            .at(bytes, |dir, leaf| fs::openat(dir, leaf, flags() | OFlags::DIRECTORY, Mode::empty()))
+            .map_err(|e| Error::io("inspect submodule", path(bytes), e.into()))?;
+        inspect(fd, &mut bytes.to_vec(), &mut removing, true, 0, self.precompose)
     }
 
     /// Enumerate forced D/F replacements before taking the index lock. A
@@ -292,7 +310,7 @@ impl Worktree {
             out.push(child.to_vec());
             true
         };
-        if !inspect(fd, &mut bytes.to_vec(), &mut collect, 0, self.precompose)? {
+        if !inspect(fd, &mut bytes.to_vec(), &mut collect, false, 0, self.precompose)? {
             return Err(Error::unsupported("nested repository or nonportable checkout obstruction"));
         }
         Ok(())

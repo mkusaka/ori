@@ -1,0 +1,126 @@
+//! Reduce the requested parents before building the message. Keep intermediate
+//! trees private until every leg of the simple, clean octopus has succeeded.
+use super::Options;
+use crate::{Context, merge, ranges, revision};
+use fori_core::{Error, HashKind, Id, ObjectKind, Result};
+use fori_diff::merge::Merged;
+use fori_odb::ObjectStore;
+
+pub(super) struct Group<H: HashKind> {
+    pub heads: Vec<Id<H>>,
+    pub title: Vec<u8>,
+}
+
+pub(super) fn group<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    before: Id<H>,
+    branch: &[u8],
+    opts: &Options<'_>,
+    mut tips: Vec<(Id<H>, Vec<u8>)>,
+) -> Result<Group<H>> {
+    if opts.log != 0 || opts.ours || opts.recursive || ctx.repo.config.get("pull.octopus").is_some() {
+        return Err(Error::unsupported("octopus strategy or log options"));
+    }
+    if tips.is_empty() {
+        for &name in std::iter::once(&opts.name).chain(&opts.other) {
+            let source = revision::resolve_as::<H>(ctx, name, revision::ambiguity::Hint::Committish, false)?;
+            let label = match source.name.as_deref() {
+                Some(s) if s.starts_with(b"refs/tags/") => b"tag '".as_slice(),
+                Some(s) if s.starts_with(b"refs/heads/") => b"branch '",
+                _ => return Err(Error::unsupported("octopus source description")),
+            };
+            tips.push((source.id, [label, name, b"'"].concat()));
+        }
+    }
+    if tips.len() > 64 {
+        return Err(Error::unsupported("more than 64 octopus heads"));
+    }
+    let mut history = ranges::history(ctx, objects)?;
+    let mut heads = Vec::new();
+    let mut labels = Vec::new();
+    for (id, label) in &tips {
+        if objects.header(id)?.0 != ObjectKind::Commit {
+            return Err(Error::unsupported("octopus annotated tag"));
+        }
+        if heads.contains(id) || history.is_ancestor(*id, before)? {
+            continue;
+        }
+        let mut redundant = false;
+        for (other, _) in &tips {
+            if id != other && history.is_ancestor(*id, *other)? {
+                redundant = true;
+                break;
+            }
+        }
+        if !redundant {
+            if history.is_ancestor(before, *id)? && opts.ff != super::FastForward::Never {
+                return Err(Error::unsupported("octopus with redundant HEAD"));
+            }
+            heads.push(*id);
+            labels.push(label.strip_suffix(b" of .").unwrap_or(label));
+        }
+    }
+    if heads.len() < 2 {
+        return Err(Error::unsupported("octopus reduced to one or zero heads"));
+    }
+    let title = if let Some(message) = &opts.message {
+        message.clone()
+    } else {
+        let (prefix, plural) = if labels.iter().all(|s| s.starts_with(b"tag '") && s.ends_with(b"'")) {
+            (b"tag ".as_slice(), b"Merge tags ".as_slice())
+        } else if labels.iter().all(|s| s.starts_with(b"branch '") && s.ends_with(b"'")) {
+            (b"branch ".as_slice(), b"Merge branches ".as_slice())
+        } else {
+            return Err(Error::unsupported("mixed octopus descriptions"));
+        };
+        let mut title = plural.to_vec();
+        for (i, label) in labels.iter().enumerate() {
+            if i != 0 {
+                title.extend_from_slice(if i + 1 == labels.len() { b" and " } else { b", " });
+            }
+            title.extend_from_slice(label.strip_prefix(prefix).ok_or_else(|| Error::invalid("missing merge label"))?);
+        }
+        merge::append_destination(
+            &ctx.repo.config,
+            opts.into.unwrap_or_else(|| branch.strip_prefix(b"refs/heads/").unwrap_or(branch)),
+            &mut title,
+        );
+        title
+    };
+    Ok(Group { heads, title })
+}
+
+pub(super) fn fold<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    index: &fori_index::Image<H>,
+    before: Id<H>,
+    old: Id<H>,
+    heads: &[Id<H>],
+    opts: &Options<'_>,
+) -> Result<Merged<H>> {
+    let mut history = ranges::history(ctx, objects)?;
+    let mut parents = vec![before];
+    let mut merge = merge::replay_trees(&ctx.repo, objects, index, old)?;
+    let mut result = Merged { root: old, plan: Default::default() };
+    let mut scratch = Vec::new();
+    let strategy = fori_diff::merge::Options { renames: None, ..opts.strategy };
+    for &head in heads {
+        let bases = history.merge_bases(head, &parents)?;
+        let [base] = bases.as_slice() else {
+            return Err(Error::unsupported("octopus needs one merge base per leg"));
+        };
+        let base = revision::tree(objects, *base, &mut scratch)?;
+        let tree = revision::tree(objects, head, &mut scratch)?;
+        let next = merge([base, result.root, tree], &strategy, &result.plan)?;
+        if !next.plan.clean() || !next.plan.gitlink_forwards.is_empty() {
+            return Err(Error::unsupported("conflicted or recursive octopus"));
+        }
+        result.root = next.root;
+        result.plan.trees.extend(next.plan.trees);
+        result.plan.blobs.extend(next.plan.blobs);
+        parents.push(head);
+    }
+    Ok(result)
+}

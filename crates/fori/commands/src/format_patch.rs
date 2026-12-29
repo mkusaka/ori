@@ -6,7 +6,9 @@ use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
 use fori_history::{Commit, Need, Options, Page};
 use std::{ffi::OsString, io::Write, os::unix::ffi::OsStrExt};
 
+mod comparison;
 struct Mail<'a> {
+    comparison: comparison::Comparison<'a>,
     stdout: bool,
     quiet: bool,
     root: bool,
@@ -15,6 +17,8 @@ struct Mail<'a> {
     signature: &'a [u8],
     limit: Option<usize>,
     stat: bool,
+    graph: bool,
+    widths: Vec<OsString>,
     keep: bool,
     zero: bool,
     dir: Option<&'a [u8]>,
@@ -23,6 +27,7 @@ struct Mail<'a> {
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let mut opts = Mail {
+        comparison: Default::default(),
         stdout: false,
         quiet: false,
         root: false,
@@ -31,19 +36,31 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         signature: b"2.98.0",
         limit: None,
         stat: true,
+        graph: false,
+        widths: vec!["--stat-width=72".into(), "--stat-name-width=0".into(), "--stat-graph-width=0".into()],
         keep: false,
         zero: false,
         dir: None,
         diff: vec!["-p".into(), "--no-color".into()],
         revs: Vec::new(),
     };
-    if ctx.repo.config.entries().any(|(_, key, _)| key.starts_with(b"format.")) {
-        return Err(Error::unsupported("format-patch configuration"));
-    }
+    opts.comparison.configure(ctx)?;
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_bytes() {
             b"--stdout" => opts.stdout = true,
+            b"--range-diff-notes" => {
+                let Some(value) = iter.next() else {
+                    eprintln!("error: option `range-diff-notes' requires a value");
+                    return Ok(ExitStatus::Usage);
+                };
+                opts.comparison.range_notes.get_or_insert_with(Default::default).add(value.as_bytes());
+            }
+            b"--range-diff" => {
+                opts.comparison.previous =
+                    Some(iter.next().ok_or_else(|| Error::invalid("missing range-diff value"))?.as_bytes())
+            }
+            v if opts.comparison.option(v)? => (),
             b"-q" | b"--quiet" => opts.quiet = true,
             b"--root" => opts.root = true,
             b"--zero-commit" => opts.zero = true,
@@ -53,6 +70,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--no-signature" => opts.signature = b"",
             b"--no-stat" | b"-p" | b"--patch" => opts.stat = false,
             b"--stat" => opts.stat = true,
+            b"--graph" | b"--no-graph" => opts.graph = arg == "--graph",
+            v if v.starts_with(b"--stat=") || v.starts_with(b"--stat-") => {
+                opts.widths.push(arg.clone());
+                opts.stat = true;
+            }
             b"--no-renames" | b"--full-index" | b"-M" | b"--no-color" => opts.diff.push(arg.clone()),
             b"-o" | b"--output-directory" => {
                 opts.dir = Some(iter.next().ok_or_else(|| Error::invalid("missing output directory"))?.as_bytes())
@@ -74,6 +96,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     if opts.stat {
         opts.diff.push("--stat".into());
+        opts.diff.extend_from_slice(&opts.widths);
     }
     match ctx.repo.layout.format {
         Format::Sha1 => series::<Sha1>(ctx, &opts),
@@ -105,7 +128,13 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
     let mut walk = history.excluding(&range.tips, &range.negative, walk_opts)?;
     let mut page = Page::default();
     let mut scratch = Vec::new();
+    // No numbered file can be published until the entire series is supported.
+    const SERIES_BYTES: usize = 128 << 20;
+    let mut budget = crate::bounded::Budget::new(SERIES_BYTES);
     let mut series = Vec::new();
+    let mut ids = Vec::new();
+    let mut base = None;
+    let mut notes = opts.comparison.notes.resolve(ctx, &store)?;
     // Resolve every diff and encoding before exposing a numbered series.
     while walk.read_page(Need::Bodies, 128, &mut page)? {
         for (id, raw) in page.bodies() {
@@ -122,6 +151,10 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             if patch.split(|&c| c == b'\n').any(|line| line.starts_with(b"Binary files ")) {
                 return Err(Error::unsupported("binary patch generation"));
             }
+            if series.len() >= 65_536 {
+                return Err(Error::invalid("too many patches in series"));
+            }
+            budget.charge(patch.len())?;
             let person = Person::parse(raw, b"author ");
             let mut header = Vec::new();
             header.extend_from_slice(b"From ");
@@ -146,10 +179,24 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             } else {
                 (msg.trim_ascii_end(), b"".as_slice())
             };
-            let title = title.split(|&c| c == b'\n').map(<[u8]>::trim_ascii_end).collect::<Vec<_>>().join(&b' ');
-            if !title.is_ascii() || title.len() > 65 || !body.is_ascii() {
+            let mut subject = Vec::new();
+            for (n, line) in title.split(|&c| c == b'\n').enumerate() {
+                if n != 0 {
+                    subject.push(b' ');
+                }
+                let line = line.trim_ascii_end();
+                if subject.len().saturating_add(line.len()) > 65 {
+                    return Err(Error::unsupported("encoded or folded mail"));
+                }
+                subject.extend_from_slice(line);
+            }
+            let title = subject;
+            if !title.is_ascii() || !body.is_ascii() {
                 return Err(Error::unsupported("encoded or folded mail"));
             }
+            budget.charge(header.len())?;
+            budget.charge(title.len())?;
+            budget.charge(body.len())?;
             let mut content = body.to_vec();
             if !content.is_empty() && !content.ends_with(b"\n") {
                 content.push(b'\n');
@@ -159,6 +206,16 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
             } else if !content.is_empty() {
                 content.push(b'\n');
             }
+            let before_notes = content.len();
+            for source in &mut notes {
+                source.append(&store, id, false, &mut scratch, &mut content)?;
+            }
+            if content.len() != before_notes {
+                content.push(b'\n');
+            }
+            budget.charge(content.len().saturating_sub(body.len()))?;
+            budget.charge(opts.signature.len())?;
+            content.try_reserve_exact(patch.len()).map_err(|_| Error::invalid("patch allocation"))?;
             content.extend_from_slice(&patch);
             if !opts.signature.is_empty() {
                 content.extend_from_slice(b"-- \n");
@@ -168,12 +225,26 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
                 }
                 content.push(b'\n');
             }
+            base = commit.parents().next();
+            ids.push(id);
+            series.try_reserve(1).map_err(|_| Error::invalid("patch series allocation"))?;
             series.push((header, title, content));
         }
     }
     let count = series.len();
     let digits = count.to_string().len();
-    let numbered = opts.number.unwrap_or(count > 1) && !opts.keep;
+    let cover = comparison::prepare(ctx, opts, &mut series, &ids, base, minimum)?;
+    // The cover and commentary can add bytes to an already complete series.
+    let mut final_size = crate::bounded::Budget::new(SERIES_BYTES);
+    for (header, title, content) in &series {
+        final_size.charge(header.len())?;
+        final_size.charge(title.len())?;
+        final_size.charge(content.len())?;
+    }
+    if opts.graph && (count > 1 || cover || !opts.stdout || base.is_none()) {
+        return Err(Error::unsupported("graph for multi-message or root format-patch"));
+    }
+    let numbered = opts.number.unwrap_or(count > 1 || cover) && !opts.keep;
     let directory = if let Some(name) = opts.dir {
         let path = ctx.cwd.join(std::ffi::OsStr::from_bytes(name));
         if !path.is_dir() {
@@ -184,11 +255,15 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         ctx.cwd.clone()
     };
     for (index, (mut header, title, content)) in series.into_iter().rev().enumerate() {
-        let n = index + 1;
+        let n = if cover { index } else { index + 1 };
         header.extend_from_slice(b"\nSubject: ");
         if !opts.keep {
             header.push(b'[');
             header.extend_from_slice(opts.prefix);
+            if let Some(v) = opts.comparison.version {
+                header.extend_from_slice(b" v");
+                header.extend_from_slice(v);
+            }
             if numbered {
                 write!(header, " {n:0digits$}/{count}").map_err(output_error)?;
             }
@@ -196,13 +271,37 @@ fn series<H: HashKind>(ctx: &mut Context<'_>, opts: &Mail<'_>) -> Result<ExitSta
         }
         header.extend_from_slice(&title);
         header.extend_from_slice(b"\n\n");
-        if opts.stdout {
-            if index != 0 {
+        if opts.graph {
+            let end = if opts.signature.is_empty() {
+                content.len()
+            } else {
+                content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
+            };
+            let (body, signature) = content.split_at(end);
+            ctx.line(b"...")?;
+            for (i, line) in
+                header.split_inclusive(|&b| b == b'\n').chain(body.split_inclusive(|&b| b == b'\n')).enumerate()
+            {
+                ctx.out
+                    .write_all(if i == 0 { b"o " } else { b"| " })
+                    .and_then(|()| ctx.out.write_all(line))
+                    .map_err(output_error)?;
+            }
+            ctx.out.write_all(signature).map_err(output_error)?;
+        } else if opts.stdout {
+            if index != 0 && !(cover && index == 1) {
                 ctx.out.write_all(b"\n").map_err(output_error)?;
             }
             ctx.out.write_all(&header).and_then(|_| ctx.out.write_all(&content)).map_err(output_error)?;
         } else {
-            let mut name = format!("{n:04}-").into_bytes();
+            let mut name = Vec::new();
+            if let Some(v) = opts.comparison.version {
+                name.push(b'v');
+                name.extend_from_slice(v);
+                name.push(b'-');
+            }
+            write!(name, "{n:04}-").map_err(output_error)?;
+            let title = if n == 0 { b"cover-letter".to_vec() } else { title };
             let mut gap = false;
             for b in title {
                 if b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.') {

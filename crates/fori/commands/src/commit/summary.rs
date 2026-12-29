@@ -1,4 +1,4 @@
-use crate::{output_error, stage::Store};
+use crate::{output_error, show::Trees};
 use fori_core::{HashKind, Id, Result};
 use fori_diff::{
     quote_path,
@@ -58,7 +58,7 @@ pub(crate) fn print<H: HashKind>(
 
 // Amending the root still diffs against an empty tree, but HEAD was not
 // unborn. Only a first commit gets the root-commit label.
-pub(super) fn print_cached<H: HashKind>(
+pub(crate) fn print_cached<H: HashKind>(
     out: &mut dyn Write,
     (objects, blobs): (&ObjectStore<H>, &mut Blobs<H>),
     (branch, unborn): (&[u8], bool),
@@ -85,7 +85,7 @@ pub(super) fn print_cached<H: HashKind>(
     let mut before = Vec::new();
     let mut after = Vec::new();
     let mut modes = Vec::new();
-    tree_to_tree(&Store(objects), old, Some(tree), |change| {
+    tree_to_tree(&Trees::new(objects), old, Some(tree), |change| {
         before.clear();
         after.clear();
         if let Some(a) = change.before {

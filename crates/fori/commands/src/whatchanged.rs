@@ -15,7 +15,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let mut enabled = false;
     let mut format = false;
     let mut root = ctx.repo.config.boolean("log.showroot", true)?;
-    let mut forwarded = vec![OsString::from("--no-merges")];
+    // A combined diff explicitly asks for merge commits. Keep any
+    // caller-supplied parent limit, but do not inject the default one.
+    let combined = args.iter().take_while(|s| *s != "--").any(|s| matches!(s.as_bytes(), b"-c" | b"--cc"));
+    let mut forwarded = Vec::new();
+    if !combined {
+        forwarded.push(OsString::from("--no-merges"));
+    }
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         match arg.as_bytes() {

@@ -753,6 +753,18 @@ def resolved(command):
     return run
 
 
+def last_pick(r):
+    divergence(r, True)
+    interrupted(r, 'cherry-pick', 'main..topic')
+    assert (r.root / '.git/sequencer/todo').is_file()
+    r.write('file', b'resolved\n')
+    r.setup('add', 'file')
+    r.write('.git/hooks/post-commit', b'#!/bin/sh\nif test -d .git/sequencer; then echo remaining; else echo done; fi >seen\n').chmod(0o755)
+    yield step('cherry-pick', '--continue')
+    assert (r.root / 'seen').read_bytes() == b'done\n'
+    assert not (r.root / '.git/sequencer').exists()
+
+
 def range_continue(r):
     divergence(r, True)
     r.setup('switch', '-q', 'topic')
@@ -845,6 +857,37 @@ def invalid_exec(r):
         assert not (r.root / '.git/rebase-merge').exists()
 
 
+def lock_next_todo(command):
+    def run(r):
+        divergence(r, False)
+        r.setup('switch', '-q', 'topic')
+        r.write('b', b'next\n')
+        r.setup('add', 'b')
+        r.setup('commit', '-qm', 'second')
+        if command == 'rebase':
+            name = '.git/rebase-merge/git-rebase-todo'
+            target = 'main'
+        else:
+            r.setup('switch', '-q', 'main')
+            name = '.git/sequencer/todo'
+            target = 'main..topic'
+        hook = r.write('.git/hooks/post-commit', ('#!/bin/sh\n' +
+                       'echo writer >' + name + '.lock\n' +
+                       'cp ' + name + ' .git/held-todo\n').encode())
+        hook.chmod(0o755)
+        yield step(command, target)
+        assert r.setup('log', '-1', '--format=%s').strip() == b'topic'
+        assert not (r.root / 'b').exists()
+        assert (r.root / name).read_bytes() == (r.root / '.git/held-todo').read_bytes()
+        lock = r.root / (name + '.lock')
+        assert lock.read_bytes() == b'writer\n'
+        hook.unlink()
+        lock.unlink()
+        r.setup(command, '--continue')
+        assert (r.root / 'b').read_bytes() == b'next\n'
+    return run
+
+
 def locked_todo(command):
     def run(r):
         divergence(r, True)
@@ -860,11 +903,14 @@ def locked_todo(command):
             interrupted(r, command, 'main..topic')
             name = '.git/sequencer/todo'
         tip = r.setup('rev-parse', 'HEAD')
-        todo = (r.root / name).read_bytes()
+        journal = (r.root / name).parent
+        keep = ('git-rebase-todo', 'done', 'orig-head', 'head-name', 'msgnum') if command == 'rebase' else (
+            'todo', 'head', 'abort-safety')
+        before = {path: (journal / path).read_bytes() for path in keep}
         r.write(name + '.lock', b'other writer\n')
         yield step(command, '--skip')
         assert r.setup('rev-parse', 'HEAD') == tip and not (r.root / 'b').exists()
-        assert (r.root / name).read_bytes() == todo
+        assert all((journal / path).read_bytes() == data for path, data in before.items())
         assert (r.root / (name + '.lock')).read_bytes() == b'other writer\n'
         (r.root / (name + '.lock')).unlink()
         yield step(command, '--continue')
@@ -879,6 +925,46 @@ def locked_replay(r):
     assert lock.read_bytes() == b'held'
     yield step('cherry-pick', 'main..topic')
     assert lock.read_bytes() == b'held'
+
+
+def rebase_root_blocked(mode):
+    def run(r):
+        r.write('a', b'a\n')
+        r.setup('add', 'a')
+        r.setup('commit', '-qm', 'a')
+        r.setup('rm', 'a')
+        r.setup('commit', '-qm', 'remove')
+        r.write('a', b'keep\n')
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                        'printf "' + mode + ' ${a#pick }\\n$b\\n" > "$1"; :')
+        r.env['GIT_EDITOR'] = 'echo changed >> "$1"; :'
+        yield step('rebase', '-i', '--root')
+        assert (r.root / 'a').read_bytes() == b'keep\n'
+        assert (r.root / '.git/rebase-merge/squash-onto').read_bytes() == r.setup('rev-parse', 'HEAD')
+        (r.root / 'a').unlink()
+        yield step('rebase', '--continue')
+        assert r.setup('rev-list', '--count', 'HEAD') == b'2\n'
+        assert not (r.root / 'a').exists()
+    return run
+
+
+def rebase_root_order(mode):
+    def run(r):
+        for name in ('a', 'b', 'c'):
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        script = {'reword': 'reword ${a#pick }\\n$b', 'new': '$b', 'newword': 'reword ${b#pick }',
+                  'reorder': '$c\\n$a\\n$b', 'move': '$b\\n$c'}[mode]
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; read -r c; } < "$1"; '
+                                        'printf "' + script + '\\n" > "$1"; :')
+        r.env['GIT_EDITOR'] = 'echo changed >> "$1"; :'
+        yield step('rebase', '-i', '--root')
+        subjects = r.setup('log', '--reverse', '--format=%s').splitlines()
+        expected = {'reword': b'ab', 'new': b'b', 'newword': b'b', 'reorder': b'cab', 'move': b'bc'}[mode]
+        assert b''.join(subjects) == expected and len(subjects) == len(expected)
+        assert sorted(r.setup('ls-files').splitlines()) == sorted(subjects)
+    return run
 
 
 def rebase_bases(r):
@@ -1030,6 +1116,27 @@ def detached_abort(r):
                                     'printf "%s\\nedit %s\\n" "$a" "${b#pick }" > "$1"; :')
     r.setup('rebase', '-i', 'HEAD~2')
     yield step('rebase', '--abort')
+
+
+def rebase_other_stash(mode):
+    def run(r):
+        divergence(r, mode == 'abort')
+        old = r.setup('rev-parse', 'main')
+        r.write('file', b'dirty\n')
+        args = {'noop': ['main'], 'checkout': ['topic', 'topic'], 'ff': ['topic', 'main^'],
+                'exec': ['--exec', 'true', 'main', 'topic'], 'normal': ['main', 'topic'],
+                'abort': ['main', 'topic']}[mode]
+        yield step('rebase', '--autostash', *args)
+        if mode == 'abort':
+            yield step('rebase', '--abort')
+        assert r.setup('rev-parse', 'main') == old
+        assert not (r.root / '.git/rebase-merge').exists()
+        if mode in ('abort', 'checkout', 'ff'):
+            assert r.setup('show', 'stash:file') == b'dirty\n'
+            assert r.setup('ls-files', '-u')
+        else:
+            assert (r.root / 'file').read_bytes() == b'dirty\n'
+    return run
 
 
 def rebase_autostash(conflict):
@@ -1193,6 +1300,29 @@ def rebase_amend_staged(target):
     return run
 
 
+def interrupted_squash(reorder):
+    def run(r):
+        for name in ('one', 'two', 'three', 'four'):
+            r.write('conflict', name.encode() + b'\n')
+            r.setup('add', 'conflict')
+            r.setup('commit', '-qm', name)
+        base = r.setup('rev-parse', 'HEAD~3')
+        args = '"$c" "${a#pick }"' if reorder else '"$a" "${c#pick }"'
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; read -r c; } < "$1"; '
+                                        'printf "%s\\nsquash %s\\n%s\\n" ' + args + ' "$b" > "$1"; :')
+        yield step('rebase', '-i', 'HEAD~3')
+        contents = [b'one\ntwo\nfour\n', b'resolved\n']
+        if reorder:
+            contents.insert(0, b'one\nfour\n')
+        for data in contents:
+            assert r.setup('ls-files', '-u')
+            r.write('conflict', data)
+            r.setup('add', 'conflict')
+            yield step('rebase', '--continue')
+        assert r.setup('rev-parse', 'HEAD~2') == base
+    return run
+
+
 def rebase_fold_conflict(pattern):
     def run(r):
         r.setup('commit', '-qm', 'base', '--allow-empty')
@@ -1341,6 +1471,77 @@ def rebase_exec_reload(mode):
         else:
             expect = [b'edited', b'edited'] if mode == 'amend' else [b'more', b'extra']
             assert r.setup('log', '-2', '--format=%s').splitlines() == expect
+    return run
+
+
+def reschedule_pick(mode):
+    def run(r):
+        divergence(r, False)
+        capture_rewrites(r)
+        for name in ('b', 'c'):
+            r.write(name, name.encode() + b'\n')
+            r.setup('add', name)
+            r.setup('commit', '-qm', name)
+        edit = mode in ('edit', 'squash')
+        first = 'edit %s\\n' if edit else 'exec >b\\n%s\\n'
+        second = 'squash %s\\n' if mode == 'squash' else '%s\\n'
+        args = ('"${a#pick }"' if edit else '"$a"') + (' "${b#pick }"' if mode == 'squash' else ' "$b"')
+        r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; read -r c; } < "$1"; '
+                                        'printf "' + first + second + '%s\\n" ' + args + ' "$c" > "$1"; :')
+        start = ('rebase', '-i', 'topic' if mode == 'divergent' else 'HEAD~3')
+        if edit:
+            r.setup(*start)
+            r.write('b', b'')
+            yield step('rebase', '--continue')
+        else:
+            yield step(*start)
+        d = r.root / '.git/rebase-merge'
+        assert (d / 'done').read_bytes().splitlines()[-1] == (d / 'git-rebase-todo').read_bytes().splitlines()[0]
+        assert r.setup('rev-parse', 'REBASE_HEAD') == r.setup('rev-parse', 'main^')
+        assert not (d / 'patch').exists() and (r.root / 'b').read_bytes() == b''
+        (r.root / 'b').unlink()
+        yield step('rebase', '--continue')
+        assert (r.root / 'b').read_bytes() == b'b\n' and (r.root / 'c').read_bytes() == b'c\n'
+    return run
+
+
+def replay_strategy(command):
+    def run(r):
+        divergence(r, True)
+        if command == 'rebase':
+            r.write('extra', b'x\n')
+            r.setup('add', 'extra')
+            r.setup('commit', '-qm', 'extra')
+            r.env['GIT_SEQUENCE_EDITOR'] = ('{ read -r a; read -r b; } < "$1"; '
+                                            'printf "edit %s\\n%s\\n" "${b#pick }" "$a" > "$1"; :')
+            yield step('rebase', '-i', '--strategy=recursive', '-Xtheirs', 'topic')
+            assert (r.root / '.git/rebase-merge/strategy_opts').read_bytes() == b'"theirs"\n'
+            yield step('rebase', '--continue')
+            assert (r.root / 'file').read_bytes() == b'main\n'
+        elif command == 'range':
+            r.setup('switch', '-q', 'topic')
+            r.write('new', b'new\n')
+            r.setup('add', 'new')
+            r.setup('commit', '-qm', 'extra')
+            r.setup('switch', '-q', 'main')
+            yield step('cherry-pick', '--strategy=ort', '-Xno-renames', 'main..topic')
+            yield step('cherry-pick', '--skip')
+        else:
+            yield step(command, '--strategy=ort', '-X', 'theirs', 'topic')
+            assert (r.root / 'file').read_bytes() == (b'topic\n' if command == 'cherry-pick' else b'base\n')
+    return run
+
+
+def rebase_verbose(conflict):
+    def run(r):
+        divergence(r, conflict)
+        yield step('rebase', '-v', '-i', 'topic')
+        if conflict:
+            assert (r.root / '.git/rebase-merge/verbose').read_bytes() == b''
+            r.write('file', b'resolved\n')
+            r.setup('add', 'file')
+            yield step('rebase', '--continue')
+        assert r.setup('rev-parse', 'HEAD^') == r.setup('rev-parse', 'topic')
     return run
 
 
@@ -1705,6 +1906,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-squash-resolution': rebase_squash_resolution,
          **{'sequence.rebase-fold-' + k: rebase_multi_fold(k) for k in ('sss', 'fsf', 'sff', 'fff')},
          **{'sequence.rebase-fold-conflict-' + k: rebase_fold_conflict(k) for k in ('ff', 'fs', 'f', 's')},
+         'sequence.rebase-interrupted-squash': interrupted_squash(False),
+         'sequence.rebase-interrupted-reorder': interrupted_squash(True),
          'sequence.rebase-amend-staged': rebase_amend_staged('topic'),
          'sequence.rebase-amend-fast': rebase_amend_staged('HEAD~'),
          'sequence.rebase-rr-abort': rebase_rerere_lock('abort'),
@@ -1712,6 +1915,8 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rebase-resolve-undo': rebase_resolve_undo,
          'sequence.rebase-updates': rebase_updates(False), 'sequence.rebase-updates-stop': rebase_updates(True),
          'sequence.rebase-autostash': rebase_autostash(False),
+         **{'sequence.rebase-autostash-other-' + k: rebase_other_stash(k)
+            for k in ('noop', 'checkout', 'ff', 'exec', 'normal', 'abort')},
          'sequence.rebase-autostash-abort': rebase_autostash(True),
          'sequence.rebase-attached-abort': attached_abort, 'sequence.rebase-noop': noop_range,
          **{'sequence.rebase-track-' + kind: tracked_rebase(kind) for kind in ('missing', 'remote', 'local', 'deleted', 'keep', 'explicit')},
@@ -1725,9 +1930,16 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.rerere-commit': rerere_commit, 'sequence.staged': staged_replay,
          'sequence.linked': linked_replay, 'sequence.dirty': dirty_replay, 'sequence.blocked': blocked_replay, 'sequence.lock': locked_replay,
          'sequence.todo-lock': locked_todo('cherry-pick'), 'sequence.rebase-todo-lock': locked_todo('rebase'),
+         **{'sequence.rebase-root-' + k: rebase_root_order(k) for k in ('reword', 'new', 'newword', 'reorder', 'move')},
+         **{'sequence.rebase-root-blocked-' + k: rebase_root_blocked(k) for k in ('pick', 'reword')},
+         'sequence.todo-next-lock': lock_next_todo('cherry-pick'),
+         'sequence.rebase-todo-next-lock': lock_next_todo('rebase'),
          'sequence.rebase-invalid-exec': invalid_exec,
          'sequence.rebase-exec-fast-forward': rebase_exec_fast_forward,
          'sequence.rebase-exec-staged': rebase_exec_staged,
+         'sequence.rebase-verbose': rebase_verbose(False), 'sequence.rebase-verbose-continue': rebase_verbose(True),
+         **{'sequence.strategy-' + k: replay_strategy(k) for k in ('cherry-pick', 'revert', 'rebase', 'range')},
+         **{'sequence.rebase-reschedule-' + k: reschedule_pick(k) for k in ('exec', 'edit', 'squash', 'divergent')},
          'merge.described': described_merge, 'merge.ours': ours_merge,
          'merge.conflict-cache': conflict_cache,
          'merge.unrelated': unrelated_merge, 'merge.favor': merge_favor, 'sequence.mainline': replay_mainline, 'sequence.editor': replay_editor,
@@ -1758,6 +1970,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.empty': replay_empty, 'merge.squash-ff': squash('forward'), 'merge.squash': squash('clean'),
          'merge.squash-conflict': squash('conflict'), 'merge.rename': rename_merge, 'merge.editor': edit_merge,
          'sequence.continue': resolved('cherry-pick'), 'sequence.range-continue': range_continue,
+         'sequence.last-pick': last_pick,
          'sequence.revert-continue': resolved('revert'), 'merge.continue': resolved('merge'),
          **{'merge.continue-scissors-' + k: scissors_continue(k) for k in ('clean', 'conflict', 'late')},
          'sequence.abort': replay_abort, 'sequence.range-abort': range_abort, 'sequence.range-skip': range_skip,

@@ -110,7 +110,8 @@ pub(super) fn decode_with<H: HashKind, W: Write>(
 ) -> Result<(ObjectKind, u64)> {
     let io = |e| Error::io("read loose object", path, e);
     let mut decoder = Decoder::new(input);
-    let mut buf = [0; 32768];
+    // Also used under ref validation and checkout on a limited stack.
+    let mut buf = [0; 8192];
     let mut used = 0;
     let end = loop {
         let tail = buf.get_mut(used..32).ok_or_else(invalid)?;

@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 
+import plan
 from run import calls, collect_trace, compare, exit_status, parse, prepare, run, share, table
 
 
@@ -92,6 +93,21 @@ def formats(wrapper, build):
         parts = [share(scripts, f'{k}/32') for k in range(1, 33)]
         assert all(parts) and sorted(s for part in parts for s in part) == scripts
         print(len(scripts), 'scripts covered exactly once in 32 shares')
+        for scope in plan.SCOPES:
+            jobs = plan.matrix(Path(build), scope)['include']
+            for kind in plan.KINDS:
+                selected = plan.scripts(Path(build), kind, scope)
+                parts = [share(selected, f"{j['part']}/{j['parts']}") for j in jobs if j['kind'] == kind]
+                assert all(parts) and sorted(s for part in parts for s in part) == selected
+                if kind == 'sha1-files' or scope == 'full':
+                    assert selected == [s.name for s in scripts]
+                elif scope == 'focused':
+                    assert 0 < len(selected) < len(scripts)
+                    for prefix in ('t0001-', 't0610-', 't1400-', 't5332-'):
+                        assert any(s.startswith(prefix) for s in selected)
+                else:
+                    assert not selected
+            print(scope, len(jobs), 'shares: exact coverage, no duplicates')
         prepare(root, Path(build).resolve(), mock, wrapper)
         script = 't9999-format-probe.sh'
         for kind in ('sha1-files', 'sha1-reftable', 'sha256-files', 'sha256-reftable'):

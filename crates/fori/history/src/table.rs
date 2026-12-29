@@ -126,12 +126,15 @@ impl<H: HashKind> Names<H> {
 }
 
 type TreeFilter<'a, H> = dyn FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a;
+type MissingParent<H> = fn(Id<H>, Id<H>) -> Error;
 
 pub struct History<'a, H: HashKind> {
     pub(crate) tree_filter: Option<Box<TreeFilter<'a, H>>>,
+    pub(crate) decorated: Option<std::collections::HashSet<Id<H>>>,
     reader: fori_odb::Reader<'a, H>,
     overrides: Overrides<H>,
     graph: Option<Graph<H>>,
+    missing_parent: Option<MissingParent<H>>,
     names: Names<H>,
     rows: Vec<Option<Row<H>>>,
     edges: Vec<Position>,
@@ -156,8 +159,10 @@ impl<'a, H: HashKind> History<'a, H> {
         Self {
             reader: store.reader(),
             tree_filter: None,
+            decorated: None,
             overrides,
             graph: None,
+            missing_parent: None,
             names: Names::default(),
             rows: Vec::new(),
             edges: Vec::new(),
@@ -180,6 +185,12 @@ impl<'a, H: HashKind> History<'a, H> {
     /// independent of worktree and index policy.
     pub fn filter_trees(&mut self, changed: impl FnMut(Option<Id<H>>, Id<H>) -> Result<bool> + Send + 'a) {
         self.tree_filter = Some(Box::new(changed));
+    }
+
+    /// Opt in before walking: double-check graph parent existence in the
+    /// physical store. The caller supplies the command-specific diagnostic.
+    pub fn check_graph_parents(&mut self, missing: fn(Id<H>, Id<H>) -> Error) {
+        self.missing_parent = Some(missing);
     }
 
     pub fn graph(&self) -> Option<&Graph<H>> {
@@ -237,6 +248,12 @@ impl<'a, H: HashKind> History<'a, H> {
         Ok(())
     }
 
+    /// Keep named commits and roots when simplifying by decoration. The
+    /// ordinary merge rewrite selects the necessary joining commits.
+    pub fn simplify_by_decoration(&mut self, names: impl Iterator<Item = Id<H>>) {
+        self.decorated = Some(names.collect());
+    }
+
     /// Classify a starting point without opening a second pack window for
     /// the header. The walk will usually consume its body immediately.
     pub fn tip_kind(&mut self, id: Id<H>) -> Result<ObjectKind> {
@@ -245,6 +262,12 @@ impl<'a, H: HashKind> History<'a, H> {
 
     pub fn object_reads(&self) -> usize {
         self.reads
+    }
+
+    /// Look up a previously interned object without retaining untrusted
+    /// candidate IDs from an annotation stream.
+    pub fn known_position(&self, id: Id<H>) -> Option<Position> {
+        self.names.positions.get(&id).copied()
     }
 
     pub fn position(&mut self, id: Id<H>) -> Result<Position> {
@@ -287,7 +310,16 @@ impl<'a, H: HashKind> History<'a, H> {
         {
             let start = narrow(self.edges.len())?;
             for parent in graph.parents(&entry) {
-                self.edges.push(self.names.intern(parent.ok_or_else(|| Error::corrupt("graph parent"))?)?);
+                let parent = parent.ok_or_else(|| Error::corrupt("graph parent"))?;
+                if let Some(missing) = self.missing_parent
+                    && let Err(err) = self.reader.header(&parent)
+                {
+                    return Err(match err.reason() {
+                        fori_core::Reason::Missing(_) => missing(id, parent),
+                        _ => err,
+                    });
+                }
+                self.edges.push(self.names.intern(parent)?);
             }
             let generation = if entry.generation == 0 { u64::MAX } else { entry.generation };
             return Ok(Row {
@@ -302,7 +334,7 @@ impl<'a, H: HashKind> History<'a, H> {
         self.reads = self.reads.saturating_add(1);
         self.buffered_commit = None;
         if self.reader.read(&original, &mut self.buffer)? != ObjectKind::Commit {
-            return Err(Error::invalid("expected commit"));
+            return Err(Error::invalid(format!("object {original} is not a commit")));
         }
         self.buffered_commit = Some(id);
         let graft = self.overrides.grafts.get(&id);

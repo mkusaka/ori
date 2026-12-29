@@ -1,5 +1,5 @@
 //! Ordered fuzzy correspondence for revisions omitted by the user.
-use super::spans::Span;
+use super::spans::{Marks, Span};
 use fori_core::{Error, HashKind, Id, Result};
 use std::collections::HashSet;
 mod files;
@@ -21,12 +21,6 @@ pub(super) fn resolve<H: HashKind>(
             _ => e,
         })?;
         ids.insert(id);
-    }
-    if !ids.is_empty()
-        && (ctx.repo.config.boolean("blame.markignoredlines", false)?
-            || ctx.repo.config.boolean("blame.markunblamablelines", false)?)
-    {
-        return Err(Error::unsupported("blame ignored-line markers"));
     }
     Ok(ids)
 }
@@ -178,14 +172,15 @@ fn fallback(old: &Fingerprints, target: &[u16], j: usize) -> Result<Option<usize
     Ok(best.map(|(_, _, i)| i))
 }
 
-fn append(lines: &mut Vec<Span>, final_line: usize, source: usize) {
+fn append(lines: &mut Vec<Span>, final_line: usize, source: usize, marks: Marks) {
     if let Some(last) = lines.last_mut()
+        && last.marks == marks
         && last.source.end == source
         && last.final_line.saturating_add(last.source.len()) == final_line
     {
         last.source.end = source.saturating_add(1);
     } else {
-        lines.push(Span { final_line, source: Range { start: source, end: source.saturating_add(1) } });
+        lines.push(Span { marks, final_line, source: Range { start: source, end: source.saturating_add(1) } });
     }
 }
 
@@ -212,9 +207,9 @@ pub(super) fn pass(suspects: &mut Vec<Span>, parent: &[u8], current: &[u8], edit
         for (offset, j) in span.source.enumerate() {
             let dest = span.final_line.saturating_add(offset);
             if let Some(i) = mapping.get(j).copied().flatten() {
-                append(&mut passed, dest, i);
+                append(&mut passed, dest, i, Marks { ignored: true, ..span.marks });
             } else {
-                append(&mut remaining, dest, j);
+                append(&mut remaining, dest, j, Marks { unblamable: true, ..span.marks });
             }
         }
     }

@@ -1,12 +1,6 @@
 use super::{HashKind, Report, Result, Special};
 
-// Ignored characters from Git utf8.c:next_hfs_char.
-fn hfs(name: &[u8], canonical: &[u8]) -> bool {
-    !name.is_ascii() && std::str::from_utf8(name).is_ok_and(|s| {
-        s.chars().filter(|c| !matches!(c,'\u{200c}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{206a}'..='\u{206f}' | '\u{feff}'))
-            .map(|c| c.to_ascii_lowercase()).eq(canonical.iter().copied().map(char::from))
-    })
-}
+use fori_core::{hfs_alias as hfs, ntfs_alias as alias};
 fn filename(name: &[u8]) -> &[u8] {
     let mut name = name.split(|&c| c == b':').next().unwrap_or_default();
     while let Some((b'.' | b' ', rest)) = name.split_last() {
@@ -17,24 +11,6 @@ fn filename(name: &[u8]) -> &[u8] {
 fn is_git(name: &[u8]) -> bool {
     let part = filename(name.split(|b| matches!(b, b'/' | b'\\')).next().unwrap_or_default());
     part.eq_ignore_ascii_case(b".git") || part.eq_ignore_ascii_case(b"git~1")
-}
-// Short-name rules and fallback prefixes from Git path.c:is_ntfs_dot_generic.
-fn alias(name: &[u8], long: &[u8], prefix: &[u8; 6]) -> bool {
-    let part = filename(name);
-    if part.eq_ignore_ascii_case(long) {
-        return true;
-    }
-    if part.len() != 8 {
-        return false;
-    }
-    let Some((head, suffix)) = part.split_at_checked(6) else { return false };
-    if matches!(suffix, [b'~', b'1'..=b'4']) && long.get(1..7).is_some_and(|s| s.eq_ignore_ascii_case(head)) {
-        return true;
-    }
-    let Some(n) = memchr::memchr(b'~', part) else { return false };
-    let (left, right) = part.split_at(n);
-    prefix.get(..n).is_some_and(|p| p.eq_ignore_ascii_case(left))
-        && matches!(right,[b'~',b'1'..=b'9',more @ ..] if more.iter().all(u8::is_ascii_digit))
 }
 
 pub(super) fn classify<H: HashKind>(name: &[u8], symlink: bool, policy: &Report<'_, H>) -> Result<Option<Special>> {

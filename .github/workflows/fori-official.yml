@@ -1,6 +1,12 @@
 name: fori official
 on:
   workflow_dispatch:
+    inputs:
+      scope:
+        description: 'Full SHA-1/files plus format tests elsewhere, all tests everywhere, or SHA-1/files only'
+        type: choice
+        default: focused
+        options: [focused, full, sha1-files]
   push:
     branches: ['fori-ci/official**']
 permissions:
@@ -10,8 +16,11 @@ env:
   ORI_WORK: /tmp/fori-official
   ORI_GIT_SRC: /tmp/git-src
   SUITE: crates/fori/tests/official
+  SCOPE: ${{ inputs.scope || 'focused' }}
 jobs:
   build:
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     runs-on: ubuntu-24.04-arm
     timeout-minutes: 29
     steps:
@@ -31,6 +40,10 @@ jobs:
           rustc --edition 2024 -Dwarnings -O "$SUITE/wrapper.rs" -o "$ORI_WORK/git"
           python3 -B "$SUITE/controls.py" "$ORI_WORK/git" "$ORI_WORK/upstream"
           tar -C "$ORI_WORK" -cf build.tar upstream git fori
+      - id: plan
+        run: |
+          matrix=$(python3 -B "$SUITE/plan.py" "$ORI_WORK/upstream" "$SCOPE")
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: official-build
@@ -42,11 +55,9 @@ jobs:
     timeout-minutes: 29
     strategy:
       # Runners are few and shared with other runs.
-      max-parallel: 10
+      max-parallel: 5
       fail-fast: false
-      matrix:
-        kind: [sha1-files, sha1-reftable, sha256-files, sha256-reftable]
-        part: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]
+      matrix: ${{ fromJSON(needs.build.outputs.matrix) }}
     steps:
       - *checkout
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
@@ -56,7 +67,8 @@ jobs:
           mkdir "$ORI_WORK"
           tar -xf build.tar -C "$ORI_WORK"
           python3 "$SUITE/run.py" --upstream "$ORI_WORK/upstream" --wrapper "$ORI_WORK/git" \
-            --fori "$ORI_WORK/fori" --out results --kind '${{ matrix.kind }}' --share '${{ matrix.part }}/32'
+            --fori "$ORI_WORK/fori" --out results --kind '${{ matrix.kind }}' --scope "$SCOPE" \
+            --share '${{ matrix.part }}/${{ matrix.parts }}'
       - if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:

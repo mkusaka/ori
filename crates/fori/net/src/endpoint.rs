@@ -152,7 +152,18 @@ impl Endpoint {
     }
 
     pub fn open_push(&self, cwd: &Path, ssh: &Ssh) -> io::Result<Negotiated> {
-        self.connect(cwd, ssh, Service::Push)
+        self.open_push_version(cwd, ssh, Version::V0, None)
+    }
+
+    pub fn open_push_version(
+        &self,
+        cwd: &Path,
+        ssh: &Ssh,
+        version: Version,
+        command: Option<&OsStr>,
+    ) -> io::Result<Negotiated> {
+        let service = command.map_or(Service::Push(version), |program| Service::Custom(version, program));
+        self.connect(cwd, ssh, service)
     }
 
     fn connect(&self, cwd: &Path, ssh: &Ssh, service: Service<'_>) -> io::Result<Negotiated> {

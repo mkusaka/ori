@@ -396,6 +396,48 @@ def midx(r):
     path.write_bytes(original)
 
 
+def offset_tables(r):
+    seed(r)
+    ids = r.setup('rev-list', '--objects', '--no-object-names', '--all')
+    for n, limit in enumerate(('0x0', '014', '12', '0x40', '2147483647')):
+        option = '--index-version=2,' + limit
+        prefix = 'offset-' + str(n)
+        digest = r.setup('pack-objects', option, prefix, data=ids).strip().decode()
+        pack = r.root / f'{prefix}-{digest}.pack'
+        index = pack.with_suffix('.idx')
+        output = prefix + '.idx'
+        yield step('index-pack', option, '-o', output, pack.name)
+        assert index.read_bytes() == (r.root / output).read_bytes()
+        # Git can force every row indirect, but its reader assumes the
+        # first offset (12) always fits inline. Compare bytes only for 0.
+        if limit != '0x0':
+            r.setup('verify-pack', index.name)
+            yield step('index-pack', '--verify', pack.name)
+    for limit in ('', '0x80000000', '08'):
+        yield step('pack-objects', '--index-version=2,' + limit, 'invalid', data=ids)
+        assert not list(r.root.glob('invalid-*'))
+
+
+def midx_reader(r):
+    seed(r)
+    r.setup('repack', '-adn', '--write-midx')
+    path = r.root / '.git/objects/pack/multi-pack-index'
+    data = path.read_bytes()
+    path.chmod(0o644)
+    fanout = b''.join((i << 24).to_bytes(4, 'big') for i in range(255)) + (3).to_bytes(4, 'big')
+    for name, replacement in ((b'OIDF', bytes(1000)), (b'OIDL', b'abcd'), (b'PNAM', b'peff'),
+                              (b'PNAM', b'foo.pack\0'), (b'OOFF', bytes(4)), (b'OIDF', fanout)):
+        path.write_bytes(replace_chunk(data, name, replacement, header=12))
+        yield step('-c', 'core.multiPackIndex=false', 'log', '--format=%H')
+        yield step('-c', 'core.multiPackIndex=true', 'log', '--format=%H')
+    bad = bytearray(data)
+    bad[5] = 2 if data[5] == 1 else 1
+    path.write_bytes(bad)
+    yield step('log', '-1', '--format=%H')
+    path.write_bytes(data)
+    r.setup('multi-pack-index', 'verify')
+
+
 def garbage_collect(r):
     seed(r)
     # Different valid pack layouts have different names. The randomized
@@ -515,13 +557,33 @@ def maintain_graph(r):
     assert not lock.exists()
 
 
-def graph_chunk(data, name, replacement):
-    chunk = next(i for i in range(8, 8 + data[6] * 12, 12) if data[i:i + 4] == name)
+def stale_graph(r):
+    seed(r)
+    r.setup('commit', '--allow-empty', '-qm', 'middle')
+    r.setup('tag', 'middle')
+    r.setup('commit', '--allow-empty', '-qm', 'tip')
+    r.setup('commit-graph', 'write', '--reachable')
+    oid = r.setup('rev-parse', 'middle').strip().decode()
+    path = r.root / '.git/objects' / oid[:2] / oid[2:]
+    path.unlink()
+    for paranoia in ('false', 'true'):
+        r.env['GIT_COMMIT_GRAPH_PARANOIA'] = paranoia
+        yield step('rev-list', 'middle')
+        yield step('rev-list', '-1', 'middle')
+        yield step('rev-list', 'HEAD')
+        yield step('rev-parse', 'HEAD~2')
+        yield step('rev-parse', 'HEAD^^')
+        yield step('rev-parse', '--verify', 'HEAD~2')
+        assert not path.exists()
+
+
+def replace_chunk(data, name, replacement, header=8):
+    chunk = next(i for i in range(header, header + data[6] * 12, 12) if data[i:i + 4] == name)
     start = int.from_bytes(data[chunk + 4:chunk + 12], 'big')
     end = int.from_bytes(data[chunk + 16:chunk + 24], 'big')
     damaged = bytearray(data)
     damaged[start:end] = replacement
-    for p in range(chunk + 16, 8 + (data[6] + 1) * 12, 12):
+    for p in range(chunk + 16, header + (data[6] + 1) * 12, 12):
         offset = int.from_bytes(data[p:p + 8], 'big') + len(replacement) - (end - start)
         damaged[p:p + 8] = offset.to_bytes(8, 'big')
     return damaged
@@ -594,7 +656,7 @@ def graph_check(r):
         yield step('commit-graph', 'verify')
         if digest == tip:
             # Shorten only BASE, leaving the chunk directory well formed.
-            layer.write_bytes(graph_chunk(contents, b'BASE', b'ABCD'))
+            layer.write_bytes(replace_chunk(contents, b'BASE', b'ABCD'))
             yield step('-c', 'core.commitGraph=true', 'log', '--format=%H')
         layer.write_bytes(contents + b'\0' * 50 + b'\1')
         yield step('commit-graph', 'verify', '--shallow')
@@ -615,18 +677,18 @@ def graph_check(r):
     r.setup('commit-graph', 'write', '--reachable')
     single = r.root / '.git/objects/info/commit-graph'
     single.chmod(0o644)
-    single.write_bytes(graph_chunk(single.read_bytes(), b'EDGE', b''))
+    single.write_bytes(replace_chunk(single.read_bytes(), b'EDGE', b''))
     # A lazy walk of an unaffected parent must not diagnose an unused row.
     for rev in (parents[1], 'HEAD'):
         yield step('-c', 'core.commitGraph=true', 'log', '--format=%H', rev)
 
 
 cases = {'upkeep.count': count, 'upkeep.verify': verify,
-         'upkeep.graph-check': graph_check, 'upkeep.strict': strict,
+         'upkeep.graph-check': graph_check, 'upkeep.stale-graph': stale_graph, 'upkeep.strict': strict,
          'upkeep.worktrees': worktree_roots, 'upkeep.named': named,
          'upkeep.write-whole': write_graph, 'upkeep.write-split': write_split,
          'upkeep.write-layout': write_layout, 'upkeep.prune-packed': prune_packed,
-         'upkeep.midx': midx, 'upkeep.bitmap-errors': bitmap_errors,
+         'upkeep.offset-tables': offset_tables, 'upkeep.midx': midx, 'upkeep.midx-reader': midx_reader, 'upkeep.bitmap-errors': bitmap_errors,
          'upkeep.repack': repack, 'upkeep.prune': prune,
          'upkeep.cruft': cruft, 'upkeep.maintain-graph': maintain_graph,
          'upkeep.gc': garbage_collect, 'upkeep.gc-expiry': gc_expiry,

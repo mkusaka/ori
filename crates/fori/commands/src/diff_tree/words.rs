@@ -49,16 +49,25 @@ impl<'a> Request<'a> {
         }
         Ok(true)
     }
-    pub(super) fn compile(self, ctx: &Context<'_>, options: &mut super::Options) -> Result<()> {
+    pub(super) fn compile(
+        self,
+        ctx: Option<&Context<'_>>,
+        config: &fori_repo::Config,
+        options: &mut super::Options,
+    ) -> Result<()> {
         if self.mode == Mode::Off {
             return Ok(());
         }
         if self.mode == Mode::Colour {
             options.colour = options.colour.clone().force(true);
         }
-        let attrs = attributes(ctx)?;
+        let attrs = if let Some(ctx) = ctx {
+            attributes(ctx)?
+        } else {
+            Attributes::new(config.boolean("core.ignorecase", false)?)
+        };
         let mut drivers = Vec::new();
-        for (_, key, value) in ctx.repo.config.entries() {
+        for (_, key, value) in config.entries() {
             if let Some(name) = key.strip_prefix(b"diff.").and_then(|k| k.strip_suffix(b".wordregex"))
                 && let Some(expr) = value
             {
@@ -67,7 +76,7 @@ impl<'a> Request<'a> {
         }
         let default = self
             .expression
-            .or_else(|| ctx.repo.config.get("diff.wordregex"))
+            .or_else(|| config.get("diff.wordregex"))
             .map(Tokenizer::custom)
             .transpose()?
             .unwrap_or(Tokenizer::Space);

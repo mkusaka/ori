@@ -58,6 +58,7 @@ fn runs<H: HashKind>() -> Test {
     ids.extend_from_within(..2);
     let (sum, stats) = store.write_pack_stats(&ids, &[], &opts, &mut pack)?;
     assert_eq!(stats.objects, stats.reused);
+    assert_eq!(stats.full_run, Some(sum));
     assert_eq!(stats.deltas, stats.reused_deltas);
     assert!(stats.deltas > 0);
     assert_eq!(original.len(), pack.len());
@@ -66,12 +67,27 @@ fn runs<H: HashKind>() -> Test {
     check_pack(&pack, &ids)?;
     ids.truncate(ids.len() - 2);
     ids.reverse();
+    // A fresh object and converted REF headers still leave one complete
+    // reused pack. Re-encoding a delta to meet the depth cap does not.
+    let mut extra = ids.clone();
+    extra.push(store.write(ObjectKind::Blob, b"extra")?);
+    for depth in [50, 0] {
+        pack.clear();
+        let options = PackOptions { delta_base_offset: false, depth, ..opts.clone() };
+        let (actual, converted) = store.write_pack_stats(&extra, &[], &options, &mut pack)?;
+        assert_eq!(converted.full_run, (depth != 0).then_some(sum));
+        if depth != 0 {
+            assert_eq!((converted.reused, converted.reused_deltas), (ids.len(), stats.deltas));
+        }
+        properties::validate(&pack, actual, &extra, depth)?;
+    }
     // Drop an interior sibling. Later OFS distances have to shrink.
     ids.remove(5);
     for ofs in [true, false] {
         opts.delta_base_offset = ofs;
         pack.clear();
-        store.write_pack(&ids, &[], &opts, &mut pack)?;
+        let (_, partial) = store.write_pack_stats(&ids, &[], &opts, &mut pack)?;
+        assert_eq!(partial.full_run, None);
         check_pack(&pack, &ids)?;
     }
     eprintln!(
@@ -86,28 +102,57 @@ fn whole_span<H: HashKind>() -> Test {
     let bodies: Vec<_> = (0..130u8).map(|n| vec![n; usize::from(n)]).collect();
     let objects: Vec<_> = bodies.iter().map(|v| (ObjectKind::Blob, v.as_slice())).collect();
     let mut ids = objects.iter().map(|&(k, b)| hash_object::<H>(k, b)).collect::<fori_core::Result<Vec<_>>>()?;
-    let opts = PackOptions { window: 0, ..Default::default() };
+    let opts = PackOptions { window: 0, preserve_order: true, ..Default::default() };
     let mut pack = Vec::new();
     let sum = ObjectStore::<H>::open(repo.objects(), &Default::default())?.pack_new(&objects, &opts, &mut pack)?;
     repo.git(&["index-pack", "--strict", "--stdin"], &pack);
     let store = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
     let mut out = Vec::new();
+    let opts = PackOptions { preserve_order: false, ..opts };
     let (actual, stats) = store.write_pack_stats(&ids, &[], &opts, &mut out)?;
     assert_eq!((actual, stats.reused, stats.deltas), (sum, ids.len(), 0));
+    assert_eq!(stats.full_run, Some(sum));
     assert!(out == pack);
     properties::validate(&out, actual, &ids, 0)?;
+    // A run need not start at the first row or end at the last.
+    let middle = ids.get(7..117).ok_or("short list")?;
+    out.clear();
+    let (actual, stats) = store.write_pack_stats(middle, &[], &opts, &mut out)?;
+    assert_eq!(stats.reused, middle.len());
+    assert_eq!(stats.full_run, None);
+    properties::validate(&out, actual, middle, 0)?;
+    // Even with the right endpoints, duplicates must not slip through.
+    let mut duplicate = ids.clone();
+    duplicate[80] = duplicate[79];
+    out.clear();
+    let (actual, stats) = store.write_pack_stats(&duplicate, &[], &opts, &mut out)?;
+    assert_eq!(stats.objects, ids.len() - 1);
+    properties::validate(&out, actual, &duplicate, 0)?;
     // A missing interior entry must not slip through the copied span.
     let omitted = ids.remove(80);
     out.clear();
     let actual = store.write_pack(&ids, &[], &opts, &mut out)?;
     properties::validate(&out, actual, &ids, 0)?;
+    // Reuse from two complete sources isn't a single bitmap run.
+    ids.insert(80, omitted);
+    let mut second = Vec::new();
+    let fresh = (ObjectKind::Blob, b"second pack".as_slice());
+    store.pack_new(&[fresh], &opts, &mut second)?;
+    repo.git(&["index-pack", "--strict", "--stdin"], &second);
+    let both = ObjectStore::<H>::open(repo.objects(), &Default::default())?;
+    let mut all = ids.clone();
+    all.push(hash_object::<H>(fresh.0, fresh.1)?);
+    out.clear();
+    let (actual, stats) = both.write_pack_stats(&all, &[], &opts, &mut out)?;
+    assert_eq!(stats.reused, all.len());
+    assert_eq!(stats.full_run, None);
+    properties::validate(&out, actual, &all, 0)?;
     // Even the last CRC of a contiguous run must be checked.
     let path = repo.objects().join(format!("pack/pack-{sum}.pack"));
     let last = pack.len() - H::LEN - 1;
     *pack.get_mut(last).ok_or("short pack")? ^= 1;
     fs::remove_file(&path)?;
     fs::write(path, pack)?;
-    ids.push(omitted);
     assert!(store.write_pack(&ids, &[], &opts, std::io::sink()).is_err());
     Ok(())
 }

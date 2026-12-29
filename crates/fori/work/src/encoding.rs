@@ -16,14 +16,17 @@ impl Order {
             Self::Big if !bom => Ok((false, bytes)),
             _ => {
                 let bits = le.len() * 8;
-                let (constraint, alternative) = if bom {
-                    ("prohibited", format!("UTF-{bits}"))
+                let path = String::from_utf8_lossy(path);
+                let (constraint, problem, alternative) = if bom {
+                    ("prohibited", "contains", format!("UTF-{bits}"))
                 } else {
-                    ("required", format!("UTF-{bits}BE or UTF-{bits}LE"))
+                    ("required", "is missing", format!("UTF-{bits}BE or UTF-{bits}LE (depending on the byte order)"))
                 };
+                eprintln!(
+                    "hint: The file '{path}' {problem} a byte order mark (BOM). Please use {alternative} as working-tree-encoding."
+                );
                 Err(Error::invalid(format!(
-                    "BOM is {constraint} in '{}' if encoded as {}\nhint: Please use {alternative} as working-tree-encoding.",
-                    String::from_utf8_lossy(path),
+                    "BOM is {constraint} in '{path}' if encoded as {}",
                     String::from_utf8_lossy(label)
                 )))
             }
@@ -70,6 +73,8 @@ fn shift_jis(data: &[u8], path: &[u8], label: &[u8], check: bool) -> Result<Stri
     // web encoder expects its own character repertoire rather than iconv's.
     if check {
         let (encoded, _, errors) = codec.encode(&text);
+        fori_core::trace::encoding("roundtrip", path, label, &[]);
+        fori_core::trace::encoding("reencoded source", path, label, &encoded);
         if errors || encoded.as_ref() != data {
             return Err(Error::invalid(format!(
                 "encoding '{}' from {} to UTF-8 and back is not the same",
@@ -133,18 +138,46 @@ impl<'a> Encoding<'a> {
         if data.is_empty() {
             return Ok(());
         }
+        // Git convert.c validates the BOM before tracing. A comparison
+        // keeps the original bytes on error; staging must fail instead.
+        let unicode = match self.0 {
+            Codec::Utf16(order) => Some(order.input(data, b"\xff\xfe", b"\xfe\xff", path, self.1)),
+            Codec::Utf32(order) => Some(order.input(data, b"\xff\xfe\0\0", b"\0\0\xfe\xff", path, self.1)),
+            _ => None,
+        };
+        let (little, bytes) = match unicode {
+            Some(Err(error)) if write.is_none() => {
+                eprintln!("error: {error}");
+                return Ok(());
+            }
+            Some(result) => result?,
+            None => (false, data.as_slice()),
+        };
+        if !matches!(self.0, Codec::Utf8) {
+            fori_core::trace::encoding("source", path, self.1, data);
+        }
         let text = match self.0 {
             Codec::Utf8 => return Ok(()),
-            Codec::Ascii => return if data.is_ascii() { Ok(()) } else { Err(malformed()) },
+            Codec::Ascii => {
+                if !data.is_ascii() {
+                    return Err(malformed());
+                }
+                fori_core::trace::encoding("destination", path, b"UTF-8", data);
+                return Ok(());
+            }
             Codec::Latin1 => data.iter().copied().map(char::from).collect::<String>(),
             Codec::ShiftJis => {
                 if data.is_ascii() && memchr::memchr2(b'\\', b'~', data).is_none() {
+                    fori_core::trace::encoding("destination", path, b"UTF-8", data);
+                    if write.is_some_and(|c| c.check_roundtrip(self.1)) {
+                        // The ASCII subset above is identical in both directions.
+                        fori_core::trace::encoding("roundtrip", path, self.1, &[]);
+                    }
                     return Ok(());
                 }
                 shift_jis(data, path, self.1, write.is_some_and(|c| c.check_roundtrip(self.1)))?
             }
-            Codec::Utf16(order) => {
-                let (little, bytes) = order.input(data, b"\xff\xfe", b"\xfe\xff", path, self.1)?;
+            Codec::Utf16(_) => {
                 let (pairs, tail) = bytes.as_chunks::<2>();
                 if !tail.is_empty() {
                     return Err(malformed());
@@ -152,8 +185,7 @@ impl<'a> Encoding<'a> {
                 let units = pairs.iter().map(|p| if little { u16::from_le_bytes(*p) } else { u16::from_be_bytes(*p) });
                 char::decode_utf16(units).collect::<std::result::Result<String, _>>().map_err(|_| malformed())?
             }
-            Codec::Utf32(order) => {
-                let (little, bytes) = order.input(data, b"\xff\xfe\0\0", b"\0\0\xfe\xff", path, self.1)?;
+            Codec::Utf32(_) => {
                 let (words, tail) = bytes.as_chunks::<4>();
                 if !tail.is_empty() {
                     return Err(malformed());
@@ -167,11 +199,13 @@ impl<'a> Encoding<'a> {
                     .collect::<Result<String>>()?
             }
         };
+        fori_core::trace::encoding("destination", path, b"UTF-8", text.as_bytes());
         // Fixed-order Unicode, ASCII and Latin-1 decode bijectively. For
         // BOM-selected Unicode only byte order can change on the way back.
         if matches!(self.0, Codec::Utf16(Order::Bom) | Codec::Utf32(Order::Bom))
             && write.is_some_and(|c| c.check_roundtrip(self.1))
         {
+            fori_core::trace::encoding("roundtrip", path, self.1, &[]);
             let little = self.1.eq_ignore_ascii_case(b"UTF-16LE-BOM")
                 || self.1.eq_ignore_ascii_case(b"UTF16LE-BOM")
                 || cfg!(all(target_os = "linux", target_endian = "little"));

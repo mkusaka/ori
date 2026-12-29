@@ -175,11 +175,13 @@ impl Table {
     }
 }
 
-pub(super) struct Fanout([usize; 257]);
+// Indexes move through several Result and Option layers during discovery.
+// Keep the 2 KiB table out of every caller's stack frame.
+pub(super) struct Fanout(Box<[usize; 257]>);
 impl Fanout {
     pub(super) fn parse(data: &[u8]) -> Result<Self> {
         let bytes = data.first_chunk::<1024>().ok_or_else(bad)?;
-        let mut limits = [0; 257];
+        let mut limits = Box::new([0; 257]);
         for (slot, word) in limits.iter_mut().skip(1).zip(bytes.as_chunks::<4>().0) {
             *slot = u32::from_be_bytes(*word) as usize;
         }

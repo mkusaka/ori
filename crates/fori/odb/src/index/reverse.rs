@@ -31,7 +31,9 @@ impl<H: HashKind> Index<H> {
             return Ok(order);
         }
         self.bulk()?;
+        // The resident index already covers one complete row per entry.
         let mut order = Vec::new();
+        order.try_reserve_exact(self.count).map_err(|_| invalid())?;
         if let Some(rev) = self.reverse_table()? {
             rev.all()?;
             for i in 0..self.count {

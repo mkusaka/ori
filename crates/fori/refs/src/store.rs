@@ -7,6 +7,38 @@ pub enum Target<H: HashKind> {
     Symbolic(Vec<u8>),
 }
 
+pub(crate) fn opened(path: &std::path::Path) {
+    if let Some(send) = fori_core::trace::refs_sink() {
+        let path = path.strip_prefix(std::env::current_dir().unwrap_or_default()).unwrap_or(path);
+        let display = if path.as_os_str().is_empty() { std::path::Path::new(".") } else { path };
+        send(format_args!("ref_store for {}", display.display()));
+    }
+}
+
+pub(crate) fn observed<H: HashKind>(name: RefName<'_>, target: Option<Target<H>>, packed: bool) -> Option<Target<H>> {
+    if let Some(send) = fori_core::trace::refs_sink() {
+        let name = String::from_utf8_lossy(name.as_bytes());
+        match &target {
+            Some(Target::Symbolic(sym)) => send(format_args!(
+                "read_raw_ref: {name}: {} (=> {}) type 1: 0",
+                Id::<H>::null(),
+                String::from_utf8_lossy(sym)
+            )),
+            Some(Target::Direct(id, _)) => {
+                send(format_args!("read_raw_ref: {name}: {id} (=> {name}) type {}: 0", if packed { 2 } else { 0 }))
+            }
+            None => send(format_args!("read_raw_ref: {name}: -1 (errno 2)")),
+        }
+    }
+    target
+}
+
+pub(crate) fn prepared(_: &PreparedUpdate<'_>) {
+    if let Some(send) = fori_core::trace::refs_sink() {
+        send(format_args!("transaction_prepare: 0 \"\""));
+    }
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub struct Resolved<H: HashKind> {
     /// Terminal name, even when the branch is unborn.
@@ -29,10 +61,14 @@ pub enum PreparedUpdate<'a> {
 }
 impl PreparedUpdate<'_> {
     pub fn commit(self) -> Result<()> {
-        match self {
+        let result = match self {
             Self::Files(p) => p.commit(),
             Self::Table(p) => p.commit(),
+        };
+        if let Some(send) = fori_core::trace::refs_sink() {
+            send(format_args!("finish: {}", if result.is_ok() { 0 } else { -1 }));
         }
+        result
     }
     pub fn abort(self) {
         drop(self);

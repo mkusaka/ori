@@ -42,7 +42,11 @@ impl<H: HashKind> Combined<'_, H> {
             if opts.names == Names::Raw {
                 write!(out, "::{:06o} {:06o} {:06o} ", a.mode, b.mode, c.mode).map_err(output_error)?;
                 for id in [a.id, b.id, c.id] {
+                    let start = out.len();
                     oid(id, out)?;
+                    if opts.ellipsis && out.len() - start < H::LEN * 2 {
+                        out.extend_from_slice(b"...");
+                    }
                     out.push(b' ');
                 }
             }

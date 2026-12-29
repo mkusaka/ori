@@ -44,6 +44,8 @@ struct Options {
     since: Option<u64>,
     show_root: bool,
     blank_boundary: bool,
+    mark_ignored: bool,
+    mark_unblamable: bool,
     annotate: bool,
     path: Vec<u8>,
     ranges: Vec<Vec<u8>>,
@@ -55,6 +57,8 @@ impl Options {
             email: ctx.repo.config.boolean("blame.showemail", false)?,
             show_root: ctx.repo.config.boolean("blame.showroot", false)?,
             blank_boundary: ctx.repo.config.boolean("blame.blankboundary", false)?,
+            mark_ignored: ctx.repo.config.boolean("blame.markignoredlines", false)?,
+            mark_unblamable: ctx.repo.config.boolean("blame.markunblamablelines", false)?,
             ..Default::default()
         };
         if ctx.repo.config.raw("color.blame.highlightrecent") == Some(None) {
@@ -237,7 +241,7 @@ impl Options {
             .count()
             .saturating_add(usize::from(!data.is_empty() && !data.ends_with(b"\n")));
         if self.ranges.is_empty() {
-            return Ok(vec![Span { final_line: 0, source: 0..total }]);
+            return Ok(vec![Span { final_line: 0, source: 0..total, ..Span::default() }]);
         }
         let mut spans = Vec::new();
         let mut anchor = 0;
@@ -252,7 +256,7 @@ impl Options {
                 let driver = finder.as_mut().ok_or_else(|| Error::invalid("missing blame function driver"))?;
                 let start = find_line(data, pattern, anchor, Some(driver))?;
                 let end = find_function_end(data, start, driver);
-                spans.push(Span { final_line: start, source: start..end });
+                spans.push(Span { final_line: start, source: start..end, ..Span::default() });
                 anchor = end;
                 continue;
             }
@@ -289,7 +293,7 @@ impl Options {
                 return Err(Error::invalid("blame range outside file"));
             }
             anchor = end.min(total);
-            spans.push(Span { final_line: start, source: start..anchor });
+            spans.push(Span { final_line: start, source: start..anchor, ..Span::default() });
         }
         spans.sort_unstable_by_key(|span| span.final_line);
         spans.dedup_by(|right, left| {
@@ -473,6 +477,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
             }
         }
     }
+    let mut staged_index = None;
     if bases.is_empty() {
         if opts.revision.is_some() {
             return Err(Error::invalid("missing blame path"));
@@ -481,9 +486,7 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
         if !index.slots().any(|slot| index.path(slot).is_ok_and(|p| p == opts.path)) {
             return Err(Error::invalid(format!("no such path '{}' in HEAD", String::from_utf8_lossy(&opts.path))));
         }
-        if opts.copy_level != 0 {
-            return Err(Error::unsupported("blame copies for newly staged path"));
-        }
+        staged_index = Some(index);
     }
     let modified = if let Some(source) = &opts.contents {
         if source == "-" {
@@ -527,7 +530,11 @@ fn blame<H: HashKind>(ctx: &mut Context<'_>, opts: Options) -> Result<ExitStatus
     let lines = opts.selected(final_data, finder)?;
     let image = opts.move_score.map(|_| copies::Lines::new(final_data));
     let mut trace = trace::Trace { store: &store, reader, history, reverse, excluded, ignored, opts: &opts };
-    let credits = trace.run(lazy, bases, final_data, lines, image.as_ref())?;
+    let sources = match staged_index {
+        Some(index) => trace.staged_sources(position, &index, final_data, &mut bases)?,
+        None => Vec::new(),
+    };
+    let credits = trace.run(lazy, bases, &sources, final_data, lines, image.as_ref())?;
     let output = render::render(ctx, &store, &opts, &opts.path, final_data, credits)?;
     ctx.out.write_all(&output).map_err(output_error)?;
     Ok(ExitStatus::Success)

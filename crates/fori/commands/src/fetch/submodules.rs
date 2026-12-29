@@ -78,25 +78,6 @@ struct Changed<H: HashKind> {
     commits: Vec<Id<H>>,
 }
 
-fn manifest<H: HashKind>(store: &ObjectStore<H>, tree: Id<H>) -> Result<fori_repo::Config> {
-    let mut buf = Vec::new();
-    if store.read(&tree, &mut buf)? != ObjectKind::Tree {
-        return Err(Error::corrupt("invalid commit tree"));
-    }
-    for entry in fori_diff::TreeIter::<H>::new(&buf) {
-        let entry = entry?;
-        if entry.name != b".gitmodules" {
-            continue;
-        }
-        let mut bytes = Vec::new();
-        if entry.item.mode & 0o170000 != 0o100000 || store.read(&entry.item.id, &mut bytes)? != ObjectKind::Blob {
-            return Err(Error::corrupt("invalid .gitmodules"));
-        }
-        return children::historical_manifest(&bytes);
-    }
-    Ok(fori_repo::Config::default())
-}
-
 // Inspect intermediate commits, not just the two endpoint trees. Names,
 // rather than paths, identify a submodule across a recorded rename.
 fn changes<H: HashKind>(
@@ -127,7 +108,7 @@ fn changes<H: HashKind>(
             let Some(item) = change.after.filter(|item| item.mode == 0o160000) else { return Ok(()) };
             let cfg = match &cfg {
                 Some(c) => c,
-                None => cfg.insert(manifest(store, tree)?),
+                None => cfg.insert(children::tree_manifest(store, tree)?),
             };
             let link = FetchLink::new(ctx, cfg, change.path)?;
             let row = changed.entry(link.name.clone()).or_insert_with(|| Changed { link, at: id, commits: Vec::new() });
@@ -253,7 +234,10 @@ fn children<H: HashKind>(
     let mut changed = changes(ctx, store, tips)?;
     let mut links = Vec::new();
     let mut seen = HashSet::new();
-    for slot in image.index.slots() {
+    // An absorbed repository may still have an index after its worktree
+    // vanished. Such children come from the incoming commit, not that stale
+    // index (which may describe a completely different branch).
+    for slot in image.index.slots().take(if ctx.repo.layout.worktree.is_some() { usize::MAX } else { 0 }) {
         let entry = image.index.entry(slot)?;
         if entry.mode != 0o160000 {
             continue;

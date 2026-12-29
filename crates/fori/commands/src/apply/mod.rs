@@ -12,7 +12,7 @@ pub(crate) fn range_body(raw: &[u8], out: &mut Vec<u8>) -> Result<()> {
     if raw.is_empty() {
         return Ok(());
     }
-    for patch in parse::parse(raw, &Options { strip: 1, ..Default::default() })? {
+    for patch in parse::parse(raw, &Options { strip: 1, range_diff: true, ..Default::default() })? {
         if patch.binary.is_some() {
             return Err(Error::unsupported("binary range-diff"));
         }
@@ -82,19 +82,22 @@ use index::{Source, Target};
 use std::{
     collections::{HashMap, HashSet},
     ffi::OsString,
-    io::{self, Read, Write},
+    io::{self, Write},
     os::unix::ffi::OsStrExt,
     path::Path,
 };
 
 #[derive(Default)]
 struct Options {
+    // Synthetic gitlink lines may be compared, never applied as files.
+    range_diff: bool,
     strip: usize,
     explicit_strip: bool,
     intent: bool,
     limits: Vec<(fori_repo::Pattern, bool)>,
     allow_empty: bool,
     directory: Vec<u8>,
+    prefix: Vec<u8>,
     reverse: bool,
     recount: bool,
     reject: bool,
@@ -105,6 +108,7 @@ struct Options {
     apply: bool,
     target: Target,
     three: bool,
+    mail_subject: Option<Vec<u8>>,
     favor: Favor,
     style: Style,
 }
@@ -270,7 +274,11 @@ fn options<'a>(config: &fori_repo::Config, args: &'a [OsString]) -> Result<(Opti
     Ok((opts, files))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let (opts, files) = options(&ctx.repo.config, args)?;
+    let (mut opts, files) = options(&ctx.repo.config, args)?;
+    opts.prefix.clone_from(&ctx.repo.layout.prefix);
+    if !opts.prefix.is_empty() && !opts.prefix.ends_with(b"/") {
+        opts.prefix.push(b'/');
+    }
     let quote = ctx.repo.config.boolean("core.quotepath", true)?;
     let (status, report) = process(Some(ctx), &ctx.cwd, opts, files, quote)?;
     ctx.out.write_all(&report).map_err(crate::output_error)?;
@@ -303,14 +311,12 @@ fn process(
     let mut status = ExitStatus::Success;
     let stdin = OsString::from("-");
     for file in files.iter().copied().chain(files.is_empty().then_some(&stdin)) {
-        let mut input = Vec::new();
-        let name = if file.as_bytes() == b"-" {
-            io::stdin().lock().read_to_end(&mut input).map_err(|e| Error::io("read patch", "stdin", e))?;
-            b"<stdin>".as_slice()
+        // Each patch is applied and released before reading the next operand.
+        let mut budget = crate::bounded::Budget::new(64 << 20);
+        let (input, name) = if file.as_bytes() == b"-" {
+            (budget.stdin()?, b"<stdin>".as_slice())
         } else {
-            let path = cwd.join(file);
-            input = std::fs::read(&path).map_err(|e| Error::io("read patch", path, e))?;
-            file.as_bytes()
+            (budget.file(&cwd.join(file))?, file.as_bytes())
         };
         let mut patches = match parse::named(&input, &opts, name) {
             Ok(patches) => patches,
@@ -320,6 +326,9 @@ fn process(
                 return Ok((ExitStatus::Fatal, report));
             }
         };
+        if !opts.prefix.is_empty() {
+            patches.retain(|p| p.name().is_ok_and(|name| name.starts_with(&opts.prefix)));
+        }
         if !opts.limits.is_empty() {
             let default = !opts.limits.iter().any(|(_, include)| *include);
             patches.retain(|patch| {
@@ -345,7 +354,7 @@ fn process(
                     Format::Sha256 => execute::<Sha256>(ctx, opts, &patches)?,
                 }
             } else {
-                if let Some(status) = check_links(cwd, &patches)? {
+                if let Some(status) = check_links(&patches, |path| files::symlink(cwd, path))? {
                     return Ok((status, report));
                 }
                 let styles = std::iter::repeat_n(opts.rules.style, patches.len());
@@ -413,8 +422,9 @@ impl Plan {
             }
             self.missing.push((old.clone(), data.clone(), mode));
         }
+        let deleted = opts.mail_subject.is_some() && prior.is_none() && p.old.is_some();
         if let Some(store) = store
-            && let Some(merged) = three::attempt(store, p, &data, opts)?
+            && let Some(merged) = three::attempt(store, p, (!deleted).then_some(data.as_slice()), opts)?
         {
             self.errors = self.errors.saturating_add(merged.errors);
             if p.old != p.new
@@ -430,6 +440,10 @@ impl Plan {
                 result: Some((merged.data, p.after.or(prior).unwrap_or(0o100644))),
                 sides: Some(merged.sides),
             });
+            return Ok(());
+        }
+        if deleted {
+            self.reject(name, opts);
             return Ok(());
         }
         let mut image = Image::new(if p.binary.is_some() { &[] } else { &data });
@@ -622,10 +636,7 @@ impl Plan {
     }
 }
 fn check_settings(ctx: &Context<'_>, opts: &Options) -> Result<()> {
-    let layout = &ctx.repo.layout;
-    if !layout.prefix.is_empty()
-        || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
-    {
+    if ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false")) {
         return Err(Error::unsupported("apply settings"));
     }
     if opts.target != Target::Worktree || opts.intent {
@@ -694,15 +705,21 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     let root = ctx.root()?;
     let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let store = ctx.objects::<H>()?;
-    let attrs = preflight(ctx, &options, patches, &index, &store)?;
     let target = options.target;
-    if target != Target::Cached
-        && let Some(status) = check_links(root, patches)?
-    {
+    let mut cursor = index.index.cursor();
+    if let Some(status) = check_links(patches, |path| {
+        if target == Target::Cached {
+            Ok(cursor.get(path, 0)?.is_some_and(|entry| entry.mode == 0o120000))
+        } else {
+            files::symlink(root, path)
+        }
+    })? {
         return Ok(status);
     }
+    let attrs = preflight(ctx, &options, patches, &index, &store)?;
+    let mail_merge = options.mail_subject.is_some();
     let mut plan = prepare(root, Some(&store), &mut options, patches, attrs.styles, |patch, vacated| {
-        let mut source = Source::load(ctx, &index, &store, patch, target, vacated)?;
+        let mut source = Source::load(ctx, &index, &store, patch, target, vacated, mail_merge)?;
         if let Some(name) = &patch.old
             && attrs.text.contains_key(name)
             && let Some(data) = &mut source
@@ -740,13 +757,39 @@ fn execute<H: HashKind>(ctx: &Context<'_>, mut options: Options, patches: &[pars
     };
     plan.finish(root, &options, |changes| index::publish(ctx, locked, &store, &options, changes))
 }
-fn check_links(root: &Path, patches: &[parse::Patch<'_>]) -> Result<Option<ExitStatus>> {
+fn check_links(
+    patches: &[parse::Patch<'_>],
+    mut symlink: impl FnMut(&[u8]) -> Result<bool>,
+) -> Result<Option<ExitStatus>> {
     // A newly renamed symlink is not yet visible in the worktree. A
     // check of the destination alone cannot detect this obstruction.
     let mut links = HashSet::new();
+    let mut removed = HashSet::new();
     for patch in patches {
         for name in patch.old.iter().chain(patch.new.iter()) {
-            if name.iter().enumerate().any(|(i, &b)| b == b'/' && links.contains(name.split_at(i).0)) {
+            for (i, &b) in name.iter().enumerate() {
+                if b != b'/' {
+                    continue;
+                }
+                let parent = name.split_at(i).0;
+                if !links.contains(parent) {
+                    if removed.contains(parent) {
+                        break;
+                    }
+                    if !symlink(parent)? {
+                        continue;
+                    }
+                    return Err(Error::invalid(format!(
+                        "affected file '{}' is beyond a symbolic link",
+                        String::from_utf8_lossy(name)
+                    )));
+                }
+                // A directory-to-link patch can describe the new link
+                // before deleting the old directory's children. These
+                // deletions still address the original, no-follow tree.
+                if patch.new.is_none() && !symlink(parent)? {
+                    continue;
+                }
                 let name = String::from_utf8_lossy(name);
                 if patch.old.is_some() {
                     writeln!(io::stderr().lock(), "error: {name}: No such file or directory")
@@ -759,9 +802,19 @@ fn check_links(root: &Path, patches: &[parse::Patch<'_>]) -> Result<Option<ExitS
                 return Ok(Some(ExitStatus::Failure));
             }
         }
-        if (patch.rename || patch.copy)
-            && let (Some(old), Some(new)) = (&patch.old, &patch.new)
-            && files::symlink(root, old)?
+        if !patch.copy
+            && patch.old != patch.new
+            && let Some(old) = &patch.old
+        {
+            removed.insert(old.as_slice());
+            links.remove(old.as_slice());
+        }
+        let moved_link = match &patch.old {
+            Some(old) if patch.rename || patch.copy => symlink(old)?,
+            _ => false,
+        };
+        if let Some(new) = &patch.new
+            && (patch.after == Some(0o120000) || moved_link)
         {
             links.insert(new.as_slice());
         }

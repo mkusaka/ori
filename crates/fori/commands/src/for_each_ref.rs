@@ -29,6 +29,7 @@ struct Query<'a> {
     format: format::Format<'a>,
     sorts: Vec<Sort<'a>>,
     count: usize,
+    start_after: Option<&'a [u8]>,
     tests: Vec<(Test, &'a [u8])>,
     patterns: Vec<(&'a [u8], Pattern)>,
     tags: Option<crate::tag::Listing>,
@@ -40,6 +41,7 @@ impl<'a> Query<'a> {
         let mut template = b"%(objectname) %(objecttype)\t%(refname)".as_slice();
         let mut sorts = Vec::new();
         let mut count = 0;
+        let mut start_after = None;
         let mut tests = Vec::new();
         let mut patterns = Vec::new();
         let mut omit_empty = false;
@@ -59,6 +61,7 @@ impl<'a> Query<'a> {
                 b"--" if value.is_none() => options = false,
                 b"--format" => template = required()?,
                 b"--count" => count = revision::number(required()?)?,
+                b"--start-after" => start_after = Some(required()?),
                 b"--omit-empty" if value.is_none() => omit_empty = true,
                 b"--no-sort" if value.is_none() => sorts.clear(),
                 b"--sort" => {
@@ -87,8 +90,25 @@ impl<'a> Query<'a> {
                 _ => return Err(Error::unsupported("for-each-ref option")),
             }
         }
+        if start_after.is_some() {
+            if !patterns.is_empty() {
+                return Err(Error::invalid("cannot use --start-after with patterns"));
+            }
+            if !sorts.is_empty() {
+                return Err(Error::invalid("cannot use --start-after with custom sort options"));
+            }
+        }
         sorts.reverse();
-        Ok(Self { format: format::Format::parse(template)?, sorts, count, tests, patterns, tags: None, omit_empty })
+        Ok(Self {
+            format: format::Format::parse(template)?,
+            sorts,
+            count,
+            start_after,
+            tests,
+            patterns,
+            tags: None,
+            omit_empty,
+        })
     }
 }
 
@@ -435,6 +455,9 @@ fn list<H: HashKind>(
         detached.as_ref().map(|(id, label)| RefRow { name: label, id: *id, symbolic: None, peel: Peel::NotTag });
     for reference in extra.iter().chain(&names) {
         let name = reference.name;
+        if q.start_after.is_some_and(|after| name <= after) {
+            continue;
+        }
         if branches.is_some_and(|b| !b.accepts(name)) && !name.starts_with(b"(") {
             continue;
         }

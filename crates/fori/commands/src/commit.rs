@@ -23,13 +23,12 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName};
 use message::Options;
 use std::{
     ffi::{OsStr, OsString},
-    fs,
     io::Write,
     os::unix::ffi::OsStrExt,
 };
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let Some(opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
+    let Some(mut opts) = Options::parse(ctx, args)? else { return Ok(ExitStatus::Usage) };
     ctx.root()?;
     if opts.dry {
         return status::preview(ctx, &opts.status, opts.all, opts.amend);
@@ -44,6 +43,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     {
         return Err(Error::unsupported("commit configuration"));
     }
+    let mut pending = false;
     for state in [
         "MERGE_HEAD",
         "CHERRY_PICK_HEAD",
@@ -55,6 +55,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     ] {
         let path = ctx.repo.layout.git_dir.join(state);
         if path.try_exists().map_err(|e| Error::io("stat", &path, e))? {
+            if matches!(state, "CHERRY_PICK_HEAD" | "REVERT_HEAD" | "sequencer") {
+                pending = true;
+                continue;
+            }
             // An interactive edit/break pauses between picks. An ordinary
             // commit or amend there neither consumes nor advances the todo.
             if state == "rebase-merge" && path.join("interactive").is_file() {
@@ -67,8 +71,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     match ctx.repo.layout.format {
-        Format::Sha1 => record::<Sha1>(ctx, &opts),
-        Format::Sha256 => record::<Sha256>(ctx, &opts),
+        Format::Sha1 => record::<Sha1>(ctx, &mut opts, pending),
+        Format::Sha256 => record::<Sha256>(ctx, &mut opts, pending),
     }
 }
 
@@ -219,7 +223,7 @@ fn partial<H: HashKind>(
     Ok(Some((Candidate { tree, lock: Some(held) }, temporary)))
 }
 
-fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStatus> {
+fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &mut Options, pending: bool) -> Result<ExitStatus> {
     if !opts.trailers.is_empty() {
         crate::mail::check_commit_trailers(&ctx.repo.config)?;
     }
@@ -250,6 +254,29 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     let upkeep = maintenance::Auto::settings(ctx)?;
     let refs = refs::store::<H>(ctx)?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
+    // Reftable has no loose marker for a paused single pick.
+    let replay = if pending || matches!(ctx.repo.layout.ref_storage, fori_repo::RefStorage::Reftable) {
+        let pick = refs.resolve(RefName::new(b"CHERRY_PICK_HEAD")?)?.id;
+        let revert = refs.resolve(RefName::new(b"REVERT_HEAD")?)?.id;
+        match (pick, revert) {
+            (Some(id), None) => Some(state::Replay::Pick(id)),
+            (None, Some(_)) => Some(state::Replay::Revert),
+            (None, None) if !pending => None,
+            _ => return Err(Error::unsupported("in-progress operation")),
+        }
+    } else {
+        None
+    };
+    if replay.is_some()
+        && (opts.amend
+            || !opts.paths.is_empty()
+            || opts.patch
+            || opts.interactive
+            || opts.reuse.is_some()
+            || opts.autosquash.is_some())
+    {
+        return Err(Error::unsupported("partial or rewritten replay commit"));
+    }
     let objects = ctx.objects::<H>()?;
     let minimum = revision::minimum(&ctx.repo.config, &objects)?;
     refs::log_policy(ctx)?;
@@ -286,7 +313,25 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     }
     let mut reused = opts.squash_message(ctx)?;
     let squash = reused.is_some();
-    if squash && let Some(editor) = &mut editor {
+    if let Some(state::Replay::Pick(id)) = replay
+        && !opts.reset_author
+    {
+        let mut bytes = Vec::new();
+        if objects.read(&id, &mut bytes)? != ObjectKind::Commit {
+            return Err(Error::corrupt("CHERRY_PICK_HEAD is not a commit"));
+        }
+        let picked = Commit::<H>::parse(&bytes)?;
+        author = picked.headers().find_map(|h| h.value(b"author")).ok_or_else(|| Error::corrupt("author"))?.to_vec();
+        opts.picked = true;
+    }
+    if replay.is_some() && !opts.supplied {
+        let path = ctx.repo.layout.git_dir.join("MERGE_MSG");
+        let message = std::fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+        reused.get_or_insert_with(Vec::new).extend_from_slice(&message);
+    }
+    if reused.is_some()
+        && let Some(editor) = &mut editor
+    {
         editor.template = None;
     }
     if let Some(rev) = &opts.reuse {
@@ -417,7 +462,6 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if pre == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
-    let path = layout.git_dir.join("COMMIT_EDITMSG");
     let mut message = match reused {
         Some(text) => text,
         None => match editor.as_ref().and_then(|e| e.template.as_ref()) {
@@ -439,7 +483,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         editor.instructions(&mut message, opts);
         message.extend_from_slice(&draft);
     }
-    fs::write(&path, &message).map_err(|e| Error::io("write", &path, e))?;
+    let draft = crate::effects::message::Message::commit(ctx, &message)?;
     // Git decides emptiness from the original candidate, even when pre-commit replaced it.
     let empty = fori_core::hash_object::<H>(ObjectKind::Tree, b"")?;
     let compare = if pre == Outcome::Passed && !opts.amend && !opts.allow_empty {
@@ -466,18 +510,19 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         let after = Snapshot::<H>::read(index)?;
         candidate.tree = crate::stage::index_tree(&objects, &after.index)?;
     }
-    let message_arg = path.strip_prefix(ctx.root()?).unwrap_or(&path).as_os_str();
+    let message_arg = draft.argument(ctx)?;
     let prepare_message = match &opts.reuse {
         Some(rev) => Hook::ReuseMessage(index, message_arg, rev),
         None if opts.supplied => Hook::PrepareMessage(index, message_arg),
         None if squash => Hook::SquashMessage(index, message_arg),
+        None if replay.is_some() => Hook::ResolutionMessage(index, message_arg),
         None => Hook::Draft(index, message_arg, editor.as_ref().is_some_and(|e| e.template.is_some())),
     };
     if ctx.commit_hook(prepare_message, opts.edit)? == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
     if let Some(editor) = &editor
-        && !editor.run(ctx, index, &path)?
+        && !editor.run(ctx, index, draft.path())?
     {
         let _ = writeln!(std::io::stderr(), "error: there was a problem with the editor");
         return Ok(ExitStatus::Failure);
@@ -485,7 +530,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
     if opts.verify && ctx.commit_hook(Hook::CommitMessage(index, message_arg), opts.edit)? == Outcome::Veto {
         return Ok(ExitStatus::Failure);
     }
-    let mut message = fs::read(&path).map_err(|e| Error::io("read", &path, e))?;
+    let mut message = draft.read()?;
     if let Some(editor) = &editor
         && editor.cleanup(&mut message, opts)
         && !opts.allow_empty_message
@@ -560,6 +605,8 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
             "commit (amend)"
         } else if head.id.is_none() {
             "commit (initial)"
+        } else if matches!(replay, Some(state::Replay::Pick(_))) {
+            "commit (cherry-pick)"
         } else {
             "commit"
         }
@@ -573,7 +620,7 @@ fn record<H: HashKind>(ctx: &mut Context<'_>, opts: &Options) -> Result<ExitStat
         follow: Follow::Dereference,
         message: &log,
     };
-    state::commit(ctx, &*refs, edit, &committer, candidate.lock)?;
+    state::commit(ctx, &*refs, edit, &committer, candidate.lock, replay)?;
     // The temporary partial-commit index is only for pre-publication hooks.
     drop(temporary);
     if rerere {

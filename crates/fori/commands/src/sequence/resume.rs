@@ -40,6 +40,14 @@ fn options(dir: &Path) -> Result<Options> {
         let mut parts = line.splitn(2, |b| *b == b'=');
         let key = parts.next().unwrap_or_default().trim_ascii();
         let value = parts.next().ok_or_else(|| Error::invalid("missing sequencer option value"))?.trim_ascii();
+        if key == b"strategy" {
+            opts.strategy.select(value)?;
+            continue;
+        }
+        if key == b"strategy-option" {
+            opts.strategy.push(value)?;
+            continue;
+        }
         if key == b"mainline" {
             opts.mainline = Some(revision::number(value)?);
             continue;
@@ -125,9 +133,9 @@ pub(super) fn run<H: HashKind>(
         objects,
         refs,
         action,
+        strategy: opts.strategy.configure(merge::settings(&ctx.repo.config)?),
         opts,
         minimum: revision::minimum(&ctx.repo.config, objects)?,
-        strategy: merge::settings(&ctx.repo.config)?,
         rerere: crate::rerere::enabled(ctx)?,
     };
     if control == Control::Abort {

@@ -104,6 +104,44 @@ fn normalize(ctx: &Context<'_>, input: &[u8]) -> Result<Vec<u8>> {
     Ok(name)
 }
 
+// A forced checkout in argv order may replace a directory with a link and
+// then recreate the directory. A sorted batch cannot represent that sequence.
+// Check filesystem aliases even when precomposition of argv is disabled.
+fn check_link_aliases<H: HashKind>(entries: &[fori_index::Entry<'_, H>]) -> Result<()> {
+    fn key(name: &[u8], buf: &mut Vec<u8>) {
+        buf.clear();
+        #[cfg(target_os = "macos")]
+        if !name.is_ascii()
+            && let Ok(text) = std::str::from_utf8(name)
+        {
+            use unicode_normalization::UnicodeNormalization;
+            for c in text.nfd().flat_map(char::to_lowercase) {
+                buf.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            }
+            return;
+        }
+        buf.extend(name.iter().map(u8::to_ascii_lowercase));
+    }
+    let mut links = std::collections::HashSet::new();
+    for entry in entries.iter().filter(|e| e.mode == 0o120000) {
+        let mut name = Vec::new();
+        key(entry.path, &mut name);
+        links.insert(name);
+    }
+    if !links.is_empty() {
+        let mut name = Vec::new();
+        for entry in entries.iter().filter(|e| e.path.contains(&b'/')) {
+            key(entry.path, &mut name);
+            for slash in memchr::memchr_iter(b'/', &name) {
+                if name.get(..slash).is_some_and(|dir| links.contains(dir)) {
+                    return Err(Error::unsupported("checkout-index symbolic link and directory alias"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus> {
     let tree = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let snapshot = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
@@ -151,6 +189,9 @@ fn checkout<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitSta
             }
         }
         entries.sort_unstable_by_key(|entry| entry.path);
+    }
+    if opts.force && (cfg!(target_os = "macos") || ctx.repo.config.boolean("core.ignorecase", false)?) {
+        check_link_aliases(&entries)?;
     }
     let policy = if opts.update { crate::effects::index::policy(ctx)? } else { ctx.repo.policies()?.stat };
     let store = ctx.objects::<H>()?;

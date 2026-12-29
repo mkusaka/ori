@@ -129,11 +129,18 @@ impl<'a> Hooks<'a> {
             if !parallel.contains(name) {
                 hooks.jobs.insert(event, 1);
             }
-            if hooks.disabled.contains(name) {
-                continue;
-            }
-            let cmd = commands.get(name).ok_or_else(|| Error::invalid("configured hook has no command"))?;
-            if !hooks.disabled.contains(event) {
+            let disabled = hooks.disabled.contains(name);
+            let Some(cmd) = commands.get(name) else {
+                let name = String::from_utf8_lossy(name);
+                if disabled {
+                    eprintln!("warning: disabled hook '{name}' has no command configured");
+                    continue;
+                }
+                return Err(Error::invalid(format!(
+                    "'hook.{name}.command' must be configured or 'hook.{name}.event' must be removed; aborting."
+                )));
+            };
+            if !disabled && !hooks.disabled.contains(event) {
                 hooks.commands.push((event, *cmd))
             }
         }

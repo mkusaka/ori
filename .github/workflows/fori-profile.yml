@@ -19,6 +19,26 @@ on:
 permissions:
   contents: read
 jobs:
+  sparse:
+    if: startsWith(github.ref_name, 'fori-ci/profile-sparse-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 25
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        run: |
+          python3 crates/fori/bench/sparse.py --a "$FORI_GIT" --b crates/fori/target/release/fori --out profiles | tee -a "$GITHUB_STEP_SUMMARY"
+      - if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: sparse-linux
+          path: profiles/sparse*.json*
+          if-no-files-found: error
   transfer:
     if: startsWith(github.ref_name, 'fori-ci/profile-transfer-')
     strategy:
@@ -145,7 +165,7 @@ jobs:
           name: startup-profile-${{ matrix.os }}
           path: startup/
   plan:
-    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') }}
+    if: ${{ !inputs.startup && !startsWith(github.ref_name, 'fori-ci/profile-start') && !startsWith(github.ref_name, 'fori-ci/profile-streams') && !startsWith(github.ref_name, 'fori-ci/profile-transfer-') && !startsWith(github.ref_name, 'fori-ci/profile-sparse-') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     outputs:

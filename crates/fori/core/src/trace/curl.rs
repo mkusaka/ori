@@ -39,12 +39,14 @@ fn header(line: &str) -> String {
 pub fn curl(outgoing: bool, headers: bool, bytes: &[u8]) {
     static DEST: OnceLock<Option<Curl>> = OnceLock::new();
     let Some(dest) = DEST.get_or_init(|| {
-        let path = env::var("GIT_TRACE_CURL").ok().filter(|v| enabled(v))?;
+        let verbose = env::var_os("GIT_CURL_VERBOSE").is_some();
+        let path =
+            env::var("GIT_TRACE_CURL").ok().or_else(|| verbose.then(|| "1".to_owned())).filter(|v| enabled(v))?;
         Some(Curl {
             path,
             bare: env::var("GIT_TRACE_BARE").is_ok_and(|v| enabled(&v)),
             hide: env::var("GIT_TRACE_REDACT").map_or(true, |v| enabled(&v)),
-            no_data: env::var_os("GIT_TRACE_CURL_NO_DATA").is_some(),
+            no_data: verbose || env::var_os("GIT_TRACE_CURL_NO_DATA").is_some(),
         })
     }) else {
         return;

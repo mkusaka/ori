@@ -13,6 +13,8 @@ import sys
 import tempfile
 import time
 
+import plan
+
 HERE = Path(__file__).resolve().parent
 TAP = re.compile(r'^(not ok|ok) (\d+)(?: - (.*?))?(?: # (SKIP|skip|TODO)\b.*)?$')
 
@@ -260,13 +262,14 @@ def main():
     ap.add_argument('--out', type=Path, required=True)
     ap.add_argument('--timeout', type=int, default=180)
     ap.add_argument('--share', default='1/1')
-    ap.add_argument('--kind', choices=[h+'-'+r for h in ('sha1','sha256') for r in ('files','reftable')],
+    ap.add_argument('--scope', choices=plan.SCOPES, default='full')
+    ap.add_argument('--kind', choices=plan.KINDS,
                     default=os.getenv('GIT_TEST_DEFAULT_HASH', 'sha1')+'-'+os.getenv('GIT_TEST_DEFAULT_REF_FORMAT', 'files'))
     a = ap.parse_args()
     if a.timeout < 1:
         ap.error('need a positive timeout')
     build = a.upstream.resolve(strict=True)
-    scripts = sorted(p.name for p in (build / 't').glob('t[0-9][0-9][0-9][0-9]-*.sh'))
+    scripts = plan.scripts(build, a.kind, a.scope)
     for prefix in a.scripts:
         if not any(s.startswith(prefix) for s in scripts):
             ap.error('unknown script: ' + prefix)
@@ -297,7 +300,7 @@ def main():
             collect_trace(root, trace)
             row = compare(script, ref, got, trace, expected)
             results.append(row)
-            (a.out / (script + '.json')).write_text(json.dumps(dict(kind=a.kind, **row))+'\n')
+            (a.out / (script + '.json')).write_text(json.dumps(dict(kind=a.kind, scope=a.scope, **row))+'\n')
             print(row['passed'], 'passed', row['failed'], 'failed', ref['seconds'], got['seconds'], flush=True)
     return exit_status(results)
 

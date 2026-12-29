@@ -523,8 +523,9 @@ impl<H: HashKind> Files<H> {
         let mut reference = TempFile::new(&self.common, FileMode::Normal)?;
         adjust(reference.file(), reference.path(), self.shared)?;
         writeln!(reference, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", reference.path(), e))?;
-        if self.sync {
-            fori_core::fsync(reference.file()).map_err(|e| Error::io("sync reference", reference.path(), e))?;
+        if let Some(method) = self.sync {
+            fori_core::fsync_with(reference.file(), method)
+                .map_err(|e| Error::io("sync reference", reference.path(), e))?;
         }
         let log = if saved.is_some() || create {
             let mut file = TempFile::new(&self.common, FileMode::Normal)?;
@@ -725,8 +726,8 @@ impl<H: HashKind> Files<H> {
             };
             if let Some(id) = write_id {
                 writeln!(lock, "{}", id.hex().as_str()).map_err(|e| Error::io("write reference", &path, e))?;
-                if self.sync {
-                    fori_core::fsync(lock.file()).map_err(|e| Error::io("sync reference", &path, e))?;
+                if let Some(method) = self.sync {
+                    fori_core::fsync_with(lock.file(), method).map_err(|e| Error::io("sync reference", &path, e))?;
                 }
             }
             if matches!(action, Action::Publish) || recreate.is_some() {
@@ -998,8 +999,8 @@ impl<H: HashKind> Files<H> {
                     tmp.write_all(line).map_err(|e| Error::io("rewrite packed references", &path, e))?;
                 }
             }
-            if self.sync {
-                fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", &path, e))?;
+            if let Some(method) = self.sync {
+                fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", &path, e))?;
             }
             if let Err(err) = notify(hook, Phase::Prepared, &lines) {
                 drop(tmp);

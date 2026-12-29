@@ -60,18 +60,10 @@ fn ref_config(key: &[u8]) -> bool {
 }
 
 pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitStatus> {
-    for key in [
-        "GIT_TRACE_REFS",
-        "GIT_TRACE_PACKET",
-        "GIT_TRACE_PACKFILE",
-        "GIT_TRACE_CURL",
-        "GIT_TRACE_FSMONITOR",
-        "GIT_TRACE_WORKING_TREE_ENCODING",
-    ] {
-        let Some(value) = env::var_os(key) else { continue };
-        if !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no") {
-            return Err(Error::unsupported("Git tracing"));
-        }
+    if let Some(value) = env::var_os("GIT_TRACE_FSMONITOR")
+        && !matches!(value.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
+    {
+        return Err(Error::unsupported("Git tracing"));
     }
     // A plain version query reads early config files, not command parameters
     // or repository settings. It also works after unlinking the current dir.
@@ -93,14 +85,17 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     let mut overrides = Vec::new();
     let mut git_dir = env::var_os("GIT_DIR");
     let mut worktree = None;
-    let mut optional_locks = env::var_os("GIT_OPTIONAL_LOCKS").is_none_or(|v| {
-        !matches!(v.as_bytes().to_ascii_lowercase().as_slice(), b"" | b"0" | b"false" | b"off" | b"no")
+    let mut optional_locks = env::var_os("GIT_OPTIONAL_LOCKS").map_or(Ok(true), |v| {
+        fori_repo::config_boolean(Some(v.as_bytes())).map_err(|_| {
+            Error::invalid(format!("bad boolean environment value '{}' for 'GIT_OPTIONAL_LOCKS'", v.to_string_lossy()))
+        })
     });
     let mut pagination = None;
     let mut bare = false;
     let mut exec_path = None;
     let mut no_replace_objects = false;
     let mut attr_source = None;
+    let mut pathspec = fori_repo::PathspecDefaults::default();
     let (name, driver) = loop {
         let Some(arg) = args.next() else {
             crate::help::overview(out)?;
@@ -111,6 +106,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             b"--help" | b"-h" => b"help",
             other => other,
         };
+        if pathspec != Default::default() && !name.starts_with(b"-") && name != b"ls-files" {
+            return Err(Error::unsupported("global pathspec outside ls-files"));
+        }
         if matches!(name, b"pack-redundant" | b"whatchanged") && attr_source.is_none() {
             let options = DiscoverOptions {
                 git_dir: git_dir.as_deref().map(Path::new),
@@ -141,7 +139,30 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             value if value.starts_with(b"--exec-path=") => {
                 exec_path = value.strip_prefix(b"--exec-path=").map(|v| OsStr::from_bytes(v).to_owned());
             }
+            b"--trace" => {
+                // Git git.c:git_usage. There is no global trace switch.
+                eprintln!(
+                    "unknown option: --trace\nusage: git [-v | --version] [-h | --help] [-C <path>] [-c <name>=<value>]\n           [--exec-path[=<path>]] [--html-path] [--man-path] [--info-path]\n           [-p | --paginate | -P | --no-pager] [--no-replace-objects] [--no-lazy-fetch]\n           [--no-optional-locks] [--no-advice] [--bare] [--git-dir=<path>]\n           [--work-tree=<path>] [--namespace=<name>] [--config-env=<name>=<envvar>]\n           <command> [<args>]"
+                );
+                return Ok(ExitStatus::Usage);
+            }
+            b"--man-path" | b"--info-path" | b"--html-path" => {
+                crate::trace::begin(&fori_repo::Config::early(&cwd)?, None, "_query_");
+                let exe = env::current_exe().map_err(|e| Error::io("locate executable", "fori", e))?;
+                let dir = exe.parent().ok_or_else(|| Error::invalid("missing executable directory"))?;
+                let prefix = if dir.ends_with("bin") { dir.parent().unwrap_or(dir) } else { dir };
+                let suffix = match name {
+                    b"--man-path" => "share/man",
+                    b"--info-path" => "share/info",
+                    _ => "share/doc/git-doc",
+                };
+                out.write_all(prefix.join(suffix).as_os_str().as_bytes())
+                    .and_then(|_| out.write_all(b"\n"))
+                    .map_err(crate::output_error)?;
+                return Ok(ExitStatus::Success);
+            }
             b"--exec-path" => {
+                crate::trace::begin(&fori_repo::Config::early(&cwd)?, None, "_query_");
                 let path = match exec_path.or_else(|| env::var_os("GIT_EXEC_PATH")).filter(|p| !p.is_empty()) {
                     Some(path) => path,
                     None => {
@@ -202,8 +223,14 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
                 source.push(OsStr::from_bytes(value.strip_prefix(b"--attr-source=").unwrap_or_default()));
                 attr_source = Some(source);
             }
+            b"--glob-pathspecs" => pathspec.glob = true,
+            b"--noglob-pathspecs" => pathspec.noglob = true,
+            b"--icase-pathspecs" => pathspec.icase = true,
+            b"--literal-pathspecs" | b"--no-literal-pathspecs" => {
+                pathspec.literal = Some(name == b"--literal-pathspecs")
+            }
             b"--bare" => bare = true,
-            b"--no-optional-locks" => optional_locks = false,
+            b"--no-optional-locks" => optional_locks = Ok(false),
             b"--no-replace-objects" => no_replace_objects = true,
             b"--no-pager" | b"-P" => pagination = Some(false),
             b"--paginate" | b"-p" => pagination = Some(true),
@@ -252,7 +279,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     };
     let trace = |config: &fori_repo::Config, layout: Option<&fori_repo::Layout>, words: &[OsString]| {
         if let Ok(command) = std::str::from_utf8(name) {
-            crate::trace::begin(config, layout, command);
+            let setup = layout.map(|layout| crate::trace::Setup { layout, cwd: &cwd, explicit: git_dir.as_deref() });
+            crate::trace::begin(config, setup, command);
             fori_core::trace::builtin(command, words);
         }
     };
@@ -315,6 +343,7 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
     // Only exact, read-only forms can use a projection. All options, writes,
     // aliases that expand to a different shape, and non-ASCII keys subject
     // to worktree precomposition keep full configuration.
+    Repository::observe_implicit_bare(crate::trace::implicit_bare);
     let discover = || {
         let pager = |k: &[u8]| k == b"core.pager" || k.starts_with(b"pager.") || k.starts_with(b"trace2.");
         match (name, args.as_slice()) {
@@ -384,6 +413,8 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
         args.as_slice()
     };
     let args = fori_repo::precompose_args(&repo.config, words)?;
+    // Git consults use_optional_locks() for status, not for unrelated commands.
+    let optional_locks = if name == b"status" { optional_locks? } else { optional_locks.unwrap_or(true) };
     repo.optional_locks = optional_locks;
     repo.no_replace_objects = no_replace_objects;
     let root = repo.layout.worktree.as_deref().filter(|root| cwd.starts_with(root)).unwrap_or(&cwd);
@@ -401,6 +432,9 @@ pub(super) fn dispatch(args: &[OsString], out: &mut dyn Write) -> Result<ExitSta
             author_env: None,
             paging,
         };
+        if name == b"ls-files" && pathspec != Default::default() {
+            return crate::ls_files::with_defaults(&mut ctx, &args, pathspec);
+        }
         driver(&mut ctx, &args)
     })
 }

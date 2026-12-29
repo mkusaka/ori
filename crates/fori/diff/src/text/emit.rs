@@ -9,6 +9,7 @@ pub struct Unified<'a> {
     pub context: usize,
     pub inter_hunk: usize,
     pub force_text: bool,
+    /// Empty for a plain xdiff header without a function label (rerere).
     pub driver: &'a str,
 }
 impl Default for Unified<'_> {
@@ -91,22 +92,28 @@ fn records(out: &mut Vec<u8>, side: &Side, bytes: &[u8], range: Range<usize>, pr
         }
     }
 }
+type IgnoreLine<'a> = &'a dyn Fn(&[u8]) -> bool;
+
 impl Workspace {
     /// Append the patch starting at the first @@. Binary changes return
     /// sizes without a body; the caller supplies the binary path message.
     pub fn unified(&mut self, old: &[u8], new: &[u8], options: Unified<'_>, out: &mut Vec<u8>) -> Result<Stat> {
-        self.output(old, new, options, Some(out))
+        self.filtered(old, new, options, Some(out), false, None)
     }
     /// Count changed lines without rendering a patch or compiling a driver.
     pub fn stat(&mut self, old: &[u8], new: &[u8], options: Unified<'_>) -> Result<Stat> {
-        self.output(old, new, options, None)
+        self.filtered(old, new, options, None, false, None)
     }
-    fn output(
+    /// As for unified/stat, optionally treating edits whose every line
+    /// matches a predicate as ignorable and expanding to whole functions.
+    pub fn filtered(
         &mut self,
         old: &[u8],
         new: &[u8],
         options: Unified<'_>,
         mut output: Option<&mut Vec<u8>>,
+        functions: bool,
+        ignore: Option<IgnoreLine<'_>>,
     ) -> Result<Stat> {
         if old == new {
             return Ok(Stat::Text { added: 0, deleted: 0 });
@@ -117,25 +124,87 @@ impl Workspace {
         if old.len().max(new.len()) > super::MAX_TEXT_SIZE {
             return Err(fori_core::Error::unsupported("text exceeds xdiff size limit"));
         }
-        let (old, new) = if options.context == 0 { trim_tail(old, new) } else { (old, new) };
+        let (old, new) = if options.context == 0 && !functions { trim_tail(old, new) } else { (old, new) };
         self.diff(old, new, options.diff);
+        if let Some(ignore) = ignore {
+            for edit in &mut self.edits {
+                edit.ignorable |= edit.old.clone().all(|n| ignore(self.old.line(old, n)))
+                    && edit.new.clone().all(|n| ignore(self.new.line(new, n)));
+            }
+        }
         let (mut deleted, mut added) = (0, 0);
         let (mut pos, mut scanned, mut name) = (0, 0, &[][..]);
-        while let Some(range) = next_hunk(&self.edits, pos, options.context, options.inter_hunk) {
-            pos = range.end;
+        while let Some(mut range) = next_hunk(&self.edits, pos, options.context, options.inter_hunk) {
             let Some(out) = output.as_deref_mut() else {
+                pos = range.end;
                 for edit in &self.edits[range] {
                     deleted += edit.old.len();
                     added += edit.new.len();
                 }
                 continue;
             };
+            let mut before = options.context;
+            let mut after = options.context;
+            if functions {
+                let mut finder = self.drivers.get(options.driver)?;
+                let old_len = self.old.ids.len();
+                let line = |i| self.old.line(old, i);
+                // Include comments immediately preceding the declaration. An
+                // appended complete function needs no extra leading context.
+                loop {
+                    let edit = &self.edits[range.start];
+                    let at = edit.old.start;
+                    if at == old_len
+                        && (edit.new.start..self.new.ids.len()).any(|n| finder.find(self.new.line(new, n)).is_some())
+                    {
+                        break;
+                    }
+                    let mut start = (0..at.saturating_add(1).min(old_len))
+                        .rev()
+                        .find(|&n| finder.find(line(n)).is_some())
+                        .unwrap_or(0);
+                    while start > 0
+                        && !line(start - 1).trim_ascii().is_empty()
+                        && finder.find(line(start - 1)).is_none()
+                    {
+                        start -= 1;
+                    }
+                    before = options.context.max(at - start);
+                    let y = edit.new.start.saturating_sub(before);
+                    let Some(offset) =
+                        self.edits[pos..range.start].iter().position(|e| e.old.end > start || e.new.end > y)
+                    else {
+                        break;
+                    };
+                    range.start = pos + offset;
+                }
+                loop {
+                    let at = self.edits[range.end - 1].old.end;
+                    let mut end = (at..old_len).find(|&n| finder.find(line(n)).is_some()).unwrap_or(old_len);
+                    if end < old_len {
+                        while end > at && line(end - 1).trim_ascii().is_empty() {
+                            end -= 1;
+                        }
+                    }
+                    after = options.context.max(end - at);
+                    let Some(next) = self.edits.get(range.end) else { break };
+                    let limit = at.saturating_add(after);
+                    let next_line = next.old.start.min(old_len.saturating_sub(1));
+                    if next_line.saturating_sub(options.context) > limit
+                        && (limit + 1..=next_line).any(|n| finder.find(line(n)).is_some())
+                    {
+                        break;
+                    }
+                    range.end += 1;
+                }
+            }
+            pos = range.end;
             let first = &self.edits[range.start];
             let last = &self.edits[range.end - 1];
-            let x = first.old.start.saturating_sub(options.context);
-            let y = first.new.start.saturating_sub(options.context);
-            let tail = options.context.min(self.old.ids.len() - last.old.end).min(self.new.ids.len() - last.new.end);
-            if x > scanned {
+            let x = first.old.start.saturating_sub(before);
+            let y = first.new.start.saturating_sub(before);
+            let tail = after.min(self.old.ids.len() - last.old.end).min(self.new.ids.len() - last.new.end);
+            if x > scanned && !options.driver.is_empty() {
                 let mut finder = self.drivers.get(options.driver)?;
                 if let Some(label) = (scanned..x).rev().find_map(|i| finder.find(self.old.line(old, i))) {
                     name = label;

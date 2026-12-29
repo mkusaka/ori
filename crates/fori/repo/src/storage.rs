@@ -1,8 +1,9 @@
 use crate::Config;
-use fori_core::{Error, Result};
+use fori_core::{Error, FsyncMethod, Result};
 
 #[derive(Debug, Clone, Copy)]
 pub struct Storage {
+    pub fsync_method: FsyncMethod,
     pub fsync_loose: bool,
     pub fsync_pack: bool,
     pub fsync_pack_metadata: bool,
@@ -106,13 +107,19 @@ fn size(config: &Config, key: &str) -> Result<Option<usize>> {
     }
     usize::try_from(config.integer(key, 0)?).map(Some).map_err(|_| Error::invalid("invalid storage size"))
 }
+fn fsync_method(config: &Config) -> Result<FsyncMethod> {
+    match config.raw("core.fsyncmethod") {
+        None => Ok(FsyncMethod::default()),
+        Some(Some(s)) if s.eq_ignore_ascii_case(b"fsync") => Ok(FsyncMethod::Fsync),
+        Some(Some(s)) if s.eq_ignore_ascii_case(b"batch") => Ok(FsyncMethod::Batch),
+        #[cfg(target_os = "macos")]
+        Some(Some(s)) if s.eq_ignore_ascii_case(b"writeout-only") => Ok(FsyncMethod::WriteoutOnly),
+        _ => Err(Error::unsupported("core.fsyncMethod")),
+    }
+}
 impl Storage {
     pub fn new(config: &Config) -> Result<Self> {
-        if let Some(method) = config.raw("core.fsyncmethod")
-            && !method.is_some_and(|s| s.eq_ignore_ascii_case(b"fsync"))
-        {
-            return Err(Error::unsupported("core.fsyncMethod"));
-        }
+        let fsync_method = fsync_method(config)?;
         let mask = durability(config)?;
         let base = if config.raw("core.compression").is_some() {
             Some(i64::from(compression(config, "core.compression", -1)?))
@@ -120,6 +127,7 @@ impl Storage {
             None
         };
         Ok(Self {
+            fsync_method,
             fsync_loose: mask & LOOSE != 0,
             fsync_pack: mask & PACK != 0,
             fsync_pack_metadata: mask & META != 0,
@@ -139,6 +147,29 @@ impl Storage {
 mod tests {
     use super::*;
     use crate::{Scope, Source};
+    #[test]
+    fn flush_policy() -> Result<()> {
+        let mut c = Config::default();
+        assert_eq!(Storage::new(&c)?.fsync_method, FsyncMethod::default());
+        let source = || Source { scope: Scope::Local, file: None };
+        c.parse(source(), b"[core]\nfsyncMethod=FsYnC\n")?;
+        assert_eq!(Storage::new(&c)?.fsync_method, FsyncMethod::Fsync);
+        c.parse(source(), b"[core]\nfsyncMethod=Batch\nfsync=loose-object,index,reference\n")?;
+        let storage = Storage::new(&c)?;
+        assert_eq!(storage.fsync_method, FsyncMethod::Batch);
+        assert!(storage.fsync_loose && storage.fsync_index && storage.fsync_reference);
+        c.parse(source(), b"[core]\nfsyncMethod=writeout-only\n")?;
+        if cfg!(target_os = "macos") {
+            assert_eq!(Storage::new(&c)?.fsync_method, FsyncMethod::WriteoutOnly);
+        } else {
+            assert!(Storage::new(&c).is_err());
+        }
+        for invalid in [b"fsyncMethod=other".as_slice(), b"fsyncMethod"] {
+            c.parse(source(), &[b"[core]\n", invalid].concat())?;
+            assert!(Storage::new(&c).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn settings() -> Result<()> {
         let mut c = Config::default();

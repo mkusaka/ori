@@ -1,7 +1,7 @@
 //! Local, explicitly permitted clone targets. Inspect every destination and
 //! source tree (including grandchildren) before the first registration.
 use super::{mapping, url};
-use crate::{Context, ExitStatus, clone, rev_parse, revision, stage, transfer};
+use crate::{Context, ExitStatus, Standalone, clone, rev_parse, revision, stage, switch, transfer};
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1, Sha256};
 use fori_repo::{Config, Repository};
 use std::{
@@ -48,12 +48,82 @@ pub(super) struct Request<'a, H: HashKind> {
 }
 
 impl<H: HashKind> Fresh<H> {
+    pub(super) fn for_add(
+        ctx: &Context<'_>,
+        path: &[u8],
+        name: &[u8],
+        source: &[u8],
+        branch: Option<&[u8]>,
+    ) -> Result<(Self, Id<H>)> {
+        if !source.starts_with(b"/")
+            || !transfer::allowed(&Config::standalone(&ctx.cwd, &ctx.overrides)?, "file", false)?
+        {
+            return Err(Error::unsupported("submodule add requires a permitted local worktree"));
+        }
+        let src = Path::new(OsStr::from_bytes(source));
+        if Repository::resolve_child_git_dir(src)?.is_none() {
+            return Err(Error::unsupported("submodule add source"));
+        }
+        let repo = Repository::discover_child(src, &ctx.overrides)?;
+        if repo.layout.format != H::FORMAT {
+            return Err(Error::unsupported("submodule object format"));
+        }
+        let target = if let Some(branch) = branch {
+            if branch.starts_with(b"-") || branch == b"HEAD" {
+                return Err(Error::invalid("invalid submodule branch"));
+            }
+            let reference = [b"refs/heads/".as_slice(), branch].concat();
+            revision::refs::<H>(&repo.layout)?
+                .resolve(fori_refs::RefName::qualified(&reference)?)?
+                .id
+                .ok_or_else(|| Error::unsupported("missing submodule source branch"))?
+        } else {
+            revision::head::<H>(&repo.layout)?.id.ok_or_else(|| Error::unsupported("unborn submodule source"))?
+        };
+        let plan = Self::prepare(ctx, Request { path, name, source, target }, false)?;
+        if branch.is_some() && plan.config.get("clone.defaultremotename").is_some_and(|n| n != b"origin") {
+            return Err(Error::unsupported("submodule branch with nonstandard remote"));
+        }
+        Ok((plan, target))
+    }
+
+    /// Add keeps the cloned branch attached, unlike update's detached checkout.
+    pub(super) fn attach(self, ctx: &Context<'_>, quiet: bool, branch: Option<&[u8]>) -> Result<()> {
+        if destination(ctx.root()?, &ctx.repo.layout.common_dir, &self.path, &self.name)?
+            != (self.dir.clone(), self.admin.clone())
+        {
+            return Err(Error::invalid("submodule destination changed"));
+        }
+        let mut sink = io::sink();
+        let client =
+            Standalone { cwd: ctx.cwd.clone(), config: self.config, overrides: ctx.overrides.clone(), out: &mut sink };
+        let mut child = clone::modules::checkout::<H>(client, &self.source, self.dir, self.admin, quiet, None)?;
+        let mut args = vec!["-f".into(), "-q".into(), "--no-recurse-submodules".into()];
+        let actual = if let Some(branch) = branch {
+            let remote = [b"refs/remotes/origin/".as_slice(), branch].concat();
+            args.extend(["-B".into(), OsStr::from_bytes(branch).into(), OsStr::from_bytes(&remote).into()]);
+            revision::refs::<H>(&child.repo.layout)?.resolve(fori_refs::RefName::qualified(&remote)?)?.id
+        } else {
+            revision::head::<H>(&child.repo.layout)?.id
+        };
+        if actual != Some(self.target) {
+            return Err(Error::invalid("submodule source changed during clone"));
+        }
+        if switch::checkout(&mut child, &args)? != ExitStatus::Success
+            || revision::head::<H>(&child.repo.layout)?.id != Some(self.target)
+        {
+            return Err(Error::invalid("submodule checkout failed"));
+        }
+        Ok(())
+    }
+
     pub(super) fn prepare(ctx: &Context<'_>, request: Request<'_, H>, recursive: bool) -> Result<Self> {
+        let storage = std::env::var_os("GIT_OBJECT_STORAGE_FORMAT")
+            .or_else(|| std::env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT"));
         if rev_parse::LOCAL_ENV.split(|&c| c == b'\n').any(|k| {
             !matches!(k, b"" | b"GIT_CONFIG_PARAMETERS" | b"GIT_CONFIG_COUNT" | b"GIT_PREFIX")
                 && std::env::var_os(OsStr::from_bytes(k)).is_some()
-        }) || std::env::var_os("GIT_OBJECT_STORAGE_FORMAT").is_some()
-            || std::env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT").is_some()
+        }) || Repository::object_payload(storage.as_deref().map_or(b"files", OsStrExt::as_bytes))?.is_some()
             || ctx.repo.config.raw("extensions.submodulepathconfig").is_some()
             || ctx.repo.config.raw("submodule.alternatelocation").is_some()
         {
@@ -220,9 +290,14 @@ impl<H: HashKind> Fresh<H> {
         {
             return Err(Error::invalid("submodule destination changed"));
         }
+        let client = Standalone {
+            cwd: ctx.cwd.clone(),
+            config: self.config,
+            overrides: ctx.overrides.clone(),
+            out: &mut *ctx.out,
+        };
         let mut child = clone::modules::checkout(
-            ctx,
-            self.config,
+            client,
             &self.source,
             self.dir.clone(),
             self.admin,

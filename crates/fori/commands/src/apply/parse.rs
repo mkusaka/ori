@@ -134,17 +134,19 @@ fn same_name(header: &[u8], options: &Options) -> Result<Vec<u8>> {
     }
     Err(bad())
 }
-fn mode(value: &[u8]) -> Result<u32> {
+fn mode(value: &[u8], range_diff: bool) -> Result<u32> {
     let invalid = || Error::invalid(format!("invalid mode: {}", String::from_utf8_lossy(value)));
     let mode = std::str::from_utf8(value).ok().and_then(|s| u32::from_str_radix(s, 8).ok()).ok_or_else(invalid)?;
     match mode & !0o7777 {
         0o100000 => Ok(if mode & 0o100 != 0 { 0o100755 } else { 0o100644 }),
         0o120000 => Ok(0o120000),
+        0o160000 if range_diff => Ok(0o160000),
         0o160000 => Err(Error::unsupported("patch for submodule")),
         _ => Err(invalid()),
     }
 }
 fn extended<'a>(patch: &mut Patch<'a>, s: &'a [u8], opts: &Options) -> Result<bool> {
+    let mode = |v: &[u8]| mode(v, opts.range_diff);
     if let Some(v) = s.strip_prefix(b"old mode ") {
         patch.before = Some(mode(v)?);
     } else if let Some(v) = s.strip_prefix(b"new mode ") {
@@ -198,7 +200,7 @@ fn finish(p: &mut Patch<'_>, header: Option<&[u8]>, opts: &Options) -> Result<()
             p.new = Some(name);
         }
     }
-    if (p.rename || p.copy) && (p.old.is_none() || p.new.is_none()) {
+    if (p.rename || p.copy) && (p.old.is_none() || p.new.is_none() || p.before == Some(0) || p.after == Some(0)) {
         return Err(bad());
     }
     if !p.rename && !p.copy && p.old.is_some() && p.new.is_some() && p.old != p.new {
@@ -290,7 +292,24 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             })?);
             // Early Git rewrites omit the a/ and b/ prefixes on both
             // marker lines. Accept them only if the git header agrees.
-            let (old, new) = if header.is_none()
+            let (old, new) = if header.is_none() && !opts.prefix.is_empty() {
+                let mut strip = opts.strip;
+                if !opts.explicit_strip {
+                    let raw = if a.starts_with(b"/dev/null") { b } else { a };
+                    let name = raw.split(|&c| c == b'\t').next().ok_or_else(bad)?;
+                    let depth = opts.prefix.iter().filter(|&&c| c == b'/').count();
+                    if !name.contains(&b'/') {
+                        strip = 0;
+                    } else if name.starts_with(&opts.prefix) {
+                        strip = depth;
+                    } else if name.splitn(2, |&c| c == b'/').nth(1).is_some_and(|rest| rest.starts_with(&opts.prefix)) {
+                        strip = depth + 1;
+                    }
+                }
+                let directory = [opts.prefix.as_slice(), &opts.directory].concat();
+                let local = Options { strip, directory, ..Default::default() };
+                (side(a, &local)?, side(b, &local)?)
+            } else if header.is_none()
                 && !opts.explicit_strip
                 && (!a.contains(&b'/') || a == b"/dev/null")
                 && (!b.contains(&b'/') || b == b"/dev/null")
@@ -360,6 +379,17 @@ pub(super) fn named<'a>(mut input: &'a [u8], opts: &Options, source: &'a [u8]) -
             } else {
                 p.old = old;
                 p.new = new;
+                if header.is_none()
+                    && let (Some(left), Some(right)) = (&p.old, &p.new)
+                {
+                    // A traditional diff does not encode a rename. Git
+                    // prefers the shorter of the two candidate names.
+                    if left.len() <= right.len() {
+                        p.new = p.old.clone();
+                    } else {
+                        p.old = p.new.clone();
+                    }
+                }
             }
             input = rest;
             while input.starts_with(b"@@ ") {

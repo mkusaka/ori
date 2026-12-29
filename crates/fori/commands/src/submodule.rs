@@ -41,9 +41,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         {
             return edit::run(ctx, rest, action == "set-url", true);
         }
-        [action, rest @ ..] if action == "add" => return add::run(ctx, rest),
+        [action, rest @ ..] if action == "add" => return add::run(ctx, rest, false),
         [flag, action, rest @ ..] if (flag == "--quiet" || flag == "-q") && action == "add" => {
-            return add::run(ctx, rest);
+            return add::run(ctx, rest, true);
         }
         [action, rest @ ..] if action == "summary" => return summary::run(ctx, rest),
         [action, rest @ ..] if action == "absorbgitdirs" => return absorb::run(ctx, rest),

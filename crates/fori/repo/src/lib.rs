@@ -29,5 +29,5 @@ mod pathspec;
 mod precompose;
 pub use config::{Config, Scope, Source, boolean as config_boolean, integer as config_integer};
 pub use parse::parse;
-pub use pathspec::Pathspec;
+pub use pathspec::{Pathspec, PathspecDefaults};
 pub use precompose::{Precompose, precompose_args};

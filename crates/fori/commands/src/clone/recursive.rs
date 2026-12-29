@@ -1,0 +1,29 @@
+//! All child gitfiles and core.worktree entries are relative. Publish the
+//! private root only after every child has completed checkout.
+use super::{Error, ExitStatus, Request, Result, Source};
+use crate::effects::claim::Claimed;
+use fori_core::HashKind;
+use std::io::Write;
+
+pub(super) fn create<H: HashKind>(mut request: Request<'_>, peer: Source, out: &mut dyn Write) -> Result<ExitStatus> {
+    if !request.opts.recursive || request.opts.init.bare || request.opts.no_checkout {
+        return super::create::<H>(request, peer, out);
+    }
+    if request.opts.init.separate.is_some() || request.dest.exists() {
+        return Err(Error::unsupported("recursive clone with separate gitdir or existing destination"));
+    }
+    let parent = request
+        .dest
+        .parent()
+        .filter(|p| p.is_dir())
+        .ok_or_else(|| Error::unsupported("recursive clone into missing parent directory"))?;
+    let staging = Claimed::create(parent)?;
+    let destination = std::mem::replace(&mut request.dest, staging.path().to_owned());
+    let mut output = Vec::new();
+    let status = super::create::<H>(request, peer, &mut output)?;
+    if status == ExitStatus::Success {
+        staging.publish(&destination)?;
+        out.write_all(&output).map_err(crate::output_error)?;
+    }
+    Ok(status)
+}

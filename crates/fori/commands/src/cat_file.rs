@@ -1,4 +1,5 @@
 mod filter;
+mod mailmap;
 mod remote;
 use crate::{Context, ExitStatus, output_error, revision};
 pub(crate) use filter::Filter;
@@ -16,9 +17,11 @@ enum Mode {
 }
 enum Request {
     Local { contents: bool },
+    Mailmap,
     Remote,
 }
 struct Batch<'a> {
+    mapping: mailmap::Mapping,
     mode: Mode,
     format: Vec<Field<'a>>,
     filter: Option<Filter>,
@@ -136,15 +139,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     for arg in args.iter().take_while(|arg| arg.as_bytes() != b"--") {
         if matches!(
             arg.as_bytes().split(|&b| b == b'=').next(),
-            Some(
-                b"--use-mailmap"
-                    | b"--mailmap"
-                    | b"--allow-unknown-type"
-                    | b"--textconv"
-                    | b"--filters"
-                    | b"--follow-symlinks"
-                    | b"--path"
-            )
+            Some(b"--allow-unknown-type" | b"--textconv" | b"--filters" | b"--follow-symlinks" | b"--path")
         ) {
             return Err(Error::unsupported(format!("cat-file {}", arg.to_string_lossy())));
         }
@@ -156,13 +151,34 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 }
 fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
+    let mut mapping = mailmap::Mapping::default();
+    let mut filtered = Vec::new();
+    let switch = |arg: &OsString| match arg.as_bytes() {
+        b"--use-mailmap" | b"--mailmap" => Some(true),
+        b"--no-use-mailmap" | b"--no-mailmap" => Some(false),
+        _ => None,
+    };
+    let args = if let Some(active) = args.iter().take_while(|arg| *arg != "--").filter_map(switch).last() {
+        mapping.set(ctx, active)?;
+        let mut options = true;
+        for arg in args {
+            options &= arg != "--";
+            if !options || switch(arg).is_none() {
+                filtered.push(arg.clone());
+            }
+        }
+        filtered.as_slice()
+    } else {
+        args
+    };
     if let [op, name] = args
         && !op.as_bytes().starts_with(b"--")
         && !name.as_bytes().starts_with(b"-")
     {
-        return single(ctx, &store, op.as_bytes(), name.as_bytes());
+        return single(ctx, &store, op.as_bytes(), name.as_bytes(), &mapping);
     }
     let mut opts = Batch {
+        mapping,
         mode: Mode::Check,
         format: Vec::new(),
         filter: None,
@@ -222,7 +238,13 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     opts.process(ctx, &store)?;
     Ok(ExitStatus::Success)
 }
-fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8], name: &[u8]) -> Result<ExitStatus> {
+fn single<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &ObjectStore<H>,
+    op: &[u8],
+    name: &[u8],
+    mapping: &mailmap::Mapping,
+) -> Result<ExitStatus> {
     let logical = revision::resolve::<H>(ctx, name)?.id;
     if op == b"-e" {
         if store.contains(&logical)? {
@@ -249,7 +271,23 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
     } else {
         store
     };
+    let mapped = |ctx: &mut Context<'_>, id: Id<H>| -> Result<bool> {
+        if !mapping.active() || !mapping.maps(store.header(&id)?.0) {
+            return Ok(false);
+        }
+        let mut raw = Vec::new();
+        store.read(&id, &mut raw)?;
+        let mut data = Vec::new();
+        mapping.rewrite(&raw, &mut data);
+        if op == b"-s" {
+            ctx.line(data.len().to_string().as_bytes())?;
+        } else {
+            ctx.out.write_all(&data).map_err(output_error)?;
+        }
+        Ok(true)
+    };
     match op {
+        b"-s" | b"-p" if mapped(ctx, id)? => (),
         b"-t" => ctx.line(store.header(&id)?.0.name().as_bytes())?,
         b"-s" => ctx.line(store.header(&id)?.1.to_string().as_bytes())?,
         b"-p" if store.header(&id)?.0 == ObjectKind::Tree => {
@@ -301,7 +339,9 @@ fn single<H: HashKind>(ctx: &mut Context<'_>, store: &ObjectStore<H>, op: &[u8],
                 }
                 id = replacements.resolve(id)?;
             }
-            store.stream(&id, &mut ctx.out)?;
+            if !mapped(ctx, id)? {
+                store.stream(&id, &mut ctx.out)?;
+            }
         }
     }
     Ok(ExitStatus::Success)
@@ -333,7 +373,7 @@ impl Write for Answer<'_> {
     }
 }
 impl Batch<'_> {
-    fn process<H: HashKind>(&self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
+    fn process<H: HashKind>(&mut self, ctx: &mut Context<'_>, store: &ObjectStore<H>) -> Result<()> {
         let replacements = if self.all { Default::default() } else { crate::ranges::replacements(ctx)? };
         let mut answers = Answers { reader: store.reader(), replacements: &replacements, bytes: Vec::new() };
         if self.all {
@@ -376,6 +416,8 @@ impl Batch<'_> {
                         (Request::Local { contents: true }, s)
                     } else if let Some(s) = input.strip_prefix(b"info ") {
                         (Request::Local { contents: false }, s)
+                    } else if let Some(s) = input.strip_prefix(b"mailmap ") {
+                        (Request::Mailmap, s)
                     } else if let Some(s) = input.strip_prefix(b"remote-object-info ") {
                         (Request::Remote, s)
                     } else {
@@ -407,14 +449,23 @@ impl Batch<'_> {
         Ok(())
     }
     fn request<H: HashKind>(
-        &self,
+        &mut self,
         ctx: &mut Context<'_>,
         store: &ObjectStore<H>,
         spec: &[u8],
         request: Request,
         answers: &mut Answers<'_, H>,
     ) -> Result<()> {
-        let Request::Local { contents } = request else { return self.remote::<H>(ctx, spec) };
+        let contents = match request {
+            Request::Local { contents } => contents,
+            Request::Remote => return self.remote::<H>(ctx, spec),
+            Request::Mailmap => {
+                let active = fori_repo::config_boolean(Some(spec)).map_err(|_| {
+                    Error::invalid(format!("mailmap: invalid boolean '{}'", String::from_utf8_lossy(spec)))
+                })?;
+                return self.mapping.set(ctx, active);
+            }
+        };
         let (spec, rest) = if self.mode != Mode::Command && self.format.contains(&Field::Rest) {
             let n = spec.iter().position(|b| matches!(b, b' ' | b'\t')).unwrap_or(spec.len());
             let (name, rest) = spec.split_at(n);
@@ -529,6 +580,25 @@ impl Batch<'_> {
             line.push(self.output);
             Ok(())
         };
+        if self.mapping.active() && (contents || self.format.contains(&Field::Size)) {
+            let (kind, size) = match header {
+                Some(value) => value,
+                None => reader.header(&actual)?,
+            };
+            if self.mapping.maps(kind) {
+                let mut raw = Vec::new();
+                reader.read(&actual, &mut raw)?;
+                let mut data = Vec::new();
+                self.mapping.rewrite(&raw, &mut data);
+                prefix(&mut answer, kind, data.len() as u64)?;
+                if contents {
+                    answer.write_all(&data).map_err(output_error)?;
+                    answer.bytes.push(self.output);
+                }
+                return answer.flush().map_err(output_error);
+            }
+            header = Some((kind, size));
+        }
         if contents {
             reader.display(&actual, &mut answer, prefix)?;
             answer.bytes.push(self.output);

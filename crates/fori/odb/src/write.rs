@@ -1,6 +1,9 @@
 mod tiny;
 use super::{ObjectStore, loose_path};
-use fori_core::{Error, FileMode, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, hash_object};
+use fori_core::{
+    Error, FileMode, FsyncMethod, HashKind, Id, ObjectHasher, ObjectKind, Reason, Result, TempFile, fsync_with,
+    hash_object,
+};
 use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, UTIME_NOW, utimensat};
 use std::fs::{self, Permissions};
 use std::io::{self, Read, Write};
@@ -182,7 +185,11 @@ impl<H: HashKind> Transaction<'_, H> {
             z.reset();
             result?;
         }
-        self.store.finish(&temp)?;
+        let method = match self.store.options.fsync_method {
+            FsyncMethod::Batch => FsyncMethod::default(),
+            method => method,
+        };
+        self.store.finish(&temp, method)?;
         temp.persist(&path)?;
         self.pending.insert(id, path);
         Ok(id)
@@ -202,6 +209,14 @@ impl<H: HashKind> Transaction<'_, H> {
                     }
                 }
             }
+        }
+        // Git object-file.c: flush_batched_fsync. All private files have
+        // completed writeout; barrier failure must precede the first link.
+        // Like Git, commit the barrier even if every write was deduplicated.
+        if self.store.options.fsync_loose && self.store.options.fsync_method == FsyncMethod::Batch {
+            let barrier = TempFile::new(&self.store.root, FileMode::Private)?;
+            fsync_with(barrier.file(), FsyncMethod::Fsync)
+                .map_err(|e| Error::io("flush object batch", barrier.path(), e))?;
         }
         let mut previous = None;
         for (id, source) in &self.pending {
@@ -309,10 +324,10 @@ impl<H: HashKind> ObjectStore<H> {
     pub fn write_stream(&self, kind: ObjectKind, size: u64, input: impl Read) -> Result<Id<H>> {
         self.encode(kind, size, input, None, None, None)
     }
-    fn finish(&self, temp: &TempFile) -> Result<()> {
+    fn finish(&self, temp: &TempFile, method: FsyncMethod) -> Result<()> {
         shared(temp.path(), self.options.shared_repository)?;
         if self.options.fsync_loose {
-            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", temp.path(), e))?;
+            fsync_with(temp.file(), method).map_err(|e| Error::io("sync", temp.path(), e))?;
         }
         Ok(())
     }
@@ -362,7 +377,7 @@ impl<H: HashKind> ObjectStore<H> {
                 .ok_or_else(|| Error::invalid("invalid loose object age"))?;
             temp.file().set_modified(time).map_err(|e| Error::io("set loose object age", temp.path(), e))?;
         }
-        self.finish(&temp)?;
+        self.finish(&temp, self.options.fsync_method)?;
         let identity = publication
             .is_some()
             .then(|| temp.file().metadata())

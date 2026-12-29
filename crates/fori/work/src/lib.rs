@@ -5,7 +5,7 @@ pub mod checkout;
 pub use cache::{CacheUpdate, status_scan};
 mod clean;
 mod convert;
-pub use convert::CheckoutEol;
+pub use convert::{CheckoutEol, eol_attr, eol_info};
 mod encoding;
 mod filter;
 pub use filter::SmudgeFilters;

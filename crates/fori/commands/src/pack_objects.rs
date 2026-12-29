@@ -16,23 +16,40 @@ struct Plan {
     unpacked: bool,
     incremental: bool,
     include_tag: bool,
+    index_v1: bool,
+    index_offset_limit: Option<u32>,
+    bitmaps: bool,
     progress: bool,
     prefix: Option<OsString>,
 }
+mod coverage;
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    // The receiver needs the parents and trees named by the packed bytes,
+    // not those of a replacement visible only in the sending repository.
+    ctx.repo.no_replace_objects = true;
     let storage = ctx.storage()?;
-    let mut plan = Plan::default();
+    let mut plan = Plan {
+        bitmaps: ctx.repo.config.boolean("pack.usebitmaps", true)?,
+        index_v1: match ctx.repo.config.integer("pack.indexversion", 2)? {
+            0 | 1 => true,
+            2 => false,
+            _ => return Err(Error::invalid("invalid pack.indexVersion")),
+        },
+        ..Default::default()
+    };
     let opts = &mut plan.opts;
     opts.compression = storage.pack_compression;
     opts.threads = storage.pack_threads.unwrap_or(0);
-    opts.window =
-        usize::try_from(ctx.repo.config.integer("pack.window", 10)?).map_err(|_| Error::invalid("pack.window"))?;
+    opts.window = usize::try_from(ctx.repo.config.integer("pack.window", 10)?.max(0))
+        .map_err(|_| Error::invalid("pack.window"))?;
     opts.depth =
         usize::try_from(ctx.repo.config.integer("pack.depth", 50)?).map_err(|_| Error::invalid("pack.depth"))?;
     for arg in args {
         match arg.as_bytes() {
             b"--stdout" => plan.stdout = true,
             b"--revs" => plan.revs = true,
+            b"--no-use-bitmap-index" => plan.bitmaps = false,
             b"--all" => {
                 plan.all = true;
                 plan.revs = true;
@@ -54,7 +71,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--progress" => plan.progress = true,
             b"--include-tag" => plan.include_tag = true,
             b"--no-include-tag" => plan.include_tag = false,
-            bytes if bytes.starts_with(b"--window=") => opts.window = revision::number(&bytes[9..])?,
+            bytes if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
+                plan.index_v1 = crate::index_pack::index_version(raw, true, &mut plan.index_offset_limit)?;
+            }
+            bytes if let Some(value) = bytes.strip_prefix(b"--window=") => {
+                opts.window = if let Some(negative) = value.strip_prefix(b"-") {
+                    revision::number(negative)?;
+                    0
+                } else {
+                    revision::number(value)?
+                };
+            }
             bytes if bytes.starts_with(b"--depth=") => opts.depth = revision::number(&bytes[8..])?,
             bytes if bytes.starts_with(b"--threads=") => opts.threads = revision::number(&bytes[10..])?,
             bytes if bytes.starts_with(b"--compression=") => {
@@ -97,6 +124,16 @@ pub(super) fn name_hash(prefix: u32, path: &[u8]) -> u32 {
 
 fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
+    let bitmap_reuse = plan.progress
+        && plan.stdout
+        && plan.revs
+        && !plan.unpacked
+        && !plan.incremental
+        && plan.bitmaps
+        && match ctx.repo.config.get("pack.allowpackreuse") {
+            Some(value) if value.eq_ignore_ascii_case(b"single") || value.eq_ignore_ascii_case(b"multi") => true,
+            _ => ctx.repo.config.boolean("pack.allowpackreuse", true)?,
+        };
     let selection = select(ctx, &store, &plan, io::stdin().lock())?;
     if plan.progress && !selection.ids.is_empty() {
         let count = selection.ids.iter().collect::<HashSet<_>>().len();
@@ -117,6 +154,10 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         name.push(format!("-{checksum}.pack"));
         let options = ReceiveOptions {
             pack_path: Some(ctx.cwd.join(name)),
+            index_v1: plan.index_v1,
+            index_offset_limit: plan.index_offset_limit,
+            adopt_identical: true,
+            fsync_method: storage.fsync_method,
             fsync_pack: storage.fsync_pack,
             fsync_index: storage.fsync_pack_metadata,
             no_reverse_index: !storage.write_reverse_index,
@@ -132,9 +173,22 @@ fn produce<H: HashKind>(ctx: &mut Context<'_>, plan: Plan) -> Result<ExitStatus>
         if stats.candidates > 1 {
             progress("Compressing", stats.candidates);
         }
+        // Whole-pack reuse is disjoint from ordinary compressed entry
+        // reuse. Only count bytes the writer actually copied, and only
+        // when a complete type bitmap covers that exact source pack.
+        let full = bitmap_reuse
+            && stats
+                .full_run
+                .is_some_and(|sum| coverage::covered(&store, &ctx.repo.layout.objects_dir, sum, stats.reused));
+        let (packed, deltas) = if full { (stats.reused, stats.reused_deltas) } else { (0, 0) };
         eprintln!(
-            "Total {} (delta {}), reused {} (delta {}), pack-reused 0 (from 0)",
-            stats.objects, stats.deltas, stats.reused, stats.reused_deltas
+            "Total {} (delta {}), reused {} (delta {}), pack-reused {} (from {})",
+            stats.objects,
+            stats.deltas.saturating_sub(deltas),
+            stats.reused.saturating_sub(packed),
+            stats.reused_deltas.saturating_sub(deltas),
+            packed,
+            usize::from(full)
         );
     }
     Ok(ExitStatus::Success)
@@ -257,17 +311,36 @@ fn select<H: HashKind>(
             }
         }
         let mut seen = HashSet::new();
-        selection.bases = walk(
+        let haves = std::mem::take(&mut selection.bases);
+        let excluded = walk(
             store,
             &mut history,
-            &selection.bases,
+            &haves,
             &mut seen,
-            plan.opts.thin.then_some(&mut selection.names),
+            (plan.opts.thin && plan.bitmaps).then_some(&mut selection.names),
             |_| Ok(true),
-            false,
+            Walk::Have,
         )?;
+        // Exclusion needs the entire HAVE closure. Without bitmap reuse,
+        // only the boundary trees are candidates for external deltas; do
+        // not let an unrelated buried ancestor influence compression.
+        selection.bases = if plan.opts.thin && !plan.bitmaps {
+            drop(excluded);
+            walk(
+                store,
+                &mut history,
+                &haves,
+                &mut HashSet::new(),
+                Some(&mut selection.names),
+                |_| Ok(true),
+                Walk::Boundary,
+            )?
+        } else {
+            excluded
+        };
+        let mode = if plan.unpacked { Walk::Unpacked } else { Walk::Required };
         selection.ids =
-            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names), include, plan.unpacked)?;
+            walk(store, &mut history, &selection.ids, &mut seen, Some(&mut selection.names), include, mode)?;
     }
     if plan.include_tag && !selection.ids.is_empty() {
         include_tags(ctx, store, &mut selection.ids, |id| Ok(!plan.incremental || include(id)?))?;
@@ -341,7 +414,23 @@ pub(crate) fn closure<H: HashKind>(
     roots: &[Id<H>],
     seen: &mut HashSet<Id<H>>,
 ) -> Result<Vec<Id<H>>> {
-    walk(store, history, roots, seen, None, |_| Ok(true), false)
+    walk(store, history, roots, seen, None, |_| Ok(true), Walk::Required)
+}
+
+#[derive(PartialEq, Eq)]
+enum Walk {
+    Required,
+    Unpacked,
+    Have,
+    Boundary,
+}
+impl Walk {
+    // A peer's negative tip need not have a complete local closure. Do
+    // not nominate an absent ancestor as a thin base, or suppress errors
+    // if the same object is required by a positive traversal.
+    fn unavailable(&self, error: &Error) -> bool {
+        matches!(self, Self::Have | Self::Boundary) && matches!(error.reason(), fori_core::Reason::Missing(_))
+    }
 }
 
 fn walk<H: HashKind>(
@@ -351,7 +440,7 @@ fn walk<H: HashKind>(
     seen: &mut HashSet<Id<H>>,
     mut names: Option<&mut HashMap<Id<H>, u32>>,
     include: impl Fn(&Id<H>) -> Result<bool>,
-    unpacked: bool,
+    mode: Walk,
 ) -> Result<Vec<Id<H>>> {
     let mut result = Vec::new();
     let mut trees = Vec::new();
@@ -393,17 +482,25 @@ fn walk<H: HashKind>(
         if !seen.insert(id) {
             continue;
         }
-        let commit = history.get(pos)?;
+        let commit = match history.get(pos) {
+            Err(error) if mode.unavailable(&error) => {
+                seen.remove(&id);
+                continue;
+            }
+            result => result?,
+        };
         let show = include(&id)?;
         if show {
             result.push(id);
         }
         // --unpacked skips a packed commit's tree, but not its parents.
         // --incremental filters the output without pruning the walk.
-        if show || !unpacked {
+        if show || mode != Walk::Unpacked {
             trees.push((commit.tree, 0));
         }
-        commits.extend(commit.parents.iter().copied());
+        if mode != Walk::Boundary {
+            commits.extend(commit.parents.iter().copied());
+        }
     }
     if names.is_some() {
         trees.reverse();
@@ -412,6 +509,15 @@ fn walk<H: HashKind>(
         if !seen.insert(tree) {
             continue;
         }
+        match reader.read(&tree, &mut bytes) {
+            Err(error) if mode.unavailable(&error) => {
+                seen.remove(&tree);
+                continue;
+            }
+            Err(error) => return Err(error),
+            Ok(ObjectKind::Tree) => (),
+            Ok(_) => return Err(Error::corrupt("expected tree")),
+        }
         if include(&tree)? {
             result.push(tree);
             if prefix != 0
@@ -419,9 +525,6 @@ fn walk<H: HashKind>(
             {
                 hints.insert(tree, prefix);
             }
-        }
-        if reader.read(&tree, &mut bytes)? != ObjectKind::Tree {
-            return Err(Error::corrupt("expected tree"));
         }
         for entry in fori_diff::TreeIter::<H>::new(&bytes) {
             let entry = entry?;

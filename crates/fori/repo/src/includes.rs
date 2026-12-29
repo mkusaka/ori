@@ -19,8 +19,9 @@ pub(crate) fn expand_path(b: &[u8], real_home: bool) -> Result<PathBuf> {
     }
     let Some(rest) = b.strip_prefix(b"~") else { return Ok(path(b).to_owned()) };
     let (user, suffix) = rest.split_at(memchr::memchr(b'/', rest).unwrap_or(rest.len()));
+    let missing = || Error::invalid(format!("failed to expand user dir in: '{}'", String::from_utf8_lossy(b)));
     let mut home = if user.is_empty() {
-        let home = env::var_os("HOME").ok_or_else(|| Error::invalid("HOME not set"))?;
+        let home = env::var_os("HOME").ok_or_else(missing)?;
         if real_home {
             fs::canonicalize(&home).map_err(|e| Error::io("resolve HOME", &home, e))?.into_os_string()
         } else {
@@ -28,18 +29,17 @@ pub(crate) fn expand_path(b: &[u8], real_home: bool) -> Result<PathBuf> {
         }
     } else {
         let user = std::str::from_utf8(user).map_err(|_| Error::invalid("invalid account name"))?;
-        nix::unistd::User::from_name(user)
-            .ok()
-            .flatten()
-            .ok_or_else(|| Error::invalid("unknown account"))?
-            .dir
-            .into_os_string()
+        nix::unistd::User::from_name(user).ok().flatten().ok_or_else(missing)?.dir.into_os_string()
     };
     // PathBuf::join would discard HOME when the suffix begins with a slash.
     home.push(OsStr::from_bytes(suffix));
     Ok(home.into())
 }
 impl Config {
+    /// Interpolate a path value on read, without canonicalizing the home directory.
+    pub fn expand_path(value: &[u8]) -> Result<PathBuf> {
+        expand_path(value, false)
+    }
     pub fn paths<'a>(&'a self, key: &str) -> impl Iterator<Item = Result<PathBuf>> + use<'a> {
         self.all(key).map(|value| expand_path(value.ok_or_else(|| Error::invalid("missing path value"))?, false))
     }

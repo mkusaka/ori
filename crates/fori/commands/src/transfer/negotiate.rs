@@ -116,18 +116,22 @@ impl Queue {
     }
 }
 
-pub(super) fn start<H: HashKind>(
+pub(super) fn start_with<H: HashKind>(
     mut session: Session<H>,
     store: &ObjectStore<H>,
     algorithm: Algorithm,
     wants: &[Id<H>],
     tips: &[Id<H>],
+    mut change: impl FnMut(Id<H>, bool) -> std::io::Result<()>,
 ) -> Result<Pack> {
+    let finish = |session: Session<H>, haves: &[Id<H>], change| {
+        session.fetch_with(wants, haves, &[], None, None, change).map_err(transport_error)
+    };
     if algorithm == Algorithm::Noop || tips.is_empty() {
-        return session.fetch(wants, &[]).map_err(transport_error);
+        return finish(session, &[], change);
     }
     if !session.supports_rounds() {
-        return session.fetch(wants, tips).map_err(transport_error);
+        return finish(session, tips, change);
     }
     let mut history = History::new(store, Default::default());
     let mut queue = Queue::default();
@@ -144,15 +148,15 @@ pub(super) fn start<H: HashKind>(
         haves.extend_from_slice(&common);
         for _ in 0..batch {
             let Some(id) = queue.next(&mut history, algorithm)? else {
-                return session.fetch(wants, &haves).map_err(transport_error);
+                return finish(session, &haves, change);
             };
             haves.push(id);
         }
         if !common.is_empty() && unanswered >= 256 {
-            return session.fetch(wants, &haves).map_err(transport_error);
+            return finish(session, &haves, change);
         }
         let previous = common.len();
-        session = match session.negotiate(wants, &haves, &mut common).map_err(transport_error)? {
+        session = match session.negotiate_with(wants, &haves, &mut common, &mut change).map_err(transport_error)? {
             Progress::Ready(pack) => return Ok(pack),
             Progress::Continue(next) => next,
         };

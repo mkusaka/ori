@@ -29,6 +29,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if let Some((option, rest)) = args.split_first()
         && matches!(option.as_bytes(), b"-p" | b"--patch")
     {
+        fori_core::trace::mode("patch");
         return patch::run(ctx, patch::Target::Restore, rest);
     }
     let mut opts = Options { recurse: ctx.repo.config.boolean("submodule.recurse", false)?, ..Options::default() };
@@ -99,6 +100,7 @@ pub(super) fn checkout_selected(
 }
 
 fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
+    fori_core::trace::mode("path");
     opts.work |= !opts.staged;
     if opts.stage != 0 && (opts.staged || opts.source.is_some()) {
         return Err(Error::invalid("cannot combine stage selection and a tree source"));
@@ -109,8 +111,8 @@ fn dispatch(ctx: &Context<'_>, mut opts: Options<'_>) -> Result<ExitStatus> {
     if ctx.repo.config.raw("core.fsmonitor").is_some() {
         return Err(Error::unsupported("restore with fsmonitor"));
     }
-    if ctx.repo.config.boolean("core.sparsecheckout", false)? {
-        return Err(Error::unsupported("sparse restore"));
+    if opts.recurse && ctx.repo.config.boolean("core.sparsecheckout", false)? {
+        return Err(Error::unsupported("recursive sparse restore"));
     }
     let hooks = Hooks::new(&ctx.repo)?;
     let _ = hooks.configured("post-checkout")?;
@@ -208,6 +210,9 @@ fn select<'a, H: HashKind>(
     let mut failed = false;
     let mut cursor = index.cursor();
     let mut current = cursor.advance()?;
+    let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let work = sparse.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
+    let mut missing = b"".as_slice();
     let mut position = 0;
     let mut next = source.get(position)?;
     while let Some(path) = current.map(|entry| entry.path).into_iter().chain(next.map(|(path, _)| path)).min() {
@@ -226,6 +231,22 @@ fn select<'a, H: HashKind>(
             position = position.checked_add(1).ok_or_else(|| Error::corrupt("tree path count"))?;
             next = source.get(position)?;
         }
+        if let Some(entry) = cached.filter(|e| e.flags.skip_worktree) {
+            let Some(work) = &work else {
+                if spec.matches(path, None)? {
+                    return Err(Error::unsupported("restore skip-worktree"));
+                }
+                continue;
+            };
+            let name = path.strip_suffix(b"/").unwrap_or(path);
+            if work.stat_candidate(RepoPath::new(name)?, &mut missing)?.is_some() {
+                return Err(Error::unsupported("materialized sparse restore"));
+            }
+            if target.is_some_and(|item| item != value(entry)) && spec.matches(path, None)? {
+                return Err(Error::unsupported("restore changed skipped entry"));
+            }
+            continue;
+        }
         if opts.work && cached.is_some_and(|e| e.mode == 0o160000) && source.first_descendant(path)?.is_some() {
             return Err(Error::unsupported("restore over submodule directory"));
         }
@@ -239,8 +260,11 @@ fn select<'a, H: HashKind>(
         for (check, matched) in &mut checks {
             *matched |= check.matches(path, None)?;
         }
-        if cached.is_some_and(|entry| entry.flags.skip_worktree) {
-            return Err(Error::unsupported("restore skip-worktree"));
+        if index.extension(b"sdir").is_some() && (cached.is_none() || conflict) {
+            return Err(Error::unsupported("restore sparse index addition or conflict"));
+        }
+        if target.is_some_and(|item| item.id.is_null()) {
+            return Err(Error::unsupported("restore null object id"));
         }
         if opts.source.is_none() && !opts.staged {
             if conflict && cached.is_none() {
@@ -283,10 +307,36 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let root = from
         .map(|name| revision::tree(&objects, revision::resolve::<H>(ctx, name)?.id, &mut Vec::new()))
         .transpose()?;
-    let source = Leaves::read(&Store(&objects), root)?;
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let base = &snapshot;
-    let all = root.is_none()
+    let sparse = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    let source = if base.index.extension(b"sdir").is_some() {
+        if !sparse || base.index.conflicts().len() != 0 {
+            return Err(Error::unsupported("restore inactive or unmerged sparse index"));
+        }
+        let mut leaves = Leaves::default();
+        let mut cursor = base.index.cursor();
+        read_tree::unpack_except(
+            &Store(&objects),
+            root,
+            |path, item| {
+                leaves.push(path, item);
+                Ok(())
+            },
+            |dir, id| {
+                let Some(entry) = cursor.get(dir, 0)? else { return Ok(false) };
+                if entry.id != id {
+                    return Err(Error::unsupported("restore changed sparse directory"));
+                }
+                Ok(true)
+            },
+        )?;
+        leaves
+    } else {
+        Leaves::read(&Store(&objects), root)?
+    };
+    let all = !sparse
+        && root.is_none()
         && !opts.staged
         && base.index.conflicts().len() == 0
         && !base.index.is_empty()
@@ -301,7 +351,9 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let tree = opts.work.then(|| Worktree::open(ctx.root()?, &ctx.repo.config)).transpose()?;
     let mut nested = if opts.recurse && opts.work {
         use crate::switch::nested::{Batch, Phase};
-        Some(Batch::new(ctx, base, Phase::Root, true)?)
+        let mut batch = Batch::new(ctx, base, Phase::Root, true)?;
+        batch.incoming(ctx, &objects, root)?;
+        Some(batch)
     } else {
         None
     };
@@ -443,13 +495,16 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
             }
         }
         let lock = LockedIndex::reserve(ctx, base)?;
-        if let Some(batch) = nested {
-            batch.apply(ctx)?;
+        if let Some(batch) = &mut nested {
+            batch.apply(ctx, false)?;
         }
         let Some(stats) = checkout_index::materialize_paths(ctx, &objects, prepared, &tree, &plan, summary.as_deref())?
         else {
             return Ok(ExitStatus::Failure);
         };
+        if let Some(batch) = &mut nested {
+            batch.apply(ctx, true)?;
+        }
         (lock, stats)
     } else {
         (LockedIndex::reserve(ctx, base)?, Vec::new())

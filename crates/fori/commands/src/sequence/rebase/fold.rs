@@ -142,7 +142,6 @@ pub(super) fn stop<H: HashKind>(
     let verb = if fixup { "fixup" } else { "squash" };
     state(ctx, "rebase-merge/current-fixups", format!("{verb} {source}").as_bytes())?;
     state(ctx, "rebase-merge/message-squash", &text)?;
-    state(ctx, "rebase-merge/amend", format!("{head}\n").as_bytes())?;
     Ok(text)
 }
 

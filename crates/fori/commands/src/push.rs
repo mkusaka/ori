@@ -23,8 +23,15 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+mod children;
+use children::{Recursion, parse as push_recursion};
+
 #[derive(Default)]
 struct Options<'a> {
+    recursion: Recursion,
+    preview: bool,
+    depth: usize,
+    receive: Option<&'a OsStr>,
     plumbing: bool,
     helper_status: bool,
     thin: bool,
@@ -36,6 +43,9 @@ struct Options<'a> {
     delete: bool,
     porcelain: bool,
     quiet: bool,
+    verbosity: u8,
+    transport: crate::colour::Palette,
+    errors: crate::colour::Palette,
     no_verify: bool,
     lease_all: bool,
     includes: Option<bool>,
@@ -51,27 +61,11 @@ pub(crate) fn send_pack(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     run_mode(ctx, args, true)
 }
 
-fn push_recursion(value: Option<&[u8]>) -> Result<bool> {
-    match value {
-        Some(b"on-demand" | b"check" | b"only") => Ok(true),
-        Some(b"only-is-on-demand") => Err(Error::unsupported("recursive push child")),
-        _ if matches!(fori_repo::config_boolean(value), Ok(false)) => Ok(false),
-        _ => Err(Error::invalid("bad push recursion argument")),
-    }
-}
-
 fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<ExitStatus> {
-    let mut recurse = false;
-    if !plumbing {
-        for (_, key, value) in ctx.repo.config.entries() {
-            match key {
-                b"push.recursesubmodules" => recurse = push_recursion(value)?,
-                b"submodule.recurse" => recurse = fori_repo::config_boolean(value)?,
-                _ => (),
-            }
-        }
-    }
+    let mut recurse = if plumbing { Recursion::No } else { children::configured(&ctx.repo)? };
     let mut opts = Options { plumbing, no_verify: plumbing, thin: !plumbing, ..Options::default() };
+    opts.transport = ctx.colour("transport")?;
+    opts.errors = ctx.colour("push")?;
     let mut stdin = false;
     let mut positional = Vec::new();
     let mut options = true;
@@ -84,6 +78,13 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
         match arg {
             b"--" => options = false,
             b"--all" | b"--branches" => opts.all = true,
+            b"--receive-pack" | b"--exec" => {
+                let Some(value) = args.next() else { return Ok(ExitStatus::Usage) };
+                opts.receive = Some(OsStr::from_bytes(value));
+            }
+            _ if let Some(value) = arg.strip_prefix(b"--receive-pack=").or_else(|| arg.strip_prefix(b"--exec=")) => {
+                opts.receive = Some(OsStr::from_bytes(value));
+            }
             b"--atomic" => opts.atomic = true,
             b"--thin" => opts.thin = true,
             b"--no-thin" => opts.thin = false,
@@ -102,9 +103,16 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             b"--tags" => opts.tags = true,
             b"--delete" | b"-d" => opts.delete = true,
             b"--porcelain" => opts.porcelain = true,
-            b"--quiet" | b"-q" => opts.quiet = true,
+            b"--quiet" | b"-q" => {
+                opts.quiet = true;
+                opts.verbosity = 0;
+            }
+            b"--verbose" | b"-v" | b"-vv" if !plumbing => {
+                opts.quiet = false;
+                opts.verbosity = opts.verbosity.saturating_add(if arg == b"-vv" { 2 } else { 1 });
+            }
             b"--no-verify" => opts.no_verify = true,
-            b"--no-recurse-submodules" if !plumbing => recurse = false,
+            b"--no-recurse-submodules" if !plumbing => recurse = Recursion::No,
             b"--recurse-submodules" if !plumbing => recurse = push_recursion(args.next())?,
             _ if !plumbing && let Some(value) = arg.strip_prefix(b"--recurse-submodules=") => {
                 recurse = push_recursion(Some(value))?;
@@ -121,9 +129,7 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
             _ => return Err(Error::unsupported("push option")),
         }
     }
-    if recurse {
-        return Err(Error::unsupported("recursive push"));
-    }
+    opts.recursion = recurse;
     let mut rest = positional.into_iter();
     let requested = rest.next();
     let mut specs = rest.collect::<Vec<_>>();
@@ -149,8 +155,8 @@ fn run_mode(ctx: &mut Context<'_>, args: &[OsString], plumbing: bool) -> Result<
     }
     let mut output = Vec::new();
     let status = match ctx.repo.layout.format {
-        Format::Sha1 => push::<Sha1>(ctx, opts, requested, specs, &mut output),
-        Format::Sha256 => push::<Sha256>(ctx, opts, requested, specs, &mut output),
+        Format::Sha1 => push::<Sha1>(ctx, opts, requested, specs, &mut output, &[]),
+        Format::Sha256 => push::<Sha256>(ctx, opts, requested, specs, &mut output, &[]),
     }?;
     ctx.out.write_all(&output).map_err(crate::output_error)?;
     Ok(status)
@@ -160,7 +166,20 @@ struct Row<'a, H: HashKind> {
     source: &'a [u8],
     change: Update<'a, H>,
     decision: Decision,
-    refusal: Option<Vec<u8>>,
+    refusal: Option<Refusal>,
+}
+
+enum Refusal {
+    Missing,
+    Rejected(Vec<u8>),
+}
+impl Refusal {
+    fn message(&self) -> &[u8] {
+        match self {
+            Self::Missing => b"remote failed to report status",
+            Self::Rejected(reason) => reason,
+        }
+    }
 }
 
 fn tracking_name<'a>(specs: &[Spec<'_>], name: &[u8], scratch: &'a mut Vec<u8>) -> Result<Option<RefName<'a>>> {
@@ -222,6 +241,7 @@ fn push<'a, H: HashKind>(
     requested: Option<&'a [u8]>,
     mut specs: Vec<&'a [u8]>,
     out: &mut Vec<u8>,
+    required: &[Id<H>],
 ) -> Result<ExitStatus> {
     let layout = &ctx.repo.layout;
     if layout.partial_clone.is_some()
@@ -296,7 +316,11 @@ fn push<'a, H: HashKind>(
     let includes = opts.includes.unwrap_or(config.boolean("push.useforceifincludes", false)?);
     let leases = Leases::<H>::parse(ctx, opts.lease_all, &opts.leases)?;
     let diagnostics = transfer::diagnostics::style(config);
-    let peer = transfer::open_push(config, &ctx.cwd, url)?;
+    let advice = ctx.colour("advice")?;
+    if opts.verbosity > 0 {
+        eprintln!("Pushing to {}", String::from_utf8_lossy(&transfer::anonymize(url)));
+    }
+    let peer = transfer::open_push(config, &ctx.cwd, url, opts.receive, opts.verbosity)?;
     let mut bases = Vec::new();
     let (listing, session) = Listing::<H>::read_with_haves(transfer::source::Peer::Wire(peer), Some(&mut bases))?;
     let session = session.wire()?;
@@ -328,6 +352,7 @@ fn push<'a, H: HashKind>(
         };
         plan.expand(ctx, &*refs, &advertised, spec, false)?;
     }
+    let child_specs = (opts.recursion != Recursion::No).then(|| specs.clone());
     let mut specs = specs.into_iter();
     while let Some(spec) = specs.next() {
         if explicit && spec == b"tag" {
@@ -418,6 +443,29 @@ fn push<'a, H: HashKind>(
             .check_push(opts.atomic, rows.iter().any(|r| r.decision.send() && r.change.new.is_null()))
             .map_err(transfer::transport_error)?;
     }
+    if !required.is_empty() {
+        children::verify(ctx, required, &rows, &bases)?;
+    }
+    let mut selected = None;
+    let child_plan = if let Some(specs) = child_specs {
+        let tips: Vec<_> =
+            rows.iter().filter(|r| r.decision.send() && !r.change.new.is_null()).map(|r| r.change.new).collect();
+        selected = Some(send::objects(&store, &mut history, &tips, &bases)?);
+        // A previous nonrecursive push may already have sent the parent
+        // commit but not its child. Include up-to-date tips in the check.
+        let inspect: Vec<_> = rows
+            .iter()
+            .filter(|r| !matches!(r.decision, Decision::Reject(_)) && !r.change.new.is_null())
+            .map(|r| r.change.new)
+            .collect();
+        Some(children::Plan::prepare(ctx, &store, &inspect, &opts, remote.name, specs, push_options)?)
+    } else {
+        None
+    };
+    if opts.preview {
+        session.finish().map_err(transfer::transport_error)?;
+        return Ok(ExitStatus::Success);
+    }
     if !opts.no_verify {
         let mut input = Vec::new();
         for row in rows.iter().filter(|r| r.decision.send()) {
@@ -467,13 +515,25 @@ fn push<'a, H: HashKind>(
         .filter(|r| r.decision.send())
         .map(|r| Update { old: r.change.old, new: r.change.new, name: r.change.name })
         .collect();
+    if let Some(plan) = child_plan
+        && !rows.iter().any(|row| matches!(row.decision, Decision::Reject(_)))
+    {
+        plan.publish(ctx, opts.dry)?;
+        if opts.recursion == Recursion::Only {
+            session.finish().map_err(transfer::transport_error)?;
+            return Ok(ExitStatus::Success);
+        }
+    }
     let reports;
     let mut unpack_failed = false;
     if opts.dry || changes.is_empty() {
         session.finish().map_err(transfer::transport_error)?;
     } else {
         let tips: Vec<_> = changes.iter().map(|c| c.new).filter(|id| !id.is_null()).collect();
-        let send::Objects { ids, bases } = send::objects(&store, &mut history, &tips, &bases)?;
+        let send::Objects { ids, bases } = match selected {
+            Some(objects) => objects,
+            None => send::objects(&store, &mut history, &tips, &bases)?,
+        };
         let options = PackOptions {
             thin: opts.thin,
             compression: storage.pack_compression,
@@ -490,10 +550,11 @@ fn push<'a, H: HashKind>(
         for (row, status) in rows.iter_mut().filter(|r| r.decision.send()).zip(reports.statuses) {
             row.refusal = match status {
                 Status::Accepted => None,
-                Status::Rejected(reason) => Some(reason),
+                Status::Missing => Some(Refusal::Missing),
+                Status::Rejected(reason) => Some(Refusal::Rejected(reason)),
                 Status::UnpackFailed(reason) => {
                     unpack_failed = true;
-                    Some(reason)
+                    Some(Refusal::Rejected(reason))
                 }
             };
         }
@@ -540,16 +601,23 @@ fn push<'a, H: HashKind>(
             && config.boolean("advice.pushnonfastforward", true)?
         {
             // Git builtin/push.c: rejected non-fast-forward advice.
+            let hint = |message: &str| {
+                let colour = String::from_utf8_lossy(advice.slot("hint", b"\x1b[33m"));
+                let reset = String::from_utf8_lossy(advice.reset());
+                for line in message.lines() {
+                    eprintln!("{colour}{line}{reset}");
+                }
+            };
             if current {
-                eprintln!(
-                    "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again."
+                hint(
+                    "hint: Updates were rejected because the tip of your current branch is behind\nhint: its remote counterpart. If you want to integrate the remote changes,\nhint: use 'git pull' before pushing again.",
                 );
             } else {
-                eprintln!(
-                    "hint: Updates were rejected because a pushed branch tip is behind its remote\nhint: counterpart. If you want to integrate the remote changes, use 'git pull'\nhint: before pushing again."
+                hint(
+                    "hint: Updates were rejected because a pushed branch tip is behind its remote\nhint: counterpart. If you want to integrate the remote changes, use 'git pull'\nhint: before pushing again.",
                 );
             }
-            eprintln!("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
+            hint("hint: See the 'Note about fast-forwards' in 'git push --help' for details.");
         }
     }
     Ok(result)
@@ -563,7 +631,7 @@ fn helper_status<H: HashKind>(listing: &Listing<H>, rows: &[Row<'_, H>], out: &m
             None => (false, b"no match"),
             Some(row) => {
                 let result = match (&row.refusal, row.decision) {
-                    (Some(reason), _) => (false, reason.as_slice()),
+                    (Some(reason), _) => (false, reason.message()),
                     (_, Decision::Reject(b"non-fast-forward")) => (false, b"non-fast forward".as_slice()),
                     (_, Decision::Reject(reason)) => (false, reason),
                     (_, Decision::Same) => (true, b"up to date".as_slice()),
@@ -624,7 +692,9 @@ fn report<H: HashKind>(
             } else {
                 1
             };
-            if group != category || !opts.porcelain && (category == 0 || opts.quiet && category == 1) {
+            if group != category
+                || !opts.porcelain && (category == 0 && opts.verbosity == 0 || opts.quiet && category == 1)
+            {
                 continue;
             }
             if !header {
@@ -656,13 +726,19 @@ fn report<H: HashKind>(
                 data.extend_from_slice(row.change.name);
                 data.push(b'\t');
             } else {
+                if failed(row) {
+                    data.extend_from_slice(opts.transport.slot("rejected", b"\x1b[31m"));
+                }
                 data.extend_from_slice(&[b' ', flag, b' ']);
             }
             let start = data.len();
             let mut detail = None;
             if let Some(reason) = &row.refusal {
-                data.extend_from_slice(b"[remote rejected]");
-                detail = Some(reason.as_slice());
+                data.extend_from_slice(match reason {
+                    Refusal::Missing => b"[remote failure]",
+                    Refusal::Rejected(_) => b"[remote rejected]",
+                });
+                detail = Some(reason.message());
             } else {
                 match row.decision {
                     Decision::Same => data.extend_from_slice(b"[up to date]"),
@@ -703,6 +779,9 @@ fn report<H: HashKind>(
                 data.extend_from_slice(detail);
                 data.push(b')');
             }
+            if !opts.porcelain && failed(row) {
+                data.extend_from_slice(opts.transport.reset());
+            }
             data.push(b'\n');
         }
     }
@@ -715,7 +794,9 @@ fn report<H: HashKind>(
         io::stderr().lock().write_all(&data).map_err(crate::output_error)?;
     }
     if failure && !opts.plumbing {
-        eprintln!("error: failed to push some refs to '{}'", String::from_utf8_lossy(url));
+        let colour = String::from_utf8_lossy(opts.errors.slot("error", b"\x1b[31m"));
+        let reset = String::from_utf8_lossy(opts.errors.reset());
+        eprintln!("{colour}error: failed to push some refs to '{}'{reset}", String::from_utf8_lossy(url));
     }
     Ok(if failure { ExitStatus::Failure } else { ExitStatus::Success })
 }

@@ -11,6 +11,28 @@ use std::{
     os::unix::ffi::OsStrExt,
 };
 
+// Usage text from Git builtin/hook.c and parse-options.c.
+const RUN: &str =
+    "usage: git hook run [--allow-unknown-hook-name] [--ignore-missing] [--to-stdin=<path>] [(-j|--jobs) <n>]
+       <hook-name> [-- <hook-args>]
+
+    --[no-]allow-unknown-hook-name
+                          allow running a hook with a non-native hook name
+    --[no-]ignore-missing silently ignore missing requested <hook-name>
+    --[no-]to-stdin <path>
+                          file to read into hooks' stdin
+    -j, --[no-]jobs <n>   run up to <n> hooks simultaneously (-1 for CPU count)
+
+";
+const LIST: &str = "usage: git hook list [--allow-unknown-hook-name] [-z] [--show-scope] <hook-name>
+
+    -z                    use NUL as line terminator
+    --[no-]show-scope     show the config scope that defined each hook
+    --[no-]allow-unknown-hook-name
+                          allow running a hook with a non-native hook name
+
+";
+
 #[derive(Clone, Copy)]
 pub(crate) struct Event<'a>(&'a str);
 impl<'a> Event<'a> {
@@ -24,6 +46,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let listing = action == "list";
     if !listing && action != "run" {
         return Err(Error::unsupported("hook subcommand"));
+    }
+    let usage = if listing { LIST } else { RUN };
+    if matches!(rest, [arg] if arg == "-h") {
+        ctx.out.write_all(usage.as_bytes()).map_err(crate::output_error)?;
+        return Ok(ExitStatus::Success);
     }
     let mut scope = false;
     let mut end = b'\n';
@@ -40,6 +67,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-z" if listing => end = 0,
             b"--show-scope" if listing => scope = true,
             b"--no-show-scope" if listing => scope = false,
+            [b'-', b'-', option @ ..] if unknown(option, listing) => {
+                let _ = write!(io::stderr(), "error: unknown option `{}'\n{usage}", String::from_utf8_lossy(option));
+                return Ok(ExitStatus::Usage);
+            }
             flag if listing && flag.starts_with(b"-") => return Err(Error::unsupported("hook list option")),
             b"--ignore-missing" => ignore = true,
             b"--no-ignore-missing" => ignore = false,
@@ -89,6 +120,15 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         return Ok(ExitStatus::Failure);
     }
     Ok(if status == 0 { ExitStatus::Success } else { ExitStatus::Code(status) })
+}
+
+fn unknown(option: &[u8], listing: bool) -> bool {
+    // Leave abbreviations of supported Git options to the refusal path.
+    let name = option.strip_prefix(b"no-").unwrap_or(option);
+    let key = name.split(|c| *c == b'=').next().unwrap_or_default();
+    let known = ["allow-unknown-hook-name", "help", "help-all", "end-of-options"];
+    let extra: &[&str] = if listing { &["show-scope"] } else { &["ignore-missing", "to-stdin", "jobs"] };
+    !known.iter().chain(extra).any(|opt| opt.as_bytes().starts_with(key))
 }
 
 fn list(ctx: &mut Context<'_>, event: &str, show_scope: bool, end: u8) -> Result<ExitStatus> {

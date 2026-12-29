@@ -87,6 +87,10 @@ impl<H: HashKind> Graph<H> {
             row.push(c);
         }
     }
+    pub(super) fn indent(&self, id: Id<H>, parents: usize) -> usize {
+        let count = self.lanes.len() + usize::from(!self.lanes.iter().any(|lane| lane.id == id));
+        count.saturating_add(parents.saturating_sub(1)).min(self.limit).saturating_mul(2)
+    }
     pub(super) fn separator(&mut self) {
         self.separate = true;
     }

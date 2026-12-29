@@ -72,12 +72,40 @@ impl Chunks {
         Ok(chunks)
     }
 }
+/// Mutating callers and explicit verification stay strict. A read-only
+/// command may opt into Git's fallback to individual pack indexes when
+/// the MIDX uses a foreign hash or has an unreadable chunk directory.
+#[derive(Default)]
+pub(super) enum ReadPolicy {
+    #[default]
+    Strict,
+    Disabled,
+    Display(fn(&str)),
+}
+
+impl ReadPolicy {
+    pub(super) fn load<H: HashKind>(&self, dir: &Path, indexes: &[Index<H>]) -> Result<Option<MultiIndex>> {
+        match self {
+            Self::Strict => MultiIndex::load(dir, indexes),
+            Self::Disabled => Ok(None),
+            Self::Display(report) => MultiIndex::read(dir, indexes, Some(*report)).map_err(|err| match err.reason() {
+                fori_core::Reason::Corrupt(message) => Error::invalid(message.to_string()),
+                _ => err,
+            }),
+        }
+    }
+}
+
 impl MultiIndex {
     #[cfg(test)]
     pub(super) fn bytes_read(&self) -> usize {
         self.data.bytes_read()
     }
     pub(super) fn load<H: HashKind>(dir: &Path, indexes: &[Index<H>]) -> Result<Option<Self>> {
+        Self::read(dir, indexes, None)
+    }
+
+    fn read<H: HashKind>(dir: &Path, indexes: &[Index<H>], report: Option<fn(&str)>) -> Result<Option<Self>> {
         let Some(data) = Table::open(&dir.join("multi-pack-index"))? else { return Ok(None) };
         let header = data.read::<12>(0)?;
         let [a, b, c, d, version, hash, chunks, bases] = bytes(&header, 0)?;
@@ -92,9 +120,12 @@ impl MultiIndex {
         }
         let expected = if H::LEN == 20 { 1 } else { 2 };
         if hash != expected {
-            return Err(Error::corrupt(format!(
-                "multi-pack-index hash version {hash} does not match version {expected}"
-            )));
+            let message = format!("multi-pack-index hash version {hash} does not match version {expected}");
+            if let Some(report) = report {
+                report(&message);
+                return Ok(None);
+            }
+            return Err(Error::corrupt(message));
         }
         if bases != 0 {
             return Err(invalid());
@@ -102,29 +133,74 @@ impl MultiIndex {
         let end = data.len().checked_sub(H::LEN).ok_or_else(invalid)?;
         let count_packs = word(&header, 8)?;
         let n = usize::from(chunks);
-        let chunks = data.with(0..24 + 12 * n, |toc| Chunks::parse(toc, end, n))?;
+        let chunks = match data.with(0..24 + 12 * n, |toc| Chunks::parse(toc, end, n)) {
+            Ok(chunks) => chunks,
+            Err(err) => {
+                if let Some(report) = report
+                    && let fori_core::Reason::Corrupt(message) = err.reason()
+                {
+                    report(message);
+                    return Ok(None);
+                }
+                return Err(err);
+            }
+        };
         let missing = |name| Error::corrupt(format!("multi-pack-index required {name} chunk missing or corrupted"));
         let pack_names = chunks.pack_names.ok_or_else(|| missing("pack-name"))?;
         let fanout = chunks.fanout.ok_or_else(|| missing("OID fanout"))?;
+        let malformed = |name, detail: &str| {
+            if let Some(report) = report {
+                report(detail);
+            }
+            missing(name)
+        };
         if fanout.len() != 1024 {
-            return Err(invalid());
+            return Err(malformed("OID fanout", "multi-pack-index OID fanout is of the wrong size"));
         }
-        let fan =
-            Fanout::parse(&data.read::<1024>(fanout.start)?).map_err(|_| Error::corrupt("oid fanout out of order"))?;
+        let raw = data.read::<1024>(fanout.start)?;
+        let fan = Fanout::parse(&raw).map_err(|_| {
+            if let Some(report) = report {
+                let mut values = raw.as_chunks::<4>().0.iter().copied().map(u32::from_be_bytes);
+                let mut prev = values.next().unwrap_or_default();
+                for (i, value) in values.enumerate() {
+                    if prev > value {
+                        report(&format!(
+                            "oid fanout out of order: fanout[{i}] = {prev:x} > {value:x} = fanout[{}]",
+                            i + 1
+                        ));
+                        break;
+                    }
+                    prev = value;
+                }
+                missing("OID fanout")
+            } else {
+                Error::corrupt("oid fanout out of order")
+            }
+        })?;
         let count = fan.count();
         let names = chunks.names.ok_or_else(|| missing("OID lookup"))?;
         let offsets = chunks.offsets.ok_or_else(|| missing("object offsets"))?;
         let large = chunks.large;
-        if count.checked_mul(H::LEN) != Some(names.len())
-            || count.checked_mul(8) != Some(offsets.len())
-            || large.len() % 8 != 0
-        {
+        if count.checked_mul(H::LEN) != Some(names.len()) {
+            return Err(malformed("OID lookup", "multi-pack-index OID lookup chunk is the wrong size"));
+        }
+        if count.checked_mul(8) != Some(offsets.len()) {
+            return Err(malformed("object offsets", "multi-pack-index object offset chunk is the wrong size"));
+        }
+        if large.len() % 8 != 0 {
             return Err(invalid());
         }
         let packs = data.with(pack_names, |raw| {
             let mut packs = Vec::new();
             let mut previous = None;
-            for name in raw.split(|b| *b == 0).take(count_packs) {
+            let mut rest = raw;
+            for _ in 0..count_packs {
+                let nul = rest
+                    .iter()
+                    .position(|&b| b == 0)
+                    .ok_or_else(|| Error::corrupt("multi-pack-index pack-name chunk is too short"))?;
+                let (name, tail) = rest.split_at(nul);
+                rest = tail.strip_prefix(&[0]).ok_or_else(invalid)?;
                 if name.is_empty() || name.contains(&b'/') {
                     return Err(invalid());
                 }
@@ -141,9 +217,6 @@ impl MultiIndex {
                 previous = Some(name);
                 let pack = dir.join(std::ffi::OsStr::from_bytes(name)).with_extension("pack");
                 packs.push(indexes.iter().position(|idx| idx.path == pack));
-            }
-            if packs.len() != count_packs {
-                return Err(invalid());
             }
             Ok(packs)
         })?;

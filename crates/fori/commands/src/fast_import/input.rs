@@ -89,10 +89,16 @@ impl<R: BufRead> Input<R> {
             }
             value
         };
+        self.optional_lf()?;
+        Ok(result)
+    }
+
+    /// Consume at most one separator byte, never a command or comment.
+    pub(super) fn optional_lf(&mut self) -> Result<()> {
         if self.reader.fill_buf().map_err(input_error)?.first() == Some(&b'\n') {
             self.reader.consume(1);
         }
-        Ok(result)
+        Ok(())
     }
 }
 

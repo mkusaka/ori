@@ -243,6 +243,26 @@ pub(crate) fn date_value(raw: &[u8], arg: &[u8], out: &mut Vec<u8>) -> Result<()
                 }
                 Err(_) => return Err(invalid()),
             };
+            if arg == b"human" && year_shift == 0 {
+                let now = jiff::Timestamp::now().to_zoned_datetime(jiff::tz::TimeZone::system());
+                let date = local.to_zoned_datetime(jiff::tz::TimeZone::UTC);
+                if date.year() != now.year() {
+                    return write!(out, "{}", local.strftime("%b %-d %Y")).map_err(output_error);
+                }
+                if date.date() == now.date() {
+                    return relative(stamp, out);
+                }
+                let days = now.day().saturating_sub(date.day());
+                if now.month() == date.month() && (1..=4).contains(&days) {
+                    write!(out, "{}", local.strftime("%a %H:%M")).map_err(output_error)?;
+                    if i64::from(now.offset().seconds()) != offset {
+                        out.push(b' ');
+                        out.extend_from_slice(zone);
+                    }
+                    return Ok(());
+                }
+                return write!(out, "{}", local.strftime("%a %b %-d %H:%M")).map_err(output_error);
+            }
             if let Some(pattern) = arg.strip_prefix(b"format:") {
                 let tz = jiff::tz::Offset::from_seconds(i32::try_from(offset).map_err(|_| invalid())?)
                     .map_err(|_| invalid())?;

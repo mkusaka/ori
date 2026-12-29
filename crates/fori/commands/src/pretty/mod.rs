@@ -1,5 +1,5 @@
 mod layout;
-mod mailmap;
+pub(crate) mod mailmap;
 use crate::{for_each_ref::object::date_value, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::Commit;
@@ -13,9 +13,11 @@ pub(crate) struct Format {
     pub(crate) map: mailmap::Map,
     pub(crate) use_map: bool,
     pub(crate) notes_disabled: bool,
+    pub(crate) signature: Option<crate::log::signatures::Details>,
     pub(crate) tabs: Option<usize>,
     pub(crate) date: Vec<u8>,
     pub(crate) abbrev: bool,
+    pub(crate) show_parents: bool,
     pub(crate) decorate: bool,
     pub(crate) full: bool,
     pub(crate) separator: bool,
@@ -27,7 +29,9 @@ impl Format {
     pub(crate) fn decorations(&self) -> bool {
         self.decorate
             || self.custom().is_some_and(|s| {
-                s.windows(2).any(|p| matches!(p, b"%d" | b"%D")) || s.windows(10).any(|p| p == b"%(decorate")
+                s.windows(2).any(|p| matches!(p, b"%d" | b"%D"))
+                    || s.windows(3).any(|p| matches!(p, [b'%', b'+' | b'-' | b' ', b'd' | b'D']))
+                    || s.windows(10).any(|p| p == b"%(decorate")
             })
     }
     pub(crate) fn multiline(&self) -> bool {
@@ -75,6 +79,7 @@ impl<'a> Person<'a> {
             }
             b't' => b"unix",
             b'r' => b"relative",
+            b'h' => b"human",
             b'd' => date,
             b'D' => b"rfc",
             b'i' => b"iso",
@@ -183,8 +188,8 @@ impl<H: HashKind> Entry<'_, H> {
         out.extend_from_slice(bytes);
         Ok(())
     }
-    fn parents(&self, short: bool, out: &mut Vec<u8>) -> Result<()> {
-        for (i, p) in self.commit.parents().enumerate() {
+    fn parents(&self, ids: impl Iterator<Item = Id<H>>, short: bool, out: &mut Vec<u8>) -> Result<()> {
+        for (i, p) in ids.enumerate() {
             if i != 0 {
                 out.push(b' ');
             }
@@ -206,6 +211,22 @@ impl<H: HashKind> Entry<'_, H> {
         }
     }
     pub(crate) fn render(&self, fmt: &Format, out: &mut Vec<u8>) -> Result<()> {
+        self.render_with_parents(fmt, out, None)
+    }
+
+    pub(crate) fn render_with_parents(
+        &self,
+        fmt: &Format,
+        out: &mut Vec<u8>,
+        rewritten: Option<&[Id<H>]>,
+    ) -> Result<()> {
+        let parents = || {
+            rewritten.into_iter().flatten().copied().chain(self.commit.parents().take(if rewritten.is_some() {
+                0
+            } else {
+                usize::MAX
+            }))
+        };
         let msg = self.commit.message();
         let commit_colour = fmt.colour.slot("commit", b"\x1b[33m");
         if let Some(mut pattern) = fmt.custom() {
@@ -234,17 +255,32 @@ impl<H: HashKind> Entry<'_, H> {
                 pattern = tail;
                 match c {
                     b'<' | b'>' => {
-                        let (pad, rest) = layout::Padding::parse(c, tail, out)?;
+                        let Ok((pad, rest)) = layout::Padding::parse(c, tail, out) else {
+                            out.extend_from_slice(&[b'%', c]);
+                            continue;
+                        };
                         padding = Some(pad);
                         pattern = rest;
                         continue;
                     }
                     b'w' if tail.starts_with(b"(") => {
+                        if modifier != 0 {
+                            out.extend_from_slice(&[b'%', modifier, c]);
+                            continue;
+                        }
+                        let Ok((spec, next)) = layout::arguments(tail) else {
+                            out.extend_from_slice(b"%w");
+                            continue;
+                        };
+                        let Ok(mut next_wrap) = layout::Wrap::parse(out.len(), spec) else {
+                            out.extend_from_slice(b"%w");
+                            continue;
+                        };
                         if let Some(previous) = wrap.take() {
                             previous.finish(out);
+                            next_wrap.start = out.len();
                         }
-                        let (spec, next) = layout::arguments(tail)?;
-                        wrap = Some(layout::Wrap::parse(out.len(), spec)?);
+                        wrap = Some(next_wrap);
                         pattern = next;
                         continue;
                     }
@@ -265,8 +301,8 @@ impl<H: HashKind> Entry<'_, H> {
                         }
                     }
                     b'T' | b't' => self.oid(self.commit.tree, c == b't', out)?,
-                    b'P' | b'p' => self.parents(c == b'p', out)?,
-                    b'a' | b'c' if tail.first().is_some_and(|v| b"nNeElLtrdDiIs".contains(v)) => {
+                    b'P' | b'p' => self.parents(parents(), c == b'p', out)?,
+                    b'a' | b'c' if tail.first().is_some_and(|v| b"nNeElLtrhdDiIs".contains(v)) => {
                         let (&code, next) = tail.split_first().ok_or_else(|| Error::invalid("pretty field"))?;
                         pattern = next;
                         let person = if c == b'a' { author } else { committer };
@@ -318,6 +354,12 @@ impl<H: HashKind> Entry<'_, H> {
                             pattern = next;
                         }
                     }
+                    b'G' if let Some(info) = &fmt.signature => {
+                        let (&code, next) =
+                            tail.split_first().ok_or_else(|| Error::invalid("signature placeholder"))?;
+                        pattern = next;
+                        info.field(code, out)?;
+                    }
                     b'G' if self.commit.signatures().next().is_none() => {
                         let (&code, next) =
                             tail.split_first().ok_or_else(|| Error::invalid("signature placeholder"))?;
@@ -352,6 +394,9 @@ impl<H: HashKind> Entry<'_, H> {
                 if let Some(pad) = padding.take() {
                     pad.apply(start, out);
                 }
+                // A modifier refers to the starting column before %>>
+                // borrowed any spaces, even after the field moved left.
+                let start = start.min(out.len());
                 match modifier {
                     b'+' | b' ' if out.len() != start => out.insert(start, if modifier == b'+' { b'\n' } else { b' ' }),
                     b'-' if out.len() == start => {
@@ -422,6 +467,12 @@ impl<H: HashKind> Entry<'_, H> {
             out.extend_from_slice(b"commit ");
         }
         self.oid(self.id, fmt.abbrev, out)?;
+        if fmt.show_parents {
+            for parent in parents() {
+                out.push(b' ');
+                self.oid(parent, fmt.abbrev, out)?;
+            }
+        }
         out.extend_from_slice(fmt.colour.reset());
         if fmt.decorate {
             self.decorate(Some(&fmt.colour), out);
@@ -438,9 +489,9 @@ impl<H: HashKind> Entry<'_, H> {
             indent(msg, tabs, out);
             return Ok(());
         }
-        if self.commit.parents().nth(1).is_some() {
+        if parents().nth(1).is_some() {
             out.extend_from_slice(b"Merge: ");
-            self.parents(true, out)?;
+            self.parents(parents(), true, out)?;
             out.push(b'\n');
         }
         let author = person(b"author ");

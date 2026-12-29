@@ -14,7 +14,36 @@ use std::{
 
 pub(super) enum Channel {
     Stream(Upload),
-    Stateless(Entity<Upload>),
+    Stateless(Entity<Upload>, Option<Box<dyn crate::http_settings::Credentials>>),
+}
+
+fn start_response(
+    child: &mut Upload,
+    login: &mut Option<Box<dyn crate::http_settings::Credentials>>,
+) -> io::Result<()> {
+    loop {
+        let mut marker = [0];
+        child.output.read_exact(&mut marker)?;
+        if marker == [0] {
+            return Ok(());
+        }
+        let handler = login.as_mut().ok_or_else(|| crate::invalid("missing credential handler"))?;
+        match marker {
+            [1] => {
+                let mut challenge = Vec::new();
+                Entity::new(&mut child.output).take(65537).read_to_end(&mut challenge)?;
+                if challenge.len() > 65536 {
+                    return Err(crate::invalid("HTTP challenge too large"));
+                }
+                let credentials = handler.fill(&challenge)?;
+                let mut frame = Frames(&mut child.input);
+                frame.write_all(&credentials)?;
+                frame.end()?;
+            }
+            [2] | [3] => handler.finish(marker == [2])?,
+            _ => return Err(crate::invalid("invalid HTTP control message")),
+        }
+    }
 }
 
 impl Read for Upload {
@@ -26,7 +55,7 @@ impl Read for Channel {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match self {
             Self::Stream(child) => child.read(out),
-            Self::Stateless(response) => response.read(out),
+            Self::Stateless(response, _) => response.read(out),
         }
     }
 }
@@ -55,21 +84,26 @@ impl Channel {
         let mut frame = Frames(&mut child.input);
         frame.write_all(url)?;
         frame.end()?;
-        Ok(Self::Stateless(Entity::new(child)))
+        let mut login = settings.credentials;
+        start_response(&mut child, &mut login)?;
+        Ok(Self::Stateless(Entity::new(child), login))
     }
 
     pub(super) fn request(&mut self, bytes: &[u8]) -> io::Result<()> {
-        self.send(|out| out.write_all(bytes))
+        self.send(|out| out.write_all(bytes))?;
+        crate::packet::sent(bytes);
+        Ok(())
     }
 
     pub(super) fn send(&mut self, write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
         match self {
             Self::Stream(child) => write(&mut child.input),
-            Self::Stateless(response) => {
+            Self::Stateless(response, login) => {
                 response.next_response()?;
                 let mut body = Frames(&mut response.inner_mut().input);
                 write(&mut body)?;
-                body.end()
+                body.end()?;
+                start_response(response.inner_mut(), login)
             }
         }
     }
@@ -77,7 +111,7 @@ impl Channel {
     pub(super) fn finish(self) -> io::Result<()> {
         match self {
             Self::Stream(child) => child.finish(),
-            Self::Stateless(mut response) => {
+            Self::Stateless(mut response, _) => {
                 response.next_response()?;
                 response.into_inner().finish()
             }

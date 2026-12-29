@@ -9,7 +9,7 @@ pub struct BinaryPatch {
     delta: bool,
 }
 fn bad() -> Error {
-    Error::corrupt("invalid binary patch")
+    Error::corrupt("corrupt binary patch")
 }
 impl BinaryPatch {
     pub fn decode(compressed: &[u8], size: u64, delta: bool) -> Result<Self> {

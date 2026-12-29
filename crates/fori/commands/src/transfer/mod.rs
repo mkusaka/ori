@@ -93,12 +93,33 @@ pub(crate) fn check_url(config: &Config, url: &[u8]) -> Result<()> {
     connection(config, url).map(|_| ())
 }
 
-pub(crate) fn open_push(config: &Config, cwd: &Path, url: &[u8]) -> Result<Negotiated> {
-    let (endpoint, ssh) = connection(config, url)?;
-    if endpoint == Endpoint::Http {
-        return Negotiated::http(cwd, url, Version::V0, true, http::settings(config, url)?).map_err(transport_error);
+fn version(config: &Config) -> Result<Version> {
+    let default = env::var_os("GIT_TEST_PROTOCOL_VERSION").filter(|v| !v.is_empty());
+    match config.raw("protocol.version").or_else(|| default.as_deref().map(|v| Some(v.as_bytes()))) {
+        Some(Some(b"0")) => Ok(Version::V0),
+        Some(Some(b"1")) => Ok(Version::V1),
+        Some(Some(b"2")) | None => Ok(Version::V2),
+        _ => Err(Error::invalid("invalid protocol version")),
     }
-    endpoint.open_push(cwd, &ssh).map_err(transport_error)
+}
+
+pub(crate) fn open_push(
+    config: &Config,
+    cwd: &Path,
+    url: &[u8],
+    receive: Option<&OsStr>,
+    verbosity: u8,
+) -> Result<Negotiated> {
+    let (endpoint, ssh) = connection(config, url)?;
+    // receive-pack has no v2 service. Only an explicit v1 asks for a greeting.
+    let version = if matches!(version(config)?, Version::V1) { Version::V1 } else { Version::V0 };
+    if endpoint == Endpoint::Http {
+        if receive.is_some() {
+            return Err(Error::unsupported("custom HTTP receive service"));
+        }
+        return http::open(config, cwd, url, version, Some(verbosity));
+    }
+    endpoint.open_push_version(cwd, &ssh, version, receive).map_err(transport_error)
 }
 
 pub(crate) fn open(config: &Config, cwd: &Path, url: &[u8]) -> Result<Peer> {
@@ -136,21 +157,12 @@ fn open_at_depth(
             return crate::bundle::Source::open(&source).map(Peer::Bundle);
         }
     }
-    // Git protocol.c:get_protocol_version_config: explicit config wins.
-    let default = env::var_os("GIT_TEST_PROTOCOL_VERSION").filter(|v| !v.is_empty());
-    let version = match config.raw("protocol.version").or_else(|| default.as_deref().map(|v| Some(v.as_bytes()))) {
-        Some(Some(b"0")) => Version::V0,
-        Some(Some(b"1")) => Version::V1,
-        Some(Some(b"2")) | None => Version::V2,
-        _ => return Err(Error::invalid("invalid protocol version")),
-    };
+    let version = version(config)?;
     if endpoint == Endpoint::Http {
         if upload.is_some() || family.is_some() {
             return Err(Error::unsupported("custom HTTP upload service or address family"));
         }
-        return Negotiated::http(cwd, url, version, false, http::settings(config, url)?)
-            .map(Peer::Wire)
-            .map_err(transport_error);
+        return http::open(config, cwd, url, version, None).map(Peer::Wire);
     }
     match (upload, depth) {
         (_, Some(depth)) => endpoint.open_lazy(cwd, &ssh, version, upload, depth),

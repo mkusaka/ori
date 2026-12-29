@@ -98,18 +98,21 @@ fn template<H: HashKind>(
     text.extend_from_slice(b"#\n# On branch ");
     text.extend_from_slice(branch);
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
-    changes(ctx, objects, tip, text)
+    changes(ctx, objects, Some(tip), text)
 }
 
 pub(super) fn changes<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
-    tip: Id<H>,
+    tip: Option<Id<H>>,
     text: &mut Vec<u8>,
 ) -> Result<()> {
     let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut first = true;
-    stage::changes(objects, Some(tip), &image.index, true, |change| {
+    if tip.is_none() {
+        text.extend_from_slice(b"#\n# Initial commit\n#\n");
+    }
+    stage::changes(objects, tip, &image.index, true, |change| {
         if first {
             text.extend_from_slice(b"# Changes to be committed:\n");
             first = false;
@@ -206,21 +209,18 @@ pub(super) fn finish<H: HashKind>(
     if ctx.hook(Hook::PreCommit(index))? == Outcome::Veto {
         return Ok(None);
     }
-    state::state(ctx, "COMMIT_EDITMSG", &text)?;
-    let file = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
-    let arg = file.strip_prefix(ctx.root()?).unwrap_or(&file).as_os_str();
-    if ctx.hook(Hook::PrepareMergeMessage(arg, editing))? == Outcome::Veto {
+    let draft = crate::effects::message::Message::replay(ctx, &text)?;
+    if draft.prepare_merge(ctx, editing)? == Outcome::Veto {
         return Ok(None);
     }
-    let read = || std::fs::read(&file).map_err(|e| Error::io("read", &file, e));
     if editing {
-        editor::edit(ctx, "COMMIT_EDITMSG", &read()?)?;
+        draft.edit(ctx, &draft.read()?)?;
     }
-    if ctx.hook(Hook::MergeMessage(arg, editing))? == Outcome::Veto {
+    if draft.verify_merge(ctx, editing)? == Outcome::Veto {
         return Ok(None);
     }
     text.clear();
-    let mut edited = read()?;
+    let mut edited = draft.read()?;
     if scissors {
         edited.truncate(cut_at(&edited));
     }
@@ -241,7 +241,7 @@ pub(super) fn finish<H: HashKind>(
     };
     refs::publish_as_then(ctx, store, &[edit], &committer, || {
         if let Kind::Replay(command, _) = kind {
-            state::operation_head(ctx, store, command.head(), None)?;
+            state::finish_pick(ctx, store, command == super::Action::Pick)?;
         }
         state::finish_resolution(ctx, store)
     })?;
@@ -257,7 +257,7 @@ pub(super) fn finish<H: HashKind>(
         ctx.line(&[b"[".as_slice(), name, b" ", short, b"] ", title].concat())?;
     } else {
         let date = if matches!(kind, Kind::Replay(Action::Pick, _)) { author.as_slice() } else { b"" };
-        record::summary(ctx, objects, old, tree, id, date, title)?;
+        record::summary(ctx, objects, Some(old), tree, id, date, title)?;
     }
     Ok(Some(id))
 }

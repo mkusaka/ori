@@ -2,6 +2,7 @@
 //! flush as another request when the caller closes the session.
 use crate::http::{Body, Client, Follow, Operation, Protocol, Service, plain};
 use crate::{
+    http_frames::{Entity, Frames},
     invalid,
     packet::{Packet, Reader},
     unsupported,
@@ -9,9 +10,10 @@ use crate::{
 use hyper::{Uri, body::Bytes};
 use smol::{block_on, io::AsyncReadExt, net::TcpStream};
 use std::{
-    io::{self, Cursor, Read},
+    io::{self, Cursor, Read, Write},
+    os::unix::ffi::OsStrExt,
     pin::Pin,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const LIMIT: Duration = Duration::from_secs(3600);
@@ -22,6 +24,41 @@ pub struct Rpc {
     target: Uri,
     prefix: Cursor<Vec<u8>>,
     body: Body,
+    speed: Option<Speed>,
+}
+
+struct Speed {
+    window: Duration,
+    threshold: u64,
+    start: Instant,
+    bytes: u64,
+}
+impl Speed {
+    fn reset(&mut self) {
+        self.start = Instant::now();
+        self.bytes = 0;
+    }
+    async fn read(&mut self, body: &mut Body, out: &mut [u8]) -> io::Result<usize> {
+        loop {
+            if self.start.elapsed() >= self.window {
+                if self.bytes < self.threshold {
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                self.reset();
+            }
+            let until = self.start.checked_add(self.window).ok_or_else(|| invalid("invalid HTTP speed window"))?;
+            if let Some(n) = smol::future::or(async { Some(body.read(out).await) }, async {
+                smol::Timer::at(until).await;
+                None
+            })
+            .await
+            {
+                let n = n?;
+                self.bytes = self.bytes.saturating_add(n as u64);
+                return Ok(n);
+            }
+        }
+    }
 }
 
 fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
@@ -29,7 +66,20 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
     let mut prefix = Vec::new();
     let Packet::Data(line) = reader.read()? else { return Err(invalid("missing HTTP service")) };
     let text = line.strip_suffix(b"\n").unwrap_or(line);
+    if let Some(error) = text.strip_prefix(b"ERR ") {
+        let message: String =
+            String::from_utf8_lossy(error).chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+        return Err(io::Error::other(format!("remote error: {message}")));
+    }
     if text == b"version 2" && matches!(service, Service::Upload) {
+        // The helper consumes this preamble before handing the stream to
+        // the protocol driver, which traces its own view independently.
+        if let Ok(target) = std::env::var("GIT_TRACE_PACKET")
+            && !matches!(target.as_str(), "" | "0" | "false" | "off" | "no")
+        {
+            let record = format!("packet: {:>12}< {}\n", "git", String::from_utf8_lossy(text));
+            let _ = fori_core::trace::target::publish(&target, "", 0, &[record]);
+        }
         Packet::Data(line).encode(&mut prefix)?;
     } else if text.strip_prefix(b"# service=") == Some(service.name().as_bytes()) {
         for _ in 0..64 {
@@ -46,10 +96,46 @@ fn preamble(body: impl Read, service: Service) -> io::Result<Vec<u8>> {
     Ok(prefix)
 }
 
-struct Blocking<'a>(&'a mut Body);
+fn authorization(out: &[u8]) -> io::Result<hyper::header::HeaderValue> {
+    if !out.starts_with(b"Basic ") {
+        return Err(invalid("invalid HTTP credential type"));
+    }
+    let mut value = hyper::header::HeaderValue::from_bytes(out).map_err(|_| invalid("invalid credentials"))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+fn fill(challenge: &[u8]) -> io::Result<hyper::header::HeaderValue> {
+    let mut output = io::stdout().lock();
+    output.write_all(&[1])?;
+    let mut request = Frames(output);
+    request.write_all(challenge)?;
+    request.end()?;
+    let mut data = Vec::new();
+    Entity::new(io::stdin().lock()).take(65537).read_to_end(&mut data)?;
+    if data.len() > 65536 {
+        return Err(invalid("oversized HTTP credentials"));
+    }
+    authorization(&data)
+}
+
+fn confirm(accepted: bool) -> io::Result<()> {
+    let mut output = io::stdout().lock();
+    output.write_all(&[if accepted { 2 } else { 3 }])?;
+    output.flush()
+}
+
+struct Blocking<'a>(&'a mut Body, &'a mut Option<Speed>);
 impl Read for Blocking<'_> {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        block_on(self.0.read(out))
+        let n = match self.1 {
+            Some(speed) => block_on(speed.read(self.0, out))?,
+            None => block_on(self.0.read(out))?,
+        };
+        if let Some(data) = out.get(..n).filter(|s| !s.is_empty()) {
+            fori_core::trace::curl(false, false, data);
+        }
+        Ok(n)
     }
 }
 
@@ -66,13 +152,36 @@ impl Rpc {
             return Err(unsupported("only plain HTTP is available"));
         }
         let connect: Connect = |uri| Box::pin(plain(uri));
+        let mut speed = (settings.speed > 0 && settings.seconds > 0).then(|| Speed {
+            window: Duration::from_secs(settings.seconds),
+            threshold: settings.speed.saturating_mul(settings.seconds),
+            start: Instant::now(),
+            bytes: 0,
+        });
+        let path = std::path::Path::new(std::ffi::OsStr::from_bytes(&settings.cookie_file));
         let client = Client::new(connect, follow)
+            .cookie_file(&base, path, settings.save_cookies)?
+            .header_timeout(speed.as_ref().map(|s| s.window))
             .smart(service, version)
+            .authentication(
+                fill,
+                confirm,
+                settings.proactive.map(|basic| fill(if basic { b"Basic" } else { b"" })).transpose()?,
+            )
             .post_buffer(usize::try_from(settings.post_buffer).unwrap_or(usize::MAX))
             .configure(&base, &settings.proxy, &settings.headers)?;
+        let client = if settings.proxy_login.is_empty() {
+            client
+        } else {
+            client.proxy_login(authorization(&settings.proxy_login)?)
+        };
         let (target, mut body) = block_on(client.discover(&base, LIMIT))?;
-        let prefix = Cursor::new(preamble(Blocking(&mut body), service)?);
-        Ok(Self { client, target, prefix, body })
+        let prefix = Cursor::new(preamble(Blocking(&mut body, &mut speed), service)?);
+        Ok(Self { client, target, prefix, body, speed })
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        block_on(self.client.save_cookies())
     }
 
     pub fn end_response(&mut self) -> io::Result<()> {
@@ -86,6 +195,9 @@ impl Rpc {
         self.end_response()?;
         let op = Operation::Rpc(Bytes::from(request));
         let (_, body) = block_on(self.client.request(self.target.clone(), op, LIMIT))?;
+        if let Some(speed) = &mut self.speed {
+            speed.reset();
+        }
         self.body = body;
         Ok(())
     }
@@ -97,7 +209,7 @@ impl Read for Rpc {
         if n != 0 {
             return Ok(n);
         }
-        Blocking(&mut self.body).read(out)
+        Blocking(&mut self.body, &mut self.speed).read(out)
     }
 }
 

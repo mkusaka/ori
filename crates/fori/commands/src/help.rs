@@ -1,5 +1,6 @@
 //! Command discovery and short usage never require a repository.
 mod catalog;
+mod synopsis;
 use crate::{COMMANDS, Context, ExitStatus, Standalone, output_error};
 use catalog::{BUILTINS, DEVELOPER, GUIDES, INTERFACES, SECTIONS};
 use fori_core::{Error, Result};
@@ -47,63 +48,27 @@ pub(super) fn list(out: &mut dyn Write, kind: &[u8]) -> Result<ExitStatus> {
 // before discovery, independently of whether the driver is present yet.
 pub(super) fn reserved_usage(name: &[u8]) -> Option<&'static str> {
     Some(match name {
-        b"annotate" => "[<options>] [<rev-opts>] [<rev>] [--] <file>",
-        b"backfill" => "[--min-batch-size=<n>] [--[no-]sparse]",
-        b"bisect" => "<subcommand> [<options>]",
-        b"bugreport" | b"diagnose" => "[--output-directory <path>] [--suffix <format>]",
-        b"checkout--worker" => "[<options>]",
-        b"credential-cache" => "[--timeout <seconds>] [--socket <path>] <action>",
-        b"credential-cache--daemon" => "[--debug] <socket-path>",
-        b"diff-pairs" => "[<options>]",
-        b"difftool" => "[--tool=<tool>] [--dir-diff] [<diff-options>] [<commit>...] [--] [<path>...]",
-        b"fast-export" => "[<options>] <rev-list-opts>",
-        b"fast-import" => "[<options>] < <fast-import-stream>",
-        b"filter-branch" => "[<options>] [--] [<rev-list-options>...]",
-        b"fsmonitor--daemon" => "[<options>] <start|run|stop|status>",
-        b"history" | b"repo" => "<subcommand> [<options>]",
-        b"imap-send" => "[-v] [-q] [--[no-]curl] < <mbox>",
-        b"last-modified" => "[<options>] [<revision>] [--] [<path>...]",
-        b"merge-octopus"
-        | b"merge-resolve"
-        | b"merge-recursive"
-        | b"merge-recursive-ours"
-        | b"merge-recursive-theirs"
-        | b"merge-subtree" => "[<base>...] -- <head> <remote>...",
-        b"mergetool" => "[--tool=<tool>] [--no-prompt] [--] [<file>...]",
-        b"pack-redundant" => "[--verbose] [--alt-odb] (--all | <pack-filename>...)",
-        b"remote-ext" | b"remote-fd" => "<remote> <url>",
-        b"receive-pack" | b"upload-pack" | b"upload-archive" | b"upload-archive--writer" => "[<options>] <directory>",
-        b"replay" => "[<options>] <revision-range>",
-        b"show-branch" => "[<options>] [<rev>...]",
-        b"web--browse" => "[--browser=<browser>] <url-or-file>...",
-        _ => return None,
+        b"filter-branch" => "usage: git filter-branch [<options>] [--] [<rev-list-options>...]",
+        b"imap-send" => "usage: git imap-send [-v] [-q] [--[no-]curl] < <mbox>",
+        b"merge-octopus" => "usage: git merge-octopus [<base>...] -- <head> <remote>...",
+        b"merge-resolve" => "usage: git merge-resolve [<base>...] -- <head> <remote>...",
+        b"mergetool" => "usage: git mergetool [--tool=<tool>] [--no-prompt] [--] [<file>...]",
+        b"web--browse" => "usage: git web--browse [--browser=<browser>] <url-or-file>...",
+        _ => return synopsis::lookup(name),
     })
 }
 
 pub(super) fn usage(out: &mut dyn Write, name: &[u8]) -> Result<ExitStatus> {
+    if let Some(text) = reserved_usage(name) {
+        writeln!(out, "{text}").map_err(output_error)?;
+        return Ok(ExitStatus::Success);
+    }
     let args = match name {
-        b"add" | b"stage" => "[--all | --update] [--force] [--dry-run] [--] [<pathspec>...]",
-        b"commit" => {
-            "[-a | --only | --include] [-m <message> | -F <file> | -C <commit>] [--amend] [--] [<pathspec>...]"
-        }
-        b"status" => "[--short | --long | --porcelain[=<version>]] [-b] [-z] [-u[<mode>]]",
-        b"rm" => "[-f] [-n] [-r] [--cached] [--] <pathspec>...",
-        b"mv" => "[-f] [-n] [-v] <source> <destination>",
-        b"clean" => "[-d] [-f] [-i] [-n] [-q] [-e <pattern>] [-x | -X] [--] [<pathspec>...]",
-        b"stash" => {
-            "list [<log-options>]\n   or: git stash show [-u | --include-untracked | --only-untracked] [<diff-options>] [<stash>]\n   or: git stash drop [-q | --quiet] [<stash>]\n   or: git stash pop [--index] [-q | --quiet] [<stash>]\n   or: git stash apply [--index] [-q | --quiet] [<stash>]\n   or: git stash branch <branchname> [<stash>]\n   or: git stash [push] [-p | --patch] [-S | --staged] [-k | --[no-]keep-index] [-q | --quiet]\n                 [-u | --include-untracked] [-a | --all] [(-m | --message) <message>]\n                 [--] [<pathspec>...]\n   or: git stash clear\n   or: git stash create [<message>]\n   or: git stash store [(-m | --message) <message>] [-q | --quiet] <commit>\n   or: git stash export (--print | --to-ref <ref>) [<stash>...]\n   or: git stash import <commit>"
-        }
-        b"maintenance" => "<subcommand> [<options>]\n",
-        b"rev-parse" => "[<options>] <args>...",
-        b"update-index" => "[--add] [--remove] [--refresh] [--] [<file>...]",
-        b"var" => "[-z] (-l | <variable>...)",
-        b"help" => "[-a | -g | -c] [<command> | <guide>]",
-        b"version" => "[--build-options]",
         // Usage lines from Git's corresponding shell commands.
         b"instaweb" => "[options] (--start | --stop | --restart)",
         b"request-pull" => "[options] start url [end]",
         b"quiltimport" => "[options]",
-        _ => reserved_usage(name).unwrap_or("[<options>] [<args>...]"),
+        _ => "[<options>] [<args>...]",
     };
     writeln!(out, "usage: git {} {args}", String::from_utf8_lossy(name)).map_err(output_error)?;
     Ok(ExitStatus::Success)

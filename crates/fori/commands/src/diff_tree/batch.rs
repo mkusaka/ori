@@ -11,7 +11,7 @@ use std::io::Write;
 
 pub(super) struct Batches<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
-    reader: Reader<'a, H>,
+    pub(super) reader: Reader<'a, H>,
     page: Batch<H>,
     ids: Vec<Id<H>>,
     widths: Vec<usize>,

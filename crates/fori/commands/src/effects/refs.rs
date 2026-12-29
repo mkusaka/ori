@@ -6,6 +6,35 @@ use fori_refs::{
     Change, Edit, Expected, Follow, LogPolicy, Phase, PreparedUpdate, RefName, RefStore, Transaction, TransactionHook,
 };
 
+/// An absent observation means the name must still be missing, never a wildcard.
+pub(crate) enum Update<'a, H: HashKind> {
+    Observed { target: fori_core::Id<H>, expected: Option<fori_core::Id<H>> },
+    Unconditional { reason: Replace<'a, H> },
+}
+
+pub(crate) enum Replace<'a, H: HashKind> {
+    ForceBranch(fori_core::Id<H>),
+    SwitchHead(Change<'a, H>),
+}
+
+impl<'a, H: HashKind> Update<'a, H> {
+    pub(crate) fn edit(self, name: RefName<'a>, follow: Follow, message: &'a [u8]) -> Edit<'a, H> {
+        let (change, expected) = match self {
+            Self::Observed { target, expected } => {
+                (Change::Set(target), expected.map_or(Expected::Missing, Expected::Id))
+            }
+            Self::Unconditional { reason } => {
+                let change = match reason {
+                    Replace::ForceBranch(id) => Change::Set(id),
+                    Replace::SwitchHead(change) => change,
+                };
+                (change, Expected::Any)
+            }
+        };
+        Edit { name, change, expected, follow, message }
+    }
+}
+
 pub(crate) fn files<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Files<H>> {
     files_at(ctx, &ctx.repo.layout.git_dir)
 }
@@ -15,7 +44,7 @@ fn files_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<for
     Ok(fori_refs::Files::new(dir, &ctx.repo.layout.common_dir)
         .with_lock_timeouts(policy.loose_timeout, policy.packed_timeout)
         .with_shared_repository(policy.storage.shared_repository)
-        .with_fsync(policy.storage.fsync_reference))
+        .with_fsync_method(policy.storage.fsync_reference.then_some(policy.storage.fsync_method)))
 }
 
 pub(crate) fn tables<H: HashKind>(ctx: &Context<'_>) -> Result<fori_refs::Reftable<H>> {
@@ -40,7 +69,7 @@ fn tables_at<H: HashKind>(ctx: &Context<'_>, dir: &std::path::Path) -> Result<fo
                 .transpose()?
                 .unwrap_or(true),
         )
-        .with_fsync(policy.storage.fsync_reference)
+        .with_fsync_method(policy.storage.fsync_reference.then_some(policy.storage.fsync_method))
         .with_write_options(
             policy.storage.shared_repository,
             config.integer("reftable.blocksize", 0)?,

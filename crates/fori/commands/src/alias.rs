@@ -244,7 +244,7 @@ fn resolve_config(
             inherit_config(&mut cmd, options.overrides)?;
         }
         helper_path(&mut cmd, exec);
-        crate::trace::alias(name, &[OsStr::from_bytes(script).to_owned()], true);
+        crate::trace::alias(name, cmd.get_args().skip(2), true);
         return run(&mut cmd, "shell_alias")?.map(Some).ok_or_else(|| Error::invalid("cannot run shell alias"));
     }
     let mut expanded = split(value)?;
@@ -281,7 +281,7 @@ fn resolve_config(
         }
     }
     expanded.extend_from_slice(args);
-    crate::trace::alias(name, &expanded, false);
+    crate::trace::alias(name, expanded.iter().map(OsString::as_os_str), false);
     Ok(Some(Resolution::Expand(expanded)))
 }
 

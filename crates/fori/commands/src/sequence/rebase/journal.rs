@@ -53,7 +53,7 @@ impl Journal {
     pub(super) fn plan<H: HashKind>(
         objects: &ObjectStore<H>,
         ids: &[Step<H>],
-        before: Id<H>,
+        range: (Option<Id<H>>, Id<H>),
         onto: Id<H>,
         minimum: usize,
         exec: &[&[u8]],
@@ -102,12 +102,12 @@ impl Journal {
             text.extend_from_slice(b"noop\n");
             ends.push(text.len());
         }
-        Self { text, ends, completed: 0 }.help(objects, before, onto, minimum)
+        Self { text, ends, completed: 0 }.help(objects, range, onto, minimum)
     }
     pub(super) fn help<H: HashKind>(
         self,
         objects: &ObjectStore<H>,
-        before: Id<H>,
+        (upstream, before): (Option<Id<H>>, Id<H>),
         onto: Id<H>,
         minimum: usize,
     ) -> Result<Self> {
@@ -116,8 +116,11 @@ impl Journal {
         let base = revision::abbreviated(objects, onto, &a, minimum)?;
         let head = revision::abbreviated(objects, before, &b, minimum)?;
         text.extend_from_slice(b"\n# Rebase ");
-        text.extend_from_slice(base);
-        text.extend_from_slice(b"..");
+        if let Some(id) = upstream {
+            let hex = id.hex();
+            text.extend_from_slice(revision::abbreviated(objects, id, &hex, minimum)?);
+            text.extend_from_slice(b"..");
+        }
         text.extend_from_slice(head);
         text.extend_from_slice(b" onto ");
         text.extend_from_slice(base);
@@ -233,12 +236,19 @@ impl Journal {
         write(ctx, "head-name", &[branch, b"\n"].concat())?;
         write(ctx, "orig-head", format!("{before}\n").as_bytes())?;
         write(ctx, "onto", format!("{onto}\n").as_bytes())?;
+        if request.root && request.onto.is_empty() {
+            write(ctx, "squash-onto", format!("{onto}\n").as_bytes())?;
+        }
         for file in ["interactive", "no-reschedule-failed-exec"] {
             write(ctx, file, b"")?;
         }
         if request.quiet {
             write(ctx, "quiet", b"")?;
         }
+        if request.verbose.is_some() {
+            write(ctx, "verbose", b"")?;
+        }
+        request.strategy.save(ctx)?;
         if request.author_date {
             write(ctx, "cdate_is_adate", b"")?;
         }
@@ -283,16 +293,33 @@ impl Journal {
         let todo = if todo.ends_with(b"\n\n") { todo.strip_suffix(b"\n").unwrap_or(todo) } else { todo };
         Ok((self.text.get(..offset).ok_or_else(|| Error::corrupt("missing rebase history"))?, todo))
     }
-    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<bool> {
+    pub(super) fn advance(&self, ctx: &Context<'_>, number: usize) -> Result<state::Publication<&[u8]>> {
         let (done, todo) = self.split(number)?;
-        if !state::save_todo(ctx, "rebase-merge/git-rebase-todo", todo)? {
-            return Ok(false);
+        let line = match number.checked_sub(1) {
+            Some(pos) => self.line(pos)?,
+            None => b"".as_slice(),
+        };
+        let publication = state::TodoFile::Rebase.prepare(todo, line).publish(ctx)?;
+        if let state::Publication::Stopped = publication {
+            return Ok(publication);
         }
         if number != 0 {
             write(ctx, "done", done)?;
             write(ctx, "msgnum", format!("{number}\n").as_bytes())?;
         }
-        Ok(true)
+        Ok(publication)
+    }
+    /// A failed checkout has already consumed a command in `done`. Put
+    /// that same line back at the front of the todo without undoing done.
+    pub(super) fn retry(&self, ctx: &Context<'_>, pos: usize) -> Result<crate::ExitStatus> {
+        let line = self.line(pos)?;
+        // Git sequencer.c:rescheduled_advice.
+        eprintln!(
+            "hint: Could not execute the todo command\nhint:\nhint:     {}\nhint:\nhint: It has been rescheduled; To edit the command before continuing, please\nhint: edit the todo list first:\nhint:\nhint:     git rebase --edit-todo\nhint:     git rebase --continue",
+            String::from_utf8_lossy(line)
+        );
+        let _ = state::TodoFile::Rebase.prepare(self.split(pos)?.1, ()).publish(ctx)?;
+        Ok(crate::ExitStatus::Failure)
     }
     pub(super) fn finish(self, ctx: &Context<'_>) -> Result<()> {
         let dir = ctx.repo.layout.git_dir.join("rebase-merge");

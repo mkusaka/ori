@@ -7,7 +7,7 @@ use fori_odb::{ObjectStore, Prefix};
 // paths additionally need the two original sides for stages one and two.
 pub(super) struct Sides {
     pub incoming: Vec<u8>,
-    pub conflict: Option<(Vec<u8>, Vec<u8>)>,
+    pub conflict: Option<(Vec<u8>, Option<Vec<u8>>)>,
 }
 pub(super) struct Merged {
     pub data: Vec<u8>,
@@ -17,7 +17,7 @@ pub(super) struct Merged {
 pub(super) fn attempt<H: HashKind>(
     store: &ObjectStore<H>,
     patch: &Patch<'_>,
-    ours: &[u8],
+    ours: Option<&[u8]>,
     opts: &Options,
 ) -> Result<Option<Merged>> {
     if !opts.three || patch.old.is_none() || patch.new.is_none() || patch.hunks.is_empty() && patch.binary.is_none() {
@@ -45,10 +45,19 @@ pub(super) fn attempt<H: HashKind>(
         let errors = image.errors;
         (image.finish(), errors)
     };
+    let Some(ours) = ours else {
+        // A modify/delete conflict has no stage two. Keep the incoming
+        // version in the worktree so the user can resolve it explicitly.
+        return Ok(Some(Merged {
+            data: incoming.clone(),
+            sides: Sides { incoming, conflict: Some((base, None)) },
+            errors,
+        }));
+    };
     let settings = Settings {
         base: b"base",
-        ours: b"ours",
-        theirs: b"theirs",
+        ours: if opts.mail_subject.is_some() { b"HEAD" } else { b"ours" },
+        theirs: opts.mail_subject.as_deref().unwrap_or(b"theirs"),
         style: opts.style,
         favor: opts.favor,
         ..Settings::low_level()
@@ -60,7 +69,7 @@ pub(super) fn attempt<H: HashKind>(
     } else {
         Merger::default().merge(&base, ours, &incoming, settings)
     };
-    let conflict = (result.conflicts != 0).then(|| (base, ours.to_vec()));
+    let conflict = (result.conflicts != 0).then(|| (base, Some(ours.to_vec())));
     if !opts.quiet {
         let name = String::from_utf8_lossy(patch.name()?);
         let status = if conflict.is_some() { "with conflicts" } else { "cleanly" };

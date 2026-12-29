@@ -38,7 +38,12 @@ pub(super) struct Boundary<H: HashKind> {
     path: PathBuf,
     pub original: Vec<Id<H>>,
     current: BTreeSet<Id<H>>,
-    lock: Option<Lock>,
+}
+
+#[must_use]
+pub(super) enum Publication<'a, H: HashKind> {
+    Unchanged,
+    PreparedBoundary { lock: Lock, boundary: &'a Boundary<H> },
 }
 impl<H: HashKind> Boundary<H> {
     pub(super) fn open(dir: &Path, depth: Option<Depth>) -> Result<Self> {
@@ -51,7 +56,7 @@ impl<H: HashKind> Boundary<H> {
             return Err(Error::invalid("--unshallow on a complete repository"));
         }
         let current = original.iter().copied().collect();
-        Ok(Self { path, original, current, lock: None })
+        Ok(Self { path, original, current })
     }
     pub(super) fn change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
         if add {
@@ -61,6 +66,17 @@ impl<H: HashKind> Boundary<H> {
         }
         Ok(())
     }
+    pub(super) fn changed(&self) -> bool {
+        self.current.len() != self.original.len() || self.original.iter().any(|id| !self.current.contains(id))
+    }
+
+    pub(super) fn source_change(&mut self, id: Id<H>, add: bool) -> io::Result<()> {
+        if !add {
+            return Err(io::Error::other("unexpected unshallow without a depth request"));
+        }
+        self.change(id, true)
+    }
+
     pub(super) fn exclude_complete(&mut self, store: &ObjectStore<H>) -> Result<()> {
         // A peer may be shallower than us. Never cut off history we
         // already have merely because the peer advertises that boundary.
@@ -69,17 +85,17 @@ impl<H: HashKind> Boundary<H> {
         let mut present = Vec::new();
         store.probe(&added, &mut present)?;
         for (id, found) in added.into_iter().zip(present) {
-            if found {
+            if found && connected(store, id, &self.original, &[])? {
                 self.current.remove(&id);
             }
         }
         Ok(())
     }
-    pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<()> {
+    pub(super) fn prepare_clone(&mut self, store: &ObjectStore<H>) -> Result<Publication<'_, H>> {
         // A shallow server advertises roots of unrelated branches as
         // well. Only record roots present in the verified clone pack.
         if self.current.is_empty() {
-            return Ok(());
+            return Ok(Publication::Unchanged);
         }
         let ids: Vec<_> = self.current.iter().copied().collect();
         let mut present = Vec::new();
@@ -89,9 +105,9 @@ impl<H: HashKind> Boundary<H> {
                 self.current.remove(&id);
             }
         }
-        if self.current.is_empty() { Ok(()) } else { self.prepare() }
+        if self.changed() { self.prepare() } else { Ok(Publication::Unchanged) }
     }
-    pub(super) fn prepare(&mut self) -> Result<()> {
+    pub(super) fn prepare(&self) -> Result<Publication<'_, H>> {
         let mut lock = Lock::take(&self.path, FileMode::Normal)?;
         if read::<H>(&self.path)? != self.original {
             return Err(Error::invalid("shallow file changed during fetch"));
@@ -99,14 +115,12 @@ impl<H: HashKind> Boundary<H> {
         for id in &self.current {
             writeln!(lock, "{id}").map_err(|e| Error::io("write shallow file", lock.path(), e))?;
         }
-        self.lock = Some(lock);
-        Ok(())
+        Ok(Publication::PreparedBoundary { lock, boundary: self })
     }
     pub(super) fn links<'a>(&'a self, store: &'a ObjectStore<H>) -> impl Connectivity<H> + 'a {
         Links { history: History::new(store, Default::default()), boundary: &self.current }
     }
-    pub(super) fn commit(mut self, store: &ObjectStore<H>) -> Result<()> {
-        let Some(lock) = self.lock.take() else { return Ok(()) };
+    fn publish(&self, lock: Lock, store: &ObjectStore<H>) -> Result<()> {
         let mut history = History::new(store, Default::default());
         for id in &self.current {
             history.check(id, ObjectKind::Commit)?;
@@ -131,6 +145,47 @@ impl<H: HashKind> Boundary<H> {
         lock.commit()
     }
 }
+impl<H: HashKind> Publication<'_, H> {
+    pub(super) fn commit(self, store: &ObjectStore<H>) -> Result<()> {
+        match self {
+            Self::Unchanged => Ok(()),
+            Self::PreparedBoundary { lock, boundary } => boundary.publish(lock, store),
+        }
+    }
+}
+
+// A previous shallow refusal can leave the entire pack dangling. Object
+// presence alone must not turn the next fetch into a successful ref update.
+pub(super) fn connected<H: HashKind>(
+    store: &ObjectStore<H>,
+    tip: Id<H>,
+    original: &[Id<H>],
+    haves: &[Id<H>],
+) -> Result<bool> {
+    use fori_history::{Peel, peel};
+    let (commit, kind) = peel(store, tip, Peel::Tags, &mut Vec::new())?;
+    if kind != ObjectKind::Commit {
+        return Ok(true);
+    }
+    let mut history = History::new(store, Default::default());
+    let mut pending = vec![history.position(commit)?];
+    let mut seen = std::collections::HashSet::new();
+    while let Some(pos) = pending.pop() {
+        if !seen.insert(pos) {
+            continue;
+        }
+        let id = history.id(pos)?;
+        if haves.binary_search(&id).is_ok() || original.contains(&id) {
+            continue;
+        }
+        if !store.contains(&id)? {
+            return Ok(false);
+        }
+        pending.extend_from_slice(history.get(pos)?.parents);
+    }
+    Ok(true)
+}
+
 struct Links<'a, H: HashKind> {
     history: History<'a, H>,
     boundary: &'a BTreeSet<Id<H>>,

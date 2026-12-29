@@ -18,6 +18,7 @@ struct Options<'a> {
     earlier: Vec<&'a [u8]>,
     update: bool,
     aggressive: bool,
+    verify_worktree: bool,
     merge: bool,
     reset: bool,
     dry_run: bool,
@@ -79,9 +80,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         if opts.tree.is_none() {
             return Err(Error::invalid("you must specify at least one tree to merge"));
         }
-        if opts.merge && !index_only && !opts.update {
-            return Err(Error::unsupported("read-tree worktree verification"));
-        }
+        opts.verify_worktree = opts.merge && !index_only && !opts.update;
     } else if index_only {
         return Err(Error::invalid("-i is meaningless without -m, --reset, or --prefix"));
     } else if !empty && opts.tree.is_none() {
@@ -146,14 +145,13 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
     let snapshot = crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let base = &snapshot;
     let mut updates = Updates::for_image(base);
-    updates.force_write = true;
-    updates.discard_undo = true;
-    // unpack_trees marks the result updated even for an index-only read.
-    updates.updated_workdir = true;
     let mut cursor = base.index.cursor();
     let mut current = cursor.advance()?;
     let payload = unpack(&Store(&objects), root, |path, item| {
-        RepoPath::checked(path, hfs, ntfs)?;
+        let checked = RepoPath::checked(path, hfs, ntfs)?;
+        if item.mode == 0o120000 {
+            checked.check_symlink(hfs, ntfs)?;
+        }
         remove_until(&mut cursor, &mut current, Some(path), &mut updates, opts.merge)?;
         let matching = current.filter(|e| e.path == path);
         if matching.is_some_and(|e| e.stage != 0) && opts.merge {
@@ -171,7 +169,19 @@ fn apply<H: HashKind>(ctx: &Context<'_>, opts: Options<'_>) -> Result<ExitStatus
         Ok(())
     })?;
     remove_until(&mut cursor, &mut current, None, &mut updates, opts.merge)?;
+    // Unchanged entries survive one-tree merges even with local edits.
+    // Only replacements and removals need worktree verification.
+    if opts.verify_worktree && !updates.is_empty() {
+        return Err(Error::unsupported("read-tree worktree verification"));
+    }
+    updates.force_write = true;
+    updates.discard_undo = true;
+    updates.updated_workdir = true;
     if !opts.dry_run {
+        if !base.index.racy().is_empty() && ctx.repo.layout.worktree.is_some() {
+            let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;
+            crate::effects::index::preflight_racy(base, &mut cleaner)?;
+        }
         let mut checked = LockedIndex::after_preflight(ctx, snapshot)?.check(ctx, updates)?;
         checked.prime(ctx, &payload)?;
         checked.publish(ctx)?;
@@ -280,7 +290,18 @@ fn multi<H: HashKind>(
 pub(super) fn unpack<H: HashKind>(
     store: &impl ReadTrees<H>,
     root: Option<Id<H>>,
+    emit: impl FnMut(&[u8], Item<H>) -> Result<()>,
+) -> Result<Vec<u8>> {
+    unpack_except(store, root, emit, |_, _| Ok(false))
+}
+
+/// Omitted subtrees do not contribute to the returned cache tree. Only
+/// callers interested in the remaining leaves may prune directories.
+pub(super) fn unpack_except<H: HashKind>(
+    store: &impl ReadTrees<H>,
+    root: Option<Id<H>>,
     mut emit: impl FnMut(&[u8], Item<H>) -> Result<()>,
+    mut omit: impl FnMut(&[u8], Id<H>) -> Result<bool>,
 ) -> Result<Vec<u8>> {
     let Some(root) = root else {
         let mut payload = Vec::new();
@@ -289,7 +310,7 @@ pub(super) fn unpack<H: HashKind>(
         return Ok(payload);
     };
     let mut scratch = Walk::default();
-    let (_, result) = scratch.directory(store, root, b"", &mut emit, 0)?;
+    let (_, result) = scratch.directory(store, root, b"", &mut emit, &mut omit, 0)?;
     Ok(result)
 }
 
@@ -306,6 +327,7 @@ impl Walk {
         id: Id<H>,
         name: &[u8],
         emit: &mut impl FnMut(&[u8], Item<H>) -> Result<()>,
+        omit: &mut impl FnMut(&[u8], Id<H>) -> Result<bool>,
         depth: u8,
     ) -> Result<(usize, Vec<u8>)> {
         if depth >= 128 {
@@ -323,13 +345,16 @@ impl Walk {
             self.path.extend_from_slice(entry.name);
             let n = if entry.item.mode == DIRECTORY {
                 self.path.push(b'/');
-                let (n, child) = self.directory(store, entry.item.id, entry.name, emit, depth + 1)?;
+                if omit(&self.path, entry.item.id)? {
+                    continue;
+                }
+                let (n, child) = self.directory(store, entry.item.id, entry.name, emit, omit, depth + 1)?;
                 children.push((entry.name, child));
                 n
             } else {
                 let path = RepoPath::new(&self.path)?;
-                if entry.item.mode == 0o120000 && entry.name.eq_ignore_ascii_case(b".gitmodules") {
-                    return Err(Error::invalid("invalid symbolic link for .gitmodules"));
+                if entry.item.mode == 0o120000 {
+                    path.check_symlink(cfg!(target_os = "macos"), true)?;
                 }
                 emit(path.as_bytes(), entry.item)?;
                 1

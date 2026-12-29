@@ -35,10 +35,22 @@ pub(super) struct Options {
     pub names: Names,
     pub filesystem: bool,
     pub patch: bool,
+    pub check: bool,
+    pub functions: bool,
+    pub indicators: Option<[u8; 3]>,
+    pub ignored: Vec<regex::bytes::Regex>,
+    pub highlight: u8,
+    pub moved: super::colour::moved::Settings,
     pub non_dense: bool,
+    pub combined_tree: bool,
+    pub line_prefix: Vec<u8>,
+    pub separate: bool,
     pub stat: bool,
     pub compact_summary: bool,
     pub stat_width: usize,
+    pub explicit_width: bool,
+    pub stat_count: usize,
+    pub stat_indent: usize,
     pub stat_name: usize,
     pub stat_graph: usize,
     pub merge_summary: Option<bool>,
@@ -46,6 +58,7 @@ pub(super) struct Options {
     pub shortstat: bool,
     pub dirstat: Option<super::dirstat::Settings>,
     pub pickaxe: Option<super::pickaxe::Search>,
+    pub pickaxe_all: bool,
     pub words: Option<Box<super::words::Words>>,
     pub drivers: Option<Box<super::drivers::Drivers>>,
     pub whitespace: Option<Box<super::colour::Rules>>,
@@ -97,6 +110,18 @@ fn set_algorithm(options: &mut Options, name: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn ignore(pattern: &[u8]) -> Result<regex::bytes::Regex> {
+    let text = std::str::from_utf8(pattern).map_err(|_| Error::unsupported("non-UTF8 ignore regex"))?;
+    let expression = crate::grep::pattern::translate(
+        text,
+        crate::grep::pattern::Settings { syntax: crate::grep::pattern::Syntax::Extended, ..Default::default() },
+    )?;
+    regex::bytes::RegexBuilder::new(&expression)
+        .unicode(false)
+        .build()
+        .map_err(|_| Error::invalid(format!("invalid regex given to -I: {text}")))
+}
+
 fn score(bytes: &[u8]) -> Result<u16> {
     if bytes.is_empty() {
         return Ok(MAX_SCORE / 2);
@@ -114,11 +139,22 @@ fn score(bytes: &[u8]) -> Result<u16> {
 }
 
 impl Options {
+    pub(super) fn write_output(&self, out: &mut dyn std::io::Write, bytes: &[u8]) -> Result<()> {
+        if self.line_prefix.is_empty() {
+            return out.write_all(bytes).map_err(crate::output_error);
+        }
+        for line in bytes.split_inclusive(|&b| b == b'\n') {
+            out.write_all(&self.line_prefix).and_then(|()| out.write_all(line)).map_err(crate::output_error)?;
+        }
+        Ok(())
+    }
     pub(super) fn summary(&self) -> bool {
         self.stat || self.numstat || self.shortstat || self.dirstat.is_some() || self.merge_summary.is_some()
     }
     pub(super) fn bodies(&self) -> bool {
         self.patch
+            || self.check
+            || !self.ignored.is_empty()
             || self.pickaxe.is_some()
             || self.summary()
             || self.unified.diff.whitespace != Whitespace::Exact
@@ -133,12 +169,27 @@ impl Options {
         args: &'a [OsString],
         command: Command,
     ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
+        Self::configured(Some(ctx), &ctx.repo.config, &ctx.cwd, args, command)
+    }
+    pub(super) fn configured<'a>(
+        ctx: Option<&Context<'_>>,
+        config: &fori_repo::Config,
+        cwd: &std::path::Path,
+        args: &'a [OsString],
+        command: Command,
+    ) -> Result<(Self, Vec<&'a [u8]>, Pathspec)> {
         let mut external = command == Command::Diff;
         let porcelain = matches!(command, Command::Diff | Command::Log);
         let mut textconv = porcelain;
-        let config = &ctx.repo.config;
+        let palette = if let Some(ctx) = ctx {
+            ctx.colour("diff")?
+        } else {
+            crate::colour::Palette::configured(config, "diff", false)?
+        };
         let mut options = Self {
-            colour: if porcelain { ctx.colour("diff")? } else { ctx.colour("diff")?.force(false) },
+            moved: super::colour::moved::Settings::configured(config)?,
+            highlight: super::colour::highlight(config.get("diff.wserrorhighlight").unwrap_or(b"default"))?,
+            colour: if porcelain { palette } else { palette.force(false) },
             recursive: command != Command::Tree,
             max_depth: usize::try_from(config.integer("core.maxtreedepth", 2048)?)
                 .map_err(|_| Error::invalid("exceeded maximum allowed tree depth"))?,
@@ -203,6 +254,7 @@ impl Options {
                     search.set(*flag, value)?;
                 }
                 b"--pickaxe-regex" => search.regex = true,
+                b"--pickaxe-all" => options.pickaxe_all = true,
                 b"--regexp-ignore-case" | b"-i" if command == Command::Log => search.fold = true,
                 b"--no-pickaxe-regex" => return Err(Error::invalid("unrecognized argument: --no-pickaxe-regex")),
                 b"--no-prefix" | b"--default-prefix" => {
@@ -211,10 +263,54 @@ impl Options {
                     options.source = None;
                     options.destination = None;
                 }
+                _ if let Some(value) = arg.strip_prefix(b"--line-prefix=")
+                    && command == Command::Diff =>
+                {
+                    options.line_prefix = value.to_vec()
+                }
                 _ if let Some(value) = arg.strip_prefix(b"--src-prefix=") => options.source = Some(value.to_vec()),
                 _ if let Some(value) = arg.strip_prefix(b"--dst-prefix=") => options.destination = Some(value.to_vec()),
                 // A single raw tree comparison has no history lanes to draw.
                 b"--graph" | b"--no-graph" if command == Command::Tree => (),
+                b"-m" if command == Command::Tree => {
+                    options.separate = true;
+                    options.combined_tree = false;
+                }
+                b"-c" | b"--cc" if matches!(command, Command::Tree | Command::Diff) => {
+                    options.separate = false;
+                    options.combined_tree = true;
+                    options.non_dense = arg == b"-c";
+                    options.recursive = true;
+                }
+                b"--check" => options.check = true,
+                _ if let Some(tail) = arg.strip_prefix(b"--output-indicator-") => {
+                    let mut parts = tail.splitn(2, |&c| c == b'=');
+                    let index = match parts.next() {
+                        Some(b"new") => 0,
+                        Some(b"old") => 1,
+                        Some(b"context") => 2,
+                        _ => return Err(Error::unsupported("diff indicator")),
+                    };
+                    let value = parts.next().or_else(|| iter.next().map(|v| v.as_bytes()));
+                    let Some(&[byte]) = value else {
+                        return Err(Error::invalid("output indicator requires a single character"));
+                    };
+                    options.indicators.get_or_insert(*b"+- ")[index] = byte;
+                }
+                b"-W" | b"--function-context" => options.functions = true,
+                b"--no-function-context" => options.functions = false,
+                b"-I" | b"--ignore-matching-lines" => {
+                    let expr = iter.next().ok_or_else(|| Error::invalid("missing regex for -I"))?;
+                    options.ignored.push(ignore(expr.as_bytes())?);
+                }
+                _ if let Some(expr) =
+                    arg.strip_prefix(b"-I").or_else(|| arg.strip_prefix(b"--ignore-matching-lines=")) =>
+                {
+                    options.ignored.push(ignore(expr)?)
+                }
+                _ if let Some(value) = arg.strip_prefix(b"--ws-error-highlight=") => {
+                    options.highlight = super::colour::highlight(value)?
+                }
                 b"--raw" => options.names = Names::Raw,
                 b"--name-only" => options.names = Names::Only,
                 b"--name-status" => options.names = Names::Status,
@@ -261,9 +357,21 @@ impl Options {
                 b"--full-index" => options.full_index = true,
                 b"-a" | b"--text" => options.unified.force_text = true,
                 b"-w" | b"--ignore-all-space" => options.unified.diff.whitespace = Whitespace::IgnoreAll,
-                b"-b" | b"--ignore-space-change" => options.unified.diff.whitespace = Whitespace::IgnoreChange,
-                b"--ignore-space-at-eol" => options.unified.diff.whitespace = Whitespace::IgnoreSpaceAtEol,
-                b"--ignore-cr-at-eol" => options.unified.diff.whitespace = Whitespace::IgnoreCrAtEol,
+                b"-b" | b"--ignore-space-change" => {
+                    if options.unified.diff.whitespace != Whitespace::IgnoreAll {
+                        options.unified.diff.whitespace = Whitespace::IgnoreChange;
+                    }
+                }
+                b"--ignore-space-at-eol" => {
+                    if !matches!(options.unified.diff.whitespace, Whitespace::IgnoreAll | Whitespace::IgnoreChange) {
+                        options.unified.diff.whitespace = Whitespace::IgnoreSpaceAtEol;
+                    }
+                }
+                b"--ignore-cr-at-eol" => {
+                    if options.unified.diff.whitespace == Whitespace::Exact {
+                        options.unified.diff.whitespace = Whitespace::IgnoreCrAtEol;
+                    }
+                }
                 b"--ignore-blank-lines" => options.unified.diff.ignore_blank_lines = true,
                 b"--ignore-submodules" => options.ignore_submodules = Some(crate::status::submodules::Ignore::All),
                 _ if let Some(value) = arg.strip_prefix(b"--ignore-submodules=") => {
@@ -276,7 +384,8 @@ impl Options {
                 b"--minimal" => options.unified.diff.minimal = true,
                 b"--patience" => set_algorithm(&mut options, b"patience")?,
                 b"--histogram" => set_algorithm(&mut options, b"histogram")?,
-                _ if command == Command::Diff && words.option(arg)? => (),
+                _ if options.moved.option(arg)? => (),
+                _ if porcelain && words.option(arg)? => (),
                 b"--no-color" | b"--color=never" => options.colour = options.colour.force(false),
                 b"--color" | b"--color=always" => options.colour = options.colour.force(true),
                 b"--color=auto" => options.colour = options.colour.auto(),
@@ -296,8 +405,30 @@ impl Options {
                         b"--abbrev" => options.abbrev = Some(number(value)?.max(4)),
                         b"--diff-algorithm" => set_algorithm(&mut options, value)?,
                         b"--inter-hunk-context" => options.unified.inter_hunk = number(value)?,
+                        b"--stat" => {
+                            options.stat = true;
+                            let mut fields = value.split(|&b| b == b',');
+                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
+                                options.stat_width = number(n)?;
+                                options.explicit_width = true;
+                            }
+                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
+                                options.stat_name = number(n)?;
+                            }
+                            if let Some(n) = fields.next().filter(|n| !n.is_empty()) {
+                                options.stat_count = number(n)?;
+                            }
+                            if fields.next().is_some() {
+                                return Err(Error::invalid("invalid --stat option"));
+                            }
+                        }
+                        b"--stat-count" => {
+                            options.stat = true;
+                            options.stat_count = number(value)?;
+                        }
                         b"--stat-width" => {
                             options.stat = true;
+                            options.explicit_width = true;
                             options.stat_width = number(value)?;
                         }
                         b"--stat-name-width" => {
@@ -323,8 +454,8 @@ impl Options {
                 _ if arg.starts_with(b"-") => return Err(Error::unsupported("diff option")),
                 _ if !explicit
                     && (command == Command::Files
-                        || ctx.repo.layout.worktree.is_some()
-                            && ctx.cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok()) =>
+                        || ctx.is_some_and(|ctx| ctx.repo.layout.worktree.is_some())
+                            && cwd.join(std::ffi::OsStr::from_bytes(arg)).symlink_metadata().is_ok()) =>
                 {
                     let start = args.len().saturating_sub(iter.len()).saturating_sub(1);
                     implicit = args.get(start..);
@@ -333,24 +464,37 @@ impl Options {
                 _ => revs.push(arg),
             }
         }
-        words.compile(ctx, &mut options)?;
+        words.compile(ctx, config, &mut options)?;
         options.pickaxe = search.compile()?;
+        options.pickaxe_all &= options.pickaxe.is_some();
+        if options.pickaxe_all && options.check {
+            return Err(Error::unsupported("pickaxe-all with check"));
+        }
         if options.pickaxe.is_some() && options.merge_summary.is_some() {
             return Err(Error::unsupported("pickaxe summary"));
         }
-        if options.names == Names::None && !options.patch && !options.summary() {
-            if porcelain {
+        if options.check {
+            options.patch = false;
+            options.recursive = true;
+            options.whitespace = Some(Box::new(super::colour::Rules::configured(ctx, config)?));
+        } else if options.names == Names::None && !options.patch && !options.summary() {
+            if porcelain || (options.combined_tree && !options.non_dense) {
                 options.patch = true;
             } else {
                 options.names = Names::Raw;
             }
         }
         if options.bodies() {
-            options.drivers = super::drivers::Drivers::open(
+            options.drivers = super::drivers::Drivers::build(
                 ctx,
+                config,
+                ctx.and_then(|ctx| ctx.repo.layout.worktree.as_deref()).unwrap_or(cwd),
                 external && options.patch,
                 textconv && (options.patch || options.pickaxe.is_some()),
             )?;
+            if options.pickaxe.is_some() && options.drivers.as_ref().is_some_and(|d| d.has_external()) {
+                return Err(Error::unsupported("external diff with pickaxe"));
+            }
         }
         if options.bodies()
             && config.entries().any(|(_, key, _)| {
@@ -365,7 +509,8 @@ impl Options {
         if matches!(options.names, Names::Only | Names::Status) && (options.patch || options.summary()) {
             return Err(Error::invalid("incompatible diff output options"));
         }
-        let paths = Pathspec::parse(&ctx.repo.layout.prefix, implicit.unwrap_or(iter.as_slice()))?;
+        let prefix: &[u8] = ctx.map_or(b"", |ctx| &ctx.repo.layout.prefix);
+        let paths = Pathspec::parse(prefix, implicit.unwrap_or(iter.as_slice()))?;
         if paths.needs_attributes() {
             return Err(Error::unsupported("diff attribute pathspec"));
         }
@@ -399,7 +544,7 @@ impl Options {
             return Err(Error::unsupported("custom prefixes with inline submodule diff"));
         }
         if options.patch && options.colour.enabled() && options.words.is_none() {
-            options.whitespace = Some(Box::new(super::colour::Rules::new(ctx)?));
+            options.whitespace = Some(Box::new(super::colour::Rules::configured(ctx, config)?));
         }
         Ok((options, revs, paths))
     }

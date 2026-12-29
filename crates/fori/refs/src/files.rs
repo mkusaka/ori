@@ -13,7 +13,7 @@ use std::{
 pub struct Files<H: HashKind> {
     git: PathBuf,
     pub(crate) common: PathBuf,
-    pub(crate) sync: bool,
+    pub(crate) sync: Option<fori_core::FsyncMethod>,
     pub(crate) shared: i32,
     pub(crate) loose_timeout: LockTimeout,
     pub(crate) packed_timeout: LockTimeout,
@@ -124,10 +124,12 @@ fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
 
 impl<H: HashKind> Files<H> {
     pub fn new(git_dir: impl Into<PathBuf>, common_dir: impl Into<PathBuf>) -> Self {
+        let git = git_dir.into();
+        crate::store::opened(&git);
         Self {
-            git: git_dir.into(),
+            git,
             common: common_dir.into(),
-            sync: false,
+            sync: None,
             shared: 0,
             loose_timeout: LockTimeout::REFERENCE,
             packed_timeout: LockTimeout::PACKED,
@@ -149,8 +151,12 @@ impl<H: HashKind> Files<H> {
     }
 
     #[must_use]
-    pub fn with_fsync(mut self, reference: bool) -> Self {
-        self.sync = reference;
+    pub fn with_fsync(self, reference: bool) -> Self {
+        self.with_fsync_method(reference.then(fori_core::FsyncMethod::default))
+    }
+
+    pub fn with_fsync_method(mut self, method: Option<fori_core::FsyncMethod>) -> Self {
+        self.sync = method;
         self
     }
 
@@ -341,7 +347,7 @@ impl<H: HashKind> RefStore<H> for Files<H> {
         self.batch(query, page)
     }
     fn prepare<'a>(&self, tx: crate::Transaction<'a, H>) -> Result<crate::PreparedUpdate<'a>> {
-        self.prepare(tx).map(crate::PreparedUpdate::Files)
+        self.prepare(tx).map(crate::PreparedUpdate::Files).inspect(crate::store::prepared)
     }
     fn prepare_partial<'a>(
         &self,
@@ -357,12 +363,14 @@ impl<H: HashKind> RefStore<H> for Files<H> {
     }
     fn read(&self, name: RefName<'_>) -> Result<Option<Target<H>>> {
         if let Some(value) = loose(&self.path(name, false)?)? {
-            return Ok(Some(value));
+            return Ok(crate::store::observed(name, Some(value), false));
         }
-        if name.split_scope().0 != Scope::Shared {
-            return Ok(None);
-        }
-        Ok(PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel)))
+        let packed = if name.split_scope().0 == Scope::Shared {
+            PackedRefs::lookup(&self.packed()?, &self.common, name)?.map(|r| Target::Direct(r.id, r.peel))
+        } else {
+            None
+        };
+        Ok(crate::store::observed(name, packed, true))
     }
 }
 

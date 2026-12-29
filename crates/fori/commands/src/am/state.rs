@@ -1,5 +1,5 @@
 use super::Letter;
-use crate::{Context, effects::sequence};
+use crate::Context;
 use fori_core::{Error, HashKind, Id, Result};
 use std::{
     fs,
@@ -14,14 +14,17 @@ const DEFAULTS: &[(&str, &[u8])] = &[
     ("quoted-cr", b""),
     ("scissors", b""),
     ("sign", b"f\n"),
-    ("threeway", b"f\n"),
     ("utf8", b"t\n"),
 ];
 fn bad() -> Error {
     Error::invalid("invalid am state")
 }
 fn save(ctx: &Context<'_>, name: &str, data: &[u8]) -> Result<()> {
-    sequence::state(ctx, &format!("rebase-apply/{name}"), data)
+    use std::io::Write;
+    let path = ctx.repo.layout.git_dir.join("rebase-apply").join(name);
+    let mut file = fori_core::Lock::take(&path, 0o666)?;
+    file.write_all(data).map_err(|e| Error::io("write am state", &path, e))?;
+    file.commit()
 }
 fn load(dir: &Path, name: &str) -> Result<Vec<u8>> {
     let path = dir.join(name);
@@ -29,7 +32,12 @@ fn load(dir: &Path, name: &str) -> Result<Vec<u8>> {
     if !metadata.is_file() {
         return Err(bad());
     }
-    fs::read(&path).map_err(|e| Error::io("read am state", path, e))
+    let limit = match name {
+        "patch" | "final-commit" | "author-script" => super::MAIL_BYTES,
+        _ if name.as_bytes().iter().all(u8::is_ascii_digit) => super::MAIL_BYTES,
+        _ => 4096,
+    };
+    crate::bounded::Budget::new(limit).file(&path)
 }
 fn tip<H: HashKind>(id: Option<Id<H>>) -> String {
     id.map_or_else(String::new, |id| format!("{id}\n"))
@@ -39,6 +47,7 @@ pub(super) struct State {
     pub next: usize,
     pub last: usize,
     pub quiet: bool,
+    pub three: bool,
 }
 impl State {
     pub(super) fn find(ctx: &Context<'_>) -> Result<Option<Self>> {
@@ -56,21 +65,24 @@ impl State {
         let number = |field| crate::revision::number(load(&dir, field)?.trim_ascii());
         let next = number("next")?;
         let last = number("last")?;
-        if next == 0 || next > last || last > i32::MAX as usize {
+        if next == 0 || next > last || last > super::MAX_LETTERS {
             return Err(bad());
         }
-        let quiet = match load(&dir, "quiet")?.as_slice() {
-            b"t\n" => true,
-            b"f\n" => false,
-            _ => return Err(bad()),
+        let flag = |name| match load(&dir, name)?.as_slice() {
+            b"t\n" => Ok(true),
+            b"f\n" => Ok(false),
+            _ => Err(bad()),
         };
-        Ok(Some(Self { dir, next, last, quiet }))
+        let quiet = flag("quiet")?;
+        let three = flag("threeway")?;
+        Ok(Some(Self { dir, next, last, quiet, three }))
     }
     pub(super) fn begin<H: HashKind>(
         ctx: &Context<'_>,
         head: Option<Id<H>>,
         letters: &[Letter],
         quiet: bool,
+        three: bool,
     ) -> Result<Self> {
         let dir = ctx.repo.layout.git_dir.join("rebase-apply");
         fs::create_dir(&dir).map_err(|e| Error::io("begin am", &dir, e))?;
@@ -81,11 +93,15 @@ impl State {
             save(ctx, name, value)?;
         }
         save(ctx, "quiet", if quiet { b"t\n" } else { b"f\n" })?;
+        save(ctx, "threeway", if three { b"t\n" } else { b"f\n" })?;
         save(ctx, "abort-safety", tip(head).as_bytes())?;
+        if head.is_none() {
+            save(ctx, "fori-unborn", b"t\n")?;
+        }
         let last = letters.len();
         save(ctx, "next", b"1\n")?;
         save(ctx, "last", format!("{last}\n").as_bytes())?;
-        Ok(Self { dir, next: 1, last, quiet })
+        Ok(Self { dir, next: 1, last, quiet, three })
     }
     pub(super) fn safe<H: HashKind>(&self, id: Option<Id<H>>) -> Result<bool> {
         let dirty = self.dir.join("dirtyindex");
@@ -94,8 +110,14 @@ impl State {
         }
         Ok(load(&self.dir, "abort-safety")? == tip(id).as_bytes())
     }
+    pub(super) fn unborn(&self) -> bool {
+        load(&self.dir, "fori-unborn").is_ok_and(|marker| marker == b"t\n")
+    }
     pub(super) fn raw(&self, number: usize) -> Result<Vec<u8>> {
         load(&self.dir, &format!("{number:04}"))
+    }
+    pub(super) fn final_message(&self) -> Result<Vec<u8>> {
+        load(&self.dir, "final-commit")
     }
     pub(super) fn patch(&self) -> Result<Vec<u8>> {
         load(&self.dir, "patch")
@@ -128,7 +150,41 @@ impl State {
         self.next = self.next.checked_add(1).ok_or_else(bad)?;
         save(ctx, "next", format!("{}\n", self.next).as_bytes())
     }
+    fn journal(&self) -> Result<Vec<PathBuf>> {
+        let inspect = |e| Error::io("inspect am journal", &self.dir, e);
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&self.dir).map_err(inspect)? {
+            let entry = entry.map_err(inspect)?;
+            let path = entry.path();
+            if entry.file_name().as_encoded_bytes().ends_with(b".lock") {
+                return Err(fori_core::Reason::Locked(path).into());
+            }
+            if !entry.file_type().map_err(inspect)?.is_file() {
+                return Err(bad());
+            }
+            files.push(path);
+        }
+        Ok(files)
+    }
+    /// Serialize cooperating am invocations across hooks, index edits and
+    /// HEAD publication. A resumed session may have advanced while its
+    /// input was being checked; never apply that stale plan.
+    pub(super) fn lock(ctx: &Context<'_>, prior: Option<&Self>) -> Result<fori_core::Lock> {
+        let guard = fori_core::Lock::take(&ctx.repo.layout.git_dir.join("rebase-apply"), 0o666)?;
+        if let Some(state) = prior {
+            state.journal()?;
+            if load(&state.dir, "next")?.trim_ascii() != state.next.to_string().as_bytes() {
+                return Err(bad());
+            }
+        }
+        Ok(guard)
+    }
     pub(super) fn finish(self) -> Result<()> {
-        fs::remove_dir_all(&self.dir).map_err(|e| Error::io("finish am", self.dir, e))
+        // Never recursively remove a peer's lock, including a new file
+        // created after this snapshot. A nonempty directory is an error.
+        for path in self.journal()? {
+            fs::remove_file(&path).map_err(|e| Error::io("remove am state", path, e))?;
+        }
+        fs::remove_dir(&self.dir).map_err(|e| Error::io("finish am", self.dir, e))
     }
 }

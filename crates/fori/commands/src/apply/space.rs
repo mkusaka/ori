@@ -69,7 +69,12 @@ impl Style {
     }
     pub(crate) fn highlights(self, line: &[u8]) -> (usize, usize, bool) {
         let body = if self.has(CR) { line.strip_suffix(b"\r").unwrap_or(line) } else { line };
-        let content = if self.has(EOL) { body.trim_ascii_end() } else { body };
+        let content = if self.has(EOL) {
+            let len = body.iter().rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n')).map_or(0, |n| n + 1);
+            body.get(..len).unwrap_or_default()
+        } else {
+            body
+        };
         let mut spaces = 0usize;
         let mut bad = 0usize;
         for (at, byte) in content.iter().enumerate() {
@@ -93,7 +98,7 @@ impl Style {
         }
         (bad, content.len(), body.len() != line.len())
     }
-    pub(super) fn describe(self, line: &[u8], crlf: bool) -> String {
+    pub(crate) fn describe(self, line: &[u8], crlf: bool) -> String {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         let body = if crlf || self.has(CR) { body.strip_suffix(b"\r").unwrap_or(body) } else { body };
         let trimmed = if self.has(EOL) { body.trim_ascii_end() } else { body };
@@ -117,7 +122,10 @@ impl Style {
         }
         errors.join(", ")
     }
-    pub(super) fn symlink(self) -> Self {
+    pub(crate) fn incomplete(self) -> bool {
+        self.has(INCOMPLETE)
+    }
+    pub(crate) fn symlink(self) -> Self {
         Self { mask: self.mask & !INCOMPLETE, ..self }
     }
     pub(crate) fn eof(self) -> bool {

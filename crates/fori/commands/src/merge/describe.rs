@@ -8,7 +8,7 @@ use std::io::Write;
 /// MERGE_HEAD retains the unpeeled tag, while the second parent must be
 /// the commit it names. The two IDs differ even for an unsigned tag.
 pub(super) struct Source<H: HashKind> {
-    pub head: Id<H>,
+    pub heads: Vec<Id<H>>,
     pub parent: Id<H>,
     pub signed_tag: Option<Vec<u8>>,
     signature_at: Option<usize>,
@@ -203,5 +203,5 @@ pub(super) fn describe<H: HashKind>(
     if opts.squash {
         title.clear();
     }
-    Ok((Source { head: source.id, parent: next, signed_tag, signature_at }, title))
+    Ok((Source { heads: vec![source.id], parent: next, signed_tag, signature_at }, title))
 }

@@ -1,5 +1,6 @@
 //! A recursive sync may inspect many manifests. Prepare replacements in
 //! memory and lock every config before publishing the first one.
+use super::children::{Check, Child};
 use super::{foreach, url};
 use crate::{
     Context,
@@ -7,7 +8,6 @@ use crate::{
     rev_parse,
 };
 use fori_core::{Error, FileMode, HashKind, Lock, Result};
-use fori_repo::Repository;
 use std::{
     collections::BTreeMap,
     fs,
@@ -58,16 +58,9 @@ impl Plan {
             edits.push((key, value));
             return Ok(());
         }
-        let repo = Repository::discover_child(&dir, &ctx.overrides)?;
-        let layout = &repo.layout;
-        if layout.worktree.as_deref() != Some(&dir)
-            || layout.format != H::FORMAT
-            || layout.git_dir != layout.common_dir
-            || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&layout.git_dir)
-        {
-            return Err(Error::invalid("unexpected submodule repository"));
-        }
-        let remote = url::default_remote(&repo)?;
+        let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
+        let layout = &session.repo.layout;
+        let remote = url::default_remote(&session.repo)?;
         if remote.is_empty() || remote.iter().any(u8::is_ascii_control) {
             return Err(Error::invalid("invalid submodule remote"));
         }
@@ -86,17 +79,7 @@ impl Plan {
         self.edits.entry(layout.git_dir.join("config")).or_default().push((remote_key, child_url.clone()));
         if self.recursive {
             let mut sink = std::io::sink();
-            let child = Context {
-                repo,
-                cwd: ctx.cwd.clone(),
-                out: &mut sink,
-                optional_locks: false,
-                overrides: ctx.overrides.clone(),
-                git_dir: None,
-                storage: Default::default(),
-                author_env: None,
-                paging: false,
-            };
+            let child = session.context(ctx.cwd.clone(), &mut sink);
             self.visit::<H>(&child, &[], Some(&child_url), depth + 1)?;
         }
         Ok(())

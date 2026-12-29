@@ -1,12 +1,14 @@
 //! Shared tree and index comparison driver. Only rename selection and aggregate
 //! output require a complete queue; raw and patch output can drain by page.
 mod batch;
+mod check;
 pub(crate) mod colour;
 mod combined;
 pub(crate) mod diff_pairs;
 mod dirstat;
 mod drivers;
 mod gitlinks;
+mod merge;
 pub(crate) mod no_index;
 pub(crate) mod options;
 mod pickaxe;
@@ -71,11 +73,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             status => Ok(status),
         };
     }
-    if let Some(pos) =
-        flags.clone().position(|arg| matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline"))
-    {
+    if let Some(pos) = flags.clone().position(|arg| {
+        matches!(arg.as_bytes(), b"--pretty" | b"--pretty=medium" | b"--pretty=oneline")
+            || arg.as_bytes().starts_with(b"--format=")
+    }) {
         let mut plain = args.to_vec();
         let format = plain.remove(pos);
+        let mut notes = Vec::new();
+        let mut paths_started = false;
+        plain.retain(|arg| {
+            paths_started |= arg == "--";
+            if !paths_started
+                && (matches!(arg.as_bytes(), b"--notes" | b"--no-notes") || arg.as_bytes().starts_with(b"--notes="))
+            {
+                notes.push(arg.clone());
+                false
+            } else {
+                true
+            }
+        });
         let (mut options, revs, paths) = Options::parse(ctx, &plain, Command::Tree)?;
         let [name] = revs.as_slice() else {
             return Err(Error::unsupported("pretty diff-tree requires a single commit"));
@@ -93,13 +109,13 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         // Only emit the heading for a commit whose path-limited diff survived.
         if header && !changes.is_empty() {
             let oneline = format == "--pretty=oneline";
-            let show = [
-                OsString::from("-s"),
-                OsString::from("--no-notes"),
-                OsString::from("--no-abbrev-commit"),
-                format,
-                std::ffi::OsStr::from_bytes(name).to_owned(),
-            ];
+            let mut show = vec![OsString::from("-s"), OsString::from("--no-abbrev-commit")];
+            if notes.is_empty() && !format.as_bytes().starts_with(b"--format=") {
+                show.push("--no-notes".into());
+            }
+            show.extend(notes);
+            show.push(format);
+            show.push(std::ffi::OsStr::from_bytes(name).to_owned());
             let result = crate::log::show(ctx, &show)?;
             if !matches!(result, ExitStatus::Success) {
                 return Ok(result);
@@ -121,6 +137,16 @@ pub(crate) fn index(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStat
 }
 
 pub(crate) fn diff(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    match diff_inner(ctx, args) {
+        Err(error) if matches!(error.reason(),fori_core::Reason::Invalid(msg) if msg.starts_with("invalid regex given to -I:")) =>
+        {
+            eprintln!("error: {error}");
+            Ok(ExitStatus::Usage)
+        }
+        result => result,
+    }
+}
+fn diff_inner(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     if let Some(status) = no_index::repository(ctx, args)? {
         return Ok(status);
     }
@@ -183,6 +209,16 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
         args
     };
     let (opts, revs, paths) = Options::parse(ctx, args, command)?;
+    if command == Command::Tree
+        && (opts.combined_tree || opts.separate)
+        && let [name] = revs.as_slice()
+        && !name.windows(2).any(|w| w == b"..")
+    {
+        return match ctx.repo.layout.format {
+            Format::Sha1 => merge::show::<Sha1>(ctx, opts, paths, name),
+            Format::Sha256 => merge::show::<Sha256>(ctx, opts, paths, name),
+        };
+    }
     if command == Command::Diff && revs.len() >= 3 {
         let [result, left, right] = revs.as_slice() else {
             return Err(Error::unsupported("octopus combined diff"));
@@ -191,7 +227,6 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             || opts.cached
             || opts.reverse
             || opts.exit
-            || opts.summary()
             || opts.pickaxe.is_some()
             || opts.words.is_some()
             || opts.colour.enabled()
@@ -209,7 +244,9 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
     }
     // A later child can refuse. Keep recursive output private and skip the
     // optional index refresh until every nested comparison has succeeded.
-    let mut buffered = (dest.is_some() || opts.patch && opts.submodule == options::Submodule::Diff).then(Vec::new);
+    let mut buffered =
+        (dest.is_some() || !opts.line_prefix.is_empty() || opts.patch && opts.submodule == options::Submodule::Diff)
+            .then(Vec::new);
     let status = match ctx.repo.layout.format {
         Format::Sha1 => compare::<Sha1>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
         Format::Sha256 => compare::<Sha256>(ctx, command, &opts, &revs, &paths, buffered.as_mut()),
@@ -228,9 +265,10 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], command: Command) -> Resul
             if !file.metadata().map_err(output_error)?.is_file() {
                 return Err(Error::invalid("expected regular diff output file"));
             }
-            file.set_len(0).and_then(|()| file.write_all(&bytes)).map_err(output_error)?;
+            file.set_len(0).map_err(output_error)?;
+            opts.write_output(&mut file, &bytes)?;
         } else {
-            ctx.out.write_all(&bytes).map_err(output_error)?;
+            opts.write_output(ctx.out, &bytes)?;
         }
     }
     Ok(status)
@@ -273,6 +311,8 @@ impl<H: HashKind> Output<'_, H> {
         if self.opts.detection == Detection::Off
             && !self.opts.summary()
             && self.opts.drivers.is_none()
+            && !self.opts.moved.active()
+            && !self.opts.pickaxe_all
             && !(self.opts.patch && self.opts.names != Names::None)
             && self.queue.pairs.len() >= 64
         {
@@ -296,6 +336,12 @@ impl<H: HashKind> Output<'_, H> {
             }
             result => result?,
         };
+        if opts.pickaxe_all && !self.render.picked {
+            self.render = Render::default();
+            self.queue.clear();
+            return Ok(());
+        }
+        self.render.finish_patch(opts);
         if (changed || opts.pickaxe.is_none())
             && let Some(id) = self.header.take()
         {
@@ -504,6 +550,7 @@ fn compare<H: HashKind>(
     }
     output.flush().map_err(after_fetch)?;
     let changed = output.changed;
+    let checked = output.render.check_failed;
     drop(output);
     // A status preview uses the same renderer but must not refresh. Only
     // publish a validated stat plan after all diff drivers have succeeded.
@@ -522,7 +569,13 @@ fn compare<H: HashKind>(
     if let Some(drivers) = &opts.drivers {
         drivers.publish(ctx);
     }
-    Ok(if opts.exit && changed { ExitStatus::Failure } else { ExitStatus::Success })
+    Ok(if checked {
+        ExitStatus::Code(2 + u8::from(opts.exit && changed))
+    } else if opts.exit && changed {
+        ExitStatus::Failure
+    } else {
+        ExitStatus::Success
+    })
 }
 
 pub(crate) struct LogDiff {
@@ -552,6 +605,9 @@ impl LogDiff {
         self
     }
 
+    pub(crate) fn stat_indent(&mut self, width: usize) {
+        self.opts.stat_indent = width;
+    }
     pub(crate) fn stat_patch(&self) -> bool {
         self.opts.stat && self.opts.patch
     }
@@ -637,7 +693,7 @@ impl LogDiff {
         let tree = revision::tree(&store, resolve(result)?, &mut Vec::new())?;
         let mut patch = Vec::new();
         self.combined(&store, minimum, tree, || parents.into_iter(), &mut patch)?;
-        ctx.out.write_all(&patch).map_err(output_error)?;
+        self.opts.write_output(ctx.out, &patch)?;
         Ok(ExitStatus::Success)
     }
     /// A combined diff includes only paths changed against every parent.
@@ -711,6 +767,8 @@ impl LogDiff {
                 patch: false,
                 names: Names::None,
                 pickaxe: None,
+                ignored: self.opts.ignored.clone(),
+                line_prefix: Vec::new(),
                 drivers: None,
                 words: None,
                 whitespace: None,
@@ -741,8 +799,14 @@ impl LogDiff {
         }
         for (pair, other) in candidates.pairs.iter().zip(second) {
             let path = queue::name(&candidates.paths, pair.path.clone())?;
-            combined::Combined { path, parents: [pair.old, other], result: pair.new, work: None }
-                .render(store, &self.opts, self.high, minimum, false, out)?;
+            combined::Combined { path, parents: [pair.old, other], result: pair.new, work: None }.render(
+                store,
+                &self.opts,
+                self.high,
+                minimum,
+                self.opts.combined_tree && self.opts.abbrev.is_none(),
+                out,
+            )?;
         }
         Ok(())
     }
@@ -790,6 +854,9 @@ impl LogDiff {
             q.pairs.push(selected);
         } else {
             tree_to_tree_with_limit(trees, before, Some(tree), self.opts.max_depth, |c| output.push(c))?;
+        }
+        if trees.single && !output.changed && self.opts.bodies() && !output.queue.pairs.is_empty() {
+            output.batches.reader = trees.take_reader()?;
         }
         output.flush()?;
         Ok(output.changed)

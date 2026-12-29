@@ -10,6 +10,7 @@ mod archive;
 mod backfill;
 mod bisect;
 mod blame;
+mod bounded;
 mod branch;
 mod bugreport;
 mod bundle;
@@ -217,6 +218,7 @@ impl Context<'_> {
             &StoreOptions {
                 alternates: layout.alternates.clone(),
                 compression: Some(opts.loose_compression),
+                fsync_method: opts.fsync_method,
                 fsync_loose: opts.fsync_loose,
                 shared_repository: opts.shared_repository,
                 delta_cache_bytes: opts.delta_cache_bytes,
@@ -349,7 +351,7 @@ const COMMANDS: &[(&[u8], Needs)] = commands![
     (b"write-tree", write_tree::run),
     (b"mktag", mktag::run),
     (b"mktree", mktree::run),
-    (b"shortlog", shortlog::run),
+    (b"shortlog", shortlog::run, RepositoryIfThere(shortlog::standalone)),
     (b"quiltimport", quiltimport::run),
     (b"request-pull", request_pull::run),
     (b"stripspace", stripspace::run, RepositoryIfThere(stripspace::standalone)),

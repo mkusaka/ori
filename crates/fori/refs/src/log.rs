@@ -211,13 +211,13 @@ impl<H: HashKind> Files<H> {
         if advance {
             writeln!(hold, "{}", previous.hex().as_str()).map_err(|e| Error::io("write reference", &reference, e))?;
             crate::publish::adjust(hold.file(), &reference, self.shared)?;
-            if self.sync {
-                fori_core::fsync(hold.file()).map_err(|e| Error::io("sync reference", &reference, e))?;
+            if let Some(method) = self.sync {
+                fori_core::fsync_with(hold.file(), method).map_err(|e| Error::io("sync reference", &reference, e))?;
             }
         }
         let hold = hold.close()?;
-        if self.sync {
-            fori_core::fsync(output.file()).map_err(|e| Error::io("sync reflog", &path, e))?;
+        if let Some(method) = self.sync {
+            fori_core::fsync_with(output.file(), method).map_err(|e| Error::io("sync reflog", &path, e))?;
         }
         output.commit()?;
         crate::published();

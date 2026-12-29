@@ -38,6 +38,51 @@ def measure(repo, args, src, dst):
     return {"wall_ms": duration / 1e6, "peak_rss_kib": resources.ru_maxrss}
 
 
+def spill_check(root, git, fori, count):
+    """Check old and recent marks and pack entries, outside the speed comparison."""
+    repo = root / f"spill-{count}"
+    subprocess.run([git, "init", "-q", "--bare", "-b", "main", repo], check=True)
+    source = root / "blobs"
+    output = root / "queries"
+    wanted = {}
+    with source.open("wb") as stream:
+        stream.write(b"feature done\n")
+        for n in range(1, count + 1):
+            stream.write(f"blob\nmark :{n}\ndata 8\n{n:08x}\n".encode())
+        expected = bytearray()
+        for n in (1, count // 2, count - 1, count):
+            data = f"{n:08x}".encode()
+            oid = subprocess.check_output(
+                [git, "hash-object", "--stdin"], input=data, cwd=repo
+            ).strip()
+            wanted[n] = oid
+            stream.write(f"get-mark :{n}\ncat-blob :{n}\n".encode())
+            expected.extend(oid + b"\n" + oid + b" blob 8\n" + data + b"\n")
+        stream.write(b"done\n")
+    sample = measure(
+        repo, [fori, "fast-import", "--quiet", "--export-marks=marks"], source, output
+    )
+    if output.read_bytes() != expected:
+        raise ValueError("incorrect historical mark or blob")
+    seen = 0
+    with (repo / "marks").open("rb") as marks:
+        for seen, row in enumerate(marks, 1):
+            if seen in wanted and row != f":{seen} ".encode() + wanted[seen] + b"\n":
+                raise ValueError("incorrect exported mark")
+    if seen != count:
+        raise ValueError("wrong mark count")
+    packs = repo / "objects" / "pack"
+    (pack,) = packs.glob("*.pack")
+    if any(packs.glob("*.keep")):
+        raise ValueError("leaked keep")
+    with pack.open("rb") as f:
+        header = f.read(12)
+    if header[:4] != b"PACK" or int.from_bytes(header[8:], "big") != count:
+        raise ValueError("wrong pack object count")
+    subprocess.run([git, "verify-pack", pack.with_suffix(".idx")], cwd=repo, check=True)
+    return dict(operation="spill", program="fori", blobs=count, **sample)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--upstream", required=True, type=Path)
@@ -53,7 +98,8 @@ def main():
     if args.runs < 1:
         parser.error("need at least one run")
     git = args.upstream.resolve(strict=True)
-    programs = [("upstream", git), ("fori", args.fori.resolve(strict=True))]
+    fori = args.fori.resolve(strict=True)
+    programs = [("upstream", git), ("fori", fori)]
     results = {(op, label): [] for op in ("import", "export") for label, _ in programs}
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -105,9 +151,10 @@ def main():
                     digest = hashlib.file_digest(f, "sha256").hexdigest()
                 if expected.setdefault("export", digest) != digest:
                     raise ValueError("different export bytes")
-    if args.smoke:
-        print("12 commits: fsck, HEAD and export bytes matched")
-        return
+        if args.smoke:
+            spill_check(root, git, fori, 12)
+            print("12 commits + 12 blobs: fsck, HEAD, export, marks, queries, pack OK")
+            return
     for op in ("import", "export"):
         medians = {}
         for label, _ in programs:
@@ -132,8 +179,17 @@ def main():
                     operation=op,
                     speedup=medians["upstream"]["wall_ms"] / medians["fori"]["wall_ms"],
                 )
-            )
+            ),
+            flush=True,
         )
+
+    # Cross one and eight production-sized batches. Keep speed results visible
+    # even if the separate large-stream checks fail or the job times out.
+    for blobs in ((1 << 18) + 1, (1 << 21) + 1):
+        with tempfile.TemporaryDirectory() as tmp:
+            os.environ["HOME"] = tmp
+            result = spill_check(Path(tmp), git, fori, blobs)
+            print(json.dumps(result), flush=True)
 
 
 if __name__ == "__main__":

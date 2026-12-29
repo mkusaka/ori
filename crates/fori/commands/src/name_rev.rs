@@ -4,13 +4,14 @@ use fori_history::{History, Peel, Position, Tag, peel};
 use fori_repo::Pattern;
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::os::unix::ffi::OsStrExt;
 
 #[derive(Default)]
 struct Options<'a> {
     tags: bool,
     name_only: bool,
+    annotate: bool,
     always: bool,
     no_undefined: bool,
     peel: bool,
@@ -29,6 +30,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 break;
             }
             b"--tags" => o.tags = true,
+            b"--annotate-stdin" => o.annotate = true,
             b"--name-only" => o.name_only = true,
             b"--always" => o.always = true,
             b"--no-undefined" => o.no_undefined = true,
@@ -51,7 +53,10 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ => o.args.push(arg),
         }
     }
-    if o.args.is_empty() {
+    if o.annotate && !o.args.is_empty() {
+        return Ok(ExitStatus::Usage);
+    }
+    if !o.annotate && o.args.is_empty() {
         return Ok(ExitStatus::Success);
     }
     match ctx.repo.layout.format {
@@ -165,6 +170,66 @@ fn matches(pattern: &Pattern, reference: &[u8]) -> Option<bool> {
     None
 }
 
+// Only contiguous, full-width lowercase hex words are candidates. Carry
+// one partial word between reads, not an arbitrarily long input line.
+fn annotate<H: HashKind>(
+    out: &mut dyn Write,
+    only: bool,
+    mut describe: impl FnMut(Id<H>, &mut Vec<u8>) -> Result<()>,
+) -> Result<()> {
+    let width = Id::<H>::null().hex().as_bytes().len();
+    let mut input = std::io::stdin().lock();
+    let mut word = Vec::with_capacity(width);
+    let mut long = false;
+    let mut name = Vec::new();
+    let mut output = Vec::new();
+    loop {
+        let bytes = input.fill_buf().map_err(|e| Error::io("read", "stdin", e))?;
+        output.clear();
+        for byte in bytes.iter().copied().map(Some).chain(bytes.is_empty().then_some(None)) {
+            if let Some(c @ (b'0'..=b'9' | b'a'..=b'f')) = byte {
+                if word.len() == width {
+                    output.append(&mut word);
+                    long = true;
+                }
+                if long {
+                    output.push(c);
+                } else {
+                    word.push(c);
+                }
+                continue;
+            }
+            long = false;
+            name.clear();
+            if word.len() == width
+                && let Some(id) = Id::from_hex(&word)
+            {
+                describe(id, &mut name)?;
+            }
+            if name.is_empty() || !only {
+                output.extend_from_slice(&word);
+            }
+            if !name.is_empty() {
+                if !only {
+                    output.extend_from_slice(b" (");
+                }
+                output.extend_from_slice(&name);
+                if !only {
+                    output.push(b')');
+                }
+            }
+            word.clear();
+            output.extend(byte);
+        }
+        out.write_all(&output).map_err(output_error)?;
+        let n = bytes.len();
+        if n == 0 {
+            return Ok(());
+        }
+        input.consume(n);
+    }
+}
+
 fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &store)?;
@@ -212,6 +277,21 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, o: Options<'_>) -> Result<ExitSta
     tips.sort_by_key(|t| (!t.tag, t.date));
     let mut merges = Vec::new();
     let names = trace(&mut history, &tips, &mut merges)?;
+    if o.annotate {
+        let mut exact = HashMap::new();
+        for tip in &tips {
+            exact.entry(tip.object).or_insert(tip.name.as_slice());
+        }
+        annotate::<H>(ctx.out, o.name_only, |id, out| {
+            if let Some(route) = history.known_position(id).and_then(|p| names.get(&p)) {
+                render(out, *route, &tips, &merges)?;
+            } else if let Some(name) = exact.get(&id) {
+                out.extend_from_slice(name);
+            }
+            Ok(())
+        })?;
+        return Ok(ExitStatus::Success);
+    }
     let mut line = Vec::new();
     for arg in o.args {
         let rev = match revision::resolve::<H>(ctx, arg) {

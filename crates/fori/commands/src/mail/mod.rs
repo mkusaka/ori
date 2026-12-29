@@ -1,6 +1,6 @@
 mod info;
 pub(crate) use info::Mail;
-pub(crate) use split::messages;
+pub(crate) use split::{maildir_paths, messages};
 mod mime;
 mod split;
 

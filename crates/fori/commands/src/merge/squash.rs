@@ -13,10 +13,10 @@ pub(super) fn message<H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
     old: Id<H>,
-    new: Id<H>,
+    new: &[Id<H>],
 ) -> Result<Vec<u8>> {
     let mut graph = ranges::history(ctx, store)?;
-    let mut walk = graph.excluding(&[new], &[old], Default::default())?;
+    let mut walk = graph.excluding(new, &[old], Default::default())?;
     let mut page = Page::default();
     let mut out = b"Squashed commit of the following:\n".to_vec();
     let format = pretty::Format { date: b"default".to_vec(), ..Default::default() };

@@ -13,7 +13,7 @@ use std::{
     borrow::Cow,
     env,
     ffi::{OsStr, OsString},
-    os::unix::ffi::OsStrExt,
+    os::unix::ffi::{OsStrExt, OsStringExt},
     path::PathBuf,
 };
 
@@ -63,15 +63,13 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
         Some(file) => file.path,
         None => ctx.layout.ok_or_else(|| Error::invalid("not in a git directory"))?.common_dir.join("config"),
     };
-    if action == Action::Edit {
-        editor::edit_config(ctx.config, ctx.cwd, &path)?;
-        return Ok(ExitStatus::Success);
-    }
-    let Some(&key) = args.operands.first() else { return Ok(ExitStatus::Usage) };
+    let key = args.operands.first().copied().unwrap_or_default();
     let other = args.operands.get(1).copied();
     let value;
-    let request = match action {
-        Action::Rename | Action::Remove => Request::Section { old: key, new: other },
+    let transition = match action {
+        Action::Edit => edit::Transition::Editor,
+        _ if args.operands.is_empty() => return Ok(ExitStatus::Usage),
+        Action::Rename | Action::Remove => edit::Transition::Rewrite(Request::Section { old: key, new: other }),
         _ => {
             if args.color
                 && let Some(v) = other
@@ -80,12 +78,18 @@ fn execute(ctx: &mut Command<'_>, args: &[OsString]) -> Result<ExitStatus> {
                     .map_err(|_| Error::invalid(format!("cannot parse color '{}'", String::from_utf8_lossy(v))))?;
             }
             value = other.map(|v| convert(args.kind, Some(v), true)).transpose()?;
-            Request::Pair { key, value: value.as_deref(), matcher, all: args.all, append: args.append }
+            edit::Transition::Rewrite(Request::Pair {
+                key,
+                value: value.as_deref(),
+                matcher,
+                all: args.all,
+                append: args.append,
+            })
         }
     };
-    let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
     let display = path.strip_prefix(ctx.cwd).unwrap_or(&path);
-    let outcome = match edit::apply_with(&path, request, timeout, display) {
+    let outcome = match transition.execute(ctx, &path, display) {
+        Err(e) if action == Action::Edit => return Err(e),
         Ok(outcome) => outcome,
         Err(e) if matches!(e.reason(), fori_core::Reason::Locked(_)) => {
             eprintln!("error: could not lock config file {}: File exists", display.display());
@@ -279,11 +283,8 @@ fn convert(kind: Option<args::Kind>, input: Option<&[u8]>, write: bool) -> Resul
     match kind {
         None => return Ok(Cow::Borrowed(value)),
         Some(Kind::Path) => {
-            if !write && let Some(rest) = value.strip_prefix(b"~/") {
-                let home = env::var_os("HOME").ok_or_else(|| {
-                    Error::invalid(format!("failed to expand user dir in: '{}'", String::from_utf8_lossy(value)))
-                })?;
-                return Ok(Cow::Owned([home.as_bytes(), b"/", rest].concat()));
+            if !write && value.starts_with(b"~") {
+                return Ok(Cow::Owned(fori_repo::Config::expand_path(value)?.into_os_string().into_vec()));
             }
             return Ok(Cow::Borrowed(value));
         }

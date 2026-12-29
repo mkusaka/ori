@@ -28,15 +28,20 @@ impl Action {
     }
 }
 
-pub(crate) struct Update<'a, H: HashKind> {
+pub(crate) struct Mapping {
+    force: bool,
+}
+
+pub(crate) type Mapped<'a, H> = Update<'a, H, Mapping>;
+pub(crate) type Decided<'a, H> = Update<'a, H, Action>;
+
+pub(crate) struct Update<'a, H: HashKind, State> {
     pub source: &'a [u8],
     pub dest: Option<RefName<'a>>,
     pub old: Option<Id<H>>,
     pub new: Id<H>,
     pub entry: Entry,
-    pub action: Action,
-    pub failed: bool,
-    pub(crate) force: bool,
+    pub action: State,
 }
 
 pub(crate) fn prepare<'a, H: HashKind>(
@@ -45,7 +50,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
     plan: &'a Plan<'_, H>,
     force: bool,
     update_head: bool,
-) -> Result<Vec<Update<'a, H>>> {
+) -> Result<Vec<Mapped<'a, H>>> {
     let layout = &ctx.repo.layout;
     let mut targets = Vec::new();
     let mut rows = Vec::with_capacity(plan.rows.len());
@@ -88,9 +93,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
             old: None,
             new: row.id,
             entry: row.entry,
-            action: Action::New,
-            failed: false,
-            force: force || row.force,
+            action: Mapping { force: force || row.force },
         });
     }
     let mut page = RefPage::default();
@@ -113,7 +116,7 @@ pub(crate) fn prepare<'a, H: HashKind>(
     Ok(rows)
 }
 
-impl<H: HashKind> Update<'_, H> {
+impl<H: HashKind> Mapped<'_, H> {
     pub(crate) fn virtual_tree(&self, empty: Id<H>) -> bool {
         self.dest.is_none() && self.new == empty && Id::<H>::from_hex(self.source) == Some(empty)
     }
@@ -138,7 +141,7 @@ impl<H: HashKind> Update<'_, H> {
             return Ok(Action::Same);
         }
         if dest.as_bytes().starts_with(b"refs/tags/") {
-            return Ok(if self.force { Action::Tag } else { Action::Reject });
+            return Ok(if self.action.force { Action::Tag } else { Action::Reject });
         }
         if kind != ObjectKind::Commit || store.header(&old)?.0 != ObjectKind::Commit {
             return Ok(Action::New);
@@ -146,45 +149,52 @@ impl<H: HashKind> Update<'_, H> {
         if history.is_ancestor(old, self.new)? {
             return Ok(Action::Advance);
         }
-        Ok(if self.force { Action::Replace } else { Action::Reject })
+        Ok(if self.action.force { Action::Replace } else { Action::Reject })
     }
 }
 
-pub(crate) fn decide<H: HashKind>(
+pub(crate) fn decide<'a, H: HashKind>(
     ctx: &Context<'_>,
     store: &ObjectStore<H>,
-    rows: &mut [Update<'_, H>],
+    rows: Vec<Mapped<'a, H>>,
     empty_tree: Id<H>,
-) -> Result<bool> {
+) -> Result<Vec<Decided<'a, H>>> {
     let mut history = ranges::history(ctx, store)?;
-    let mut rejected = false;
     let mut scratch = Vec::new();
-    for row in rows {
-        if row.virtual_tree(empty_tree) {
-            row.action = Action::New;
-            row.entry = Entry::Other;
-            continue;
-        }
-        row.action = row.decide(&mut history, store)?;
-        if row.entry == Entry::Merge
-            && !row.source.starts_with(b"refs/heads/")
-            && fori_history::peel(store, row.new, fori_history::Peel::Tags, &mut scratch)?.1 != ObjectKind::Commit
-        {
-            row.entry = Entry::Other;
-        }
-        rejected |= row.action == Action::Reject;
-    }
-    Ok(rejected)
+    rows.into_iter()
+        .map(|mut row| {
+            let action = if row.virtual_tree(empty_tree) {
+                row.entry = Entry::Other;
+                Action::New
+            } else {
+                row.decide(&mut history, store)?
+            };
+            if row.entry == Entry::Merge
+                && !row.source.starts_with(b"refs/heads/")
+                && fori_history::peel(store, row.new, fori_history::Peel::Tags, &mut scratch)?.1 != ObjectKind::Commit
+            {
+                row.entry = Entry::Other;
+            }
+            let Update { source, dest, old, new, entry, .. } = row;
+            Ok(Decided { source, dest, old, new, entry, action })
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Publication {
+    Atomic,
+    Each,
+    DryRun,
 }
 
 pub(crate) fn publish<H: HashKind>(
     ctx: &Context<'_>,
     refs: &dyn RefStore<H>,
     prefix: &[u8],
-    rows: &[Update<'_, H>],
+    rows: &[Decided<'_, H>],
     deletions: &[Edit<'_, H>],
-    dry_run: bool,
-    atomic: bool,
+    mode: Publication,
 ) -> Result<Vec<fori_refs::Rejection>> {
     let message = |detail: &[u8]| [prefix, b": ", detail].concat();
     let head = message(b"storing head");
@@ -194,7 +204,7 @@ pub(crate) fn publish<H: HashKind>(
     let forced = message(b"forced-update");
     let replace_tag = message(b"updating tag");
     let mut edits = Vec::new();
-    if !dry_run {
+    if mode != Publication::DryRun {
         edits.extend_from_slice(deletions);
         for row in rows {
             let Some(name) = row.dest else { continue };
@@ -217,10 +227,10 @@ pub(crate) fn publish<H: HashKind>(
         }
     }
     // Git invokes reference-transaction even for an empty fetch or a dry run.
-    if atomic || dry_run {
-        effects::refs::publish(ctx, refs, &edits, false).map(|()| Vec::new())
-    } else {
-        effects::refs::publish_partial(ctx, refs, &edits)
+    match mode {
+        Publication::Atomic => effects::refs::publish(ctx, refs, &edits, false).map(|()| Vec::new()),
+        Publication::DryRun => effects::refs::publish(ctx, refs, &[], false).map(|()| Vec::new()),
+        Publication::Each => effects::refs::publish_partial(ctx, refs, &edits),
     }
 }
 
@@ -256,10 +266,16 @@ pub(crate) fn remote_head<H: HashKind>(
     out: &mut Vec<u8>,
 ) -> Result<()> {
     let Some(branch) = head.strip_prefix(b"refs/heads/") else { return Ok(()) };
-    let prefix = [b"refs/remotes/", remote, b"/"].concat();
+    // Only a bare push mirror tracks the upstream default directly in
+    // HEAD. --mirror=fetch alone sets a refspec but not remote.*.mirror.
+    let mirror = ctx.repo.layout.worktree.is_none()
+        && std::str::from_utf8(remote)
+            .is_ok_and(|name| ctx.repo.config.boolean(&format!("remote.{name}.mirror"), false).unwrap_or(false));
+    let prefix = if mirror { b"refs/heads/".to_vec() } else { [b"refs/remotes/", remote, b"/"].concat() };
     let target = [prefix.as_slice(), branch].concat();
     let name = [prefix.as_slice(), b"HEAD"].concat();
-    let (name, target) = (RefName::qualified(&name)?, RefName::qualified(&target)?);
+    let name = if mirror { RefName::new(b"HEAD")? } else { RefName::qualified(&name)? };
+    let target = RefName::qualified(&target)?;
     if refs.read(target)?.is_some() {
         let previous = if let FollowHead::Warn(skip) = policy
             && skip != Some(branch)
@@ -270,7 +286,7 @@ pub(crate) fn remote_head<H: HashKind>(
         };
         let edit = Edit {
             name,
-            expected: if policy == FollowHead::Always { Expected::Any } else { Expected::Missing },
+            expected: if mirror || policy == FollowHead::Always { Expected::Any } else { Expected::Missing },
             change: Change::Symbolic(target),
             follow: Follow::NoDeref,
             message: b"fetch",

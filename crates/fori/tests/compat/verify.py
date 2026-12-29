@@ -158,6 +158,30 @@ def bundle_control(r):
     assert observe(r, args, raw + b'x') == raw + b'x'
 
 
+def module_control(r, blob):
+    oid = blob.decode()
+    tail = f'objects/{oid[:2]}/{oid[2:]}'
+    module = 'copy/.git/modules/group/a'
+    key = f'{module}/{tail}'
+    raw = b'blob 6\0first\n'
+    plain, packed = (zlib.compress(raw, level) for level in (0, 9))
+    assert plain != packed
+    r.write('../'+module+'/HEAD', b'ref: refs/heads/main\n')
+    path = r.write('../'+key, plain)
+    other = f'copy/.git/modules/scratch/{tail}'
+    r.write('../'+other, plain)
+    state = r.state()
+    assert state[key] == (path.stat().st_mode, ('loose', raw))
+    assert state[other][1] == plain
+    path.write_bytes(packed)
+    assert r.state()[key] == state[key] and r.state(raw=True)[key][1] == packed
+    for bad in (packed[:-1], packed+b'trailing', zlib.compress(b'blob 6\0other\n')):
+        path.write_bytes(bad)
+        assert r.state()[key][1] == bad
+    path.write_bytes(packed)
+    print('  absorbed module compression checked; wrong OID, truncated and trailing bytes stay raw')
+
+
 def check_state(r):
     seed(r)
     inode_control(r)
@@ -165,6 +189,7 @@ def check_state(r):
     head = r.setup('rev-parse','HEAD').strip()
     tree = r.setup('rev-parse','HEAD^{tree}').strip()
     blob = r.setup('rev-parse','HEAD:a').strip()
+    module_control(r, blob)
     r.setup('tag','-am','tag','v1')
     state = r.state()
     refs = state['references']

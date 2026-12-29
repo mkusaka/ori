@@ -50,7 +50,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         return super::edit::ongoing::<H>(ctx, &required("git-rebase-todo")?);
     }
     if command == b"--show-current-patch" {
-        return crate::log::show(ctx, &["REBASE_HEAD".into()]);
+        let args = ["REBASE_HEAD".into(), "--".into()];
+        fori_core::trace::builtin("show", &args);
+        return crate::log::show(ctx, &args);
     }
     let saved = read(&dir, "autostash")?.map(|v| Id::<H>::parse(v.trim_ascii_end())).transpose()?;
     if saved.is_some() {
@@ -147,30 +149,29 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             folding.push(Id::<H>::parse(line)?);
         }
     }
-    if (read(&dir, "message-squash")?.is_some() || read(&dir, "message-fixup")?.is_some())
-        && (amend.is_none() || folding.is_empty() || read(&dir, "current-fixups")?.is_none())
-    {
+    // The message files survive a resolved squash when a later pick
+    // conflicts. Only current-fixups denotes an active amendment.
+    let fixups = read(&dir, "current-fixups")?;
+    if fixups.is_some() && (folding.is_empty() || read(&dir, "message-squash")?.is_none()) {
         return Err(Error::unsupported("incomplete fixup metadata"));
     }
-    for name in [
-        "strategy",
-        "strategy_opts",
-        "gpg_sign_opt",
-        "signoff",
-        "cdate_is_adate",
-        "ignore_date",
-        "allow_rerere_autoupdate",
-    ] {
+    for name in ["gpg_sign_opt", "signoff", "cdate_is_adate", "ignore_date", "allow_rerere_autoupdate"] {
         if read(&dir, name)?.is_some() {
             return Err(Error::unsupported("saved rebase option"));
         }
     }
     let (journal, ids, completed) = Journal::resume::<H>(required("done")?, &required("git-rebase-todo")?)?;
     let updates = super::updates::Updates::prepare(ctx, &*refs, &journal, read(&dir, "update-refs")?.as_deref())?;
+    let sentinel = read(&dir, "squash-onto")?.map(|raw| Id::<H>::parse(raw.trim_ascii_end())).transpose()?;
     let mut request = Request {
         action: b"rebase",
+        root: sentinel == Some(tip),
+        strategy: crate::sequence::strategy::Strategy::load(&dir)?,
         commit_hook: super::has_hook(ctx, "post-commit")?,
         quiet: read(&dir, "quiet")?.is_some(),
+        verbose: read(&dir, "verbose")?
+            .map(|_| crate::diff_tree::LogDiff::parse(ctx, &["--stat".into()]))
+            .transpose()?,
         reapply: true,
         redundant: if read(&dir, "keep_redundant_commits")?.is_some() {
             super::Redundant::Keep
@@ -187,7 +188,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         action: Action::Pick,
         opts: Options::default(),
         minimum: revision::minimum(&ctx.repo.config, &objects)?,
-        strategy: merge::settings(&ctx.repo.config)?,
+        strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,
     };
     let skip = command == b"--skip";
@@ -229,6 +230,30 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
         if !skip && tree != base && ids.iter().any(|s| s.mode == super::fold::Mode::Merge) { Id::null() } else { tip };
     let mut chain =
         prepare(ctx, &machine, &request, Ready { tip: placeholder, tree: base }, pending, (&ids, &journal), base)?;
+    if amend.is_none()
+        && let Some(fixups) = fixups.as_deref()
+        && let Some(pick) = chain.picks.first_mut()
+        && pick.mode == super::fold::Mode::Squash
+    {
+        // A checkout obstruction reschedules the command after it has
+        // already joined the current combination message.
+        let previous = required("message-squash")?;
+        let number = fixups.split_inclusive(|b| *b == b'\n').count().saturating_add(2);
+        let (_, parts) = previous
+            .split_at_checked(
+                previous.iter().position(|&b| b == b'\n').ok_or_else(|| Error::invalid("invalid squash message"))?,
+            )
+            .ok_or_else(|| Error::invalid("invalid squash message"))?;
+        pick.plan.text = [
+            format!("# This is a combination of {number} commits.").as_bytes(),
+            parts.trim_ascii_end(),
+            format!("\n\n# This is the commit message #{number}:\n\n").as_bytes(),
+            pick.plan.text.trim_ascii_end(),
+            b"\n",
+        ]
+        .concat();
+        pick.mode = super::fold::Mode::CombinedSquash;
+    }
     merge::preflight::target(ctx, &objects, base, chain.end.tree, Some(&chain.pending))?;
     if skip {
         crate::rerere::run(ctx, &["clear".into()])?;

@@ -354,3 +354,100 @@ def blame_encoding(r):
 
 
 cases['search.blame-encoding'] = blame_encoding
+
+
+def ignored_revisions(r):
+    r.write('d/file', b'This is one long original sentence.\nunchanged\n')
+    r.setup('add', '.')
+    r.setup('commit', '-qm', 'base')
+    r.write('d/file', b'This is one long modified sentence.\nunchanged\n')
+    r.setup('commit', '-qam', 'edit')
+    rev = r.setup('rev-parse', 'HEAD').strip()
+    name = '.git-blame-ignore-revs'
+    data = b'# a comment\n  ' + rev + b' # ignore this edit\n'
+    path = r.write(name, data)
+    yield step('blame', '--porcelain', 'd/file')
+    yield step('blame', '--incremental', 'd/file')
+    for opt in ['-s', '--porcelain', '--line-porcelain', '--incremental', '-b']:
+        yield step('-c', 'blame.markIgnoredLines=true', 'blame', opt, 'd/file')
+    yield step('blame', '--no-ignore-revs-file', 'd/file')
+    yield step('blame', '--ignore-revs-file', 'absent', '--ignore-revs-file=', 'd/file')
+    yield step('blame', '--ignore-revs-file', 'absent', 'd/file')
+    yield step('blame', '--ignore-rev', 'absent', 'd/file')
+    r.cwd = r.root / 'd'
+    yield step('blame', '--line-porcelain', 'file')
+    r.cwd = r.root
+    r.setup('add', name)
+    r.setup('commit', '-qm', 'default')
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    r.setup('clone', '-q', '--bare', '--ref-format=' + refs, '.', '../bare')
+    r.setup('-C', '../bare', 'remote', 'set-url', 'origin', '../repo')
+    r.cwd = r.base / 'bare'
+    yield step('blame', '--porcelain', 'HEAD~1', '--', 'd/file')
+    r.cwd = r.root
+    r.write(name, b'invalid # broken\n')
+    yield step('blame', 'd/file')
+    yield step('-c', 'blame.ignoreRevsFile=', 'blame', 'd/file')
+    r.write(name, rev + b' # comment\x00tail\n')
+    yield step('blame', 'd/file')
+    r.setup('tag', '-am', 'inner', 'inner', 'HEAD^')
+    r.setup('tag', '-am', 'outer', 'outer', 'inner')
+    r.write(name, r.setup('rev-parse', 'outer') + b'0' * len(rev) + b'\n')
+    yield step('blame', '--porcelain', 'd/file')
+    path.unlink()
+    r.write('other', data)
+    path.symlink_to('other')
+    yield step('blame', 'd/file')
+    yield step('-c', 'blame.ignoreRevsFile=other', 'blame', 'd/file')
+    path.unlink()
+    r.write('d/file', b'This is one long modified sentence.\nunchanged\n1234567890\n')
+    r.setup('commit', '-qam', 'add')
+    r.write(name, r.setup('rev-parse', 'HEAD'))
+    yield step('-c', 'blame.markUnblamableLines=true', 'blame', 'd/file')
+    yield step('-c', 'blame.markUnblamableLines=true', 'blame', '--line-porcelain', 'd/file')
+
+
+cases['search.ignored-revisions'] = ignored_revisions
+
+
+def mapped_blame(r):
+    r.write('file', b'first\nsecond\n')
+    r.setup('add', 'file')
+    r.setup('commit', '-qm', 'base')
+    pair = b'Renamed <new@example.org> Test <test@example.org>\n'
+    r.write('custom.map', pair)
+    yield step('-c', 'mailmap.file=custom.map', 'blame', '--porcelain', 'file')
+    yield step('-c', 'mailmap.file=custom.map', 'blame', '-e', 'file')
+    r.write('.mailmap', pair)
+    yield step('blame', 'file')
+    yield step('blame', '--line-porcelain', 'file')
+
+
+cases['search.mapped-blame'] = mapped_blame
+
+
+def staged_copy(r):
+    r.write('source', b'first\nsecond\nlast\n')
+    r.setup('add', 'source')
+    r.setup('commit', '-qm', 'base')
+    r.write('middle', b'first\nsecond\nlast\n')
+    r.setup('add', 'middle')
+    r.setup('commit', '-qm', 'duplicate')
+    r.write('middle', b'first\nsecond\nthird\nlast\n')
+    r.setup('commit', '-qam', 'add a line')
+    r.write('new', b'first\nsecond\nthird\nextra\nlast\n')
+    r.setup('add', 'new')
+    # Single -C considers changed paths. Repeated -C also examines
+    # unchanged files and can follow copies back another generation.
+    yield step('blame', '-sf', '-C1', 'new')
+    yield step('blame', '-sf', '-C', '-C1', 'new')
+    yield step('blame', '-sf', '-C', '-C1', '-L1,3', 'new')
+    r.write('middle', b'replaced\n')
+    r.setup('add', 'middle')
+    yield step('blame', '-sf', '-C1', 'new')
+    r.setup('rm', '-qf', 'middle')
+    yield step('blame', '-sf', '-M1', 'new')
+    yield step('blame', '-sf', '-C', '-C1', 'new')
+
+
+cases['search.staged-copy'] = staged_copy

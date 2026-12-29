@@ -253,6 +253,12 @@ fn collect<H: HashKind>(
     opts: &Options,
     draft: Option<&mut dyn std::io::Write>,
 ) -> Result<ExitStatus> {
+    if ctx.repo.layout.worktree.is_none()
+        && ctx.repo.config.raw("core.worktree").is_some()
+        && ctx.repo.config.boolean("core.bare", false)?
+    {
+        eprintln!("warning: core.bare and core.worktree do not make sense");
+    }
     ctx.root()?;
     let layout = &ctx.repo.layout;
     let base = Snapshot::<H>::read(&layout.index_file)?;
@@ -564,6 +570,9 @@ fn collect<H: HashKind>(
     // commits publish the cache-tree and its objects; -a rolls back the
     // temporary index but leaves the staged objects. A draft collected for
     // an editor or an empty-commit diagnostic must do neither.
+    if !prepare_commit && draft.is_none() && ctx.repo.config.raw("core.splitindex").is_some() {
+        updates.force_write |= ctx.repo.config.boolean("core.splitindex", false)? != base.index.shared_base().is_some();
+    }
     if prepare_commit && base.index.conflicts().next().is_none() {
         if opts.stage_all {
             let (locked, staged) = crate::add::tracked(ctx, base)?;
@@ -789,27 +798,15 @@ fn submodule<H: HashKind>(
     if cwd.components().count() > 128 {
         return Err(Error::unsupported("submodule depth"));
     }
-    let mut repo = fori_repo::Repository::discover_child(&cwd, &ctx.overrides)?;
-    if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
-        return Err(Error::unsupported("submodule layout"));
-    }
-    repo.optional_locks = false;
-    let head = revision::head::<H>(&repo.layout)?;
+    use crate::submodule::children::{Check, Child};
+    let mut session = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, Check::Worktree("submodule layout"))?;
+    session.repo.optional_locks = false;
+    let head = revision::head::<H>(&session.repo.layout)?;
     if ignore_dirty {
         return Ok(if head.id == Some(id) { *b"S..." } else { *b"SC.." });
     }
     let mut output = std::io::sink();
-    let child = Context {
-        repo,
-        cwd,
-        overrides: ctx.overrides.clone(),
-        optional_locks: false,
-        git_dir: None,
-        out: &mut output,
-        storage: Default::default(),
-        author_env: None,
-        paging: false,
-    };
+    let child = session.context(cwd, &mut output);
     let base = Snapshot::<H>::read(&child.repo.layout.index_file)?;
     let store = child.objects()?;
     let mut modified = false;

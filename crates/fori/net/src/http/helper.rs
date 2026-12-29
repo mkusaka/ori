@@ -6,7 +6,7 @@ use fori_net::{
     http_frames::{Entity, Frames},
     http_rpc::Rpc,
 };
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, Read, Write};
 
 fn entity(input: impl Read, limit: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
@@ -19,7 +19,6 @@ fn entity(input: impl Read, limit: u64) -> io::Result<Vec<u8>> {
 
 fn run() -> io::Result<()> {
     let mut input = io::stdin().lock();
-    let mut out = io::stdout().lock();
     let mut header = [0; 2];
     input.read_exact(&mut header)?;
     let [service, version] = header;
@@ -43,15 +42,30 @@ fn run() -> io::Result<()> {
         _ => return Err(bad()),
     };
     let url = String::from_utf8(entity(&mut input, 65536)?).map_err(|_| bad())?;
+    drop(input);
+    let report = settings.report_post;
+    let buffer = settings.post_buffer;
     let mut rpc = Rpc::discover(&url, service, version, follow, settings)?;
     loop {
+        let mut out = io::stdout().lock();
+        out.write_all(&[0])?;
         let mut frames = Frames(&mut out);
         io::copy(&mut rpc, &mut frames)?;
         frames.end()?;
+        drop(out);
+        let mut input = io::stdin().lock();
         if input.fill_buf()?.is_empty() {
-            return Ok(());
+            return rpc.finish();
         }
         let request = entity(&mut input, 64 << 20)?;
+        drop(input);
+        if report && matches!(service, Service::Receive) {
+            if (request.len() as u64).saturating_add(65520) > buffer {
+                eprintln!("POST git-receive-pack (chunked)");
+            } else {
+                eprintln!("POST git-receive-pack ({} bytes)", request.len());
+            }
+        }
         rpc.exchange(request)?;
     }
 }

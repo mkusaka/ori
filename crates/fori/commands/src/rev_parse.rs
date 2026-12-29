@@ -63,6 +63,28 @@ enum Names {
     Abbrev,
 }
 
+// Git path.c: common_list. Match components without changing the caller's
+// spelling; the lock next to a file always belongs to the same directory.
+fn shared_path(name: &[u8]) -> bool {
+    let mut parts = name.strip_suffix(b".lock").unwrap_or(name).split(|&b| b == b'/').filter(|p| !p.is_empty());
+    let top = parts.next();
+    let next = parts.next();
+    match (top, next) {
+        (Some(b"config" | b"gc.pid" | b"packed-refs" | b"shallow"), None) => true,
+        (Some(b"info"), Some(b"sparse-checkout")) | (Some(b"logs"), Some(b"HEAD")) => false,
+        (Some(b"refs"), sub) => !matches!(sub, Some(b"bisect" | b"rewritten" | b"worktree")),
+        (Some(b"logs"), Some(b"refs")) => !matches!(parts.next(), Some(b"bisect" | b"rewritten" | b"worktree")),
+        (
+            Some(
+                b"branches" | b"common" | b"hooks" | b"info" | b"logs" | b"lost-found" | b"objects" | b"remotes"
+                | b"worktrees" | b"rr-cache" | b"svn",
+            ),
+            _,
+        ) => true,
+        _ => false,
+    }
+}
+
 pub(super) fn relative(cwd: &Path, target: &Path) -> Vec<u8> {
     let mut result = Vec::new();
     for parent in cwd.ancestors() {
@@ -213,25 +235,41 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     }
                     continue;
                 }
+                let common = std::env::var_os("GIT_COMMON_DIR");
+                if Path::new(path) == Path::new("info/grafts")
+                    && let Some(grafts) = std::env::var_os("GIT_GRAFT_FILE")
+                {
+                    let base = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
+                    let target = base.join(&grafts);
+                    if absolute.unwrap_or(Path::new(&grafts).is_absolute()) {
+                        line(target.as_os_str().as_bytes());
+                    } else {
+                        line(&relative(&ctx.cwd, &target));
+                    }
+                    continue;
+                }
                 let target = match path.as_bytes() {
                     b"index" => layout.index_file.clone(),
                     b"objects" => layout.objects_dir.clone(),
                     p if p.starts_with(b"objects/") => layout
                         .objects_dir
                         .join(std::ffi::OsStr::from_bytes(p.strip_prefix(b"objects/").unwrap_or_default())),
-                    _ if layout.git_dir == layout.common_dir
-                        || matches!(path.as_bytes(), b"HEAD" | b"logs/HEAD" | b"MERGE_HEAD" | b"COMMIT_EDITMSG") =>
-                    {
-                        layout.git_dir.join(path)
-                    }
-                    _ => return Err(Error::unsupported("linked worktree git path")),
+                    _ if shared_path(path.as_bytes()) => layout.common_dir.join(path),
+                    _ => layout.git_dir.join(path),
                 };
                 // Linked worktrees resolve the gitfile before constructing
                 // paths. Only an explicit relative format rebases them.
-                if absolute.unwrap_or(layout.git_dir != layout.common_dir) {
+                let linked = layout.git_dir != layout.common_dir && common.is_none();
+                let absolute_common =
+                    common.as_ref().is_some_and(|dir| Path::new(dir).is_absolute()) && shared_path(path.as_bytes());
+                if absolute.unwrap_or(linked || absolute_common) {
                     line(target.as_os_str().as_bytes());
                 } else {
-                    line(&relative(&ctx.cwd, &target));
+                    let mut result = relative(&ctx.cwd, &target);
+                    if path.as_bytes().ends_with(b"/") && !result.ends_with(b"/") {
+                        result.push(b'/');
+                    }
+                    line(&result);
                 }
             }
             bytes if bytes == b"--short" || bytes.starts_with(b"--short=") => {
@@ -388,7 +426,16 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     names,
                     Hint::Any,
                     !quiet,
-                ) {
+                )
+                .or_else(|err| {
+                    if short.is_some() || names != Names::Id || !matches!(err.reason(), fori_core::Reason::Missing(_)) {
+                        return Err(err);
+                    }
+                    match ctx.repo.layout.format {
+                        Format::Sha1 => cached_ancestor::<Sha1>(ctx, spec, err, verify),
+                        Format::Sha256 => cached_ancestor::<Sha256>(ctx, spec, err, verify),
+                    }
+                }) {
                     Ok(value) => value,
                     Err(e) if verify && matches!(e.reason(), fori_core::Reason::Invalid(_)) => {
                         // Prompt clients need the preceding repository facts even
@@ -634,6 +681,58 @@ fn matching<H: HashKind>(ctx: &Context<'_>, prefix: &[u8], line: &mut impl FnMut
     }
     Ok(())
 }
+// Only rev-parse's display path may recover a missing intermediate commit
+// from a stale graph. Keep the shared resolver strict for mutating callers.
+fn cached_ancestor<H: HashKind>(ctx: &Context<'_>, spec: &[u8], err: Error, verify: bool) -> Result<Vec<u8>> {
+    let fori_core::Reason::Missing(missing) = err.reason() else { return Err(err) };
+    let Some(at) = spec.iter().position(|b| matches!(b, b'~' | b'^')) else { return Err(err) };
+    let (base, suffix) = spec.split_at(at);
+    let depth = if suffix.iter().all(|&b| b == b'^') {
+        suffix.len()
+    } else if let Some(digits) = suffix.strip_prefix(b"~")
+        && !digits.is_empty()
+        && digits.iter().all(u8::is_ascii_digit)
+    {
+        revision::number(digits)?
+    } else {
+        return Err(err);
+    };
+    let store = ctx.objects::<H>()?;
+    let mut history = crate::ranges::history(ctx, &store)?;
+    if !history.graph().is_some_and(fori_history::Graph::verify_checksums) {
+        return Err(err);
+    }
+    let tip = revision::resolve::<H>(ctx, base)?.id;
+    let mut pos = history.position(tip)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut recovered = false;
+    for _ in 0..depth {
+        if !seen.insert(pos) {
+            return Err(err);
+        }
+        let id = history.id(pos)?;
+        let Some(&next) = history.get(pos)?.parents.first() else { return Err(err) };
+        if id.hex().as_bytes() == missing.as_bytes() {
+            recovered = true;
+            if let Some(value) = ctx.repo.local_env("GIT_COMMIT_GRAPH_PARANOIA")
+                && fori_repo::config_boolean(Some(value.as_encoded_bytes()))?
+            {
+                // Without --verify, Git also retries the argument as a
+                // revision before diagnosing a possible pathname.
+                for _ in 0..if verify { 1 } else { 2 } {
+                    eprintln!("error: commit {id} exists in commit-graph but not in the object database");
+                }
+                return Err(Error::invalid("Needed a single revision"));
+            }
+        }
+        pos = next;
+    }
+    if !recovered {
+        return Err(err);
+    }
+    Ok(history.id(pos)?.hex().as_bytes().to_vec())
+}
+
 fn resolve(
     ctx: &Context<'_>,
     spec: &[u8],

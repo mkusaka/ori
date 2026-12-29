@@ -37,7 +37,21 @@ fn field(out: &mut impl Write, key: &[u8], value: &[u8]) -> io::Result<()> {
     write!(out, "{:04x}", len + 4)?;
     out.write_all(key)?;
     out.write_all(value)?;
-    out.write_all(b"\n")
+    out.write_all(b"\n")?;
+    if fori_core::trace::packet_sink().is_some() {
+        trace(true, &[key, value, b"\n"].concat());
+    }
+    Ok(())
+}
+fn trace(outgoing: bool, bytes: &[u8]) {
+    if let Some(send) = fori_core::trace::packet_sink() {
+        fori_core::trace::with_packet_identity("git", || send(outgoing, bytes));
+    }
+}
+fn marker(out: &mut impl Write) -> io::Result<()> {
+    out.write_all(b"0000")?;
+    trace(true, b"0000");
+    Ok(())
 }
 fn protocol() -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, "invalid filter protocol")
@@ -47,7 +61,9 @@ fn send(out: &mut impl Write, data: &[u8]) -> io::Result<()> {
         return Err(protocol());
     }
     write!(out, "{:04x}", data.len() + 4)?;
-    out.write_all(data)
+    out.write_all(data)?;
+    trace(true, data);
+    Ok(())
 }
 fn packet(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
     let mut header = [0; 4];
@@ -57,6 +73,7 @@ fn packet(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
         .try_fold(0usize, |n, &b| char::from(b).to_digit(16).map(|x| n * 16 + x as usize))
         .ok_or_else(protocol)?;
     if len == 0 {
+        trace(false, b"0000");
         return Ok(false);
     }
     let size = len.checked_sub(4).filter(|n| *n <= PAYLOAD).ok_or_else(protocol)?;
@@ -64,6 +81,7 @@ fn packet(input: &mut impl Read, buf: &mut Vec<u8>) -> io::Result<bool> {
     buf.try_reserve(size).map_err(io::Error::other)?;
     buf.resize(start + size, 0);
     input.read_exact(&mut buf[start..])?;
+    trace(false, &buf[start..]);
     Ok(true)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -76,6 +94,7 @@ enum Status {
 }
 struct Process {
     child: Child,
+    trace: Option<fori_core::trace::Child>,
     input: Option<fori_core::child::ChildInput>,
     output: BufReader<ChildStdout>,
     line: Vec<u8>,
@@ -85,7 +104,10 @@ struct Process {
 impl Drop for Process {
     fn drop(&mut self) {
         self.input.take();
-        let _ = self.child.wait();
+        let status = self.child.wait();
+        if let Some(trace) = self.trace.take() {
+            trace.finish(Some(self.child.id()), status.map_or(-1, fori_core::child::exit_code));
+        }
     }
 }
 impl Process {
@@ -93,15 +115,25 @@ impl Process {
         let mut command = Command::new("/bin/sh");
         repo.child_env(&mut command);
         let (reader, writer) = fori_core::child::socket_input()?;
-        let mut child = command
-            .arg("-c")
-            .arg(OsStr::from_bytes(cmd))
-            .current_dir(root)
-            .stdin(reader)
-            .stdout(Stdio::piped())
-            .spawn()?;
+        command.arg("-c").arg(OsStr::from_bytes(cmd)).current_dir(root).stdin(reader).stdout(Stdio::piped());
+        let trace = fori_core::trace::Child::start(&mut command, "subprocess");
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(err) => {
+                trace.finish(None, -1);
+                return Err(err);
+            }
+        };
         let output = BufReader::new(child.stdout.take().ok_or_else(protocol)?);
-        let mut p = Self { child, input: Some(writer), output, line: Vec::new(), enabled: [false; 2], delay: false };
+        let mut p = Self {
+            child,
+            trace: Some(trace),
+            input: Some(writer),
+            output,
+            line: Vec::new(),
+            enabled: [false; 2],
+            delay: false,
+        };
         if let Err(e) = p.handshake() {
             let _ = p.child.kill();
             return Err(e);
@@ -123,10 +155,19 @@ impl Process {
             let mut out = self.input()?;
             send(&mut out, b"git-filter-client\n")?;
             send(&mut out, b"version=2\n")?;
-            out.write_all(b"0000")?;
+            marker(&mut out)?;
             out.flush()?
         }
-        if self.next()? != Some(b"git-filter-server") || self.next()? != Some(b"version=2") || self.next()?.is_some() {
+        let hello = self.next()?.ok_or_else(protocol)?;
+        if hello != b"git-filter-server" {
+            let _ = writeln!(
+                io::stderr(),
+                "error: Unexpected line '{}', expected git-filter-server",
+                String::from_utf8_lossy(hello)
+            );
+            return Err(protocol());
+        }
+        if self.next()? != Some(b"version=2") || self.next()?.is_some() {
             return Err(protocol());
         }
         {
@@ -134,7 +175,7 @@ impl Process {
             for cap in [b"capability=clean\n".as_slice(), b"capability=smudge\n", b"capability=delay\n"] {
                 send(&mut out, cap)?
             }
-            out.write_all(b"0000")?;
+            marker(&mut out)?;
             out.flush()?
         }
         while let Some(line) = self.next()? {
@@ -168,7 +209,7 @@ impl Process {
         {
             let mut out = self.input()?;
             send(&mut out, b"command=list_available_blobs\n")?;
-            out.write_all(b"0000")?;
+            marker(&mut out)?;
             out.flush()?;
         }
         let mut paths = Vec::new();
@@ -214,11 +255,11 @@ impl Process {
             if can_delay {
                 send(&mut out, b"can-delay=1\n")?;
             }
-            out.write_all(b"0000")?;
+            marker(&mut out)?;
             for chunk in data.chunks(PAYLOAD) {
                 send(&mut out, chunk)?
             }
-            out.write_all(b"0000")?;
+            marker(&mut out)?;
             out.flush()?
         }
         let status = self.status(Status::Unknown)?;

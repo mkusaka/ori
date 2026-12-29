@@ -31,7 +31,11 @@ impl State {
         let layout = &repo.layout;
         let root = layout.worktree.as_ref()?;
         let meta = base.metadata.as_ref()?;
-        if !base.index.racy().is_empty() || base.index.conflicts().len() != 0 || base.index.extension(b"sdir").is_some()
+        // The witness binds one physical index, not a shared base and delta.
+        if base.index.shared_base().is_some()
+            || !base.index.racy().is_empty()
+            || base.index.conflicts().len() != 0
+            || base.index.extension(b"sdir").is_some()
         {
             return None;
         }

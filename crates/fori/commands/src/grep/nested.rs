@@ -50,24 +50,22 @@ impl<H: HashKind> Search<'_, H> {
         ctx: &Context<'_>,
         children: &Children,
         path: &[u8],
-        tree: Option<(Id<H>, &[u8])>,
+        tree: Option<(Id<H>, &[u8], &[u8])>,
         out: &mut Matches,
     ) -> Result<()> {
         if self.depth >= 32 {
             return Err(Error::unsupported("deep submodule grep"));
         }
-        if tree.is_some() && !children.contains(path) {
-            return Err(Error::unsupported("historical or inactive grep submodule"));
-        }
+        let checkout = tree.map_or(path, |(_, _, active)| active);
         let mut sink = std::io::sink();
-        let Some(child) = children.open(ctx, path, &mut sink)? else { return Ok(()) };
+        let Some(child) = children.open(ctx, checkout, &mut sink)? else { return Ok(()) };
         let mut base = self.base.to_vec();
         base.extend_from_slice(path);
         base.push(b'/');
         let nested =
             Search::<H> { repo: &child.repo, store: child.objects()?, base: &base, depth: self.depth + 1, ..*self };
         match tree {
-            Some((id, prefix)) => {
+            Some((id, prefix, _)) => {
                 let tree = revision::tree(&nested.store, id, &mut Vec::new())?;
                 nested.tree(&child, tree, prefix, out)
             }

@@ -18,6 +18,7 @@ pub(crate) struct Options<'a> {
     pub(crate) refetch: bool,
     pub(crate) existing_promises: bool,
     keep: Keep,
+    unpack_limit: u32,
     source: Source,
 }
 
@@ -137,6 +138,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
             )
             .into_bytes(),
         ),
+        fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
         workers: storage.pack_threads,
@@ -155,7 +157,8 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
     }
     let limit = config.integer("fetch.unpacklimit", -1)?;
     let limit = if limit < 0 { config.integer("transfer.unpacklimit", 100)? } else { limit };
-    let keep = if keep { Keep::Always } else { Keep::Threshold(u32::try_from(limit).unwrap_or(100)) };
+    let unpack_limit = u32::try_from(limit).unwrap_or(100);
+    let keep = if keep { Keep::Always } else { Keep::Threshold(unpack_limit) };
     Ok(Options {
         dir: &ctx.repo.layout.common_dir,
         receive: options,
@@ -164,6 +167,7 @@ pub(crate) fn options<'a, H: HashKind>(ctx: &'a Context<'_>, keep: bool) -> Resu
         refetch: false,
         existing_promises: false,
         keep,
+        unpack_limit,
         source: Source::Fetch,
     })
 }
@@ -202,13 +206,32 @@ pub(crate) fn fetch<H: HashKind>(
     tips: impl Iterator<Item = Id<H>>,
 ) -> Result<Option<ReceivedPack<H>>> {
     match try_fetch(options, session, depth, refs, store, tips)? {
-        Receipt::Success(pack) => Ok(pack),
+        Receipt::Success(receipt) => Ok(receipt.into_pack()),
+        Receipt::Shallow(_, _) => Err(Error::invalid("shallow roots are not allowed to be updated")),
         Receipt::MissingPrerequisites => Err(Error::invalid("bundle prerequisite check failed")),
     }
 }
 
+pub(crate) enum Installation<H: HashKind> {
+    AlreadyHere,
+    InstalledLoose,
+    InstalledPack(ReceivedPack<H>),
+}
+
+impl<H: HashKind> Installation<H> {
+    // Callers staging recursive fetches need only the pack keep, not the
+    // storage choice for loose objects or already-local requests.
+    fn into_pack(self) -> Option<ReceivedPack<H>> {
+        match self {
+            Self::AlreadyHere | Self::InstalledLoose => None,
+            Self::InstalledPack(pack) => Some(pack),
+        }
+    }
+}
+
 pub(crate) enum Receipt<H: HashKind> {
-    Success(Option<ReceivedPack<H>>),
+    Success(Installation<H>),
+    Shallow(Installation<H>, Vec<Id<H>>),
     MissingPrerequisites,
 }
 
@@ -232,17 +255,36 @@ pub(crate) fn try_fetch<H: HashKind>(
         wants.dedup();
     }
     let mut boundary = Boundary::<H>::open(options.dir, depth)?;
+    let ordinary = options.source == Source::Fetch && depth.is_none();
+    let mut haves = Vec::new();
+    if !options.refetch && options.algorithm != Algorithm::Noop {
+        for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
+            ranges::ref_pages(refs, prefix, |page| {
+                haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
+                Ok(())
+            })?;
+        }
+        haves.sort_unstable();
+        haves.dedup();
+    }
     // --refetch applies a new filter to existing history: neither a local
     // tip nor a negotiated common commit implies that its blobs are present.
     if depth.is_none() && !options.refetch {
         let mut present = Vec::new();
         store.probe(&wants, &mut present)?;
+        if ordinary || options.source == Source::UpdateShallow {
+            for (&id, found) in wants.iter().zip(&mut present) {
+                if *found && haves.binary_search(&id).is_err() {
+                    *found = super::shallow::connected(store, id, &boundary.original, &haves)?;
+                }
+            }
+        }
         let mut present = present.into_iter();
         wants.retain(|_| !present.next().unwrap_or(false));
     }
     if wants.is_empty() {
         session.finish().map_err(transport_error)?;
-        return Ok(Receipt::Success(None));
+        return Ok(Receipt::Success(Installation::AlreadyHere));
     }
     let mut session = match session {
         Download::Wire(session) => session,
@@ -257,29 +299,22 @@ pub(crate) fn try_fetch<H: HashKind>(
             receive.keep = None;
             let incoming = store.receive(source.pack, &receive)?;
             let verified = incoming.verify_tips(&mut boundary.links(store), &wants)?;
-            return Ok(Receipt::Success(Some(verified.install()?)));
+            return Ok(Receipt::Success(Installation::InstalledPack(verified.install()?)));
         }
     };
-    let mut haves = Vec::new();
-    // Promisor retrieval uses noop: an existing commit does not imply
-    // that its referenced blobs are present in a partial repository.
-    if !options.refetch && options.algorithm != Algorithm::Noop {
-        for prefix in [b"refs/heads/".as_slice(), b"refs/remotes/"] {
-            ranges::ref_pages(refs, prefix, |page| {
-                haves.extend(page.rows().filter(|row| row.symbolic.is_none()).map(|row| row.id));
-                Ok(())
-            })?;
-        }
-        haves.sort_unstable();
-        haves.dedup();
-    }
     if options.receive.fix_thin {
         session.request_thin();
     }
+    // Legacy remote-http runs fetch-pack without clone's keep flag.
+    let keep = if session.http_legacy() && matches!(options.source, Source::Clone | Source::RejectShallow) {
+        Keep::Threshold(options.unpack_limit)
+    } else {
+        options.keep
+    };
     let filtered = options.receive.promisor.is_some() && session.supports_filter();
     let accept_boundary = options.source != Source::Fetch;
     let updating = options.source == Source::UpdateShallow && depth.is_none();
-    let mut stream = if accept_boundary && !session.shallow.is_empty() {
+    let stream = if !session.shallow.is_empty() {
         if options.source == Source::RejectShallow {
             return Err(Error::invalid("source repository is shallow, reject to clone."));
         }
@@ -295,36 +330,64 @@ pub(crate) fn try_fetch<H: HashKind>(
         let original = std::mem::take(&mut boundary.original);
         let stream = session
             .fetch_with(&wants, &haves, &original, depth, filtered.then_some(options.filter), |id, add| {
-                if depth.is_none()
-                    && original.is_empty()
-                    && matches!(options.source, Source::Fetch | Source::RejectShallow)
-                {
+                if depth.is_none() && original.is_empty() && options.source == Source::RejectShallow {
                     return Err(std::io::Error::other("source repository is shallow, reject to clone."));
                 }
-                if updating && !add {
-                    return Err(std::io::Error::other("unexpected unshallow without a depth request"));
+                if updating || ordinary {
+                    return boundary.source_change(id, add);
                 }
                 boundary.change(id, add)
             })
             .map_err(transport_error)?;
         boundary.original = original;
-        if !updating && (depth.is_some() || !boundary.original.is_empty()) {
-            boundary.prepare()?;
-        }
         stream
     } else {
-        negotiate::start(session, store, options.algorithm, &wants, &haves)?
+        negotiate::start_with(session, store, options.algorithm, &wants, &haves, |id, add| {
+            boundary.source_change(id, add)
+        })?
     };
     if updating {
         boundary.exclude_complete(store)?;
     }
+    if !ordinary && !updating && (depth.is_some() || !boundary.original.is_empty()) {
+        let prepared = boundary.prepare()?;
+        let installed = install(options, store, &boundary, stream, keep, &wants)?;
+        prepared.commit(store)?;
+        return Ok(Receipt::Success(installed));
+    }
+    let installed = install(options, store, &boundary, stream, keep, &wants)?;
+    if ordinary && boundary.changed() {
+        let mut rejected = Vec::new();
+        for id in wants {
+            if !super::shallow::connected(store, id, &boundary.original, &haves)? {
+                rejected.push(id);
+            }
+        }
+        if !rejected.is_empty() {
+            return Ok(Receipt::Shallow(installed, rejected));
+        }
+    }
+    if updating || accept_boundary && depth.is_none() && boundary.original.is_empty() {
+        boundary.prepare_clone(store)?.commit(store)?;
+    }
+    Ok(Receipt::Success(installed))
+}
+
+fn install<H: HashKind>(
+    options: &Options<'_>,
+    store: &ObjectStore<H>,
+    boundary: &Boundary<H>,
+    mut stream: fori_net::session::Pack,
+    keep: Keep,
+    wants: &[Id<H>],
+) -> Result<Installation<H>> {
     // Choose the installation mode from the transmitted count, before
     // resolving thin bases. The receiver still checks the entire header.
     use std::io::Read;
     let mut header = [0u8; 12];
     stream.read_exact(&mut header).map_err(transport_error)?;
     let count = u32::from_be_bytes([header[8], header[9], header[10], header[11]]);
-    let keep = options.keep.required(count);
+    let keep = keep.required(count);
     let loose = !keep && !options.receive.strict && options.receive.promisor.is_none();
     let mut unpack;
     let receive = if !keep {
@@ -337,19 +400,14 @@ pub(crate) fn try_fetch<H: HashKind>(
     let incoming = store.receive(header.as_slice().chain(&mut stream), receive)?;
     stream.finish().map_err(transport_error)?;
     let verified = if options.existing_promises {
-        incoming.verify_tips(&mut promises::Promises::new(store, boundary.links(store)), &wants)?
+        incoming.verify_tips(&mut promises::Promises::new(store, boundary.links(store)), wants)?
     } else {
-        incoming.verify_tips(&mut boundary.links(store), &wants)?
+        incoming.verify_tips(&mut boundary.links(store), wants)?
     };
-    let installed = if loose {
+    if loose {
         verified.install_loose()?;
-        None
+        Ok(Installation::InstalledLoose)
     } else {
-        Some(verified.install()?)
-    };
-    if updating || accept_boundary && depth.is_none() && boundary.original.is_empty() {
-        boundary.prepare_clone(store)?;
+        Ok(Installation::InstalledPack(verified.install()?))
     }
-    boundary.commit(store)?;
-    Ok(Receipt::Success(installed))
 }

@@ -3,7 +3,62 @@ use super::{Selection, foreach, mapping};
 use crate::{Context, stage::Snapshot};
 use fori_core::{Error, HashKind, Result};
 use fori_repo::Repository;
-use std::{collections::HashMap, io::Write};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    io::Write,
+    path::{Path, PathBuf},
+};
+
+/// Discovery, not initialization or opening the retained storage of an absent child.
+pub(crate) struct Child<'a> {
+    pub(crate) repo: Repository,
+    overrides: &'a [OsString],
+}
+
+pub(crate) enum Check {
+    Worktree(&'static str),
+    Populated,
+    GitDir,
+    Exclusive,
+}
+
+impl<'a> Child<'a> {
+    pub(crate) fn open(dir: &Path, format: fori_core::Format, overrides: &'a [OsString], check: Check) -> Result<Self> {
+        let repo = Repository::discover_child(dir, overrides)?;
+        let layout = &repo.layout;
+        if layout.worktree.as_deref() != Some(dir) || layout.format != format {
+            return Err(match check {
+                Check::Worktree(reason) => Error::unsupported(reason),
+                Check::Populated => Error::invalid("unexpected submodule layout"),
+                _ => Error::invalid("unexpected submodule repository"),
+            });
+        }
+        if matches!(check, Check::Exclusive) && layout.common_dir != layout.git_dir
+            || matches!(check, Check::Exclusive | Check::GitDir)
+                && Repository::resolve_child_git_dir(dir)?.as_ref() != Some(&layout.git_dir)
+        {
+            return Err(Error::invalid("unexpected submodule repository"));
+        }
+        Ok(Self { repo, overrides })
+    }
+
+    // Recursive display can keep the caller's cwd. Never inherit its index,
+    // output buffering, pager, storage session or author override.
+    pub(crate) fn context(self, cwd: PathBuf, out: &mut dyn Write) -> Context<'_> {
+        Context {
+            repo: self.repo,
+            cwd,
+            out,
+            optional_locks: false,
+            overrides: self.overrides.to_vec(),
+            git_dir: None,
+            storage: Default::default(),
+            author_env: None,
+            paging: false,
+        }
+    }
+}
 
 pub(crate) struct Children(HashMap<Vec<u8>, Vec<u8>>);
 
@@ -164,7 +219,75 @@ impl FetchLink {
     }
 }
 
+pub(crate) use super::absorb::Plan as Absorb;
+
+pub(crate) fn absorb(ctx: &Context<'_>, path: &[u8]) -> Result<Absorb> {
+    use std::os::unix::ffi::OsStrExt;
+    if ctx.repo.layout.prefix.is_empty() && !path.iter().any(|b| b"*?[:".contains(b)) {
+        return super::absorb::check(ctx, &[std::ffi::OsStr::from_bytes(path).to_owned()]);
+    }
+    Err(Error::unsupported("non-literal submodule absorption"))
+}
+
+pub(crate) fn tree_manifest<H: HashKind>(
+    store: &fori_odb::ObjectStore<H>,
+    tree: fori_core::Id<H>,
+) -> Result<fori_repo::Config> {
+    use fori_core::ObjectKind;
+    let mut buf = Vec::new();
+    if store.read(&tree, &mut buf)? != ObjectKind::Tree {
+        return Err(Error::corrupt("invalid commit tree"));
+    }
+    for entry in fori_diff::TreeIter::<H>::new(&buf) {
+        let entry = entry?;
+        if entry.name != b".gitmodules" {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        if entry.item.mode & 0o170000 != 0o100000 || store.read(&entry.item.id, &mut bytes)? != ObjectKind::Blob {
+            return Err(Error::corrupt("invalid .gitmodules"));
+        }
+        return historical_manifest(&bytes);
+    }
+    Ok(fori_repo::Config::default())
+}
+
 impl Children {
+    pub(crate) fn incoming<H: HashKind>(
+        &mut self,
+        ctx: &Context<'_>,
+        store: &fori_odb::ObjectStore<H>,
+        tree: fori_core::Id<H>,
+    ) -> Result<()> {
+        let config = tree_manifest(store, tree)?;
+        let selection = Selection::new(ctx, &[])?;
+        let mut entries = mapping::by_path(&config)?.into_iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(path, _)| *path);
+        for (path, module) in entries {
+            if selection.active(ctx, module.name, path)? {
+                if self.0.get(path).is_some_and(|old| old != module.name) {
+                    return Err(Error::unsupported("submodule name replacement"));
+                }
+                self.0.insert(path.to_vec(), module.name.to_vec());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reconnect(&self, ctx: &Context<'_>, path: &[u8]) -> Result<Repository> {
+        let name = self.0.get(path).ok_or_else(|| Error::invalid("unknown submodule"))?;
+        let modules = mapping::directory(&ctx.repo.layout.common_dir, b"modules")?;
+        let dir = mapping::directory(&modules, name)?;
+        if dir.ancestors().take_while(|p| *p != modules).skip(1).any(|p| p.join("HEAD").exists()) {
+            return Err(Error::invalid("overlapping submodule storage"));
+        }
+        let repo = Repository::discover_absorbed(&dir, &ctx.overrides)?;
+        if repo.layout.format != ctx.repo.layout.format {
+            return Err(Error::unsupported("submodule object format"));
+        }
+        Ok(repo)
+    }
+
     pub(crate) fn active<H: HashKind>(ctx: &Context<'_>, snapshot: &Snapshot<H>) -> Result<Self> {
         let config = mapping::load(ctx, snapshot)?;
         if config.entries().any(|(_, key, value)| {
@@ -185,6 +308,29 @@ impl Children {
         Ok(Self(active))
     }
 
+    // A historical path is a display name, never a directory to open. Resolve
+    // it through the module name back to an active, validated checkout.
+    pub(crate) fn historical_paths<H: HashKind>(
+        &self,
+        store: &fori_odb::ObjectStore<H>,
+        tree: fori_core::Id<H>,
+    ) -> Result<HashMap<Vec<u8>, &[u8]>> {
+        let config = tree_manifest(store, tree)?;
+        let mut active = self.0.iter().collect::<Vec<_>>();
+        active.sort_unstable_by_key(|(path, _)| *path);
+        let current: HashMap<_, _> =
+            active.into_iter().map(|(path, name)| (name.as_slice(), path.as_slice())).collect();
+        let mut paths = HashMap::new();
+        let mut entries = mapping::by_path(&config)?.into_iter().collect::<Vec<_>>();
+        entries.sort_unstable_by_key(|(path, _)| *path);
+        for (path, module) in entries {
+            if let Some(&active) = current.get(module.name) {
+                paths.insert(path.to_vec(), active);
+            }
+        }
+        Ok(paths)
+    }
+
     pub(crate) fn contains(&self, path: &[u8]) -> bool {
         self.0.contains_key(path)
     }
@@ -202,19 +348,7 @@ impl Children {
 
 fn open<'a>(ctx: &Context<'_>, path: &[u8], name: &[u8], out: &'a mut dyn Write) -> Result<Option<Context<'a>>> {
     let Some(cwd) = foreach::populated(&ctx.repo, ctx.root()?, path, name)? else { return Ok(None) };
-    let repo = Repository::discover_child(&cwd, &ctx.overrides)?;
-    if repo.layout.worktree.as_ref() != Some(&cwd) || repo.layout.format != ctx.repo.layout.format {
-        return Err(Error::unsupported("mismatched submodule worktree or object format"));
-    }
-    Ok(Some(Context {
-        repo,
-        cwd,
-        out,
-        optional_locks: false,
-        overrides: ctx.overrides.clone(),
-        git_dir: None,
-        storage: Default::default(),
-        author_env: None,
-        paging: false,
-    }))
+    let check = Check::Worktree("mismatched submodule worktree or object format");
+    let child = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, check)?;
+    Ok(Some(child.context(cwd, out)))
 }

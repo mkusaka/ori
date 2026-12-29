@@ -80,14 +80,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, paths: &[OsString], quiet: bool, 
             if dir.join(".git").is_dir() {
                 return Err(Error::unsupported("deinit requires absorption"));
             }
-            let repo = Repository::discover_child(&dir, &ctx.overrides)?;
-            if repo.layout.worktree.as_deref() != Some(&dir)
-                || repo.layout.format != H::FORMAT
-                || repo.layout.git_dir != repo.layout.common_dir
-                || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&repo.layout.git_dir)
-            {
-                return Err(Error::invalid("unexpected submodule repository"));
-            }
+            use super::children::{Check, Child};
+            let repo = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?.repo;
             let file = repo.layout.git_dir.join("config");
             let (old, _) = sync::read(&file)?;
             new.clear();

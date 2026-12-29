@@ -9,7 +9,7 @@ use fori_diff::text::{
 use fori_refs::LockTimeout;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::{OsStr, OsString},
+    ffi::OsString,
     fs,
     io::{ErrorKind, Write},
     os::unix::ffi::OsStrExt,
@@ -141,6 +141,10 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
             b"--no-skip-locked" => skip_locked = false,
             b"--rerere-autoupdate" => auto = Some(true),
             b"--no-rerere-autoupdate" => auto = Some(false),
+            option if option.starts_with(b"--no-no-") => {
+                eprintln!("usage: git rerere [clear | forget <pathspec>... | diff | status | remaining | gc]");
+                return Ok(ExitStatus::Usage);
+            }
             value if command.is_none() => command = Some(value),
             _ => return Err(Error::unsupported("rerere arguments")),
         }
@@ -149,7 +153,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
     if skip_locked && command != b"gc" {
         return Err(Error::invalid("the option '--skip-locked' requires 'gc'"));
     }
-    if !matches!(command, b"" | b"status" | b"remaining" | b"clear" | b"gc") {
+    if !matches!(command, b"" | b"status" | b"remaining" | b"clear" | b"gc" | b"diff") {
         return Err(Error::unsupported("rerere command"));
     }
     if !enabled(ctx)? {
@@ -170,6 +174,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
                 ctx.line(name)?;
             }
         }
+        b"diff" => diff(ctx, entries)?,
         b"clear" | b"gc" => prune(ctx, &path, entries, command == b"clear", skip_locked)?,
         _ => {
             if auto == Some(true) {
@@ -179,6 +184,37 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<Exit
         }
     }
     Ok(ExitStatus::Success)
+}
+
+fn diff<H: HashKind>(ctx: &mut Context<'_>, entries: Pending<H>) -> Result<()> {
+    use fori_diff::text::{Options, Unified, Workspace};
+    let cache = ctx.repo.layout.common_dir.join("rr-cache");
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &image.index)?;
+    let mut workspace = Workspace::default();
+    let options = Unified {
+        diff: Options { indent_heuristic: false, ..Default::default() },
+        driver: "",
+        force_text: true,
+        ..Default::default()
+    };
+    let mut raw = Vec::new();
+    let mut output = Vec::new();
+    for (name, key) in entries {
+        let path = key.file(&cache, "preimage");
+        if !regular(&path, false)? || !cleaner.read_raw(&name, &mut raw)? {
+            return Err(Error::invalid(format!("unable to generate diff for '{}'", String::from_utf8_lossy(&name))));
+        }
+        output.clear();
+        output.extend_from_slice(b"--- a/");
+        output.extend_from_slice(&name);
+        output.extend_from_slice(b"\n+++ b/");
+        output.extend_from_slice(&name);
+        output.push(b'\n');
+        workspace.unified(&read(&path)?, &raw, options, &mut output)?;
+        ctx.out.write_all(&output).map_err(crate::output_error)?;
+    }
+    Ok(())
 }
 
 /// Recreate the old conflict from the index, even after `add` has moved
@@ -359,37 +395,6 @@ fn store(path: &Path, data: &[u8]) -> Result<()> {
     tmp.persist(path)
 }
 
-/// Open each component relative to its checked parent; never follow a
-/// symlink or truncate a replacement path from an old MERGE_RR record.
-fn replace(root: &Path, name: RepoPath<'_>, expected: &[u8], data: &[u8]) -> Result<()> {
-    use rustix::fs::{Mode, OFlags, open, openat};
-    use std::io::Read;
-    let flags = OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let directory = flags | OFlags::DIRECTORY | OFlags::RDONLY;
-    let path = Path::new(OsStr::from_bytes(name.as_bytes()));
-    let change = || -> std::io::Result<()> {
-        let mut dir = open(root, directory, Mode::empty())?;
-        for part in path.parent().into_iter().flat_map(Path::iter) {
-            dir = openat(&dir, part, directory, Mode::empty())?;
-        }
-        let leaf = path.file_name().ok_or(ErrorKind::InvalidInput)?;
-        let mut file = fs::File::from(openat(&dir, leaf, flags | OFlags::RDWR | OFlags::NONBLOCK, Mode::empty())?);
-        let meta = file.metadata()?;
-        if !meta.is_file() || std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-            return Err(ErrorKind::InvalidInput.into());
-        }
-        let mut now = Vec::new();
-        file.read_to_end(&mut now)?;
-        if now != expected {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        std::io::Seek::rewind(&mut file)?;
-        file.write_all(data)?;
-        file.set_len(u64::try_from(data.len()).map_err(|_| ErrorKind::InvalidData)?)
-    };
-    change().map_err(|e| Error::io("write", path, e))
-}
-
 /// A successful ordinary commit has no unmerged stages. Only paths
 /// already in MERGE_RR can need checkout conversion or autoupdate.
 pub(crate) fn preflight_commit<H: HashKind>(ctx: &Context<'_>) -> Result<()> {
@@ -514,7 +519,7 @@ fn record_inner<H: HashKind>(ctx: &Context<'_>, auto: Option<bool>) -> Result<()
             if outcome.conflicts != 0 || outcome.binary {
                 continue;
             }
-            replace(ctx.root()?, repo_path, &raw, &outcome.data)?;
+            crate::effects::sequence::resolution::replace(ctx.root()?, repo_path, &raw, &outcome.data)?;
             fs::File::open(&post)
                 .and_then(|f| f.set_modified(std::time::SystemTime::now()))
                 .map_err(|e| Error::io("touch", &post, e))?;

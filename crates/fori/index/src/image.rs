@@ -27,7 +27,7 @@ impl Slot {
 pub struct Image<H: HashKind> {
     index: Index<H>,
     delta: Option<Vec<u8>>,
-    shared: Option<Box<Index<H>>>,
+    shared: Option<Box<(Index<H>, Vec<u64>)>>,
 }
 impl<H: HashKind> Deref for Image<H> {
     type Target = Index<H>;
@@ -46,15 +46,18 @@ impl<H: HashKind> Image<H> {
     /// eager directory table. Entries and ordering are still validated, and
     /// directory queries use sorted path boundaries instead. No racy slots.
     pub fn open_for_diff(bytes: Vec<u8>) -> Result<Self> {
+        Self::open_for_diff_with(bytes, |_| Err(Error::unsupported("split index requires shared base")))
+    }
+    pub fn open_for_diff_with(bytes: Vec<u8>, shared: impl FnOnce(Id<H>) -> Result<Vec<u8>>) -> Result<Self> {
         let index = Index::<H>::decode::<false>(bytes, Timestamp::default(), false)?;
-        if index.shared_id()?.is_some() {
-            return Err(Error::unsupported("split index requires shared base"));
-        }
-        Ok(Self { index, delta: None, shared: None })
+        Self::resolve(index, Timestamp::default(), false, shared)
     }
     /// Keep the base for subsequent delta writes, distinct from sparse expansion.
     pub fn shared_base(&self) -> Option<&Index<H>> {
-        self.shared.as_deref()
+        self.shared.as_deref().map(|(base, _)| base)
+    }
+    pub(super) fn deleted_slots(&self) -> &[u64] {
+        self.shared.as_deref().map_or(&[], |(_, deleted)| deleted.as_slice())
     }
     /// `shared` is called only with the checksum requested by a split index.
     pub fn open_with(
@@ -64,10 +67,18 @@ impl<H: HashKind> Image<H> {
         shared: impl FnOnce(Id<H>) -> Result<Vec<u8>>,
     ) -> Result<Self> {
         let index = Index::<H>::parse_at(bytes, timestamp, nanoseconds)?;
+        Self::resolve(index, timestamp, nanoseconds, shared)
+    }
+    fn resolve(
+        index: Index<H>,
+        timestamp: Timestamp,
+        nanoseconds: bool,
+        shared: impl FnOnce(Id<H>) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
         if let Some(id) = index.shared_id()? {
             let base = Index::parse(shared(id)?)?;
-            let expanded = index.expand_at(&base, timestamp, nanoseconds)?;
-            Ok(Self { index: expanded, delta: Some(index.bytes), shared: Some(Box::new(base)) })
+            let (expanded, deleted) = index.expand_at(&base, timestamp, nanoseconds)?;
+            Ok(Self { index: expanded, delta: Some(index.bytes), shared: Some(Box::new((base, deleted))) })
         } else {
             Ok(Self { index, delta: None, shared: None })
         }

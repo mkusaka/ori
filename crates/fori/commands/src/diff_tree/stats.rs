@@ -84,7 +84,14 @@ impl Stats {
         file: &super::render::File<'_, H>,
         identical_move: bool,
     ) -> Result<()> {
-        let (old, path, high) = (file.from, file.path, file.high);
+        let (old, path) = if opts.filesystem && file.pair.old.mode == 0 {
+            (Some(b"/dev/null".as_slice()), file.path)
+        } else if opts.filesystem && file.pair.new.mode == 0 {
+            (Some(file.path), b"/dev/null".as_slice())
+        } else {
+            (file.from, file.path)
+        };
+        let high = file.high;
         if let Some(stat) = stat {
             self.total.record(stat);
         }
@@ -146,7 +153,9 @@ impl Stats {
             let digits = digits.max(if self.binary { 3 } else { 1 });
             // Reserve the separators and the right margin. Long paths can use
             // five eighths of the line before the histogram has to shrink.
-            let width = if opts.stat_width == 0 { 80 } else { opts.stat_width }.max(22usize.saturating_add(digits));
+            let width = if opts.stat_width == 0 { 80 } else { opts.stat_width };
+            let prefix = if opts.explicit_width { 0 } else { opts.stat_indent.saturating_add(opts.line_prefix.len()) };
+            let width = width.saturating_sub(prefix).max(22usize.saturating_add(digits));
             let available = width.saturating_sub(6).saturating_sub(digits);
             let max_graph = if opts.stat_graph == 0 { self.largest } else { self.largest.min(opts.stat_graph) };
             let max_name = if opts.stat_name == 0 { self.longest } else { self.longest.min(opts.stat_name) };
@@ -158,7 +167,11 @@ impl Stats {
             let red = opts.colour.slot("old", b"\x1b[31m");
             let green = opts.colour.slot("new", b"\x1b[32m");
             let reset = opts.colour.reset();
-            for (range, stat, width, identical_move) in &self.rows {
+            for (i, (range, stat, width, identical_move)) in self.rows.iter().enumerate() {
+                if opts.stat_count != 0 && i == opts.stat_count {
+                    out.extend_from_slice(b" ...\n");
+                    break;
+                }
                 let path = self.names.get(range.clone()).unwrap_or_default();
                 out.push(b' ');
                 if *width > longest {

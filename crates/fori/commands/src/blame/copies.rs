@@ -100,7 +100,7 @@ impl<H: HashKind> Trace<'_, H> {
                         return Err(Error::corrupt("expected copy source blob"));
                     }
                     let edits = workspace.diff(&bytes, fragment, self.opts.diff());
-                    let local = Span { final_line: span.final_line, source: 0..span.source.len() };
+                    let local = Span { source: 0..span.source.len(), ..span };
                     spans::project(
                         [local],
                         edits,
@@ -123,12 +123,13 @@ impl<H: HashKind> Trace<'_, H> {
             let start = span.source.start.saturating_add(prefix);
             let end = start.saturating_add(winner.span.source.len());
             if span.source.start < start {
-                pending.push(Span { final_line: span.final_line, source: span.source.start..start });
+                pending.push(Span { source: span.source.start..start, ..span });
             }
             if end < span.source.end {
                 pending.push(Span {
                     final_line: winner.span.final_line.saturating_add(winner.span.source.len()),
                     source: end..span.source.end,
+                    marks: span.marks,
                 });
             }
             matches.push((winner.origin, winner.span));

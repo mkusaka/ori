@@ -39,6 +39,7 @@ struct Options<'a> {
     nul: bool,
     clear: bool,
     show_version: bool,
+    split: Option<bool>,
     version: Option<u32>,
     force: bool,
     cache_enabled: Option<bool>,
@@ -96,6 +97,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"--unresolve" => opts.set(Operation::Unresolve)?,
             b"--clear-resolve-undo" => opts.clear = true,
             b"--force-write-index" => opts.force = true,
+            b"--split-index" | b"--no-split-index" => opts.split = Some(arg == b"--split-index"),
             b"--show-index-version" => {
                 opts.show_version = true;
                 opts.version = None;
@@ -168,7 +170,41 @@ fn args_for_version_only(opts: &Options<'_>) -> bool {
 }
 
 fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitStatus> {
-    let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    let layout = &ctx.repo.layout;
+    let mut base = if layout.index_file.parent() == Some(layout.git_dir.as_path()) {
+        Snapshot::<H>::read(&layout.index_file)?
+    } else {
+        let alternate = crate::ls_files::snapshot::<H>(&ctx.repo)?;
+        if let Some(shared) = alternate.index.shared_base() {
+            shared.verify_checksum()?;
+            if shared.checksum().is_null()
+                || alternate.index.extension(b"FSMN").is_some()
+                || alternate.index.extension(b"sdir").is_some()
+            {
+                return Err(Error::unsupported(
+                    "alternate split index with sparse directories, monitor or missing checksum",
+                ));
+            }
+        }
+        alternate
+    };
+    if let Some(split) = opts.split {
+        if opts.show_version
+            || opts.monitor_enabled.is_some()
+            || matches!(opts.op, Operation::Refresh(_) | Operation::Again)
+        {
+            return Err(Error::unsupported("combined split index operation"));
+        }
+        if split
+            && (base.index.extension(b"sdir").is_some()
+                || base.index.extension(b"FSMN").is_some()
+                || ctx.repo.config.boolean("index.sparse", false)?
+                || ctx.repo.config.raw("core.fsmonitor").is_some())
+        {
+            return Err(Error::unsupported("split index with sparse directories or monitor"));
+        }
+        base.split_request = Some(split);
+    }
     if opts.show_version {
         if args_for_version_only(opts) {
             ctx.line(base.index.version().to_string().as_bytes())?;
@@ -197,7 +233,10 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: &Options<'_>) -> Result<ExitS
     crate::effects::index::check_write_config(ctx)?;
     let mut updates = Updates::for_image(&base);
     updates.version = opts.version;
-    updates.force_write = opts.force || opts.version.is_some_and(|v| v != base.index.version());
+    updates.force_write = opts.force
+        || opts.split == Some(true)
+        || (opts.split == Some(false) && base.index.shared_base().is_some())
+        || opts.version.is_some_and(|v| v != base.index.version());
     updates.discard_undo = opts.clear && base.index.extension(b"REUC").is_some();
     updates.updated_skipworktree = true;
     // Cache-only operations also work in a bare repository, including

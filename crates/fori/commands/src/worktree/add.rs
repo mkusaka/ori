@@ -392,7 +392,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
         policy.packed_timeout,
         policy.table_timeout,
         policy.geometric_factor,
-        policy.storage.fsync_reference,
+        policy.storage.fsync_reference.then_some(policy.storage.fsync_method),
     );
     if !quiet {
         let short = |id: fori_core::Id<H>| -> Result<String> {
@@ -464,7 +464,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
     pending.link = Some((link.clone(), pin(&link)?));
     let child_store: Box<dyn RefStore<H>> = match ctx.repo.layout.ref_storage {
         RefStorage::Files => {
-            Box::new(fori_refs::Files::new(&dir, common).with_lock_timeouts(loose, packed).with_fsync(sync))
+            Box::new(fori_refs::Files::new(&dir, common).with_lock_timeouts(loose, packed).with_fsync_method(sync))
         }
         RefStorage::Reftable => {
             mkdir(&dir.join("reftable"))?;
@@ -475,7 +475,7 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Resu
                 fori_refs::Reftable::with_common_dir(&dir, common)
                     .with_lock_timeout(table)
                     .with_geometric_factor(factor)
-                    .with_fsync(sync),
+                    .with_fsync_method(sync),
             )
         }
     };

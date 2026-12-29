@@ -10,6 +10,12 @@ python3 -B "$d/controls.py" "$w/git" .work/upstream
 python3 "$d/run.py" --wrapper "$w/git" --fori "$CARGO_TARGET_DIR/debug/fori" --out "$w/results" t2200
 ```
 
+### Choosing coverage
+
+Branch pushes and manual runs default to `focused`: all scripts on SHA-1/files, plus hash, ref and pack tests on the three other kinds. The manual `scope` input also accepts `full` (everything on all four) and `sha1-files` (only the full primary kind). `plan.py` selects by plumbing family, filename and explicit format probes or storage commands in the script, not ordinary setup commands. It is a heuristic; choose `full` to catch dependencies hidden in helpers or unrelated scripts. The comparison matrix uses at most five runners at once. For the pinned suite, `focused` creates 37 comparison jobs versus the previous 128.
+
+Inspect the exact jobs with `python3 -B "$d/plan.py" .work/upstream focused`. The local runner defaults to `--scope full` so named single-script probes on secondary kinds remain available. `report.py --whole BUILD` infers the scope from the saved results (`full` for old artifacts); pass `--scope focused` explicitly to check against a chosen plan. Missing and extra results are reported.
+
 Use a new output directory per kind. The positional arguments are script prefixes. Only one script at a time on macOS. In Actions, omit prefixes and use `--share K/N` (one-based, round robin over sorted scripts) and `--kind sha256-reftable` etc. With no `--kind`, `GIT_TEST_DEFAULT_HASH` and `GIT_TEST_DEFAULT_REF_FORMAT` default to `sha1` and `files`. `--timeout` is seconds per side.
 
 Both sides use a private copy of `t/`, the built helpers and `GIT_TEST_INSTALLED` with a matching exec path. The only case instrumentation is an export after the copied test-lib increments its counter. The reference runs first for each script. The wrapper is a separate test executable, not linked with fori. Dashed clients are tried as subcommands, then executed with their original names on refusal. Servers go directly to Git. Upstream can still launch clients through PATH or its exec path. Git builtins called in-process by Git itself are not separate invocations.

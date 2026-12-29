@@ -59,21 +59,21 @@ pub(crate) fn show<H: HashKind>(
 ) -> Result<ExitStatus> {
     let mut arg = None;
     let mut limit = usize::MAX;
-    let mut template = b"%h %gD: %gs".as_slice();
+    let mut template = None;
+    let mut abbreviate = true;
     let mut date = b"".as_slice();
     let mut args = args.iter().map(|s| s.as_bytes());
     while let Some(value) = args.next() {
         match value {
             b"--oneline" | b"--pretty=oneline" | b"--no-color" => (),
-            b"--no-abbrev" | b"--no-abbrev-commit" => template = b"%H %gD: %gs",
+            b"--no-abbrev" | b"--no-abbrev-commit" => abbreviate = false,
+            b"--abbrev-commit" => abbreviate = true,
             b"-n" | b"--max-count" => {
                 limit = revision::number(args.next().ok_or_else(|| Error::invalid("missing count"))?)?
             }
             [b'-', digits @ ..] if digits.first().is_some_and(u8::is_ascii_digit) => limit = revision::number(digits)?,
-            _ if value.starts_with(b"--format=") => template = value.strip_prefix(b"--format=").unwrap_or_default(),
-            _ if value.starts_with(b"--pretty=tformat:") => {
-                template = value.strip_prefix(b"--pretty=tformat:").unwrap_or_default()
-            }
+            _ if value.starts_with(b"--format=") => template = value.strip_prefix(b"--format="),
+            _ if value.starts_with(b"--pretty=tformat:") => template = value.strip_prefix(b"--pretty=tformat:"),
             _ if value.starts_with(b"--date=") => date = value.strip_prefix(b"--date=").unwrap_or_default(),
             _ if value.starts_with(b"--max-count=") => {
                 limit = revision::number(value.strip_prefix(b"--max-count=").unwrap_or_default())?
@@ -82,6 +82,7 @@ pub(crate) fn show<H: HashKind>(
             _ => arg = Some(value),
         }
     }
+    let template = template.unwrap_or(if abbreviate { b"%h %gD: %gs" } else { b"%H %gD: %gs" });
     if !date.is_empty() {
         date_value(b"1700000000 +0000", date, &mut Vec::new())?;
     }

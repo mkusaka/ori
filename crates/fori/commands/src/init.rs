@@ -44,13 +44,17 @@ fn path(value: &[u8]) -> &Path {
     Path::new(OsStr::from_bytes(value))
 }
 fn hash(value: &[u8]) -> Result<Format> {
-    Format::from_name(value).ok_or_else(|| Error::invalid("unknown hash algorithm"))
+    Format::from_name(value)
+        .ok_or_else(|| Error::invalid(format!("unknown hash algorithm '{}'", String::from_utf8_lossy(value))))
 }
 pub(crate) fn object_storage(value: &[u8]) -> Result<&[u8]> {
     if value == b"files" || value.starts_with(b"files://") {
         Ok(value)
     } else {
-        Err(Error::invalid(format!("unknown object storage format '{}'", String::from_utf8_lossy(value))))
+        Err(Error::invalid(format!(
+            "unknown object storage format specified via command line: '{}'",
+            String::from_utf8_lossy(value)
+        )))
     }
 }
 
@@ -59,7 +63,10 @@ pub(crate) fn storage(value: &[u8]) -> Result<RefStorage> {
         b"files" => Ok(RefStorage::Files),
         b"reftable" => Ok(RefStorage::Reftable),
         _ if value.windows(3).any(|part| part == b"://") => Err(Error::unsupported("reference storage URI")),
-        _ => Err(Error::invalid(format!("unknown ref storage format '{}'", String::from_utf8_lossy(value)))),
+        _ => Err(Error::invalid(format!(
+            "unknown ref storage format specified via command line: '{}'",
+            String::from_utf8_lossy(value)
+        ))),
     }
 }
 
@@ -75,15 +82,30 @@ fn required_storage(refs: Option<RefStorage>) -> Result<Option<RefStorage>> {
 }
 
 fn default_storage(config: &Config) -> Result<RefStorage> {
-    let default = env::var_os("GIT_DEFAULT_REF_STORAGE_FORMAT").or_else(|| env::var_os("GIT_DEFAULT_REF_FORMAT"));
-    storage(
-        default
-            .as_deref()
-            .map(OsStrExt::as_bytes)
-            .or_else(|| config.get("init.defaultrefstorageformat"))
-            .or_else(|| config.get("init.defaultrefformat"))
-            .unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }),
-    )
+    let configured = config.get("init.defaultrefstorageformat").or_else(|| config.get("init.defaultrefformat"));
+    let configured = configured.filter(|v| valid_default(v, "ref storage format", storage));
+    for key in ["GIT_DEFAULT_REF_STORAGE_FORMAT", "GIT_DEFAULT_REF_FORMAT"] {
+        if let Some(value) = env::var_os(key) {
+            return storage(value.as_bytes()).map_err(|e| match e.reason() {
+                fori_core::Reason::Invalid(_) => Error::invalid(format!(
+                    "unknown ref storage format specified via {key}: '{}'",
+                    value.to_string_lossy()
+                )),
+                _ => e,
+            });
+        }
+    }
+    storage(configured.unwrap_or(if config.boolean("feature.experimental", false)? { b"reftable" } else { b"files" }))
+}
+
+fn valid_default<'a, T>(value: &'a [u8], kind: &str, parse: impl FnOnce(&'a [u8]) -> Result<T>) -> bool {
+    if let Err(e) = parse(value)
+        && matches!(e.reason(), fori_core::Reason::Invalid(_))
+    {
+        eprintln!("warning: unknown {kind} '{}'", String::from_utf8_lossy(value));
+        return false;
+    }
+    true
 }
 
 pub(crate) fn clone_storage(config: &Config, refs: Option<RefStorage>) -> Result<RefStorage> {
@@ -137,6 +159,9 @@ pub(super) fn explicit(
         }
     }
     let mut root = destination.map_or_else(|| cwd.to_owned(), |name| cwd.join(path(name)));
+    if options.bare && options.separate.is_some() {
+        return Err(Error::invalid("options '--separate-git-dir' and '--bare' cannot be used together"));
+    }
     if options.bare && tree.is_some() {
         return Err(invalid_worktree());
     }
@@ -194,20 +219,49 @@ fn installed_template() -> Option<PathBuf> {
     template.is_dir().then_some(template)
 }
 
-fn copy_template(source: &Path, dest: &Path, shared: i32) -> Result<()> {
-    for entry in fs::read_dir(source).map_err(|e| Error::io("read template", source, e))? {
-        let entry = entry.map_err(|e| Error::io("read template", source, e))?;
-        let name = entry.file_name();
-        if name.as_bytes().starts_with(b".") {
-            continue;
+// Finish discovery before creating the repository. Store names rather than
+// DirEntry: retaining an entry can keep its parent directory open.
+fn template_entries(source: &Path) -> Result<Vec<(PathBuf, fs::FileType)>> {
+    let limit = || Error::unsupported("template exceeds directory traversal budget");
+    let mut work = 65_536usize;
+    let mut bytes = 16usize << 20;
+    let mut entries = Vec::new();
+    let mut pending = vec![PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let dir = source.join(&relative);
+        let depth = relative.components().count();
+        for entry in fs::read_dir(&dir).map_err(|e| Error::io("read template", &dir, e))? {
+            work = work.checked_sub(1).ok_or_else(limit)?;
+            let entry = entry.map_err(|e| Error::io("read template", &dir, e))?;
+            let name = entry.file_name();
+            if name.as_bytes().starts_with(b".") {
+                continue;
+            }
+            let path = relative.join(name);
+            bytes = bytes.checked_sub(path.as_os_str().len()).ok_or_else(limit)?;
+            let kind = entry.file_type().map_err(|e| Error::io("stat", entry.path(), e))?;
+            if kind.is_dir() {
+                if depth >= 128 {
+                    return Err(limit());
+                }
+                pending.push(path.clone());
+            }
+            entries.push((path, kind));
         }
-        let from = entry.path();
-        let to = dest.join(&name);
-        let kind = entry.file_type().map_err(|e| Error::io("stat", &from, e))?;
+    }
+    Ok(entries)
+}
+
+fn copy_template(source: &Path, dest: &Path, shared: i32, entries: Vec<(PathBuf, fs::FileType)>) -> Result<()> {
+    for (path, kind) in entries {
+        let from = source.join(&path);
+        let to = dest.join(path);
+        if from.symlink_metadata().map_err(|e| Error::io("stat", &from, e))?.file_type() != kind {
+            return Err(Error::invalid("template changed during init"));
+        }
         if kind.is_dir() {
             directory(&to)?;
             adjust(&to, shared)?;
-            copy_template(&from, &to, shared)?;
         } else if !to.is_symlink() && !to.try_exists().map_err(|e| Error::io("stat", &to, e))? {
             if kind.is_symlink() {
                 let link = fs::read_link(&from).map_err(|e| Error::io("read link", &from, e))?;
@@ -217,7 +271,8 @@ fn copy_template(source: &Path, dest: &Path, shared: i32) -> Result<()> {
                 // Git copy.c: only executability comes from the source; creation applies the umask.
                 let mode = file.metadata().map_err(|e| Error::io("stat", &from, e))?.permissions().mode();
                 let create = if mode & 0o111 == 0 { FileMode::Normal } else { FileMode::Custom(0o777) };
-                let mut temp = TempFile::new(dest, create)?;
+                let parent = to.parent().ok_or_else(|| Error::invalid("missing template parent"))?;
+                let mut temp = TempFile::new(parent, create)?;
                 io::copy(&mut file, &mut temp).map_err(|e| Error::io("copy template", &from, e))?;
                 if shared != 0 {
                     let perms = temp.file().metadata().map_err(|e| Error::io("stat", &to, e))?.permissions();
@@ -448,7 +503,8 @@ impl Options<'_> {
             &default
         };
         let full = [b"refs/heads/".as_slice(), branch].concat();
-        let head = RefName::qualified(&full)?;
+        let head = RefName::qualified(&full)
+            .map_err(|_| Error::invalid(format!("invalid branch name: {}", String::from_utf8_lossy(branch))))?;
         let old = existing_config(&git)?;
         let configured = |cfg: &Config| cfg.raw("core.sharedrepository").map(|v| shared(v.unwrap_or(b"group")));
         let explicit = self.shared.map(shared).transpose()?;
@@ -461,14 +517,14 @@ impl Options<'_> {
         let requested = required_storage(self.refs)?;
         let object_env = env::var_os("GIT_OBJECT_STORAGE_FORMAT");
         let object_default = env::var_os("GIT_DEFAULT_OBJECT_STORAGE_FORMAT");
+        let object_config = config
+            .get("init.defaultobjectstorageformat")
+            .filter(|v| valid_default(v, "object storage format", object_storage));
         let objects = self.object_storage.or_else(|| object_env.as_deref().map(OsStrExt::as_bytes)).or_else(|| {
             if existing {
                 old.get("extensions.objectstorage")
             } else {
-                object_default
-                    .as_deref()
-                    .map(OsStrExt::as_bytes)
-                    .or_else(|| config.get("init.defaultobjectstorageformat"))
+                object_default.as_deref().map(OsStrExt::as_bytes).or(object_config)
             }
         });
         let payload = fori_repo::Repository::object_payload(objects.unwrap_or(b"files"))?;
@@ -476,20 +532,16 @@ impl Options<'_> {
             && payload
                 != fori_repo::Repository::object_payload(old.get("extensions.objectstorage").unwrap_or(b"files"))?
         {
-            return Err(Error::invalid("cannot change object storage format when reinitializing"));
+            return Err(Error::invalid("attempt to reinitialize repository with different object storage payload"));
         }
         let format = if existing {
             hash(old.get("extensions.objectformat").unwrap_or(b"sha1"))?
         } else if let Some(format) = self.hash {
             format
         } else {
-            hash(
-                hash_env
-                    .as_deref()
-                    .map(OsStrExt::as_bytes)
-                    .or_else(|| config.get("init.defaultobjectformat"))
-                    .unwrap_or(b"sha1"),
-            )?
+            let configured =
+                config.get("init.defaultobjectformat").filter(|v| valid_default(v, "hash algorithm", hash));
+            hash(hash_env.as_deref().map(OsStrExt::as_bytes).or(configured).unwrap_or(b"sha1"))?
         };
         let refs = if existing {
             storage(old.get("extensions.refstorage").unwrap_or(b"files"))?
@@ -498,8 +550,14 @@ impl Options<'_> {
         } else {
             default_storage(config)?
         };
-        if self.hash.is_some_and(|h| h != format) || requested.is_some_and(|r| r != refs) {
-            return Err(Error::invalid("cannot change the object or reference format when reinitializing"));
+        if self.hash.is_some_and(|h| h != format) {
+            return Err(Error::invalid("attempt to reinitialize repository with different hash"));
+        }
+        if requested.is_some_and(|r| r != refs) {
+            return Err(Error::invalid("attempt to reinitialize repository with different reference storage format"));
+        }
+        if existing && let Some(branch) = self.branch {
+            eprintln!("warning: re-init: ignored --initial-branch={}", String::from_utf8_lossy(branch));
         }
         let template = self
             .template
@@ -507,6 +565,7 @@ impl Options<'_> {
             .or_else(|| env::var_os("GIT_TEMPLATE_DIR").map(PathBuf::from))
             .or(config.path("init.templatedir")?)
             .or_else(installed_template);
+        let mut planned = None;
         if let Some(dir) = &template
             && !dir.as_os_str().is_empty()
             && let Ok(source) = cwd.join(dir).canonicalize()
@@ -517,10 +576,19 @@ impl Options<'_> {
             if source.join("config").is_symlink() {
                 return Err(Error::unsupported("symbolic template config"));
             }
+            if source.is_dir() {
+                planned = Some((template_entries(&source)?, source.clone()));
+            }
             // The template's own config takes effect only after copying, never over a local config.
             if explicit.is_none() && !git.join("config").exists() && source.join("config").is_file() {
                 shared = configured(&existing_config(&source)?).transpose()?.unwrap_or(inherited);
             }
+        }
+        let external = if self.origin.is_none() { env::var_os("GIT_OBJECT_DIRECTORY") } else { None };
+        if let Some(path) = &external
+            && (path.is_empty() || shared != 0 || payload.is_some())
+        {
+            return Err(Error::unsupported("external object directory with empty path, sharing or storage payload"));
         }
         let mut pending = Vec::new();
         if self.origin.is_some() {
@@ -551,13 +619,16 @@ impl Options<'_> {
                 if source.join("config").is_symlink() {
                     return Err(Error::invalid("template config changed during init"));
                 }
-                copy_template(&source, &git, template_mode)?;
+                let (entries, _) = planned
+                    .filter(|(_, root)| root == &source)
+                    .ok_or_else(|| Error::invalid("template changed during init"))?;
+                copy_template(&source, &git, template_mode, entries)?;
             } else {
                 eprintln!("warning: templates not found in {}", source.display());
             }
         }
         // Git keeps an empty objects/ discovery marker for custom storage.
-        let mut odb = git.join("objects");
+        let mut odb = external.map_or_else(|| git.join("objects"), |dir| root.join(dir));
         if let Some(payload) = payload {
             directory(&odb)?;
             adjust(&odb, shared)?;
@@ -583,7 +654,6 @@ impl Options<'_> {
                 directory(&git.join("reftable"))?;
                 write_new(&git.join("reftable/tables.list"), b"")?;
                 write_new(&git.join("refs/heads"), b"this repository uses the reftable format\n")?;
-                write_new(&git.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
             }
             RefStorage::Reftable => (),
         }
@@ -681,6 +751,11 @@ impl Options<'_> {
                     Format::Sha1 => effects::refs::initialize::<Sha1>(&git, refs, head)?,
                     Format::Sha256 => effects::refs::initialize::<Sha256>(&git, refs, head)?,
                 }
+            }
+            if refs == RefStorage::Reftable {
+                // HEAD makes the repository discoverable. Publish it only once
+                // config selects the right backend and its initial transaction finished.
+                write_new(&git.join("HEAD"), b"ref: refs/heads/.invalid\n")?;
             }
             adjust(&git.join("HEAD"), shared)?;
             if refs == RefStorage::Reftable && shared != 0 {

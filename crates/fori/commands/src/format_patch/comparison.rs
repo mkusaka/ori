@@ -1,0 +1,163 @@
+//! Resolve range-diff and cover commentary before opening any output file.
+use super::{Context, Error, HashKind, LogDiff, Mail, Person, Result, date_value, output_error, revision};
+use crate::log::notes::Selection;
+use fori_core::Id;
+use std::{collections::BTreeMap, io::Write};
+
+#[derive(Default)]
+pub(super) struct Comparison<'a> {
+    pub previous: Option<&'a [u8]>,
+    pub cover: Option<bool>,
+    pub version: Option<&'a [u8]>,
+    pub notes: Selection,
+    pub range_notes: Option<Selection>,
+}
+impl<'a> Comparison<'a> {
+    pub(super) fn configure(&mut self, ctx: &Context<'_>) -> Result<()> {
+        for (_, key, value) in ctx.repo.config.entries() {
+            match key {
+                b"format.coverletter" => {
+                    self.cover = if value == Some(b"auto") { None } else { Some(fori_repo::config_boolean(value)?) }
+                }
+                b"format.notes" => match fori_repo::config_boolean(value) {
+                    Ok(true) => {
+                        self.notes.enabled = Some(true);
+                        self.notes.defaults = true;
+                    }
+                    Ok(false) => self.notes = Selection::default(),
+                    Err(_) => self.notes.add(value.unwrap_or_default()),
+                },
+                _ if key.starts_with(b"format.") => return Err(Error::unsupported("format-patch configuration")),
+                _ => (),
+            }
+        }
+        Ok(())
+    }
+    pub(super) fn option(&mut self, arg: &'a [u8]) -> Result<bool> {
+        match arg {
+            b"--cover-letter" | b"--no-cover-letter" => self.cover = Some(arg == b"--cover-letter"),
+            b"--notes" => {
+                self.notes.enabled = Some(true);
+                self.notes.defaults = true;
+            }
+            b"--no-notes" => self.notes = Selection::default(),
+            b"--no-range-diff-notes" => self.range_notes = Some(Selection::default()),
+            _ if let Some(name) = arg.strip_prefix(b"--notes=") => self.notes.add(name),
+            _ if let Some(name) = arg.strip_prefix(b"--range-diff-notes=") => {
+                self.range_notes.get_or_insert_with(Selection::default).add(name)
+            }
+            _ if let Some(name) = arg.strip_prefix(b"--range-diff=") => self.previous = Some(name),
+            _ if let Some(version) = arg.strip_prefix(b"-v").or_else(|| arg.strip_prefix(b"--reroll-count=")) => {
+                if version.is_empty()
+                    || version.len() > 32
+                    || !version.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                {
+                    return Err(Error::unsupported("format-patch reroll count"));
+                }
+                self.version = Some(version);
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+type Message = (Vec<u8>, Vec<u8>, Vec<u8>);
+pub(super) fn prepare<H: HashKind>(
+    ctx: &Context<'_>,
+    opts: &Mail<'_>,
+    series: &mut Vec<Message>,
+    ids: &[Id<H>],
+    base: Option<Id<H>>,
+    minimum: usize,
+) -> Result<bool> {
+    let spec = &opts.comparison;
+    let Some(&tip) = ids.first() else { return Ok(false) };
+    let cover = spec.cover.unwrap_or(spec.previous.is_some() && series.len() > 1);
+    if !cover && spec.previous.is_none() {
+        return Ok(false);
+    }
+    if !cover && series.len() > 1 {
+        return Err(Error::invalid("--range-diff requires --cover-letter or single patch"));
+    }
+    let mut comment = Vec::new();
+    if let Some(prior) = spec.previous {
+        let base = base.ok_or_else(|| Error::unsupported("root range-diff commentary"))?;
+        comment.extend_from_slice(b"\nRange-diff");
+        if let Some(v) = spec.version.and_then(|v| revision::number(v).ok()).and_then(|v| v.checked_sub(1)) {
+            write!(comment, " against v{v}").map_err(output_error)?;
+        }
+        comment.extend_from_slice(b":\n");
+        comment.extend_from_slice(&crate::range_diff::commentary::<H>(
+            ctx,
+            prior,
+            base.hex().as_bytes(),
+            tip.hex().as_bytes(),
+            spec.range_notes.as_ref().unwrap_or(&spec.notes),
+        )?);
+    }
+    if !cover {
+        if let Some((_, _, content)) = series.first_mut() {
+            let end = if opts.signature.is_empty() {
+                content.len()
+            } else {
+                content.windows(5).rposition(|s| s == b"\n-- \n").map_or(content.len(), |n| n + 1)
+            };
+            content.splice(end..end, comment);
+        }
+        return Ok(false);
+    }
+    let store = ctx.objects::<H>()?;
+    let mut header = b"From ".to_vec();
+    if opts.zero {
+        header.extend(std::iter::repeat_n(b'0', H::LEN * 2));
+    } else {
+        header.extend_from_slice(tip.hex().as_bytes());
+    }
+    header.extend_from_slice(b" Mon Sep 17 00:00:00 2001\nFrom: ");
+    let actor = ctx.repo.config.committer()?;
+    let person = Person::parse(&actor, b"");
+    header.extend_from_slice(person.name);
+    header.extend_from_slice(b" <");
+    header.extend_from_slice(person.email);
+    header.extend_from_slice(b">\nDate: ");
+    date_value(person.date, b"rfc", &mut header)?;
+    let mut content = b"*** BLURB HERE ***\n\n".to_vec();
+    let mut authors = BTreeMap::<&[u8], Vec<&[u8]>>::new();
+    for (head, title, _) in series.iter().rev() {
+        authors.entry(Person::parse(head, b"From: ").name).or_default().push(title);
+    }
+    for (author, titles) in authors {
+        content.extend_from_slice(author);
+        writeln!(content, " ({}):", titles.len()).map_err(output_error)?;
+        for title in titles {
+            content.extend_from_slice(b"  ");
+            content.extend_from_slice(title);
+            content.push(b'\n');
+        }
+        content.push(b'\n');
+    }
+    if let Some(base) = base {
+        let mut flags = vec!["--stat".into(), "--no-color".into()];
+        flags.extend_from_slice(&opts.widths);
+        let diff = LogDiff::parse(ctx, &flags)?.with_merge_summary();
+        let mut scratch = Vec::new();
+        diff.render(
+            &store,
+            minimum,
+            Some(revision::tree(&store, base, &mut scratch)?),
+            revision::tree(&store, tip, &mut scratch)?,
+            &mut content,
+        )?;
+    }
+    content.extend_from_slice(&comment);
+    if !opts.signature.is_empty() {
+        content.extend_from_slice(b"-- \n");
+        content.extend_from_slice(opts.signature);
+        if !content.ends_with(b"\n") {
+            content.push(b'\n');
+        }
+        content.push(b'\n');
+    }
+    series.push((header, b"*** SUBJECT HERE ***".to_vec(), content));
+    Ok(true)
+}

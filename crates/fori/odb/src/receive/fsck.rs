@@ -85,10 +85,16 @@ impl Fsck {
     }
     pub fn issue(&self, name: &'static str) -> Result<()> {
         match self.level(name) {
-            Level::Error => Err(Error::corrupt(name)),
+            Level::Error => Err(Error::corrupt(match name {
+                "gitmodulesurl" => "gitmodulesUrl: disallowed submodule URL",
+                "gitmodulesname" => "gitmodulesName: disallowed submodule name",
+                "gitmodulespath" => "gitmodulesPath: disallowed submodule path",
+                "gitmodulesupdate" => "gitmodulesUpdate: disallowed submodule update setting",
+                _ => name,
+            })),
             Level::Warn => {
                 use std::io::Write;
-                let _ = writeln!(std::io::stderr().lock(), "warning: {name}");
+                let _ = writeln!(std::io::stderr().lock(), "warning: {}", inspect::description(name));
                 Ok(())
             }
             Level::Ignore => Ok(()),

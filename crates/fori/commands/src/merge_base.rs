@@ -66,9 +66,13 @@ fn find<H: HashKind>(ctx: &mut Context<'_>, mode: Mode, all: bool, names: &[&[u8
         let Some((&name, rest)) = names.split_first() else { return Ok(ExitStatus::Usage) };
         let reference = revision::resolve::<H>(ctx, name)?;
         let full = reference.name.ok_or_else(|| Error::invalid("expected a ref"))?;
-        let log = revision::refs::<H>(&ctx.repo.layout)?.reflog(RefName::new(&full)?)?;
+        let log = match revision::refs::<H>(&ctx.repo.layout)?.reflog(RefName::new(&full)?) {
+            Ok(log) => Some(log),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(e),
+        };
         let mut candidates = Vec::new();
-        for (i, entry) in log.entries().enumerate() {
+        for (i, entry) in log.iter().flat_map(|log| log.entries()).enumerate() {
             for id in (i == 0).then_some(entry.old).into_iter().chain([entry.new]) {
                 if !id.is_null() && matches!(store.header(&id), Ok((ObjectKind::Commit, _))) {
                     candidates.push(id);

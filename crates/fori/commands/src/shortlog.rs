@@ -27,6 +27,7 @@ struct Report {
     author: bool,
     committer: bool,
     fmt: pretty::Format,
+    minimum: Option<usize>,
     groups: BTreeMap<Vec<u8>, Group>,
 }
 impl Report {
@@ -98,23 +99,31 @@ impl Report {
         for arg in list.revs {
             range.add(ctx, &store, &mut history, arg)?;
         }
-        let minimum = revision::minimum(&ctx.repo.config, &store)?;
+        let minimum = match self.minimum {
+            Some(n) => n,
+            None => revision::minimum(&ctx.repo.config, &store)?,
+        };
+        let config = &ctx.repo.config;
+        let output = crate::log::Encoding::parse(
+            config.get("i18n.logoutputencoding").or_else(|| config.get("i18n.commitencoding")).unwrap_or(b"UTF-8"),
+        )?;
+        let mut converted = Vec::new();
         let mut walk = history.excluding(&range.tips, &range.negative, list.walk)?;
         let mut page = Page::default();
         let mut title = Vec::new();
         while walk.read_page(Need::Bodies, 256, &mut page)? {
             for (id, raw) in page.bodies() {
                 title.clear();
+                // Group identities and render subjects in the same output encoding.
+                let original = Commit::<H>::parse(raw)?;
+                let encoding = original.encoding();
+                let bytes = output.convert(encoding, raw, &mut converted)?;
                 if !self.summary {
-                    let commit = Commit::parse(raw)?;
-                    let encoding = commit.encoding();
-                    if encoding.is_some_and(|v| !v.eq_ignore_ascii_case(b"utf-8")) {
-                        return Err(Error::unsupported("shortlog encoding"));
-                    }
+                    let commit = if std::ptr::eq(raw, bytes) { original } else { Commit::parse(bytes)? };
                     pretty::Entry {
                         id,
                         commit,
-                        raw,
+                        raw: bytes,
                         encoding,
                         store: &store,
                         minimum,
@@ -124,9 +133,9 @@ impl Report {
                     }
                     .render(&self.fmt, &mut title)?;
                 }
-                let author = self.author.then(|| self.identity(Person::parse(raw, b"author ")));
+                let author = self.author.then(|| self.identity(Person::parse(bytes, b"author ")));
                 if self.committer {
-                    let committer = self.identity(Person::parse(raw, b"committer "));
+                    let committer = self.identity(Person::parse(bytes, b"committer "));
                     if Some(&committer) != author.as_ref() {
                         self.record(committer, &title)?;
                     }
@@ -177,7 +186,7 @@ pub(super) fn request<H: HashKind>(
     report.print(out).map_err(output_error)
 }
 
-pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+fn parse(args: &[OsString]) -> Result<(Report, Vec<OsString>)> {
     let mut report = Report::default();
     report.fmt.style = b"format:%s".to_vec();
     let mut revs = Vec::new();
@@ -200,6 +209,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 report.email |= flags.contains(&b'e');
                 report.committer |= flags.contains(&b'c');
             }
+            s if let Some(date) = s.strip_prefix(b"--date=") => report.fmt.date = date.to_vec(),
+            s if let Some(n) = s.strip_prefix(b"--abbrev=") => report.minimum = Some(revision::number(n)?.max(4)),
             s if s.starts_with(b"--format=") => {
                 let pattern = s.strip_prefix(b"--format=").unwrap_or_default();
                 report.fmt.style =
@@ -209,6 +220,22 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     report.author |= !report.committer;
+    Ok((report, revs))
+}
+
+pub(crate) fn standalone(ctx: &mut crate::Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (mut report, revs) = parse(args)?;
+    if !revs.is_empty() || io::stdin().is_terminal() {
+        return Err(Error::unsupported("shortlog revisions outside repository"));
+    }
+    report.fmt.map.standalone(ctx)?;
+    report.stdin()?;
+    report.print(ctx.out).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}
+
+pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (mut report, revs) = parse(args)?;
     report.fmt.map.load(ctx)?;
     let mut list = Listing::parse(ctx, &revs)?;
     if list.count || list.objects || list.sides {

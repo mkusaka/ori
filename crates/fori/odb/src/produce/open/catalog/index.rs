@@ -27,14 +27,20 @@ impl<H: HashKind> Sidecar<H> {
     }
 }
 impl Run {
-    pub(super) fn index<H: HashKind>(&mut self, dir: &Path, checksum: Id<H>, mut v1: bool) -> Result<TempFile> {
+    pub(super) fn index<H: HashKind>(
+        &mut self,
+        dir: &Path,
+        checksum: Id<H>,
+        mut v1: bool,
+        limit: u64,
+    ) -> Result<TempFile> {
         let mut buckets = [0u32; 256];
         for record in self.iter()? {
             let record = record?;
             let bucket = usize::from(*record.0.first().ok_or_else(invalid)?);
             let n = buckets.get_mut(bucket).ok_or_else(invalid)?;
             *n = n.checked_add(1).ok_or_else(invalid)?;
-            v1 &= record.slot()?.offset < 0x8000_0000;
+            v1 &= record.slot()?.offset <= limit;
         }
         let mut output = Sidecar::<H>::new(dir)?;
         if !v1 {
@@ -59,7 +65,7 @@ impl Run {
             let mut large = 0u32;
             for row in self.iter()? {
                 let offset = row?.slot()?.offset;
-                let word = if offset < 0x8000_0000 {
+                let word = if offset <= limit {
                     offset as u32
                 } else {
                     if large >= 0x8000_0000 {
@@ -74,7 +80,7 @@ impl Run {
             if large != 0 {
                 for row in self.iter()? {
                     let offset = row?.slot()?.offset;
-                    if offset >= 0x8000_0000 {
+                    if offset > limit {
                         output.push(&offset.to_be_bytes())?;
                     }
                 }

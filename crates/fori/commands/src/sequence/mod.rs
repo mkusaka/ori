@@ -7,6 +7,7 @@ mod record;
 mod resolution;
 pub(crate) use resolution::merge as continue_merge;
 mod resume;
+mod strategy;
 mod todo;
 
 use crate::{
@@ -56,6 +57,7 @@ enum Redundant {
 
 #[derive(Default)]
 struct Options {
+    strategy: strategy::Strategy,
     redundant: Redundant,
     empty_message: bool,
     no_commit: bool,
@@ -153,6 +155,7 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
             b"-m" | b"--mainline" => {
                 opts.mainline = Some(revision::number(args.next().ok_or_else(|| Error::invalid("missing mainline"))?)?)
             }
+            _ if opts.strategy.parse(arg, &mut args)? => {}
             _ if arg.starts_with(b"-") => return Err(Error::unsupported("replay option")),
             _ => names.push(arg),
         }
@@ -170,9 +173,9 @@ fn run<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], action: Action) ->
         objects: &objects,
         refs: &*refs,
         action,
+        strategy: opts.strategy.configure(merge::settings(config)?),
         opts,
         minimum: revision::minimum(config, &objects)?,
-        strategy: merge::settings(config)?,
         rerere: crate::rerere::enabled(ctx)?,
     };
     let todo = todo::plan(ctx, &machine, &names)?;

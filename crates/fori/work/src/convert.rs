@@ -25,6 +25,17 @@ fn stats(data: &[u8]) -> Stats {
     s.binary |= printable >> 7 < control;
     s
 }
+/// The ls-files --eol vocabulary, before applying any conversion.
+pub fn eol_info(data: &[u8]) -> &'static str {
+    let s = stats(data);
+    match (s.binary, s.lf, s.crlf) {
+        (true, _, _) => "-text",
+        (_, true, true) => "mixed",
+        (_, true, false) => "lf",
+        (_, false, true) => "crlf",
+        _ => "none",
+    }
+}
 pub(crate) fn contains_crlf(data: &[u8]) -> bool {
     let s = stats(data);
     s.crlf && !s.binary
@@ -88,6 +99,20 @@ impl CheckoutEol {
                 s.lf && !s.crlf && !s.binary
             }
         }
+    }
+}
+/// Report the explicit attribute action, not the core.autocrlf fallback.
+pub fn eol_attr(attrs: &Resolved<'_>) -> &'static str {
+    let mode = action(attrs.get(b"text")).or_else(|| action(attrs.get(b"crlf")));
+    match (mode, attrs.get(b"eol")) {
+        (Some(Text::Binary), _) => "-text",
+        (Some(Text::Auto), Attribute::Value(b"lf")) => "text=auto eol=lf",
+        (Some(Text::Auto), Attribute::Value(b"crlf")) => "text=auto eol=crlf",
+        (Some(Text::Auto), _) => "text=auto",
+        (_, Attribute::Value(b"crlf")) => "text eol=crlf",
+        (_, Attribute::Value(b"lf")) | (Some(Text::Input), _) => "text eol=lf",
+        (Some(Text::Force), _) => "text",
+        (None, _) => "",
     }
 }
 fn line_endings(config: &Conversion, attrs: &Resolved<'_>) -> (Text, CheckoutEol) {

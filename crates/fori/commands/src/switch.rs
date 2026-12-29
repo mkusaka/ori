@@ -16,7 +16,7 @@ use fori_core::{Error, Format, HashKind, Id, ObjectKind, RepoPath, Result, Sha1,
 use fori_diff::Item;
 use fori_index::Comparison;
 use fori_odb::ObjectStore;
-use fori_refs::{Edit, Expected, Follow, RefName, RefStore, Resolved};
+use fori_refs::{Follow, RefName, RefStore, Resolved};
 use fori_work::checkout::{Change, Decision, Disk, Mode, PathState, Refusal, Trees, Worktree, plan};
 use std::{
     ffi::{OsStr, OsString},
@@ -55,6 +55,7 @@ pub(crate) fn checkout(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitS
     if let Some((option, rest)) = args.split_first()
         && matches!(option.as_bytes(), b"-p" | b"--patch")
     {
+        fori_core::trace::mode("patch");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Checkout, rest);
     }
     if let Some(pos) = args.iter().position(|arg| arg == "--") {
@@ -420,7 +421,9 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
     } else {
         opts
     };
-    if old.id.is_none() && opts.name.is_none() {
+    let unborn = old.id.is_none() && opts.name.is_none();
+    fori_core::trace::mode(if unborn { "unborn" } else { "branch" });
+    if unborn {
         let Some(label) = opts.create else { return Err(Error::invalid("You are on a branch yet to be born")) };
         if label.is_empty() || label.starts_with(b"-") || label == b"HEAD" {
             return Err(Error::invalid("invalid branch name"));
@@ -431,13 +434,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
             return Err(Error::invalid("branch already exists"));
         }
         crate::worktree::check_branch(ctx, &*store, &full, false)?;
-        let edit = Edit {
-            name: RefName::new(b"HEAD")?,
-            expected: Expected::Any,
-            follow: Follow::NoDeref,
-            change: fori_refs::Change::Symbolic(branch),
-            message: b"",
-        };
+        let reason = refs::Replace::SwitchHead(fori_refs::Change::Symbolic(branch));
+        let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, b"");
         refs::publish(ctx, &*store, &[edit], false)?;
         if !opts.quiet {
             eprintln!("Switched to a new branch '{}'", String::from_utf8_lossy(label));
@@ -540,13 +538,11 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         let name = RefName::new(target.branch.as_deref().ok_or_else(|| Error::invalid("missing branch name"))?)?;
         let reason = if target.existing.is_some() { b"branch: Reset to ".as_slice() } else { b"branch: Created from " };
         let message = [reason, &target.start].concat();
-        let edit = Edit {
+        let edit = refs::Update::Observed { target: target.id, expected: target.existing }.edit(
             name,
-            expected: target.existing.map_or(Expected::Missing, Expected::Id),
-            change: fori_refs::Change::Set(target.id),
-            follow: Follow::NoDeref,
-            message: &message,
-        };
+            Follow::NoDeref,
+            &message,
+        );
         if opts.create_log {
             refs::publish(ctx, &*store, &[edit], true)?;
         } else {
@@ -561,13 +557,8 @@ fn apply<H: HashKind>(ctx: &mut Context<'_>, opts: Options<'_>) -> Result<ExitSt
         Some(name) => fori_refs::Change::Symbolic(RefName::new(name)?),
         None => fori_refs::Change::Set(target.id),
     };
-    let edit = Edit {
-        name: RefName::new(b"HEAD")?,
-        expected: Expected::Any,
-        change,
-        follow: Follow::NoDeref,
-        message: &message,
-    };
+    let reason = refs::Replace::SwitchHead(change);
+    let edit = refs::Update::Unconditional { reason }.edit(RefName::new(b"HEAD")?, Follow::NoDeref, &message);
     refs::publish_as(ctx, &*store, &[edit], &committer)?;
     clear_after_switch(ctx, &*store, &committer, conflict)?;
     if !opts.quiet {
@@ -676,6 +667,30 @@ pub(super) fn transition<H: HashKind>(
     transition_with(ctx, objects, from, to, policy, force_write, None)
 }
 
+/// Preview a recursive pull against the staged packs without exposing the
+/// new tips, FETCH_HEAD or any of the child's new objects.
+pub(crate) fn check_pull<H: HashKind>(
+    ctx: &Context<'_>,
+    objects: &ObjectStore<H>,
+    from: Id<H>,
+    to: Id<H>,
+    downloads: &nested::Downloads,
+) -> Result<()> {
+    let extras = Extras {
+        recursion: Some(nested::Phase::Check(0, Some(downloads))),
+        overlay: None,
+        changes: None,
+        destination: None,
+        retry: None,
+        preserve_ignored: false,
+        observed: None,
+    };
+    if !install(ctx, objects, Some(from), to, Operation::Integrate, false, extras)? {
+        return Err(Error::invalid("recursive pull would overwrite local changes"));
+    }
+    Ok(())
+}
+
 pub(super) fn recursive_transition<H: HashKind>(
     ctx: &Context<'_>,
     objects: &ObjectStore<H>,
@@ -761,7 +776,7 @@ pub(super) fn discard_scanned<H: HashKind>(
 }
 
 struct Extras<'a, H: HashKind> {
-    recursion: Option<nested::Phase>,
+    recursion: Option<nested::Phase<'a>>,
     observed: Option<Scanned<H>>,
     overlay: Option<crate::merge::Overlay<'a, H>>,
     changes: Option<&'a mut Vec<u8>>,
@@ -787,8 +802,8 @@ fn install<H: HashKind>(
     let unrefreshed = matches!(operation, Operation::Keep | Operation::Merge | Operation::ReadTree);
     let work = Worktree::open(ctx.root()?, &ctx.repo.config)?;
     let work = if operation == Operation::Clone { work.for_clone() } else { work };
-    let sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
-    if sparse_rules.is_some()
+    let sparse_checkout = ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    if sparse_checkout
         && (recursion.is_some()
             || overlay.is_some()
             || observed.is_some()
@@ -801,7 +816,7 @@ fn install<H: HashKind>(
     }
     let (snapshot, observed, collapsed) = match observed {
         Some(scanned) => (scanned.snapshot, Some(scanned.tracked), false),
-        None if sparse_rules.is_some() => {
+        None if sparse_checkout => {
             let (snapshot, collapsed) = crate::sparse_checkout::read_expanded::<H>(ctx)?;
             (snapshot, None, collapsed)
         }
@@ -809,9 +824,12 @@ fn install<H: HashKind>(
     };
     let base = &snapshot;
     let unmerged = base.index.conflicts().len() > 0;
-    if unmerged && sparse_rules.is_some() {
+    if unmerged && sparse_checkout {
         return Err(Error::unsupported("unmerged sparse checkout"));
     }
+    // Parsing patterns can warn about a cone fallback. Refuse unsupported
+    // unmerged transitions before emitting that diagnostic.
+    let sparse_rules = crate::sparse_checkout::Rules::open(ctx)?;
     if unmerged && !discard && operation != Operation::Merge {
         return Err(Error::unsupported("unmerged checkout"));
     }
@@ -828,6 +846,9 @@ fn install<H: HashKind>(
     // With a matching cache-tree the index *is* the old tree. The cached
     // comparison skips equal subtrees and only retains differing names.
     let mut nested = recursion.map(|phase| nested::Batch::new(ctx, base, phase, force)).transpose()?;
+    if let Some(batch) = &mut nested {
+        batch.incoming(ctx, objects, destination)?;
+    }
     let incremental = recursion.is_none()
         && !unmerged
         && sparse_rules.is_none()
@@ -853,15 +874,6 @@ fn install<H: HashKind>(
                 old.push(change.path, item);
             }
             if let Some(item) = change.before {
-                if item.mode == 0o120000
-                    && change
-                        .path
-                        .rsplit(|b| *b == b'/')
-                        .next()
-                        .is_some_and(|leaf| leaf.eq_ignore_ascii_case(b".gitmodules"))
-                {
-                    return Err(Error::invalid("invalid symbolic link for .gitmodules"));
-                }
                 target.push(change.path, item);
             }
             Ok(())
@@ -910,6 +922,7 @@ fn install<H: HashKind>(
     let (mut left, mut right) = (0usize, 0usize);
     let mut paths = Vec::new();
     let mut missing_parent = b"".as_slice();
+    let mut expanded_on_disk = false;
     let mut displaced = Vec::new();
     let mut blocked = Vec::new();
     let mut directories = std::collections::BTreeSet::new();
@@ -927,6 +940,11 @@ fn install<H: HashKind>(
         };
         let prior = before.filter(|e| e.0 == path).map(|e| e.1);
         let next = after.filter(|e| e.0 == path).map(|e| e.1);
+        // The index writer cannot encode null entries, even when the
+        // caller explicitly allows them. Reject before touching the tree.
+        if next.is_some_and(|item| item.id.is_null()) {
+            return Err(Error::unsupported("checkout of a null object id"));
+        }
         if prior.is_some() {
             left = left.saturating_add(1);
         }
@@ -1006,15 +1024,43 @@ fn install<H: HashKind>(
         let index = entry.map(|e| Item { id: if e.stage == 0 { e.id } else { Id::null() }, mode: e.mode });
         let mut state =
             PathState { path: RepoPath::checked(path, hfs, ntfs)?, trees, index, target: next, disk: Disk::Missing };
+        if next.is_some_and(|item| item.mode == 0o120000) {
+            state.path.check_symlink(hfs, ntfs)?;
+        }
         if let Some(rules) = &sparse_rules {
             let excluded = !rules.includes(path);
-            if entry.is_some_and(|e| e.flags.skip_worktree != excluded) {
-                return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
+            if !excluded && entry.is_some_and(|e| e.flags.skip_worktree) {
+                return Err(Error::unsupported("sparse checkout with stale skip bits"));
             }
             if excluded {
-                // Skip-worktree suppresses filesystem effects, not the
-                // two-tree safety check or the staged object transition.
-                if work.stat_candidate(state.path, &mut missing_parent)?.is_some() {
+                let actual = work.stat_candidate(state.path, &mut missing_parent)?;
+                if let Some(e) = entry
+                    && (!e.flags.skip_worktree || actual.is_some())
+                {
+                    // A hard reset also reapplies sparsity to tracked files
+                    // left by a dirty or copied worktree. Do not displace an
+                    // untracked obstruction or recurse into a directory.
+                    if !force
+                        || index != next
+                        || e.mode == 0o160000
+                        || e.stage != 0
+                        || actual.is_some_and(|f| !matches!(f.mode & 0o170000, 0o100000 | 0o120000))
+                        || ctx.repo.config.boolean("sparse.expectfilesoutsideofpatterns", false)?
+                    {
+                        return Err(Error::unsupported("sparse checkout with materialized or stale skip bits"));
+                    }
+                    if actual.is_some() {
+                        displaced.push(path.to_vec());
+                        expanded_on_disk |= collapsed && e.flags.skip_worktree;
+                    }
+                    if !e.flags.skip_worktree {
+                        let flags = fori_index::Flags { skip_worktree: true, ..Default::default() };
+                        updates.push(path, Action::Stage(0, e.id, e.mode, e.stat, flags));
+                        updates.updated_skipworktree = true;
+                    }
+                    continue;
+                }
+                if actual.is_some() {
                     return Err(Error::unsupported("materialized sparse path"));
                 }
                 match state.decide(Mode::IndexOnly) {
@@ -1030,7 +1076,7 @@ fn install<H: HashKind>(
             }
         }
         if let Some(batch) = &mut nested
-            && (discard || index == prior || index == next)
+            && (discard || operation == Operation::Merge || index == prior || index == next)
         {
             batch.record(ctx, path, index, next)?;
         }
@@ -1160,7 +1206,14 @@ fn install<H: HashKind>(
                 // will recognize the existing directory and leave it intact.
                 Disk::Missing
             } else if file.mode & 0o170000 == 0o040000 && entry.is_some_and(|e| e.mode == 0o160000) {
-                if work.vacant_after(state.path, |_| false)? {
+                if let Some(batch) = nested.as_ref().filter(|batch| batch.removes(path)) {
+                    if next.is_some() || target.first_descendant(path)?.is_some() {
+                        batch.vacate(&work, state.path, preserve_ignored, &mut displaced)?;
+                        Disk::Clean
+                    } else {
+                        Disk::Missing
+                    }
+                } else if work.vacant_after(state.path, |_| false)? {
                     Disk::Clean
                 } else if let Some(child) = target.first_descendant(path)? {
                     // A populated gitlink stays on disk. Do not let below_removal
@@ -1249,7 +1302,25 @@ fn install<H: HashKind>(
             }
         }
     }
+    let mut folded = Vec::new();
     for (slot, parent, leaf) in blocked {
+        // A directory may be opened through the target's spelling. Only
+        // accept aliases of clean leaves actually scheduled for deletion.
+        if leaf
+            && ignore_case
+            && directories.contains(parent.as_bytes())
+            && work.vacant_after(parent, |name| {
+                folded.clear();
+                folded.extend(name.iter().map(u8::to_ascii_lowercase));
+                matches!(removing.get(&folded), Some(&(old, true))
+                    if RepoPath::new(name).and_then(|path| work.same_file(old, path)).unwrap_or(false))
+            })?
+        {
+            directories.remove(parent.as_bytes());
+            paths.get_mut(slot).ok_or_else(|| Error::invalid("checkout directory alias"))?.disk =
+                Disk::VacatedDirectory;
+            continue;
+        }
         // A parent replaced by another file is also vacated before
         // checkout. Its new contents participate in ordered D/F collisions.
         if !directories.contains(parent.as_bytes())
@@ -1358,7 +1429,7 @@ fn install<H: HashKind>(
                 return Err(Error::corrupt("invalid checkout blob"));
             }
         }
-        if matches!(recursion, Some(nested::Phase::Check(_))) {
+        if matches!(recursion, Some(nested::Phase::Check(..))) {
             return Ok(true);
         }
     }
@@ -1383,11 +1454,15 @@ fn install<H: HashKind>(
         updates.discard_undo = base.index.extension(b"REUC").is_some();
         let mut names = Vec::new();
         let retained = sparse::retain(&plan, &mut names)?;
+        let advise = expanded_on_disk && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
         updates.sparse_reset(
             ctx,
             snapshot,
             |dir| !rules.includes(dir),
             || {
+                if advise {
+                    crate::sparse_checkout::expansion_advice(ctx);
+                }
                 let stats = checkout_index::materialize(ctx, objects, prepared, &work, &retained)?;
                 Ok(retained.files.iter().zip(stats).map(|((path, _), stat)| (path.as_bytes().to_vec(), stat)).collect())
             },
@@ -1395,10 +1470,13 @@ fn install<H: HashKind>(
         return Ok(true);
     }
     let lock = LockedIndex::reserve(ctx, base)?;
-    if let Some(batch) = nested {
-        batch.apply(ctx)?;
+    if let Some(batch) = &mut nested {
+        batch.apply(ctx, false)?;
     }
     let stats = checkout_index::materialize(ctx, objects, prepared, &work, &plan)?;
+    if let Some(batch) = &mut nested {
+        batch.apply(ctx, true)?;
+    }
     // Switching to an existing branch writes even an unchanged index. A
     // branch created from HEAD can instead keep the old image untouched.
     updates.force_write = force_write;

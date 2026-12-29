@@ -56,10 +56,21 @@ pub(crate) fn replacements<H: HashKind>(ctx: &Context<'_>) -> Result<Overrides<H
     Ok(overrides)
 }
 
+pub(crate) fn read_grafts<H: HashKind>(ctx: &Context<'_>, overrides: &mut Overrides<H>) -> Result<()> {
+    let bytes = optional(&ctx.repo.layout.common_dir.join("info/grafts"))?;
+    if !bytes.is_empty() && ctx.repo.config.boolean("advice.graftfiledeprecated", true)? {
+        eprintln!(
+            "hint: Support for <GIT_DIR>/info/grafts is deprecated\nhint: and will be removed in a future Git version.\nhint:\nhint: Please use \"git replace --convert-graft-file\"\nhint: to convert the grafts into replace refs.\nhint:\nhint: Turn this message off by running\nhint: \"git config set advice.graftFileDeprecated false\""
+        );
+    }
+    overrides.read_grafts(&bytes, |_| eprintln!("error: bad graft data"));
+    Ok(())
+}
+
 pub(crate) fn history<'a, H: HashKind>(ctx: &Context<'_>, store: &'a ObjectStore<H>) -> Result<History<'a, H>> {
     let layout = &ctx.repo.layout;
     let mut overrides = replacements(ctx)?;
-    overrides.read_grafts(&optional(&layout.common_dir.join("info/grafts"))?, |_| eprintln!("error: bad graft data"));
+    read_grafts(ctx, &mut overrides)?;
     let shallow = optional(&layout.common_dir.join("shallow"))?;
     if !shallow.is_empty() {
         overrides.read_shallow(&shallow)?;
@@ -236,6 +247,29 @@ impl<H: HashKind> Range<H> {
         let prefix: &[u8] = match key {
             b"--not" if glob.is_none() => {
                 self.inverted = !self.inverted;
+                return Ok(());
+            }
+            b"--reflog" if glob.is_none() => {
+                if ctx.repo.layout.common_dir.join("worktrees").is_dir() {
+                    return Err(Error::unsupported("reflog tips across linked worktrees"));
+                }
+                let refs = revision::refs::<H>(&ctx.repo.layout)?;
+                let mut seen = std::collections::HashSet::new();
+                let mut bytes = Vec::new();
+                for name in refs.reflog_names()? {
+                    let log = refs.reflog(fori_refs::RefName::new(&name)?)?;
+                    for entry in log.checked_entries() {
+                        let entry = entry?;
+                        for id in [entry.old, entry.new] {
+                            if id.is_null() || !seen.insert(id) || !store.contains(&id)? {
+                                continue;
+                            }
+                            if let Some(commit) = peel(store, id, &mut bytes)? {
+                                self.side(false).push(commit);
+                            }
+                        }
+                    }
+                }
                 return Ok(());
             }
             b"--all" if glob.is_none() => b"refs/",

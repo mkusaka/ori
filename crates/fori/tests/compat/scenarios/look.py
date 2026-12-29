@@ -555,6 +555,42 @@ def depth_limit(r):
         yield step('-c', f'core.maxtreedepth={n}', 'rev-list', '--objects', 'small')
 
 
+def short_history(r):
+    fork(r)
+    r.setup('tag', 'binary-blob', 'HEAD:binary')
+    r.setup('tag', 'snapshot', 'HEAD^{tree}')
+    r.setup('repack', '-adq')
+    r.write('.mailmap', b'Old <old@a> <test@example.org>\n' +
+            b'Ignored <wrong@a> Someone <test@example.org>\n' * 200 +
+            b'Correct <correct@a> Test <TEST@example.org>')
+    for args in [('-1',), ('-20',), ('--parents', '--oneline'), ('-1', '--format=%ah %ch'),
+                 ('-1', '--format=%x10%x10%>|(4)%x30'), ('-1', '--format=%H%<(20'),
+                 ('--decorate', '--decorate-refs-exclude=tags/outer', '--oneline'),
+                 ('--pretty=raw', '--no-abbrev'), ('--format=%S %s', 'main', 'topic')]:
+        yield step('log', *args)
+    yield step('show', 'HEAD^1')
+    yield step('show', '-c', 'main')
+    for args in [('HEAD^{tree}',), ('HEAD:binary',), ('^HEAD^{tree}', 'HEAD^{tree}'),
+                 ('--count', '--all'), ('--count', '--tags'), ('--count', '--max-count=-1', 'HEAD')]:
+        yield step('rev-list', '--objects', *args)
+
+
+def mapped_objects(r):
+    seed(r)
+    r.setup('tag', '-am', 'author Test <test@example.org>', 'example')
+    r.write('.mailmap', b'Correct Name <correct@example.com> <test@example.org>\n')
+    for name in ['HEAD', 'example']:
+        for op in ['-p', '-s']:
+            yield step('cat-file', '--use-mailmap', op, name)
+            yield step('cat-file', '--mailmap', '--no-use-mailmap', op, name)
+    yield step('cat-file', '--mailmap', '--batch-check', data=b'HEAD\nexample\nHEAD:a\n')
+    yield step('cat-file', '--mailmap', '--batch', data=b'HEAD\nexample\nHEAD:a\n')
+    commands = b'info HEAD\nmailmap yes\ncontents HEAD\ninfo example\nmailmap no\ncontents example\n'
+    yield step('cat-file', '--batch-command', data=commands)
+    yield step('cat-file', '--batch-command', '--buffer', data=commands+b'flush\n')
+    yield step('cat-file', '--batch-command', data=b'mailmap maybe\n')
+
+
 def mailmap_config(r):
     seed(r)
     r.write('aliases', b'Correct <correct@a> Test <test@example.org>\n')
@@ -863,7 +899,7 @@ def random_walk(r):
                        rng.choice(['--format=%(refname:short)', '--format=%(objectname) %(subject)']))
 
 
-cases = {'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
+cases = {'look.mapped-objects': mapped_objects, 'look.short-history': short_history, 'look.racy-submodule': racy_submodule, 'look.materialized': materialized, 'look.notes-fanout': notes_fanout, 'look.dirty-submodules': dirty_submodules, 'look.exclude-files': exclude_files, 'look.refresh-index': refresh_index, 'look.diff-outputs': diff_outputs, 'look.tabs-tags': tabs_tags, 'look.diff-config': diff_config, 'look.notes-refs': note_refs, 'look.depth-limit': depth_limit, 'look.mailmap-config': mailmap_config, 'look.stale-stat': stale_stat, 'look.coverage': coverage, 'look.pretty-more': pretty_more, 'look.combined': combined, 'look.globs': globs, 'look.encodings': encodings, 'look.embedded': embedded, 'look.copy': copy_diff, 'look.colours': colours, 'look.official-output': official_output, 'rev-list.walk': revisions, 'rev-list.empty': empty, 'rev-list.random': random_walk,
          'merge-base.bases': bases, 'for-each-ref.list': references, 'for-each-ref.pages': ref_pages,
          'branch.list': branches, 'rev-list.implicit-paths': implicit_paths,
          'ls-files.list': files, 'ls-files.conflicts': unmerged, 'ls-files.sparse': sparse,

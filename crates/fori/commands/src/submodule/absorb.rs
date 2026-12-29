@@ -1,4 +1,5 @@
 //! Migrate embedded repositories only after validating the entire selection.
+use super::children::{Check, Child};
 use super::{Selection, foreach, mapping, sync};
 use crate::{
     Context, ExitStatus,
@@ -6,7 +7,6 @@ use crate::{
     output_error, rev_parse, sparse_checkout,
 };
 use fori_core::{Error, FileMode, Format, HashKind, Lock, Result, Sha1, Sha256, TempFile};
-use fori_repo::Repository;
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use std::{
     ffi::OsString,
@@ -25,6 +25,27 @@ struct Migration {
 }
 
 pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    let (prefix, args) = match args {
+        [arg, rest @ ..] if let Some(value) = arg.as_bytes().strip_prefix(b"--super-prefix=") => {
+            let path = value.strip_suffix(b"/").ok_or_else(|| Error::invalid("invalid submodule prefix"))?;
+            mapping::validate(path)?;
+            (value, rest)
+        }
+        _ => (b"".as_slice(), args),
+    };
+    let mut plan = check(ctx, args)?;
+    if !prefix.is_empty() {
+        for entry in &mut plan.0 {
+            entry.display.splice(..0, prefix.iter().copied());
+        }
+    }
+    plan.apply()?;
+    Ok(ExitStatus::Success)
+}
+
+pub(crate) struct Plan(Vec<Migration>);
+
+pub(super) fn check(ctx: &Context<'_>, args: &[OsString]) -> Result<Plan> {
     let paths = match args {
         [dash, paths @ ..] if dash == "--" => paths,
         _ if args.iter().any(|a| a.as_bytes().starts_with(b"-")) => {
@@ -37,11 +58,56 @@ pub(super) fn run(ctx: &Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
         Format::Sha1 => visit::<Sha1>(ctx, paths, ctx.root()?, &mut plan, 0)?,
         Format::Sha256 => visit::<Sha256>(ctx, paths, ctx.root()?, &mut plan, 0)?,
     }
-    let ready = plan.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
-    for (migration, gitfile, guard) in ready {
-        migration.apply(gitfile, guard)?;
+    Ok(Plan(plan))
+}
+
+impl Plan {
+    pub(crate) fn apply(self) -> Result<()> {
+        let ready = self.0.into_iter().map(Migration::prepare).collect::<Result<Vec<_>>>()?;
+        for (migration, gitfile, guard) in ready {
+            migration.apply(gitfile, guard)?;
+        }
+        Ok(())
     }
-    Ok(ExitStatus::Success)
+}
+
+// Retained descendants can move with their owner only when there is no
+// checked-out worktree, alternate store or other backlink to update. Never
+// use a retained child's config to locate its worktree.
+fn retained<H: HashKind>(ctx: &Context<'_>, source: &Path, depth: u8) -> Result<()> {
+    let modules = source.join("modules");
+    match modules.symlink_metadata() {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io("inspect", &modules, e)),
+        Ok(m) if m.is_dir() && depth < 32 => (),
+        _ => return Err(Error::unsupported("redirected or deeply nested submodule storage")),
+    }
+    let children = fs::read_dir(&modules).map_err(|e| Error::io("read", &modules, e))?;
+    for item in children {
+        let item = item.map_err(|e| Error::io("inspect", &modules, e))?;
+        let dir = mapping::directory(&modules, item.file_name().as_bytes())?;
+        for file in ["config", "HEAD", "objects", "objects/info", "objects/pack"] {
+            if dir.join(file).is_symlink() {
+                return Err(Error::unsupported("redirected retained submodule"));
+            }
+        }
+        if !dir.join("HEAD").is_file() {
+            return Err(Error::unsupported("grouped submodule storage"));
+        }
+        let child = fori_repo::Repository::discover_absorbed(&dir, &ctx.overrides)?;
+        if child.layout.format != H::FORMAT
+            || child.config.raw("core.worktree").is_some()
+            || child.config.raw("extensions.worktreeconfig").is_some()
+            || !child.layout.alternates.is_empty()
+            || ["worktrees", "objects/info/alternates", "config.lock", "index.lock", "HEAD.lock"]
+                .iter()
+                .any(|p| dir.join(p).symlink_metadata().is_ok())
+        {
+            return Err(Error::unsupported("relocating connected or shared submodule storage"));
+        }
+        retained::<H>(ctx, &dir, depth + 1)?;
+    }
+    Ok(())
 }
 
 fn visit<H: HashKind>(
@@ -86,32 +152,15 @@ fn visit<H: HashKind>(
         if foreach::populated(&ctx.repo, root, entry.path, module.name)?.is_none() {
             continue;
         }
-        let repo = Repository::discover_child(&dir, &ctx.overrides)?;
-        if repo.layout.worktree.as_deref() != Some(&dir)
-            || repo.layout.common_dir != repo.layout.git_dir
-            || repo.layout.format != H::FORMAT
-            || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&repo.layout.git_dir)
-        {
-            return Err(Error::invalid("unexpected submodule repository"));
-        }
+        let session = Child::open(&dir, H::FORMAT, &ctx.overrides, Check::Exclusive)?;
         if source.is_file() {
             let mut sink = io::sink();
-            let child = Context {
-                repo,
-                cwd: dir,
-                out: &mut sink,
-                optional_locks: false,
-                overrides: ctx.overrides.clone(),
-                git_dir: None,
-                storage: Default::default(),
-                author_env: None,
-                paging: false,
-            };
+            let child = session.context(dir, &mut sink);
             visit::<H>(&child, &[], top, plan, depth + 1)?;
             continue;
         }
+        let repo = session.repo;
         if source != repo.layout.git_dir
-            || source.join("modules").exists()
             || source.join("objects/info/alternates").exists()
             || source.join("commondir").exists()
         {
@@ -129,6 +178,7 @@ fn visit<H: HashKind>(
                 return Err(Error::unsupported("absorb embedded nested repository"));
             }
         }
+        retained::<H>(ctx, &source, depth)?;
         let base = mapping::directory(&ctx.repo.layout.git_dir, b"modules")?;
         let target = mapping::directory(&base, module.name)?;
         if target.exists()

@@ -1,4 +1,5 @@
 use super::{Action, Progress, Ready, Replay, message};
+use crate::effects::sequence::{Publication, ReplayFile, TodoFile};
 use crate::{Context, ExitStatus, effects::sequence as state, ranges, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, Need, Page};
@@ -78,8 +79,9 @@ fn options<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>) -> Result<()
     if let Some(n) = opts.mainline {
         writeln!(body, "\tmainline = {n}").map_err(crate::output_error)?;
     }
+    opts.strategy.append(&mut body)?;
     if !body.is_empty() {
-        state::state(ctx, "sequencer/opts", &[b"[options]\n".as_slice(), &body].concat())?;
+        ReplayFile::Options.write(ctx, &[b"[options]\n".as_slice(), &body].concat())?;
     }
     Ok(())
 }
@@ -96,7 +98,7 @@ pub(super) fn execute<H: HashKind>(
         let refresh = state::refresh_snapshot(ctx, machine.objects, image)?;
         if todo.persist {
             let _ = todo.begin(ctx, machine, tip, false, !refresh.published && refresh.blocked.is_none())?;
-            if !state::save_todo(ctx, "sequencer/todo", &todo.text)? {
+            if let Publication::Stopped = TodoFile::Sequencer.prepare(&todo.text, ()).publish(ctx)? {
                 return Err(Error::invalid(format!("{} failed", machine.action.command())));
             }
         }
@@ -143,9 +145,9 @@ impl<H: HashKind> Todo<H> {
         if !resuming {
             state::begin(ctx)?;
             let start = [tip.hex().as_bytes(), b"\n"].concat();
-            state::state(ctx, "sequencer/head", &start)?;
+            ReplayFile::Head.write(ctx, &start)?;
             options(ctx, machine)?;
-            state::state(ctx, "sequencer/abort-safety", &start)?;
+            ReplayFile::AbortSafety.write(ctx, &start)?;
         }
         // Entering a list (including the empty tail after --skip) is
         // observable even when both transient refs are already absent.
@@ -220,12 +222,18 @@ impl<H: HashKind> Batch<H> {
         let mut blocked = todo.begin(ctx, machine, ready.tip, resuming, refreshed)?;
         let count = plans.len();
         for (number, ((id, offset), plan)) in todo.steps.into_iter().zip(plans).enumerate() {
-            if todo.persist && (!defer || number == 0) {
-                let remaining = todo.text.get(offset..).ok_or_else(|| Error::corrupt("invalid todo position"))?;
-                if !state::save_todo(ctx, "sequencer/todo", remaining)? {
+            let plan = if todo.persist {
+                // Private -n trees have not reached the index. Revalidate
+                // exclusion at each step but keep the entire batch retryable.
+                let start = if defer { 0 } else { offset };
+                let remaining = todo.text.get(start..).ok_or_else(|| Error::corrupt("invalid todo position"))?;
+                let Publication::Running(plan) = TodoFile::Sequencer.prepare(remaining, plan).publish(ctx)? else {
                     return Err(Error::invalid(format!("{} failed", machine.action.command())));
-                }
-            }
+                };
+                plan
+            } else {
+                plan
+            };
             if let Some(path) = blocked.take() {
                 return Err(lock_failure(&path, machine.action));
             }
@@ -240,7 +248,7 @@ impl<H: HashKind> Batch<H> {
             if todo.persist {
                 let head =
                     machine.refs.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
-                state::state(ctx, "sequencer/abort-safety", &[head.hex().as_bytes(), b"\n"].concat())?;
+                ReplayFile::AbortSafety.write(ctx, &[head.hex().as_bytes(), b"\n"].concat())?;
             }
             match progress {
                 Progress::Advanced(next) => ready = next,

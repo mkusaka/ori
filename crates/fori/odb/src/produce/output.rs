@@ -5,7 +5,7 @@ use std::io::Write;
 
 pub(super) struct Finished<H: HashKind> {
     pub(super) checksum: Id<H>,
-    pub(super) stats: PackStats,
+    pub(super) stats: PackStats<H>,
     pub(super) rows: Option<Vec<Row<H>>>,
 }
 
@@ -15,7 +15,7 @@ pub(super) struct Output<H: HashKind, W> {
     pub(super) hash: Option<H::File>,
     header: Vec<u8>,
     pub(super) pos: u64,
-    pub(super) stats: super::PackStats,
+    pub(super) stats: PackStats<H>,
 }
 fn io(e: std::io::Error) -> Error {
     Error::io("write pack", "output", e)

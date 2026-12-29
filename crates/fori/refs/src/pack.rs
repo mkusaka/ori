@@ -159,8 +159,8 @@ impl<H: HashKind> Files<H> {
                 writeln!(&mut tmp, "^{}", target.hex().as_str()).map_err(err)?;
             }
         }
-        if self.sync {
-            fori_core::fsync(tmp.file()).map_err(|e| Error::io("sync packed references", path, e))?;
+        if let Some(method) = self.sync {
+            fori_core::fsync_with(tmp.file(), method).map_err(|e| Error::io("sync packed references", path, e))?;
         }
         Ok(tmp)
     }

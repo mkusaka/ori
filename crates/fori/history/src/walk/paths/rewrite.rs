@@ -47,7 +47,8 @@ impl<H: HashKind> Paths<H> {
         excluded: &mut HashSet<Position>,
         options: &Options,
     ) -> Result<()> {
-        let simplify = options.simplify_merges && (history.tree_filter.is_some() || !options.paths.is_empty());
+        let simplify = options.simplify_merges
+            && (history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty());
         if !simplify && !options.ancestry_path {
             return Ok(());
         }
@@ -93,7 +94,14 @@ impl<H: HashKind> Paths<H> {
                 std::mem::swap(&mut parents, &mut retained);
             }
             let mut relevant = parents.iter().copied().filter(|p| !self.irrelevant.contains(p));
-            if let Some(parent) = relevant.next() {
+            // A chain that enters the excluded history can still be
+            // TREESAME. Its sole boundary parent must replace it before
+            // reducing a later merge against the other parents.
+            let parent = match parents.as_slice() {
+                [only] if self.irrelevant.contains(only) && !options.ancestry_path => Some(*only),
+                _ => relevant.next(),
+            };
+            if let Some(parent) = parent {
                 if relevant.next().is_some() {
                     choice.show = true;
                 } else {
@@ -103,7 +111,9 @@ impl<H: HashKind> Paths<H> {
                     }
                 }
             }
-            self.rewritten_counts.insert(pos, parents.len());
+            let start = self.edges.len();
+            self.edges.extend_from_slice(&parents);
+            self.rewritten.insert(pos, start..self.edges.len());
             self.choices.insert(pos, choice);
         }
         Ok(())

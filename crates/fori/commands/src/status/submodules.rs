@@ -1,10 +1,11 @@
 //! Gitlinks name commits in the child store. Never ask the superproject
 //! for a child's history, even while preparing a status summary.
 use super::{Options, Record};
+use crate::submodule::children::{Check, Child};
 use crate::{Context, output_error, revision};
 use fori_core::{Error, HashKind, Id, Result};
 use fori_history::{Commit, History, Need, Page};
-use fori_repo::{Config, Repository, Scope, Source};
+use fori_repo::{Config, Scope, Source};
 use std::{ffi::OsStr, io::Write, os::unix::ffi::OsStrExt};
 
 #[derive(Clone, Copy, PartialEq)]
@@ -100,31 +101,19 @@ pub(super) fn summaries<H: HashKind>(
             if !cwd.join(".git").exists() {
                 continue;
             }
-            let child = Repository::discover_child(&cwd, &ctx.overrides)?;
-            if child.layout.worktree.as_ref() != Some(&cwd) || child.layout.format != ctx.repo.layout.format {
-                return Err(Error::unsupported("submodule summary layout"));
-            }
+            let check = Check::Worktree("submodule summary layout");
+            let child = Child::open(&cwd, ctx.repo.layout.format, &ctx.overrides, check)?;
             let (old, new) = if staged {
                 (r.head.id, r.index.id)
             } else {
-                let Some(tip) = revision::head::<H>(&child.layout)?.id else { continue };
+                let Some(tip) = revision::head::<H>(&child.repo.layout)?.id else { continue };
                 (r.index.id, tip)
             };
             if old == new {
                 continue;
             }
             let mut child_out = std::io::sink();
-            let child = Context {
-                repo: child,
-                cwd,
-                overrides: ctx.overrides.clone(),
-                optional_locks: false,
-                git_dir: None,
-                out: &mut child_out,
-                storage: Default::default(),
-                author_env: None,
-                paging: false,
-            };
+            let child = child.context(cwd, &mut child_out);
             let store = child.objects::<H>()?;
             let mut history = crate::ranges::history(&child, &store)?;
             let (mut messages, mut count) = (Vec::new(), 0usize);

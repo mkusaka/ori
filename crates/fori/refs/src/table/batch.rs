@@ -59,10 +59,10 @@ impl<H: HashKind> Reftable<H> {
                     continue;
                 }
                 if scratch.seek(&member.table, bare.as_bytes())? && scratch.key == bare.as_bytes() {
-                    return Ok(scratch.target.take());
+                    return Ok(crate::store::observed(name, scratch.target.take(), false));
                 }
             }
-            Ok(None)
+            Ok(crate::store::observed(name, None, false))
         }
     }
 

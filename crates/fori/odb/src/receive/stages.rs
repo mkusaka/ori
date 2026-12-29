@@ -4,6 +4,10 @@ use fori_core::{Error, FileMode, HashKind, Result, TempFile};
 use std::fs::File;
 use std::io::{self, Read};
 
+fn too_large(limit: u64) -> Error {
+    Error::invalid(format!("pack exceeds maximum allowed size ({limit} bytes)"))
+}
+
 pub(super) enum Source {
     Incoming(TempFile),
     Existing(File),
@@ -154,6 +158,10 @@ impl<H: HashKind> ObjectStore<H> {
         }
         let path = options.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
         let file = File::open(path).map_err(|e| Error::io("open", path, e))?;
+        let limit = options.max_input_size;
+        if limit != 0 && file.metadata().map_err(|e| Error::io("stat", path, e))?.len() > limit {
+            return Err(too_large(limit));
+        }
         let batch = scan(&file, io::sink(), false)?;
         Ok(Received {
             source: Source::Existing(file),
@@ -185,6 +193,7 @@ impl<H: HashKind> ObjectStore<H> {
         }
         if let Some(path) = &options.pack_path {
             match std::fs::symlink_metadata(path) {
+                Ok(metadata) if options.adopt_identical && metadata.is_file() => (),
                 Ok(_) => return Err(Error::invalid("pack already exists")),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => (),
                 Err(e) => return Err(Error::io("stat", path, e)),
@@ -199,7 +208,19 @@ impl<H: HashKind> ObjectStore<H> {
             options.workers.unwrap_or(4),
             self.options.delta_cache_bytes.unwrap_or(8 << 20),
         )?;
-        let batch = super::scan_pages(input, &mut temp, options.pipe, Some(&mut producer))?;
+        let limit = options.max_input_size;
+        let batch = if limit == 0 {
+            super::scan_pages(input, &mut temp, options.pipe, Some(&mut producer))?
+        } else {
+            // Read at most one byte past the boundary. Buffered protocol
+            // bytes following the pack do not count against the limit.
+            let mut bounded = input.take(limit.saturating_add(1));
+            let result = super::scan_pages(&mut bounded, &mut temp, options.pipe, Some(&mut producer));
+            if bounded.limit() == 0 && limit != u64::MAX && !matches!(&result, Ok(batch) if !batch.tail.is_empty()) {
+                return Err(too_large(limit));
+            }
+            result?
+        };
         Ok(Received {
             source: Source::Incoming(temp),
             batch,

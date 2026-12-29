@@ -69,11 +69,28 @@ impl<'a> Target<'a> {
 
 pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
     let target = Target::parse(url).ok_or_else(|| Error::invalid("invalid HTTP URL"))?;
-    if target.user.is_some() {
-        return Err(Error::unsupported("HTTP userinfo"));
+    if let Some(user) = target.user
+        && let Some((auth, rest)) =
+            std::str::from_utf8(url).ok().and_then(|s| s.strip_prefix("http://")).and_then(|s| s.split_once('@'))
+        && auth.contains(':')
+    {
+        let message = || format!("URL 'http://{user}:<redacted>@{rest}' uses plaintext credentials");
+        match config.get("transfer.credentialsInUrl") {
+            Some(b"die") => return Err(Error::invalid(message())),
+            Some(b"warn") => eprintln!("warning: {}", message()),
+            _ => (),
+        }
+    }
+    if url.len() > 65536 || url.contains(&b'#') || url.contains(&b'?') {
+        return Err(Error::unsupported("HTTP URL length, query or fragment"));
     }
     if !env::current_exe().and_then(|p| p.canonicalize()).is_ok_and(|p| p.with_file_name("fori-http").is_file()) {
         return Err(Error::unsupported("HTTP transport helper is not installed"));
+    }
+    if let Some(smart) = env::var_os("GIT_SMART_HTTP")
+        && !config_boolean(Some(smart.as_bytes()))?
+    {
+        return Err(Error::unsupported("dumb HTTP"));
     }
     let mut prefs = Settings::default();
     let mut best = HashMap::new();
@@ -125,11 +142,41 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                 }
                 prefs.headers.push(line.to_vec());
             }
+            b"cookiefile" => {
+                let value = required()?;
+                if value == b"-" || value.starts_with(b"~") || value.len() > 65536 {
+                    return Err(Error::unsupported("HTTP cookie path"));
+                }
+                prefs.cookie_file = value.to_vec();
+            }
+            b"savecookies" => prefs.save_cookies = config_boolean(value)?,
+            b"lowspeedlimit" => prefs.speed = config_integer(required()?)?.max(0) as u64,
+            b"lowspeedtime" => prefs.seconds = config_integer(required()?)?.max(0) as u64,
+            b"proactiveauth" => {
+                prefs.proactive = match required()? {
+                    b"basic" => Some(true),
+                    b"auto" => Some(false),
+                    b"none" => None,
+                    _ => return Err(Error::unsupported("HTTP proactive authentication scheme")),
+                }
+            }
+            b"emptyauth" if !config_boolean(value)? => (),
             b"proxy" => proxy = Some(required()?.to_vec()),
+            b"proxyauthmethod" if required()?.eq_ignore_ascii_case(b"basic") => (),
             b"version" if value == Some(b"HTTP/1.1") => (),
             b"receivepack" | b"uploadpack" | b"getanyfile" | b"maxrequestbuffer" => (),
             _ => return Err(Error::unsupported("HTTP configuration")),
         }
+    }
+    for (name, setting) in
+        [("GIT_HTTP_LOW_SPEED_LIMIT", &mut prefs.speed), ("GIT_HTTP_LOW_SPEED_TIME", &mut prefs.seconds)]
+    {
+        if let Some(value) = env::var_os(name) {
+            *setting = config_integer(value.as_bytes())?.max(0) as u64;
+        }
+    }
+    if prefs.seconds > u64::from(u32::MAX) {
+        return Err(Error::invalid("invalid HTTP low speed time"));
     }
     if !target.bypass() {
         prefs.proxy = proxy
@@ -144,12 +191,37 @@ pub(super) fn settings(config: &Config, url: &[u8]) -> Result<Settings> {
                 prefs.proxy = [b"http://".as_slice(), &prefs.proxy].concat();
             }
             let Some(p) = Target::parse(&prefs.proxy) else { return Err(Error::unsupported("HTTP proxy scheme")) };
-            if p.user.is_some() || !p.path.is_empty() {
-                return Err(Error::unsupported("HTTP proxy credentials or path"));
+            if !p.path.is_empty() || prefs.proxy.contains(&b'?') || prefs.proxy.contains(&b'#') {
+                return Err(Error::unsupported("HTTP proxy path"));
+            }
+            if env::var_os("GIT_HTTP_PROXY_AUTHMETHOD").is_some_and(|v| !v.as_bytes().eq_ignore_ascii_case(b"basic")) {
+                return Err(Error::unsupported("HTTP proxy authentication method"));
             }
         }
     }
     Ok(prefs)
+}
+
+pub(super) fn open(
+    config: &Config,
+    cwd: &std::path::Path,
+    url: &[u8],
+    version: fori_net::process::Version,
+    push: Option<u8>,
+) -> Result<fori_net::session::Negotiated> {
+    if push.is_none() && config.raw("fetch.uriprotocols").is_some() {
+        return Err(Error::unsupported("HTTP packfile URI downloads"));
+    }
+    let mut options = settings(config, url)?;
+    options.report_post = push.is_some_and(|verbosity| verbosity >= 2);
+    options.credentials = Some(crate::credential::http_login(config, cwd, url)?);
+    if options.proxy.contains(&b'@') {
+        let mut proxy = crate::credential::http_login(config, cwd, &options.proxy)?;
+        options.proxy_login = proxy.fill(b"").map_err(super::transport_error)?;
+        options.proxy = super::anonymize(&options.proxy).into_owned();
+    }
+    fori_net::session::Negotiated::http(cwd, &super::anonymize(url), version, push.is_some(), options)
+        .map_err(super::transport_error)
 }
 
 #[cfg(test)]

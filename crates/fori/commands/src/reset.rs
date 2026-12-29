@@ -54,6 +54,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     if let Some((option, rest)) = args.split_first()
         && matches!(option.as_bytes(), b"-p" | b"--patch")
     {
+        fori_core::trace::mode("patch-interactive");
         return crate::restore::patch::run(ctx, crate::restore::patch::Target::Reset, rest);
     }
     match ctx.repo.layout.format {
@@ -100,9 +101,6 @@ fn parse<'a, H: HashKind>(ctx: &Context<'_>, mut args: &'a [OsString]) -> Result
             return Err(Error::invalid("multiple reset modes"));
         }
         args = rest;
-    }
-    if recurse && matches!(kind, Some(Kind::Merge | Kind::Keep)) {
-        return Err(Error::unsupported("recursive merge or keep reset"));
     }
     let mut rev = b"HEAD".as_slice();
     if let Some((arg, rest)) = args.split_first() {
@@ -187,6 +185,14 @@ fn checked<H: HashKind>(
     let objects = ctx.objects::<H>()?;
     let mut next = if opts.rev == b"HEAD" { old } else { Some(revision::resolve::<H>(ctx, opts.rev)?.id) };
     let paths = !opts.paths.is_empty();
+    fori_core::trace::mode(match opts.kind {
+        _ if paths => "path",
+        Kind::Soft => "soft",
+        Kind::Mixed => "mixed",
+        Kind::Hard => "hard",
+        Kind::Keep => "keep",
+        Kind::Merge => "merge",
+    });
     if !paths && let Some(id) = next {
         next = Some(fori_history::peel(&objects, id, fori_history::Peel::To(ObjectKind::Commit), &mut Vec::new())?.0);
     }
@@ -401,9 +407,6 @@ fn mixed<H: HashKind>(
                 None => fori_index::Edit::Remove(path),
             });
         }
-        if expands && ctx.repo.config.boolean("advice.sparseindexexpanded", true)? {
-            crate::sparse_checkout::expansion_advice(ctx);
-        }
         let mut reader =
             fori_work::Cleaner::with_blobs(&ctx.repo, &base.index, |id, buf| objects.read(id, buf).map(|_| ()))?;
         index::preflight_racy(&base, &mut reader)?;
@@ -550,14 +553,31 @@ fn mixed<H: HashKind>(
     }
     drop(cleaner);
     if let Some(rules) = sparse.filter(|_| collapsed) {
+        // Do not announce expansion on a preflight refusal or lock failure.
+        // Validate the intermediate image before writing any tree objects.
+        let advise = expands && ctx.repo.config.boolean("advice.sparseindexexpanded", true)?;
+        let partial = (expands && !prefix_edits.is_empty())
+            .then(|| base.index.splice(&prefix_edits, &Default::default()))
+            .transpose()?;
         let reservation = LockedIndex::reserve(ctx, &base)?;
-        if expands && !prefix_edits.is_empty() {
-            let partial = base.index.splice(&prefix_edits, &Default::default())?;
-            crate::stage::build_trees(objects, &partial)?;
+        if advise {
+            crate::sparse_checkout::expansion_advice(ctx);
         }
-        let mut checked = reservation.bind(base)?.check(ctx, updates)?;
-        checked.recollapse(ctx, &rules)?;
-        checked.publish(ctx)?;
+        // Once we have emitted an intermediate tree, retrying the command
+        // through fallback would no longer be a preflight refusal.
+        let committed = |err: Error| {
+            if matches!(err.reason(), fori_core::Reason::Unsupported(_)) {
+                Error::invalid(err.to_string())
+            } else {
+                err
+            }
+        };
+        if let Some(partial) = partial {
+            crate::stage::build_trees(objects, &partial).map_err(committed)?;
+        }
+        let mut checked = reservation.bind(base)?.check(ctx, updates).map_err(committed)?;
+        checked.recollapse(ctx, &rules).map_err(committed)?;
+        checked.publish(ctx).map_err(committed)?;
     } else {
         let lock = LockedIndex::after_preflight(ctx, base)?;
         lock.check(ctx, updates)?.publish(ctx)?;

@@ -32,31 +32,36 @@ impl Version {
 pub(crate) enum Service<'a> {
     Fetch(Version),
     Custom(Version, &'a OsStr),
-    Push,
+    Push(Version),
 }
 impl<'a> Service<'a> {
     pub(crate) fn program(self) -> &'a OsStr {
         match self {
             Self::Fetch(_) => OsStr::new("git-upload-pack"),
             Self::Custom(_, program) => program,
-            Self::Push => OsStr::new("git-receive-pack"),
+            Self::Push(_) => OsStr::new("git-receive-pack"),
         }
     }
     pub(crate) fn version(self) -> Version {
         match self {
-            Self::Fetch(version) | Self::Custom(version, _) => version,
-            Self::Push => Version::V0,
+            Self::Fetch(version) | Self::Custom(version, _) | Self::Push(version) => version,
         }
     }
 }
 
 // A failed negotiation must not leave the helper running or unreaped.
-struct Running(Child);
+struct Running(Child, Option<fori_core::trace::Child>);
 impl Drop for Running {
     fn drop(&mut self) {
-        if !matches!(self.0.try_wait(), Ok(Some(_))) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+        let status = match self.0.try_wait() {
+            Ok(Some(status)) => Some(status),
+            _ => {
+                let _ = self.0.kill();
+                self.0.wait().ok()
+            }
+        };
+        if let (Some(trace), Some(status)) = (self.1.take(), status) {
+            trace.finish(Some(self.0.id()), fori_core::child::exit_code(status));
         }
     }
 }
@@ -69,7 +74,14 @@ pub struct Upload {
 impl Upload {
     pub(crate) fn spawn(mut command: Command) -> io::Result<Self> {
         clean(&mut command);
-        let mut child = Running(command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?);
+        let trace = fori_core::trace::Child::start(&mut command, "transport");
+        let mut child = match command.stdin(Stdio::piped()).stdout(Stdio::piped()).spawn() {
+            Ok(child) => Running(child, Some(trace)),
+            Err(err) => {
+                trace.finish(None, -1);
+                return Err(err);
+            }
+        };
         Ok(Self {
             input: child.0.stdin.take().ok_or_else(|| invalid("no child stdin"))?,
             output: child.0.stdout.take().ok_or_else(|| invalid("no child stdout"))?,

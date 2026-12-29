@@ -5,6 +5,7 @@ use fori_core::trace::target;
 use fori_core::{FileDigest, HashKind, Sha1, trace::Event};
 use fori_repo::{Config, Layout, Pattern, Scope};
 use jiff::Timestamp;
+use std::path::Path;
 use std::{
     env,
     ffi::{OsStr, OsString},
@@ -63,8 +64,16 @@ struct Session {
     event: Stream,
     setup: Stream,
     legacy: Stream,
+    packets: Stream,
+    refs: Stream,
+    encoding: Stream,
+    pack: bool,
+    pack_target: Option<String>,
+    spool: Option<std::io::Result<std::fs::File>>,
     performance: Stream,
     sid: String,
+    main_thread: std::thread::ThreadId,
+    worktree: Option<std::path::PathBuf>,
     hierarchy: String,
     start: Instant,
     limit: usize,
@@ -130,10 +139,10 @@ fn redact(text: &str) -> String {
     out
 }
 
-pub(super) fn alias(name: &OsStr, args: &[OsString], shell: bool) {
+pub(super) fn alias<'a>(name: &OsStr, args: impl Iterator<Item = &'a OsStr>, shell: bool) {
     with(|s| {
         let name = name.to_string_lossy();
-        let (words, argv) = s.argv(args.iter().map(OsString::as_os_str));
+        let (words, argv) = s.argv(args);
         s.record(
             "alias",
             &format!("alias {name} -> {words}"),
@@ -155,9 +164,30 @@ pub(super) fn local(config: &Config) {
     with(|s| s.params(config, true));
 }
 
-pub(super) fn begin(config: &Config, layout: Option<&Layout>, name: &str) {
+pub(super) struct Setup<'a> {
+    pub layout: &'a Layout,
+    pub cwd: &'a Path,
+    pub explicit: Option<&'a OsStr>,
+}
+
+pub(super) fn implicit_bare(config: &Config, path: &Path) {
+    if ACTIVE.get().is_none() {
+        begin(config, None, "");
+    }
+    with(|s| {
+        s.observe(Event::Data { category: "setup", key: "implicit-bare-repository", value: &path.to_string_lossy() })
+    });
+}
+
+pub(super) fn begin(config: &Config, layout: Option<Setup<'_>>, name: &str) {
     if ACTIVE.get().is_some() {
-        with(|s| s.name(name));
+        with(|s| {
+            if let Some(layout) = layout {
+                s.repository(layout);
+                s.params(config, true);
+            }
+            s.name(name);
+        });
         return;
     }
     let normal = Stream::new(config, "GIT_TRACE2", "trace2.normaltarget", "GIT_TRACE2_BRIEF", "trace2.normalbrief");
@@ -167,7 +197,25 @@ pub(super) fn begin(config: &Config, layout: Option<&Layout>, name: &str) {
     let legacy = Stream::new(config, "GIT_TRACE", "", "GIT_TRACE_BARE", "");
     let setup = Stream::new(config, "GIT_TRACE_SETUP", "", "GIT_TRACE_BARE", "");
     let performance = Stream::new(config, "GIT_TRACE_PERFORMANCE", "", "GIT_TRACE_BARE", "");
-    if !(normal.on() || perf.on() || event.on() || setup.on() || legacy.on() || performance.on()) {
+    let pack_target = env::var("GIT_TRACE_PACKFILE").ok().filter(|s| enabled(s));
+    let packets = Stream::new(config, "GIT_TRACE_PACKET", "", "GIT_TRACE_BARE", "");
+    let encoding = Stream::new(config, "GIT_TRACE_WORKING_TREE_ENCODING", "", "GIT_TRACE_BARE", "");
+    let refs = Stream::new(config, "GIT_TRACE_REFS", "", "GIT_TRACE_BARE", "");
+    let advertise = config.boolean("transfer.advertisesid", false).unwrap_or(false);
+    if !(normal.on()
+        || perf.on()
+        || event.on()
+        || setup.on()
+        || legacy.on()
+        || performance.on()
+        || pack_target.is_some()
+        || packets.on()
+        || encoding.on()
+        || refs.on())
+    {
+        if advertise {
+            fori_core::trace::advertise(sid());
+        }
         return;
     }
     let mut s = Session {
@@ -176,9 +224,17 @@ pub(super) fn begin(config: &Config, layout: Option<&Layout>, name: &str) {
         event,
         setup,
         legacy,
+        packets,
+        refs,
+        encoding,
+        pack: false,
+        pack_target,
+        spool: None,
         performance,
         start: Instant::now(),
         sid: sid(),
+        main_thread: std::thread::current().id(),
+        worktree: None,
         hierarchy: env::var("GIT_TRACE2_PARENT_NAME").unwrap_or_default(),
         nesting: setting(config, "GIT_TRACE2_EVENT_NESTING", "trace2.eventnesting")
             .and_then(|v| v.parse().ok())
@@ -196,8 +252,66 @@ pub(super) fn begin(config: &Config, layout: Option<&Layout>, name: &str) {
     if let Some(layout) = layout {
         s.repository(layout);
     }
-    s.name(name);
+    if !name.is_empty() {
+        s.name(name);
+    }
     s.params(config, false);
+    if advertise {
+        fori_core::trace::advertise(s.sid.clone());
+    }
+    if s.encoding.on() || s.legacy.on() {
+        fori_core::trace::install_encoding(|context, path, label, bytes| {
+            with(|s| {
+                let label = String::from_utf8_lossy(label);
+                if context == "roundtrip" {
+                    if s.legacy.on() {
+                        s.legacy.lines.push(format!(
+                            "{}Checking roundtrip encoding for {label}...\n",
+                            legacy_prefix(s.legacy.brief)
+                        ));
+                    }
+                } else if s.encoding.on() {
+                    let path = String::from_utf8_lossy(path);
+                    let mut line =
+                        format!("{}{context} ({path}, considered {label}):\n", legacy_prefix(s.encoding.brief));
+                    for (i, &byte) in bytes.iter().enumerate() {
+                        let ch = if byte.is_ascii_graphic() { char::from(byte) } else { ' ' };
+                        let end = if i % 8 == 7 || i + 1 == bytes.len() { '\n' } else { ' ' };
+                        let _ = write!(line, "| \x1b[2m{i:2}:\x1b[0m {byte:2x} \x1b[2m{ch}\x1b[0m{end}");
+                    }
+                    line.push('\n');
+                    s.encoding.lines.push(line);
+                }
+            })
+        });
+    }
+    if s.refs.on() {
+        fori_core::trace::install_refs(|line| {
+            with(|s| s.refs.lines.push(format!("{}{line}\n", legacy_prefix(s.refs.brief))))
+        });
+    }
+    if s.pack_target.is_some() {
+        fori_core::trace::install_pack(|bytes| {
+            with(|s| {
+                use std::io::Write;
+                // Unlink the private spool immediately. A late refusal must not
+                // create the destination or retain the pack in memory.
+                let spool = s.spool.get_or_insert_with(|| {
+                    let tmp = fori_core::TempFile::new(&env::temp_dir(), fori_core::FileMode::Private)
+                        .map_err(|_| std::io::Error::other("cannot stage pack trace"))?;
+                    tmp.file().try_clone()
+                });
+                if let Ok(file) = spool
+                    && let Err(err) = file.write_all(bytes)
+                {
+                    *spool = Err(err);
+                }
+            })
+        });
+    }
+    if s.packets.on() {
+        fori_core::trace::install_packet(|out, bytes| with(|s| s.packet(out, bytes)));
+    }
     if ACTIVE.set(Mutex::new(s)).is_ok() {
         fori_core::trace::install(|e| with(|s| s.observe(e)));
     }
@@ -234,6 +348,14 @@ impl Session {
     #[track_caller]
     fn record(&mut self, kind: &str, normal: &str, perf: &str, fields: &str, cols: Columns<'_>) {
         let now = Timestamp::now();
+        let current = std::thread::current();
+        let fallback;
+        let thread = if current.id() == self.main_thread {
+            "main"
+        } else {
+            fallback = format!("{:?}", current.id());
+            current.name().unwrap_or(&fallback)
+        };
         let location = std::panic::Location::caller();
         let line = location.line();
         let header = |width| {
@@ -250,7 +372,7 @@ impl Session {
             let time = |t: Option<f64>| t.map_or_else(String::new, |v| format!("{v:.6}"));
             self.perf.lines.push(format!(
                 "{prefix}d{depth} | {:24} | {kind:12} | {:3} | {:>9} | {:>9} | {:12.12} | {perf}\n",
-                "main",
+                thread,
                 cols.repo,
                 time(cols.abs),
                 time(cols.rel),
@@ -258,12 +380,15 @@ impl Session {
             ));
         }
         if self.event.on() && cols.nesting <= self.nesting {
-            let mut text = format!(r#"{{"event":"{kind}","sid":{},"thread":"main""#, json(&self.sid));
+            let mut text = format!(r#"{{"event":"{kind}","sid":{},"thread":{}"#, json(&self.sid), json(thread));
             if !self.event.brief || matches!(kind, "version" | "atexit") {
                 let _ = write!(text, ",\"time\":\"{now:.6}\"");
             }
             if !self.event.brief {
                 let _ = write!(text, ",\"file\":\"trace.rs\",\"line\":{line}");
+            }
+            if !cols.repo.is_empty() && kind != "def_repo" {
+                text.push_str(",\"repo\":1");
             }
             if let Some(t) = cols.abs
                 && matches!(kind, "start" | "exit" | "atexit" | "data")
@@ -327,8 +452,9 @@ impl Session {
         self.record("def_param", &normal, &perf, &fields, Columns { category: &category, ..Default::default() });
     }
 
-    fn repository(&mut self, layout: &Layout) {
+    fn repository(&mut self, Setup { layout, cwd, explicit }: Setup<'_>) {
         if let Some(tree) = &layout.worktree {
+            self.worktree = Some(tree.clone());
             let path = tree.to_string_lossy();
             self.record(
                 "def_repo",
@@ -339,17 +465,27 @@ impl Session {
             );
         }
         if self.setup.on() {
-            let root = layout.worktree.as_ref().unwrap_or(&layout.git_dir);
-            let relative = |p: &std::path::Path| {
-                let v = p.strip_prefix(root).unwrap_or(p);
-                if v.as_os_str().is_empty() { ".".into() } else { v.display().to_string() }
+            let root = layout.worktree.as_deref().filter(|tree| cwd.starts_with(tree)).unwrap_or(cwd);
+            // Explicit spellings survive only when discovery stayed in cwd
+            // and the argument named the directory itself, not a gitfile.
+            let git = match explicit {
+                Some(path) if cwd == root && !cwd.join(path).is_file() => Path::new(path),
+                None if layout.git_dir == root.join(".git")
+                    && !cwd.starts_with(&layout.git_dir)
+                    && (cwd == root || env::var_os("GIT_WORK_TREE").is_none()) =>
+                {
+                    Path::new(".git")
+                }
+                None if layout.git_dir == root => Path::new("."),
+                _ => &layout.git_dir,
             };
+            let common = if layout.common_dir == layout.git_dir { git } else { &layout.common_dir };
             let tree = layout.worktree.as_ref().map_or_else(|| "(null)".into(), |p| p.display().to_string());
             let prefix =
                 if layout.prefix.is_empty() { "(null)".into() } else { String::from_utf8_lossy(&layout.prefix) };
             for (key, value) in [
-                ("git_dir", relative(&layout.git_dir)),
-                ("git_common_dir", relative(&layout.common_dir)),
+                ("git_dir", git.display().to_string()),
+                ("git_common_dir", common.display().to_string()),
                 ("worktree", tree),
                 ("cwd", root.display().to_string()),
                 ("prefix", prefix.into_owned()),
@@ -359,13 +495,46 @@ impl Session {
         }
     }
 
+    fn packet(&mut self, outgoing: bool, bytes: &[u8]) {
+        let name = fori_core::trace::packet_identity().or_else(|| self.hierarchy.rsplit('/').next()).unwrap_or("git");
+        let direction = if outgoing { '>' } else { '<' };
+        let mut line = format!("{}packet: {name:>12}{direction} ", legacy_prefix(self.packets.brief));
+        if bytes.starts_with(b"PACK") || bytes.starts_with(b"\x01PACK") {
+            self.pack = true;
+            line.push_str("PACK ...");
+        } else if self.pack && bytes.first() == Some(&1) {
+            return;
+        } else {
+            if bytes == b"0000" {
+                self.pack = false;
+            }
+            for &b in bytes {
+                match b {
+                    b'\n' => (),
+                    32..=126 => line.push(char::from(b)),
+                    _ => {
+                        let _ = write!(line, "\\{b:o}");
+                    }
+                }
+            }
+        }
+        line.push('\n');
+        self.packets.lines.push(line);
+    }
+
     fn observe(&mut self, event: Event<'_>) {
         match event {
             Event::ChildStart { id, class, command } => {
                 if self.normal.on() || self.perf.on() || self.event.on() {
                     command.env("GIT_TRACE2_PARENT_SID", &self.sid).env("GIT_TRACE2_PARENT_NAME", &self.hierarchy);
                 }
-                let (words, argv) = self.argv(std::iter::once(command.get_program()).chain(command.get_args()));
+                let shell = matches!(class, "shell_alias" | "subprocess");
+                let prepared = || std::iter::once(command.get_program()).chain(command.get_args());
+                let (words, argv) = match class {
+                    "shell_alias" => self.argv(command.get_args().skip(2)),
+                    "subprocess" => self.argv(command.get_args().skip(1)),
+                    _ => self.argv(prepared()),
+                };
                 if self.legacy.on() {
                     if class == "dashed" {
                         self.legacy.lines.push(format!("{}trace: exec: {words}\n", legacy_prefix(self.legacy.brief)));
@@ -373,12 +542,18 @@ impl Session {
                     self.legacy
                         .lines
                         .push(format!("{}trace: run_command: {words}\n", legacy_prefix(self.legacy.brief)));
+                    if shell {
+                        let (actual, _) = self.argv(prepared());
+                        self.legacy
+                            .lines
+                            .push(format!("{}trace: start_command: {actual}\n", legacy_prefix(self.legacy.brief)));
+                    }
                 }
                 self.record(
                     "child_start",
                     &format!("child_start[{id}] {words}"),
                     &format!("[ch{id}] class:{class} argv:[{words}]"),
-                    &format!("\"child_id\":{id},\"child_class\":{},\"use_shell\":false,\"argv\":{argv}", json(class)),
+                    &format!("\"child_id\":{id},\"child_class\":{},\"use_shell\":{shell},\"argv\":{argv}", json(class)),
                     self.timed(),
                 );
             }
@@ -399,7 +574,7 @@ impl Session {
                 &format!("\"name\":{}", json(mode)),
                 Default::default(),
             ),
-            Event::Region { category, label, leaving } => REGIONS.with_borrow_mut(|regions| {
+            Event::Region { category, label, leaving, path } => REGIONS.with_borrow_mut(|regions| {
                 let (kind, rel) = if leaving {
                     ("region_leave", regions.pop().map(|start| start.elapsed().as_secs_f64()))
                 } else {
@@ -407,13 +582,21 @@ impl Session {
                 };
                 let nesting = regions.len().saturating_add(1);
                 let indent = "..".repeat(regions.len());
-                self.record(
-                    kind,
-                    "",
-                    &format!("{indent}label:{label}"),
-                    &format!("\"nesting\":{nesting},\"category\":{},\"label\":{}", json(category), json(label)),
-                    Columns { category, nesting, rel, ..self.timed() },
-                );
+                let mut perf = format!("{indent}label:{label}");
+                let mut fields =
+                    format!("\"nesting\":{nesting},\"category\":{},\"label\":{}", json(category), json(label));
+                if let Some(path) = path {
+                    let path = self
+                        .worktree
+                        .as_ref()
+                        .and_then(|root| path.strip_prefix(root).ok())
+                        .unwrap_or(path)
+                        .to_string_lossy();
+                    let _ = write!(perf, " {path}");
+                    let _ = write!(fields, ",\"msg\":{}", json(&path));
+                }
+                let repo = if category == "index" && self.worktree.is_some() { "r1" } else { "" };
+                self.record(kind, "", &perf, &fields, Columns { category, nesting, rel, repo, ..self.timed() });
                 if !leaving {
                     regions.push(Instant::now());
                 }
@@ -422,6 +605,11 @@ impl Session {
                 let nesting = regions.len().saturating_add(1);
                 let indent = "..".repeat(regions.len());
                 let rel = Some(regions.last().unwrap_or(&self.start).elapsed().as_secs_f64());
+                let repo = if matches!(category, "index" | "paint_down_to_common") && self.worktree.is_some() {
+                    "r1"
+                } else {
+                    ""
+                };
                 self.record(
                     "data",
                     "",
@@ -432,7 +620,7 @@ impl Session {
                         json(key),
                         json(value)
                     ),
-                    Columns { category, nesting, rel, ..self.timed() },
+                    Columns { category, nesting, rel, repo, ..self.timed() },
                 );
             }),
             Event::Parallel(jobs) => {
@@ -466,6 +654,17 @@ fn legacy_prefix(bare: bool) -> String {
 pub(super) fn finish(code: u8) {
     with(|s| {
         for kind in ["exit", "atexit"] {
+            if kind == "atexit" {
+                for ((category, name), count) in fori_core::trace::take_counts() {
+                    s.record(
+                        "counter",
+                        &format!("counter {category}/{name} value:{count}"),
+                        &format!("name:{name} value:{count}"),
+                        &format!("\"category\":{},\"name\":{},\"count\":{count}", json(category), json(name)),
+                        Columns { category, ..Default::default() },
+                    );
+                }
+            }
             let t = s.start.elapsed().as_secs_f64();
             s.record(
                 kind,
@@ -475,6 +674,11 @@ pub(super) fn finish(code: u8) {
                 Columns { abs: Some(t), ..Default::default() },
             );
         }
+        if let (Some(path), Some(spool)) = (&s.pack_target, s.spool.take())
+            && let Err(err) = spool.and_then(|file| target::publish_pack(path, file))
+        {
+            eprintln!("warning: unable to write pack trace: {err}");
+        }
         if s.performance.on() {
             let (args, _) = s.argv(env::args_os().collect::<Vec<_>>().iter().map(OsString::as_os_str));
             s.performance.lines.push(format!(
@@ -483,7 +687,9 @@ pub(super) fn finish(code: u8) {
                 s.start.elapsed().as_secs_f64()
             ));
         }
-        for stream in [&s.normal, &s.perf, &s.event, &s.setup, &s.legacy, &s.performance] {
+        for stream in
+            [&s.normal, &s.perf, &s.event, &s.setup, &s.legacy, &s.packets, &s.refs, &s.encoding, &s.performance]
+        {
             if let Err(e) = target::publish(&stream.target, &s.sid, s.limit, &stream.lines)
                 && s.debug
             {

@@ -4,43 +4,12 @@ use super::{
 };
 use crate::transfer::{
     map::{Entry, Listing, Plan, Tags},
-    updates::{Action, FollowHead, Update},
+    updates::{Action, Decided, FollowHead, Publication},
 };
+use effects::claim::Claimed;
 use fori_odb::ReceivedPack;
 use fori_refs::RefName;
-use std::{
-    fs,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
-struct Scratch(PathBuf);
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-impl Scratch {
-    fn new() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let base = std::env::temp_dir();
-        for _ in 0..128 {
-            let path = base.join(format!("fori-fetch-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
-            match fs::DirBuilder::new().mode(0o700).create(&path) {
-                Ok(()) => {
-                    let scratch = Self(path);
-                    fs::create_dir(scratch.0.join("pack"))
-                        .map_err(|e| Error::io("create pack directory", &scratch.0, e))?;
-                    return Ok(scratch);
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => (),
-                Err(e) => return Err(Error::io("create fetch staging directory", path, e)),
-            }
-        }
-        Err(Error::invalid("cannot create fetch staging directory"))
-    }
-}
+use std::os::unix::fs::MetadataExt;
 
 // Keep planned ref changes independent of the session advertisement.
 struct Row<H: HashKind> {
@@ -52,7 +21,7 @@ struct Row<H: HashKind> {
     entry: Entry,
 }
 impl<H: HashKind> Row<H> {
-    fn own(r: &Update<'_, H>) -> Self {
+    fn own(r: &Decided<'_, H>) -> Self {
         Self {
             source: r.source.to_vec(),
             dest: r.dest.map(|n| n.as_bytes().to_vec()),
@@ -62,23 +31,21 @@ impl<H: HashKind> Row<H> {
             entry: r.entry,
         }
     }
-    fn borrow(&self) -> Result<Update<'_, H>> {
-        Ok(Update {
+    fn borrow(&self) -> Result<Decided<'_, H>> {
+        Ok(Decided {
             source: &self.source,
             dest: self.dest.as_deref().map(RefName::qualified).transpose()?,
             old: self.old,
             new: self.new,
             entry: self.entry,
             action: self.action,
-            failed: false,
-            force: false,
         })
     }
 }
 
 pub(super) struct Pending<H: HashKind> {
     pub(super) opts: Options,
-    scratch: Scratch,
+    scratch: Claimed,
     packs: Vec<ReceivedPack<H>>,
     rows: Vec<Row<H>>,
     action: Vec<u8>,
@@ -89,7 +56,7 @@ pub(super) struct Pending<H: HashKind> {
     children: Vec<Child<H>>,
 }
 
-fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Update<'_, H>]) -> Result<()> {
+fn check_writes<H: HashKind>(ctx: &Context<'_>, opts: &Options, rows: &[Decided<'_, H>]) -> Result<()> {
     if opts.dry_run {
         return Ok(());
     }
@@ -147,10 +114,11 @@ pub(super) fn prepare<H: HashKind>(
         return Err(Error::unsupported("recursive fetch in shallow repository"));
     }
     let refs = effects::refs::store::<H>(ctx)?;
-    let scratch = Scratch::new()?;
+    let scratch = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
+    scratch.packs()?;
     let mut alternates = layout.alternates.clone();
     alternates.insert(0, layout.objects_dir.clone());
-    let store = ObjectStore::open(&scratch.0, &fori_odb::StoreOptions { alternates, ..Default::default() })?;
+    let store = ObjectStore::open(scratch.path(), &fori_odb::StoreOptions { alternates, ..Default::default() })?;
     let (list, session) = Listing::<H>::read(peer)?;
     if session.shallow() {
         return Err(Error::unsupported("shallow source"));
@@ -211,7 +179,8 @@ pub(super) fn prepare<H: HashKind>(
         packs.extend(receive::fetch(&options, session, None, &*refs, &store, required.iter().copied())?);
         tips.extend(required);
     }
-    if updates::decide(ctx, &store, &mut rows, empty)? {
+    let rows = updates::decide(ctx, &store, rows, empty)?;
+    if rows.iter().any(|r| r.action == Action::Reject) {
         return Err(Error::invalid("recursive fetch update rejected"));
     }
     check_writes(ctx, &opts, &rows)?;
@@ -237,6 +206,34 @@ pub(super) fn prepare<H: HashKind>(
         }
     };
     let children = children(ctx, &store, tips, &opts, depth)?;
+    if opts.integrate && !opts.dry_run {
+        let mut candidates = rows.iter().filter(|r| r.entry == Entry::Merge);
+        let next = candidates.next().ok_or_else(|| Error::unsupported("recursive pull without a merge candidate"))?.new;
+        if candidates.next().is_some() {
+            return Err(Error::unsupported("recursive pull with several merge candidates"));
+        }
+        let before =
+            revision::head::<H>(layout)?.id.ok_or_else(|| Error::unsupported("recursive pull into unborn branch"))?;
+        let (next, _) =
+            fori_history::peel(&store, next, fori_history::Peel::To(fori_core::ObjectKind::Commit), &mut Vec::new())?;
+        let mut history = crate::ranges::history(ctx, &store)?;
+        let target = if history.is_ancestor(before, next)? {
+            next
+        } else if history.is_ancestor(next, before)? {
+            before
+        } else {
+            return Err(Error::unsupported("recursive non-fast-forward pull"));
+        };
+        let mut downloads = crate::switch::nested::Downloads::new();
+        collect(&children, &mut downloads);
+        crate::switch::check_pull(
+            ctx,
+            &store,
+            revision::tree(&store, before, &mut Vec::new())?,
+            revision::tree(&store, target, &mut Vec::new())?,
+            &downloads,
+        )?;
+    }
     Ok(Pending {
         opts,
         scratch,
@@ -249,6 +246,13 @@ pub(super) fn prepare<H: HashKind>(
         widths,
         children,
     })
+}
+
+fn collect<H: HashKind>(children: &[Child<H>], downloads: &mut crate::switch::nested::Downloads) {
+    for child in children {
+        downloads.insert(child.repo.layout.git_dir.clone(), child.pending.scratch.path().to_owned());
+        collect(&child.pending.children, downloads);
+    }
 }
 
 impl<H: HashKind> Pending<H> {
@@ -269,17 +273,18 @@ impl<H: HashKind> Pending<H> {
         let mut options = receive::options::<H>(ctx, self.opts.keep)?;
         options.explicit_keep(self.opts.keep);
         for pack in &self.packs {
-            let path = self.scratch.0.join("pack").join(format!("pack-{}.pack", pack.checksum));
+            let path = self.scratch.path().join("pack").join(format!("pack-{}.pack", pack.checksum));
             receive::install_staged(&options, &store, pack, &path)?;
         }
         if !self.opts.dry_run && !self.opts.no_head {
             fetch_head(ctx, &rows, &self.url, self.opts.append)?;
         }
-        updates::publish(ctx, &*refs, &self.action, &rows, &[], self.opts.dry_run, true)?;
+        let mode = if self.opts.dry_run { Publication::DryRun } else { Publication::Atomic };
+        updates::publish(ctx, &*refs, &self.action, &rows, &[], mode)?;
         if let Some(head) = self.head {
             updates::remote_head(ctx, &*refs, &self.name, &head, FollowHead::Create, out)?;
         }
-        report(out, &self.opts, &rows, &self.url, false, &self.widths);
+        report(out, &self.opts, &rows, &self.url, false, &self.widths, &Default::default());
         for child in self.children {
             child.publish(out)?;
         }

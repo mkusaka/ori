@@ -212,12 +212,26 @@ pub struct Pathspec {
     only_negative: bool,
     needs_attrs: bool,
 }
+/// Command-line overrides without changing the process environment.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct PathspecDefaults {
+    pub literal: Option<bool>,
+    pub glob: bool,
+    pub noglob: bool,
+    pub icase: bool,
+}
 impl Pathspec {
     pub fn parse(prefix: &[u8], args: &[OsString]) -> Result<Self> {
-        let literal = env_bool("GIT_LITERAL_PATHSPECS", false)?;
-        let glob = env_bool("GIT_GLOB_PATHSPECS", false)?;
-        let noglob = env_bool("GIT_NOGLOB_PATHSPECS", false)?;
-        let icase = env_bool("GIT_ICASE_PATHSPECS", false)?;
+        Self::parse_with(prefix, args, PathspecDefaults::default())
+    }
+    pub fn parse_with(prefix: &[u8], args: &[OsString], defaults: PathspecDefaults) -> Result<Self> {
+        let literal = match defaults.literal {
+            Some(value) => value,
+            None => env_bool("GIT_LITERAL_PATHSPECS", false)?,
+        };
+        let glob = defaults.glob || env_bool("GIT_GLOB_PATHSPECS", false)?;
+        let noglob = defaults.noglob || env_bool("GIT_NOGLOB_PATHSPECS", false)?;
+        let icase = defaults.icase || env_bool("GIT_ICASE_PATHSPECS", false)?;
         if literal && (glob || noglob || icase) || glob && noglob {
             return Err(invalid());
         }

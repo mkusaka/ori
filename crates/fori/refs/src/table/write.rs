@@ -44,8 +44,8 @@ impl Publication {
         for name in suffix {
             writeln!(list, "{name}").map_err(|e| Error::io("write tables.list", list.path(), e))?;
         }
-        if sync {
-            fori_core::fsync(list.file()).map_err(|e| Error::io("sync tables.list", list.path(), e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(list.file(), method).map_err(|e| Error::io("sync tables.list", list.path(), e))?;
         }
         list.commit()?;
         crate::published();
@@ -80,14 +80,20 @@ impl TablePrepared<'_> {
     }
 }
 
-pub(super) fn stage(dir: &Path, min: u64, max: u64, data: &[u8], sync: bool) -> Result<Publication> {
+pub(super) fn stage(
+    dir: &Path,
+    min: u64,
+    max: u64,
+    data: &[u8],
+    sync: Option<fori_core::FsyncMethod>,
+) -> Result<Publication> {
     let mut table = TempFile::new(dir, FileMode::Normal)?;
     let salt = crc32fast::hash(table.path().as_os_str().as_encoded_bytes());
     let name = format!("0x{min:012x}-0x{max:012x}-{salt:08x}.ref");
     let path = dir.join(&name);
     table.write_all(data).map_err(|e| Error::io("write reftable", &path, e))?;
-    if sync {
-        fori_core::fsync(table.file()).map_err(|e| Error::io("sync reftable", &path, e))?;
+    if let Some(method) = sync {
+        fori_core::fsync_with(table.file(), method).map_err(|e| Error::io("sync reftable", &path, e))?;
     }
     Ok(Publication { table, path, name })
 }

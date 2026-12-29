@@ -12,7 +12,7 @@ use std::{
     ffi::{OsStr, OsString},
     io::Write,
     os::unix::ffi::{OsStrExt, OsStringExt},
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
 };
 
@@ -93,12 +93,42 @@ struct Tool {
     backup: bool,
 }
 
-fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsString, TempFile)> {
+fn role_name(path: &[u8], role: &str) -> OsString {
     let (stem, extension) = path.split_at(path.iter().rposition(|&b| b == b'.').unwrap_or(path.len()));
     let mut name = OsString::from("./");
     name.push(OsStr::from_bytes(stem));
     name.push(format!("_{role}_{}", std::process::id()));
     name.push(OsStr::from_bytes(extension));
+    name
+}
+
+// Once the tool can edit MERGED, the recovery copy must survive signals and
+// failed publication. Only a successful restore or explicit finish removes it.
+struct Recovery(PathBuf);
+
+impl Recovery {
+    fn save(path: PathBuf, data: &[u8], mode: u32) -> Result<Self> {
+        let root = path.parent().ok_or_else(|| Error::invalid("missing backup directory"))?;
+        let mut file = TempFile::new(root, mode & 0o777)?;
+        file.write_all(data).map_err(|e| Error::io("write", file.path(), e))?;
+        file.persist_new(&path)?;
+        Ok(Self(path))
+    }
+
+    fn restore(self, merged: &Path) -> Result<()> {
+        std::fs::rename(&self.0, merged).map_err(|e| Error::io("restore", merged, e))
+    }
+
+    fn finish(self, orig: Option<&Path>) -> Result<()> {
+        if let Some(path) = orig {
+            std::fs::hard_link(&self.0, path).map_err(|e| Error::io("link", path, e))?;
+        }
+        std::fs::remove_file(&self.0).map_err(|e| Error::io("unlink", &self.0, e))
+    }
+}
+
+fn temporary(root: &Path, path: &[u8], role: &str, data: &[u8]) -> Result<(OsString, TempFile)> {
+    let name = role_name(path, role);
     let mut file = TempFile::create(root.join(&name), FileMode::Normal)?;
     file.write_all(data).map_err(|e| Error::io("write", file.path(), e))?;
     Ok((name, file))
@@ -157,8 +187,8 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     index::preflight_racy(&base, &mut cleaner)?;
     let mut before = Vec::new();
     let stat = cleaner.read_raw_stat(&path, &mut before)?.ok_or_else(|| Error::invalid("missing merge destination"))?;
-    if stat.mode & 0o170000 != 0o100000 {
-        return Err(Error::unsupported("nonregular merge destination"));
+    if stat.mode & 0o170000 != 0o100000 || stat.nlink != 1 {
+        return Err(Error::unsupported("nonregular or hard-linked merge destination"));
     }
     let mut left = Vec::new();
     let mut right = Vec::new();
@@ -168,7 +198,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     if let Some(old) = ancestor {
         read(&old.id, &mut common)?;
     }
-    let (back_name, backup) = temporary(&root, &path, "BACKUP", &before)?;
+    let back_name = role_name(&path, "BACKUP");
     let (base_name, _base) = temporary(&root, &path, "BASE", &common)?;
     let (local_name, _local) = temporary(&root, &path, "LOCAL", &left)?;
     let (remote_name, _remote) = temporary(&root, &path, "REMOTE", &right)?;
@@ -179,6 +209,7 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
     // The names are shell variables, not exports. Only the configured script is code.
     let mut script = OsString::from("MERGED=$1; BASE=$2; LOCAL=$3; REMOTE=$4; BACKUP=$5; shift 5; ");
     script.push(tool.cmd);
+    let backup = Recovery::save(root.join(&back_name), &before, stat.mode)?;
     let result = Command::new("/bin/sh")
         .current_dir(&root)
         .env("GIT_PREFIX", ".")
@@ -193,13 +224,11 @@ fn execute<H: HashKind>(ctx: &mut Context<'_>, tool: Tool, paths: &[Vec<u8>]) ->
         .arg(tool.name)
         .status();
     if !result.is_ok_and(|status| status.success()) {
-        backup.persist(&root.join(merged))?;
+        backup.restore(&root.join(merged))?;
         eprintln!("merge of {label} failed");
         return Ok(ExitStatus::Failure);
     }
-    if tool.backup {
-        backup.persist_new(&orig)?;
-    }
+    backup.finish(tool.backup.then_some(orig.as_path()))?;
     let mut data = Vec::new();
     let stat =
         cleaner.read_raw_stat(&path, &mut data)?.ok_or_else(|| Error::invalid("merge tool removed destination"))?;

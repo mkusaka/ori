@@ -27,11 +27,13 @@ pub fn peel_with<H: HashKind>(
     scratch: &mut Vec<u8>,
     mut visit: impl FnMut(Id<H>),
 ) -> Result<(Id<H>, ObjectKind)> {
-    let mut declared = None;
+    let mut declared: Option<ObjectKind> = None;
     for _ in 0..64 {
         let kind = store.header(&id)?.0;
-        if declared.is_some_and(|expected| expected != kind) {
-            return Err(Error::corrupt("tag target has the wrong type"));
+        if let Some(expected) = declared
+            && expected != kind
+        {
+            return Err(Error::corrupt(format!("object {id} is not a {}", expected.name())));
         }
         visit(id);
         if want == Peel::Object || want == Peel::To(kind) || (want == Peel::Tags && kind != ObjectKind::Tag) {

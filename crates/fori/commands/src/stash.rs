@@ -555,10 +555,15 @@ pub(crate) fn create<H: HashKind>(
         {
             continue;
         }
+        let in_scope = !scoped || spec.matches(e.path, None)?;
+        // An untracked-only selection removes only the captured extras.
+        // A skipped path outside it stays in both trees even when absent.
+        if positive && !matched && !in_scope && e.flags.skip_worktree && !e.flags.intent_to_add && e.mode != 0o160000 {
+            continue;
+        }
         if e.flags.skip_worktree || e.flags.assume_valid || e.flags.intent_to_add || e.mode == 0o160000 {
             return Err(Error::unsupported("stash special index entry"));
         }
-        let in_scope = !scoped || spec.matches(e.path, None)?;
         if in_scope && (keep || scoped) {
             fori_work::checkout::Smudge::preflight(&cleaner.checkout_attributes(e.path)?)?;
         }
@@ -700,10 +705,10 @@ pub(crate) fn create<H: HashKind>(
     // Explicit create and staged --keep-index leave the saved index in
     // place. Keep the TREE payload from the same traversal.
     let (index_tree, saved_cache) = if (!push || staged && keep) && capture.is_none() && !exact {
-        let (tree, payload) = fori_diff::trees_for_splice(&tree_store, &index.splice(&[], &Default::default())?)?;
+        let (tree, payload) = crate::stage::build_trees(&objects, &index.splice(&[], &Default::default())?)?;
         (tree, Some(payload))
     } else {
-        (fori_diff::trees_from_index(&tree_store, index)?, None)
+        (crate::stage::index_tree(&objects, index)?, None)
     };
     let staged_match = if paths.is_empty() {
         index_tree != base.tree
@@ -729,10 +734,10 @@ pub(crate) fn create<H: HashKind>(
         }
         return Ok(ExitStatus::Success);
     }
-    let work_tree = if staged {
+    let work_tree = if staged || edits.is_empty() {
         index_tree
     } else {
-        fori_diff::trees_for_splice(&tree_store, &index.splice(&edits, &Default::default())?)?.0
+        crate::stage::build_trees(&objects, &index.splice(&edits, &Default::default())?)?.0
     };
     let index_commit = commit(&objects, index_tree, &[id], &ident, &[b"index on ".as_slice(), &label, b"\n"].concat())?;
     if staged && index_tree == base.tree {

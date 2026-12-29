@@ -9,11 +9,20 @@ use fori_odb::ObjectStore;
 pub(crate) struct Trees<'a, H: HashKind> {
     pub(crate) store: &'a ObjectStore<H>,
     reader: std::cell::RefCell<fori_odb::Reader<'a, H>>,
+    pub(crate) single: bool,
 }
 
 impl<'a, H: HashKind> Trees<'a, H> {
     pub(crate) fn new(store: &'a ObjectStore<H>) -> Self {
-        Self { store, reader: std::cell::RefCell::new(store.reader()) }
+        Self { store, reader: std::cell::RefCell::new(store.reader()), single: false }
+    }
+
+    /// The single-show tree walk is finished. Transfer its open packs,
+    /// read window and inflater to the blob batch rather than opening a
+    /// second reader for a patch that is often just one file.
+    pub(crate) fn take_reader(&self) -> Result<fori_odb::Reader<'a, H>> {
+        let mut reader = self.reader.try_borrow_mut().map_err(|_| Error::invalid("recursive tree read"))?;
+        Ok(std::mem::replace(&mut *reader, self.store.reader()))
     }
 
     fn read(&self, id: &Id<H>, out: &mut Vec<u8>) -> Result<ObjectKind> {

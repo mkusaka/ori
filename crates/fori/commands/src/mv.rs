@@ -16,6 +16,7 @@ struct Options {
     verbose: bool,
     destination_dir: bool,
     keep_going: bool,
+    sparse: bool,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
@@ -28,6 +29,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             match word {
                 b"--" => literal = true,
                 b"--force" => opts.force = true,
+                b"--sparse" => opts.sparse = true,
                 b"--dry-run" => opts.dry = true,
                 b"--verbose" => opts.verbose = true,
                 _ => {
@@ -62,7 +64,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     if from.is_empty() {
         return Err(Error::invalid("bad source"));
     }
-    if let Some(status) = sparse::check::<H>(ctx, from, to, opts.keep_going)? {
+    if let Some(status) = sparse::check::<H>(ctx, from, to, opts)? {
         return Ok(status);
     }
     if opts.keep_going {
@@ -112,10 +114,17 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
         return Err(Error::unsupported("move with sparse or unmerged index"));
     }
     let entry = base.index.cursor().get(from, 0)?.ok_or_else(|| Error::invalid("not under version control"))?;
-    if entry.flags.skip_worktree || entry.mode == 0o160000 || !base.index.directory(&dest).is_empty() {
+    let materialized = opts.sparse && ctx.repo.config.boolean("core.sparsecheckout", false)?;
+    if (entry.flags.skip_worktree && !materialized) || entry.mode == 0o160000 || !base.index.directory(&dest).is_empty()
+    {
         return Err(Error::unsupported("move special index entry"));
     }
-    if base.index.cursor().get(&dest, 0)?.is_some_and(|e| e.flags.skip_worktree || e.mode == 0o160000) {
+    if base
+        .index
+        .cursor()
+        .get(&dest, 0)?
+        .is_some_and(|e| (e.flags.skip_worktree && !materialized) || e.mode == 0o160000)
+    {
         return Err(Error::unsupported("move onto sparse entry or submodule"));
     }
     if opts.dry {
@@ -132,6 +141,7 @@ fn rename<H: HashKind>(ctx: &mut Context<'_>, opts: &Options, from: &[u8], to: &
     let mut updates = working::Updates::for_image(&base);
     let mut flags = entry.flags;
     flags.fsmonitor_valid = false;
+    flags.skip_worktree = false;
     updates.push(from, working::Action::Remove);
     updates.push(&dest, working::Action::Stage(0, entry.id, entry.mode, entry.stat, flags));
     let mut cleaner = fori_work::Cleaner::new(&ctx.repo, &base.index)?;

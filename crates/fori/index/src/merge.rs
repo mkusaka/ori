@@ -89,6 +89,23 @@ impl<H: HashKind> Index<H> {
     fn matches(&self, pos: usize, path: &[u8], stage: u8) -> bool {
         self.layout.rows.get(pos).is_some_and(|s| s.stage() == stage && s.path(self.names()).is_ok_and(|p| p == path))
     }
+    /// Check a new leaf before object creation. A collapsed `dir/` sorts
+    /// separately from `dir`, so check both spellings at each ancestor.
+    pub fn check_sparse_addition(&self, path: &[u8]) -> Result<()> {
+        RepoPath::new(path)?;
+        let expansion = || Error::unsupported("sparse index edit needs expansion");
+        if self.lower(path, 0) != self.lower(path, 4) || !self.layout.directory(self.names(), path).is_empty() {
+            return Err(expansion());
+        }
+        for (depth, slash) in memchr::memchr_iter(b'/', path).enumerate() {
+            let file = path.get(..slash).ok_or_else(bad)?;
+            let dir = path.get(..=slash).ok_or_else(bad)?;
+            if depth >= 128 || self.lower(file, 0) != self.lower(file, 4) || self.matches(self.lower(dir, 0), dir, 0) {
+                return Err(expansion());
+            }
+        }
+        Ok(())
+    }
     fn conflicts(&self, range: Range<usize>) -> impl Iterator<Item = usize> + '_ {
         let start = self.layout.conflicts.partition_point(|&n| (n as usize) < range.start);
         self.layout.conflicts.iter().skip(start).map(|&n| n as usize).take_while(move |&n| n < range.end)
@@ -160,14 +177,27 @@ impl<H: HashKind> Index<H> {
             self.ancestors(edit, edits, &mut cuts, &mut undo)?;
             let path = edit.path();
             let first = self.lower(path, 0);
-            // Changing an existing materialized leaf cannot expose or
-            // displace a collapsed directory. Other edits need cone policy.
-            if sparse
-                && (!self.matches(first, path, 0)
-                    || self.row(first)?.flags.skip_worktree
-                    || edit.stage().is_some_and(|s| s != 0))
-            {
-                return Err(Error::unsupported("sparse index edit needs expansion"));
+            if sparse {
+                let expansion = || Error::unsupported("sparse index edit needs expansion");
+                if edit.stage().is_some_and(|s| s != 0) {
+                    return Err(expansion());
+                }
+                if !self.matches(first, path, 0) {
+                    if !matches!(edit, Edit::Put(e) if !e.flags.skip_worktree) {
+                        return Err(expansion());
+                    }
+                    self.check_sparse_addition(path)?;
+                } else if let old = self.row(first)?
+                    && old.flags.skip_worktree
+                {
+                    // Refresh may clear skip-worktree on a leaf that appeared
+                    // next to a staged change. No subtree is displaced.
+                    let Edit::Put(new) = edit else { return Err(expansion()) };
+                    let flags = super::Flags { skip_worktree: false, ..old.flags };
+                    if old.mode == 0o040000 || (new.mode, new.id, new.flags) != (old.mode, old.id, flags) {
+                        return Err(expansion());
+                    }
+                }
             }
             match edit {
                 Edit::Stat(_, stat) => {

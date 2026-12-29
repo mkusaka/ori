@@ -63,6 +63,7 @@ pub(super) struct Options {
     pub(super) quiet: bool,
     pub(super) reuse: Option<OsString>,
     pub(super) reset_author: bool,
+    pub(super) picked: bool,
     pub(super) autosquash: Option<(Autosquash, OsString)>,
     pub(super) trailers: Vec<Vec<u8>>,
     signoff: bool,
@@ -355,7 +356,7 @@ impl Options {
     }
 
     pub(super) fn show_date(&self) -> bool {
-        self.date.is_some() || (!self.reset_author && (self.reuse.is_some() || self.amend))
+        self.date.is_some() || (!self.reset_author && (self.reuse.is_some() || self.amend || self.picked))
     }
 
     pub(super) fn summary_identity(&self, author: &[u8], committer: &[u8]) -> Result<Vec<u8>> {

@@ -19,6 +19,21 @@ struct Record {
     crc: u32,
 }
 impl Record {
+    fn new<H: HashKind>(index: &PackIndex<H>, start: u64, row: usize, next: u64, end: u64) -> Result<Self> {
+        if start < 12 || next > end || next <= start {
+            return Err(invalid());
+        }
+        Ok(Self {
+            start,
+            end: next,
+            row: u32::try_from(row).map_err(|_| invalid())?,
+            crc: index.crc(row)?.ok_or_else(invalid)?,
+        })
+    }
+    fn whole<H: HashKind>(&self, bytes: &[u8], start: u64) -> Result<bool> {
+        let mut raw = self.checked(bytes, (self.start - start) as usize, (self.end - start) as usize)?;
+        Ok(matches!(pack::header::<H>(&mut raw, self.start)?.0, Entry::Whole(_)))
+    }
     fn checked<'a>(&self, bytes: &'a [u8], from: usize, to: usize) -> Result<&'a [u8]> {
         let raw = bytes.get(from..to).ok_or_else(invalid)?;
         if crc32fast::hash(raw) != self.crc {
@@ -62,6 +77,32 @@ impl<'a, H: HashKind> Source<'a, H> {
             }
             selected.sort_unstable();
         }
+        let Some((file, end)) = Self::open(index)? else { return Ok(None) };
+        let order = index.reverse()?;
+        let count = if sparse { selected.len() } else { wanted.len().min(order.len()) };
+        let mut records = Vec::with_capacity(count);
+        let mut take = |rank: usize, start: u64, row: usize| -> Result<()> {
+            let id = index.id(row)?;
+            if !wanted.remove(&id) {
+                return if sparse { Err(invalid()) } else { Ok(()) };
+            }
+            records.push(Record::new(index, start, row, order.get(rank + 1).map_or(end, |r| r.0), end)?);
+            Ok(())
+        };
+        if sparse {
+            for start in selected {
+                let rank = order.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
+                let &(_, row) = order.get(rank).ok_or_else(invalid)?;
+                take(rank, start, row)?;
+            }
+        } else {
+            for (rank, &(start, row)) in order.iter().enumerate() {
+                take(rank, start, row)?;
+            }
+        }
+        Ok((!records.is_empty()).then_some(Self { index, file, records }))
+    }
+    fn open(index: &PackIndex<H>) -> Result<Option<(File, u64)>> {
         let file = match File::open(&index.path) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -80,38 +121,48 @@ impl<'a, H: HashKind> Source<'a, H> {
             return Ok(None);
         }
         index.verify_checksum()?;
+        Ok(Some((file, end)))
+    }
+    // A tree traversal often names a contiguous run of whole blobs in
+    // physical order. Exact row matches and a strictly ordered index prove
+    // uniqueness without a selection set or per-object output records.
+    pub(super) fn ordered(index: &PackIndex<H>, ids: &[Id<H>]) -> Result<Option<Vec<u8>>> {
+        if ids.len() < 64 || ids.len() > index.count() || ids.len() < index.count() / 2 || index.crc(0)?.is_none() {
+            return Ok(None);
+        }
+        index.bulk()?;
+        let Some(start) = index.find(ids.first().ok_or_else(invalid)?)? else { return Ok(None) };
         let order = index.reverse()?;
-        let count = if sparse { selected.len() } else { wanted.len().min(order.len()) };
-        let mut records = Vec::with_capacity(count);
-        let mut take = |rank: usize, start: u64, row: usize| -> Result<()> {
-            let id = index.id(row)?;
-            if !wanted.remove(&id) {
-                return if sparse { Err(invalid()) } else { Ok(()) };
-            }
-            let next = order.get(rank + 1).map_or(end, |r| r.0);
-            if start < 12 || next > end || next <= start {
-                return Err(invalid());
-            }
-            records.push(Record {
-                start,
-                end: next,
-                row: u32::try_from(row).map_err(|_| invalid())?,
-                crc: index.crc(row)?.ok_or_else(invalid)?,
-            });
-            Ok(())
-        };
-        if sparse {
-            for start in selected {
-                let rank = order.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
-                let &(_, row) = order.get(rank).ok_or_else(invalid)?;
-                take(rank, start, row)?;
-            }
-        } else {
-            for (rank, &(start, row)) in order.iter().enumerate() {
-                take(rank, start, row)?;
+        let rank = order.binary_search_by_key(&start, |r| r.0).map_err(|_| invalid())?;
+        let Some(rows) = order.get(rank..).and_then(|rows| rows.get(..ids.len())) else { return Ok(None) };
+        // Rule out multi-read spans before walking a long list of names.
+        if rows.last().is_none_or(|r| r.0 - start >= BLOCK as u64) {
+            return Ok(None);
+        }
+        for (id, &(_, row)) in ids.iter().zip(rows) {
+            if index.id(row)? != *id {
+                return Ok(None);
             }
         }
-        Ok((!records.is_empty()).then_some(Self { index, file, records }))
+        let Some((file, end)) = Self::open(index)? else { return Ok(None) };
+        let limit = order.get(rank + rows.len()).map_or(end, |r| r.0);
+        let len = limit.checked_sub(start).filter(|_| start >= 12 && limit <= end).ok_or_else(invalid)?;
+        if len > BLOCK as u64 {
+            return Ok(None);
+        }
+        index.verify_names()?;
+        let mut bytes = vec![0; len as usize];
+        file.read_exact_at(&mut bytes, start).map_err(|e| Error::io("read pack", &index.path, e))?;
+        for (i, &(at, row)) in rows.iter().enumerate() {
+            let rec = Record::new(index, at, row, rows.get(i + 1).map_or(limit, |r| r.0), end)?;
+            if !rec.whole::<H>(&bytes, start)? {
+                return Ok(None);
+            }
+        }
+        Ok(Some(bytes))
+    }
+    pub(super) fn full_run(&self) -> Option<Id<H>> {
+        (self.records.len() == self.index.count()).then(|| self.index.checksum())
     }
     pub(super) fn copy(
         &self,
@@ -202,11 +253,7 @@ impl<'a, H: HashKind> Source<'a, H> {
     fn whole_span(&self, bytes: &[u8], start: u64) -> Result<bool> {
         let mut at = start;
         for rec in &self.records {
-            if rec.start != at {
-                return Ok(false);
-            }
-            let mut raw = rec.checked(bytes, (at - start) as usize, (rec.end - start) as usize)?;
-            if !matches!(pack::header::<H>(&mut raw, at)?.0, Entry::Whole(_)) {
+            if rec.start != at || !rec.whole::<H>(bytes, start)? {
                 return Ok(false);
             }
             at = rec.end;

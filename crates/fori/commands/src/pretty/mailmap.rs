@@ -65,8 +65,14 @@ impl Map {
                 Format::Sha256 => self.blob::<Sha256>(ctx, name)?,
             }
         }
-        if let Some(file) = ctx.repo.config.get("mailmap.file") {
-            let base = root.unwrap_or(&ctx.cwd);
+        self.extra(root.unwrap_or(&ctx.cwd), &ctx.repo.config)
+    }
+    pub(crate) fn standalone(&mut self, ctx: &crate::Standalone<'_>) -> Result<()> {
+        self.file(&ctx.cwd.join(".mailmap"), true)?;
+        self.extra(&ctx.cwd, &ctx.config)
+    }
+    fn extra(&mut self, base: &Path, config: &fori_repo::Config) -> Result<()> {
+        if let Some(file) = config.get("mailmap.file") {
             let path = if let Some(relative) = file.strip_prefix(b"~/")
                 && let Some(home) = std::env::var_os("HOME")
             {

@@ -22,7 +22,7 @@ fn sidecar<H: HashKind>(path: &Path, mut data: Vec<u8>, checksum: Id<H>) -> Resu
     file.write_all(&data).map_err(io_error)?;
     Ok(file)
 }
-fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool) -> Result<(Vec<u8>, Vec<u8>)> {
+fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool, limit: u64) -> Result<(Vec<u8>, Vec<u8>)> {
     let mut fanout = [0u32; 256];
     for row in &rows {
         let bucket = usize::from(*row.id.as_bytes().first().ok_or_else(invalid)?);
@@ -31,7 +31,7 @@ fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool) -> Result<(Vec<u8>, Vec
     }
     // lower_bound must pick the base that broke a REF_DELTA cycle.
     rows.sort_unstable_by(|a, b| a.id.cmp(&b.id).then_with(|| a.redundant.cmp(&b.redundant)));
-    let v1 = v1 && rows.iter().all(|row| row.offset < 0x8000_0000);
+    let v1 = v1 && rows.iter().all(|row| row.offset <= limit);
     let mut index = if v1 { Vec::new() } else { b"\xfftOc\0\0\0\x02".to_vec() };
     let mut total = 0u32;
     for count in fanout {
@@ -56,10 +56,13 @@ fn indexes<H: HashKind>(mut rows: Vec<Row<H>>, v1: bool) -> Result<(Vec<u8>, Vec
         if v1 {
             continue;
         }
-        let offset = if row.offset < 0x8000_0000 {
+        let offset = if row.offset <= limit {
             row.offset as u32
         } else {
             let n = u32::try_from(big.len()).map_err(|_| invalid())?;
+            if n >= 0x8000_0000 {
+                return Err(invalid());
+            }
             big.push(row.offset);
             n | 0x8000_0000
         };
@@ -178,7 +181,7 @@ pub(crate) fn install_rows<H: HashKind>(
     mode: i32,
 ) -> Result<ReceivedPack<H>> {
     let count = u32::try_from(rows.len()).map_err(|_| invalid())?;
-    let (index, reverse) = indexes(rows, opts.index_v1)?;
+    let (index, reverse) = indexes(rows, opts.index_v1, opts.inline_limit())?;
     install_index_files(temp, count, checksum, dir, opts, mode, |idx, rev| {
         let reverse = if opts.no_reverse_index { None } else { Some(sidecar(rev, reverse, checksum)?) };
         Ok((sidecar(idx, index, checksum)?, reverse))
@@ -206,7 +209,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     }
     let mut files = Vec::new();
     let installing = temp.is_some();
-    let exclusive = installing && opts.pack_path.is_some();
+    let exclusive = installing && opts.pack_path.is_some() && !opts.adopt_identical;
     if exclusive && pack.try_exists().map_err(io_error)? {
         return Err(Error::invalid("pack already exists"));
     }
@@ -221,7 +224,7 @@ pub(crate) fn install_index_files<H: HashKind>(
     for (i, (file, _)) in files.iter_mut().enumerate() {
         shared(file.path(), mode)?;
         if if installing && i == 0 { opts.fsync_pack } else { opts.fsync_index } {
-            fori_core::fsync(file.file()).map_err(|e| Error::io("sync", file.path(), e))?;
+            fori_core::fsync_with(file.file(), opts.fsync_method).map_err(|e| Error::io("sync", file.path(), e))?;
         }
         close_writer(file)?;
     }
@@ -245,7 +248,7 @@ pub(crate) fn install_index_files<H: HashKind>(
                 file.write_all(contents).map_err(io_error)?;
                 shared(file.path(), mode)?;
                 if opts.fsync_index {
-                    fori_core::fsync(file.file()).map_err(io_error)?;
+                    fori_core::fsync_with(file.file(), opts.fsync_method).map_err(io_error)?;
                 }
                 close_writer(&mut file)?;
                 Some((file, path))

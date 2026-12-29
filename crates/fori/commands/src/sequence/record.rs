@@ -19,20 +19,14 @@ fn prepare(ctx: &Context<'_>, text: Vec<u8>, edit: bool) -> Result<Option<Vec<u8
     if !prepare && !edit {
         return Ok(Some(text));
     }
-    state::state(ctx, "COMMIT_EDITMSG", &text)?;
-    let file = ctx.repo.layout.git_dir.join("COMMIT_EDITMSG");
-    let arg = file.strip_prefix(ctx.root()?).unwrap_or(&file).as_os_str();
-    let event = if edit {
-        Hook::PrepareMergeMessage(arg, true)
-    } else {
-        Hook::PrepareMessage(&ctx.repo.layout.index_file, arg)
-    };
-    if ctx.hook(event)? == Outcome::Veto {
+    let draft = crate::effects::message::Message::replay(ctx, &text)?;
+    let outcome = if edit { draft.prepare_merge(ctx, true)? } else { draft.prepare(ctx)? };
+    if outcome == Outcome::Veto {
         return Ok(None);
     }
-    let mut prepared = std::fs::read(&file).map_err(|e| Error::io("read", &file, e))?;
+    let mut prepared = draft.read()?;
     if edit {
-        prepared = editor::edit(ctx, "COMMIT_EDITMSG", &prepared)?;
+        prepared = draft.edit(ctx, &prepared)?;
     }
     let mut cleaned = Vec::new();
     editor::strip(&prepared, if edit { Some(editor::comment(ctx)?) } else { None }, &mut cleaned);
@@ -81,7 +75,7 @@ fn template<H: HashKind>(
         text.extend_from_slice(revision::abbreviated(machine.objects, source, &source.hex(), machine.minimum)?);
         text.extend_from_slice(b".\n#\n");
     }
-    super::resolution::changes(ctx, machine.objects, tip, text)
+    super::resolution::changes(ctx, machine.objects, Some(tip), text)
 }
 
 pub(super) fn commit<H: HashKind>(
@@ -133,7 +127,7 @@ pub(super) fn commit<H: HashKind>(
     }
     ctx.hook(Hook::PostCommit)?;
     let show_author = if edited && machine.action == Action::Revert { b"".as_slice() } else { &author };
-    summary(ctx, machine.objects, ready.tree, tree, id, show_author, title)?;
+    summary(ctx, machine.objects, Some(ready.tree), tree, id, show_author, title)?;
     if !edited {
         state::operation_head(ctx, machine.refs, b"CHERRY_PICK_HEAD", None)?;
         let _ = std::fs::remove_file(ctx.repo.layout.git_dir.join("MERGE_MSG"));
@@ -143,7 +137,7 @@ pub(super) fn commit<H: HashKind>(
 
 pub(super) fn empty<H: HashKind>(ctx: &mut Context<'_>, machine: &Replay<'_, H>, id: Id<H>, text: &[u8]) -> Result<()> {
     let _candidate = crate::commit::prepare(ctx, machine.objects, false)?;
-    state::state(ctx, "COMMIT_EDITMSG", text)?;
+    crate::effects::message::Message::replay(ctx, text)?;
     let branch = machine.refs.resolve(RefName::new(b"HEAD")?)?.name;
     if let Some(name) = branch.strip_prefix(b"refs/heads/") {
         ctx.line(&[b"On branch ".as_slice(), name].concat())?;
@@ -242,7 +236,7 @@ pub(super) fn encode<H: HashKind>(
 pub(super) fn summary<H: HashKind>(
     ctx: &mut Context<'_>,
     objects: &fori_odb::ObjectStore<H>,
-    old: Id<H>,
+    old: Option<Id<H>>,
     tree: Id<H>,
     id: Id<H>,
     author: &[u8],
@@ -263,5 +257,17 @@ pub(super) fn summary<H: HashKind>(
         crate::for_each_ref::object::date_value(date.trim_ascii(), b"default", &mut summary)?;
     }
     let title = [title, summary.as_slice()].concat();
-    crate::commit::summary::print(ctx.out, objects, &branch, short, &title, Some(old), tree)
+    if old.is_none() {
+        // A root amendment compares against an empty tree, but HEAD exists.
+        return crate::commit::summary::print_cached(
+            ctx.out,
+            (objects, &mut Default::default()),
+            (&branch, false),
+            short,
+            &title,
+            None,
+            tree,
+        );
+    }
+    crate::commit::summary::print(ctx.out, objects, &branch, short, &title, old, tree)
 }

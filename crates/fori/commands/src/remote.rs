@@ -22,16 +22,24 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut args = args.iter().map(|arg| arg.as_bytes()).peekable();
     let verbose = args.next_if(|arg| matches!(*arg, b"-v" | b"--verbose")).is_some();
-    match args.next() {
+    let command = args.next();
+    let status = match command {
         None => show(ctx, verbose),
         Some(b"add") => add(ctx, &args.collect::<Vec<_>>()),
         Some(b"set-url") => set_url(ctx, &args.collect::<Vec<_>>()),
-        Some(b"rename") => match (args.next(), args.next(), args.next()) {
-            (Some(old), Some(new), None) => change(ctx, old, Some(new)),
-            _ => Ok(ExitStatus::Usage),
-        },
+        Some(b"rename") => {
+            use std::io::IsTerminal;
+            let mut progress = io::stderr().is_terminal();
+            while let Some(arg) = args.next_if(|arg| matches!(*arg, b"--progress" | b"--no-progress")) {
+                progress = arg == b"--progress";
+            }
+            match (args.next(), args.next(), args.next()) {
+                (Some(old), Some(new), None) => change(ctx, old, Some(new), progress),
+                _ => Ok(ExitStatus::Usage),
+            }
+        }
         Some(b"remove" | b"rm") => match (args.next(), args.next()) {
-            (Some(old), None) => change(ctx, old, None),
+            (Some(old), None) => change(ctx, old, None, false),
             _ => Ok(ExitStatus::Usage),
         },
         Some(b"get-url") => {
@@ -44,12 +52,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                     b"--" if options => options = false,
                     b"--push" if options => push = true,
                     b"--all" if options => all = true,
-                    [b'-', ..] if options => return Ok(ExitStatus::Usage),
+                    [b'-', ..] if options => return Ok(usage(command)),
                     _ if name.is_none() => name = Some(arg),
-                    _ => return Ok(ExitStatus::Usage),
+                    _ => return Ok(usage(command)),
                 }
             }
-            let Some(name) = name else { return Ok(ExitStatus::Usage) };
+            let Some(name) = name else { return Ok(usage(command)) };
             if !names(&ctx.repo.config).contains(name) {
                 let _ = writeln!(io::stderr().lock(), "error: No such remote '{}'", String::from_utf8_lossy(name));
                 return Ok(ExitStatus::NoMatch);
@@ -63,7 +71,50 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             Ok(ExitStatus::Success)
         }
         Some(_) => Err(Error::unsupported("remote subcommand")),
-    }
+    }?;
+    Ok(if status == ExitStatus::Usage { usage(command) } else { status })
+}
+
+fn usage(command: Option<&[u8]>) -> ExitStatus {
+    let text = match command {
+        Some(b"add") => {
+            "add [<options>] <name> <url>
+
+    -f, --[no-]fetch      fetch the remote branches
+    --[no-]tags           import all tags and associated objects when fetching
+                          or do not fetch any tag at all (--no-tags)
+    -t, --[no-]track <branch>
+                          branch(es) to track
+    -m, --[no-]master <branch>
+                          master branch
+    --[no-]mirror[=(push|fetch)]
+                          set up remote as a mirror to push to or fetch from"
+        }
+        Some(b"rename") => {
+            "rename [--[no-]progress] <old> <new>
+
+    --[no-]progress       force progress reporting"
+        }
+        Some(b"remove" | b"rm") => "remove <name>",
+        Some(b"get-url") => {
+            "get-url [--push] [--all] <name>
+
+    --[no-]push           query push URLs rather than fetch URLs
+    --[no-]all            return all URLs"
+        }
+        Some(b"set-url") => {
+            "set-url [--push] <name> <newurl> [<oldurl>]
+   or: git remote set-url --add <name> <newurl>
+   or: git remote set-url --delete <name> <url>
+
+    --[no-]push           manipulate push URLs
+    --[no-]add            add URL
+    --[no-]delete         delete URLs"
+        }
+        _ => return ExitStatus::Usage,
+    };
+    eprintln!("usage: git remote {text}\n");
+    ExitStatus::Usage
 }
 
 fn exists(name: &[u8]) -> ExitStatus {
@@ -95,6 +146,7 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     use fori_refs::RefName;
     let mut tags = None;
     let mut fetch = false;
+    let (mut mirror_fetch, mut mirror_push) = (false, false);
     let mut tracking = Vec::new();
     let mut head = None;
     let mut positional = Vec::new();
@@ -108,6 +160,15 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
             b"--no-tags" | b"--tags" => tags = Some(arg),
             b"-f" | b"--fetch" => fetch = true,
             b"--no-fetch" => fetch = false,
+            b"--mirror" => {
+                eprintln!(
+                    "warning: --mirror is dangerous and deprecated; please\n\t use --mirror=fetch or --mirror=push instead"
+                );
+                (mirror_fetch, mirror_push) = (true, true);
+            }
+            b"--mirror=fetch" => (mirror_fetch, mirror_push) = (true, false),
+            b"--mirror=push" => (mirror_fetch, mirror_push) = (false, true),
+            b"--no-mirror" => (mirror_fetch, mirror_push) = (false, false),
             b"-t" | b"--track" => tracking.push(args.next().ok_or_else(|| Error::invalid("missing branch to track"))?),
             b"-m" | b"--master" => head = Some(args.next().ok_or_else(|| Error::invalid("missing remote branch"))?),
             _ if let Some(branch) = arg.strip_prefix(b"--track=") => tracking.push(branch),
@@ -117,6 +178,12 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
         }
     }
     let &[name, url] = positional.as_slice() else { return Ok(ExitStatus::Usage) };
+    if (mirror_fetch || mirror_push) && head.is_some() {
+        return Err(Error::invalid("specifying a master branch makes no sense with --mirror"));
+    }
+    if mirror_push && !mirror_fetch && !tracking.is_empty() {
+        return Err(Error::invalid("specifying branches to track makes sense only with fetch mirrors"));
+    }
     if configured(ctx, name) {
         return Ok(exists(name));
     }
@@ -141,12 +208,16 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
     let target = head.map(|branch| [prefix.as_slice(), branch].concat());
     let target = target.as_deref().map(RefName::qualified).transpose()?;
     let symbolic = RefName::qualified(&symbolic)?;
-    if tracking.is_empty() {
+    if tracking.is_empty() && (!mirror_push || mirror_fetch) {
         tracking.push(b"*");
     }
     let mut mappings = Vec::new();
     for branch in tracking {
-        let spec = [b"+refs/heads/", branch, b":", &prefix, branch].concat();
+        let spec = if mirror_fetch {
+            [b"+refs/", branch, b":refs/", branch].concat()
+        } else {
+            [b"+refs/heads/", branch, b":", &prefix, branch].concat()
+        };
         crate::transfer::refspec::Spec::fetch(&spec)?;
         mappings.push(spec);
     }
@@ -172,6 +243,9 @@ fn add(ctx: &mut Context<'_>, args: &[&[u8]]) -> Result<ExitStatus> {
                 append: true,
             },
         )?;
+    }
+    if mirror_push {
+        set(b".mirror", b"true")?;
     }
     if let Some(tags) = tags {
         set(b".tagOpt", tags)?;
@@ -268,7 +342,7 @@ fn set_url(ctx: &Context<'_>, mut args: &[&[u8]]) -> Result<ExitStatus> {
     }
 }
 
-fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatus> {
+fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>, progress: bool) -> Result<ExitStatus> {
     if !configured(ctx, old) {
         eprintln!("error: No such remote: '{}'", String::from_utf8_lossy(old));
         return Ok(ExitStatus::NoMatch);
@@ -287,7 +361,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatu
     let mut tracking = false;
     let mut push_default = false;
     let mut settings = Vec::new();
-    for (_, key, value) in ctx.repo.config.entries() {
+    for (source, key, value) in ctx.repo.config.entries() {
         if key == fetch {
             if tracking || value != Some(&default(old)) {
                 return Err(Error::unsupported("changing a remote with custom fetch mappings"));
@@ -309,7 +383,7 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatu
             continue;
         }
         if key == b"remote.pushdefault" {
-            push_default = true;
+            push_default = matches!(source.scope, fori_repo::Scope::Local | fori_repo::Scope::Worktree);
         } else if key.starts_with(b"branch.")
             && let Some(branch) = key.strip_suffix(b".pushremote")
         {
@@ -353,13 +427,27 @@ fn change(ctx: &Context<'_>, old: &[u8], new: Option<&[u8]>) -> Result<ExitStatu
     };
     if tracking {
         let target = new.map(|name| [b"refs/remotes/", name, b"/"].concat());
-        match ctx.repo.layout.format {
+        let _region = progress.then(|| fori_core::trace::region("progress", "Renaming remote references"));
+        let moved = match ctx.repo.layout.format {
             fori_core::Format::Sha1 => {
-                move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref(), before, rewrite)?
+                move_tracking::<fori_core::Sha1>(ctx, &prefix, target.as_deref(), before, rewrite)
             }
             fori_core::Format::Sha256 => {
-                move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref(), before, rewrite)?
+                move_tracking::<fori_core::Sha256>(ctx, &prefix, target.as_deref(), before, rewrite)
             }
+        };
+        if let Err(error) = moved {
+            if let Some(target) = &target
+                && (target.starts_with(&prefix) || prefix.starts_with(target))
+                && matches!(error.reason(), fori_core::Reason::Io { source, .. } if source.kind() == io::ErrorKind::NotADirectory)
+            {
+                eprintln!("error: renaming remote references failed: {error}");
+                eprintln!(
+                    "hint: The remote you are trying to rename has conflicting references in the new target refspec."
+                );
+                return Ok(ExitStatus::Failure);
+            }
+            return Err(error);
         }
     } else {
         before()?;

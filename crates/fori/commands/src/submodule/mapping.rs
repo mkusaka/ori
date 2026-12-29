@@ -78,10 +78,22 @@ pub(super) fn contents(root: &Path) -> Result<Option<(Vec<u8>, fs::Permissions)>
 }
 
 pub(super) fn parse(bytes: &[u8]) -> Result<Config> {
+    parse_with(bytes, &fori_odb::Fsck::default())
+}
+
+// Add only checks for collisions with existing mappings. Their URLs are
+// never resolved or copied to local config; validate the new URL separately.
+pub(super) fn for_add(bytes: &[u8]) -> Result<Config> {
+    let mut policy = fori_odb::Fsck::default();
+    policy.set("gitmodulesurl", "ignore")?;
+    parse_with(bytes, &policy)
+}
+
+fn parse_with(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<Config> {
     if bytes.contains(&0) {
         return Err(Error::invalid("NUL in .gitmodules"));
     }
-    index_pack::modules(bytes, &fori_odb::Fsck::default())?;
+    index_pack::modules(bytes, policy)?;
     let mut cfg = Config::default();
     cfg.parse(Source { scope: Scope::Local, file: None }, bytes)?;
     Ok(cfg)

@@ -64,12 +64,25 @@ fn connected<H: HashKind>(
     }
     // A prerequisite commit without its referenced trees and blobs is
     // not enough to receive an incremental bundle into a complete store.
-    let ids = pack_objects::closure(store, history, &roots, &mut HashSet::new())?;
-    let mut reader = store.reader();
-    for id in ids {
-        reader.header(&id)?;
+    let checked = pack_objects::closure(store, history, &roots, &mut HashSet::new()).and_then(|ids| {
+        let mut reader = store.reader();
+        for id in ids {
+            reader.header(&id)?;
+        }
+        Ok(())
+    });
+    match checked {
+        Ok(()) => Ok(true),
+        Err(error) if matches!(error.reason(), fori_core::Reason::Missing(_)) => {
+            if !quiet {
+                eprintln!(
+                    "error: some prerequisite commits exist in the object store, but are not connected to the repository's history"
+                );
+            }
+            Ok(false)
+        }
+        Err(error) => Err(error),
     }
-    Ok(true)
 }
 fn read<T>(cwd: &Path, path: &OsStr, consume: impl FnOnce(Header, &mut dyn BufRead) -> Result<T>) -> Result<T> {
     if path == "-" {
@@ -88,6 +101,8 @@ fn list(cwd: &Path, out: &mut dyn Write, args: &[OsString]) -> Result<ExitStatus
 pub(crate) fn standalone(ctx: &mut Standalone<'_>, args: &[OsString]) -> Result<ExitStatus> {
     match args {
         [op, rest @ ..] if op == "list-heads" => list(&ctx.cwd, ctx.out, rest),
+        [op, ..] if op == "unbundle" => Err(Error::invalid("Need a repository to unbundle.")),
+        [op, ..] if op == "create" => Err(Error::invalid("Need a repository to create a bundle.")),
         _ => Err(Error::invalid("need a repository to use bundle")),
     }
 }
@@ -137,7 +152,8 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
         if op == "verify" {
             if !quiet {
                 header.report(ctx.out)?;
-                eprintln!("{} is okay", path.to_string_lossy());
+                let label = if path == "-" { "<stdin>".into() } else { path.to_string_lossy() };
+                eprintln!("{label} is okay");
             }
             return Ok(ExitStatus::Success);
         }
@@ -146,6 +162,7 @@ fn command<H: HashKind>(ctx: &mut Context<'_>, op: &OsStr, mut args: &[OsString]
             fix_thin: true,
             pipe: true,
             no_reverse_index: !storage.write_reverse_index,
+            fsync_method: storage.fsync_method,
             fsync_pack: storage.fsync_pack,
             fsync_index: storage.fsync_pack_metadata,
             ..Default::default()

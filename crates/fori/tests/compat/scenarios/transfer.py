@@ -60,6 +60,17 @@ def urls(r):
     yield step('remote', 'get-url', '--push', 'z')
 
 
+def remote_mirror(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '--bare', '-q', '-b', 'other', '--object-format='+r.algo,
+            '--ref-format='+refs, '../mirror/.git')
+    yield step('-C', '../mirror/.git', 'remote', 'add', '--mirror', '-f', 'origin', '../../repo')
+    assert r.setup('-C', '../mirror/.git', 'symbolic-ref', 'HEAD').strip() == b'refs/heads/main'
+    yield step('remote', 'add', '--mirror=fetch', '-t', 'heads/main', 'incoming', '.')
+    yield step('remote', 'add', '--mirror=push', 'outgoing', '.')
+
+
 def remote_unborn(r):
     seed(r)
     r.setup('remote', 'add', 'unborn', '.')
@@ -71,6 +82,8 @@ def remote_unborn(r):
 
 def remote_names(r):
     seed(r)
+    for command in ('add nick url', 'rename old new', 'remove old', 'get-url old', 'set-url old new oldurl'):
+        yield step('remote', *command.split(), 'extra')
     yield step('remote', 'add', 'invalid...name', '.')
     yield step('remote', 'add', 'outer', '.')
     yield step('remote', 'rename', 'outer', 'invalid...name')
@@ -78,6 +91,18 @@ def remote_names(r):
     yield step('-c', 'remote.target.prune=true', 'remote', 'rename', 'outer', 'target')
     yield step('remote', 'add', 'outer/inner', '.')
     yield step('remote', 'add', 'outer', '.')
+
+
+def rename_progress(r):
+    seed(r)
+    r.setup('remote', 'add', 'parent', '.')
+    r.setup('update-ref', 'refs/remotes/parent/child', 'HEAD')
+    r.setup('config', 'branch.main.pushRemote', 'parent')
+    yield step('-c', 'remote.pushDefault=parent', 'remote', 'rename', '--progress', 'parent', 'other')
+    yield step('remote', 'rename', '--no-progress', 'other', 'parent')
+    if r.setup('rev-parse', '--show-ref-format').strip() == b'files':
+        yield step('remote', 'rename', 'parent', 'parent/child')
+        r.setup('rev-parse', '--verify', 'refs/remotes/parent/child')
 
 
 def remote_track(r):
@@ -352,6 +377,27 @@ def shallow_source(r, ssh=False):
         r.setup('-C', dest, 'fsck', '--full', '--strict')
 
 
+def shallow_rejections(r):
+    r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../full')
+    for i in range(3):
+        r.setup('-C', '../full', 'commit', '-q', '--allow-empty', '-m', str(i))
+    r.setup('clone', '--template=', '--depth=1', '--no-local', '-q', '../full', '../short')
+    yield step('remote', 'add', '-f', 'short', '../short')
+    assert not r.setup('for-each-ref', 'refs/remotes/short')
+    r.write('.git/FETCH_HEAD', b'old\n')
+    yield step('fetch', '--multiple', 'short')
+    assert not r.setup('for-each-ref', 'refs/remotes/short')
+    yield step('-c', 'protocol.version=0', 'fetch', 'short')
+    r.setup('-C', '../short', 'switch', '--orphan', 'other')
+    r.setup('-C', '../short', 'commit', '-q', '--allow-empty', '-m', 'independent')
+    yield step('fetch', '--porcelain', 'short')
+    assert r.setup('for-each-ref', '--format=%(refname)', 'refs/remotes/short/main') == b''
+    r.setup('rev-parse', '--verify', 'short/other')
+    yield step('fetch', '--update-shallow', 'short')
+    r.setup('rev-parse', '--verify', 'short/main')
+    r.setup('fsck', '--full', '--strict')
+
+
 def update_shallow(r, ssh=False):
     r.setup('init', '-q', '-b', 'main', '--template=', '--object-format='+r.algo, '../full')
     for i in range(3):
@@ -563,6 +609,21 @@ def legacy_remote(r):
     yield step('fetch', '--porcelain', 'nick')
     yield step('push', '--porcelain', 'nick')
     r.setup('-C', '../source', 'fsck', '--full', '--strict')
+
+
+def fetch_set_upstream(r):
+    seed(r)
+    r.setup('tag', '-am', 'old tag', 'annotated')
+    r.setup('commit', '--allow-empty', '-qm', 'next')
+    r.setup('branch', 'foo')
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    r.setup('init', '--bare', '-q', '-b', 'main', '--object-format='+r.algo,
+            '--ref-format='+refs, '../bare/.git')
+    r.setup('-C', '../bare/.git', 'remote', 'add', 'origin', '../../repo')
+    yield step('-C', '../bare/.git', 'fetch', 'origin', '--set-upstream', 'main',
+               '+refs/heads/*:refs/remotes/origin/*')
+    assert r.setup('-C', '../bare/.git', 'config', 'branch.main.remote').strip() == b'origin'
+    r.setup('-C', '../bare/.git', 'rev-parse', '--verify', 'refs/tags/annotated')
 
 
 def fetch_description(r):
@@ -814,6 +875,21 @@ def clone_shared(r):
         assert (objects/'info/alternates').read_text().strip() == str(r.root/'.git/objects')
         assert {p.name for p in objects.iterdir()} == {'info', 'pack'}
         r.setup('-C', dst, 'fsck', '--full', '--strict')
+
+
+def clone_alternates(r):
+    seed(r)
+    refs = r.setup('rev-parse', '--show-ref-format').decode().strip()
+    alt = str(r.root/'.git/objects').encode()
+    template = r.write('../template/objects/info/alternates', b'# template\r\n# second')
+    args = ('clone', '-q', '--shared', '--ref-format='+refs, '--template=../template', str(r.root))
+    yield step(*args, '../seeded')
+    assert (r.base/'seeded/.git/objects/info/alternates').read_bytes() == b'# template\n# second\n'+alt+b'\n'
+    r.setup('-C', '../seeded', 'fsck', '--full', '--strict')
+    lock = template.with_name('alternates.lock')
+    lock.write_bytes(b'held\n')
+    yield step(*args, '../locked')
+    assert not (r.base/'locked').exists() and lock.read_bytes() == b'held\n'
 
 
 def clone_attributes(r):
@@ -1577,10 +1653,12 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'push.options': push_options, 'push.options-ssh': lambda r: push_options(r, ssh=True),
          'push.rewrites': push_rewrites, 'push.rewrites-ssh': lambda r: push_rewrites(r, ssh=True),
          'fetch.promisor-ids': promisor_ids, 'fetch.promisor-ids-ssh': lambda r: promisor_ids(r, ssh=True),
+         'clone.alternates': clone_alternates,
          'clone.inferred': clone_detached_source, 'clone.shared': clone_shared, 'clone.attributes': clone_attributes, 'clone.blob-limit': blob_limit,
          'fetch.filtered': filtered, 'fetch.filtered-ssh': lambda r: filtered(r, ssh=True),
          'clone.shallow-source': shallow_source, 'clone.shallow-source-ssh': lambda r: shallow_source(r, ssh=True),
          'fetch.depth': depth, 'fetch.depth-ssh': lambda r: depth(r, ssh=True),
+         'fetch.shallow-rejections': shallow_rejections,
          'fetch.update-shallow': update_shallow, 'fetch.update-shallow-ssh': lambda r: update_shallow(r, ssh=True),
          'fetch.rounds': rounds, 'fetch.rounds-ssh': lambda r: rounds(r, ssh=True),
          'clone.filtered-branch': filtered_branch, 'clone.filtered-branch-ssh': lambda r: filtered_branch(r, ssh=True),
@@ -1599,11 +1677,13 @@ cases = {'init.storage': object_storage, 'init.environment': init_environment, '
          'pull.partial': pull_partial, 'pull.dirty': pull_dirty, 'pull.dirty-ssh': lambda r: pull_dirty(r, ssh=True),
          'push.plumbing': plumbing, 'push.plumbing-ssh': lambda r: plumbing(r, ssh=True),
          'push.diagnostics': remote_diagnostics, 'push.diagnostics-ssh': lambda r: remote_diagnostics(r, ssh=True),
+         'fetch.set-upstream': fetch_set_upstream,
          'fetch.no-default': fetch_no_default, 'fetch.description': fetch_description,
-         'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
+         'remote.mirror': remote_mirror, 'remote.unborn': remote_unborn, 'remote.names': remote_names, 'fetch.prune-mixed': prune_mixed,
          'push.url-tracking': push_url_tracking,
          'remote.track': remote_track, 'push.defaults': push_defaults, 'push.unqualified': push_unqualified,
          'ls-remote.local': listing, 'ls-remote.ssh': ssh_listing, 'remote.urls': urls, 'remote.edit': edit_remote,
+         'remote.rename-progress': rename_progress,
          'remote.order': remote_order, 'remote.rename-veto': lambda r: remote_order(r, 'rename'),
          'remote.remove-veto': lambda r: remote_order(r, 'remove'),
          'fetch.branch': fetch_branch, 'fetch.ssh': lambda r: fetch_branch(r, ssh=True),

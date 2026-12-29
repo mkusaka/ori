@@ -1,4 +1,4 @@
-//! Register an existing working repository. The index splice is prepared
+//! Register an existing or freshly cloned working repository. The index splice is prepared
 //! before publishing either configuration file or the new manifest blob.
 use super::{foreach, mapping, sync, url};
 use crate::{
@@ -23,9 +23,10 @@ struct Add<'a> {
     url: &'a [u8],
     branch: Option<&'a [u8]>,
     force: bool,
+    quiet: bool,
 }
 
-pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString], mut quiet: bool) -> Result<ExitStatus> {
     let mut iter = args.iter().map(|s| s.as_bytes()).peekable();
     let (mut name, mut branch, mut force) = (None, None, false);
     while let Some(&arg) = iter.peek() {
@@ -34,7 +35,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 iter.next();
                 break;
             }
-            b"-q" | b"--quiet" => (),
+            b"-q" | b"--quiet" => quiet = true,
             b"-f" | b"--force" => force = true,
             b"-b" | b"--branch" | b"--name" => {
                 iter.next();
@@ -79,7 +80,7 @@ pub(super) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     let name = name.unwrap_or(path);
     mapping::validate(name)?;
     mapping::validate(path)?;
-    let opts = Add { path, name, url, branch, force };
+    let opts = Add { path, name, url, branch, force, quiet };
     match ctx.repo.layout.format {
         Format::Sha1 => opts.execute::<Sha1>(ctx),
         Format::Sha256 => opts.execute::<Sha256>(ctx),
@@ -102,20 +103,27 @@ impl Add<'_> {
     fn execute<H: HashKind>(&self, ctx: &mut Context<'_>) -> Result<ExitStatus> {
         let root = ctx.root()?;
         let name = std::str::from_utf8(self.name).map_err(|_| Error::unsupported("non-UTF-8 submodule name"))?;
-        let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? else {
-            return Err(Error::unsupported("clone a new submodule"));
+        let mut registration = Vec::new();
+        pair(&mut registration, name, "url", self.url)?;
+        mapping::parse(&registration)?;
+        let resolved = url::resolve(ctx, self.url)?;
+        let (child, fresh, head) = if let Some(dir) = foreach::populated(&ctx.repo, root, self.path, self.name)? {
+            let child = Repository::discover_child(&dir, &ctx.overrides)?;
+            if child.layout.format != H::FORMAT
+                || child.layout.worktree.as_ref() != Some(&dir)
+                || child.layout.common_dir != child.layout.git_dir
+                || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&child.layout.git_dir)
+            {
+                return Err(Error::unsupported("submodule add layout"));
+            }
+            let head = revision::head::<H>(&child.layout)?.id.ok_or_else(|| {
+                Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
+            })?;
+            (Some(child), None, head)
+        } else {
+            let (plan, head) = super::fresh::Fresh::<H>::for_add(ctx, self.path, self.name, &resolved, self.branch)?;
+            (None, Some(plan), head)
         };
-        let child = Repository::discover_child(&dir, &ctx.overrides)?;
-        if child.layout.format != H::FORMAT
-            || child.layout.worktree.as_ref() != Some(&dir)
-            || child.layout.common_dir != child.layout.git_dir
-            || Repository::resolve_child_git_dir(&dir)?.as_ref() != Some(&child.layout.git_dir)
-        {
-            return Err(Error::unsupported("submodule add layout"));
-        }
-        let head = revision::head::<H>(&child.layout)?.id.ok_or_else(|| {
-            Error::invalid(format!("'{}' does not have a commit checked out", String::from_utf8_lossy(self.path)))
-        })?;
         let cfg = &ctx.repo.config;
         let hooks = Hooks::new(&ctx.repo)?;
         if cfg.boolean("core.sparsecheckout", false)?
@@ -128,7 +136,7 @@ impl Add<'_> {
         let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let original = mapping::contents(root)?;
         let mut manifest = original.as_ref().map(|(data, _)| data.clone()).unwrap_or_default();
-        let current = mapping::parse(&manifest)?;
+        let current = mapping::for_add(&manifest)?;
         let modules = mapping::by_path(&current)?;
         if modules.contains_key(self.path) || modules.values().any(|m| m.name == self.name) {
             return Err(Error::unsupported("existing submodule mapping"));
@@ -187,7 +195,7 @@ impl Add<'_> {
         if let Some(branch) = self.branch {
             pair(&mut manifest, name, "branch", branch)?;
         }
-        let parsed = mapping::parse(&manifest)?;
+        let parsed = mapping::for_add(&manifest)?;
         let checked = mapping::by_path(&parsed)?;
         if checked.get(self.path).is_none_or(|m| m.name != self.name || m.url != Some(self.url)) {
             return Err(Error::invalid("invalid submodule registration"));
@@ -195,23 +203,30 @@ impl Add<'_> {
         let config = ctx.repo.layout.common_dir.join("config");
         let (saved, mode) = sync::read(&config)?;
         let mut local = saved.clone();
-        pair(&mut local, name, "url", &url::resolve(ctx, self.url)?)?;
+        pair(&mut local, name, "url", &resolved)?;
         pair(&mut local, name, "active", b"true")?;
         let store = ctx.objects::<H>()?;
         let blob = hash_object::<H>(ObjectKind::Blob, &manifest)?;
         let tree = Worktree::open(root, cfg)?;
-        let stat =
-            tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing submodule directory"))?;
+        let stat = if child.is_some() {
+            tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing submodule directory"))?.stat
+        } else {
+            Default::default()
+        };
         let mut edits = Updates::for_image(&base);
         edits.push(b".gitmodules", Action::Stage(0, blob, 0o100644, Default::default(), Default::default()));
-        edits.push(self.path, Action::Stage(0, head, 0o160000, stat.stat, Default::default()));
+        edits.push(self.path, Action::Stage(0, head, 0o160000, stat, Default::default()));
         let checked = LockedIndex::after_preflight(ctx, base)?.check(ctx, edits)?;
         let file = root.join(".gitmodules");
         let mut config_lock = Lock::take(&config, FileMode::Normal)?;
         let mut file_lock = Lock::take(&file, FileMode::Normal)?;
         if mapping::contents(root)? != original
             || sync::read(&config)? != (saved, mode.clone())
-            || revision::head::<H>(&child.layout)?.id != Some(head)
+            || child
+                .as_ref()
+                .map(|repo| revision::head::<H>(&repo.layout))
+                .transpose()?
+                .is_some_and(|current| current.id != Some(head))
         {
             return Err(Error::invalid("submodule changed during registration"));
         }
@@ -221,12 +236,25 @@ impl Add<'_> {
         }
         config_lock.write_all(&local).map_err(|e| Error::io("write", &config, e))?;
         file_lock.write_all(&manifest).map_err(|e| Error::io("write", &file, e))?;
-        checked.publish_move(ctx, b".gitmodules", || {
+        checked.publish_paths(ctx, || {
+            let mut stats = Vec::with_capacity(2);
+            if let Some(plan) = fresh {
+                plan.attach(ctx, self.quiet, self.branch)?;
+                let dir =
+                    tree.stat(RepoPath::new(self.path)?)?.ok_or_else(|| Error::invalid("missing fresh submodule"))?;
+                stats.push((self.path.to_vec(), dir.stat));
+            }
             store.write(ObjectKind::Blob, &manifest)?;
             config_lock.commit()?;
             file_lock.commit()?;
-            Ok(tree.stat(RepoPath::new(b".gitmodules")?)?.map(|s| s.stat))
+            let actual =
+                tree.stat(RepoPath::new(b".gitmodules")?)?.ok_or_else(|| Error::invalid("missing .gitmodules"))?;
+            stats.push((b".gitmodules".to_vec(), actual.stat));
+            Ok(stats)
         })?;
+        if child.is_none() {
+            return Ok(ExitStatus::Success);
+        }
         ctx.out
             .write_all(b"Adding existing repo at '")
             .and_then(|()| ctx.out.write_all(self.path))

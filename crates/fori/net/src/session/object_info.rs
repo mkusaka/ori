@@ -27,7 +27,7 @@ impl Negotiated {
             Packet::Data(&oid).encode(&mut request)?;
         }
         Packet::Flush.encode(&mut request)?;
-        self.upload.request(&request)?;
+        self.caps.request(&mut self.upload, request)?;
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         if line(&mut reader)? != Some(b"size") || line(&mut reader)? != Some(b"type") {
             return Err(invalid("unexpected object-info fields"));

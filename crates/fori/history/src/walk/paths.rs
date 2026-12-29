@@ -19,7 +19,8 @@ pub(super) struct Paths<H: HashKind> {
     trie: trie::Trie<H>,
     choices: HashMap<Position, Choice>,
     pub skipped: usize,
-    pub(super) rewritten_counts: HashMap<Position, usize>,
+    pub(super) rewritten: HashMap<Position, std::ops::Range<usize>>,
+    pub(super) edges: Vec<Position>,
 }
 
 impl<H: HashKind> Paths<H> {
@@ -30,7 +31,7 @@ impl<H: HashKind> Paths<H> {
         history: &mut History<'_, H>,
     ) -> Result<Self> {
         let mut paths = Self::default();
-        if history.tree_filter.is_some() || !options.paths.is_empty() {
+        if history.decorated.is_some() || history.tree_filter.is_some() || !options.paths.is_empty() {
             paths.trie = trie::Trie::compile(&options.paths)?;
             paths.irrelevant.clone_from(excluded);
             // Range endpoints still matter when choosing which parent to simplify to.
@@ -51,6 +52,14 @@ impl<H: HashKind> Paths<H> {
     ) -> Result<bool> {
         let row = history.get(pos)?;
         let (id, tree) = (row.id, row.tree);
+        if let Some(names) = &history.decorated {
+            if parent.is_none() || names.contains(&id) {
+                return Ok(false);
+            }
+            if paths.is_empty() && history.tree_filter.is_none() {
+                return Ok(true);
+            }
+        }
         let old = parent.map(|p| history.get(p).map(|r| r.tree)).transpose()?;
         if old == Some(tree) {
             return Ok(true);
@@ -84,7 +93,7 @@ impl<H: HashKind> Paths<H> {
         let n = history.get(pos)?.parents.len();
         let count = if options.first_parent { n.min(1) } else { n };
         let mut choice = Choice { follow: 0..count, show: true };
-        if options.paths.is_empty() && history.tree_filter.is_none() {
+        if options.paths.is_empty() && history.tree_filter.is_none() && history.decorated.is_none() {
             return Ok(choice);
         }
         if n == 0 {

@@ -38,6 +38,7 @@ pub struct StoreOptions {
     pub alternates: Vec<PathBuf>,
     /// None chooses Git's fast default; -1 selects the zlib default.
     pub compression: Option<i32>,
+    pub fsync_method: fori_core::FsyncMethod,
     pub fsync_loose: bool,
     /// Positive modes add permissions, negative modes replace them.
     pub shared_repository: i32,

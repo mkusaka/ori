@@ -37,13 +37,19 @@ impl Changes {
         Ok(())
     }
 
-    fn compare<H: HashKind>(base: &Index<H>, current: &Index<H>) -> Result<Self> {
+    fn compare<H: HashKind>(base: &Index<H>, current: &Index<H>, removed: &[u64]) -> Result<Self> {
         let mut changes = Self::default();
         let mut old = base.cursor();
         let mut new = current.cursor();
         let mut next = new.advance()?;
         for pos in 0..base.len() {
             let before = old.advance()?.ok_or_else(bad)?;
+            // Recreating a deleted path gives it a new entry, not a
+            // replacement of the old base slot with the same name.
+            if bitmap::set(removed, pos) {
+                mark(&mut changes.deleted, pos)?;
+                continue;
+            }
             let key = (before.path, before.stage);
             while let Some(entry) = next
                 && (entry.path, entry.stage) < key
@@ -74,6 +80,14 @@ impl<H: HashKind> Index<H> {
     /// Split a fully checked logical result. Only new names count towards
     /// maxPercentChange; replacements still belong to their base slots.
     pub fn split_write(&self, base: Option<&Self>, percent: u8) -> Result<SplitWrite<H>> {
+        self.encode_split(base, &[], percent)
+    }
+
+    pub fn split_again(&self, original: &crate::Image<H>, percent: u8) -> Result<SplitWrite<H>> {
+        self.encode_split(original.shared_base(), original.deleted_slots(), percent)
+    }
+
+    fn encode_split(&self, base: Option<&Self>, removed: &[u64], percent: u8) -> Result<SplitWrite<H>> {
         if percent > 100 || self.shared_id()?.is_some() || self.extension(b"sdir").is_some() {
             return Err(Error::invalid("invalid split index input"));
         }
@@ -85,7 +99,7 @@ impl<H: HashKind> Index<H> {
             if base.shared_id()?.is_some() || base.extension(b"sdir").is_some() || base.checksum.is_null() {
                 return Err(Error::corrupt("invalid shared index"));
             }
-            changes = Changes::compare(base, self)?;
+            changes = Changes::compare(base, self, removed)?;
             (u64::from(changes.added) * 100 <= self.len() as u64 * u64::from(percent)).then_some(base.checksum)
         } else {
             None

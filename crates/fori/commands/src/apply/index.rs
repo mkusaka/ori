@@ -42,6 +42,7 @@ impl Source {
         patch: &Patch<'_>,
         target: Target,
         vacated: bool,
+        mail_merge: bool,
     ) -> Result<Option<Self>> {
         let root = ctx.root()?;
         if target == Target::Worktree {
@@ -66,7 +67,8 @@ impl Source {
             source.mode = Some(id.mode());
         }
         let Some(entry) = cursor.get(name, 0)? else {
-            return Ok((patch.may_create && source.identity.is_none()).then_some(source));
+            let deleted = mail_merge && patch.old == patch.new && patch.index.is_some();
+            return Ok(((patch.may_create || deleted) && source.identity.is_none()).then_some(source));
         };
         if entry.flags.intent_to_add && target == Target::Both {
             return Ok(None);
@@ -171,11 +173,11 @@ pub(super) fn publish<H: HashKind>(
                 let incoming = hash_object::<H>(ObjectKind::Blob, &sides.incoming)?;
                 blobs.push((incoming, &sides.incoming));
                 if let Some((base, ours)) = &sides.conflict {
-                    for (stage, id) in [
-                        (1, hash_object::<H>(ObjectKind::Blob, base)?),
-                        (2, hash_object::<H>(ObjectKind::Blob, ours)?),
-                        (3, incoming),
-                    ] {
+                    let ours = ours.as_ref().map(|bytes| hash_object::<H>(ObjectKind::Blob, bytes)).transpose()?;
+                    for (stage, id) in
+                        [(1, Some(hash_object::<H>(ObjectKind::Blob, base)?)), (2, ours), (3, Some(incoming))]
+                    {
+                        let Some(id) = id else { continue };
                         updates.push(
                             &change.name,
                             Action::Stage(stage, id, *mode, Default::default(), Default::default()),

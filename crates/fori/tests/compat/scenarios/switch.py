@@ -706,6 +706,41 @@ def stash_branch(r):
     yield step('stash', 'list')
 
 
+def stash_untracked_batch(r):
+    seed(r)
+    r.setup('update-index', '--skip-worktree', 'a')
+    (r.root / 'a').unlink()
+    for name in ('one', 'two', 'dir/three'):
+        r.write('files/' + name, name.encode())
+    r.write('other', b'keep')
+    yield step('-c', 'core.fsync=loose-object', '-c', 'core.fsyncmethod=batch',
+               'stash', 'push', '-u', '--', './files/')
+    yield step('ls-tree', '-r', 'stash^3')
+    yield step('ls-files', '-v')
+    assert not (r.root / 'a').exists() and (r.root / 'other').read_bytes() == b'keep'
+
+
+def stash_during_rebase(r, backend):
+    seed(r)
+    r.write('b', b'base\n')
+    r.setup('add', 'b')
+    r.setup('commit', '-qm', 'base')
+    r.setup('checkout', '-qb', 'topic')
+    r.write('b', b'topic\n')
+    r.setup('commit', '-qam', 'topic')
+    r.write('a', b'stashed\n')
+    r.setup('stash', 'push', '-q')
+    r.setup('checkout', '-q', 'main')
+    r.write('b', b'main\n')
+    r.setup('commit', '-qam', 'main')
+    code, _, _ = r.call(r.git, ('rebase', backend, 'main', 'topic'), b'')
+    assert code == 1 and r.setup('ls-files', '-u')
+    r.write('b', b'resolved\n')
+    r.setup('add', 'b')
+    yield step('stash', 'apply')
+    assert (r.root / 'a').read_bytes() == b'stashed\n'
+
+
 def stash_status(r):
     seed(r)
     r.write('a', b'uncommitted')
@@ -1419,6 +1454,13 @@ def sparse_transition(r, collapsed, operation):
     r.setup('sparse-checkout', 'set', '--cone', '--sparse-index' if collapsed else '--no-sparse-index', 'in')
     if operation == 'switch':
         yield step('switch', 'topic')
+    elif operation == 'locked':
+        yield step('reset', '--mixed', 'HEAD')
+        r.write('.git/index.lock', b'held')
+        yield step('reset', '--mixed', 'topic')
+        assert (r.root / '.git/index.lock').read_bytes() == b'held'
+        assert (r.root / 'in/a').read_bytes() == b'base\n'
+        (r.root / '.git/index.lock').unlink()
     else:
         r.write('in/a', b'local\n')
         yield step('reset', operation, 'topic')
@@ -1702,6 +1744,9 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'switch.mixed-clients': mixed_clients,
          'stash.staged': stash_staged, 'stash.staged-paths': stash_staged_paths, 'stash.paths': stash_paths, 'stash.multiple': stash_multiple,
          'stash.branch': stash_branch, 'stash.status': stash_status,
+         'stash.untracked-batch': stash_untracked_batch,
+         'stash.during-rebase-apply': lambda r: stash_during_rebase(r, '--apply'),
+         'stash.during-rebase-merge': lambda r: stash_during_rebase(r, '--merge'),
          'checkout.dirty': checkout_dirty, 'checkout-index.blocker': checkout_blocker,
          'checkout.overlay-shape': checkout_overlay_shape,
          'checkout.patch': lambda r: patch_hunks(r, 'checkout'),
@@ -1713,6 +1758,7 @@ cases = {'write-tree.df': write_conflicts, 'write-tree.cache': trees, 'read-tree
          'reset.sparse-index-hard': lambda r: sparse_transition(r, True, '--hard'),
          'reset.sparse-mixed': lambda r: sparse_transition(r, False, '--mixed'),
          'reset.sparse-index-mixed': lambda r: sparse_transition(r, True, '--mixed'),
+         'reset.sparse-index-lock': lambda r: sparse_transition(r, True, 'locked'),
          'stash.patch': lambda r: patch_hunks(r, 'stash'),
          'stash.patch-keep': lambda r: stash_patch_index(r, 'keep'),
          'stash.patch-unstage': lambda r: stash_patch_index(r, 'unstage'),

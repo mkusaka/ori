@@ -14,6 +14,9 @@ use std::io::Write;
 #[derive(Default)]
 pub(super) struct Render {
     pub external_failed: bool,
+    pub check_failed: bool,
+    pub picked: bool,
+    pub moves: super::colour::moved::Buffer,
     pub raw: Vec<u8>,
     pub patch: Vec<u8>,
     pub stats: Stats,
@@ -97,6 +100,36 @@ fn label(out: &mut Vec<u8>, scratch: &mut Vec<u8>, prefix: &[u8], base: &[u8], n
 }
 
 impl Render {
+    pub(super) fn finish_patch(&mut self, opts: &Options) {
+        self.moves.finish(opts.moved, &opts.colour, opts.highlight, &mut self.patch);
+        let Some([plus, minus, context]) = opts.indicators else { return };
+        if opts.words.is_some() {
+            return;
+        }
+        // Substitute only after moved-line and whitespace classification;
+        // neither the file labels nor a literal leading '+' are indicators.
+        let mut hunk = false;
+        for mut line in self.patch.split_mut(|&b| b == b'\n') {
+            while line.starts_with(b"\x1b[")
+                && let Some(end) = line.iter().position(|&c| c == b'm')
+            {
+                line = &mut line[end + 1..];
+            }
+            if line.starts_with(b"diff --") {
+                hunk = false;
+            } else if line.starts_with(b"@@ ") {
+                hunk = true;
+            } else if hunk && let Some(sign) = line.first_mut() {
+                *sign = match *sign {
+                    b'+' => plus,
+                    b'-' => minus,
+                    b' ' => context,
+                    _ => continue,
+                };
+            }
+        }
+    }
+
     pub(super) fn file<H: HashKind>(
         &mut self,
         opts: &Options,
@@ -105,6 +138,12 @@ impl Render {
         links: Option<&super::gitlinks::Links<'_>>,
     ) -> Result<bool> {
         let p = file.pair;
+        if opts.check {
+            if !opts.quiet {
+                self.check_failed |= super::check::inspect(opts, &file, &mut self.text, &mut self.raw)?;
+            }
+            return Ok(true);
+        }
         let mut unified = opts.unified;
         let mut binary = false;
         let (old, new);
@@ -137,10 +176,12 @@ impl Render {
         } else {
             file
         };
-        if let Some(search) = &opts.pickaxe
-            && !search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)?
-        {
-            return Ok(false);
+        if let Some(search) = &opts.pickaxe {
+            if search.matches(&mut self.text, file.old, file.new, unified.diff, unified.force_text)? {
+                self.picked = true;
+            } else if !opts.pickaxe_all {
+                return Ok(false);
+            }
         }
         if p.status == b'U' && !opts.quiet {
             if opts.summary() {
@@ -160,6 +201,17 @@ impl Render {
         let unchanged_blob = super::batch::unchanged_blob_stat(opts, p);
         let stat = if binary || unchanged_blob && fori_diff::text::is_binary(file.old) {
             Stat::Binary { old: file.old.len(), new: file.new.len() }
+        } else if opts.functions || !opts.ignored.is_empty() {
+            let ignore =
+                |line: &[u8]| opts.ignored.iter().any(|re| re.is_match(line.strip_suffix(b"\n").unwrap_or(line)));
+            self.text.filtered(
+                file.old,
+                file.new,
+                unified,
+                opts.patch.then_some(&mut self.hunks),
+                opts.functions,
+                if opts.ignored.is_empty() { None } else { Some(&ignore) },
+            )?
         } else if opts.patch
             && let Some(words) = &opts.words
         {
@@ -172,6 +224,9 @@ impl Render {
             Stat::Text { added: 0, deleted: 0 }
         };
         let unchanged = stat == Stat::Text { added: 0, deleted: 0 } && p.status == b'M' && p.old.mode == p.new.mode;
+        if unchanged && !opts.ignored.is_empty() && p.dirty == *b".." {
+            return Ok(false);
+        }
         if !opts.quiet && opts.names != Names::None {
             file.names(opts, &mut self.raw, full_raw)?;
         }
@@ -216,7 +271,16 @@ impl Render {
                             .map(|rules| rules.style(file.path))
                             .transpose()?
                             .unwrap_or_default();
-                        super::colour::file(&opts.colour, &self.scratch, &mut self.patch, style, &file);
+                        super::colour::file(&opts.colour, &self.scratch, &mut self.patch, style, opts.highlight, &file);
+                        if opts.moved.active() {
+                            self.moves.record(
+                                opts.moved,
+                                &self.scratch,
+                                self.patch.get(start..).unwrap_or_default(),
+                                start,
+                                style,
+                            );
+                        }
                     }
                 }
             }

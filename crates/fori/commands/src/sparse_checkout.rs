@@ -55,6 +55,14 @@ impl Rules {
         Self(Matcher::Patterns(matcher))
     }
 
+    // A non-cone pattern may include descendants of an excluded parent.
+    pub(crate) fn descend(&self, directory_with_slash: &[u8]) -> bool {
+        match &self.0 {
+            Matcher::Cone(cone) => cone.includes(directory_with_slash),
+            Matcher::Patterns(_) => true,
+        }
+    }
+
     pub(crate) fn includes(&self, path: &[u8]) -> bool {
         match &self.0 {
             Matcher::Cone(cone) => cone.includes(path),

@@ -16,14 +16,17 @@ use std::io::Write;
 use zlib_rs::Deflate;
 
 #[derive(Default, Clone, Copy, Debug)]
-pub struct PackStats {
+pub struct PackStats<H: HashKind> {
     pub objects: usize,
     pub candidates: usize,
     pub deltas: usize,
     pub reused: usize,
     pub reused_deltas: usize,
+    /// Source checksum when exactly one pack was reused in full, including
+    /// any OFS/REF conversions. `reused` and `reused_deltas` count just it.
+    pub full_run: Option<Id<H>>,
 }
-impl PackStats {
+impl<H: HashKind> PackStats<H> {
     fn record(&mut self, delta: bool, reused: bool) {
         self.deltas += usize::from(delta);
         self.reused += usize::from(reused);
@@ -326,7 +329,7 @@ impl<H: HashKind> ObjectStore<H> {
         bases: &[Id<H>],
         options: &PackOptions,
         out: impl Write,
-    ) -> Result<(Id<H>, PackStats)> {
+    ) -> Result<(Id<H>, PackStats<H>)> {
         self.write_named_pack_stats(ids, bases, &HashMap::new(), options, out)
     }
     /// Optional version-one path hashes group versions of a file without
@@ -338,7 +341,7 @@ impl<H: HashKind> ObjectStore<H> {
         names: &HashMap<Id<H>, u32>,
         options: &PackOptions,
         out: impl Write,
-    ) -> Result<(Id<H>, PackStats)> {
+    ) -> Result<(Id<H>, PackStats<H>)> {
         let result = self.pack_ids(ids, bases, names, options, out, None)?;
         Ok((result.checksum, result.stats))
     }
@@ -355,13 +358,27 @@ impl<H: HashKind> ObjectStore<H> {
         if !(-1..=9).contains(&options.compression) {
             return Err(Error::invalid("invalid compression level"));
         }
+        let catalog = self.indexes(false)?;
+        let reuse = !options.preserve_order && options.reuse_objects && options.reuse_deltas;
+        if reuse
+            && !indexed
+            && let Some(index) = catalog.iter().next()
+            && let Some(bytes) = runs::Source::ordered(index, ids)?
+        {
+            let mut out = Output::start(out, ids.len())?;
+            out.stats.reused = ids.len();
+            if ids.len() == index.count() {
+                out.stats.full_run = Some(index.checksum());
+            }
+            out.send(&bytes)?;
+            return out.finish();
+        }
         // Keep a pointer per selection bucket, not a second copy of
         // every name. The caller holds the input slice until we finish.
         let mut wanted: HashSet<_> = ids.iter().collect();
         let count = wanted.len();
-        let catalog = self.indexes(false)?;
         let mut sources = Vec::new();
-        if !options.preserve_order && options.reuse_objects && options.reuse_deltas {
+        if reuse {
             // Reuse the exact index from the retirement check when it is
             // still in the catalog. Source::copy checks the pinned file.
             let checked: HashMap<_, _> = prior.unwrap_or_default().iter().map(|&idx| (&idx.path, idx)).collect();
@@ -410,7 +427,7 @@ impl<H: HashKind> ObjectStore<H> {
         // Don't fetch rejected deltas a second time. An indexed fallback
         // must always encode its checked body, not copy from a new source.
         let mut resolved = options.clone();
-        if indexed || !options.preserve_order && options.reuse_objects && options.reuse_deltas {
+        if indexed || reuse {
             resolved.reuse_objects = false;
             resolved.reuse_deltas = false;
         }
@@ -422,8 +439,12 @@ impl<H: HashKind> ObjectStore<H> {
         }
         if !sources.is_empty() {
             let mut buf = runs::buffer(&sources);
+            let single = sources.len() == 1;
             for source in sources {
                 source.copy(options, &mut out, &mut fallback, &mut buf)?;
+                if single && fallback.roots.is_empty() {
+                    out.stats.full_run = source.full_run();
+                }
             }
             for id in fallback.roots {
                 let (kind, size) = header(&id)?;

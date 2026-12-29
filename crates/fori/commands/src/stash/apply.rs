@@ -40,7 +40,7 @@ pub(super) fn run<H: HashKind>(
     let remove = verb != b"apply" && position.is_some();
     if verb != b"drop" && !quiet {
         ctx.repo.config.boolean("advice.statushints", true)?;
-        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "BISECT_LOG"] {
+        for name in ["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_LOG"] {
             if ctx.repo.layout.git_dir.join(name).exists() {
                 return Err(Error::unsupported("long status during operation"));
             }

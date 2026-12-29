@@ -9,6 +9,28 @@ use std::{
     path::Path,
 };
 
+/// One command transition. Git gives an interactive editor the real path,
+/// not a lockfile: it may itself run a config writer or save by rename.
+pub(super) enum Transition<'a> {
+    Editor,
+    Rewrite(Request<'a>),
+}
+
+impl Transition<'_> {
+    pub(super) fn execute(self, ctx: &super::Command<'_>, path: &Path, display: &Path) -> Result<Outcome> {
+        match self {
+            Self::Editor => {
+                super::editor::edit_config(ctx.config, ctx.cwd, path)?;
+                Ok(Outcome::Changed)
+            }
+            Self::Rewrite(request) => {
+                let timeout = ctx.config.integer("core.configlocktimeout", 1000)?;
+                apply_with(path, request, timeout, display)
+            }
+        }
+    }
+}
+
 pub(crate) enum Request<'a> {
     Pair { key: &'a [u8], value: Option<&'a [u8]>, matcher: Matcher<'a>, all: bool, append: bool },
     Section { old: &'a [u8], new: Option<&'a [u8]> },

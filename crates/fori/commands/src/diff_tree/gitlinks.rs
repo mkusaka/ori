@@ -111,11 +111,11 @@ impl<'a> Links<'a> {
         if cwd.components().count() > 128 {
             return Err(Error::unsupported("submodule depth"));
         }
-        let repo = Repository::discover_child(&cwd, self.overrides)?;
-        if repo.layout.format != self.repo.layout.format || repo.layout.worktree.as_ref() != Some(&cwd) {
-            return Err(Error::unsupported("submodule layout"));
-        }
-        Ok(Some(child_context(repo, cwd, self.overrides, sink)))
+        use crate::submodule::children::{Check, Child};
+        let mut child =
+            Child::open(&cwd, self.repo.layout.format, self.overrides, Check::Worktree("submodule layout"))?;
+        child.repo.optional_locks = false;
+        Ok(Some(child.context(cwd, sink)))
     }
 
     pub(super) fn inspect<H: HashKind>(

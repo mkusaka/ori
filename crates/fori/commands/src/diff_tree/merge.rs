@@ -1,0 +1,70 @@
+//! Merge comparisons for diff-tree. Keep the parent outputs private until
+//! every comparison succeeds; the heading repeats for separate diffs.
+use super::{Command, Context, ExitStatus, LogDiff, Options, compare, output_error, revision};
+use fori_core::{Error, HashKind, ObjectKind, Result};
+use fori_history::{Commit, Peel, peel};
+use fori_repo::Pathspec;
+
+pub(super) fn show<H: HashKind>(
+    ctx: &mut Context<'_>,
+    opts: Options,
+    paths: Pathspec,
+    name: &[u8],
+) -> Result<ExitStatus> {
+    let store = ctx.objects::<H>()?;
+    let rev = revision::resolve::<H>(ctx, name)?;
+    let id = peel(&store, rev.id, Peel::To(ObjectKind::Commit), &mut Vec::new())?.0;
+    let mut raw = Vec::new();
+    store.read(&id, &mut raw)?;
+    let commit = Commit::<H>::parse(&raw)?;
+    if commit.parents().count() < 2 {
+        return compare::<H>(ctx, Command::Tree, &opts, &[name], &paths, None);
+    }
+    if opts.check
+        || opts.pickaxe.is_some()
+        || opts.words.is_some()
+        || opts.reverse
+        || opts.colour.enabled()
+        || opts.quiet
+        || opts.exit
+    {
+        return Err(Error::unsupported("diff-tree merge output options"));
+    }
+    let mut result = Vec::new();
+    let (header, term) = (!opts.no_id, opts.term());
+    let mut append = |body: &[u8]| {
+        if body.is_empty() {
+            return;
+        }
+        if header {
+            result.extend_from_slice(id.hex().as_bytes());
+            result.push(term);
+        }
+        result.extend_from_slice(body);
+    };
+    let mut body = Vec::new();
+    if opts.separate {
+        for parent in commit.parents() {
+            body.clear();
+            compare::<H>(
+                ctx,
+                Command::Tree,
+                &opts,
+                &[parent.hex().as_bytes(), id.hex().as_bytes()],
+                &paths,
+                Some(&mut body),
+            )?;
+            append(&body);
+        }
+    } else {
+        let minimum = match opts.abbrev {
+            Some(n) if n != 0 => n,
+            _ => revision::minimum(&ctx.repo.config, &store)?,
+        };
+        let diff = LogDiff { opts, paths, high: ctx.repo.config.boolean("core.quotepath", true)? };
+        diff.merge(&store, minimum, &commit, &mut body)?;
+        append(&body);
+    }
+    ctx.out.write_all(&result).map_err(output_error)?;
+    Ok(ExitStatus::Success)
+}

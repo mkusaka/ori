@@ -121,7 +121,7 @@ pub(super) struct Cruft<H: HashKind> {
     data: Vec<u8>,
 }
 impl<H: HashKind> Cruft<H> {
-    pub(super) fn publish(&mut self, dir: &Path, id: Id<H>, sync: bool) -> Result<Stamp> {
+    pub(super) fn publish(&mut self, dir: &Path, id: Id<H>, sync: Option<fori_core::FsyncMethod>) -> Result<Stamp> {
         let path = dir.join(format!("pack-{id}.mtimes"));
         self.data.extend_from_slice(id.as_bytes());
         self.data.extend_from_slice(checksum::<H>(&self.data).as_bytes());
@@ -136,8 +136,8 @@ impl<H: HashKind> Cruft<H> {
         }
         let mut temp = TempFile::new(dir, FileMode::ReadOnly)?;
         temp.write_all(&self.data).map_err(|e| Error::io("write", &path, e))?;
-        if sync {
-            fori_core::fsync(temp.file()).map_err(|e| Error::io("sync", &path, e))?;
+        if let Some(method) = sync {
+            fori_core::fsync_with(temp.file(), method).map_err(|e| Error::io("sync", &path, e))?;
         }
         temp.persist_new(&path)?;
         Stamp::get(&path)?.ok_or_else(invalid)

@@ -279,6 +279,7 @@ def backfill(r):
     yield step('backfill')
     yield step('backfill', '--no-include-edges', 'HEAD~2..HEAD', '--', 'dir/*')
     yield step('backfill', '--first-parent', '--all')
+    yield step('backfill', '--stdin', data=b'HEAD\n^HEAD~2\n')
     yield step('backfill', '--objects', '--filter=tree:1')
     yield step('backfill', '--objects', '--filter=blob:limit=10m')
     r.setup('sparse-checkout', 'set', 'dir')
@@ -663,6 +664,37 @@ def submodule_foreach(r):
     yield step('submodule', 'foreach', '--recursive', show)
 
 
+def submodule_add_clone(r):
+    seed(r)
+    r.env['GIT_DEFAULT_OBJECT_STORAGE_FORMAT'] = 'files'
+    refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
+    template = r.root / 'empty-template'
+    template.mkdir()
+    r.env.update(GIT_DEFAULT_REF_FORMAT=refs, GIT_DEFAULT_HASH=r.algo, GIT_TEMPLATE_DIR=str(template))
+    r.setup('init', '-q', '-b', 'main', 'source')
+    r.write('source/file', b'child\n')
+    r.setup('-C', 'source', 'add', 'file')
+    r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qm', 'source')
+    r.setup('config', 'remote.origin.url', str(r.root))
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--name', 'first', './source', 'lib/one')
+    assert r.setup('config', 'submodule.first.url').strip() == bytes(r.root / 'source')
+    assert r.setup('config', 'submodule.first.active') == b'true\n'
+    assert r.setup('show', ':.gitmodules') == (r.root / '.gitmodules').read_bytes()
+    assert r.setup('-C', 'lib/one', 'symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    assert (r.root / 'lib/one/file').read_bytes() == b'child\n'
+    yield step('-c', 'protocol.file.allow=always', 'submodule', '--quiet', 'add', './source', 'two')
+    assert r.setup('-C', 'two', 'symbolic-ref', 'HEAD') == b'refs/heads/main\n'
+    r.setup('-C', 'source', 'branch', 'stable')
+    r.write('source/file', b'newer\n')
+    r.setup('-C', 'source', '-c', 'maintenance.auto=false', 'commit', '-qam', 'newer')
+    yield step('-c', 'protocol.file.allow=always', 'submodule', 'add', '--branch', 'stable', './source', 'three')
+    assert r.setup('-C', 'three', 'symbolic-ref', 'HEAD') == b'refs/heads/stable\n'
+    assert r.setup('-C', 'three', 'config', 'branch.stable.remote') == b'origin\n'
+    assert r.setup('-C', 'three', 'config', 'branch.stable.merge') == b'refs/heads/stable\n'
+    assert (r.root / 'three/file').read_bytes() == b'child\n'
+    yield step('submodule', 'status')
+
+
 def submodule_helper_clone(r):
     seed(r)
     refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
@@ -688,6 +720,7 @@ def submodule_helper_clone(r):
 
 def submodule_clone(r):
     seed(r)
+    r.env['GIT_DEFAULT_OBJECT_STORAGE_FORMAT'] = 'files'
     refs = r.setup('rev-parse', '--show-ref-format').strip().decode('ascii')
     template = r.root / 'empty-template'
     template.mkdir()
@@ -962,6 +995,11 @@ def for_each_repo(r):
 
 
 def hook(r):
+    yield step('hook', 'run', '-h')
+    yield step('hook', 'list', '-h')
+    yield step('hook', 'run', '--unknown')
+    yield step('-c', 'hook.broken.event=pre-commit', 'hook', 'list', 'pre-commit')
+    yield step('-c', 'hook.broken.event=pre-commit', '-c', 'hook.broken.enabled=false', 'hook', 'list', 'pre-commit')
     yield step('hook', 'list', 'pre-commit')
     yield step('hook', 'run', 'pre-commit')
     yield step('hook', 'run', '--ignore-missing', 'pre-commit')
@@ -1022,7 +1060,7 @@ esac
     yield step('commit-tree', '-S', '-m', 'plumbing', 'HEAD^{tree}')
 
 
-cases = {'rest.history-fixup': history_fixup, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
+cases = {'rest.history-fixup': history_fixup, 'rest.submodule-add-clone': submodule_add_clone, 'rest.submodule-helper-clone': submodule_helper_clone, 'rest.submodule-clone': submodule_clone, 'rest.submodule-add': submodule_add, 'rest.submodule-summary': submodule_summary, 'rest.submodule-deinit': submodule_deinit, 'rest.submodule-update': submodule_update, 'rest.submodule-sync': submodule_sync, 'rest.submodule-sparse': submodule_sparse, 'rest.submodule-foreach': submodule_foreach, 'rest.submodule-init': submodule_init, 'rest.update-server-info': server_info, 'rest.for-each-repo': for_each_repo, 'rest.hook': hook, 'rest.aliases': aliases, 'rest.commit-tree': commit_tree,
          'rest.ls-tree': ls_tree, 'rest.show-index': show_index, 'rest.verify': verify,
          'rest.remote-ext': remote_ext, 'rest.difftool': difftool, 'rest.backfill': backfill, 'rest.repo-info': repo_info, 'rest.repo-structure': repo_structure,
          'rest.credential': credential, 'rest.credential-store': credential_store,

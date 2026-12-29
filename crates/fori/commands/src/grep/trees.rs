@@ -50,10 +50,13 @@ impl<H: HashKind> Search<'_, H> {
         if !names.links.is_empty() {
             let snapshot = Snapshot::<H>::read_for_diff(&self.repo.layout.index_file)?;
             let children = Children::active(ctx, &snapshot)?;
+            let historical = children.historical_paths(&self.store, tree)?;
             for (at, path) in &names.links {
                 self.tree_run(tree, prefix, &names, &ids, start..*at, out)?;
                 let id = ids.get(*at).ok_or_else(|| Error::corrupt("missing grep gitlink"))?;
-                self.child(ctx, &children, path, Some((*id, prefix)), out)?;
+                let active =
+                    historical.get(path).ok_or_else(|| Error::unsupported("historical or inactive grep submodule"))?;
+                self.child(ctx, &children, path, Some((*id, prefix, active)), out)?;
                 start = at.saturating_add(1);
             }
         }

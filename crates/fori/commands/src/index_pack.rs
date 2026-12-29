@@ -1,14 +1,70 @@
 use crate::{Context, ExitStatus, output_error};
 use fori_core::{Error, Format, HashKind, Result, Sha1, Sha256};
-use fori_odb::ReceiveOptions;
+use fori_odb::{Connectivity, ReceiveOptions};
+
+#[derive(Default)]
+struct Mode {
+    verify: bool,
+    reverse: bool,
+    verbose: bool,
+    connected: bool,
+}
+
+struct Links<'a, H: HashKind> {
+    history: fori_history::History<'a, H>,
+    external: bool,
+}
+impl<H: HashKind> Connectivity<H> for Links<'_, H> {
+    fn check(&mut self, id: &fori_core::Id<H>, kind: fori_core::ObjectKind) -> Result<()> {
+        self.history.check(id, kind)?;
+        self.external = true;
+        Ok(())
+    }
+}
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::FileTypeExt;
 
+/// Git accepts decimal, octal and hexadecimal inclusive cutoffs. The
+/// offset table's high bit must remain available to address the 64-bit table.
+pub(super) fn index_version(raw: &[u8], packing: bool, limit: &mut Option<u32>) -> Result<bool> {
+    let text = String::from_utf8_lossy(raw);
+    let bad = || {
+        if packing {
+            Error::invalid(format!("bad index version '{text}'"))
+        } else {
+            Error::invalid(format!("bad --index-version={text}"))
+        }
+    };
+    let (version, cutoff) = text.split_once(',').map_or((text.as_ref(), None), |(v, c)| (v, Some(c)));
+    let v1 = match version {
+        "0" | "1" => true,
+        "2" => false,
+        _ if packing && version.parse::<u64>().is_ok_and(|v| v > 2) => {
+            return Err(Error::invalid(format!("unsupported index version {text}")));
+        }
+        _ => return Err(bad()),
+    };
+    if let Some(value) = cutoff {
+        let (digits, radix) = if let Some(hex) = value.strip_prefix("0x").or_else(|| value.strip_prefix("0X")) {
+            (hex, 16)
+        } else if value.starts_with('0') {
+            (value, 8)
+        } else if value.is_empty() && !packing {
+            ("0", 10)
+        } else {
+            (value, 10)
+        };
+        *limit = Some(u32::from_str_radix(digits, radix).ok().filter(|&n| n < 0x8000_0000).ok_or_else(bad)?);
+    }
+    Ok(v1)
+}
+
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     let storage = ctx.storage()?;
     let mut opts = ReceiveOptions {
+        fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
         compression: Some(storage.loose_compression),
@@ -21,6 +77,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         },
         ..Default::default()
     };
+    let mut mode = Mode::default();
     let mut stdin = false;
     let mut format = None;
     let mut fsck = Vec::new();
@@ -29,6 +86,12 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         let bytes = arg.as_bytes();
         match bytes {
             b"--stdin" => stdin = true,
+            b"--verify" => mode.verify = true,
+            b"-v" => mode.verbose = true,
+            b"--check-self-contained-and-connected" => mode.connected = true,
+            _ if let Some(limit) = bytes.strip_prefix(b"--max-input-size=") => {
+                opts.max_input_size = crate::revision::number(limit)? as u64;
+            }
             b"--fix-thin" => opts.fix_thin = true,
             b"--strict" => opts.strict = true,
             b"--fsck-objects" => opts.fsck_objects = true,
@@ -47,10 +110,17 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
                 opts.keep = Some(Vec::new());
                 opts.explicit_keep = true;
             }
-            b"--rev-index" => opts.no_reverse_index = false,
-            b"--index-version=1" => opts.index_v1 = true,
-            b"--index-version=2" => opts.index_v1 = false,
-            b"--no-rev-index" => opts.no_reverse_index = true,
+            b"--rev-index" => {
+                mode.reverse = true;
+                opts.no_reverse_index = false;
+            }
+            _ if let Some(raw) = bytes.strip_prefix(b"--index-version=") => {
+                opts.index_v1 = index_version(raw, false, &mut opts.index_offset_limit)?;
+            }
+            b"--no-rev-index" => {
+                mode.reverse = false;
+                opts.no_reverse_index = true;
+            }
             b"-o" => opts.output = Some(ctx.cwd.join(args.next().ok_or_else(|| Error::invalid("missing index path"))?)),
             _ if let Some(message) = bytes.strip_prefix(b"--keep=") => {
                 opts.keep = Some(message.to_vec());
@@ -67,6 +137,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             _ if opts.pack_path.is_none() => opts.pack_path = Some(ctx.cwd.join(OsStr::from_bytes(bytes))),
             _ => return Ok(ExitStatus::Usage),
         }
+    }
+    if mode.verify && (stdin || opts.keep.is_some() || opts.output.is_some()) {
+        return Err(Error::invalid("incompatible options for --verify"));
     }
     if !stdin && opts.fix_thin {
         return Err(Error::invalid("--fix-thin requires --stdin"));
@@ -92,8 +165,8 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         }
     }
     match format {
-        Format::Sha1 => receive::<Sha1>(ctx, opts, stdin),
-        Format::Sha256 => receive::<Sha256>(ctx, opts, stdin),
+        Format::Sha1 => receive::<Sha1>(ctx, opts, stdin, mode),
+        Format::Sha256 => receive::<Sha256>(ctx, opts, stdin, mode),
     }
 }
 pub(crate) fn modules(bytes: &[u8], policy: &fori_odb::Fsck) -> Result<()> {
@@ -126,19 +199,26 @@ fn invalid_url(mut url: &[u8]) -> bool {
         let tail = url.strip_prefix(scheme)?;
         tail.strip_prefix(b":").or_else(|| tail.starts_with(b"//").then_some(url))
     });
-    let newline = || url.contains(&b'\n') || url.windows(3).any(|w| w.eq_ignore_ascii_case(b"%0a"));
+    let newline = url.contains(&b'\n') || url.windows(3).any(|w| w.eq_ignore_ascii_case(b"%0a"));
     if let Some(curl) = curl {
-        return newline() || !valid_curl_url(curl);
+        return newline || !valid_curl_url(curl);
     }
-    if (url.starts_with(b"./") || url.starts_with(b"../") || url.starts_with(b"git://")) && newline() {
-        return true;
-    }
+    // Git validates both separator spellings even on Unix: the same
+    // .gitmodules can later be checked out on a different platform.
     let mut parent = false;
-    while let Some(tail) = url.strip_prefix(b"../").or_else(|| url.strip_prefix(b"./")) {
-        parent |= url.starts_with(b"../");
-        url = tail;
+    let mut relative = false;
+    loop {
+        match url {
+            [b'.', b'.', b'/' | b'\\', tail @ ..] => {
+                parent = true;
+                url = tail;
+            }
+            [b'.', b'/' | b'\\', tail @ ..] => url = tail,
+            _ => break,
+        }
+        relative = true;
     }
-    parent && matches!(url.first(), Some(b':' | b'/'))
+    (parent && matches!(url.first(), Some(b':' | b'/'))) || ((relative || url.starts_with(b"git://")) && newline)
 }
 // Structural checks in Git urlmatch.c:url_normalize, used only by curl transports.
 fn valid_curl_url(url: &[u8]) -> bool {
@@ -200,7 +280,12 @@ fn valid_curl_url(url: &[u8]) -> bool {
     }
     true
 }
-fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: bool) -> Result<ExitStatus> {
+fn receive<H: HashKind>(
+    ctx: &mut Context<'_>,
+    mut opts: ReceiveOptions,
+    stdin: bool,
+    mode: Mode,
+) -> Result<ExitStatus> {
     let store = ctx.objects::<H>()?;
     let received = if stdin {
         opts.pipe = std::fs::metadata("/dev/stdin").is_ok_and(|m| m.file_type().is_fifo() || m.file_type().is_socket());
@@ -208,11 +293,29 @@ fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: 
     } else {
         store.receive_file(&opts)?
     };
-    let verified = if opts.strict {
-        received.verify(&mut fori_history::History::new(&store, Default::default()))?
-    } else {
-        received.verify(&mut &store)?
-    };
+    let mut links = Links { history: fori_history::History::new(&store, Default::default()), external: false };
+    let verified = if mode.connected { received.verify_tips(&mut links, &[])? } else { received.verify(&mut links)? };
+    let status = if mode.connected && links.external { ExitStatus::Failure } else { ExitStatus::Success };
+    if mode.verbose {
+        use std::io::Write;
+        let stats = verified.stats()?;
+        let count = stats.len();
+        let deltas = stats.iter().filter(|item| item.base.is_some()).count();
+        let verb = if stdin { "Receiving" } else { "Indexing" };
+        let _ = writeln!(io::stderr().lock(), "{verb} objects: 100% ({count}/{count}), done.");
+        if deltas != 0 {
+            let _ = writeln!(io::stderr().lock(), "Resolving deltas: 100% ({deltas}/{deltas}), done.");
+        }
+    }
+    if mode.verify {
+        let path = opts.pack_path.as_deref().ok_or_else(|| Error::invalid("missing pack path"))?;
+        let index = crate::verify_pack::index::<H>(path)?;
+        if mode.reverse && !path.with_extension("rev").is_file() {
+            return Err(Error::invalid("reverse index validation error"));
+        }
+        verified.verify_index(&index).map_err(|e| Error::invalid(format!("index validation error: {e}")))?;
+        return Ok(status);
+    }
     let result = verified.install()?;
     if let Some(guard) = result.guard {
         guard.persist();
@@ -222,5 +325,5 @@ fn receive<H: HashKind>(ctx: &mut Context<'_>, mut opts: ReceiveOptions, stdin: 
     }
     ctx.line(result.checksum.hex().as_str().as_bytes())?;
     ctx.out.write_all(&result.tail).map_err(output_error)?;
-    Ok(ExitStatus::Success)
+    Ok(status)
 }

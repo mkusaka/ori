@@ -2,10 +2,17 @@ use fori_core::{Error, Result};
 use fori_diff::text::Edit;
 use std::ops::Range;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Marks {
+    pub ignored: bool,
+    pub unblamable: bool,
+}
+
 /// A run in the final file, currently suspected to come from `source` in
 /// the version being visited. Passing to a parent changes only `source`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Span {
+    pub marks: Marks,
     pub final_line: usize,
     pub source: Range<usize>,
 }
@@ -15,7 +22,7 @@ impl Span {
         let offset = start.checked_sub(self.source.start).ok_or_else(invalid)?;
         let final_line = self.final_line.checked_add(offset).ok_or_else(invalid)?;
         let length = end.checked_sub(start).ok_or_else(invalid)?;
-        Ok(Self { final_line, source: parent..parent.checked_add(length).ok_or_else(invalid)? })
+        Ok(Self { marks: self.marks, final_line, source: parent..parent.checked_add(length).ok_or_else(invalid)? })
     }
 }
 
@@ -108,16 +115,16 @@ pub(super) fn project(
 
 #[test]
 fn insertion_and_deletion() -> Result<()> {
-    let mut spans = vec![Span { final_line: 8, source: 1..7 }];
+    let mut spans = vec![Span { final_line: 8, source: 1..7, ..Span::default() }];
     let edits = [Edit { old: 2..2, new: 2..4, ignorable: false }, Edit { old: 3..4, new: 5..5, ignorable: false }];
     let parent = pass(&mut spans, &edits)?;
-    assert_eq!(spans, [Span { final_line: 9, source: 2..4 }]);
+    assert_eq!(spans, [Span { final_line: 9, source: 2..4, ..Span::default() }]);
     assert_eq!(
         parent,
         [
-            Span { final_line: 8, source: 1..2 },
-            Span { final_line: 11, source: 2..3 },
-            Span { final_line: 12, source: 4..6 }
+            Span { final_line: 8, source: 1..2, ..Span::default() },
+            Span { final_line: 11, source: 2..3, ..Span::default() },
+            Span { final_line: 12, source: 4..6, ..Span::default() }
         ]
     );
     Ok(())

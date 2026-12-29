@@ -139,6 +139,7 @@ fn list() {
             let setting = format!("demo.path={path}");
             let result = git().args(["-c", &setting, "config", "--path", "demo.path"]).output().unwrap();
             let repo = Repository::discover(&cwd, &[setting.into()]).unwrap();
+            eprintln!("checking config --path {path}");
             let actual = repo.config.path("demo.path");
             assert_eq!(actual.is_ok(), result.status.success(), "{path}");
             eprintln!("git config --path {path} matched: success={}", actual.is_ok());
@@ -223,7 +224,7 @@ fn list() {
     fs::write(root.join(".gitconfig"), b"[demo]\nv=global\n[includeIf \"gitdir:./.git\"]\npath=~/extra\n").unwrap();
     fs::write(root.join("extra"), b"[demo]\nv=included\n").unwrap();
     std::os::unix::fs::symlink(".", root.join("alias")).unwrap();
-    let status = Command::new(env::current_exe().unwrap())
+    let child = Command::new(env::current_exe().unwrap())
         .env_clear()
         .current_dir(&root)
         .env("PWD", root.join("alias"))
@@ -237,10 +238,12 @@ fn list() {
         .env("GIT_CONFIG_KEY_0", "demo.v")
         .env("GIT_CONFIG_VALUE_0", "count")
         .env("GIT_CONFIG_PARAMETERS", "'demo.v=old' 'demo.v'='new'")
-        .args(["--exact", "list"])
-        .args(env::args().filter(|arg| arg == "--nocapture"))
-        .status()
+        // libtest otherwise holds the diagnostics in the child until exit,
+        // losing them if a system library terminates the process.
+        .args(["--exact", "list", "--nocapture"])
+        .output()
         .unwrap();
     fs::remove_dir_all(root).unwrap();
-    assert!(status.success())
+    eprint!("{}", String::from_utf8_lossy(&child.stderr));
+    assert!(child.status.success(), "config list child: {}\n{}", child.status, String::from_utf8_lossy(&child.stdout))
 }

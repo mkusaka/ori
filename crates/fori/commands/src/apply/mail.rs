@@ -7,16 +7,29 @@ use std::collections::HashSet;
 /// happens later: each image depends on the preceding message's result.
 pub(crate) struct MailPatch<'a> {
     opts: Options,
+    fallback: Option<Options>,
     patches: Vec<parse::Patch<'a>>,
 }
 impl<'a> MailPatch<'a> {
     pub(crate) fn check<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8]) -> Result<Self> {
+        Self::for_am::<H>(ctx, raw, false)
+    }
+    pub(crate) fn for_am<H: HashKind>(ctx: &Context<'_>, raw: &'a [u8], three: bool) -> Result<Self> {
         let (mut opts, _) = options(&ctx.repo.config, &[])?;
         opts.target = Target::Both;
-        let patches = parse::parse(raw, &opts)?;
+        let fallback = if three {
+            opts.quiet = true;
+            Some(options(&ctx.repo.config, &["--3way".into()])?.0)
+        } else {
+            None
+        };
+        let patches = parse::parse(raw, fallback.as_ref().unwrap_or(&opts))?;
         let index = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
         let store = ctx.objects::<H>()?;
         super::preflight(ctx, &opts, &patches, &index, &store)?;
+        if let Some(fallback) = &fallback {
+            super::preflight(ctx, fallback, &patches, &index, &store)?;
+        }
         let mut cursor = index.index.cursor();
         let mut touched = HashSet::new();
         for patch in &patches {
@@ -36,9 +49,20 @@ impl<'a> MailPatch<'a> {
                 }
             }
         }
-        Ok(Self { opts, patches })
+        Ok(Self { opts, fallback, patches })
     }
     pub(crate) fn apply<H: HashKind>(self, ctx: &Context<'_>) -> Result<ExitStatus> {
-        execute::<H>(ctx, self.opts, &self.patches)
+        self.apply_mail::<H>(ctx, b"")
+    }
+    pub(crate) fn apply_mail<H: HashKind>(self, ctx: &Context<'_>, subject: &[u8]) -> Result<ExitStatus> {
+        let status = execute::<H>(ctx, self.opts, &self.patches)?;
+        if status == ExitStatus::Failure
+            && let Some(mut opts) = self.fallback
+        {
+            opts.mail_subject = Some(subject.to_vec());
+            opts.quiet = true;
+            return execute::<H>(ctx, opts, &self.patches);
+        }
+        Ok(status)
     }
 }

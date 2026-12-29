@@ -563,7 +563,11 @@ fn plan<H: HashKind>(ctx: &Context<'_>, store: &ObjectStore<H>, opts: &Options) 
     if opts.bitmap && (!skip.is_empty() || store.dirs().nth(1).is_some()) {
         return Err(Error::unsupported("bitmap with excluded packs"));
     }
-    let mut bitmap = opts.bitmap.then(|| bitmap::Bitmaps::prepare(ctx, store, &ids)).transpose()?;
+    // The bitmap builder has its own OID lookup and edge storage. Release
+    // the marking sets before allocating either of them.
+    drop(seen);
+    drop(skip);
+    let mut bitmap = opts.bitmap.then(|| bitmap::Bitmaps::prepare(ctx, store, &ids, &old)).transpose()?;
     if let Some(writer) = &mut midx {
         writer.bitmap = bitmap.take();
     }
@@ -655,6 +659,7 @@ fn receive_options(ctx: &Context<'_>) -> Result<ReceiveOptions> {
     let storage = ctx.storage()?;
     Ok(ReceiveOptions {
         keep: Some(b"fori repack in progress".to_vec()),
+        fsync_method: storage.fsync_method,
         fsync_pack: storage.fsync_pack,
         fsync_index: storage.fsync_pack_metadata,
         no_reverse_index: !storage.write_reverse_index,
@@ -777,14 +782,18 @@ fn apply<H: HashKind>(
         if prior.is_some_and(|old| !old.pack.verified_unchanged() || !unmarked(&old.pack.path)) {
             return Err(Error::invalid("bitmap source changed"));
         }
-        bitmap.publish(&dir, &pack.catalog, ctx.storage()?.fsync_pack_metadata, prior.and_then(|old| old.bitmap))?;
+        let storage = ctx.storage()?;
+        let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
+        bitmap.publish(&dir, &pack.catalog, sync, prior.and_then(|old| old.bitmap))?;
     }
     let mut copies = Vec::new();
     let cruft_pack = if let Some(cruft) = &mut plan.cruft
         && !cruft.ids.is_empty()
     {
         let result = store.install_repack_from(&cruft.ids, &opts.pack, &options, &sources)?;
-        let stamp = cruft.publish(&dir, result.checksum, ctx.storage()?.fsync_pack_metadata)?;
+        let storage = ctx.storage()?;
+        let sync = storage.fsync_pack_metadata.then_some(storage.fsync_method);
+        let stamp = cruft.publish(&dir, result.checksum, sync)?;
         copies.push((dir.join(format!("pack-{}.mtimes", result.checksum)), stamp));
         Some(result)
     } else {
@@ -870,12 +879,7 @@ fn apply<H: HashKind>(
             if replacements.iter().any(|p| p.path == prior.pack.path) {
                 continue;
             }
-            if replacements.iter().any(|p| !p.verified_unchanged())
-                || copies.iter().any(|(path, stamp)| !stamp.matches(path))
-            {
-                return Err(Error::invalid("replacement changed during repack"));
-            }
-            prior.retire(&dir, published)?;
+            prior.retire(ReplacementProof::Repacked { packs: &replacements, copies: &copies, published })?;
         }
     }
     if opts.delete {
@@ -892,48 +896,92 @@ fn apply<H: HashKind>(
     Ok(ExitStatus::Success)
 }
 
+/// Borrow the verified replacements for the entire removal sequence. An
+/// expiry always has a published MIDX; repack may instead have invalidated it.
+pub(super) enum ReplacementProof<'a, H: HashKind> {
+    Repacked { packs: &'a [Pack<H>], copies: &'a [(PathBuf, Stamp)], published: Option<Stamp> },
+    Retained { packs: &'a [Pack<H>], published: Stamp },
+}
+
+impl<H: HashKind> ReplacementProof<'_, H> {
+    fn current(&self, source: &Path) -> Result<bool> {
+        let dir = source.parent().ok_or_else(|| Error::invalid("pack directory missing"))?;
+        let (packs, published) = match self {
+            Self::Repacked { packs, copies, published } => {
+                if copies.iter().any(|(path, stamp)| !stamp.matches(path)) {
+                    return Err(Error::invalid("replacement changed during repack"));
+                }
+                (*packs, *published)
+            }
+            Self::Retained { packs, published } => (*packs, Some(*published)),
+        };
+        if packs.iter().any(|p| p.path == source || !p.verified_unchanged()) {
+            return Err(Error::invalid(match self {
+                Self::Repacked { .. } => "replacement changed during repack",
+                Self::Retained { .. } => "remaining packs changed during expiry",
+            }));
+        }
+        Ok(Stamp::get(&dir.join("multi-pack-index"))? == published
+            && Stamp::get(&dir.join("multi-pack-index.lock"))?.is_none()
+            && Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_none()
+            && Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain.lock"))?.is_none()
+            && unmarked(source))
+    }
+}
+
 impl<H: HashKind> Old<H> {
     pub(super) fn for_expiry(pack: Pack<H>) -> Result<Self> {
         let reverse = Stamp::get(&pack.path.with_extension("rev"))?;
         Ok(Self { pack, reverse, ages: None, bitmap: None })
     }
-    pub(super) fn retire(self, dir: &Path, midx: Option<Stamp>) -> Result<()> {
+    pub(super) fn retire(self, proof: ReplacementProof<'_, H>) -> Result<()> {
         let path = &self.pack.path;
         let rev = path.with_extension("rev");
         let ages = path.with_extension("mtimes");
         let bitmap = path.with_extension("bitmap");
-        if Stamp::get(&dir.join("multi-pack-index"))? != midx
-            || Stamp::get(&dir.join("multi-pack-index.lock"))?.is_some()
-            || Stamp::get(&dir.join("multi-pack-index.d/multi-pack-index-chain"))?.is_some()
-            || Stamp::get(&rev)? != self.reverse
-            || Stamp::get(&ages)? != self.ages
-            || Stamp::get(&bitmap)? != self.bitmap
-            || !unmarked(path)
-            || !self.pack.verified_unchanged()
-        {
-            return Ok(());
-        }
-        if let Some(stamp) = self.bitmap {
-            if !stamp.matches(&bitmap) {
+        let ready = |expected_bitmap| -> Result<bool> {
+            Ok(proof.current(path)?
+                && Stamp::get(&rev)? == self.reverse
+                && Stamp::get(&ages)? == self.ages
+                && Stamp::get(&bitmap)? == expected_bitmap
+                && self.pack.verified_unchanged())
+        };
+        if self.bitmap.is_some() {
+            if !ready(self.bitmap)? {
                 return Ok(());
             }
             fs::remove_file(&bitmap).map_err(|e| Error::io("remove old bitmap", &bitmap, e))?;
-            if !plain(path) || !self.pack.unchanged() {
-                return Ok(());
-            }
+        }
+        if !ready(None)? {
+            return Ok(());
         }
         // Stop advertising the old copy first. A crash leaves at worst an
         // unindexed pack whose entire contents have already been replaced.
         let idx = path.with_extension("idx");
         fs::remove_file(&idx).map_err(|e| Error::io("remove old index", &idx, e))?;
-        if plain(path) && Stamp::get(&idx)?.is_none() && Stamp::get(&ages)? == self.ages && self.pack.same_pack() {
+        #[cfg(test)]
+        tests::after_index(path);
+        // Each unlink has a separate check, not a transaction. Once the
+        // index is gone, require its continued absence instead of its stamp.
+        let unpublished = || -> Result<bool> {
+            Ok(proof.current(path)? && Stamp::get(&idx)?.is_none() && Stamp::get(&bitmap)?.is_none())
+        };
+        if unpublished()?
+            && Stamp::get(&ages)? == self.ages
+            && Stamp::get(&rev)? == self.reverse
+            && self.pack.same_pack()
+        {
             fs::remove_file(path).map_err(|e| Error::io("remove old pack", path, e))?;
             if let Some(stamp) = self.ages
+                && unpublished()?
+                && Stamp::get(path)?.is_none()
                 && stamp.matches(&ages)
             {
                 let _ = fs::remove_file(ages);
             }
             if let Some(stamp) = self.reverse
+                && unpublished()?
+                && Stamp::get(path)?.is_none()
                 && stamp.matches(&rev)
             {
                 let _ = fs::remove_file(rev);

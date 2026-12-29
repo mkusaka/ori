@@ -25,6 +25,7 @@ struct Capabilities {
     object_info: bool,
     fetch: bool,
     depth: bool,
+    relative: bool,
     filter: bool,
     sideband: bool,
     thin: bool,
@@ -37,9 +38,23 @@ struct Capabilities {
     delete: bool,
     unborn: bool,
     head: Option<Vec<u8>>,
+    client_sid: Option<&'static str>,
 }
 
 impl Capabilities {
+    fn request(&self, upload: &mut Channel, mut request: Vec<u8>) -> io::Result<()> {
+        if let Some(sid) = self.client_sid {
+            let (first, remaining) = crate::packet::parse(&request)?;
+            if matches!(first, Packet::Data(line) if line.starts_with(b"command=")) {
+                let offset = request.len().saturating_sub(remaining.len());
+                let mut capability = Vec::new();
+                Packet::Data(format!("session-id={sid}").as_bytes()).encode(&mut capability)?;
+                request.splice(offset..offset, capability);
+            }
+        }
+        upload.request(&request)
+    }
+
     fn record(&mut self, line: &[u8]) -> io::Result<()> {
         let cap = protocol::capability(line)?;
         let value = cap.value.unwrap_or_default();
@@ -50,12 +65,21 @@ impl Capabilities {
                     return Err(invalid("duplicate object format"));
                 }
             }
+            b"session-id" => {
+                self.client_sid = fori_core::trace::advertised_sid();
+                if let Ok(id) = std::str::from_utf8(value) {
+                    fori_core::trace::data("transfer", "server-sid", id);
+                }
+            }
             b"object-info" => self.object_info = true,
             b"fetch" => {
                 self.fetch = true;
                 self.depth = value.split(|&b| b == b' ').any(|feature| feature == b"shallow");
                 self.filter = value.split(|&b| b == b' ').any(|feature| feature == b"filter");
             }
+            b"shallow" => self.depth = true,
+            b"deepen-relative" => self.relative = true,
+            b"filter" => self.filter = true,
             b"report-status" => self.report = true,
             b"report-status-v2" => self.report_v2 = true,
             b"push-options" => self.push_options = true,
@@ -109,7 +133,14 @@ fn line<R: Read>(reader: &mut Reader<R>) -> io::Result<Option<&[u8]>> {
 
 fn discover<R: Read>(reader: &mut Reader<R>) -> io::Result<(Capabilities, Greeting)> {
     let mut caps = Capabilities::default();
-    let first = match line(reader)? {
+    let greeting = line(reader)?;
+    let version = match greeting {
+        Some(b"version 2") => "2",
+        Some(b"version 1") => "1",
+        _ => "0",
+    };
+    fori_core::trace::data("transfer", "negotiated-version", version);
+    let first = match greeting {
         Some(b"version 2") => {
             while let Some(bytes) = line(reader)? {
                 caps.record(bytes)?;
@@ -150,6 +181,10 @@ impl Negotiated {
         Ok(Self { upload, caps, greeting })
     }
 
+    pub fn http_v2(&self) -> bool {
+        matches!(self.upload, Channel::Stateless(..)) && matches!(self.greeting, Greeting::V2)
+    }
+
     pub fn format(&self) -> Format {
         self.caps.format.unwrap_or(Format::Sha1)
     }
@@ -162,7 +197,7 @@ impl Negotiated {
             return Err(invalid("remote uses a different object format"));
         }
         if matches!(self.greeting, Greeting::V2) {
-            self.upload.request(&protocol::ls_refs::<H>(self.caps.unborn)?)?;
+            self.caps.request(&mut self.upload, protocol::ls_refs::<H>(self.caps.unborn)?)?;
         }
         let mut reader = Reader::new(BufReader::new(&mut self.upload));
         let mut shallow = Vec::new();
@@ -222,6 +257,10 @@ pub struct Session<H: HashKind> {
 }
 
 impl<H: HashKind> Session<H> {
+    pub fn http_legacy(&self) -> bool {
+        self.legacy && matches!(self.upload, Channel::Stateless(..))
+    }
+
     pub fn allows_unadvertised(&self) -> bool {
         !self.legacy || self.caps.unadvertised
     }
@@ -231,6 +270,7 @@ impl<H: HashKind> Session<H> {
             && let Channel::Stream(child) = &mut self.upload
         {
             child.input.write_all(b"0000")?;
+            crate::packet::sent(b"0000");
         }
         self.upload.finish()
     }

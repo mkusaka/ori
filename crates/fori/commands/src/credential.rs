@@ -5,7 +5,7 @@ use std::io::{BufRead, Read};
 pub(crate) mod cache;
 mod client;
 pub(crate) mod store;
-pub(crate) use client::{run, standalone};
+pub(crate) use client::{http_login, run, standalone};
 
 #[derive(Default, Clone, Copy)]
 struct Capabilities {

@@ -1,7 +1,7 @@
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 
-use fori_core::{HashKind, Id, Result};
+use fori_core::{Error, HashKind, Id, Result};
 
 use crate::{History, Position};
 mod page;
@@ -56,6 +56,7 @@ pub struct Walk<'h, 'a, H: HashKind> {
     retain: bool,
     saved: Vec<u8>,
     saved_id: Option<Id<H>>,
+    missing: Option<Vec<Id<H>>>,
 }
 
 impl<'a, H: HashKind> History<'a, H> {
@@ -94,6 +95,7 @@ impl<'a, H: HashKind> History<'a, H> {
             retain: false,
             saved: Vec::new(),
             saved_id: None,
+            missing: None,
         };
         for &id in tips {
             let pos = walk.history.position(id)?;
@@ -107,13 +109,60 @@ impl<'a, H: HashKind> History<'a, H> {
 }
 
 impl<H: HashKind> Walk<'_, '_, H> {
+    /// Get the parents used by the simplified walk, without changing
+    /// the original bytes displayed by raw formats or used by diffs.
+    pub fn rewritten_parents(&mut self, id: Id<H>, out: &mut Vec<Id<H>>) -> Result<bool> {
+        out.clear();
+        if self.paths.rewritten.is_empty() {
+            return Ok(false);
+        }
+        let pos = self.history.position(id)?;
+        let Some(range) = self.paths.rewritten.get(&pos) else { return Ok(false) };
+        for &parent in self.paths.edges.get(range.clone()).ok_or_else(|| Error::corrupt("invalid parent range"))? {
+            out.push(self.history.id(parent)?);
+        }
+        Ok(true)
+    }
+
+    /// Stop each branch at an absent parent, recording that edge instead
+    /// of suppressing errors for unreadable or malformed objects.
+    pub fn collect_missing_parents(&mut self) -> Result<()> {
+        if self.options.order != Order::Default || !self.options.paths.is_empty() || self.history.tree_filter.is_some()
+        {
+            return Err(Error::unsupported("missing parents in ordered or path-limited walks"));
+        }
+        self.missing = Some(Vec::new());
+        Ok(())
+    }
+
+    pub fn missing_parents(&self) -> &[Id<H>] {
+        self.missing.as_deref().unwrap_or_default()
+    }
+
     pub fn bloom_skips(&self) -> usize {
         self.paths.skipped
     }
 
     fn enqueue(&mut self, pos: Position) -> Result<()> {
         if self.seen.insert(pos) {
-            let time = self.history.get(pos)?.time;
+            let time = if let Some(missing) = &mut self.missing {
+                let id = self.history.id(pos)?;
+                let time = if self.history.graph().is_some() {
+                    self.history.tip_kind(id).and_then(|_| self.history.get(pos).map(|row| row.time))
+                } else {
+                    self.history.get(pos).map(|row| row.time)
+                };
+                match time {
+                    Ok(time) => time,
+                    Err(e) if matches!(e.reason(), fori_core::Reason::Missing(_)) => {
+                        missing.push(id);
+                        return Ok(());
+                    }
+                    Err(e) => return Err(e),
+                }
+            } else {
+                self.history.get(pos)?.time
+            };
             self.queue.push((time, Reverse(self.seen.len()), pos));
         }
         Ok(())
@@ -212,7 +261,7 @@ impl<H: HashKind> Walk<'_, '_, H> {
             if !choice.show || self.options.until.is_some_and(|max| time > max) {
                 continue;
             }
-            let count = self.paths.rewritten_counts.get(&pos).copied().unwrap_or(count);
+            let count = self.paths.rewritten.get(&pos).map_or(count, ExactSizeIterator::len);
             let Parents { min, max } = self.options.parents;
             if count < min || max.is_some_and(|limit| count > limit) {
                 continue;
