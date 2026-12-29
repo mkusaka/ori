@@ -760,6 +760,30 @@ def refuse_metadata(r):
     assert path.read_bytes() == b'precious\n'
 
 
+def broken_main_head(r):
+    seed(r)
+    r.setup('worktree', 'add', '-q', '../linked', '-b', 'busy')
+    table = r.root / '.git/reftable'
+    if table.is_dir():
+        r.setup('pack-refs', '--all')
+        member, = (table / 'tables.list').read_text().splitlines()
+        path = table / member
+    else:
+        path = r.root / '.git/HEAD'
+    original = path.read_bytes()
+    # The first target in the compacted ref block is HEAD. Keep its length and framing.
+    target = b'refs/heads/main'
+    assert target in original
+    damaged = original.replace(target, b'.broken'.ljust(len(target), b'x'), 1)
+    path.write_bytes(damaged)
+    r.cwd = r.base / 'linked'
+    yield step('worktree', 'list', '--porcelain')
+    yield step('worktree', 'list')
+    assert path.read_bytes() == damaged
+    path.write_bytes(original)
+    yield step('worktree', 'list', '--porcelain')
+
+
 def linked(r):
     seed(r)
     r.setup('worktree', 'add', '-q', '../linked', '-b', 'busy')
@@ -1469,6 +1493,7 @@ cases = {'names.pickaxe-locale': pickaxe_locale,
          'names.ref-uri-stage': ref_uri_stage,
          'names.ref-uri-linked': ref_uri_linked,
          'names.broken-tag-links': broken_tag_links,
+         'names.broken-main-head': broken_main_head,
          'names.symref-conflicts': symref_conflicts,
          'names.ref-fields': ref_fields,
          'names.reflog-bounds': reflog_bounds,

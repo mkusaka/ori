@@ -210,6 +210,74 @@ fn failed_stack_open_is_empty_only_for_display() -> Test {
 }
 
 #[test]
+fn display_lookup_skips_only_an_unrequested_broken_head() -> Test {
+    let repo = fixture("sha1", true, "broken-head")?;
+    repo.git(&["worktree", "add", "linked"]);
+    repo.git(&["symbolic-ref", "refs/heads/alias", "refs/heads/sentinel"]);
+    repo.git(&["pack-refs", "--all"]);
+    let root = repo.0.join(".git");
+    let shared = root.join("reftable");
+    let private = root.join("worktrees/linked");
+    let store = || fori_refs::Reftable::<Sha1>::with_common_dir(&private, &root);
+    let head = RefName::new(b"HEAD")?;
+    let main = RefName::new(b"main-worktree/HEAD")?;
+    let branch = RefName::new(b"refs/heads/linked")?;
+    let tip = store().resolve(head)?.id.ok_or("missing linked tip")?;
+    let file = shared.join(fs::read_to_string(shared.join("tables.list"))?.trim());
+    let original = fs::read(&file)?;
+    let target = b"refs/heads/main";
+    let start = original.windows(target.len()).position(|s| s == target).ok_or("missing HEAD target")?;
+    let mut damaged = original.clone();
+    damaged[start] = b'.';
+    fs::write(&file, &damaged)?;
+    let display = store().for_display()?;
+    assert!(display.read(main).is_err());
+    assert_eq!(display.resolve(head)?.id, Some(tip));
+    assert_eq!(display.resolve(branch)?.id, Some(tip));
+    assert!(display.read(RefName::new(b"refs/heads/missing")?)?.is_none());
+    assert!(store().resolve(branch).is_err());
+    let common = fori_refs::Reftable::<Sha1>::new(&root);
+    assert!(common.verify(std::path::Path::new(""), |_| {}).is_err());
+    assert!(listing(&store(), b"refs/heads/", false).is_err());
+    assert!(listing(&display, b"refs/heads/", false).is_err());
+    let mut page = fori_refs::RefPage::default();
+    assert!(display.read_batch(fori_refs::Query::Candidates(&[branch]), &mut page).is_err());
+    let edit = Edit {
+        name: branch,
+        change: Change::Set(tip),
+        expected: Expected::Id(tip),
+        follow: Follow::NoDeref,
+        message: b"must not publish",
+    };
+    assert!(
+        common
+            .prepare(Transaction {
+                edits: &[edit],
+                committer: b"Test <test@example.org> 1700000000 +0000",
+                logs: LogPolicy::Normal,
+                hook: None,
+            })
+            .is_err()
+    );
+    assert!(!shared.join("tables.list.lock").exists());
+    assert_eq!(fs::read(&file)?, damaged);
+    // A bad string length is a framing error, even for an unrelated HEAD.
+    damaged[start - 1] = 127;
+    fs::write(&file, &damaged)?;
+    assert!(store().for_display()?.read(branch).is_err());
+    // A broken non-HEAD symref is not covered by the display exception.
+    let mut damaged = original.clone();
+    let other = b"refs/heads/sentinel";
+    let pos = original.windows(other.len()).position(|s| s == other).ok_or("missing alias target")?;
+    damaged[pos] = b'.';
+    fs::write(&file, damaged)?;
+    assert!(store().for_display()?.read(branch).is_err());
+    fs::write(&file, original)?;
+    assert_eq!(store().resolve(head)?.id, Some(tip));
+    Ok(())
+}
+
+#[test]
 fn geometric_compaction_keeps_locked_base_and_combines_free_suffix() -> Test {
     let repo = fixture("sha1", true, "suffix-lock")?;
     repo.git(&["pack-refs", "--all"]);

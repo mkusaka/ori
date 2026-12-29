@@ -56,6 +56,13 @@ impl Table {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Record {
+    Index,
+    Reference,
+    DisplayOtherThanHead,
+}
+
 #[derive(Default)]
 pub(in crate::table) struct Cursor<H: HashKind> {
     buf: Vec<u8>,
@@ -102,7 +109,7 @@ impl<H: HashKind> Cursor<H> {
         self.at = 0;
         Ok(kind)
     }
-    fn record(&mut self, t: &Table, index: bool) -> Result<u64> {
+    fn record(&mut self, t: &Table, kind: Record) -> Result<u64> {
         let mut input = Input(self.buf.get(self.at..self.end).ok_or_else(bad)?);
         let prefix = input.len()?;
         let value = input.len()?;
@@ -114,7 +121,7 @@ impl<H: HashKind> Cursor<H> {
         self.key.extend_from_slice(suffix);
         let tag = value & 7;
         let delta = input.var()?;
-        if index {
+        if matches!(kind, Record::Index) {
             if tag != 0 {
                 return Err(bad());
             }
@@ -127,6 +134,12 @@ impl<H: HashKind> Cursor<H> {
                 0 => None,
                 1 => Some(Target::Direct(input.id()?, Peel::Unknown)),
                 2 => Some(Target::Direct(input.id()?, Peel::Peeled(input.id()?))),
+                // A broken main HEAD must not mask another worktree's branch.
+                // Consume its framing but never expose the unrequested target.
+                3 if matches!(kind, Record::DisplayOtherThanHead) && self.key == b"HEAD" => {
+                    input.string()?;
+                    None
+                }
                 3 => Some(Target::Symbolic(RefName::stored(input.string()?)?.to_vec())),
                 _ => return Err(bad()),
             };
@@ -134,7 +147,7 @@ impl<H: HashKind> Cursor<H> {
         self.at = self.end.checked_sub(input.0.len()).ok_or_else(bad)?;
         Ok(delta)
     }
-    pub(in crate::table) fn seek(&mut self, t: &Table, key: &[u8]) -> Result<bool> {
+    pub(in crate::table) fn seek(&mut self, t: &Table, key: &[u8], display_exact: bool) -> Result<bool> {
         let mut pos = t.index;
         loop {
             match self.load(t, pos)? {
@@ -147,7 +160,7 @@ impl<H: HashKind> Cursor<H> {
                 if self.at == self.end {
                     return Ok(false);
                 }
-                let child = self.record(t, true)?;
+                let child = self.record(t, Record::Index)?;
                 if child >= pos {
                     return Err(bad());
                 }
@@ -157,7 +170,8 @@ impl<H: HashKind> Cursor<H> {
                 }
             }
         }
-        while self.advance(t)? {
+        let kind = if display_exact && key != b"HEAD" { Record::DisplayOtherThanHead } else { Record::Reference };
+        while self.next_record(t, kind)? {
             if self.key.as_slice() >= key {
                 return Ok(true);
             }
@@ -165,6 +179,9 @@ impl<H: HashKind> Cursor<H> {
         Ok(false)
     }
     pub(in crate::table) fn advance(&mut self, t: &Table) -> Result<bool> {
+        self.next_record(t, Record::Reference)
+    }
+    fn next_record(&mut self, t: &Table, kind: Record) -> Result<bool> {
         if self.at == self.end {
             let mut pos = self.next;
             if pos >= t.end {
@@ -184,7 +201,7 @@ impl<H: HashKind> Cursor<H> {
             }
             self.load(t, pos)?;
         }
-        self.record(t, false)?;
+        self.record(t, kind)?;
         Ok(true)
     }
 }
