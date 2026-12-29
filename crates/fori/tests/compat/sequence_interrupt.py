@@ -7,6 +7,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 import errno
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -64,6 +65,16 @@ def phases(r, name, producer):
     yield 'abort', [args[0], '--abort'], b''
     r.write('file', b'resolved\n')
     r.setup('add', 'file')
+    if name in ('cherry-pick', 'am', 'rebase'):
+        # A killed writer's lock is foreign, even when the staged file is clean.
+        lock = r.root/'.git/index.lock'
+        with lock.open('xb') as out:
+            out.write(b'foreign')
+        before = r.state()
+        code, _, err = r.call(TOOLS[1], (args[0], '--abort'))
+        assert code and b'index.lock' in err and f'git {args[0]} --abort'.encode() in err, err
+        assert r.state() == before, name
+        lock.unlink()
     yield 'continue', [args[0], '--continue'], b''
 
 
@@ -78,6 +89,9 @@ def run(base, trace, r, producer, args, data, site=None):
     if args[-1] in ('--continue', '--abort'):
         # A copied worktree has new inodes. Refresh clean entries before tracing;
         # unmerged entries at the abort checkpoint are expected.
+        for path in root.iterdir():
+            if path.is_file():
+                os.utime(path, (1700000000, 1700000000))
         refresh = subprocess.run([r.git, 'update-index', '--refresh', '--ignore-missing'], cwd=root,
                                  env=r.env, capture_output=True, timeout=10)
         assert refresh.returncode in (0, 1), refresh
@@ -108,6 +122,17 @@ def recover(base, root, r, command, action, tool):
     return p.returncode, snapshot(r.git, base, r.env, r.algo), p.stderr
 
 
+def check_completion(state):
+    # Even identical exits and snapshots cannot prove the pending pick ran.
+    head = state['references'][b'HEAD'][1]
+    for expected in (b'third', b'second', b'first', b'opposing'):
+        commit = state['objects'][head][1]
+        assert commit.partition(b'\n\n')[2].splitlines()[0] == expected, (head, expected)
+        head = next(line[7:] for line in commit.splitlines() if line.startswith(b'parent '))
+    for path, data in [('file', b'resolved\n'), ('one', b'first\n'), ('three', b'third\n')]:
+        assert state['repo/'+path][1] == data, path
+
+
 def compare(trace, r, producer, args, data, actions, key, site):
     with tempfile.TemporaryDirectory() as tmp:
         base = Path(tmp).resolve()
@@ -123,6 +148,8 @@ def compare(trace, r, producer, args, data, actions, key, site):
                 failed = True
                 result.extend([delta, ge.decode(errors='replace')[:140], fe.decode(errors='replace')[:140]])
             row['controls'][action] = result
+            if action == 'continue' and not f and key[0] in ('cherry-pick', 'rebase', 'am'):
+                check_completion(right)
         return row, failed
 
 
@@ -130,6 +157,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('kind')
     parser.add_argument('--case', choices=CASES)
+    parser.add_argument('--producer', choices=('GF', 'FG'))
     parser.add_argument('--probe', action='store_true', help='trace only, without injection')
     parser.add_argument('--sites', type=int, nargs='+', help='focus on selected write numbers')
     parser.add_argument('-j', type=int, default=4)
@@ -146,6 +174,8 @@ def main():
             if name in ('rebase', 'detach'):
                 actions.append('edit-todo')
             for direction, producer in zip(('GF', 'FG'), TOOLS):
+                if opts.producer and direction != opts.producer:
+                    continue
                 r = Repo(base/name/direction, overlap.GIT, opts.kind)
                 for phase, args, data in phases(r, name, producer):
                     key = [name, direction, phase]

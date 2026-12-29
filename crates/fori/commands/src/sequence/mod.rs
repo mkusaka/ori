@@ -86,6 +86,45 @@ fn dispatch(ctx: &mut Context<'_>, args: &[OsString], action: Action) -> Result<
         Format::Sha1 => run::<Sha1>(ctx, args, action),
         Format::Sha256 => run::<Sha256>(ctx, args, action),
     }
+    .inspect_err(|e| recovery(e, action.command(), args))
+}
+
+// Ref publication follows checkout. Refuse an already locked destination
+// before resetting a staged resolution, without treating any lock as ours.
+pub(crate) fn check_reset_locks(ctx: &Context<'_>, branch: &[u8]) -> Result<()> {
+    let layout = &ctx.repo.layout;
+    let mut paths = vec![layout.index_file.with_added_extension("lock")];
+    if layout.ref_storage == fori_repo::RefStorage::Reftable {
+        paths.push(layout.common_dir.join("reftable/tables.list.lock"));
+        paths.push(layout.git_dir.join("reftable/tables.list.lock"));
+    } else {
+        paths.push(layout.git_dir.join("HEAD.lock"));
+        if branch.starts_with(b"refs/heads/") {
+            paths.push(layout.common_dir.join(std::ffi::OsStr::from_bytes(branch)).with_added_extension("lock"));
+        }
+    }
+    for path in paths {
+        match path.symlink_metadata() {
+            Ok(_) => return Err(fori_core::Reason::Locked(path).into()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(Error::io("inspect recovery lock", path, e)),
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn recovery(error: &Error, command: &str, args: &[OsString]) {
+    if let fori_core::Reason::Locked(path) = error.reason()
+        && let Some(arg) = args
+            .iter()
+            .find(|a| matches!(a.as_bytes(), b"--continue" | b"--abort" | b"--skip" | b"--quit" | b"--edit-todo"))
+    {
+        eprintln!(
+            "hint: Before retrying 'git {command} {}', check for active writers. Move '{}' aside only if stale.",
+            arg.to_string_lossy(),
+            path.display()
+        );
+    }
 }
 
 struct Replay<'a, H: HashKind> {

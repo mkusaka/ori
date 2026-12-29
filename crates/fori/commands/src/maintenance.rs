@@ -233,14 +233,19 @@ fn needed<H: fori_core::HashKind>(ctx: &Context<'_>, tasks: &[Task]) -> Result<b
     Ok(false)
 }
 
-pub(super) fn automatic<H: fori_core::HashKind>(ctx: &mut Context<'_>, detach: bool) -> Result<ExitStatus> {
+pub(super) fn automatic<H: fori_core::HashKind>(
+    ctx: &mut Context<'_>,
+    detach: bool,
+    quiet: bool,
+) -> Result<ExitStatus> {
     if detach {
-        return run(ctx, &["run".into(), "--auto".into(), "--quiet".into(), "--detach".into()]);
+        let flag = if quiet { "--quiet" } else { "--no-quiet" };
+        return run(ctx, &["run".into(), "--auto".into(), flag.into(), "--detach".into()]);
     }
     let tasks = configured(ctx, None)?;
     dispatch::<H>(
         ctx,
-        Invocation { auto: true, quiet: true, child: false, graph_before_gc: false, phase: Phase::Acquire },
+        Invocation { auto: true, quiet, child: false, graph_before_gc: false, phase: Phase::Acquire },
         &tasks,
     )
 }

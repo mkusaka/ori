@@ -2682,6 +2682,35 @@ def merge_fetch_group(r):
     assert r.setup('rev-parse', 'HEAD^2') == r.setup('rev-parse', 'topic')
 
 
+def merge_detached(action):
+    def run(r):
+        divergence(r, False)
+        r.setup('switch', '-q', '--detach', 'main')
+        yield step('merge', '--no-commit', '--no-ff', 'topic')
+        yield step('merge', '--' + action)
+        assert not (r.root / '.git/MERGE_HEAD').exists()
+        assert r.setup('rev-parse', 'HEAD' if action == 'abort' else 'HEAD^') == r.setup('rev-parse', 'main')
+        assert r.call(r.git, ('symbolic-ref', '-q', 'HEAD'))[0] == 1
+    return run
+
+
+def merge_fetch_remotes(r):
+    next(merge_octopus_progress(r))
+    topic, other = (r.setup('rev-parse', ref).strip() for ref in ('topic', 'other'))
+    r.write('.git/FETCH_HEAD', topic + b"\t\tbranch 'topic' of east\n" + other + b"\t\tbranch 'other' of west\n" +
+            topic + b"\t\tbranch 'alias' of east\n")
+    yield step('merge', '--no-edit', 'FETCH_HEAD')
+    assert r.setup('log', '-1', '--format=%s') == b"Merge branches 'topic' and 'alias' of east; branch 'other' of west\n"
+
+
+def merge_remote_tracking(r):
+    next(merge_octopus_progress(r))
+    r.setup('update-ref', 'refs/remotes/east/topic', 'topic')
+    r.setup('update-ref', 'refs/remotes/west/other', 'other')
+    yield step('merge', '--no-edit', 'east/topic', 'west/other')
+    assert r.setup('log', '-1', '--format=%s') == b"Merge remote-tracking branches 'east/topic' and 'west/other'\n"
+
+
 def merge_fetch_octopus(r):
     next(merge_octopus_progress(r))
     r.write('.git/FETCH_HEAD', b''.join(r.setup('rev-parse', name).strip() + b"\t\tbranch '" + name.encode() + b"' of .\n" for name in ('topic', 'other')))
@@ -2735,6 +2764,14 @@ def interrupted_setup(r):
     yield step('rebase', '--continue')
     yield step('rebase', '--abort')
     yield step('rebase', '--quit')
+
+
+def rebase_unmerged(r):
+    divergence(r, True)
+    interrupted(r, 'merge', 'topic')
+    before = r.state()
+    yield step('rebase', 'topic')
+    assert r.state() == before
 
 
 def interrupted_todo(r):
@@ -3459,6 +3496,10 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.merge-tags': merge_tags,
          'sequence.merge-fetch-group': merge_fetch_group,
          'sequence.merge-fetch-octopus': merge_fetch_octopus,
+         'sequence.merge-fetch-remotes': merge_fetch_remotes,
+         'sequence.merge-remote-tracking': merge_remote_tracking,
+         'sequence.merge-detached-continue': merge_detached('continue'),
+         'sequence.merge-detached-abort': merge_detached('abort'),
          'sequence.merge-resolve': merge_builtin('resolve'),
          'sequence.merge-subtree': merge_builtin('subtree'),
          'sequence.merge-ours-group': merge_builtin('ours'),
@@ -3466,6 +3507,7 @@ cases = {**{'sequence.ignored-' + mode: ignored(mode) for mode in
          'sequence.am-original-before-counters': am_original_before_counters,
          'sequence.interrupted-setup': interrupted_setup,
          'sequence.interrupted-todo': interrupted_todo,
+         'sequence.rebase-unmerged': rebase_unmerged,
          'sequence.interrupted-author': interrupted_author,
          'sequence.rebase-patch-threeway': rebase_patch_threeway,
          'sequence.rebase-patch-fix': rebase_patch_fix,

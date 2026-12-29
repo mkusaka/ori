@@ -144,6 +144,8 @@ pub(super) fn run<H: HashKind>(
     action: Action,
     control: Control,
 ) -> Result<ExitStatus> {
+    let dir = ctx.repo.layout.git_dir.join("sequencer");
+    state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
     let mut stopped = Stopped::observe(ctx, refs, action)?;
     let tip = stopped.tip;
     let multiple = stopped.start.is_some();
@@ -169,9 +171,8 @@ pub(super) fn run<H: HashKind>(
         }
         return Err(Error::unsupported("replay onto unborn branch"));
     }
-    let dir = ctx.repo.layout.git_dir.join("sequencer");
-    if multiple {
-        state::check_journal(&dir, (control == Control::Skip).then_some("todo.lock"))?;
+    if control != Control::Continue {
+        super::check_reset_locks(ctx, &refs.resolve(RefName::new(b"HEAD")?)?.name)?;
     }
     let opts = if multiple && control != Control::Abort { options(ctx, &dir)? } else { Options::default() };
     if opts.rerere_auto == Some(true) {
@@ -235,7 +236,25 @@ pub(super) fn run<H: HashKind>(
     }
     let batch = if multiple {
         let text = read(&dir, "todo")?.ok_or_else(|| Error::corrupt("missing sequencer todo"))?;
-        let remaining = todo::remaining(ctx, &machine, text)?;
+        // The todo is published before checkout. A missing operation ref does
+        // not by itself mean that the first entry was committed manually.
+        if control == Control::Continue {
+            if resolution.is_none() {
+                let staged = super::plan::preview_index(ctx, objects, &image.index)?.0;
+                if staged != tree {
+                    return Err(Error::invalid(
+                        "unfinished pick; save edits and check 'git status' before restarting the sequence",
+                    ));
+                }
+            } else if let Some(start) = stopped.start
+                && start != tip
+                && tree == revision::tree(objects, start, &mut Vec::new())?
+            {
+                return Err(Error::invalid("index matches the pre-sequence tree; check for an interrupted abort"));
+            }
+        }
+        let verify = control == Control::Continue && resolution.is_none();
+        let remaining = todo::remaining(ctx, &machine, text, verify.then_some(tip))?;
         Some(todo::Batch::prepare(ctx, &machine, tree, pending, remaining)?)
     } else {
         None

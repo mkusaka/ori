@@ -60,7 +60,11 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     }
     let required = |name| read(&dir, name)?.ok_or_else(|| Error::corrupt(format!("missing rebase {name}")));
     if command == b"--edit-todo" {
-        return super::edit::ongoing::<H>(ctx, &required("git-rebase-todo")?);
+        let Some(todo) = read(&dir, "git-rebase-todo")? else {
+            eprintln!("error: missing git-rebase-todo; save local edits and run 'git rebase --abort' to restart");
+            return Ok(ExitStatus::Failure);
+        };
+        return super::edit::ongoing::<H>(ctx, &todo);
     }
     if command == b"--show-current-patch" {
         let source = if apply {
@@ -114,6 +118,9 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     };
     let objects = ctx.objects::<H>()?;
     let head = refs.resolve(RefName::new(b"HEAD")?)?;
+    if matches!(command, b"--abort" | b"--skip") {
+        crate::sequence::check_reset_locks(ctx, branch)?;
+    }
     // A user can check out a temporary branch while stopped (for
     // example, during bisect). Abort reattaches the original branch;
     // it must not move the temporary branch or discard a moved tip.
@@ -123,12 +130,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     // Only the single pick already at HEAD is safe to replay while attached.
     let initial = if attached
         && !apply
-        && command == b"--continue"
+        && matches!(command, b"--continue" | b"--skip")
         && head.name == branch
         && head.id == Some(original)
         && read(&dir, "done")?.is_none()
         && read(&dir, "msgnum")?.is_none()
-        && read(&dir, "end")?.is_none()
+        && (read(&dir, "end")?.is_none() || command == b"--skip" && read(&dir, "end")?.as_deref() == Some(b"1\n"))
         && read(&dir, "message")?.is_none()
         && read(&dir, "stopped-sha")?.is_none()
         && read(&dir, "drop_redundant_commits")?.is_some()
@@ -147,8 +154,12 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
             None
         } else if todo == full && backup.is_some() && index == revision::tree(&objects, onto, &mut Vec::new())? {
             // Checkout landed before the ref update. Count the pending pick, not a resolution.
-            plan.begin(ctx)?;
-            None
+            if command == b"--skip" {
+                Some(todo)
+            } else {
+                plan.begin(ctx)?;
+                None
+            }
         } else {
             (index == revision::tree(&objects, original, &mut Vec::new())?
                 && todo.strip_prefix(short.as_slice()) == plan.text.strip_prefix(full))
@@ -341,6 +352,40 @@ pub(super) fn run<H: HashKind>(ctx: &mut Context<'_>, command: &[u8]) -> Result<
     } else {
         crate::sequence::plan::preview_index(ctx, &objects, &snapshot.index)?
     };
+    if !skip && tree != base && !ids.is_empty() && base == revision::tree(&objects, original, &mut Vec::new())? {
+        return Err(Error::invalid("index matches the original branch; check for an interrupted 'git rebase --abort'"));
+    }
+    // A linear replay advances todo, then done, then HEAD. Do not finish
+    // across a gap if a writer stopped between those publications.
+    if !skip
+        && resolved.is_none()
+        && completed > 0
+        && request.redundant == super::Redundant::Drop
+        && (0..completed).all(|i| journal.line(i).is_ok_and(|line| line.starts_with(b"pick ")))
+    {
+        let mut cursor = tip;
+        let mut raw = Vec::new();
+        // A skip can publish its mapping before the next todo lock fails.
+        let last = journal.line(completed - 1)?.split(|b| *b == b' ').nth(1).and_then(Id::<H>::from_hex);
+        let skipped = tree == base && last.is_some_and(|id| rewritten.ends_with(format!("{id} {tip}\n").as_bytes()));
+        for _ in usize::from(skipped)..completed {
+            if cursor == onto {
+                eprintln!(
+                    "error: unfinished pick in rebase journal; save edits and run 'git rebase --abort' to restart"
+                );
+                return Ok(ExitStatus::Failure);
+            }
+            objects.read(&cursor, &mut raw)?;
+            let Some(parent) = fori_history::Commit::<H>::parse(&raw)?.parents().next() else { break };
+            cursor = parent;
+        }
+        if let Some(end) = read(&dir, "end")?
+            && end.trim_ascii() != journal.count().to_string().as_bytes()
+        {
+            eprintln!("error: incomplete rebase todo; check 'git rebase --edit-todo' or run 'git rebase --abort'");
+            return Ok(ExitStatus::Failure);
+        }
+    }
     if tree != base && read(&dir, "message")?.is_none() {
         // Git sequencer.c: staged_changes_advice after a stopped exec.
         eprintln!(

@@ -372,7 +372,12 @@ impl<H: HashKind> Batch<H> {
     }
 }
 
-pub(super) fn remaining<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>, text: Vec<u8>) -> Result<Todo<H>> {
+pub(super) fn remaining<H: HashKind>(
+    ctx: &Context<'_>,
+    machine: &Replay<'_, H>,
+    text: Vec<u8>,
+    committed: Option<Id<H>>,
+) -> Result<Todo<H>> {
     let mut steps = Vec::new();
     let mut offset = 0usize;
     for line in text.split_inclusive(|b| *b == b'\n') {
@@ -389,7 +394,36 @@ pub(super) fn remaining<H: HashKind>(ctx: &Context<'_>, machine: &Replay<'_, H>,
         }
         offset = offset.saturating_add(line.len());
     }
-    if !steps.is_empty() {
+    if let Some(&(first, _)) = steps.first() {
+        if let Some(tip) = committed
+            && machine.action == Action::Pick
+        {
+            let mut source = Vec::new();
+            let mut head = Vec::new();
+            machine.objects.read(&first, &mut source)?;
+            machine.objects.read(&tip, &mut head)?;
+            let source = Commit::<H>::parse(&source)?;
+            let head = Commit::<H>::parse(&head)?;
+            let subject = message::subject(source.message());
+            let picked = source.headers().find_map(|h| h.value(b"author"))
+                == head.headers().find_map(|h| h.value(b"author"))
+                && subject == message::subject(head.message());
+            // Resetting an empty resolution clears the operation ref without
+            // advancing HEAD, but leaves the attempted draft and ORIG_HEAD.
+            let reset = !picked
+                && machine.refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id == Some(tip)
+                && (super::resume::read(&ctx.repo.layout.git_dir, "COMMIT_EDITMSG")?
+                    .is_some_and(|draft| message::subject(&draft) == subject)
+                    // --skip resets to the exact tip before locking the next todo.
+                    || machine.refs.reflog(RefName::new(b"HEAD")?)?.entries().next_back().is_some_and(|entry| {
+                        entry.old == tip && entry.new == tip && entry.message == format!("reset: moving to {tip}").as_bytes()
+                    }));
+            if !picked && !reset {
+                return Err(Error::invalid(
+                    "cannot verify the pending pick was committed; save edits and inspect 'git status' before restarting",
+                ));
+            }
+        }
         steps.remove(0);
     }
     Ok(Todo { steps, first_body: None, text, persist: true })

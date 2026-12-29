@@ -62,6 +62,11 @@ def io_jobs():
 
 def plan(event, part, kinds, systems, seeds, ref=''):
     parts = ('races', 'kills', 'series')
+    if (event == 'push' and ref.startswith('fori-ci/mixed-sequence-')) or (event != 'push' and part == 'sequence'):
+        from sequence_interrupt import CASES
+        selected = KINDS if event == 'push' else select(kinds, KINDS)
+        return {'sequence': {'include': [dict(kind=k, case=c, producer=p)
+                                         for k in selected for c in CASES for p in ('GF', 'FG')]}}
     if event == 'push' and ref.startswith('fori-ci/mixed-io-'):
         return {'io': {'include': list(io_jobs())}}
     if (event == 'push' and ref.startswith('fori-ci/mixed-effects-')) or (event != 'push' and part == 'effects'):

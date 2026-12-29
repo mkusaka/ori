@@ -525,7 +525,7 @@ fn pull<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitSta
         for (arg, id) in opts.rebase_args.iter_mut().rev().zip([upstream, next]) {
             *arg = id.to_string().into();
         }
-        rebase::execute(ctx, &opts.rebase_args, &action, deferred)
+        rebase::execute(ctx, &opts.rebase_args, &action, deferred, checked.upkeep())
     } else {
         // Fast-forward diffstat reads the changed blobs before checkout
         // can prefetch them. Merge opens a new reader after this batch.

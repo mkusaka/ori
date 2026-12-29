@@ -26,6 +26,7 @@ pub(super) struct Options<'a> {
     pub cleanup: crate::commit::Cleanup,
     pub rerere_auto: Option<bool>,
     pub quiet: bool,
+    pub upkeep: Option<crate::commit::Auto>,
     pub stat: bool,
     pub compact: bool,
     pub log: usize,
@@ -247,6 +248,7 @@ pub(super) fn parse<'a>(ctx: &Context<'_>, defaults: &'a [OsString], args: &'a [
     }
     let commit = commit.unwrap_or(!squash);
     Ok(Options {
+        upkeep: crate::commit::Auto::settings(ctx)?,
         name,
         other,
         action: None,

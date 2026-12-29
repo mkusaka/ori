@@ -20,7 +20,12 @@ pub(super) enum Kind<H: HashKind> {
     Replay(Action, Id<H>),
 }
 
-pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>) -> Result<ExitStatus> {
+pub(crate) fn merge<H: HashKind>(
+    ctx: &mut Context<'_>,
+    store: &dyn RefStore<H>,
+    upkeep: Option<commit::Auto>,
+    quiet: bool,
+) -> Result<ExitStatus> {
     let git = &ctx.repo.layout.git_dir;
     let path = git.join("MERGE_HEAD");
     if !path.exists() {
@@ -55,10 +60,13 @@ pub(crate) fn merge<H: HashKind>(ctx: &mut Context<'_>, store: &dyn RefStore<H>)
     let tip = store.resolve(RefName::new(b"HEAD")?)?.id.ok_or_else(|| Error::invalid("missing HEAD"))?;
     let (tree, _) = plan::preview(ctx, &objects)?;
     let committed = finish(ctx, &objects, store, Kind::Merge(id), Ready { tip, tree })?;
-    if committed.is_some()
-        && let Some(saved) = saved
-    {
-        saved.apply(ctx)?;
+    if committed.is_some() {
+        if let Some(auto) = upkeep {
+            auto.notify::<H>(ctx, quiet);
+        }
+        if let Some(saved) = saved {
+            saved.apply(ctx)?;
+        }
     }
     Ok(if committed.is_some() { ExitStatus::Success } else { ExitStatus::Failure })
 }
@@ -87,7 +95,6 @@ fn template<H: HashKind>(
     if !ctx.repo.config.boolean("commit.status", true)? {
         return Ok(());
     }
-    let branch = branch.strip_prefix(b"refs/heads/").ok_or_else(|| Error::unsupported("detached merge template"))?;
     if editor::comment(ctx)? != b"#" {
         return Err(Error::unsupported("custom merge template comments"));
     }
@@ -99,8 +106,17 @@ fn template<H: HashKind>(
     if !scissors {
         text.extend_from_slice(b"# Please enter the commit message for your changes. Lines starting\n# with '#' will be ignored, and an empty message aborts the commit.\n");
     }
-    text.extend_from_slice(b"#\n# On branch ");
-    text.extend_from_slice(branch);
+    text.extend_from_slice(b"#\n# ");
+    if let Some(name) = branch.strip_prefix(b"refs/heads/") {
+        text.extend_from_slice(b"On branch ");
+        text.extend_from_slice(name);
+    } else {
+        let refs = crate::revision::refs::<H>(&ctx.repo.layout)?;
+        let label = crate::branch::detached(ctx, &*refs, objects, tip)?;
+        let heading =
+            label.strip_prefix(b"(").and_then(|s| s.strip_suffix(b")")).filter(|s| s.starts_with(b"HEAD detached "));
+        text.extend_from_slice(heading.unwrap_or(b"Not currently on any branch."));
+    }
     text.extend_from_slice(b"\n# All conflicts fixed but you are still merging.\n#\n");
     append_changes(ctx, objects, Some(tip), text, true)
 }

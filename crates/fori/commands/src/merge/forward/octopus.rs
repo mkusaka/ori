@@ -33,6 +33,7 @@ pub(super) fn group<'a, H: HashKind>(
             let label = match source.name.as_deref() {
                 Some(s) if s.starts_with(b"refs/tags/") => b"tag '".as_slice(),
                 Some(s) if s.starts_with(b"refs/heads/") => b"branch '",
+                Some(s) if s.starts_with(b"refs/remotes/") => b"remote-tracking branch '",
                 _ if name == b"HEAD"
                     || opts.message.is_some()
                     || name.ends_with(b"^0")
@@ -57,12 +58,7 @@ pub(super) fn group<'a, H: HashKind>(
         if objects.header(id)?.0 == ObjectKind::Tag {
             let mut data = Vec::new();
             objects.read(id, &mut data)?;
-            let tag = fori_history::Tag::<H>::parse(&data)?;
-            if tag.kind != ObjectKind::Commit
-                || !crate::verify_signature::split_tag(&tag, &data, &mut Vec::new())?.1.is_empty()
-            {
-                return Err(Error::unsupported("nested or signed octopus tag"));
-            }
+            let tag = unsigned_tag::<H>(&data)?;
             *id = tag.target;
             message = Some(tag.message().trim_ascii_end().to_vec());
         }
@@ -133,32 +129,7 @@ pub(super) fn group<'a, H: HashKind>(
     let title = if let Some(message) = &opts.message {
         message.clone()
     } else {
-        let (prefix, plural) = if labels.len() == 1 {
-            (b"".as_slice(), b"Merge ".as_slice())
-        } else if labels.iter().all(|s| s.starts_with(b"tag '") && s.ends_with(b"'")) {
-            (b"tag ".as_slice(), b"Merge tags ".as_slice())
-        } else if labels.iter().all(|s| s.starts_with(b"branch '") && s.ends_with(b"'")) {
-            (b"branch ".as_slice(), b"Merge branches ".as_slice())
-        } else if labels.iter().all(|s| s.starts_with(b"commit '") && s.ends_with(b"'")) {
-            (b"commit ".as_slice(), b"Merge commits ".as_slice())
-        } else if let [a, b] = labels.as_mut_slice()
-            && ((a.starts_with(b"tag '") && b.starts_with(b"branch '"))
-                || (a.starts_with(b"branch '") && b.starts_with(b"tag '")))
-        {
-            if a.starts_with(b"tag '") {
-                std::mem::swap(a, b);
-            }
-            (b"".as_slice(), b"Merge ".as_slice())
-        } else {
-            return Err(Error::unsupported("mixed octopus descriptions"));
-        };
-        let mut title = plural.to_vec();
-        for (i, label) in labels.iter().enumerate() {
-            if i != 0 {
-                title.extend_from_slice(if i + 1 == labels.len() && !prefix.is_empty() { b" and " } else { b", " });
-            }
-            title.extend_from_slice(label.strip_prefix(prefix).ok_or_else(|| Error::invalid("missing merge label"))?);
-        }
+        let mut title = describe(&labels)?;
         merge::append_destination(
             &ctx.repo.config,
             opts.into.unwrap_or_else(|| branch.strip_prefix(b"refs/heads/").unwrap_or(branch)),
@@ -177,6 +148,88 @@ pub(super) fn group<'a, H: HashKind>(
         title
     };
     Ok(Group { heads, raw, title, progress, names, keep_head })
+}
+
+fn unsigned_tag<H: HashKind>(data: &[u8]) -> Result<fori_history::Tag<'_, H>> {
+    let tag = fori_history::Tag::<H>::parse(data)?;
+    if tag.kind != ObjectKind::Commit {
+        return Err(Error::unsupported("nested octopus tag"));
+    }
+    if tag.signatures().next().is_some() {
+        return Err(Error::unsupported("signed tags in a multi-head merge; merge the signed tag separately"));
+    }
+    Ok(tag)
+}
+
+#[test]
+fn signed_octopus_tag_is_not_silently_peeled() -> Result<()> {
+    let mut raw = b"object 1111111111111111111111111111111111111111\ntype commit\ntag topic\n\nmessage\n".to_vec();
+    unsigned_tag::<fori_core::Sha1>(&raw)?;
+    raw.extend_from_slice(b"-----BEGIN PGP SIGNATURE-----\nfixture\n-----END PGP SIGNATURE-----\n");
+    assert!(unsigned_tag::<fori_core::Sha1>(&raw).is_err_and(|e| e.to_string().contains("signed tags")));
+    Ok(())
+}
+
+// Keep source order, but group each source's descriptions by kind.
+fn describe(labels: &[&[u8]]) -> Result<Vec<u8>> {
+    let kinds = [
+        ("branch ", "branches "),
+        ("remote-tracking branch ", "remote-tracking branches "),
+        ("tag ", "tags "),
+        ("commit ", "commits "),
+    ];
+    let mut sources = Vec::new();
+    let mut entries = Vec::new();
+    for &label in labels {
+        let (name, source) = match label.windows(5).position(|s| s == b"' of ") {
+            Some(i) => (&label[..=i], &label[i + 5..]),
+            None if label.ends_with(b"'") => (label, b".".as_slice()),
+            None => (b"".as_slice(), label),
+        };
+        if !name.is_empty() && !kinds.iter().any(|(kind, _)| name.starts_with(kind.as_bytes())) {
+            return Err(Error::unsupported("octopus source description"));
+        }
+        if !sources.contains(&source) {
+            sources.push(source);
+        }
+        entries.push((source, name));
+    }
+    let mut title = b"Merge ".to_vec();
+    for (i, source) in sources.into_iter().enumerate() {
+        if i != 0 {
+            title.extend_from_slice(b"; ");
+        }
+        let mut parts = Vec::new();
+        if entries.contains(&(source, b"")) {
+            parts.push(b"HEAD".to_vec());
+        }
+        for (kind, plural) in kinds {
+            let names: Vec<_> = entries
+                .iter()
+                .filter(|(s, _)| *s == source)
+                .filter_map(|(_, n)| n.strip_prefix(kind.as_bytes()))
+                .collect();
+            if let Some((last, rest)) = names.split_last() {
+                let mut part = if rest.is_empty() { kind } else { plural }.as_bytes().to_vec();
+                if !rest.is_empty() {
+                    part.extend(rest.join(b", ".as_slice()));
+                    part.extend_from_slice(b" and ");
+                }
+                part.extend_from_slice(last);
+                parts.push(part);
+            }
+        }
+        if parts.len() == 1 && entries.contains(&(source, b"")) {
+            title.extend_from_slice(source);
+        } else {
+            title.extend(parts.join(b", ".as_slice()));
+            if source != b"." {
+                title.extend_from_slice(b" of ");
+                title.extend_from_slice(source);
+            }
+        }
+    }
+    Ok(title)
 }
 
 pub(super) fn fold<H: HashKind>(

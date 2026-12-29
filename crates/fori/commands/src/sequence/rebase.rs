@@ -16,11 +16,11 @@ use fori_refs::{Change, Edit, Expected, Follow, RefName, RefStore};
 use std::{ffi::OsString, os::unix::ffi::OsStrExt};
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let result = match ctx.repo.layout.format {
-        Format::Sha1 => execute::<Sha1>(ctx, args, b"", None),
-        Format::Sha256 => execute::<Sha256>(ctx, args, b"", None),
-    };
-    crate::pull::autostash::report_rebase(ctx, result)
+    let result = crate::commit::Auto::settings(ctx).and_then(|upkeep| match ctx.repo.layout.format {
+        Format::Sha1 => execute::<Sha1>(ctx, args, b"", None, upkeep),
+        Format::Sha256 => execute::<Sha256>(ctx, args, b"", None, upkeep),
+    });
+    crate::pull::autostash::report_rebase(ctx, result).inspect_err(|e| super::recovery(e, "rebase", args))
 }
 
 #[derive(Default)]
@@ -805,17 +805,17 @@ pub(crate) fn execute<H: HashKind>(
     args: &[OsString],
     action: &[u8],
     deferred: Option<crate::fetch::submodules::Pending<H>>,
+    upkeep: Option<crate::commit::Auto>,
 ) -> Result<ExitStatus> {
     edit::warn_auto_comment(ctx);
     if matches!(args, [arg] if arg == "--continue" || arg == "--skip") {
         super::record::summary_options(ctx)?;
     }
-    if let [arg] = args
+    let (status, quiet) = if let [arg] = args
         && matches!(
             arg.as_bytes(),
             b"--continue" | b"--skip" | b"--abort" | b"--quit" | b"--edit-todo" | b"--show-current-patch"
-        )
-    {
+        ) {
         fori_core::trace::mode(match arg.as_bytes() {
             b"--continue" => "continue",
             b"--skip" => "skip",
@@ -824,9 +824,38 @@ pub(crate) fn execute<H: HashKind>(
             b"--edit-todo" => "edit_todo",
             _ => "show_current_patch",
         });
-        return control::run::<H>(ctx, arg.as_bytes());
+        if !matches!(arg.as_bytes(), b"--abort" | b"--continue" | b"--skip") {
+            return control::run::<H>(ctx, arg.as_bytes());
+        }
+        let dir = &ctx.repo.layout.git_dir;
+        let quiet = dir.join("rebase-merge/quiet").is_file()
+            || super::resume::read(&dir.join("rebase-apply"), "quiet")?.is_some_and(|s| s.trim_ascii() == b"t");
+        (control::run::<H>(ctx, arg.as_bytes())?, quiet)
+    } else {
+        let Some(mut request) = parse(ctx, args, true, deferred.is_some())? else { return Ok(ExitStatus::Usage) };
+        let quiet = request.quiet;
+        let env = reflog_action();
+        request.action = if action.is_empty() { &env } else { action };
+        (start(ctx, request, !action.is_empty(), deferred)?, quiet)
+    };
+    // Edit and break are successful stops, not completed rebases.
+    if status == ExitStatus::Success
+        && let Some(auto) = upkeep
+        && !ctx.repo.layout.git_dir.join("rebase-merge").is_dir()
+        && !ctx.repo.layout.git_dir.join("rebase-apply").is_dir()
+    {
+        auto.notify::<H>(ctx, quiet);
     }
-    let Some(mut request) = parse(ctx, args, true, deferred.is_some())? else { return Ok(ExitStatus::Usage) };
+    Ok(status)
+}
+
+fn start<H: HashKind>(
+    ctx: &mut Context<'_>,
+    request: Request<'_>,
+    pull: bool,
+    deferred: Option<crate::fetch::submodules::Pending<H>>,
+) -> Result<ExitStatus> {
+    let mut request: Request<'_> = request;
     fori_core::trace::mode(if request.interactive {
         "interactive"
     } else if !request.exec.is_empty() {
@@ -838,9 +867,19 @@ pub(crate) fn execute<H: HashKind>(
         eprintln!("error: {message}");
         return Ok(ExitStatus::Failure);
     }
-    let env = reflog_action();
-    request.action = if action.is_empty() { &env } else { action };
-    check_operation(ctx, !action.is_empty())?;
+    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+    if !pull
+        && !request.autostash
+        && image.index.conflicts().next().is_some()
+        && ctx.repo.layout.git_dir.join("MERGE_HEAD").exists()
+    {
+        crate::stage::needs_merge(ctx.out, &image.index)?;
+        eprintln!(
+            "error: cannot rebase: You have unstaged changes.\nerror: additionally, your index contains uncommitted changes.\nerror: Please commit or stash them."
+        );
+        return Ok(ExitStatus::Failure);
+    }
+    check_operation(ctx, pull)?;
     let refs = refs::store::<H>(ctx)?;
     let objects = match &deferred {
         Some(plan) => plan.store(ctx)?,
@@ -935,7 +974,6 @@ pub(crate) fn execute<H: HashKind>(
         strategy: request.strategy.configure(merge::settings(&ctx.repo.config)?),
         rerere: crate::rerere::enabled(ctx)?,
     };
-    let image = stage::Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
     let mut refresh = None;
     let old = if request.autostash {
         merge::preflight::index(ctx, &image.index)?;

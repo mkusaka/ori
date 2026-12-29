@@ -3,6 +3,7 @@
 //! moves we must not roll it back, even if final index publication fails.
 mod editor;
 mod maintenance;
+pub(crate) use maintenance::Auto;
 mod message;
 pub(super) use message::repair_utf8;
 pub(crate) use message::{Cleanup, trailer};
@@ -403,7 +404,7 @@ fn record<H: HashKind>(
         return Err(Error::unsupported("overlapping merge state"));
     }
     if merge.is_some() && opts.edit {
-        return crate::sequence::continue_merge(ctx, &*refs);
+        return crate::sequence::continue_merge(ctx, &*refs, upkeep, opts.quiet);
     }
     if (replay.is_some() || merge.is_some())
         && (opts.amend
@@ -803,7 +804,7 @@ fn record<H: HashKind>(
         crate::rerere::record::<H>(ctx)?;
     }
     if let Some(auto) = upkeep {
-        auto.notify::<H>(ctx);
+        auto.notify::<H>(ctx, opts.quiet);
     }
     let _ = ctx.commit_hook(Hook::PostCommit, opts.edit);
     if let (Some(rewrite), Some(old)) = (rewrite, head.id) {

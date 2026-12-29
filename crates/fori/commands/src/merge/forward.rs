@@ -62,6 +62,10 @@ impl PullDefaults {
 }
 
 impl CheckedPull<'_> {
+    pub(crate) fn upkeep(self) -> Option<crate::commit::Auto> {
+        self.opts.upkeep
+    }
+
     pub(crate) fn verify_initial<H: HashKind>(
         mut self,
         ctx: &mut Context<'_>,
@@ -234,7 +238,8 @@ fn standalone<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString]) -> Result<E
     if let [arg] = args
         && arg == "--continue"
     {
-        return crate::sequence::continue_merge(ctx, &*store);
+        let upkeep = crate::commit::Auto::settings(ctx)?;
+        return crate::sequence::continue_merge(ctx, &*store, upkeep, false);
     }
     if let [arg] = args
         && (arg == "--quit" || arg == "--abort")
@@ -889,6 +894,9 @@ fn finish<H: HashKind>(
         message: &message,
     };
     refs::publish(ctx, store, &[update], false)?;
+    if let Some(auto) = &opts.upkeep {
+        auto.notify::<H>(ctx, opts.quiet);
+    }
     ctx.out.write_all(stats).map_err(crate::output_error)?;
     ctx.hook(Hook::PostMerge(false))?;
     Ok(())

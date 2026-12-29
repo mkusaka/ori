@@ -198,12 +198,12 @@ impl State {
         Apply::save(ctx, "last", format!("{last}\n").as_bytes())?;
         Ok(Self { journal, next: 1, last, quiet: opts.quiet })
     }
-    pub(super) fn safe<H: HashKind>(&self, id: Option<Id<H>>) -> Result<bool> {
+    pub(super) fn dirty_index(&self) -> Result<bool> {
         let dirty = self.journal.path().join("dirtyindex");
-        if dirty.try_exists().map_err(|e| Error::io("inspect am state", dirty, e))? {
-            return Ok(false);
-        }
-        Ok(load(self.journal.path(), "abort-safety")? == tip(id).as_bytes())
+        dirty.try_exists().map_err(|e| Error::io("inspect am state", dirty, e))
+    }
+    pub(super) fn safe<H: HashKind>(&self, id: Option<Id<H>>) -> Result<bool> {
+        Ok(!self.dirty_index()? && load(self.journal.path(), "abort-safety")? == tip(id).as_bytes())
     }
     pub(super) fn unborn(&self) -> bool {
         load(self.journal.path(), "fori-unborn").is_ok_and(|marker| marker == b"t\n")

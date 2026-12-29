@@ -80,7 +80,9 @@ def observe(base, trace, action, case, client, peer):
     hook.write_text('#!/bin/sh\necho start >>.git/started\nexit ' + ('1' if case == 'veto' else '0') + '\n')
     hook.chmod(0o755)
     command = {'commit': 'commit --allow-empty -q -m next', 'merge': 'merge -q --no-edit topic',
-               'fetch': 'fetch -q ../source main:refs/remotes/source/main', 'rebase': 'rebase -q topic'}[action]
+               'fetch': 'fetch -q ../source main:refs/remotes/source/main', 'rebase': 'rebase -q topic',
+               'pull': 'pull -q --no-rebase --no-edit . topic',
+               'pull-rebase': 'pull -q --rebase . topic'}[action]
     settings = ['maintenance.auto=' + str(case != 'disabled').lower(), 'gc.auto=' + ('0' if case == 'gc-zero' else '1'),
                 'gc.autoPackLimit=1', 'maintenance.autoDetach=' + str(case == 'detach').lower(), 'gc.autoDetach=false']
     if case not in ('default', 'pack-limit'):
@@ -117,13 +119,31 @@ def observe(base, trace, action, case, client, peer):
                 refs=r.git('show-ref').decode())
 
 
+def failed_upkeep(base, trace, command):
+    r = Repo(base, FORI, trace, False, algorithm='sha1')
+    r.git('switch -qc topic')
+    r.commit('topic')
+    r.git('switch -q main')
+    r.commit('local')
+    if command == 'merge --continue':
+        r.git('merge --no-commit topic')
+    before = r.oid()
+    rejected = r.run('-c maintenance.auto=invalid ' + command, exe=FORI)
+    check(rejected.returncode and r.oid() == before, ('late maintenance config check', command))
+    result = r.run('-c maintenance.auto=true -c maintenance.autoDetach=false -c maintenance.strategy=invalid ' + command,
+                   exe=FORI)
+    check(not result.returncode and r.oid() != before and b'automatic maintenance failed' in result.stderr,
+          ('maintenance failure affected publication', command, result))
+    r.git('fsck --full --strict --no-dangling')
+
+
 def main():
     with TemporaryDirectory() as tmp:
         root = Path(tmp).resolve()
         trace = build_trace(root)
         for tool in GIT, FORI:
             require_dynamic(tool, trace, root)
-        for i, action in enumerate(('commit', 'merge', 'fetch', 'rebase')):
+        for i, action in enumerate(('commit', 'merge', 'fetch', 'rebase', 'pull', 'pull-rebase')):
             for j, case in enumerate(CASES):
                 number = i * len(CASES) + j + 1
                 pair = [('git', GIT, FORI), ('fori', FORI, GIT)]
@@ -134,9 +154,22 @@ def main():
                     del result['ids'], result['refs'], result['placement']
                 print(json.dumps(dict(number=number, action=action, case=case, diff=diff, **row)), flush=True)
                 check(not row['git']['status'] and not any(k in diff for k in ('ids', 'refs', 'status')), (number, diff))
-                if case == 'running-gc' and action in ('commit', 'fetch'):
+                if action != 'fetch':
+                    check('hook' not in diff, ('scheduling hook', number))
+                    if action in ('commit', 'merge', 'rebase'):
+                        check('placement' not in diff and 'files' not in diff, ('packing', number, diff))
+                    if case == 'over-limit':
+                        check('Auto packing the repository' in row['fori']['stderr'] and 'stderr' not in diff,
+                              ('missing foreground maintenance advice', number))
+                    else:
+                        check('Auto packing the repository' not in row['fori']['stderr'], ('quiet maintenance', number))
+                if case == 'running-gc':
                     check(row['git']['hook'] and row['fori']['hook'] and 'placement' not in diff,
                           ('missing scheduling hook or competing collector', number))
+        for number, command in enumerate(('commit --allow-empty -m next', 'merge --no-edit topic', 'merge --continue',
+                                          'rebase topic', 'pull --no-rebase --no-edit . topic', 'pull --rebase . topic'), 61):
+            failed_upkeep(root / str(number), trace, command)
+            print(json.dumps(dict(number=number, command=command, case='failed-upkeep', published=True)), flush=True)
 
 
 if __name__ == '__main__':

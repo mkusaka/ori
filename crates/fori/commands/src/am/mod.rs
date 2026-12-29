@@ -64,6 +64,10 @@ fn apply_arg(arg: &[u8]) -> bool {
     ) || [b"--whitespace=".as_slice(), b"--directory=", b"--include=", b"--exclude="].iter().any(|s| arg.starts_with(s))
 }
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
+    dispatch(ctx, args).inspect_err(|e| crate::sequence::recovery(e, "am", args))
+}
+
+fn dispatch(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
     ctx.root()?;
     if let [arg] = args
         && matches!(arg.as_bytes(), b"--quit" | b"--abort")
@@ -347,7 +351,11 @@ fn execute<'a, H: HashKind>(
 ) -> Result<ExitStatus> {
     let objects = ctx.objects::<H>()?;
     let refs = refs::store::<H>(ctx)?;
-    let head = refs.resolve(RefName::new(b"HEAD")?)?.id;
+    let resolved = refs.resolve(RefName::new(b"HEAD")?)?;
+    if current.is_some() && matches!(opts.action, Action::Abort | Action::Skip) {
+        crate::sequence::check_reset_locks(ctx, &resolved.name)?;
+    }
+    let head = resolved.id;
     let three = opts.three.unwrap_or(ctx.repo.config.boolean("am.threeway", false)?);
     let work_dir_advice = ctx.repo.config.boolean("advice.amworkdir", true)?;
     let conflict_advice = ctx.repo.config.boolean("advice.mergeconflict", true)?;
@@ -391,6 +399,10 @@ fn execute<'a, H: HashKind>(
                         };
                         refs::publish_as(ctx, refs.as_ref(), &[edit], &committer)?;
                     }
+                } else if opts.action == Action::Abort && !state.dirty_index()? {
+                    eprintln!(
+                        "warning: am state no longer matches HEAD or the index; not rewinding. Check 'git status'."
+                    );
                 }
                 current.ok_or_else(|| Error::invalid("am state"))?.finish()?;
                 return Ok(ExitStatus::Success);
@@ -404,6 +416,19 @@ fn execute<'a, H: HashKind>(
         if opts.action != Action::Skip && snapshot.index.conflicts().next().is_some() {
             ctx.line(b"You still have unmerged paths in your index.\nYou should 'git add' each file with resolved conflicts to mark them as such.")?;
             return Ok(ExitStatus::Fatal);
+        }
+        if opts.action == Action::Continue
+            && state.next > 1
+            && let Some(original) = refs.resolve(RefName::new(b"ORIG_HEAD")?)?.id
+            && head != Some(original)
+            && fori_diff::merge::staged_paths(
+                &Store(&objects),
+                revision::tree(&objects, original, &mut Vec::new())?,
+                &snapshot.index,
+            )?
+            .is_empty()
+        {
+            return Err(Error::invalid("index matches the original tree; check for an interrupted 'git am --abort'"));
         }
         if opts.action == Action::Retry && !staged(&snapshot)?.is_empty() {
             return Err(Error::invalid("Dirty index: cannot retry patches"));
@@ -541,6 +566,10 @@ fn restore<H: HashKind>(
         Some(id) => revision::tree(objects, id, &mut Vec::new())?,
         None => fori_core::hash_object(ObjectKind::Tree, b"")?,
     };
+    // A staged resolution may still match the worktree after its stat data expired.
+    if let Some(path) = sequence::refresh_replay(ctx, objects)? {
+        return Err(Reason::Locked(path).into());
+    }
     if !crate::switch::restore_saved(ctx, objects, tree, crate::switch::Operation::Merge)? {
         return Err(Error::invalid("failed to clean index"));
     }
