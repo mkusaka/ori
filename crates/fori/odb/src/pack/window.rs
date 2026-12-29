@@ -96,8 +96,8 @@ impl<H: HashKind> BufRead for Cursor<'_, H> {
             w.previous = Some((w.start, std::mem::take(&mut w.bytes)));
         } else if scan && !keep_scan {
             w.previous = None;
-        } else if keep_scan || used == PAGE && (pos < w.start || w.previous.is_some()) {
-            // Comparing two trees can alternate repeatedly between two pages.
+        } else if keep_scan || used != 0 && used <= PAGE && (pos < w.start || w.previous.is_some()) {
+            // Two trees can alternate between a full page and the clipped final page.
             let (old_start, old) = w.previous.get_or_insert_with(|| (0, Vec::new()));
             std::mem::swap(old, &mut w.bytes);
             std::mem::swap(old_start, &mut w.start);
@@ -215,6 +215,29 @@ fn scan_windows_shrink_on_distant_probes_and_resume_in_both_directions() -> io::
     window.cursor(Id::null(), Region { file: &file, pos: split - 20, end }).read_exact(&mut actual)?;
     assert_eq!(actual, expected);
     assert_eq!(window.start, split);
+    Ok(())
+}
+
+#[test]
+fn alternating_short_tail_and_prefix_keep_both_spans() -> io::Result<()> {
+    use fori_core::Sha1;
+    use std::os::unix::fs::FileExt;
+
+    let file = std::fs::File::open(std::env::current_exe()?)?;
+    let mut window = Window::<Sha1>::default();
+    let end = 80 * 4096 + 317;
+    for pos in [12, end - 20, 12, end - 20] {
+        let mut expected = [0; 20];
+        file.read_exact_at(&mut expected, pos)?;
+        let mut cursor = window.cursor(Id::null(), Region { file: &file, pos, end });
+        let bytes = cursor.fill_buf()?;
+        assert_eq!(bytes.first_chunk(), Some(&expected));
+        if pos == end - 20 {
+            assert_eq!(bytes.len(), 20);
+        }
+    }
+    assert_eq!(window.start, end - 317);
+    assert_eq!(window.previous.as_ref().map(|(start, bytes)| (*start, bytes.len())), Some((0, 4096)));
     Ok(())
 }
 

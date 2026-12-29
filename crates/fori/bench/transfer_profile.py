@@ -134,12 +134,25 @@ def events(cmd, root, data):
 def fetch_reads(lines, receiver):
     # A server pack can have the same basename. Count only the receiver's descriptors.
     reads = (line.lstrip() for line in lines if ' pread64(' in line or '<... pread64 resumed>' in line)
-    totals = {ext: dict(calls=0, bytes=0) for ext in ('.pack', '.idx')}
-    for path, (calls, size, _) in file_trace.files(reads, receiver).items():
+    totals = {ext: dict(calls=0, bytes=0, repeated_bytes=0) for ext in ('.pack', '.idx')}
+    spans = collections.defaultdict(list)
+    for path, name, args, ret in file_trace.accesses(reads, receiver):
         file = Path(path)
-        if file.parent == Path('.git/objects/pack') and file.suffix in totals:
-            totals[file.suffix]['calls'] += calls
-            totals[file.suffix]['bytes'] += size
+        if name != 'pread64' or file.parent != Path('.git/objects/pack') or file.suffix not in totals:
+            continue
+        offset = args.rpartition(',')[2].partition(')')[0].strip()
+        if not offset.isdecimal() or not ret.isdecimal():
+            raise ValueError('invalid receiver pread64 range')
+        start, size = int(offset), int(ret)
+        totals[file.suffix]['calls'] += 1
+        totals[file.suffix]['bytes'] += size
+        spans[file].append((start, start + size))
+    # Subtract each file's union of returned ranges, regardless of process or order.
+    for file, ranges in spans.items():
+        end = 0
+        for start, stop in sorted(ranges):
+            totals[file.suffix]['repeated_bytes'] += max(0, min(end, stop) - start)
+            end = max(end, stop)
     return totals
 
 
