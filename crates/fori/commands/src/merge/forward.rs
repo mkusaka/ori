@@ -508,7 +508,7 @@ fn execute<H: HashKind>(
             (fori_diff::merge::Merged { root: old, plan: Default::default() }, Vec::new())
         } else {
             match integrate(ctx, &objects, Input::Resolved([before, next], bases), &strategy) {
-                Err(e) if matches!(e.reason(), fori_core::Reason::Invalid(msg) if msg == "merge driver failed") => {
+                Err(e) if crate::effects::driver::failed(&e) => {
                     original(ctx, &*store, before)?;
                     eprintln!("error: failed to execute internal merge");
                     return failed_strategy(ctx, &objects, None, &opts, false);

@@ -79,12 +79,12 @@ pub(crate) fn loose<H: HashKind>(path: &Path) -> Result<Option<Target<H>>> {
             Err(e) if missing(&e) && !meta.is_symlink() => continue,
             Err(e) => return Err(err(e)),
         };
-        return read_loose(file, path).map(Some);
+        return read_loose(file, path);
     }
     Err(Error::corrupt("reference changed repeatedly during read"))
 }
 
-fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
+fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Option<Target<H>>> {
     let err = |e| Error::io("read loose reference", path, e);
     // Normal OIDs and short symbolic refs fit without a heap buffer. Read
     // through short reads; only long symbolic targets need more bytes.
@@ -111,16 +111,21 @@ fn read_loose<H: HashKind>(file: impl Read, path: &Path) -> Result<Target<H>> {
     let bytes = buf.get(..used).ok_or_else(|| Error::corrupt("invalid loose reference size"))?;
     if used < buf.len() || !bytes.starts_with(b"ref:") {
         if let Some(name) = bytes.strip_prefix(b"ref:") {
-            return Ok(Target::Symbolic(RefName::stored(name.trim_ascii())?.to_vec()));
+            // Clone installs this sentinel before importing remote refs. It
+            // is not a branch and must never be followed as a filesystem path.
+            if path.file_name().is_some_and(|n| n == "HEAD") && name.trim_ascii() == b"refs/heads/.invalid" {
+                return Ok(None);
+            }
+            return Ok(Some(Target::Symbolic(RefName::stored(name.trim_ascii())?.to_vec())));
         }
-        return parse_loose(bytes);
+        return parse_loose(bytes).map(Some);
     }
     let mut data = bytes.to_vec();
     reader.read_to_end(&mut data).map_err(err)?;
     if data.len() > 65536 {
         return Err(Error::corrupt("oversized symbolic reference"));
     }
-    parse_loose(&data)
+    parse_loose(&data).map(Some)
 }
 
 impl<H: HashKind> Files<H> {
@@ -414,10 +419,13 @@ mod tests {
         let text = format!("{}\n", "ab".repeat(H::LEN));
         let mut input = Count { data: text.as_bytes(), positive: 0 };
         let path = Path::new("refs/heads/main");
-        assert!(matches!(read_loose::<H>(&mut input, path)?, Target::Direct(..)));
+        assert!(matches!(read_loose::<H>(&mut input, path)?, Some(Target::Direct(..))));
         assert_eq!(input.positive, 1);
         let long = format!("ref: refs/heads/{}\n", "a".repeat(400));
-        assert!(matches!(read_loose::<H>(long.as_bytes(), path)?, Target::Symbolic(_)));
+        assert!(matches!(read_loose::<H>(long.as_bytes(), path)?, Some(Target::Symbolic(_))));
+        let placeholder = b"ref: refs/heads/.invalid\n".as_slice();
+        assert!(read_loose::<H>(placeholder, Path::new("HEAD"))?.is_none());
+        assert!(read_loose::<H>(placeholder, Path::new("other")).is_err());
         let oversized = format!("ref: refs/heads/{}\n", "b".repeat(65536));
         assert!(read_loose::<H>(oversized.as_bytes(), path).is_err());
         Ok(())

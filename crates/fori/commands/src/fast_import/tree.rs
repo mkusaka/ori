@@ -197,6 +197,8 @@ impl<H: HashKind> Tree<H> {
         for entry in sorted {
             append_entry(&mut objects.encoded, entry)?;
         }
-        objects.pack.append(ObjectKind::Tree, &objects.encoded)
+        let id = objects.pack.append(ObjectKind::Tree, &objects.encoded)?;
+        objects.stats.record(id);
+        Ok(id)
     }
 }

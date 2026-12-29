@@ -105,9 +105,40 @@ impl<H: HashKind> Marks<H> {
             Err(e) if optional && e.kind() == io::ErrorKind::NotFound => return Ok(()),
             result => result.map_err(|e| Error::io("open marks", path, e))?,
         };
+        let mut reader = store.reader();
+        Self::read_file(file, path, |mark, raw| {
+            let id = Id::parse(raw)?;
+            reader.header(&id)?;
+            self.define(mark, id)
+        })
+    }
+    pub(super) fn submodules(opts: &super::Options) -> Result<BTreeMap<Vec<u8>, Id<H>>> {
+        let mut result = BTreeMap::new();
+        for pair in opts.submodules.values() {
+            let [Some(from), Some(to)] = pair else {
+                return Err(Error::invalid("unpaired submodule marks"));
+            };
+            let open = |path: &Path| File::open(path).map_err(|e| Error::io("open marks", path, e));
+            let mut targets = BTreeMap::new();
+            Self::read_file(open(to)?, to, |mark, raw| {
+                targets.insert(number(mark)?, Id::<H>::parse(raw)?);
+                Ok(())
+            })?;
+            Self::read_file(open(from)?, from, |mark, raw| {
+                if !matches!(raw.len(), 40 | 64) || !raw.iter().all(u8::is_ascii_hexdigit) {
+                    return Err(Error::invalid("invalid submodule id"));
+                }
+                if let Some(&new) = targets.get(&number(mark)?) {
+                    result.insert(raw.to_ascii_lowercase(), new);
+                }
+                Ok(())
+            })?;
+        }
+        Ok(result)
+    }
+    fn read_file(file: File, path: &Path, mut row: impl FnMut(&[u8], &[u8]) -> Result<()>) -> Result<()> {
         let mut input = BufReader::new(file);
         let mut line = Vec::new();
-        let mut reader = store.reader();
         loop {
             line.clear();
             if (&mut input).take(128).read_until(b'\n', &mut line).map_err(|e| Error::io("read marks", path, e))? == 0 {
@@ -117,9 +148,7 @@ impl<H: HashKind> Marks<H> {
             let line = line.strip_suffix(b"\n").ok_or_else(bad)?;
             let mut fields = line.splitn(2, |&b| b == b' ');
             let mark = fields.next().ok_or_else(bad)?;
-            let id = Id::parse(fields.next().ok_or_else(bad)?)?;
-            reader.header(&id)?;
-            self.define(mark, id)?;
+            row(mark, fields.next().ok_or_else(bad)?)?;
         }
     }
     pub(super) fn save(&mut self, path: &Path) -> Result<()> {

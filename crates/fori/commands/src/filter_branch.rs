@@ -1,6 +1,5 @@
-//! Single-branch history filtering without a shell. Map parents before
-//! children, omit empty commits, and publish the tip then its backup.
-//! A successful rewrite preserves the tip tree, so no checkout is required.
+//! Map parents before children and publish each rewritten tip before its backup.
+use crate::effects::claim::Claimed;
 use crate::{
     Context, ExitStatus, diff_tree,
     effects::refs,
@@ -11,32 +10,88 @@ use crate::{
 use fori_core::{Error, Format, HashKind, Id, ObjectKind, Result, Sha1, Sha256, hash_object};
 use fori_history::{Commit, Options, Order};
 use fori_refs::{Change, Edit, Expected, Follow, RefName};
-use std::{collections::HashMap, ffi::OsString, os::unix::ffi::OsStrExt, time::Instant};
+use std::{ffi::OsString, os::unix::ffi::OsStrExt, time::Instant};
+mod state;
+mod tags;
+use std::{ffi::OsStr, io::Write, process::Command};
 
 struct Filter<'a> {
     force: bool,
     prune: bool,
-    branch: &'a [u8],
+    branches: Vec<&'a [u8]>,
+    subdir: Option<&'a [u8]>,
+    state: Option<RefName<'a>>,
+    tags: Option<&'a OsStr>,
+    scripts: Vec<(&'static str, &'a OsStr)>,
 }
 
 pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus> {
-    let mut filter = Filter { force: false, prune: false, branch: b"HEAD" };
+    let mut filter = Filter {
+        force: false,
+        prune: false,
+        branches: Vec::new(),
+        subdir: None,
+        state: None,
+        tags: None,
+        scripts: Vec::new(),
+    };
     let mut literal = false;
-    let mut named = false;
-    for arg in args {
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
         match arg.as_bytes() {
+            option @ (b"--env-filter" | b"--tree-filter" | b"--index-filter" | b"--msg-filter" | b"--parent-filter"
+            | b"--commit-filter")
+                if !literal =>
+            {
+                let key = match option {
+                    b"--env-filter" => "env_filter",
+                    b"--tree-filter" => "tree_filter",
+                    b"--index-filter" => "index_filter",
+                    b"--msg-filter" => "msg_filter",
+                    b"--parent-filter" => "parent_filter",
+                    _ => "commit_filter",
+                };
+                filter.scripts.push((key, args.next().ok_or_else(|| Error::invalid("missing filter script"))?));
+            }
             b"-f" | b"--force" if !literal => filter.force = true,
             b"--prune-empty" if !literal => filter.prune = true,
             b"--" if !literal => literal = true,
-            name if !named && !name.starts_with(b"-") => {
-                filter.branch = name;
-                named = true;
+            b"--tag-name-filter" if !literal => {
+                filter.tags = Some(args.next().ok_or_else(|| Error::invalid("missing tag filter"))?)
             }
+            b"--state-branch" if !literal => {
+                let name = RefName::new(args.next().ok_or_else(|| Error::invalid("missing state branch"))?.as_bytes())?;
+                if !name.is_branch_slot() && !name.as_bytes().starts_with(b"refs/")
+                    || name.as_bytes().starts_with(b"refs/original/")
+                    || name.as_bytes().starts_with(b"refs/tags/")
+                {
+                    return Err(Error::invalid("invalid state branch"));
+                }
+                filter.state = Some(name);
+            }
+            b"--subdirectory-filter" if !literal => {
+                let path = args.next().ok_or_else(|| Error::invalid("missing subdirectory"))?.as_bytes();
+                fori_core::RepoPath::new(path)?;
+                filter.subdir = Some(path);
+            }
+            name if literal && name.starts_with(b":") => {
+                return Err(Error::refused("filter-branch pathspec remapping"));
+            }
+            name if !name.starts_with(b"-") => filter.branches.push(name),
             option if !literal && option.starts_with(b"-") => {
                 return Err(Error::refused_option("filter-branch", option));
             }
             _ => return Err(Error::refused("filter-branch: expected one branch")),
         }
+    }
+    if filter.branches.is_empty() {
+        filter.branches.push(b"HEAD");
+    }
+    if filter.prune && filter.scripts.iter().any(|(k, _)| *k == "commit_filter") {
+        return Err(Error::invalid("Cannot set --prune-empty and --commit-filter at the same time"));
+    }
+    if filter.subdir.is_some() && !filter.scripts.is_empty() {
+        return Err(Error::refused("subdirectory with shell filters"));
     }
     // Do not silently bypass the destructive rewrite warning and grace
     // period. Only handle invocations that explicitly suppress it.
@@ -153,29 +208,116 @@ fn refresh<H: HashKind>(
     checked.publish(ctx)
 }
 
+fn check_commit<H: HashKind>(commit: &Commit<'_, H>) -> Result<()> {
+    if commit.headers().any(|h| {
+        ![b"tree".as_slice(), b"parent", b"author", b"committer", b"gpgsig", b"gpgsig-sha256"]
+            .iter()
+            .any(|key| h.value(key).is_some())
+    }) || commit.message().contains(&0)
+    {
+        return Err(Error::refused("filter-branch: nonstandard commit headers or NUL in message"));
+    }
+    Ok(())
+}
+
+impl Filter<'_> {
+    fn apply<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        dir: &Claimed,
+        id: Id<H>,
+        commit: &Commit<'_, H>,
+        parents: &[(Id<H>, Id<H>)],
+    ) -> Result<Option<Id<H>>> {
+        let work = dir.checkout()?;
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg(include_str!("filter_branch/filters.sh"))
+            .current_dir(work.path())
+            .env("FORI", std::env::current_exe().map_err(|e| Error::io("resolve executable", "fori", e))?)
+            .env("GIT_DIR", &ctx.repo.layout.git_dir)
+            .env("GIT_WORK_TREE", work.path())
+            .env("GIT_INDEX_FILE", dir.path().join("index"))
+            .env("workdir", dir.path())
+            .env("GIT_COMMIT", id.to_string())
+            .env("tree", commit.tree.to_string())
+            .env("prune", if self.prune { "yes" } else { "" })
+            .env("EMPTY_TREE", hash_object::<H>(ObjectKind::Tree, b"")?.to_string())
+            .env("parentstr", parents.iter().map(|(p, _)| format!("-p {p}")).collect::<Vec<_>>().join(" "))
+            .env("msg_filter", "cat");
+        for key in ["tree_filter", "index_filter", "env_filter", "parent_filter", "commit_filter"] {
+            cmd.env_remove(key);
+        }
+        cmd.envs(self.scripts.iter().copied());
+        for role in ["author", "committer"] {
+            let ident = commit
+                .headers()
+                .find_map(|h| h.value(role.as_bytes()))
+                .ok_or_else(|| Error::corrupt("missing identity"))?;
+            for (key, value) in ["NAME", "EMAIL", "DATE"].into_iter().zip(crate::commit::author_environment(ident)?) {
+                cmd.env(format!("GIT_{}_{key}", role.to_ascii_uppercase()), value);
+            }
+        }
+        let out = fori_core::child::capture(cmd, commit.message())?;
+        std::io::stderr().write_all(&out.stderr).map_err(output_error)?;
+        if !out.status.success() {
+            return Err(Error::invalid("commit filtering failed"));
+        }
+        let value = out.stdout.trim_ascii();
+        let result = if value.is_empty() {
+            None
+        } else {
+            Some(Id::from_hex(value).ok_or_else(|| Error::invalid("expected a single filtered commit"))?)
+        };
+        let path = dir.path().join("map").join(id.to_string());
+        crate::effects::bootstrap::write_new(&path, &out.stdout)?;
+        Ok(result)
+    }
+}
+
 fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<ExitStatus> {
     let refs = refs::store::<H>(ctx)?;
-    let name = match filter.branch {
-        b"HEAD" => refs.resolve(RefName::new(b"HEAD")?)?.name,
-        full if full.starts_with(b"refs/") => full.to_vec(),
-        short => {
-            if refs.resolve(RefName::qualified(&[b"refs/tags/".as_slice(), short].concat())?)?.id.is_some() {
-                return Err(Error::refused("filter-branch: ambiguous or tagged target"));
+    let mut targets = Vec::new();
+    let mut tips = Vec::new();
+    let mut negative = Vec::new();
+    for &target in &filter.branches {
+        let target = if let Some(pos) = target.windows(2).position(|v| v == b"..") {
+            let (left, rest) = target.split_at(pos);
+            let right = rest.strip_prefix(b"..").ok_or_else(|| Error::invalid("invalid range"))?;
+            if right.starts_with(b".") || filter.subdir.is_some() && filter.state.is_none() {
+                return Err(Error::refused("filter-branch revision range"));
             }
-            [b"refs/heads/".as_slice(), short].concat()
+            negative.push(crate::revision::resolve::<H>(ctx, if left.is_empty() { b"HEAD" } else { left })?.id);
+            if right.is_empty() { b"HEAD".as_slice() } else { right }
+        } else {
+            target
+        };
+        let name = match target {
+            b"HEAD" => refs.resolve(RefName::new(b"HEAD")?)?.name,
+            full if full.starts_with(b"refs/") => full.to_vec(),
+            short => {
+                if refs.resolve(RefName::qualified(&[b"refs/tags/".as_slice(), short].concat())?)?.id.is_some() {
+                    return Err(Error::refused("filter-branch: ambiguous or tagged target"));
+                }
+                [b"refs/heads/".as_slice(), short].concat()
+            }
+        };
+        if !name.starts_with(b"refs/heads/") {
+            return Err(Error::refused("filter-branch: target outside refs/heads"));
         }
-    };
-    if !name.starts_with(b"refs/heads/") {
-        return Err(Error::refused("filter-branch: target outside refs/heads"));
+        let branch = RefName::qualified(&name)?;
+        let resolved = refs.resolve(branch)?;
+        if resolved.name != name {
+            return Err(Error::refused("filter-branch: symbolic target"));
+        }
+        let old = resolved.id.ok_or_else(|| Error::invalid("filter-branch: missing target"))?;
+        let backup = [b"refs/original/".as_slice(), &name].concat();
+        if !targets.iter().any(|(key, _, _)| key == &name) {
+            targets.push((name, backup, old));
+            tips.push(old);
+        }
     }
-    let branch = RefName::qualified(&name)?;
-    let resolved = refs.resolve(branch)?;
-    if resolved.name != name {
-        return Err(Error::refused("filter-branch: symbolic target"));
-    }
-    let old = resolved.id.ok_or_else(|| Error::refused("filter-branch: missing target"))?;
-    let backup = [b"refs/original/".as_slice(), &name].concat();
-    let mut existing = None;
+    let mut obsolete = Vec::new();
     ranges::ref_pages(&*refs, b"refs/original/", |page| {
         for row in page.rows() {
             if !filter.force {
@@ -183,115 +325,232 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
                     "Cannot create a new backup.\nA previous backup already exists in refs/original/\nForce overwriting the backup with -f",
                 ));
             }
-            if row.name != backup {
-                return Err(Error::refused("filter-branch --force with unrelated refs/original backups"));
-            }
-            existing = Some(row.id);
+            obsolete.push((row.name.to_vec(), row.id));
         }
         Ok(())
     })?;
     ranges::ref_pages(&*refs, b"refs/replace/", |page| {
         if page.rows().next().is_some() { Err(Error::refused("filter-branch with refs/replace")) } else { Ok(()) }
     })?;
-    let backup = RefName::qualified(&backup)?;
     let objects = ctx.objects::<H>()?;
     let mut history = ranges::history(ctx, &objects)?;
     let order = Options { order: Order::Topo, reverse: true, ..Default::default() };
-    let ids = history.walk(&[old], order)?.collect::<Result<Vec<_>>>()?;
+    let ids = history.excluding(&tips, &negative, order)?.collect::<Result<Vec<_>>>()?;
+    if tips.iter().any(|tip| !ids.contains(tip)) {
+        return Err(Error::refused("filter-branch excluded tip"));
+    }
+    if ctx.repo.layout.worktree.is_some()
+        && (filter.subdir.is_some() || filter.scripts.iter().any(|(k, _)| matches!(*k, "tree_filter" | "index_filter")))
+    {
+        let base = Snapshot::<H>::read(&ctx.repo.layout.index_file)?;
+        let mut cursor = base.index.cursor();
+        while let Some(entry) = cursor.advance()? {
+            if entry.mode == 0o160000 {
+                return Err(Error::refused("filter-branch checkout with submodules"));
+            }
+        }
+    }
+    if (!filter.scripts.is_empty() || filter.tags.is_some() || filter.state.is_some())
+        && ctx.repo.layout.worktree.is_some()
+        && Snapshot::<H>::read(&ctx.repo.layout.index_file)?.index.extension(b"REUC").is_some()
+    {
+        return Err(Error::refused("filter-branch with resolve-undo"));
+    }
     let empty = hash_object::<H>(ObjectKind::Tree, b"")?;
-    let mut mapped = HashMap::<Id<H>, Option<(Id<H>, Id<H>)>>::new();
+    let mut mapped = state::Map::<H>::new();
+    let mut previous = None;
+    if let Some(name) = filter.state {
+        let resolved = refs.resolve(name)?;
+        if resolved.name != name.as_bytes()
+            || targets.iter().any(|(key, _, _)| key == &resolved.name)
+            || refs.resolve(RefName::new(b"HEAD")?)?.name == resolved.name
+        {
+            return Err(Error::invalid("state branch overlaps target"));
+        }
+        previous = resolved.id;
+        if let Some(id) = previous {
+            mapped = state::load(&objects, id)?;
+        }
+    }
     let mut pending = Vec::new();
     let mut raw = Vec::new();
     let mut progress = Vec::new();
     let start = Instant::now();
-    let mut next = 0usize;
-    let mut timing = String::new();
-    for (i, &id) in ids.iter().enumerate() {
+    let mut samples = Vec::new();
+    let scratch = if filter.scripts.is_empty() {
+        None
+    } else {
+        for id in &ids {
+            objects.read(id, &mut raw)?;
+            check_commit(&Commit::<H>::parse(&raw)?)?;
+        }
+        let dir = Claimed::scratch(ctx.repo.layout.worktree.as_deref())?;
+        crate::effects::bootstrap::directory(&dir.path().join("map"))?;
+        for (from, pair) in &mapped {
+            let bytes = pair.map_or_else(String::new, |(to, _)| format!("{to}\n"));
+            crate::effects::bootstrap::write_new(&dir.path().join("map").join(from.to_string()), bytes.as_bytes())?;
+        }
+        Some(dir)
+    };
+    for &id in &ids {
+        if mapped.contains_key(&id) {
+            samples.push((id, start.elapsed().as_secs()));
+            continue;
+        }
         if objects.read(&id, &mut raw)? != ObjectKind::Commit {
             return Err(Error::corrupt("non-commit in history"));
         }
         let commit = Commit::<H>::parse(&raw)?;
-        if commit
-            .headers()
-            .any(|h| ![b"tree".as_slice(), b"parent", b"author", b"committer"].iter().any(|key| h.value(key).is_some()))
-            || commit.message().contains(&0)
-        {
-            return Err(Error::refused("filter-branch: nonstandard commit headers or NUL in message"));
-        }
+        check_commit(&commit)?;
         let parents = commit.parents().collect::<Vec<_>>();
         let mut updated = Vec::new();
         for parent in &parents {
-            if let Some(pair) =
-                *mapped.get(parent).ok_or_else(|| Error::refused("filter-branch: incomplete history"))?
+            let prior = match mapped.get(parent) {
+                Some(value) => *value,
+                None if !negative.is_empty() => {
+                    Some((*parent, crate::revision::tree(&objects, *parent, &mut Vec::new())?))
+                }
+                None => return Err(Error::refused("filter-branch: incomplete history")),
+            };
+            if let Some(pair) = prior
                 && !updated.contains(&pair)
             {
                 updated.push(pair);
             }
         }
-        let tree = commit.tree;
-        let result = if filter.prune && updated.is_empty() && tree == empty {
+        let mut tree = commit.tree;
+        if let Some(path) = filter.subdir {
+            let mut buf = Vec::new();
+            for part in path.split(|&b| b == b'/') {
+                if objects.read(&tree, &mut buf)? != ObjectKind::Tree {
+                    return Err(Error::corrupt("expected directory tree"));
+                }
+                let child = fori_diff::TreeIter::<H>::new(&buf)
+                    .find(|e| e.as_ref().is_ok_and(|e| e.name == part) || e.is_err())
+                    .transpose()?;
+                let Some(child) = child.filter(|e| e.item.mode == 0o040000) else {
+                    tree = empty;
+                    break;
+                };
+                tree = child.item.id;
+            }
+        }
+        if filter.subdir.is_some() {
+            if let Some(&same) = updated.iter().find(|pair| pair.1 == tree) {
+                mapped.insert(id, Some(same));
+                continue;
+            }
+            if updated.is_empty() && tree == empty {
+                mapped.insert(id, None);
+                continue;
+            }
+        }
+        let prune = filter.prune;
+        let result = if let Some(dir) = &scratch {
+            let new = filter.apply(ctx, dir, id, &commit, &updated)?;
+            if let Some(new) = new {
+                if objects.read(&new, &mut raw)? != ObjectKind::Commit {
+                    return Err(Error::invalid("expected filtered commit"));
+                }
+                Some((new, Commit::<H>::parse(&raw)?.tree))
+            } else {
+                None
+            }
+        } else if prune && updated.is_empty() && tree == empty {
             None
-        } else if filter.prune
+        } else if prune
             && let [pair] = updated.as_slice()
             && pair.1 == tree
         {
             Some(*pair)
-        } else if parents.iter().copied().eq(updated.iter().map(|pair| pair.0)) {
+        } else if tree == commit.tree
+            && commit.signatures().next().is_none()
+            && parents.iter().copied().eq(updated.iter().map(|pair| pair.0))
+        {
             Some((id, tree))
         } else {
-            let begin = commit
-                .headers()
-                .find(|h| h.value(b"author").is_some())
-                .ok_or_else(|| Error::corrupt("missing author"))?
-                .range
-                .start;
-            let mut bytes = format!("tree {tree}\n").into_bytes();
-            for (parent, _) in updated {
-                bytes.extend_from_slice(format!("parent {parent}\n").as_bytes());
-            }
-            bytes.extend_from_slice(raw.get(begin..).ok_or_else(|| Error::corrupt("commit headers"))?);
+            let ident = |key: &[u8]| {
+                commit.headers().find_map(|h| h.value(key)).ok_or_else(|| Error::corrupt("missing identity"))
+            };
+            let parents = updated.into_iter().map(|p| p.0).collect::<Vec<_>>();
+            let bytes =
+                fori_history::encode_commit(tree, &parents, ident(b"author")?, ident(b"committer")?, commit.message());
             let new = hash_object::<H>(ObjectKind::Commit, &bytes)?;
             pending.push(bytes);
             Some((new, tree))
         };
         mapped.insert(id, result);
+        samples.push((id, start.elapsed().as_secs()));
+    }
+    let mut next = 0usize;
+    let mut timing = String::new();
+    for (i, &(id, elapsed)) in samples.iter().enumerate() {
         let n = i + 1;
         if n > next {
-            let elapsed = start.elapsed().as_secs();
-            let left = (ids.len() - n) as u64;
+            let left = (samples.len() - n) as u64;
             let remain = left.saturating_mul(elapsed) / (n as u64);
             next = if elapsed == 0 { n } else { n.saturating_add(n / usize::try_from(elapsed).unwrap_or(usize::MAX)) };
-            timing = format!("({n}/{}) ({elapsed} seconds passed, remaining {remain} predicted)", ids.len());
+            timing = format!("({n}/{}) ({elapsed} seconds passed, remaining {remain} predicted)", samples.len());
         }
         progress.extend_from_slice(format!("\rRewrite {id} {timing}    ").as_bytes());
     }
     progress.push(b'\n');
-    let (new, _) = mapped
-        .get(&old)
-        .copied()
-        .flatten()
-        .ok_or_else(|| Error::refused("filter-branch --prune-empty would delete the branch"))?;
+    let head = refs.resolve(RefName::new(b"HEAD")?)?.name;
+    let mut checkout = false;
     let mut edits = Vec::new();
-    if new != old {
+    for (key, id) in &obsolete {
         edits.push(Edit {
-            name: branch,
-            change: Change::Set(new),
-            expected: Expected::Id(old),
+            name: RefName::qualified(key)?,
+            change: Change::Delete,
+            expected: Expected::Id(*id),
             follow: Follow::NoDeref,
-            message: b"filter-branch: rewrite",
+            message: b"",
+        });
+    }
+    for (name, backup, old) in &targets {
+        let new = mapped.get(old).ok_or_else(|| Error::corrupt("missing rewrite"))?.map(|p| p.0);
+        let label = String::from_utf8_lossy(name);
+        if new == Some(*old) {
+            eprintln!("WARNING: Ref '{label}' is unchanged");
+            continue;
+        }
+        if new.is_none() && (*name == head || filter.subdir.is_some() || !filter.prune) {
+            return Err(Error::invalid("no commits remain for target"));
+        }
+        checkout |= *name == head;
+        let action = if new.is_some() { "rewritten" } else { "deleted" };
+        writeln!(progress, "Ref '{label}' was {action}").map_err(output_error)?;
+        edits.push(Edit {
+            name: RefName::qualified(name)?,
+            change: new.map_or(Change::Delete, Change::Set),
+            expected: Expected::Id(*old),
+            follow: Follow::NoDeref,
+            message: if new.is_some() { b"filter-branch: rewrite" } else { b"filter-branch: delete" },
         });
         edits.push(Edit {
-            name: backup,
-            change: Change::Set(old),
-            expected: existing.map_or(Expected::Missing, Expected::Id),
+            name: RefName::qualified(backup)?,
+            change: Change::Set(*old),
+            expected: Expected::Missing,
             follow: Follow::NoDeref,
             message: b"filter-branch: backup",
         });
-    } else if let Some(previous) = existing {
+    }
+    let tags = if let Some(script) = filter.tags {
+        tags::rewrite(ctx, &*refs, &objects, script, &mapped, &mut progress)?
+    } else {
+        Default::default()
+    };
+    for (key, id) in &tags {
+        let name = RefName::qualified(key)?;
+        let expected = refs.resolve(name)?.id.map_or(Expected::Missing, Expected::Id);
+        edits.push(Edit { name, change: Change::Set(*id), expected, follow: Follow::NoDeref, message: b"" });
+    }
+    if let Some(name) = filter.state {
+        let id = state::save(ctx, &objects, previous, &mapped)?;
         edits.push(Edit {
-            name: backup,
-            change: Change::Delete,
-            expected: Expected::Id(previous),
+            name,
+            change: Change::Set(id),
+            expected: previous.map_or(Expected::Missing, Expected::Id),
             follow: Follow::NoDeref,
             message: b"",
         });
@@ -318,21 +577,22 @@ fn rewrite<H: HashKind>(ctx: &mut Context<'_>, filter: Filter<'_>) -> Result<Exi
         // observable through reference-transaction hooks and log tables.
         // Do not overwrite a concurrently created backup or roll back a
         // branch another writer may already have advanced.
-        for (step, edit) in edits.iter().enumerate() {
+        for edit in &edits {
             if let Err(err) = refs::publish_as(ctx, &*refs, std::slice::from_ref(edit), &actor) {
-                if step != 0 {
-                    eprintln!("Branch rewritten, but backup of original commit {old} failed.");
+                if edit.message == b"filter-branch: backup" {
+                    eprintln!("Branch rewritten, but backup failed.");
                 }
                 return Err(err);
             }
         }
     }
-    ctx.out.write_all(&progress).map_err(output_error)?;
-    let name = String::from_utf8_lossy(&name);
-    if new == old {
-        eprintln!("WARNING: Ref '{name}' is unchanged");
-    } else {
-        ctx.line(format!("Ref '{name}' was rewritten").as_bytes())?;
+    if (scratch.is_some() || filter.subdir.is_some()) && checkout && ctx.repo.layout.worktree.is_some() {
+        let args = ["-u", "-m", "HEAD"].map(OsString::from);
+        let status = crate::read_tree::run(ctx, &args)?;
+        if status != ExitStatus::Success {
+            return Ok(status);
+        }
     }
+    ctx.out.write_all(&progress).map_err(output_error)?;
     Ok(ExitStatus::Success)
 }

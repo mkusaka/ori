@@ -10,7 +10,8 @@ use fori_repo::{Attribute, Attributes};
 use std::{
     ffi::{OsStr, OsString},
     io::Write,
-    os::unix::ffi::OsStrExt,
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    process::Command,
 };
 
 struct Entry<H: HashKind> {
@@ -36,12 +37,20 @@ enum Kind {
     Gzip,
     Zip,
 }
+enum Extra<'a> {
+    File(&'a [u8], &'a [u8]),
+    Virtual(&'a [u8]),
+}
+
 struct Options<'a> {
+    extra: Vec<Extra<'a>>,
+    worktree: bool,
+    filter: Option<Vec<u8>>,
     kind: Kind,
     prefix: &'a [u8],
     output: Option<&'a OsStr>,
     level: i32,
-    paths: Vec<&'a [u8]>,
+    paths: Vec<OsString>,
     time: Option<u64>,
     verbose: bool,
 }
@@ -78,6 +87,9 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     }
     let mut opts = Options {
         kind: Kind::Tar,
+        extra: Vec::new(),
+        worktree: false,
+        filter: None,
         level: -1,
         prefix: b"",
         output: None,
@@ -95,12 +107,26 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             b"-v" | b"--verbose" => opts.verbose = true,
             b"--end-of-options" if listing && args.len() == 0 => break,
             b"--" => {
-                opts.paths.extend(args.map(|s| s.as_bytes()));
+                opts.paths.extend(args.cloned());
                 break;
             }
             b"-o" | b"--output" => {
                 opts.output = Some(args.next().ok_or_else(|| Error::invalid("missing archive path"))?.as_os_str())
             }
+            b"--worktree-attributes" => opts.worktree = true,
+            b"--no-worktree-attributes" => opts.worktree = false,
+            b"--no-add-file" | b"--no-add-virtual-file" => opts.extra.clear(),
+            b"--add-file" | b"--add-virtual-file" => {
+                let value = args.next().ok_or_else(|| Error::invalid("missing archive file"))?.as_bytes();
+                opts.extra.push(if arg == "--add-file" {
+                    Extra::File(opts.prefix, value)
+                } else {
+                    Extra::Virtual(value)
+                });
+            }
+            s if let Some(value) = s.strip_prefix(b"--add-file=") => opts.extra.push(Extra::File(opts.prefix, value)),
+            s if let Some(value) = s.strip_prefix(b"--add-virtual-file=") => opts.extra.push(Extra::Virtual(value)),
+            b"--prefix" => opts.prefix = args.next().ok_or_else(|| Error::invalid("missing prefix"))?.as_bytes(),
             b"--format" => fmt = Some(args.next().ok_or_else(|| Error::invalid("missing archive format"))?.as_bytes()),
             [b'-', n @ b'0'..=b'9'] => opts.level = i32::from(*n - b'0'),
             s if let Some(f) = s.strip_prefix(b"--format=") => fmt = Some(f),
@@ -109,7 +135,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
             s if let Some(t) = s.strip_prefix(b"--mtime=") => opts.time = Some(mtime(t)?),
             [b'-', ..] => return Err(Error::unsupported("archive option")),
             name if tree.is_none() => tree = Some(name),
-            path => opts.paths.push(path),
+            _ => opts.paths.push(arg.clone()),
         }
     }
     if listing {
@@ -123,24 +149,25 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
     };
     let out = opts.output.map(OsStrExt::as_bytes).unwrap_or_default();
     // Unrelated tar filters do not change a built-in archive format.
-    let custom = ctx.repo.config.entries().any(|(_, key, _)| {
-        let Some(key) = key.strip_prefix(b"tar.") else { return false };
+    for (_, key, value) in ctx.repo.config.entries() {
+        let Some(key) = key.strip_prefix(b"tar.") else { continue };
         if key.ends_with(b".remote") {
-            return false;
+            continue;
         }
-        let Some(name) = key.strip_suffix(b".command") else { return true };
-        match fmt {
-            Some(format) => name == format,
-            None => out.strip_suffix(name).is_some_and(|stem| stem.ends_with(b".")),
+        let Some(name) = key.strip_suffix(b".command") else { return Err(Error::unsupported("archive settings")) };
+        if fmt.map_or_else(|| out.strip_suffix(name).is_some_and(|stem| stem.ends_with(b".")), |format| name == format)
+        {
+            opts.filter =
+                Some(value.filter(|v| !v.is_empty()).ok_or_else(|| Error::invalid("empty tar filter"))?.to_vec());
         }
-    });
+    }
     if !ctx.repo.layout.prefix.is_empty()
-        || custom
         || ctx.repo.config.get("core.autocrlf").is_some_and(|v| !v.eq_ignore_ascii_case(b"false"))
     {
         return Err(Error::unsupported("archive settings"));
     }
     opts.kind = match fmt {
+        _ if opts.filter.is_some() => Kind::Tar,
         Some(b"zip") => Kind::Zip,
         Some(b"tgz" | b"tar.gz") => Kind::Gzip,
         Some(b"tar") => Kind::Tar,
@@ -149,18 +176,11 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
         None => Kind::Tar,
         _ => return Err(Error::unsupported("archive format")),
     };
-    if opts.level >= 0 && opts.kind == Kind::Tar {
+    if opts.level >= 0 && opts.kind == Kind::Tar && opts.filter.is_none() {
         return Err(Error::invalid("tar compression level"));
     }
     if !opts.prefix.is_empty() {
         RepoPath::new(opts.prefix.strip_suffix(b"/").unwrap_or(opts.prefix))?;
-    }
-    for path in &mut opts.paths {
-        *path = path.strip_suffix(b"/").unwrap_or(path);
-        if path.iter().any(|c| b"*?[:".contains(c)) {
-            return Err(Error::unsupported("archive pathspec"));
-        }
-        RepoPath::new(path)?;
     }
     match ctx.repo.layout.format {
         Format::Sha1 => generate::<Sha1>(ctx, tree, opts),
@@ -204,8 +224,39 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
     let time = opts.time.unwrap_or(time);
     let commit = origin.as_ref().map(|entry| entry.id);
     let mut filtered = Vec::new();
-    let mut entries =
-        collect(&objects, tree, &opts, &ctx.repo.config, Attributes::open(&ctx.repo)?, origin.as_ref(), &mut filtered)?;
+    let mut entries = collect(ctx, &objects, tree, &opts, origin.as_ref(), &mut filtered)?;
+    for extra in &opts.extra {
+        let (name, mode, data) = match *extra {
+            Extra::File(prefix, file) => {
+                let path = ctx.cwd.join(OsStr::from_bytes(file));
+                let meta = path.metadata().map_err(|e| Error::io("stat archive file", &path, e))?;
+                if !meta.is_file() {
+                    return Err(Error::invalid("archive input is not a regular file"));
+                }
+                let base = path.file_name().ok_or_else(|| Error::invalid("missing archive filename"))?;
+                let data = std::fs::read(&path).map_err(|e| Error::io("read archive file", &path, e))?;
+                (
+                    [prefix, base.as_bytes()].concat(),
+                    if meta.permissions().mode() & 0o100 != 0 { 0o100755 } else { 0o100644 },
+                    data,
+                )
+            }
+            Extra::Virtual(spec) => {
+                let mut name = Vec::new();
+                let bad = || Error::invalid("invalid virtual file specification");
+                let tail = if spec.starts_with(b"\"") {
+                    fori_core::unquote_into(spec, &mut name).ok_or_else(bad)?
+                } else {
+                    let (path, tail) = spec.split_at(spec.iter().position(|&c| c == b':').ok_or_else(bad)?);
+                    name.extend_from_slice(path);
+                    tail
+                };
+                (name, 0o100644, tail.strip_prefix(b":").ok_or_else(bad)?.to_vec())
+            }
+        };
+        RepoPath::new(&name)?;
+        entries.push(Entry { id: Id::null(), mode, binary: None, name, data });
+    }
     // Filters are observable. Finish attribute/pathspec preflight for the
     // entire tree before starting the first process or opening the output.
     if !filtered.is_empty() {
@@ -231,6 +282,22 @@ fn generate<H: HashKind>(ctx: &mut Context<'_>, name: &[u8], opts: Options<'_>) 
         Kind::Zip => zip::encode(&entries, commit, time, opts.level)?,
         Kind::Tar => tar::encode(&entries, commit, time, 2)?,
         Kind::Gzip => zip::gzip(&tar::encode(&entries, commit, time, 2)?, opts.level)?,
+    };
+    let output = if let Some(mut script) = opts.filter {
+        if opts.level >= 0 {
+            script.extend_from_slice(format!(" -{}", opts.level).as_bytes());
+        }
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&ctx.cwd).arg("-c").arg(OsStr::from_bytes(&script));
+        fori_core::child::prepare_path(&mut cmd);
+        let result = fori_core::child::capture(cmd, &output)?;
+        std::io::stderr().write_all(&result.stderr).map_err(output_error)?;
+        if !result.status.success() {
+            return Err(Error::invalid("archive filter failed"));
+        }
+        result.stdout
+    } else {
+        output
     };
     if opts.verbose {
         for e in &entries {
@@ -266,21 +333,33 @@ fn mtime(raw: &[u8]) -> Result<u64> {
         fori_repo::parse_date(std::str::from_utf8(raw).map_err(|_| unsupported())?).map_err(|_| unsupported())?;
     date.split_once(' ').and_then(|(s, _)| s.parse().ok()).ok_or_else(unsupported)
 }
-fn within(path: &[u8], dir: &[u8]) -> bool {
-    path == dir || path.strip_prefix(dir).is_some_and(|tail| tail.starts_with(b"/"))
-}
 fn collect<H: HashKind>(
+    ctx: &Context<'_>,
     objects: &ObjectStore<H>,
     root: Id<H>,
     opts: &Options<'_>,
-    config: &fori_repo::Config,
-    mut attrs: Attributes,
     origin: Option<&pretty::Entry<'_, H>>,
     filtered: &mut Vec<(usize, Vec<u8>)>,
 ) -> Result<Vec<Entry<H>>> {
     let mut out = Vec::new();
     let mut todo = vec![Some((Vec::new(), Item { mode: 0o040000, id: root }))];
-    let mut found = vec![false; opts.paths.len()];
+    let config = &ctx.repo.config;
+    let paths = fori_repo::Pathspec::parse(b"", &opts.paths)?;
+    if paths.needs_attributes() {
+        return Err(Error::unsupported("archive attribute pathspec"));
+    }
+    let mut found = paths.exclusions();
+    let mut attrs = Attributes::open(&ctx.repo)?;
+    let index = (opts.worktree && ctx.repo.layout.worktree.is_some())
+        .then(|| crate::stage::Snapshot::<H>::read(&ctx.repo.layout.index_file))
+        .transpose()?;
+    let mut cleaner = index
+        .as_ref()
+        .map(|index| {
+            fori_work::Cleaner::with_blobs(&ctx.repo, &index.index, |id, buf| objects.read(id, buf).map(|_| ()))
+        })
+        .transpose()?;
+    let mut described = false;
     let mut reader = objects.reader();
     let mut tree = Vec::new();
     let mut attribute_data = Vec::new();
@@ -306,16 +385,8 @@ fn collect<H: HashKind>(
         let mut binary = None;
         if !path.is_empty() {
             RepoPath::new(&path)?;
-            let mut keep = opts.paths.is_empty();
-            for (&want, hit) in opts.paths.iter().zip(&mut found) {
-                if within(&path, want) {
-                    *hit = true;
-                    keep = true;
-                } else if dir && within(want, &path) {
-                    keep = true;
-                }
-            }
-            if !keep {
+            paths.mark_matches(&path, None, &mut found)?;
+            if item.mode != 0o040000 && !paths.matches(&path, None)? {
                 continue;
             }
             // Git flushes queued directories before checking export-ignore on a leaf.
@@ -324,7 +395,10 @@ fn collect<H: HashKind>(
             {
                 *parent = true;
             }
-            let a = attrs.query(&path, dir);
+            let a = match &mut cleaner {
+                Some(cleaner) => cleaner.attributes(&path, dir)?,
+                None => attrs.query(&path, dir),
+            };
             if matches!(a.get(b"export-ignore"), Attribute::Set) {
                 continue;
             }
@@ -399,7 +473,7 @@ fn collect<H: HashKind>(
                 && item.mode != 0o120000
                 && let Some(entry) = origin
             {
-                data = expand(&data, entry)?;
+                data = expand(ctx, &data, entry, &mut described)?;
             }
         }
         if path.is_empty() && !opts.prefix.ends_with(b"/") {
@@ -422,7 +496,12 @@ fn collect<H: HashKind>(
     }
     Ok(out)
 }
-fn expand<H: HashKind>(mut data: &[u8], entry: &pretty::Entry<'_, H>) -> Result<Vec<u8>> {
+fn expand<H: HashKind>(
+    ctx: &Context<'_>,
+    mut data: &[u8],
+    entry: &pretty::Entry<'_, H>,
+    described: &mut bool,
+) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     while let Some(pos) = data.windows(8).position(|p| p == b"$Format:") {
         let (plain, tail) = data.split_at(pos);
@@ -437,7 +516,15 @@ fn expand<H: HashKind>(mut data: &[u8], entry: &pretty::Entry<'_, H>) -> Result<
             return Err(Error::unsupported("archive decorations"));
         }
         out.extend_from_slice(plain);
-        let fmt = pretty::Format { style: [b"format:", pattern].concat(), ..Default::default() };
+        let mut fmt = pretty::Format { style: [b"format:", pattern].concat(), ..Default::default() };
+        if pattern.windows(11).any(|s| s == b"%(describe)") {
+            let mut value = Vec::new();
+            if !*described && let Some(mut desc) = crate::describe::Description::prepare(ctx, entry.store, pattern)? {
+                desc.render(entry.store, entry.id, &mut value)?;
+                *described = true;
+            }
+            fmt.description = Some(value);
+        }
         entry.render(&fmt, &mut out)?;
         data = next.strip_prefix(b"$").unwrap_or_default();
     }

@@ -218,6 +218,34 @@ def resolved_filter_branch(r):
     yield step(*cmd)
 
 
+def shell_filter(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    yield step('filter-branch', '--env-filter', 'GIT_AUTHOR_NAME=Changed',
+               '--parent-filter', 'cat', '--msg-filter', 'cat; echo rewritten',
+               '--commit-filter', 'git commit-tree "$@"', 'HEAD')
+    yield step('filter-branch', '-f', '--tree-filter', 'echo extra >added',
+               '--index-filter', 'git rm -q --cached added', 'HEAD')
+    yield step('log', '-1', '--format=%an %B')
+
+
+def filter_refs(r):
+    seed(r)
+    r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
+    r.write('part/data', b'one\n')
+    r.setup('add', 'part')
+    r.setup('commit', '-qm', 'part')
+    r.setup('branch', 'side')
+    r.setup('tag', '-m', 'note', 'label')
+    yield step('filter-branch', '--tag-name-filter', 'sed s/label/renamed/', 'HEAD')
+    yield step('cat-file', 'tag', 'renamed')
+    yield step('filter-branch', '-f', '--subdirectory-filter', 'part', 'side', 'main')
+    yield step('rev-parse', 'side', 'main', 'refs/original/refs/heads/side')
+    yield step('filter-branch', '-f', '--state-branch', 'refs/state', '--msg-filter', 'cat', 'main')
+    yield step('show', 'refs/state:filter.map')
+    yield step('filter-branch', '-f', '--state-branch', 'refs/state', '--msg-filter', 'exit 1', 'main')
+
+
 def prune_empty(r):
     seed(r)
     r.env['FILTER_BRANCH_SQUELCH_WARNING'] = '1'
@@ -288,7 +316,7 @@ def elapsed_time(r, args, data):
     return re.sub(sample, rb'(sample/\2) (elapsed)', data)
 
 
-prune_empty.observe = elapsed_time
+filter_refs.observe = shell_filter.observe = prune_empty.observe = elapsed_time
 resolved_filter_branch.observe = elapsed_time
 
 
@@ -345,6 +373,8 @@ cases = {'ordinary.suppress-patch': suppress_patch,
          'ordinary.resolved-filter-branch': resolved_filter_branch,
          'ordinary.dirty-filter-branch': dirty_filter_branch,
          'ordinary.filter-branch': prune_empty,
+         'ordinary.shell-filter': shell_filter,
+         'ordinary.filter-refs': filter_refs,
          'ordinary.quilt': quilt, 'ordinary.pack-redundant': redundant,
          'ordinary.stash-show': stash_show, 'ordinary.clean': interactive_clean,
          'ordinary.clone-reference': clone_reference, 'ordinary.reset-unborn': unborn,

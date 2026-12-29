@@ -24,11 +24,16 @@ pub(super) enum CommitSignatures {
     Strip,
     WarnStrip,
     Abort,
+    StripInvalid,
+    AbortInvalid,
+    SignInvalid(Vec<u8>),
 }
 
 #[derive(Default)]
 pub(super) struct Options {
     pub signatures: CommitSignatures,
+    pub tag_signatures: CommitSignatures,
+    pub submodules: std::collections::BTreeMap<Vec<u8>, [Option<PathBuf>; 2]>,
     allow_unsafe_features: bool,
     pub force: bool,
     pub done: bool,
@@ -175,16 +180,37 @@ impl Options {
             (b"relative-marks", None) => self.relative = true,
             (b"no-relative-marks", None) => self.relative = false,
             (b"alias" | b"cat-blob" | b"ls" | b"get-mark" | b"notes", None) if !trusted => (),
-            (b"signed-tags", Some(b"verbatim")) => (),
-            (b"signed-commits", Some(mode)) => {
-                self.signatures = match mode {
+            (b"rewrite-submodules-from" | b"rewrite-submodules-to", Some(spec)) => {
+                let bad = || Error::invalid("expected submodule name:filename");
+                let mut fields = spec.splitn(2, |&c| c == b':');
+                let name = fields.next().filter(|s| !s.is_empty()).ok_or_else(bad)?;
+                let file = fields.next().filter(|s| !s.is_empty()).ok_or_else(bad)?;
+                let path =
+                    if self.relative { ctx.repo.layout.git_dir.join("info/fast-import") } else { ctx.cwd.clone() };
+                let pair = self.submodules.entry(name.to_vec()).or_default();
+                let slot = pair.get_mut(usize::from(key == b"rewrite-submodules-to")).ok_or_else(bad)?;
+                *slot = Some(path.join(OsStr::from_bytes(file)));
+            }
+            (b"signed-commits" | b"signed-tags", Some(mode)) => {
+                let policy = match mode {
                     b"verbatim" => CommitSignatures::Verbatim,
                     b"warn-verbatim" => CommitSignatures::WarnVerbatim,
                     b"strip" => CommitSignatures::Strip,
                     b"warn-strip" => CommitSignatures::WarnStrip,
                     b"abort" => CommitSignatures::Abort,
-                    _ => return Err(Error::unsupported("fast-import signed commit policy")),
+                    b"strip-if-invalid" => CommitSignatures::StripInvalid,
+                    b"abort-if-invalid" => CommitSignatures::AbortInvalid,
+                    b"sign-if-invalid" if trusted => CommitSignatures::SignInvalid(Vec::new()),
+                    s if trusted && let Some(key) = s.strip_prefix(b"sign-if-invalid=") => {
+                        CommitSignatures::SignInvalid(key.to_vec())
+                    }
+                    _ => return Err(Error::unsupported("fast-import signature policy")),
                 };
+                if key == b"signed-tags" {
+                    self.tag_signatures = policy;
+                } else {
+                    self.signatures = policy;
+                }
             }
             (b"date-format", Some(format)) => {
                 self.date = match format {

@@ -32,6 +32,7 @@ pub(crate) fn run(ctx: &mut Context<'_>, args: &[OsString]) -> Result<ExitStatus
 struct Objects<'a, H: HashKind> {
     store: &'a ObjectStore<H>,
     pack: OpenPack<'a, H>,
+    stats: Statistics<H>,
     // Tree children finish before their parents, and the commit comes last.
     // All three can reuse the same serialization buffer.
     encoded: Vec<u8>,
@@ -78,9 +79,36 @@ struct Import<'a, H: HashKind> {
     notes: Option<(Id<H>, tree::Notes)>,
     tags: Vec<(Vec<u8>, Id<H>)>,
     marks: Marks<H>,
+    submodules: BTreeMap<Vec<u8>, Id<H>>,
     message: Vec<u8>,
     reply: Box<dyn Write>,
     failed: bool,
+}
+
+struct Statistics<H: HashKind> {
+    attempts: u64,
+    total: u64,
+    packs: u64,
+    loose_limit: usize,
+    loose: std::collections::BTreeSet<Id<H>>,
+}
+
+impl<H: HashKind> Statistics<H> {
+    fn record(&mut self, id: Id<H>) {
+        self.attempts += 1;
+        // Once the import exceeds the loose limit, the installed pack supplies its count.
+        if self.loose.len() <= self.loose_limit {
+            self.loose.insert(id);
+        }
+    }
+}
+
+#[test]
+fn count_duplicate_loose_objects() {
+    let mut stats = Statistics::<Sha1> { attempts: 0, total: 0, packs: 0, loose_limit: 1, loose: Default::default() };
+    stats.record(Id::null());
+    stats.record(Id::null());
+    assert_eq!((stats.attempts, stats.loose.len()), (2, 1));
 }
 
 fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Input<impl BufRead>) -> Result<ExitStatus> {
@@ -113,21 +141,29 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
             )
         }
     };
+    let submodules = Marks::submodules(&opts)?;
     let pack = store.open_pack(&opts.pack, opts.threshold)?;
+    let stats = Statistics {
+        attempts: 0,
+        total: 0,
+        packs: 0,
+        loose_limit: if opts.stats { opts.unpack_limit as usize } else { 0 },
+        loose: Default::default(),
+    };
     let mut state = Import {
         opts,
-        objects: Objects { store: &store, pack, encoded: Vec::new() },
+        objects: Objects { store: &store, pack, stats, encoded: Vec::new() },
         message: Vec::new(),
         branches: BTreeMap::new(),
         serial: 0,
         hot: None,
         notes: None,
         tags: Vec::new(),
+        submodules,
         marks,
         reply,
         failed: false,
     };
-    let (mut blobs, mut commits, mut tags) = (0u64, 0u64, 0u64);
     loop {
         let Some(line) = input.next()? else {
             if state.opts.done {
@@ -155,7 +191,6 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
             b"blob" => {
                 let mark = optional_mark(&mut input)?;
                 let id = state.blob(&mut input)?;
-                blobs += 1;
                 if let Some(mark) = mark {
                     state.marks.define(&mark, id)?;
                 }
@@ -163,12 +198,10 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
             _ if line.starts_with(b"commit ") => {
                 let name = branch_name(line.strip_prefix(b"commit ").unwrap_or_default())?;
                 state.commit(ctx, &mut input, name)?;
-                commits += 1;
             }
             _ if line.starts_with(b"tag ") => {
                 let name = line.strip_prefix(b"tag ").unwrap_or_default().to_vec();
                 state.tag(ctx, &mut input, &name)?;
-                tags += 1;
             }
             _ if line.starts_with(b"reset ") => {
                 let name = branch_name(line.strip_prefix(b"reset ").unwrap_or_default())?;
@@ -207,16 +240,20 @@ fn import<H: HashKind>(ctx: &mut Context<'_>, args: &[OsString], mut input: Inpu
     }
     state.checkpoint(ctx)?;
     if state.opts.stats {
-        eprintln!("fast-import statistics:\nStream commands: {blobs} blobs, {commits} commits, {tags} tags");
+        let stats = &state.objects.stats;
+        eprintln!(
+            "fast-import statistics:\nTotal objects:   {:10} ({:10} duplicates)\nPackfiles:       {:10}",
+            stats.total,
+            stats.attempts.saturating_sub(stats.total),
+            stats.packs
+        );
     }
     Ok(if state.failed { ExitStatus::Failure } else { ExitStatus::Success })
 }
 
 fn branch_name(name: &[u8]) -> Result<Vec<u8>> {
     let reference = RefName::new(name)?;
-    // A temporary tag is a one-level ref, not an arbitrary metadata path.
-    let temporary_tag = name.ends_with(b"_TAG") && name.iter().all(|c| c.is_ascii_uppercase() || *c == b'_');
-    if !name.starts_with(b"refs/") && !reference.is_root() && !temporary_tag {
+    if !name.starts_with(b"refs/") && !reference.is_root() && !reference.is_branch_slot() {
         return Err(Error::invalid("expected a full reference name"));
     }
     Ok(name.to_vec())
@@ -248,7 +285,9 @@ impl<H: HashKind> Import<'_, H> {
         self.branches.insert(name, Branch { tip, order });
     }
     fn blob(&mut self, input: &mut Input<impl BufRead>) -> Result<Id<H>> {
-        input.data(|size, body| self.objects.pack.append_reader(ObjectKind::Blob, size, body))
+        let id = input.data(|size, body| self.objects.pack.append_reader(ObjectKind::Blob, size, body))?;
+        self.objects.stats.record(id);
+        Ok(id)
     }
     fn resolve(&self, ctx: &Context<'_>, token: &[u8]) -> Result<Id<H>> {
         if token.starts_with(b":") {
@@ -292,7 +331,15 @@ impl<H: HashKind> Import<'_, H> {
     fn checkpoint(&mut self, ctx: &Context<'_>) -> Result<()> {
         let next = self.objects.store.open_pack(&self.opts.pack, self.opts.threshold)?;
         let pack = std::mem::replace(&mut self.objects.pack, next);
-        let _installed = pack.finish_import(&self.opts.install, self.opts.unpack_limit)?;
+        let installed = pack.finish_import(&self.opts.install, self.opts.unpack_limit)?;
+        let stats = &mut self.objects.stats;
+        if let Some(pack) = &installed {
+            stats.total += u64::from(pack.count);
+            stats.packs += 1;
+        } else {
+            stats.total += stats.loose.len() as u64;
+        }
+        stats.loose.clear();
         let refs = refs::store::<H>(ctx)?;
         let mut history = ranges::history(ctx, self.objects.store)?;
         let mut branches: Vec<_> = self.branches.iter().collect();

@@ -179,20 +179,32 @@ impl<'a, H: HashKind> Transaction<'a, H> {
     }
 }
 
-// A one-level symbolic reference need not be enumerated as a root ref.
-// Keep extra names in REF and HEAD namespaces; arbitrary one-level writes
-// could alias repository metadata on a case-insensitive volume.
 pub(crate) fn writable(name: RefName<'_>) -> bool {
-    let bytes = name.as_bytes();
-    name.is_root()
-        || bytes.starts_with(b"refs/")
-        || (!name.is_pseudo()
-            && !matches!(bytes, b"REFS" | b"REFTABLE")
-            && bytes.iter().all(|c| c.is_ascii_uppercase() || *c == b'_')
-            && (bytes.ends_with(b"HEAD") || bytes.ends_with(b"_TAG") || bytes.windows(3).any(|w| w == b"REF")))
-        || (bytes.starts_with(b"ref")
-            && !matches!(bytes, b"refs" | b"reftable")
-            && bytes.iter().all(u8::is_ascii_lowercase))
+    name.is_root() || name.as_bytes().starts_with(b"refs/") || name.is_branch_slot()
+}
+
+#[test]
+fn branch_slots_exclude_repository_state() -> Result<()> {
+    for key in ["main", "side.2", "topic+1", "TEMP_TAG"] {
+        assert!(writable(RefName::new(key.as_bytes())?));
+    }
+    for key in [
+        "config",
+        "CONFIG.worktree",
+        "index",
+        "sharedindex.abc",
+        "packed-refs",
+        "MERGE_MSG",
+        "hooks",
+        "objects",
+        "refs",
+        "reftable",
+        "index.LOCK",
+        "logs/tip",
+    ] {
+        assert!(!writable(RefName::new(key.as_bytes())?));
+    }
+    Ok(())
 }
 
 pub(crate) fn locked_mismatch<H: HashKind>(

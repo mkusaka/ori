@@ -50,6 +50,7 @@ pub(super) fn run(
     let mut end = false;
     let mut forwarded = Vec::new();
     let mut format = false;
+    let mut local_file = false;
     while let Some(arg) = args.next() {
         let s = arg.as_bytes();
         if !end {
@@ -71,7 +72,18 @@ pub(super) fn run(
                     continue;
                 }
                 s if s.starts_with(b"--format=") => format = true,
-                b"--" => end = true,
+                b"--" | b"--end-of-options" => end = true,
+                b"--add-file" => {
+                    args.next().ok_or_else(|| Error::invalid("missing archive file"))?;
+                    local_file = true;
+                    continue;
+                }
+                s if s.starts_with(b"--add-file=") => {
+                    local_file = true;
+                    continue;
+                }
+                b"--no-add-file" | b"--no-add-virtual-file" => local_file = false,
+                s if s.starts_with(b"--add-virtual-file=") => (),
                 b"-v" | b"--verbose" | b"--list" | b"-l" | [b'-', b'0'..=b'9'] => (),
                 s if s.starts_with(b"--prefix=") || s.starts_with(b"--mtime=") => (),
                 [b'-', ..] => return Err(Error::unsupported("remote archive option")),
@@ -79,6 +91,10 @@ pub(super) fn run(
             }
         }
         forwarded.push(s);
+    }
+    if local_file {
+        eprintln!("remote: fatal: options '--add-file' and '--remote' cannot be used together");
+        return Ok(ExitStatus::Failure);
     }
     if !format && let Some(path) = output {
         if path.ends_with(b".zip") {

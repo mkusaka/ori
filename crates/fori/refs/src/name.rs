@@ -90,6 +90,76 @@ impl<'a> RefName<'a> {
         matches!(self.0, b"FETCH_HEAD" | b"MERGE_HEAD")
     }
 
+    /// One-level names share the filesystem namespace with repository state.
+    /// Restrict their alphabet and reserve metadata even on case-folding hosts.
+    pub fn is_branch_slot(self) -> bool {
+        if self.0.contains(&b'/') || !self.0.is_ascii() {
+            return false;
+        }
+        let lower = self.0.to_ascii_lowercase();
+        if lower.ends_with(b".lock") || lower.starts_with(b"fast_import_crash_") {
+            return false;
+        }
+        let stem = lower.split(|&c| c == b'.').next().unwrap_or_default();
+        !matches!(
+            stem,
+            b"head"
+                | b"config"
+                | b"description"
+                | b"index"
+                | b"sharedindex"
+                | b"sparse-checkout"
+                | b"gitk"
+                | b"fetch_head"
+                | b"merge_head"
+                | b"orig_head"
+                | b"rebase_head"
+                | b"cherry_pick_head"
+                | b"revert_head"
+                | b"shallow"
+                | b"packed-refs"
+                | b"refs"
+                | b"reftable"
+                | b"objects"
+                | b"logs"
+                | b"info"
+                | b"hooks"
+                | b"branches"
+                | b"remotes"
+                | b"modules"
+                | b"worktrees"
+                | b"worktree"
+                | b"commondir"
+                | b"gitdir"
+                | b"config-worktree"
+                | b"rr-cache"
+                | b"sequencer"
+                | b"rebase-apply"
+                | b"rebase-merge"
+                | b"auto_merge"
+                | b"merge_rerere"
+                | b"merge_rr"
+                | b"merge_msg"
+                | b"merge_mode"
+                | b"merge_autostash"
+                | b"merge_labels"
+                | b"commit_editmsg"
+                | b"squash_msg"
+                | b"tag_editmsg"
+                | b"edit_description"
+                | b"notes_merge_partial"
+                | b"notes_merge_ref"
+                | b"notes_merge_worktree"
+                | b"gc"
+                | b"maintenance"
+                | b"lost-found"
+                | b"svn"
+                | b"patch-ids"
+                | b"rewrite"
+        ) && !lower.ends_with(b"_head")
+            && !lower.starts_with(b"bisect_")
+    }
+
     pub fn is_root(self) -> bool {
         // Irregular root names from Git refs.c:is_root_ref.
         matches!(

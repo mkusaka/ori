@@ -96,10 +96,27 @@ def import_policy(r):
     # A fatal import creates a PID-named crash report, so compare abort on unsigned input here.
     yield step('fast-import', '--quiet', '--signed-commits=abort', data=(
         b'commit refs/heads/unsigned\ncommitter A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\ndone\n'))
+    yield step('fast-import', '--quiet', '--signed-commits=strip-if-invalid', data=(
+        b'commit refs/heads/conditional\ncommitter A <a@example.invalid> 1234567800 +0000\n'
+        b'gpgsig sha1 openpgp\ndata <<END\n-----BEGIN PGP SIGNATURE-----\ninvalid\n'
+        b'-----END PGP SIGNATURE-----\nEND\ndata 4\ntip\n\ndone\n'))
     for mode in ['strip', 'warn-strip', 'verbatim', 'warn-verbatim']:
         yield step('fast-import', '--quiet', '--signed-commits=' + mode, data=(
             b'commit refs/heads/' + mode.encode() + b'\ncommitter A <a@example.invalid> 1234567800 +0000\n'
             b'gpgsig sha1 ssh\ndata 4\nsig\n\ndata 4\ntip\n\ndone\n'))
+
+
+def import_gitlink(r):
+    old = r.setup('hash-object', '-w', '--stdin', data=b'old').strip()
+    new = r.setup('hash-object', '-w', '--stdin', data=b'new').strip()
+    r.write('from', b':12345 ' + old + b'\n')
+    r.write('to', b':12345 ' + new + b'\n')
+    yield step('fast-import', '--quiet', '--rewrite-submodules-from=sub:from',
+               '--rewrite-submodules-to=sub:to', data=(
+                   b'commit topic\ncommitter A <a@example.invalid> 1234567800 +0000\ndata 4\ntip\n\n'
+                   b'M 160000 ' + old + b' sub\n\ndone\n'))
+    yield step('rev-parse', 'topic:sub')
+    yield step('update-ref', 'another', 'topic')
 
 
 def import_identity(r):
@@ -414,6 +431,7 @@ def pairs(r):
 
 cases = {'streams.export-tagger': export_tagger, 'streams.modified': modified, 'streams.ingest': ingest,
          'streams.import-policy': import_policy,
+         'streams.gitlink': import_gitlink,
          'streams.import-identity': import_identity, 'streams.export-sources': export_sources,
          'streams.annotate': annotate, 'streams.pairs': pairs,
          'streams.checkpoint': checkpoint, 'streams.export': export, 'streams.branches': branches,

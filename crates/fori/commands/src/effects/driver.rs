@@ -12,6 +12,29 @@ use std::{
     process::Command,
 };
 
+#[derive(Debug)]
+struct DriverFailure(std::process::ExitStatus);
+
+impl std::fmt::Display for DriverFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "merge driver failed: {}", self.0)
+    }
+}
+impl std::error::Error for DriverFailure {}
+
+pub(crate) fn failed(error: &Error) -> bool {
+    matches!(error.reason(), fori_core::Reason::Io { source, .. }
+        if source.get_ref().is_some_and(|e| e.is::<DriverFailure>()))
+}
+
+#[test]
+fn signal_failure_is_typed() {
+    use std::os::unix::process::ExitStatusExt;
+    let status = std::process::ExitStatus::from_raw(15);
+    assert!(failed(&Error::io("driver", ".", std::io::Error::other(DriverFailure(status)))));
+    assert!(!failed(&Error::invalid("merge driver failed")));
+}
+
 fn input(root: &Path, bytes: &[u8]) -> Result<TempFile> {
     let mut temp = TempFile::new(root, FileMode::Private)?;
     temp.write_all(bytes).map_err(|e| Error::io("write merge input", temp.path(), e))?;
@@ -68,7 +91,7 @@ pub(crate) fn run(root: &Path, script: &[u8], request: DriverInput<'_>) -> Resul
     child::prepare_path(&mut cmd);
     let status = child::status(&mut cmd, "merge-driver").map_err(|e| Error::io("run merge driver", root, e))?;
     if !matches!(status.code(), Some(0..=128)) {
-        return Err(Error::invalid("merge driver failed"));
+        return Err(Error::io("run merge driver", root, std::io::Error::other(DriverFailure(status))));
     }
     let path = files[1].path();
     let file = File::from(

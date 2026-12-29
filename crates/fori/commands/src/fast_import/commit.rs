@@ -4,6 +4,55 @@ use fori_core::{Error, HashKind, Id, ObjectKind, Result};
 use fori_diff::Item;
 use std::io::{BufRead, Read, Write};
 
+use super::options::CommitSignatures;
+
+impl CommitSignatures {
+    fn conditional(&self) -> bool {
+        matches!(self, Self::StripInvalid | Self::AbortInvalid | Self::SignInvalid(_))
+    }
+
+    fn replace<H: HashKind>(
+        &self,
+        ctx: &Context<'_>,
+        mut payload: Vec<u8>,
+        armor: &[u8],
+        time: u64,
+        tag: bool,
+    ) -> Result<Option<Vec<u8>>> {
+        if self.conditional() {
+            if !armor.is_empty()
+                && ![
+                    b"-----BEGIN PGP SIGNATURE-----".as_slice(),
+                    b"-----BEGIN SSH SIGNATURE-----",
+                    b"-----BEGIN SIGNED MESSAGE-----",
+                    b"-----BEGIN PGP MESSAGE-----",
+                ]
+                .iter()
+                .any(|header| armor.starts_with(header))
+            {
+                return Err(Error::invalid("bad/incompatible signature"));
+            }
+            if !armor.is_empty() && crate::signature::verify_to(ctx, &payload, armor, time, &mut std::io::sink())? {
+                return Ok(None);
+            }
+            match self {
+                Self::AbortInvalid => return Err(Error::invalid("aborting due to invalid signature")),
+                Self::SignInvalid(key) => {
+                    eprintln!("warning: replacing invalid signature");
+                    let signed = crate::signature::sign(ctx, &payload, Some(key))?;
+                    if tag {
+                        payload.extend_from_slice(&signed);
+                    } else {
+                        crate::commit::insert_signature(&mut payload, &signed, H::FORMAT)?;
+                    }
+                }
+                _ => eprintln!("warning: stripping invalid signature"),
+            }
+        }
+        Ok(Some(payload))
+    }
+}
+
 fn invalid() -> Error {
     Error::invalid("invalid fast-import commit")
 }
@@ -126,7 +175,31 @@ impl<H: HashKind> Import<'_, H> {
         }
         bytes.extend_from_slice(b"\n\n");
         bytes.extend_from_slice(&input.data(message)?);
+        let policy = &self.opts.tag_signatures;
+        if !matches!(policy, CommitSignatures::Verbatim) {
+            let tag = fori_history::Tag::<H>::parse(&bytes)?;
+            let mut unsigned = Vec::new();
+            let (payload, armor) = crate::verify_signature::split_tag(&tag, &bytes, &mut unsigned)?;
+            if !armor.is_empty() {
+                let name = String::from_utf8_lossy(name);
+                match policy {
+                    CommitSignatures::Abort => return Err(Error::invalid("encountered signed tag")),
+                    CommitSignatures::WarnVerbatim => {
+                        eprintln!("warning: importing a tag signature verbatim for tag '{name}'")
+                    }
+                    _ => {
+                        if matches!(policy, CommitSignatures::WarnStrip) {
+                            eprintln!("warning: stripping a tag signature for tag '{name}'");
+                        }
+                        if let Some(new) = policy.replace::<H>(ctx, payload.to_vec(), armor, tag.time, true)? {
+                            bytes = new;
+                        }
+                    }
+                }
+            }
+        }
         let id = self.objects.pack.append(ObjectKind::Tag, &bytes)?;
+        self.objects.stats.record(id);
         if let Some(mark) = mark {
             self.marks.define(&mark, id)?;
         }
@@ -146,7 +219,6 @@ impl<H: HashKind> Import<'_, H> {
         // follows encoding, with continuation spaces even on empty lines.
         let (mut sha1, mut sha256) = (None, None);
         while let Some(sig) = input.required()?.strip_prefix(b"gpgsig ") {
-            use super::options::CommitSignatures;
             match self.opts.signatures {
                 CommitSignatures::Abort => return Err(Error::invalid("encountered signed commit")),
                 CommitSignatures::Strip | CommitSignatures::WarnStrip => {
@@ -157,7 +229,7 @@ impl<H: HashKind> Import<'_, H> {
                     continue;
                 }
                 CommitSignatures::WarnVerbatim => eprintln!("warning: importing a commit signature verbatim"),
-                CommitSignatures::Verbatim => (),
+                _ => (),
             }
             let (hash, format) = token(sig)?;
             if !matches!(format, b"openpgp" | b"x509" | b"ssh" | b"unknown") {
@@ -247,6 +319,7 @@ impl<H: HashKind> Import<'_, H> {
             bytes.extend_from_slice(b"\nencoding ");
             bytes.extend_from_slice(&value);
         }
+        let verify = self.opts.signatures.conditional() && (sha1.is_some() || sha256.is_some());
         for (header, signature) in [(b"\ngpgsig".as_slice(), sha1), (b"\ngpgsig-sha256", sha256)] {
             if let Some(signature) = signature {
                 bytes.extend_from_slice(header);
@@ -261,7 +334,16 @@ impl<H: HashKind> Import<'_, H> {
         }
         bytes.extend_from_slice(b"\n\n");
         bytes.extend_from_slice(&self.message);
+        if verify {
+            let commit = fori_history::Commit::<H>::parse(bytes)?;
+            let (mut payload, mut armor) = (Vec::new(), Vec::new());
+            crate::verify_signature::split_commit(&commit, bytes, &mut payload, &mut armor)?;
+            if let Some(new) = self.opts.signatures.replace::<H>(ctx, payload, &armor, commit.time, false)? {
+                *bytes = new;
+            }
+        }
         let id = self.objects.pack.append(ObjectKind::Commit, bytes)?;
+        self.objects.stats.record(id);
         if let Some(mark) = mark {
             self.marks.define(&mark, id)?;
         }
@@ -312,7 +394,16 @@ impl<H: HashKind> Import<'_, H> {
                     _ => return Err(Error::invalid("invalid file mode")),
                 };
                 let (data, name) = token(args)?;
-                if data != b"inline" && !data.starts_with(b":") && Id::<H>::from_hex(data).is_none() {
+                let rewritten = if mode == 0o160000 && !self.submodules.is_empty() {
+                    self.submodules.get(&data.to_ascii_lowercase()).copied()
+                } else {
+                    None
+                };
+                if rewritten.is_none()
+                    && data != b"inline"
+                    && !data.starts_with(b":")
+                    && Id::<H>::from_hex(data).is_none()
+                {
                     if data.get(..2 * H::LEN).and_then(Id::<H>::from_hex).is_some() {
                         return Err(Error::invalid("missing space after SHA1"));
                     }
@@ -326,7 +417,10 @@ impl<H: HashKind> Import<'_, H> {
                     }
                     self.blob(input)?
                 } else {
-                    let id = self.resolve(ctx, data)?;
+                    let id = match rewritten {
+                        Some(id) => id,
+                        None => self.resolve(ctx, data)?,
+                    };
                     if id.is_null() && target.is_none() {
                         return tree.set(&mut self.objects, name, None);
                     }
