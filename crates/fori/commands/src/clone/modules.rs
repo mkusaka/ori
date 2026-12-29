@@ -443,7 +443,7 @@ impl<H: HashKind> Job<'_, H> {
 pub(crate) fn checkout<'a, H: HashKind>(
     standalone: Standalone<'a>,
     url: &[u8],
-    (dest, admin): (PathBuf, PathBuf),
+    paths: (PathBuf, PathBuf, Option<&Path>),
     quiet: bool,
     target: Option<fori_core::Id<H>>,
     policy: Policy,
@@ -458,7 +458,7 @@ pub(crate) fn checkout<'a, H: HashKind>(
         args.push("--dissociate".into());
     }
     let target = target.map_or(Target::None, |id| Target::Pinned(id, None));
-    install(standalone, url, (dest, admin, None), quiet, target, policy, args)
+    install(standalone, url, paths, quiet, target, policy, args)
 }
 
 // A recommendation limits the initial clone, not the fetch for a missing pin.
@@ -514,7 +514,7 @@ fn install<'a, H: HashKind>(
     }
     if policy.single {
         args.push("--single-branch".into());
-    } else if public.is_some() && policy.depth.is_some() {
+    } else if public.is_some() && !matches!(target, Target::None) && policy.depth.is_some() {
         // Recursive clone propagates its own branch policy even when only the child is shallow.
         args.push("--no-single-branch".into());
     }
