@@ -11,6 +11,7 @@ import bench
 SHORT = (
     "show",
     "log-20",
+    "log",
     "log-path",
     "merge-base",
     "rev-list-count",

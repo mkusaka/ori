@@ -149,7 +149,7 @@ setup out of the ranking. The artifact includes raw data, text and the binary.
 For short, read-only commands select the `strace` dispatch option, push a
 `fori-ci/profile-strace**` branch, or run `profile_ops.py --strace --size linux`
 with `--a` and `--b` as above. The workflow runs `small` and `linux` separately.
-Defaults: show, log-20, log-path, merge-base, rev-list-count, for-each-ref,
+Defaults: show, log-20, log, log-path, merge-base, rev-list-count, for-each-ref,
 branch and head. Each command runs once per program under `strace -f -yy -ttt -T`.
 Keep the `.strace` files for offsets, errors and durations. The paired `.tsv`
 counts successful file calls with decoded paths, bytes returned by read-family
@@ -196,6 +196,17 @@ relocations or Apple chained fixups with unused dylibs stripped;
 `fori-ci/profile-start-size-*` tests `opt-level=s`. The flags apply only to
 the alternate build, not the baseline. Both GNU variants retain the static
 PIE baseline's linkage. Check for a RELR section in the GNU layout result.
+`fori-ci/profile-notes-log-*` profiles one 100,001-commit fast-import chain
+on Linux ARM with no graph, an ancestry graph and changed-path filters.
+The `log-walk` artifact pairs per-symbol CPU profiles with syscall counts,
+bytes inflated in a separate counter build and Trace2 Bloom statistics.
+The root changes every commit: `dense` changes every time and `rare` every
+hundredth time. Comparisons are inferred from definite negatives, including
+the root versus the empty tree. Compare plain log to decoration, raw date
+and ID-only controls; do not treat these single profiles as paired timings.
+`python3 bench/log_walk.py --check --fori "$FORI"` only compares output
+with pinned Git on 101 commits; it does not profile.
+
 `fori-ci/profile-start-history-*` runs `log-1 log-20 show` on both the
 small fixture and `--size linux` (artifacts in `startup/linux/`).
 Check `images.json` and the raw

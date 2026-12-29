@@ -19,6 +19,35 @@ on:
 permissions:
   contents: read
 jobs:
+  log-walk:
+    if: startsWith(github.ref_name, 'fori-ci/profile-notes-log-')
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 40
+    env:
+      RUSTUP_TOOLCHAIN: 1.100.1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: ./crates/fori/ci
+      - shell: bash
+        working-directory: crates/fori
+        run: |
+          mkdir -p target/log-control
+          cp target/release/fori target/log-control/fori
+          cargo build --locked --release -p fori -p fori-odb --features fori-odb/inflate-count
+          perf_dir=$(dirname "$(find /usr/lib/linux-tools -name perf -type f | sort -V | tail -1)")
+          export PATH="$perf_dir:$PATH"
+          original=$(sysctl -n kernel.perf_event_paranoid)
+          trap 'sudo sysctl -w kernel.perf_event_paranoid="$original"' EXIT
+          sudo sysctl -w kernel.perf_event_paranoid=0
+          python3 bench/log_walk.py --fori target/log-control/fori --inflate target/release/fori
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: log-walk
+          path: crates/fori/log-profile
+          if-no-files-found: error
   history-graph:
     if: startsWith(github.ref_name, 'fori-ci/profile-notes-graph-')
     runs-on: ubuntu-24.04-arm

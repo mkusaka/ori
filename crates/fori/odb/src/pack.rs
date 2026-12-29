@@ -266,11 +266,11 @@ impl<H: HashKind> ObjectStore<H> {
         Ok(catalog)
     }
     pub fn reader(&self) -> Reader<'_, H> {
-        Reader { store: self, catalog: None, scratch: Scratch::default(), pin: true }
+        Reader { store: self, catalog: None, last: None, scratch: Scratch::default(), pin: true }
     }
     pub(super) fn with_reader<T>(&self, f: impl FnOnce(&mut Reader<'_, H>) -> Result<T>) -> Result<T> {
         let scratch = self.packs.scratch.lock().map_err(|_| invalid())?.take().unwrap_or_default();
-        let mut reader = Reader { store: self, catalog: None, scratch, pin: false };
+        let mut reader = Reader { store: self, catalog: None, last: None, scratch, pin: false };
         let result = f(&mut reader);
         *self.packs.scratch.lock().map_err(|_| invalid())? = Some(reader.scratch);
         result
@@ -281,6 +281,7 @@ impl<H: HashKind> ObjectStore<H> {
 pub struct Reader<'a, H: HashKind> {
     pub(super) store: &'a ObjectStore<H>,
     catalog: Option<Catalog<H>>,
+    last: Option<usize>,
     scratch: Scratch<H>,
     pin: bool,
 }
@@ -345,14 +346,19 @@ impl<H: HashKind> Reader<'_, H> {
     ) -> Result<Option<(ObjectKind, u64)>> {
         if refresh || self.catalog.is_none() {
             self.catalog = Some(self.store.indexes(refresh)?);
+            self.last = None;
         }
         let catalog = self.catalog.as_ref().ok_or_else(invalid)?;
         let preferred = catalog.preferred(id)?;
-        let first = preferred.into_iter().map(|(i, off)| (i, Some(off)));
-        let rest = (0..catalog.indexes.len()).filter(|&i| preferred.is_none_or(|p| p.0 != i)).map(|i| (i, None));
+        // Display walks often stay in a small history pack. Avoid promoting an
+        // unrelated large index on misses. MIDX and verification keep priority.
+        let display = !VERIFY || self.store.packs.report.is_some();
+        let first =
+            preferred.map(|(i, off)| (i, Some(off))).or_else(|| self.last.filter(|_| display).map(|i| (i, None)));
+        let rest = (0..catalog.indexes.len()).filter(|&i| first.is_none_or(|p| p.0 != i)).map(|i| (i, None));
         let mut failure = None;
         let mut retired = false;
-        for (i, known) in first.chain(rest) {
+        for (i, known) in first.into_iter().chain(rest) {
             let idx = catalog.indexes.get(i).ok_or_else(invalid)?;
             if excluded == Some(idx.path.as_path()) {
                 continue;
@@ -414,7 +420,12 @@ impl<H: HashKind> Reader<'_, H> {
                 &mut self.scratch,
             );
             match result {
-                Ok(info) => return Ok(Some(info)),
+                Ok(info) => {
+                    if display {
+                        self.last = Some(i);
+                    }
+                    return Ok(Some(info));
+                }
                 Err(e) if !started && matches!(e.reason(), fori_core::Reason::Corrupt(_)) => failure = Some(e),
                 Err(e) => return Err(e),
             }

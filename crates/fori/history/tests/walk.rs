@@ -174,6 +174,34 @@ fn portable_changed_paths() -> Test {
 }
 
 #[test]
+fn path_pages_keep_parent_bodies() -> Test {
+    let repo = Repo::init::<Sha1>()?;
+    let mut input = String::new();
+    for i in 0..8 {
+        writeln!(
+            input,
+            "commit refs/heads/main\ncommitter A <a@b> 170000000{i} +0000\ndata 1\n{i}\nM 100644 inline file\ndata 1\n{i}\n"
+        )?;
+    }
+    repo.git(&["fast-import", "--quiet"], &input)?;
+    let tips = repo.list::<Sha1>(&["rev-parse", "HEAD"])?;
+    let store = repo.store()?;
+    let mut history = History::new(&store, Overrides::default()).for_display();
+    let options = Options { paths: vec![b"file".to_vec()], ..Default::default() };
+    let mut walk = history.walk(&tips, options)?;
+    let mut page = fori_history::Page::default();
+    let mut messages = Vec::new();
+    while walk.read_page(fori_history::Need::Bodies, 3, &mut page)? {
+        for (_, body) in page.bodies() {
+            messages.extend_from_slice(Commit::<Sha1>::parse(body)?.message());
+        }
+    }
+    assert_eq!(messages, b"76543210");
+    assert_eq!(history.object_reads(), 16, "one commit and one tree per revision");
+    Ok(())
+}
+
+#[test]
 fn first_page() -> Test {
     let repo = Repo::init::<Sha1>()?;
     let mut input = String::new();

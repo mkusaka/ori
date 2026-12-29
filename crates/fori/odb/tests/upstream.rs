@@ -83,6 +83,26 @@ impl Repo {
 }
 
 #[test]
+fn display_pack_hint_falls_back_across_packs() -> Test {
+    let repo = Repo::new::<Sha1>("display-hint")?;
+    let mut blobs = Vec::new();
+    for data in [b"first".as_slice(), b"second"] {
+        let name = repo.git(&["hash-object", "-w", "--stdin"], data);
+        repo.git(&["pack-objects", ".git/objects/pack/pack"], &name);
+        blobs.push((Id::<Sha1>::parse(name.trim_ascii())?, data));
+    }
+    repo.git(&["prune-packed"], b"");
+    let store = ObjectStore::open(repo.objects(), &Default::default())?;
+    let mut reader = store.reader();
+    let mut buf = Vec::new();
+    for (id, data) in blobs.iter().chain(blobs.iter().rev()) {
+        assert_eq!(reader.read_display(id, &mut buf)?, ObjectKind::Blob);
+        assert_eq!(buf, *data);
+    }
+    Ok(())
+}
+
+#[test]
 fn staging_pack_is_readable_but_not_a_stored_copy() -> Test {
     fn check<H: HashKind>() -> Test {
         let repo = Repo::new::<H>("staged-pack")?;

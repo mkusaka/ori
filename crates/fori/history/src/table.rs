@@ -146,6 +146,7 @@ pub struct History<'a, H: HashKind> {
     rows: Vec<Option<Row<H>>>,
     edges: Vec<Position>,
     buffer: Vec<u8>,
+    tree_buffer: Vec<u8>,
     buffered_commit: Option<Id<H>>,
     reads: usize,
 }
@@ -189,6 +190,7 @@ impl<'a, H: HashKind> History<'a, H> {
             rows: Vec::new(),
             edges: Vec::new(),
             buffer: Vec::new(),
+            tree_buffer: Vec::new(),
             buffered_commit: None,
             reads: 0,
         }
@@ -262,13 +264,13 @@ impl<'a, H: HashKind> History<'a, H> {
 
     pub(crate) fn tree_entries(&mut self, tree: Id<H>) -> Result<fori_diff::TreeIter<'_, H>> {
         self.reads = self.reads.saturating_add(1);
-        self.buffered_commit = None;
-        if read_body(&mut self.reader, self.display_only, &self.overrides.resolve(tree)?, &mut self.buffer)?
+        // Path comparisons run after loading the next parent. Keep its body for read_page.
+        if read_body(&mut self.reader, self.display_only, &self.overrides.resolve(tree)?, &mut self.tree_buffer)?
             != ObjectKind::Tree
         {
             return Err(Error::corrupt("expected tree"));
         }
-        Ok(fori_diff::TreeIter::new(&self.buffer))
+        Ok(fori_diff::TreeIter::new(&self.tree_buffer))
     }
 
     // A linear walk reads the parent before returning the child. Keep the child's
